@@ -1,14 +1,14 @@
 //! ML-KEM (FIPS 203) implementation of the [commonware_cryptography::Kem] trait.
 //!
-//! [MlKem512], [MlKem768], and [MlKem1024] each implement [commonware_cryptography::Kem] for one
-//! parameter set ([Variant]). Sizes are in bytes:
+//! Each [Variant] implements [commonware_cryptography::Kem] for one parameter set, on one
+//! implementation of FIPS 203 (see [Implementations](#implementations)). Sizes are in bytes:
 //!
 //! ```text
-//!   KEM         NIST category   encapsulation key   ciphertext   shared secret
-//!   ---------   -------------   -----------------   ----------   -------------
-//!   MlKem512                1                 800          768              32
-//!   MlKem768                3                1184         1088              32
-//!   MlKem1024               5                1568         1568              32
+//!   parameter set   NIST category   encapsulation key   ciphertext   shared secret
+//!   -------------   -------------   -----------------   ----------   -------------
+//!   ML-KEM-512                  1                 800          768              32
+//!   ML-KEM-768                  3                1184         1088              32
+//!   ML-KEM-1024                 5                1568         1568              32
 //! ```
 //!
 //! An encapsulation key encodes as the FIPS 203 `ek` and a ciphertext as the FIPS 203 `c`, and any
@@ -30,18 +30,19 @@
 //!
 //! # Implementations
 //!
-//! Two implementations of FIPS 203 back the crate, chosen by stability level and target. Both
-//! derive the same keys, ciphertexts, and shared secrets from the same inputs.
+//! Two implementations of FIPS 203 back the crate, and the type of a variant names the one it
+//! runs. Both derive the same keys, ciphertexts, and shared secrets from the same inputs, and the
+//! two variants of a parameter set share their encapsulation key and ciphertext types.
 //!
 //! ```text
-//!   build                                implementation                   needs
-//!   ----------------------------------   ------------------------------   -----
-//!   WIP                                  this crate, on commonware-simd   alloc
-//!   ALPHA, x86_64 or aarch64, with std   aws-lc                           std
-//!   ALPHA, any other build               none, the crate is empty
+//!   variants                                    implementation   builds
+//!   -----------------------------------------   --------------   ----------------------------------
+//!   MlKem512, MlKem768, MlKem1024               aws-lc           ALPHA, x86_64 or aarch64, with std
+//!   MlKem512Simd, MlKem768Simd, MlKem1024Simd   this crate       WIP, with alloc
 //! ```
 //!
-//! Builds inside this repository include `WIP`, and dependents build at `ALPHA`.
+//! Builds inside this repository include `WIP`, and dependents build at `ALPHA`. A build in which
+//! neither row applies has no variants.
 //!
 //! The implementation of this crate computes on the vector instructions of `commonware-simd`. With
 //! the `std` feature it detects the CPU when it runs. On x86-64 it uses 512-bit vectors if the CPU
@@ -67,7 +68,7 @@
 //! `d` and publishes it in the encapsulation key. Decapsulation takes the same time whether it
 //! returns the secret of the sender or the hash for a ciphertext that it rejects.
 //!
-//! Builds that run aws-lc have the timing of aws-lc.
+//! The aws-lc variants have the timing of aws-lc.
 //!
 //! # Zeroization
 //!
@@ -87,10 +88,8 @@
 //! # Example
 //! ```rust
 //! # #[cfg(all(
-//! #     any(
-//! #         all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")),
-//! #         all(commonware_stability_WIP, not(commonware_stability_ALPHA))
-//! #     ),
+//! #     feature = "std",
+//! #     any(target_arch = "x86_64", target_arch = "aarch64"),
 //! #     not(any(
 //! #         commonware_stability_BETA,
 //! #         commonware_stability_GAMMA,
@@ -157,31 +156,21 @@ extern crate alloc;
 // `ALPHA` scope, which excludes the levels above `ALPHA`, that is
 // `all(commonware_stability_WIP, not(commonware_stability_ALPHA))`.
 
-// The implementation of this crate. Builds that include `WIP` run it.
+// The implementation of this crate, which the `Simd` variants run.
 commonware_macros::stability_scope!(WIP {
     mod native;
-    use native::Native as Selected;
 
     #[cfg(feature = "fuzz")]
     pub mod fuzz;
 });
 
-// Without the implementation of this crate, x86_64 and aarch64 run aws-lc, which needs `std`, and
-// other targets have no implementation. Tests compare the implementation of this crate with
-// aws-lc.
+// aws-lc, which the other variants run. It needs `std` and builds only for x86_64 and aarch64.
 commonware_macros::stability_scope!(ALPHA, cfg(all(
     any(feature = "std", test),
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    any(test, not(commonware_stability_WIP), commonware_stability_ALPHA)
+    any(target_arch = "x86_64", target_arch = "aarch64")
 )) {
     mod aws_lc;
-});
-commonware_macros::stability_scope!(ALPHA, cfg(all(
-    any(feature = "std", test),
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    any(not(commonware_stability_WIP), commonware_stability_ALPHA)
-)) {
-    use aws_lc::AwsLc as Selected;
+    pub use scheme::{MlKem512, MlKem768, MlKem1024};
 });
 
 commonware_macros::stability_scope!(ALPHA, cfg(any(
@@ -192,19 +181,17 @@ commonware_macros::stability_scope!(ALPHA, cfg(any(
     all(commonware_stability_WIP, not(commonware_stability_ALPHA))
 )) {
     mod scheme;
-    pub use scheme::{
-        Ciphertext, DecapsulationKey, EncapsulationKey, MlKem512, MlKem768, MlKem1024, Variant,
-    };
+    pub use scheme::{Ciphertext, DecapsulationKey, EncapsulationKey, Variant};
+});
+
+commonware_macros::stability_scope!(WIP {
+    pub use scheme::{MlKem512Simd, MlKem768Simd, MlKem1024Simd};
 });
 
 commonware_macros::stability_scope!(ALPHA, cfg(all(
     test,
     feature = "arbitrary",
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        all(commonware_stability_WIP, not(commonware_stability_ALPHA))
-    )
+    any(target_arch = "x86_64", target_arch = "aarch64")
 )) {
     mod conformance {
         use super::*;

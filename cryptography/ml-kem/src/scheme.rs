@@ -1,4 +1,3 @@
-use super::Selected;
 #[cfg(not(feature = "std"))]
 use alloc::vec;
 use commonware_codec::{DecodeExt as _, FixedSize};
@@ -20,8 +19,8 @@ pub(super) const ENCAPSULATION_SEED_LENGTH: usize = 32;
 
 /// A FIPS 203 parameter set.
 ///
-/// The trait is sealed, so [MlKem512], [MlKem768], and [MlKem1024] are its only
-/// implementations. Each of them is the [Kem] of its parameter set.
+/// The trait is sealed, so the variants of this crate are its only implementations. Each of them
+/// is the [Kem] of its parameter set on one implementation of FIPS 203.
 pub trait Variant:
     Kem<
         DecapsulationKey = DecapsulationKey<Self>,
@@ -82,7 +81,7 @@ pub(super) mod private {
 
     /// Seals [super::Variant], so that only this crate implements it.
     pub trait Sealed: Sized {
-        /// Implementation of FIPS 203 that the parameter set runs in this build.
+        /// Implementation of FIPS 203 that the variant runs.
         type Backend: Backend<Self>;
     }
 }
@@ -96,48 +95,9 @@ pub type Ciphertext<V> = <V as Variant>::Ciphertext;
 /// Decapsulation key of the parameter set `V`, zeroized on drop.
 ///
 /// The key has no encoding, so it cannot be stored or loaded. It holds the form of the key that
-/// the implementation of the build decapsulates with, whose size the crate documentation gives.
+/// the implementation of `V` decapsulates with, whose size the crate documentation gives.
 /// [Kem::decapsulate] consumes the key, so a key decapsulates one ciphertext.
 pub struct DecapsulationKey<V: Variant>(<V::Backend as Backend<V>>::DecapsulationKey);
-
-/// ML-KEM-512 as a key encapsulation mechanism, NIST security category 1.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct MlKem512;
-
-impl Variant for MlKem512 {
-    type EncapsulationKey = FixedBytes<800>;
-    type Ciphertext = FixedBytes<768>;
-}
-
-impl private::Sealed for MlKem512 {
-    type Backend = Selected;
-}
-
-/// ML-KEM-768 as a key encapsulation mechanism, NIST security category 3.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct MlKem768;
-
-impl Variant for MlKem768 {
-    type EncapsulationKey = FixedBytes<1184>;
-    type Ciphertext = FixedBytes<1088>;
-}
-
-impl private::Sealed for MlKem768 {
-    type Backend = Selected;
-}
-
-/// ML-KEM-1024 as a key encapsulation mechanism, NIST security category 5.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct MlKem1024;
-
-impl Variant for MlKem1024 {
-    type EncapsulationKey = FixedBytes<1568>;
-    type Ciphertext = FixedBytes<1568>;
-}
-
-impl private::Sealed for MlKem1024 {
-    type Backend = Selected;
-}
 
 /// Derives the key pair of the parameter set `V` from the FIPS 203 seed `d || z`.
 fn generate_from_seed<V: Variant>(
@@ -201,73 +161,169 @@ macro_rules! impl_kem {
     };
 }
 
-impl_kem!(MlKem512);
-impl_kem!(MlKem768);
-impl_kem!(MlKem1024);
+/// Defines the variant `$name`: the parameter set whose encapsulation key and ciphertext take
+/// `$ek` and `$ct` bytes, on the implementation `$backend`.
+macro_rules! variant {
+    ($(#[$doc:meta])* $name:ident, $backend:ty, $ek:literal, $ct:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+        pub struct $name;
+
+        impl Variant for $name {
+            type EncapsulationKey = FixedBytes<$ek>;
+            type Ciphertext = FixedBytes<$ct>;
+        }
+
+        impl private::Sealed for $name {
+            type Backend = $backend;
+        }
+
+        impl_kem!($name);
+    };
+}
+
+#[cfg(all(
+    any(feature = "std", test),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+variant!(
+    /// ML-KEM-512 on aws-lc, NIST security category 1.
+    MlKem512,
+    crate::aws_lc::AwsLc,
+    800,
+    768
+);
+
+#[cfg(all(
+    any(feature = "std", test),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+variant!(
+    /// ML-KEM-768 on aws-lc, NIST security category 3.
+    MlKem768,
+    crate::aws_lc::AwsLc,
+    1184,
+    1088
+);
+
+#[cfg(all(
+    any(feature = "std", test),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+variant!(
+    /// ML-KEM-1024 on aws-lc, NIST security category 5.
+    MlKem1024,
+    crate::aws_lc::AwsLc,
+    1568,
+    1568
+);
+
+commonware_macros::stability_scope!(WIP {
+    variant!(
+        /// ML-KEM-512 on the implementation of this crate, NIST security category 1.
+        MlKem512Simd,
+        crate::native::Native,
+        800,
+        768
+    );
+
+    variant!(
+        /// ML-KEM-768 on the implementation of this crate, NIST security category 3.
+        MlKem768Simd,
+        crate::native::Native,
+        1184,
+        1088
+    );
+
+    variant!(
+        /// ML-KEM-1024 on the implementation of this crate, NIST security category 5.
+        MlKem1024Simd,
+        crate::native::Native,
+        1568,
+        1568
+    );
+});
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    use crate::aws_lc::AwsLc;
     use commonware_codec::DecodeExt;
-    use commonware_formatting::from_hex;
+    use commonware_formatting::{from_hex, hex};
     use commonware_utils::{TestRng, test_rng};
     use rand_core::Rng as _;
     use rstest::rstest;
+    use sha3::{
+        Digest as _, Sha3_256, Shake128,
+        digest::{ExtendableOutput as _, Update as _, XofReader},
+    };
 
-    /// NIST ACVP vectors of a parameter set.
-    trait Vectors: Variant {
-        /// Key generation cases as `d:z:ek:dk`.
-        const KEY_GEN: &'static str;
+    /// Test vectors of a parameter set, which every variant of it must pass.
+    struct Answers {
+        /// NIST ACVP key generation cases as `d:z:ek:dk`.
+        key_gen: &'static str,
 
-        /// Encapsulation cases as `ek:dk:m:c:k`.
-        const ENCAPSULATE: &'static str;
+        /// NIST ACVP encapsulation cases as `ek:dk:m:c:k`.
+        encapsulate: &'static str,
 
-        /// Decapsulation cases as `dk:c:k`, one valid and one with a modified ciphertext.
-        const DECAPSULATE: &'static str;
+        /// NIST ACVP decapsulation cases as `dk:c:k`, one valid and one with a modified
+        /// ciphertext.
+        decapsulate: &'static str,
+
+        /// SHA3-256 of the outputs of [known_answers], recorded from aws-lc.
+        known_answers: &'static str,
     }
 
-    impl Vectors for MlKem512 {
+    const ML_KEM_512: Answers = Answers {
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-keyGen-FIPS203/internalProjection.json
         // ML-KEM-512 group (tgId 1), tcId 1 and 2.
-        const KEY_GEN: &'static str = include_str!("test_vectors/512/key_gen.txt");
+        key_gen: include_str!("test_vectors/512/key_gen.txt"),
 
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
         // ML-KEM-512 encapsulation group (tgId 1), tcId 1 and 2.
-        const ENCAPSULATE: &'static str = include_str!("test_vectors/512/encapsulate.txt");
+        encapsulate: include_str!("test_vectors/512/encapsulate.txt"),
 
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
         // ML-KEM-512 decapsulation group (tgId 4), tcId 76 (modified ciphertext) and 77 (valid).
-        const DECAPSULATE: &'static str = include_str!("test_vectors/512/decapsulate.txt");
-    }
+        decapsulate: include_str!("test_vectors/512/decapsulate.txt"),
 
-    impl Vectors for MlKem768 {
+        known_answers: "31139db9d66b7af5c2528404997306ac66474e51efbf38679d9373b5ec7a9868",
+    };
+
+    const ML_KEM_768: Answers = Answers {
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-keyGen-FIPS203/internalProjection.json
         // ML-KEM-768 group (tgId 2), tcId 26 and 27.
-        const KEY_GEN: &'static str = include_str!("test_vectors/768/key_gen.txt");
+        key_gen: include_str!("test_vectors/768/key_gen.txt"),
 
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
         // ML-KEM-768 encapsulation group (tgId 2), tcId 26 and 27.
-        const ENCAPSULATE: &'static str = include_str!("test_vectors/768/encapsulate.txt");
+        encapsulate: include_str!("test_vectors/768/encapsulate.txt"),
 
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
         // ML-KEM-768 decapsulation group (tgId 5), tcId 86 (valid) and 87 (modified ciphertext).
-        const DECAPSULATE: &'static str = include_str!("test_vectors/768/decapsulate.txt");
-    }
+        decapsulate: include_str!("test_vectors/768/decapsulate.txt"),
 
-    impl Vectors for MlKem1024 {
+        known_answers: "9b895d31e7e01f2ea77c50d461edec7537e6bbdf5c6ceb08ac3248392c30b5e2",
+    };
+
+    const ML_KEM_1024: Answers = Answers {
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-keyGen-FIPS203/internalProjection.json
         // ML-KEM-1024 group (tgId 3), tcId 51 and 52.
-        const KEY_GEN: &'static str = include_str!("test_vectors/1024/key_gen.txt");
+        key_gen: include_str!("test_vectors/1024/key_gen.txt"),
 
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
         // ML-KEM-1024 encapsulation group (tgId 3), tcId 51 and 52.
-        const ENCAPSULATE: &'static str = include_str!("test_vectors/1024/encapsulate.txt");
+        encapsulate: include_str!("test_vectors/1024/encapsulate.txt"),
 
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-KEM-encapDecap-FIPS203/internalProjection.json
         // ML-KEM-1024 decapsulation group (tgId 6), tcId 96 (valid) and 97 (modified ciphertext).
-        const DECAPSULATE: &'static str = include_str!("test_vectors/1024/decapsulate.txt");
+        decapsulate: include_str!("test_vectors/1024/decapsulate.txt"),
+
+        known_answers: "388f7a1e8fbc4b4ca93cf795d03453a0cff6d510a6df3b82ae22d4b928f1f57a",
+    };
+
+    /// A variant and the test vectors of its parameter set.
+    trait Vectors: Variant {
+        const ANSWERS: &'static Answers;
     }
 
     /// Decodes the colon-separated hex fields of a vector line.
@@ -284,7 +340,14 @@ mod tests {
         secret.expose(|secret| *secret)
     }
 
-    /// Runs one exchange of the parameter set `V` from the RNG stream `seed` and returns every
+    /// Returns a number below `bound` read from `draws`.
+    fn index(draws: &mut impl XofReader, bound: usize) -> usize {
+        let mut bytes = [0u8; 8];
+        draws.read(&mut bytes);
+        (u64::from_le_bytes(bytes) % bound as u64) as usize
+    }
+
+    /// Runs one exchange of the variant `V` from the RNG stream `seed` and returns every
     /// output.
     fn exchange<V: Variant>(
         seed: u64,
@@ -301,11 +364,7 @@ mod tests {
     }
 
     /// Checks that decapsulation recovers the encapsulated secret.
-    #[rstest]
-    #[case::ml_kem_512(MlKem512)]
-    #[case::ml_kem_768(MlKem768)]
-    #[case::ml_kem_1024(MlKem1024)]
-    fn roundtrip<V: Variant>(#[case] _kem: V) {
+    fn roundtrip<V: Variant>() {
         let mut rng = test_rng();
         let (dk, ek) = V::generate(&mut rng);
         let (ct, sent) = V::encapsulate(&mut rng, &ek).unwrap();
@@ -316,11 +375,7 @@ mod tests {
     /// Checks that every output comes from the RNG alone. The same stream reproduces every
     /// byte, another stream changes every output, and the bytes drawn are `d || z` followed by
     /// `m`.
-    #[rstest]
-    #[case::ml_kem_512(MlKem512)]
-    #[case::ml_kem_768(MlKem768)]
-    #[case::ml_kem_1024(MlKem1024)]
-    fn deterministic<V: Variant>(#[case] _kem: V) {
+    fn deterministic<V: Variant>() {
         // The same stream reproduces the exchange.
         let first = exchange::<V>(1);
         assert_eq!(first, exchange::<V>(1));
@@ -351,97 +406,209 @@ mod tests {
 
     /// Checks that encapsulation rejects a key whose coefficients are not reduced modulo q, as
     /// the FIPS 203 modulus check requires. Every 12 bit coefficient of an all-ones key is 4095.
-    #[rstest]
-    #[case::ml_kem_512(MlKem512)]
-    #[case::ml_kem_768(MlKem768)]
-    #[case::ml_kem_1024(MlKem1024)]
-    fn rejects_unreduced_key<V: Variant>(#[case] _kem: V) {
+    fn rejects_unreduced_key<V: Variant>() {
         let bytes = vec![u8::MAX; EncapsulationKey::<V>::SIZE];
         let ek = EncapsulationKey::<V>::decode(bytes).unwrap();
         assert!(V::encapsulate(test_rng(), &ek).is_none());
     }
 
-    /// Checks the implementation `$backend` against the NIST ACVP vectors of every parameter
-    /// set.
-    macro_rules! backend_tests {
-        ($name:ident, $backend:ty) => {
+    /// Checks key generation from `d || z` against NIST ACVP vectors.
+    fn acvp_key_gen<V: Vectors>() {
+        assert_eq!(V::ANSWERS.key_gen.lines().count(), 2);
+        for line in V::ANSWERS.key_gen.lines() {
+            let [d, z, ek, dk] = fields(line);
+            let seed: [u8; KEY_SEED_LENGTH] = [d, z].concat().try_into().unwrap();
+            let mut derived_ek = vec![0u8; ek.len()];
+            let derived_dk = V::Backend::generate(&seed, &mut derived_ek);
+            assert_eq!(derived_ek, ek);
+            assert_eq!(V::Backend::encode(&derived_dk), dk);
+        }
+    }
+
+    /// Checks encapsulation with `m` against NIST ACVP vectors, and that decapsulation
+    /// recovers each secret.
+    fn acvp_encapsulate<V: Vectors>() {
+        assert_eq!(V::ANSWERS.encapsulate.lines().count(), 2);
+        for line in V::ANSWERS.encapsulate.lines() {
+            let [ek, dk, m, c, k] = fields(line);
+
+            // Encapsulation yields the expected ciphertext and secret.
+            let m = m.try_into().unwrap();
+            let mut ct = vec![0u8; c.len()];
+            let sent = V::Backend::encapsulate(&ek, &m, &mut ct);
+            assert_eq!(ct, c);
+            assert_eq!(exposed(sent.unwrap()).as_slice(), k);
+
+            // Decapsulation recovers the secret.
+            let dk = V::Backend::decode(&dk);
+            let received = V::Backend::decapsulate(dk, &ct);
+            assert_eq!(exposed(received.unwrap()).as_slice(), k);
+        }
+    }
+
+    /// Checks decapsulation against NIST ACVP vectors, including the implicit rejection secret
+    /// of a modified ciphertext.
+    fn acvp_decapsulate<V: Vectors>() {
+        assert_eq!(V::ANSWERS.decapsulate.lines().count(), 2);
+        for line in V::ANSWERS.decapsulate.lines() {
+            let [dk, c, k] = fields(line);
+            let dk = V::Backend::decode(&dk);
+            let shared = V::Backend::decapsulate(dk, &c);
+            assert_eq!(exposed(shared.unwrap()).as_slice(), k);
+        }
+    }
+
+    /// Checks 64 exchanges against the digest of their outputs that aws-lc gives, so that every
+    /// implementation of the crate gives the same keys, ciphertexts, and secrets.
+    ///
+    /// Each exchange draws its seeds from SHAKE128 and records the keys, the ciphertext, and the
+    /// secrets that decapsulation returns for the ciphertext, for the ciphertext with one bit
+    /// flipped, and for random bytes in place of a ciphertext. It also places the modulus check
+    /// at one coefficient: encapsulation must reject the encapsulation key with that coefficient
+    /// equal to `q` and accept it with `q - 1` there, and the exchange records the ciphertext
+    /// and secret of the second.
+    fn known_answers<V: Vectors>() {
+        let mut draws = Shake128::default();
+        draws.update(b"known answers");
+        let mut draws = draws.finalize_xof();
+        let mut transcript = Vec::new();
+        for _ in 0..64 {
+            let mut key_seed = [0u8; KEY_SEED_LENGTH];
+            draws.read(&mut key_seed);
+            let mut m = [0u8; ENCAPSULATION_SEED_LENGTH];
+            draws.read(&mut m);
+
+            // Key generation.
+            let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
+            let dk = V::Backend::encode(&V::Backend::generate(&key_seed, &mut ek));
+            transcript.extend_from_slice(&ek);
+            transcript.extend_from_slice(&dk);
+
+            // Encapsulation.
+            let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
+            let sent = exposed(V::Backend::encapsulate(&ek, &m, &mut ct).unwrap());
+            transcript.extend_from_slice(&ct);
+            transcript.extend_from_slice(&sent);
+
+            // Decapsulation of the ciphertext, of the ciphertext with one bit flipped, and of
+            // random bytes.
+            let mut flipped = ct.clone();
+            let bit = index(&mut draws, 8 * ct.len());
+            flipped[bit / 8] ^= 1 << (bit % 8);
+            let mut random = vec![0u8; ct.len()];
+            draws.read(&mut random);
+            for (ct, valid) in [(&ct, true), (&flipped, false), (&random, false)] {
+                let key = V::Backend::decode(&dk);
+                let received = exposed(V::Backend::decapsulate(key, ct).unwrap());
+                assert_eq!(received == sent, valid);
+                transcript.extend_from_slice(&received);
+            }
+
+            // The modulus check. Coefficient `i` takes the 12 bits from bit `12 * i` on.
+            let coefficient = index(&mut draws, (ek.len() - 32) * 8 / 12);
+            for (value, accepted) in [(3329u16, false), (3328, true)] {
+                let mut ek = ek.clone();
+                for bit in 0..12 {
+                    let position = 12 * coefficient + bit;
+                    ek[position / 8] &= !(1 << (position % 8));
+                    ek[position / 8] |= ((value >> bit) as u8 & 1) << (position % 8);
+                }
+                let outcome = V::Backend::encapsulate(&ek, &m, &mut ct);
+                assert_eq!(outcome.is_some(), accepted);
+                if let Some(shared) = outcome {
+                    transcript.extend_from_slice(&ct);
+                    transcript.extend_from_slice(&exposed(shared));
+                }
+            }
+        }
+        assert_eq!(
+            hex(&Sha3_256::digest(&transcript)),
+            V::ANSWERS.known_answers
+        );
+    }
+
+    /// Runs every test of this module on the variants `$v512`, `$v768`, and `$v1024`, of
+    /// ML-KEM-512, ML-KEM-768, and ML-KEM-1024.
+    macro_rules! variant_tests {
+        ($name:ident, $v512:ident, $v768:ident, $v1024:ident) => {
             mod $name {
                 use super::*;
 
-                /// Checks key generation from `d || z` against NIST ACVP vectors.
-                #[rstest]
-                #[case::ml_kem_512(MlKem512)]
-                #[case::ml_kem_768(MlKem768)]
-                #[case::ml_kem_1024(MlKem1024)]
-                fn acvp_key_gen<V: Vectors>(#[case] _kem: V)
-                where
-                    $backend: Backend<V>,
-                {
-                    assert_eq!(V::KEY_GEN.lines().count(), 2);
-                    for line in V::KEY_GEN.lines() {
-                        let [d, z, ek, dk] = fields(line);
-                        let seed: [u8; KEY_SEED_LENGTH] = [d, z].concat().try_into().unwrap();
-                        let mut derived_ek = vec![0u8; ek.len()];
-                        let derived_dk = <$backend as Backend<V>>::generate(&seed, &mut derived_ek);
-                        assert_eq!(derived_ek, ek);
-                        assert_eq!(<$backend as Backend<V>>::encode(&derived_dk), dk);
-                    }
+                impl Vectors for $v512 {
+                    const ANSWERS: &'static Answers = &ML_KEM_512;
                 }
 
-                /// Checks encapsulation with `m` against NIST ACVP vectors, and that
-                /// decapsulation recovers each secret.
-                #[rstest]
-                #[case::ml_kem_512(MlKem512)]
-                #[case::ml_kem_768(MlKem768)]
-                #[case::ml_kem_1024(MlKem1024)]
-                fn acvp_encapsulate<V: Vectors>(#[case] _kem: V)
-                where
-                    $backend: Backend<V>,
-                {
-                    assert_eq!(V::ENCAPSULATE.lines().count(), 2);
-                    for line in V::ENCAPSULATE.lines() {
-                        let [ek, dk, m, c, k] = fields(line);
-
-                        // Encapsulation yields the expected ciphertext and secret.
-                        let m = m.try_into().unwrap();
-                        let mut ct = vec![0u8; c.len()];
-                        let sent = <$backend as Backend<V>>::encapsulate(&ek, &m, &mut ct);
-                        assert_eq!(ct, c);
-                        assert_eq!(exposed(sent.unwrap()).as_slice(), k);
-
-                        // Decapsulation recovers the secret.
-                        let dk = <$backend as Backend<V>>::decode(&dk);
-                        let received = <$backend as Backend<V>>::decapsulate(dk, &ct);
-                        assert_eq!(exposed(received.unwrap()).as_slice(), k);
-                    }
+                impl Vectors for $v768 {
+                    const ANSWERS: &'static Answers = &ML_KEM_768;
                 }
 
-                /// Checks decapsulation against NIST ACVP vectors, including the implicit
-                /// rejection secret of a modified ciphertext.
+                impl Vectors for $v1024 {
+                    const ANSWERS: &'static Answers = &ML_KEM_1024;
+                }
+
                 #[rstest]
-                #[case::ml_kem_512(MlKem512)]
-                #[case::ml_kem_768(MlKem768)]
-                #[case::ml_kem_1024(MlKem1024)]
-                fn acvp_decapsulate<V: Vectors>(#[case] _kem: V)
-                where
-                    $backend: Backend<V>,
-                {
-                    assert_eq!(V::DECAPSULATE.lines().count(), 2);
-                    for line in V::DECAPSULATE.lines() {
-                        let [dk, c, k] = fields(line);
-                        let dk = <$backend as Backend<V>>::decode(&dk);
-                        let shared = <$backend as Backend<V>>::decapsulate(dk, &c);
-                        assert_eq!(exposed(shared.unwrap()).as_slice(), k);
-                    }
+                #[case::ml_kem_512($v512)]
+                #[case::ml_kem_768($v768)]
+                #[case::ml_kem_1024($v1024)]
+                fn roundtrip<V: Variant>(#[case] _kem: V) {
+                    super::roundtrip::<V>();
+                }
+
+                #[rstest]
+                #[case::ml_kem_512($v512)]
+                #[case::ml_kem_768($v768)]
+                #[case::ml_kem_1024($v1024)]
+                fn deterministic<V: Variant>(#[case] _kem: V) {
+                    super::deterministic::<V>();
+                }
+
+                #[rstest]
+                #[case::ml_kem_512($v512)]
+                #[case::ml_kem_768($v768)]
+                #[case::ml_kem_1024($v1024)]
+                fn rejects_unreduced_key<V: Variant>(#[case] _kem: V) {
+                    super::rejects_unreduced_key::<V>();
+                }
+
+                #[rstest]
+                #[case::ml_kem_512($v512)]
+                #[case::ml_kem_768($v768)]
+                #[case::ml_kem_1024($v1024)]
+                fn acvp_key_gen<V: Vectors>(#[case] _kem: V) {
+                    super::acvp_key_gen::<V>();
+                }
+
+                #[rstest]
+                #[case::ml_kem_512($v512)]
+                #[case::ml_kem_768($v768)]
+                #[case::ml_kem_1024($v1024)]
+                fn acvp_encapsulate<V: Vectors>(#[case] _kem: V) {
+                    super::acvp_encapsulate::<V>();
+                }
+
+                #[rstest]
+                #[case::ml_kem_512($v512)]
+                #[case::ml_kem_768($v768)]
+                #[case::ml_kem_1024($v1024)]
+                fn acvp_decapsulate<V: Vectors>(#[case] _kem: V) {
+                    super::acvp_decapsulate::<V>();
+                }
+
+                #[rstest]
+                #[case::ml_kem_512($v512)]
+                #[case::ml_kem_768($v768)]
+                #[case::ml_kem_1024($v1024)]
+                fn known_answers<V: Vectors>(#[case] _kem: V) {
+                    super::known_answers::<V>();
                 }
             }
         };
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    backend_tests!(on_aws_lc, AwsLc);
+    variant_tests!(aws_lc, MlKem512, MlKem768, MlKem1024);
     commonware_macros::stability_scope!(WIP {
-        backend_tests!(on_native, crate::native::Native);
+        variant_tests!(simd, MlKem512Simd, MlKem768Simd, MlKem1024Simd);
     });
 
     /// Checks that aws-lc does not decapsulate with a key whose stored hash of the encapsulation
@@ -455,100 +622,16 @@ mod tests {
     #[case::ml_kem_512(MlKem512)]
     #[case::ml_kem_768(MlKem768)]
     #[case::ml_kem_1024(MlKem1024)]
-    fn rejects_corrupt_decapsulation_key<V: Variant>(#[case] _kem: V)
-    where
-        AwsLc: Backend<V>,
-    {
+    fn rejects_corrupt_decapsulation_key<V: Variant>(#[case] _kem: V) {
         let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
-        let dk = <AwsLc as Backend<V>>::generate(&[1; KEY_SEED_LENGTH], &mut ek);
+        let dk = V::Backend::generate(&[1; KEY_SEED_LENGTH], &mut ek);
         let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
-        <AwsLc as Backend<V>>::encapsulate(&ek, &[2; ENCAPSULATION_SEED_LENGTH], &mut ct).unwrap();
-        let mut bytes = <AwsLc as Backend<V>>::encode(&dk);
-        assert!(<AwsLc as Backend<V>>::decapsulate(dk, &ct).is_some());
+        V::Backend::encapsulate(&ek, &[2; ENCAPSULATION_SEED_LENGTH], &mut ct).unwrap();
+        let mut bytes = V::Backend::encode(&dk);
+        assert!(V::Backend::decapsulate(dk, &ct).is_some());
         let hash = bytes.len() - 64;
         bytes[hash] ^= 1;
-        let dk = <AwsLc as Backend<V>>::decode(&bytes);
-        assert!(<AwsLc as Backend<V>>::decapsulate(dk, &ct).is_none());
+        let dk = V::Backend::decode(&bytes);
+        assert!(V::Backend::decapsulate(dk, &ct).is_none());
     }
-
-    commonware_macros::stability_scope!(WIP, cfg(any(
-        target_arch = "x86_64",
-        target_arch = "aarch64"
-    )) {
-        use crate::native::Native;
-
-        /// Checks that aws-lc and the implementation of this crate agree on every output: keys,
-        /// ciphertexts, and the secrets of a ciphertext, of the ciphertext with one bit flipped,
-        /// and of random bytes in place of a ciphertext. Both must also apply the modulus check
-        /// at the same coefficient: they reject an encapsulation key with one coefficient equal
-        /// to `q` and accept it with `q - 1` there.
-        #[rstest]
-        #[case::ml_kem_512(MlKem512)]
-        #[case::ml_kem_768(MlKem768)]
-        #[case::ml_kem_1024(MlKem1024)]
-        fn backends_agree<V: Variant>(#[case] _kem: V)
-        where
-            AwsLc: Backend<V>,
-            Native: Backend<V>,
-        {
-            let mut rng = test_rng();
-            for _ in 0..64 {
-                let mut key_seed = [0u8; KEY_SEED_LENGTH];
-                rng.fill_bytes(&mut key_seed);
-                let mut m = [0u8; ENCAPSULATION_SEED_LENGTH];
-                rng.fill_bytes(&mut m);
-
-                // Key generation.
-                let mut ek = vec![0u8; EncapsulationKey::<V>::SIZE];
-                let dk = <AwsLc as Backend<V>>::generate(&key_seed, &mut ek);
-                let dk = <AwsLc as Backend<V>>::encode(&dk);
-                let mut native_ek = vec![0u8; ek.len()];
-                let native_dk = <Native as Backend<V>>::generate(&key_seed, &mut native_ek);
-                assert_eq!(native_ek, ek);
-                assert_eq!(<Native as Backend<V>>::encode(&native_dk), dk);
-
-                // Encapsulation.
-                let mut ct = vec![0u8; Ciphertext::<V>::SIZE];
-                let sent = exposed(<AwsLc as Backend<V>>::encapsulate(&ek, &m, &mut ct).unwrap());
-                let mut native_ct = vec![0u8; ct.len()];
-                let native = <Native as Backend<V>>::encapsulate(&ek, &m, &mut native_ct);
-                assert_eq!(native_ct, ct);
-                assert_eq!(exposed(native.unwrap()), sent);
-
-                // Decapsulation of the ciphertext, of the ciphertext with one bit flipped, and of
-                // random bytes.
-                let mut flipped = ct.clone();
-                let bit = rng.next_u64() as usize % (8 * ct.len());
-                flipped[bit / 8] ^= 1 << (bit % 8);
-                let mut random = vec![0u8; ct.len()];
-                rng.fill_bytes(&mut random);
-                for (ct, valid) in [(&ct, true), (&flipped, false), (&random, false)] {
-                    let key = <AwsLc as Backend<V>>::decode(&dk);
-                    let received = exposed(<AwsLc as Backend<V>>::decapsulate(key, ct).unwrap());
-                    let key = <Native as Backend<V>>::decode(&dk);
-                    let native = <Native as Backend<V>>::decapsulate(key, ct).unwrap();
-                    assert_eq!(exposed(native), received);
-                    assert_eq!(received == sent, valid);
-                }
-
-                // The modulus check. Coefficient `i` takes the 12 bits from bit `12 * i` on.
-                let coefficient = rng.next_u64() as usize % ((ek.len() - 32) * 8 / 12);
-                for (value, accepted) in [(3329u16, false), (3328, true)] {
-                    let mut ek = ek.clone();
-                    for bit in 0..12 {
-                        let position = 12 * coefficient + bit;
-                        ek[position / 8] &= !(1 << (position % 8));
-                        ek[position / 8] |= ((value >> bit) as u8 & 1) << (position % 8);
-                    }
-                    let outcome = <AwsLc as Backend<V>>::encapsulate(&ek, &m, &mut ct);
-                    let native = <Native as Backend<V>>::encapsulate(&ek, &m, &mut native_ct);
-                    assert_eq!(outcome.is_some(), accepted);
-                    assert_eq!(native.map(exposed), outcome.map(exposed));
-                    if accepted {
-                        assert_eq!(native_ct, ct);
-                    }
-                }
-            }
-        }
-    });
 }

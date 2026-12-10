@@ -60,7 +60,7 @@
 //! plan of `kem` has no reference for a whole exchange. It checks that the receiver gets the
 //! secret of the sender and that a modified ciphertext gives the secret of a rejection, and the
 //! tests of the crate compare whole keys, ciphertexts, and secrets with the ACVP vectors of NIST
-//! and with aws-lc.
+//! and with known answers that every implementation of the crate must give.
 //!
 //! The tests of a module run its plans from a fixed seed, and the fuzz target of the crate runs
 //! them on the inputs of the fuzzer.
@@ -70,7 +70,7 @@
 //! [encode::compress] and of [encode::decompress]. Another test flips each bit of one ciphertext
 //! of each parameter set in turn and checks that decapsulation rejects it.
 use crate::{
-    MlKem512, MlKem768, MlKem1024,
+    MlKem512Simd, MlKem768Simd, MlKem1024Simd,
     scheme::{ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH, private::Backend},
 };
 #[cfg(all(test, not(feature = "std")))]
@@ -211,6 +211,6 @@ macro_rules! impl_backend {
     };
 }
 
-impl_backend!(MlKem512, 2);
-impl_backend!(MlKem768, 3);
-impl_backend!(MlKem1024, 4);
+impl_backend!(MlKem512Simd, 2);
+impl_backend!(MlKem768Simd, 3);
+impl_backend!(MlKem1024Simd, 4);
