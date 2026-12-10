@@ -218,10 +218,7 @@ impl<N: Array, G: Write> Write for Payload<N, G> {
     }
 }
 
-impl<N: Array, G: Read> Read for Payload<N, G>
-where
-    G::Cfg: Clone,
-{
+impl<N: Array, G: Read> Read for Payload<N, G> {
     type Cfg = PayloadConfig<G::Cfg>;
 
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
@@ -976,15 +973,7 @@ impl<U: Upgrader> InfoVerifier<U> {
         // for duplicates (no need to create an additional set to check this)
         for info in infos {
             self.check(clock, &info.public_key, info.timestamp)?;
-            let message = (info.ingress.clone(), info.timestamp).encode();
-            if !self.handshake.verify_keyed(
-                &info.public_key,
-                &self.ip_namespace,
-                &message,
-                info.signature.0.as_ref(),
-            ) {
-                return Err(Error::InvalidSignature);
-            }
+            self.verify_keyed_info(info)?;
         }
         Ok(())
     }
@@ -1011,15 +1000,7 @@ impl<U: Upgrader> InfoVerifier<U> {
 
         for info in &peers.keyed {
             self.check(clock, &info.public_key, info.timestamp)?;
-            let message = (info.ingress.clone(), info.timestamp).encode();
-            if !self.handshake.verify_keyed(
-                &info.public_key,
-                &self.ip_namespace,
-                &message,
-                info.signature.0.as_ref(),
-            ) {
-                return Err(Error::InvalidSignature);
-            }
+            self.verify_keyed_info(info)?;
         }
 
         let mut verified = Vec::new();
@@ -1058,6 +1039,11 @@ impl<U: Upgrader> InfoVerifier<U> {
         if self.handshake.scheme(suite).is_some() {
             return Err(Error::InvalidSignature);
         }
+        self.verify_keyed_info(info)
+    }
+
+    /// Verify a legacy [Info] signature under the key its name is.
+    fn verify_keyed_info(&self, info: &Info<U::Name>) -> Result<(), Error> {
         let message = (info.ingress.clone(), info.timestamp).encode();
         if !self.handshake.verify_keyed(
             &info.public_key,
@@ -1429,12 +1415,12 @@ mod tests {
             keyed: Vec::new(),
             named: Vec::new(),
         });
-        assert_eq!(empty.encode().as_ref(), [NAMED_PEERS_PREFIX, 0, 0]);
+        assert_eq!(empty.encode().as_ref(), [4, 0, 0]);
 
         // Signature longer than max_signature_size is rejected on decode.
         let info = signed_named_peer_info(&mut rng, 5);
         let greeting = Payload::<PublicKey, Signature>::NamedGreeting(info.clone()).encode();
-        assert_eq!(greeting[0], NAMED_GREETING_PREFIX);
+        assert_eq!(greeting[0], 5);
         let tight = PayloadConfig {
             max_bit_vec: 8,
             max_peers: 4,

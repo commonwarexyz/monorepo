@@ -55,7 +55,7 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{Handle, Spawner, Supervisor as _, buffer::paged::CacheRef, tokio};
 use commonware_storage::{archive::prunable, translator::TwoCap};
 use commonware_stream::{
-    cups::{self, Cups},
+    cups::Cups,
     sake::{self, Sake},
 };
 use commonware_utils::{NZDuration, NZUsize, sequence::Unit};
@@ -100,11 +100,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
     let bootstrappers = network.bootstrappers(&local);
     let max_peers_per_set = authenticated::peer_set_limit(&network.participants, &local);
 
-    let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
-        sake::X25519,
-        sake::Version::V1,
-        cups::Version::V1,
-    );
+    let suite = NetworkConfig::suite();
     let p2p_config = discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(
             Sake::new(
@@ -602,11 +598,7 @@ mod tests {
 
             // The probe carries the persisted floor.
             let address = SocketAddr::from(([127, 0, 0, 1], 3000));
-            let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
-                sake::X25519,
-                sake::Version::V1,
-                cups::Version::V1,
-            );
+            let suite = NetworkConfig::suite();
             let p2p_config = discovery::Config::local(
                 Cups::<_, ChaCha20Poly1305>::new(
                     Sake::new(

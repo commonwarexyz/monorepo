@@ -102,7 +102,7 @@ where
         supervisor: &mut SupervisorMailbox<E, U>,
     ) {
         // Extract metadata from the reservation
-        let Metadata::Dialer(peer, ingress) = reservation.metadata().clone() else {
+        let Metadata::Dialer(peer, ingress, _) = reservation.metadata().clone() else {
             unreachable!("unexpected reservation metadata");
         };
 
@@ -295,7 +295,7 @@ mod tests {
             );
             let ingress = Ingress::from(address);
             let reservation = Reservation::new(
-                Metadata::Dialer(peer.clone(), ingress),
+                Metadata::Dialer(peer.clone(), ingress, None),
                 0,
                 Releaser::new(releaser),
             );
@@ -420,7 +420,7 @@ mod tests {
                                 sake::Version::V1,
                                 cups::Version::V1,
                             );
-                            let metadata = Metadata::Dialer(public_key, ingress);
+                            let metadata = Metadata::Dialer(public_key, ingress, None);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let _ = reservation.send(Some((res, suite)));
                         }
@@ -595,7 +595,7 @@ mod tests {
                                 sake::Version::V1,
                                 cups::Version::V1,
                             );
-                            let metadata = Metadata::Dialer(public_key, ingress);
+                            let metadata = Metadata::Dialer(public_key, ingress, None);
                             let res = tracker::Reservation::new(metadata, 0, releaser.clone());
                             let _ = reservation.send(Some((res, suite)));
                         }

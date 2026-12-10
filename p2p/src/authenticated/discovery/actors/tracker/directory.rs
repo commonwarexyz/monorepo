@@ -176,10 +176,10 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
 
         // If the reservation was taken by the dialer, record the failure. A connection that a
         // connected replacement took over from did not fail.
-        if let Metadata::Dialer(_, ingress) = &metadata
+        if let Metadata::Dialer(_, ingress, timestamp) = &metadata
             && !replaced
         {
-            record.dial_failure(ingress);
+            record.dial_failure(ingress, *timestamp);
         }
 
         // We may have to update the primary sets.
@@ -510,8 +510,12 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
             return None;
         }
         let ingress = record.ingress()?.clone();
+        let timestamp = record.discovered().map(Signed::timestamp);
         let suite = record.suite()?.clone();
-        let reservation = self.reserve(Metadata::Dialer(peer.clone(), ingress), suite.clone())?;
+        let reservation = self.reserve(
+            Metadata::Dialer(peer.clone(), ingress, timestamp),
+            suite.clone(),
+        )?;
         Some((reservation, suite))
     }
 
@@ -2044,7 +2048,7 @@ mod tests {
 
             // Release the reservation to simulate the connection being killed
             directory.release(
-                Metadata::Dialer(peer_pk.clone(), Ingress::Socket(test_socket())),
+                Metadata::Dialer(peer_pk.clone(), Ingress::Socket(test_socket()), None),
                 reservation.as_ref().unwrap().0.id(),
             );
 
@@ -2208,7 +2212,7 @@ mod tests {
             // Block peer 1 and release their connection
             directory.block(&peer_pk_1);
             directory.release(
-                Metadata::Dialer(peer_pk_1.clone(), Ingress::Socket(test_socket())),
+                Metadata::Dialer(peer_pk_1.clone(), Ingress::Socket(test_socket()), None),
                 reservation_1.as_ref().unwrap().0.id(),
             );
 
@@ -2266,7 +2270,7 @@ mod tests {
             let id = reservation.0.id();
             drop(reservation);
             directory.release(
-                Metadata::Dialer(peer_pk.clone(), Ingress::Socket(test_socket())),
+                Metadata::Dialer(peer_pk.clone(), Ingress::Socket(test_socket()), None),
                 id,
             );
 
@@ -2385,7 +2389,7 @@ mod tests {
             let id = reservation.0.id();
             drop(reservation);
             directory.release(
-                Metadata::Dialer(peer_pk.clone(), Ingress::Socket(test_socket())),
+                Metadata::Dialer(peer_pk.clone(), Ingress::Socket(test_socket()), None),
                 id,
             );
 
@@ -3110,6 +3114,45 @@ mod tests {
         });
     }
 
+    /// Checks that releasing a failed dial started under an older attestation does not count
+    /// against a newer attestation with the same ingress.
+    #[test]
+    fn test_late_dial_failure_ignored_after_newer_record_same_ingress() {
+        deterministic::Runner::default().start(|context| async move {
+            let signer = PrivateKey::from_seed(0);
+            let local = signer.public_key();
+            let peer_signer = PrivateKey::from_seed(1);
+            let peer = peer_signer.public_key();
+            let myself = Myself::keyed(signer, NAMESPACE, test_socket(), 0);
+            let mut directory = suited_directory(context.child("suited"), myself, 2);
+            directory.track(0, suited_set(&[&local, &peer], 1)).unwrap();
+
+            // Reserve a dial against the first attestation (dial_fail_limit = 1).
+            directory.update_keyed(vec![create_info(&peer_signer, test_socket(), 10)]);
+            let (reservation, _) = directory.dial(&peer).expect("peer must reserve");
+            let metadata = reservation.metadata().clone();
+            let id = reservation.id();
+            drop(reservation);
+
+            // A newer attestation for the same ingress arrives before the old dial fails.
+            directory.update_keyed(vec![create_info(&peer_signer, test_socket(), 20)]);
+            assert!(directory.release(metadata, id));
+            assert!(
+                knows(&directory, 0, &peer),
+                "late failure of older attestation must not mark newer record stale"
+            );
+
+            // A failure of a dial against the newer attestation still counts.
+            context.sleep(Duration::from_secs(1)).await;
+            let (reservation, _) = directory.dial(&peer).expect("peer must reserve");
+            let metadata = reservation.metadata().clone();
+            let id = reservation.id();
+            drop(reservation);
+            assert!(directory.release(metadata, id));
+            assert!(!knows(&directory, 0, &peer));
+        });
+    }
+
     /// Keys whose every suite is named with the one scheme byte 7.
     struct SharedScheme;
 
@@ -3308,7 +3351,7 @@ mod tests {
             assert_eq!(ingress(&directory), Some(Ingress::Socket(latest)));
             let (reservation, suite) = directory.dial(&peer).expect("peer must reserve");
             assert_eq!(suite, 2);
-            let Metadata::Dialer(_, ingress) = reservation.metadata() else {
+            let Metadata::Dialer(_, ingress, _) = reservation.metadata() else {
                 panic!("dial must reserve as the dialer");
             };
             assert_eq!(ingress, &Ingress::Socket(latest));

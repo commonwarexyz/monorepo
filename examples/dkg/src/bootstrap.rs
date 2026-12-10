@@ -25,7 +25,7 @@ use commonware_p2p::{
 };
 use commonware_runtime::{Handle, Strategizer, Supervisor as _, buffer::paged::CacheRef, tokio};
 use commonware_stream::{
-    cups::{self, Cups},
+    cups::Cups,
     sake::{self, Sake},
 };
 use commonware_utils::{NZDuration, NZU32, NZUsize, sequence::Unit};
@@ -65,10 +65,7 @@ pub async fn run(context: tokio::Context, args: Bootstrap) {
         NZU32!(u32::try_from(committee.len()).expect("committee size must fit in u32"));
     let payload = bootstrap::max_payload_size::<MinSig, Unit>(committee_size, MAX_SUPPORTED_MODE);
 
-    let suite = commonware_stream::SakeCupsSuite::keyed::<
-        commonware_cryptography::ed25519::PublicKey,
-        _,
-    >(sake::X25519, sake::Version::V1, cups::Version::V1);
+    let suite = NetworkConfig::suite();
     let p2p_config = discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(
             Sake::new(

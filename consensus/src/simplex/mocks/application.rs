@@ -177,7 +177,7 @@ pub enum Certifier<D: Digest> {
 pub struct Config<H: Hasher, N: Array> {
     pub relay: Arc<Relay<H::Digest, N>>,
 
-    /// The public key of the participant.
+    /// The name of the participant.
     ///
     /// It is common to use multiple instances of an application in a single simulation, this
     /// helps to identify the source of both progress and errors.

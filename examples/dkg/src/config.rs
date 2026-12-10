@@ -73,6 +73,15 @@ impl NetworkConfig {
         Ok(())
     }
 
+    /// Handshake suite shared by bootstrappers and tracked peer sets.
+    pub fn suite() -> commonware_stream::SakeCupsSuite {
+        commonware_stream::SakeCupsSuite::keyed::<PublicKey, _>(
+            commonware_stream::sake::X25519,
+            commonware_stream::sake::Version::V1,
+            commonware_stream::cups::Version::V1,
+        )
+    }
+
     /// Dial addresses and suites for every peer except `local`.
     pub fn bootstrappers(
         &self,
@@ -83,11 +92,7 @@ impl NetworkConfig {
             commonware_stream::SakeCupsSuite,
         >,
     > {
-        let suite = commonware_stream::SakeCupsSuite::keyed::<PublicKey, _>(
-            commonware_stream::sake::X25519,
-            commonware_stream::sake::Version::V1,
-            commonware_stream::cups::Version::V1,
-        );
+        let suite = Self::suite();
         self.peers
             .iter()
             .filter(|peer| &peer.public_key != local)

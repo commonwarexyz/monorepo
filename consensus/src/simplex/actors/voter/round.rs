@@ -629,7 +629,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
 
     /// Adds a proposal recovered from a certificate (notarization or finalization).
     ///
-    /// Returns the leader's public key if equivocation is detected (conflicting proposals).
+    /// Returns the leader's name if equivocation is detected (conflicting proposals).
     pub fn add_recovered_proposal(&mut self, proposal: &Proposal<D>) -> Option<S::Name> {
         match self.proposal.update_certificate(proposal) {
             ProposalChange::New => {
@@ -656,7 +656,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Adds a verified notarization certificate to the round.
     ///
     /// Returns `(true, equivocator)` if newly added, `(false, None)` if already existed.
-    /// Returns the leader's public key if equivocation is detected.
+    /// Returns the leader's name if equivocation is detected.
     pub fn add_notarization(
         &mut self,
         notarization: Notarization<S, D>,
@@ -690,7 +690,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Adds a verified finalization certificate to the round.
     ///
     /// Returns `(true, equivocator)` if newly added, `(false, None)` if already existed.
-    /// Returns the leader's public key if equivocation is detected.
+    /// Returns the leader's name if equivocation is detected.
     pub fn add_finalization(
         &mut self,
         finalization: Finalization<S, D>,

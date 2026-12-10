@@ -43,9 +43,8 @@ pub struct Generic<P: Array, K: Signer, N: Namespace> {
 impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     /// Creates a new scheme instance with the provided key material.
     ///
-    /// Participants have both an identity key and a signing key. The identity key
-    /// is used for participant set ordering and indexing, while the signing key is used for
-    /// signing and verification.
+    /// Each participant has a name and a signing key. The name is used for participant set
+    /// ordering and indexing, while the signing key is used for signing and verification.
     ///
     /// Returns `None` if the provided private key does not match any signing key
     /// in the participant set.
@@ -70,9 +69,8 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
 
     /// Builds a verifier that can authenticate signatures and certificates.
     ///
-    /// Participants have both an identity key and a signing key. The identity key
-    /// is used for participant set ordering and indexing, while the signing key is used for
-    /// verification.
+    /// Each participant has a name and a signing key. The name is used for participant set
+    /// ordering and indexing, while the signing key is used for verification.
     pub fn verifier(namespace: &[u8], participants: BiMap<P, K::PublicKey>) -> Self {
         Self {
             participants,
@@ -81,7 +79,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         }
     }
 
-    /// Returns the ordered set of identity keys.
+    /// Returns the ordered set of participant names.
     pub const fn participants(&self) -> &Set<P> {
         self.participants.keys()
     }

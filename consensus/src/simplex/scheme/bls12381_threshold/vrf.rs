@@ -144,11 +144,12 @@ impl<N: Array, V: Variant> Scheme<N, V> {
     /// signatures produced by committee members.
     ///
     /// * `namespace`: base namespace for domain separation
-    /// * `participants`: ordered set of participant identity keys
+    /// * `participants`: ordered set of participant names
     /// * `polynomial`: public polynomial for threshold verification
     /// * `share`: local threshold share for signing
     ///
-    /// Returns `None` if the share's public key does not match any participant.
+    /// Returns `None` if the share's public key does not match the polynomial evaluated at its
+    /// index.
     ///
     /// # Panics
     ///

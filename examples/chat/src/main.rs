@@ -148,6 +148,11 @@ fn main() {
         .expect("public keys are unique");
 
     // Configure bootstrappers (if provided)
+    let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        sake::X25519,
+        sake::Version::V1,
+        cups::Version::V1,
+    );
     let bootstrappers = matches.get_many::<String>("bootstrappers");
     let mut bootstrapper_identities = Vec::new();
     if let Some(bootstrappers) = bootstrappers {
@@ -159,15 +164,7 @@ fn main() {
             let verifier = ed25519::PrivateKey::from_seed(bootstrapper_key).public_key();
             let bootstrapper_address =
                 SocketAddr::from_str(parts[1]).expect("Bootstrapper address not well-formed");
-            bootstrapper_identities.push((
-                verifier,
-                bootstrapper_address.into(),
-                commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
-                    sake::X25519,
-                    sake::Version::V1,
-                    cups::Version::V1,
-                ),
-            ));
+            bootstrapper_identities.push((verifier, bootstrapper_address.into(), suite.clone()));
         }
     }
 
@@ -176,11 +173,6 @@ fn main() {
     // Chat lines are short, so this payload limit only has to cover them. The network sizes its
     // frames for the larger of this limit and the peer discovery message bound.
     const MAX_MESSAGE_SIZE: u32 = 16 * 1024; // 16 KB
-    let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
-        sake::X25519,
-        sake::Version::V1,
-        cups::Version::V1,
-    );
     let max_peers_per_set = authenticated::peer_set_limit(&recipients, &signer.public_key());
     let p2p_cfg = discovery::Config::local(
         Cups::<_, ChaCha20Poly1305>::new(

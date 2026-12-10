@@ -138,6 +138,11 @@ fn main() {
     let max_peers_per_set = authenticated::peer_set_limit(&validators, &signer.public_key());
 
     // Configure bootstrappers (if provided)
+    let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        sake::X25519,
+        sake::Version::V1,
+        cups::Version::V1,
+    );
     let bootstrappers = matches.get_many::<String>("bootstrappers");
     let mut bootstrapper_identities = Vec::new();
     if let Some(bootstrappers) = bootstrappers {
@@ -149,15 +154,7 @@ fn main() {
             let verifier = ed25519::PrivateKey::from_seed(bootstrapper_key).public_key();
             let bootstrapper_address =
                 SocketAddr::from_str(parts[1]).expect("Bootstrapper address not well-formed");
-            bootstrapper_identities.push((
-                verifier,
-                bootstrapper_address.into(),
-                commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
-                    sake::X25519,
-                    sake::Version::V1,
-                    cups::Version::V1,
-                ),
-            ));
+            bootstrapper_identities.push((verifier, bootstrapper_address.into(), suite.clone()));
         }
     }
 
@@ -171,11 +168,6 @@ fn main() {
     let executor = tokio::Runner::new(runtime_cfg);
 
     // Configure the network, sized for consensus messages
-    let suite = commonware_stream::SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
-        sake::X25519,
-        sake::Version::V1,
-        cups::Version::V1,
-    );
     let participants = u32::try_from(validators.len()).expect("validator count must fit in u32");
     let payload = simplex::max_payload_size::<application::Scheme, sha256::Digest>(participants);
     let p2p_cfg = discovery::Config::local(

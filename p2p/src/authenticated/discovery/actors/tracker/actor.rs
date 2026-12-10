@@ -1387,6 +1387,7 @@ mod tests {
                     crate::authenticated::discovery::actors::tracker::Metadata::Dialer(
                         pk,
                         addr,
+                        _,
                     ) => {
                         assert_eq!(pk, &boot_pk);
                         assert_eq!(*addr, Ingress::Socket(boot_addr));

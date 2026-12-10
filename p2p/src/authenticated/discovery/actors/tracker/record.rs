@@ -392,12 +392,13 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
         self.sessions.invalidate(|_| false);
     }
 
-    /// Indicate that there was a dial failure for this peer using the given `ingress`, which is
-    /// checked against the existing record to ensure that we correctly attribute the failure.
-    pub fn dial_failure(&mut self, ingress: &Ingress) {
+    /// Indicate that there was a dial failure for this peer using the given `ingress` and record
+    /// `timestamp`, both checked against the dialed record so a late failure never counts against
+    /// a newer attestation.
+    pub fn dial_failure(&mut self, ingress: &Ingress, timestamp: Option<u64>) {
         let dialed = self
             .discovered()
-            .is_some_and(|info| info.ingress() == ingress);
+            .is_some_and(|info| info.ingress() == ingress && Some(info.timestamp()) == timestamp);
         if let Address::Discovered(_, fails) = &mut self.address
             && dialed
         {
@@ -826,8 +827,8 @@ mod tests {
         let dialed = create_peer_info::<PrivateKey>(1, test_socket(), 100);
         let ingress = dialed.ingress().clone();
         assert!(record.update(2, dialed));
-        record.dial_failure(&ingress);
-        record.dial_failure(&ingress);
+        record.dial_failure(&ingress, Some(100));
+        record.dial_failure(&ingress, Some(100));
         assert!(record.want(&2, 2));
 
         // A newer record under the older suite is not dialed, so the count stands.
@@ -875,8 +876,8 @@ mod tests {
 
         // The peer is dialed at the record of the latest suite until that fails twice.
         assert_eq!(record.ingress(), Some(second.ingress()));
-        record.dial_failure(second.ingress());
-        record.dial_failure(second.ingress());
+        record.dial_failure(second.ingress(), Some(100));
+        record.dial_failure(second.ingress(), Some(100));
         assert!(matches!(&record.address, Address::Discovered(_, 2)));
 
         // A set that registers the other suite makes the other record dialed, and the count
@@ -886,7 +887,7 @@ mod tests {
         assert!(matches!(&record.address, Address::Discovered(_, 0)));
 
         // Evicting that set dials the first record again, and the count starts again.
-        record.dial_failure(first.ingress());
+        record.dial_failure(first.ingress(), Some(100));
         assert!(matches!(&record.address, Address::Discovered(_, 1)));
         record.unregister(2);
         assert_eq!(record.ingress(), Some(second.ingress()));
@@ -1161,7 +1162,7 @@ mod tests {
         let mut record = tracked();
 
         // Cannot fail dial before discovered
-        record.dial_failure(&ingress);
+        record.dial_failure(&ingress, Some(1000));
         assert!(matches!(record.address, Address::Unknown));
 
         // Discover
@@ -1169,19 +1170,27 @@ mod tests {
         assert!(matches!(&record.address, Address::Discovered(_, 0)));
 
         // Fail dial 1
-        record.dial_failure(&ingress);
+        record.dial_failure(&ingress, Some(1000));
         assert!(matches!(&record.address, Address::Discovered(_, 1)));
 
         // Fail dial 2
-        record.dial_failure(&ingress);
+        record.dial_failure(&ingress, Some(1000));
         assert!(matches!(&record.address, Address::Discovered(_, 2)));
 
         // Fail dial for wrong ingress
         let wrong_ingress = Ingress::Socket(test_socket2());
-        record.dial_failure(&wrong_ingress);
+        record.dial_failure(&wrong_ingress, Some(1000));
         assert!(
             matches!(&record.address, Address::Discovered(_, 2)),
             "Failure count should not change for wrong ingress"
+        );
+
+        // Fail dial for stale timestamp on the same ingress
+        record.dial_failure(&ingress, Some(999));
+        record.dial_failure(&ingress, None);
+        assert!(
+            matches!(&record.address, Address::Discovered(_, 2)),
+            "Failure count should not change for stale timestamp"
         );
 
         // Success resets failures
@@ -1192,7 +1201,7 @@ mod tests {
         );
 
         // Fail dial again
-        record.dial_failure(&ingress);
+        record.dial_failure(&ingress, Some(1000));
         assert!(matches!(&record.address, Address::Discovered(_, 1)));
     }
 
@@ -1219,12 +1228,12 @@ mod tests {
                 !record_disc.want(&(), min_fails),
                 "Should not want when fails=0 < min_fails"
             );
-            record_disc.dial_failure(&ingress); // fails = 1
+            record_disc.dial_failure(&ingress, Some(100)); // fails = 1
             assert!(
                 !record_disc.want(&(), min_fails),
                 "Should not want when fails=1 < min_fails"
             );
-            record_disc.dial_failure(&ingress); // fails = 2
+            record_disc.dial_failure(&ingress, Some(100)); // fails = 2
             assert!(
                 record_disc.want(&(), min_fails),
                 "Should want when fails=2 >= min_fails"
@@ -1254,9 +1263,9 @@ mod tests {
                 !record_disc.want(&(), min_fails),
                 "Should not want when Inert and fails=0"
             );
-            record_disc.dial_failure(&ingress); // fails = 1
+            record_disc.dial_failure(&ingress, Some(100)); // fails = 1
             assert!(!record_disc.want(&(), min_fails));
-            record_disc.dial_failure(&ingress); // fails = 2
+            record_disc.dial_failure(&ingress, Some(100)); // fails = 2
             assert!(record_disc.want(&(), min_fails));
         });
     }
