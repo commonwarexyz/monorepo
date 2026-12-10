@@ -2188,6 +2188,27 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_kernel_errors_keep_their_code() {
+        let (storage, directory) = storage_for_reopen_test("kernel_errors", Layout::ALL);
+        let open = |file, name: &[u8]| {
+            Blob::new(
+                file,
+                0,
+                storage.hold.clone(),
+                storage.pending.admit("partition", name, false).unwrap().0,
+            )
+        };
+        let path = directory.join("file");
+        crate::storage::shared::check_kernel_errors(&path, open, |blob| {
+            blob.shared.tracker.failure()
+        })
+        .await;
+        drop(storage);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[tokio::test]
     async fn test_invalid_write_range_leaves_open_clean() {
         // Validate physical extents with both header layouts before any mutation is recorded.
