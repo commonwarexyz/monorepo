@@ -286,7 +286,9 @@ impl<S: Simd> Operation<S> for Permute<'_> {
         S: X86V4C,
     {
         const { assert!(S::U64_LANES == STATES) };
-        self.vector(simd, 0);
+        if self.active != 0 {
+            self.vector(simd, 0);
+        }
     }
 }
 

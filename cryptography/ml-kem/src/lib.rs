@@ -121,7 +121,15 @@ commonware_macros::stability_scope!(ALPHA, cfg(any(
     };
 });
 
-commonware_macros::stability_scope!(ALPHA, cfg(all(test, feature = "arbitrary")) {
+commonware_macros::stability_scope!(ALPHA, cfg(all(
+    test,
+    feature = "arbitrary",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(commonware_stability_WIP, not(commonware_stability_ALPHA))
+    )
+)) {
     mod conformance {
         use super::*;
         use commonware_codec::conformance::CodecConformance;
