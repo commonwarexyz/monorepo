@@ -535,7 +535,10 @@ pub mod fuzz {
     //! operation.
 
     use super::*;
-    use crate::native::{backends, poly::fuzz::poly};
+    use crate::native::{
+        backends,
+        poly::fuzz::{poly, polys},
+    };
     use arbitrary::{Arbitrary, Unstructured};
     use commonware_simd::Operation;
 
@@ -707,13 +710,8 @@ pub mod fuzz {
                 }
                 Self::Dot => {
                     let terms = u.int_in_range(0..=MAX_TERMS)?;
-                    let a = (0..terms)
-                        .map(|_| poly(u, Q))
-                        .collect::<arbitrary::Result<Vec<_>>>()?;
-                    let b = (0..terms)
-                        .map(|_| poly(u, Q))
-                        .collect::<arbitrary::Result<Vec<_>>>()?;
                     let scaled = u.arbitrary()?;
+                    let (a, b) = (polys(u, terms, Q)?, polys(u, terms, Q)?);
                     let output = backends::run!(&Dot(a.clone(), b.clone(), scaled));
                     let unscale = if scaled {
                         1

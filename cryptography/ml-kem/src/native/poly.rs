@@ -100,79 +100,82 @@ pub mod fuzz {
     use arbitrary::{Arbitrary, Unstructured};
     use commonware_simd::Operation;
 
-    /// Draws a polynomial whose coefficients are below `bound`. One draw in four puts the largest
-    /// value allowed at every position, and another one in four puts zero there.
+    /// Draws a polynomial with every coefficient below `bound`.
+    ///
+    /// The draws favor zero and `bound - 1`, which give the largest sums and differences. Each
+    /// coefficient is one of the two or uniform, or the two alternate in runs whose length is a
+    /// power of two. A run of 2 to 128 coefficients lines up with the halves that a level of a
+    /// transform adds and subtracts.
     pub fn poly(u: &mut Unstructured<'_>, bound: u16) -> arbitrary::Result<Poly> {
+        let largest = bound - 1;
         let mut poly = Poly::ZERO;
-        match u.int_in_range(0..=3)? {
-            0 => poly.0.fill(bound - 1),
-            1 => {}
-            _ => {
-                for coefficient in &mut poly.0 {
-                    *coefficient = u.int_in_range(0..=bound - 1)?;
-                }
+        if u.ratio(1, 4)? {
+            let len = 1usize << u.int_in_range(0..=8)?;
+            let (even, odd) = if u.arbitrary()? {
+                (largest, 0)
+            } else {
+                (0, largest)
+            };
+            for (index, coefficient) in poly.0.iter_mut().enumerate() {
+                *coefficient = if (index / len).is_multiple_of(2) {
+                    even
+                } else {
+                    odd
+                };
+            }
+        } else {
+            for coefficient in &mut poly.0 {
+                *coefficient = match u.int_in_range(0..=3u8)? {
+                    0 => 0,
+                    1 => largest,
+                    _ => u.int_in_range(0..=largest)?,
+                };
             }
         }
         Ok(poly)
     }
 
-    /// Runs [add] on two polynomials.
-    struct Add(Poly, Poly);
-
-    impl<S: Simd> Operation<S> for &Add {
-        type Output = Poly;
-
-        fn portable(self, simd: S) -> Poly {
-            let mut sum = self.0.clone();
-            add(
-                simd,
-                core::slice::from_mut(&mut sum),
-                core::slice::from_ref(&self.1),
-            );
-            sum
-        }
+    /// Draws `len` polynomials with [poly].
+    pub fn polys(u: &mut Unstructured<'_>, len: usize, bound: u16) -> arbitrary::Result<Vec<Poly>> {
+        (0..len).map(|_| poly(u, bound)).collect()
     }
 
-    /// Runs [sub_from] on two polynomials.
-    struct SubFrom(Poly, Poly);
+    /// Runs [add] and [sub_from] on two vectors of polynomials.
+    struct Arithmetic(Vec<Poly>, Vec<Poly>);
 
-    impl<S: Simd> Operation<S> for &SubFrom {
-        type Output = Poly;
+    impl<S: Simd> Operation<S> for &Arithmetic {
+        type Output = (Vec<Poly>, Vec<Poly>);
 
-        fn portable(self, simd: S) -> Poly {
+        fn portable(self, simd: S) -> Self::Output {
+            let mut sum = self.0.clone();
+            add(simd, &mut sum, &self.1);
             let mut difference = self.1.clone();
-            sub_from(
-                simd,
-                core::slice::from_ref(&self.0),
-                core::slice::from_mut(&mut difference),
-            );
-            difference
+            sub_from(simd, &self.0, &mut difference);
+            (sum, difference)
         }
     }
 
     /// A check of polynomial arithmetic on every backend.
     #[derive(Debug, Arbitrary)]
     pub enum Plan {
-        /// Check [add] against sums reduced one at a time.
-        Add,
-        /// Check [sub_from] against differences reduced one at a time.
-        SubFrom,
+        /// Check [add] and [sub_from] against one coefficient at a time.
+        Arithmetic,
     }
 
     impl Plan {
         /// Runs the check on inputs drawn from `u`.
         pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
-            let (a, b) = (poly(u, Q)?, poly(u, Q)?);
             match self {
-                Self::Add => {
-                    let sum = backends::run!(&Add(a.clone(), b.clone()));
-                    let expected: [u16; N] = core::array::from_fn(|i| (a.0[i] + b.0[i]) % Q);
-                    assert_eq!(sum.0, expected);
-                }
-                Self::SubFrom => {
-                    let difference = backends::run!(&SubFrom(a.clone(), b.clone()));
-                    let expected: [u16; N] = core::array::from_fn(|i| (a.0[i] + Q - b.0[i]) % Q);
-                    assert_eq!(difference.0, expected);
+                Self::Arithmetic => {
+                    let len = u.int_in_range(0..=2)?;
+                    let (a, b) = (polys(u, len, Q)?, polys(u, len, Q)?);
+                    let (sum, difference) = backends::run!(&Arithmetic(a.clone(), b.clone()));
+                    for (((a, b), sum), difference) in a.iter().zip(&b).zip(&sum).zip(&difference) {
+                        for i in 0..N {
+                            assert_eq!(sum.0[i], (a.0[i] + b.0[i]) % Q);
+                            assert_eq!(difference.0[i], (a.0[i] + Q - b.0[i]) % Q);
+                        }
+                    }
                 }
             }
             Ok(())
@@ -185,19 +188,11 @@ pub mod fuzz {
         use commonware_invariants::minifuzz;
 
         #[test]
-        fn minifuzz_add() {
+        fn minifuzz_arithmetic() {
             minifuzz::Builder::default()
                 .with_seed(0)
                 .with_search_limit(1024)
-                .test(|u| Plan::Add.run(u));
-        }
-
-        #[test]
-        fn minifuzz_sub_from() {
-            minifuzz::Builder::default()
-                .with_seed(0)
-                .with_search_limit(1024)
-                .test(|u| Plan::SubFrom.run(u));
+                .test(|u| Plan::Arithmetic.run(u));
         }
     }
 }
