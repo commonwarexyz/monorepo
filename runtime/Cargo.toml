@@ -58,7 +58,7 @@ features = ["js"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 axum.workspace = true
-commonware-allocator = { workspace = true, features = ["mimalloc"], optional = true }
+commonware-allocator = { workspace = true, optional = true }
 console-subscriber = { workspace = true, features = ["parking_lot"], optional = true }
 criterion = { workspace = true, features = ["async"] }
 opentelemetry-otlp = { workspace = true, features = ["http-proto"] }
@@ -68,6 +68,7 @@ tokio = { workspace = true, features = ["full"] }
 [dev-dependencies]
 clap = { workspace = true, features = ["derive"] }
 commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-bench.workspace = true
 commonware-parallel = { workspace = true, features = ["test-utils"] }
 rstest.workspace = true
 serde_json.workspace = true
@@ -81,11 +82,18 @@ arbitrary = [
 	"dep:arbitrary",
 	"dep:commonware-conformance",
 ]
+# Exports bcmalloc's statistics as runtime metrics when commonware-allocator's
+# bcmalloc is the global allocator. This turns on the allocator's per-heap
+# counters for the whole binary.
+bcmalloc = [
+	"commonware-allocator/bcmalloc-metrics",
+	"dep:commonware-allocator",
+]
 external = [ "pin-project" ]
 loom = [ "dep:loom" ]
 # Exports mimalloc's statistics as runtime metrics when commonware-allocator's
 # mimalloc is the global allocator.
-mimalloc = [ "dep:commonware-allocator" ]
+mimalloc = [ "commonware-allocator/mimalloc", "dep:commonware-allocator" ]
 test-utils = []
 tokio-console = [ "dep:console-subscriber", "tokio/tracing" ]
 

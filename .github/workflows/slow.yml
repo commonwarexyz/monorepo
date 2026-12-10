@@ -59,7 +59,7 @@ jobs:
             test_flags: ""
     steps:
     - name: Checkout repository
-      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
     - name: Run setup
@@ -72,9 +72,9 @@ jobs:
         kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
         kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
     - name: Install just
-      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0
+        tool: just@1.59.0
     - name: Test benchmarks
       run: just partition=${{ matrix.partition || '1/1' }} test-benches ${{ matrix.package }} '${{ matrix.test_flags }}'
 
@@ -86,6 +86,7 @@ jobs:
     strategy:
       matrix:
         include:
+          - fuzz_dir: allocator/fuzz
           - fuzz_dir: broadcast/fuzz
           - fuzz_dir: clearing/fuzz
           - fuzz_dir: codec/fuzz
@@ -141,7 +142,7 @@ jobs:
             partition: "2/2"
     steps:
     - name: Checkout repository
-      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
     - name: Clear disk space
@@ -161,7 +162,7 @@ jobs:
       run: echo "rust_version=$(rustc +"$NIGHTLY_VERSION" --version)" >> "$GITHUB_OUTPUT"
     - name: Cache cargo-fuzz
       id: cargo-fuzz-cache
-      uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ env.CARGO_HOME || '~/.cargo' }}/bin/cargo-fuzz
         key: ${{ runner.os }}-${{ runner.arch }}-${{ env.FUZZ_VERSION }}-cargo-fuzz-${{ steps.rust-version.outputs.rust_version }}
@@ -169,9 +170,9 @@ jobs:
       if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
       run: cargo +"$NIGHTLY_VERSION" install cargo-fuzz --version ${{ env.FUZZ_VERSION }} --locked
     - name: Install just
-      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0
+        tool: just@1.59.0
     - name: Check native SIMD CPU features
       if: ${{ matrix.cpu-features }}
       run: |
@@ -187,7 +188,7 @@ jobs:
         echo "prefix=${{ runner.os }}-fuzz-corpus-${sanitized_fuzz_dir}-${sanitized_partition}" >> "$GITHUB_OUTPUT"
     - name: Restore fuzz corpus
       id: fuzz-corpus-restore
-      uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ matrix.fuzz_dir }}/corpus
         key: ${{ steps.fuzz-corpus-cache-key.outputs.prefix }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -199,7 +200,7 @@ jobs:
       run: just partition=${{ matrix.partition || '1/1' }} fuzz ${{ matrix.fuzz_dir }}
     - name: Save fuzz corpus
       if: success() && github.ref == 'refs/heads/main'
-      uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ matrix.fuzz_dir }}/corpus
         key: ${{ steps.fuzz-corpus-restore.outputs.cache-primary-key }}
@@ -214,7 +215,7 @@ jobs:
         partition: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
     - name: Checkout repository
-      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
     - name: Run setup
@@ -230,12 +231,13 @@ jobs:
     - name: Install miri
       run: cargo miri setup
     - name: Install just & nextest
-      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0,cargo-nextest@0.9.133
+        tool: just@1.59.0,cargo-nextest@0.9.152
     - name: Run miri tests
       run: |
-        just miri -p commonware-runtime -p commonware-utils -p commonware-p2p --partition slice:${{matrix.partition}}/12
+        just miri -p commonware-runtime -p commonware-utils -p commonware-p2p -p commonware-cryptography --partition slice:${{matrix.partition}}/12
+        just -f allocator/justfile bcmalloc-miri --partition slice:${{matrix.partition}}/12
         just miri-lenient -p commonware-parallel --partition slice:${{matrix.partition}}/12
 
   Unsafe-Tests-Gate:
@@ -268,7 +270,7 @@ jobs:
             os: ubuntu-26.04-arm
     steps:
     - name: Checkout repository
-      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
     - name: Run setup
@@ -279,15 +281,15 @@ jobs:
         kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
         kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
     - name: Install just & nextest
-      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0,cargo-nextest@0.9.133
+        tool: just@1.59.0,cargo-nextest@0.9.152
     - name: Check conformance fixtures
       run: just check-conformance-fixtures
     - name: Build and archive conformance tests
       run: cargo nextest archive --features arbitrary --archive-file "$RUNNER_TEMP/conformance.tar.zst"
     - name: Upload conformance tests
-      uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: conformance-${{ matrix.name }}
         path: ${{ runner.temp }}/conformance.tar.zst
@@ -315,15 +317,15 @@ jobs:
             os: ubuntu-26.04-arm
     steps:
     - name: Checkout repository
-      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
     - name: Install nextest
-      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: cargo-nextest@0.9.133
+        tool: cargo-nextest@0.9.152
     - name: Download conformance tests
-      uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6.0.0
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         name: conformance-${{ matrix.name }}
         path: ${{ runner.temp }}

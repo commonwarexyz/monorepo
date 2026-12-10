@@ -61,9 +61,20 @@
 //! overdue. No peer expires a dedicated worker's sleeps, and while every other
 //! pool worker is parked, none expires a pool worker's either.
 //!
-//! Each worker limits in-flight I/O according to [`RingConfig::size`]. A receive
-//! can occupy the last slot while a send needed to satisfy it waits to be
-//! submitted. Use deadlines or cancellation to break such dependencies.
+//! # I/O in Flight
+//!
+//! Open workers never refuse I/O or limit how much network I/O is in flight. A
+//! network request is submitted to the kernel as soon as its worker's
+//! submission queue has room and waits there for its socket, so a receive
+//! waiting on its peer cannot hold back the send that answers it. A network
+//! request whose deadline passes, and a network request or read whose future is
+//! dropped or whose worker closes before staging, end without reaching the
+//! kernel. Each worker keeps at most [`Config::with_storage_queue_depth`]
+//! storage requests in flight, and further ones wait on the worker in order.
+//! [`Config::with_ring_size`] only bounds how many requests one submission
+//! passes to the kernel. Completions that do not fit in the completion queue
+//! wait in the kernel. A completion the kernel drops fails its worker, and the
+//! process aborts, since cleanup cannot retire the requests still in flight.
 //!
 //! # Shutdown
 //!
@@ -91,25 +102,14 @@
 //! });
 //! ```
 
-mod deadlines;
-mod driver;
-mod idle;
-mod mailbox;
+pub(crate) mod engine;
 pub(crate) mod operation;
-mod park;
-mod pool;
-mod queue;
-pub(crate) mod request;
+mod panics;
 mod runtime;
+mod sched;
 mod slab;
-mod sleep;
-pub(crate) mod sockaddr;
 mod spinner;
-mod sys;
-mod task;
-mod tasks;
-mod waiter;
 mod wheel;
 
-pub use runtime::{Config, Context, RingConfig, Runner};
+pub use runtime::{Config, Context, Runner};
 pub use spinner::Config as SpinnerConfig;

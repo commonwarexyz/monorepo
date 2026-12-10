@@ -327,6 +327,26 @@ where
         self.any.get_many(keys).await
     }
 
+    /// Return a future that reads the storage holding the applied operations of `keys` into
+    /// the page cache. Merkleizing a change to the keys reads no Merkle node from storage. See
+    /// [`any::Db::prefetch`](crate::qmdb::any::Db::prefetch).
+    pub fn prefetch<Q: Borrow<U::Key>>(
+        &self,
+        keys: &[Q],
+    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S, Q> {
+        self.any.prefetch(keys)
+    }
+
+    /// Return a future that reads the first `candidates` active operations at or above the
+    /// inactivity floor into the page cache. See
+    /// [`any::Db::prefetch_floor`](crate::qmdb::any::Db::prefetch_floor).
+    pub fn prefetch_floor(
+        &self,
+        candidates: usize,
+    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
+        self.any.prefetch_floor(candidates)
+    }
+
     /// Return the retained operation range `[start, end)`.
     ///
     /// Proofs against [`Self::root`] also require the operations' bitmap chunks to be retained.
@@ -1025,7 +1045,7 @@ pub(super) fn compute_ops_root_witness<
 /// and the witness.
 pub(super) async fn rebuild_grafted_tree<F, H, S, const N: usize>(
     bitmap: &impl bitmap::Readable<N>,
-    pinned_nodes: &[H::Digest],
+    pinned_nodes: Vec<H::Digest>,
     ops_tree: &(impl MerkleStorage<F, Digest = H::Digest> + Readable<Family = F, Digest = H::Digest>),
     inactivity_floor: Location<F>,
     strategy: &S,
@@ -1102,21 +1122,28 @@ pub(super) async fn read_graft_inputs<F: merkle::Graftable, D: Digest, const N: 
     chunks: impl IntoIterator<Item = (usize, [u8; N])>,
 ) -> Result<Vec<(usize, D, [u8; N])>, Error<F>> {
     // Each graftable chunk has a single h=G ancestor at the deterministic
-    // `subtree_root_position(chunk_idx << G, G)`.
-    let chunks: Vec<(usize, [u8; N])> = chunks.into_iter().collect();
-    let positions: Vec<Position<F>> = chunks
+    // `subtree_root_position(chunk_idx << G, G)`. Its digest is filled in once read.
+    let mut inputs: Vec<(usize, D, [u8; N])> = chunks
+        .into_iter()
+        .map(|(chunk_idx, chunk)| (chunk_idx, D::EMPTY, chunk))
+        .collect();
+    let positions: Vec<Position<F>> = inputs
         .iter()
-        .map(|&(chunk_idx, _)| graft_root_position::<F, N>(chunk_idx))
+        .map(|&(chunk_idx, ..)| graft_root_position::<F, N>(chunk_idx))
         .collect();
 
     // Chunk indices ascend and subtree roots ascend with their leaf ranges, satisfying
     // `get_nodes`'s ordering requirement.
     let nodes = ops_tree.get_nodes(&positions).await?;
-    Ok(chunks
-        .into_iter()
-        .zip(nodes)
-        .map(|((chunk_idx, chunk), digest)| (chunk_idx, digest, chunk))
-        .collect())
+    assert_eq!(
+        nodes.len(),
+        inputs.len(),
+        "get_nodes must return one node per position"
+    );
+    for (input, digest) in inputs.iter_mut().zip(nodes) {
+        input.1 = digest;
+    }
+    Ok(inputs)
 }
 
 /// Build a grafted [Mem] from scratch using bitmap chunks and the ops tree, and return it with
@@ -1141,7 +1168,7 @@ pub(super) async fn build_grafted_tree<
     const N: usize,
 >(
     bitmap: &impl bitmap::Readable<N>,
-    pinned_nodes: &[H::Digest],
+    pinned_nodes: Vec<H::Digest>,
     ops_tree: &impl MerkleStorage<F, Digest = H::Digest>,
     ops_leaves: Location<F>,
     strategy: &S,
@@ -1173,7 +1200,7 @@ pub(super) async fn build_grafted_tree<
     // Build the base grafted tree: either from pruned components or empty.
     let mut grafted_tree = if pruned_chunks > 0 {
         let grafted_pruning_boundary = Location::<F>::new(pruned_chunks as u64);
-        Mem::from_components(Vec::new(), grafted_pruning_boundary, pinned_nodes.to_vec())
+        Mem::from_components(Vec::new(), grafted_pruning_boundary, pinned_nodes)
             .map_err(|_| Error::<F>::DataCorrupted("grafted tree rebuild failed"))?
     } else {
         Mem::new()
