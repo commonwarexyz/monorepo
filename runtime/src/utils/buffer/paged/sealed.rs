@@ -83,6 +83,22 @@ impl<B: Blob> Sealed<B> {
         self.inner.lease.cache_ref()
     }
 
+    /// Drop every page that lies entirely below logical `offset` (clamped to [Self::size]) from the
+    /// page cache, and never cache it again. This applies to every handle to the blob, not only
+    /// this one.
+    ///
+    /// The bytes are not deleted and stay readable, but reads of them bypass the cache. Only whole
+    /// pages are dropped, so a prune does nothing unless it covers a page no earlier prune covered.
+    /// A prune at or below an earlier offset, or to a higher offset in the same page, has no
+    /// effect. A prune can return while an earlier prune of the same blob is still removing lower
+    /// pages.
+    ///
+    /// The call is synchronous and performs no I/O. Its cost is bounded by the size of the cache.
+    pub fn prune(&self, offset: u64) {
+        let offset = offset.min(self.inner.size);
+        self.inner.lease.evict(offset);
+    }
+
     /// Logical offset at which the partial-page bytes begin. Equal to `size` when there is no
     /// partial page.
     fn partial_offset(&self) -> u64 {
@@ -180,17 +196,19 @@ impl<B: Blob> Sealed<B> {
     ///
     /// Each call considers at most half of the page cache's Main capacity (at least one page),
     /// starting at the lowest offsets. This limit includes resident pages and pages already
-    /// being read. Use a smaller total budget when warming multiple blobs together.
+    /// being read. Pages entirely below the shared pruning bound are skipped before applying the
+    /// limit. Use a smaller total budget when warming multiple blobs together.
     ///
     /// Residency is best effort. Warmed pages are not pinned. They stay cached until their first
     /// read only while the page cache's Main section, not the whole cache, has room for them
-    /// alongside the pages it admits in the meantime.
+    /// alongside the pages it admits in the meantime. A concurrent prune can keep pages out of
+    /// the cache after the warm has selected them.
     ///
     /// A page that fails validation, or that a failed read never supplies, is not cached. A
     /// failed read does not stop the others. Once every read finishes, the error includes how
-    /// many valid pages the warm read and cached. A read that joins a failed read of the warm's
-    /// fails with it. Dropping the future releases the reads it joined. A read it started still
-    /// completes if another reader joined it.
+    /// many valid pages the warm read. A read that joins a failed read of the warm's fails with it.
+    /// Dropping the future releases the reads it joined. A read it started still completes if
+    /// another reader joined it.
     pub async fn warm(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
         self.view().warm(ranges).await
     }
@@ -532,6 +550,37 @@ mod tests {
             let (sealed, sync) = append.seal().await.unwrap();
             sync.await.unwrap();
             assert_eq!(sealed.cache_id(), append_id);
+        });
+    }
+
+    /// Pruning a snapshot past its size bounds the blob at the snapshot's end, so pages the writer
+    /// appends afterward still enter the page cache.
+    #[test_traced("DEBUG")]
+    fn test_snapshot_prune_clamps_to_snapshot_size() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context: deterministic::Context| async move {
+            let (blob, blob_size) = context.open("test_partition", b"snap_prune").await.unwrap();
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(BUFFER_SIZE));
+            let mut writer = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
+                .await
+                .unwrap();
+            let page_size: usize = PAGE_SIZE.widen();
+            let data: Vec<u8> = (0u8..=255).cycle().take(page_size * 2).collect();
+            (writer, _) = writer.append(&data).await.unwrap();
+            writer = writer.sync().await.unwrap();
+            let id = writer.cache_id();
+            assert!(cache_ref.is_cached(id, 0) && cache_ref.is_cached(id, 1));
+            let snapshot = writer.try_snapshot().unwrap();
+
+            // A prune past the snapshot's size drops its two pages and bounds the blob at page 2.
+            snapshot.prune(u64::MAX);
+            assert!(!cache_ref.is_cached(id, 0) && !cache_ref.is_cached(id, 1));
+
+            // Pages the writer appends beyond the snapshot still enter the cache.
+            (writer, _) = writer.append(&data).await.unwrap();
+            let _writer = writer.sync().await.unwrap();
+            assert!(cache_ref.is_cached(id, 2) && cache_ref.is_cached(id, 3));
+            assert!(!cache_ref.is_cached(id, 0));
         });
     }
 
