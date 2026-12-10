@@ -680,7 +680,7 @@ mod tests {
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         |_| async move {
-                            Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                            Some(non_empty_vec![SakeCupsSuite::named::<PublicKey, _>(
                                 sake::X25519
                             )])
                         },
@@ -696,7 +696,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk,
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    SakeCupsSuite::named::<PublicKey, _>(sake::X25519),
                     local_stream,
                     local_sink,
                 )
@@ -787,7 +787,7 @@ mod tests {
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         |_| async move {
-                            Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                            Some(non_empty_vec![SakeCupsSuite::named::<PublicKey, _>(
                                 sake::X25519
                             )])
                         },
@@ -806,7 +806,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     PrivateKey::from_seed(2).public_key(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    SakeCupsSuite::named::<PublicKey, _>(sake::X25519),
                     local_stream,
                     local_sink,
                 )
@@ -861,7 +861,7 @@ mod tests {
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         |_| async move {
-                            Some(non_empty_vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                            Some(non_empty_vec![SakeCupsSuite::named::<PublicKey, _>(
                                 sake::X25519
                             )])
                         },
@@ -880,7 +880,7 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     PrivateKey::from_seed(2).public_key(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519),
+                    SakeCupsSuite::named::<PublicKey, _>(sake::X25519),
                     local_stream,
                     local_sink,
                 )
