@@ -1,13 +1,15 @@
 //! An upgrader that logs every dial, bouncer answer, connection, close and failure of the peers
-//! that share its log, with the suites of both ends, in the order they happened. A test may hold
-//! a dial before its handshake starts ([Gates]).
+//! that share its log, with the suites of both ends, in the order they happened. Run under
+//! discovery, it also logs every address record it signs or verifies. A test may hold a dial
+//! before its handshake starts ([Gates]).
 //!
 //! A test includes it with `#[path = "common/logged.rs"] mod logged;`, apart from the helpers
 //! in `common/mod.rs`, as every test that includes a module must use all of it.
 
-use commonware_runtime::{Clock, IoBufs, Sink, Stream};
+use commonware_p2p::authenticated::discovery::Records;
+use commonware_runtime::{Clock, IoBuf, IoBufs, Sink, Stream};
 use commonware_stream::{Admission, Sender as StreamSender, Upgrader};
-use commonware_utils::sync::Mutex;
+use commonware_utils::{Array, sync::Mutex};
 use rand_core::CryptoRng;
 use std::{
     future::Future,
@@ -72,10 +74,26 @@ pub enum Event<N, S> {
         own: Option<S>,
         error: String,
     },
+
+    /// `local` signed its address record under the own suite `own`, or found it holds no key
+    /// for it (`held` is false).
+    Signed { local: N, own: S, held: bool },
+
+    /// `local` checked a record of `name` under `suite`, or under the key `name` is if `None`.
+    Verified {
+        local: N,
+        name: N,
+        suite: Option<S>,
+        valid: bool,
+    },
 }
 
 /// Shared log of [Logged] upgraders.
 pub type Journal<N, S> = Arc<Mutex<Vec<Event<N, S>>>>;
+
+/// Namespace and message limit of the last handshake a [Logged] upgrader ran, so that a test can
+/// dial a node from outside its network.
+pub type Session = Arc<Mutex<Option<(Vec<u8>, u32)>>>;
 
 /// Dials that [Logged] upgraders hold before their handshake starts.
 ///
@@ -157,12 +175,14 @@ where
 
 /// Upgrader that logs to `journal` every dial it starts, every answer of its bouncer, every
 /// connection it opens and closes, and every dial or listen that fails, with the suites of both
-/// ends. It holds a dial that `gates` holds.
+/// ends. It holds a dial that `gates` holds, and stores in `session` the namespace and limit of
+/// each handshake it runs.
 #[derive(Clone)]
 pub struct Logged<U: Upgrader> {
     pub inner: U,
     pub journal: Journal<U::Name, U::Suite>,
     pub gates: Gates<U::Name>,
+    pub session: Session,
 }
 
 impl<U: Upgrader> Logged<U>
@@ -220,6 +240,7 @@ where
     {
         // Log the dial, wait for its gate if it is held, and run it.
         let local = self.inner.name();
+        *self.session.lock() = Some((namespace.to_vec(), max_message_size));
         self.journal.lock().push(Event::Dial {
             local: local.clone(),
             peer: peer.clone(),
@@ -299,6 +320,7 @@ where
     {
         // Log the claim the bouncer reads and its answer.
         let local = self.inner.name();
+        *self.session.lock() = Some((namespace.to_vec(), max_message_size));
         let claimed = Arc::new(Mutex::new(None));
         let logged = {
             let (local, claimed, journal) = (local.clone(), claimed.clone(), self.journal.clone());
@@ -347,5 +369,73 @@ where
                 Err(error)
             }
         }
+    }
+}
+
+/// Signs and verifies discovery address records with `inner`, and logs each signature as
+/// [Event::Signed] and each check as [Event::Verified].
+impl<U> Records<U::Name, U::Suite> for Logged<U>
+where
+    U: Upgrader + Records<U::Name, U::Suite>,
+    U::Name: Array,
+    U::Suite: Clone + Send + Sync + 'static,
+{
+    fn max_signature_size(&self) -> usize {
+        self.inner.max_signature_size()
+    }
+
+    fn sign(&self, own: &U::Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
+        let signature = self.inner.sign(own, namespace, message);
+        self.journal.lock().push(Event::Signed {
+            local: self.inner.name(),
+            own: own.clone(),
+            held: signature.is_some(),
+        });
+        signature
+    }
+
+    fn verify(
+        &self,
+        name: &U::Name,
+        suite: &U::Suite,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        let valid = self
+            .inner
+            .verify(name, suite, namespace, message, signature);
+        self.journal.lock().push(Event::Verified {
+            local: self.inner.name(),
+            name: name.clone(),
+            suite: Some(suite.clone()),
+            valid,
+        });
+        valid
+    }
+
+    fn scheme(&self, suite: &U::Suite) -> Option<u8> {
+        self.inner.scheme(suite)
+    }
+
+    fn keyed_signature_size(&self) -> Option<usize> {
+        self.inner.keyed_signature_size()
+    }
+
+    fn verify_keyed(
+        &self,
+        name: &U::Name,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> bool {
+        let valid = self.inner.verify_keyed(name, namespace, message, signature);
+        self.journal.lock().push(Event::Verified {
+            local: self.inner.name(),
+            name: name.clone(),
+            suite: None,
+            valid,
+        });
+        valid
     }
 }

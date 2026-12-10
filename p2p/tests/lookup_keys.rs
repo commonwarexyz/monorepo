@@ -36,7 +36,7 @@ use commonware_stream::{
     sake::{self, Sake},
 };
 use commonware_utils::{NZU32, NZUsize, ordered::Map, sequence::FixedBytes, sync::Mutex};
-use logged::{Event, Gates, Journal, Link, Logged, Role};
+use logged::{Event, Gates, Journal, Link, Logged, Role, Session};
 use std::{
     collections::HashSet,
     future::Future,
@@ -261,6 +261,7 @@ impl Net {
             inner: handshake.clone(),
             journal: self.journal.clone(),
             gates: self.gates.clone(),
+            session: Session::default(),
         };
         let mut config = Config::local(
             upgrader,
@@ -647,6 +648,20 @@ impl Net {
                     "fail {} {role:?} of {:?}: {error}",
                     node(&local),
                     peer.as_ref().map(node)
+                ),
+                Event::Signed { local, own, held } => {
+                    format!("sign {} own {} held {held}", node(&local), suite(&own))
+                }
+                Event::Verified {
+                    local,
+                    name,
+                    suite: s,
+                    valid,
+                } => format!(
+                    "verify {} of {} under {:?}: {valid}",
+                    node(&local),
+                    node(&name),
+                    s.as_ref().map(suite)
                 ),
             };
             lines.push(format!("{:>5} {:>8?} {line}", since + position, ""));
