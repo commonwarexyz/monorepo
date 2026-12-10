@@ -242,13 +242,14 @@ fn main() {
         // Start listener
         let mut listener = context.bind(socket).await.expect("failed to bind listener");
         let upgrader = Timeout::new(
-            Cups::<_, ChaCha20Poly1305>::new(Sake {
-                name: signer.public_key(),
-                signer,
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(1),
-                max_handshake_age: Duration::from_secs(60),
-            }),
+            Cups::<_, ChaCha20Poly1305>::new(
+                Sake::new(
+                    signer.public_key(),
+                    Duration::from_secs(1),
+                    Duration::from_secs(60),
+                )
+                .with(signer, sake::X25519),
+            ),
             Duration::from_secs(5),
         );
         loop {
@@ -267,7 +268,13 @@ fn main() {
                     |peer| {
                         let out = validators
                             .position(&peer)
-                            .map(|_| SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1))
+                            .map(|_| {
+                                SakeCupsSuite::keyed::<PublicKey, _>(
+                                    sake::X25519,
+                                    sake::Version::V1,
+                                    cups::Version::V1,
+                                )
+                            })
                             .into_iter()
                             .collect();
                         async move { out }

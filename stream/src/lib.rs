@@ -10,7 +10,7 @@
 )]
 
 commonware_macros::stability_scope!(BETA {
-    use commonware_cryptography::{Signer, transcript::Transcript};
+    use commonware_cryptography::{Kem, PublicKey, transcript::Transcript};
     use commonware_runtime::{Clock, IoBufs, Sink, Stream};
     use rand_core::CryptoRng;
     use std::{error::Error, future::Future};
@@ -19,34 +19,46 @@ commonware_macros::stability_scope!(BETA {
     pub mod sake;
     pub mod utils;
 
-    /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake with KEM `K`
-    /// between peers named by `N`.
-    pub type SakeCups<S, C, K = sake::X25519, N = <S as Signer>::PublicKey> =
-        cups::Cups<sake::Sake<S, K, N>, C>;
+    /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake between peers
+    /// named by `N`.
+    pub type SakeCups<N, C> = cups::Cups<sake::Sake<N>, C>;
 
-    /// [Suite](Upgrader::Suite) of [SakeCups] for a peer that holds a key of type `P`: how the
-    /// peer is named, and the SAKE and CUPS versions to run with it.
-    pub type SakeCupsSuite<P> = cups::Suite<sake::Suite<P>>;
+    /// [Suite](Upgrader::Suite) of [SakeCups]: how the peer is named, which configuration it runs,
+    /// and the SAKE and CUPS versions to run with it.
+    pub type SakeCupsSuite = cups::Suite<sake::Suite>;
 
-    impl<P> SakeCupsSuite<P> {
-        /// Returns the suite of a peer named by the key it holds, run at `sake` and `cups`.
-        pub const fn keyed(sake: sake::Version, cups: cups::Version) -> Self {
-            Self::new(sake::Suite::Keyed { version: sake }, cups)
+    impl SakeCupsSuite {
+        /// Returns the suite of a peer named by its key of type `P` that runs the KEM `K` at
+        /// `sake` and `cups`.
+        pub fn keyed<P: PublicKey, K: Kem>(
+            kem: K,
+            sake: sake::Version,
+            cups: cups::Version,
+        ) -> Self {
+            Self::new(sake::Suite::keyed::<P, K>(kem, sake), cups)
         }
 
         /// Returns the suite of a peer whose name is a label for `key`, authenticated under `key`
-        /// at SAKE V2 with `scheme` and `cups`. The name may equal the encoding of `key`.
-        pub const fn named(key: P, scheme: u8, cups: cups::Version) -> Self {
-            Self::new(sake::Suite::Named { key, scheme }, cups)
+        /// with KEM `K` at SAKE V2 with `scheme` and `cups`. The name may equal the encoding of
+        /// `key`.
+        pub fn named<P: PublicKey, K: Kem>(
+            key: P,
+            kem: K,
+            scheme: u8,
+            cups: cups::Version,
+        ) -> Self {
+            Self::new(sake::Suite::named(key, kem, scheme), cups)
         }
     }
 
     /// Authenticates a raw connection and upgrades it to an ordered message stream.
     ///
     /// Implementations must authenticate each peer under its suite and bind the supplied
-    /// application namespace, what both peers authenticated with, and both message directions to
-    /// the established session. The returned sender and receiver must preserve message boundaries
-    /// and protect message integrity. Confidentiality depends on the implementation.
+    /// application namespace, both peers' [names](Self::Name) in role order, what both peers
+    /// authenticated with, and both message directions to the established session. A name that is
+    /// injectively determined by the authenticated credential is bound by committing that
+    /// credential. The returned sender and receiver must preserve message boundaries and protect
+    /// message integrity. Confidentiality depends on the implementation.
     ///
     /// A successful dial must authenticate the expected peer under the supplied suite. A listen
     /// may succeed only under a suite the bouncer returns for the peer the dialer claims to be,
@@ -200,9 +212,12 @@ commonware_macros::stability_scope!(BETA {
     /// Authenticates a raw connection and agrees on a secret [Transcript].
     ///
     /// Let `D` and `L` be what the dialer and the listener authenticate with, as their suites
-    /// name it. A successful handshake returns the same transcript `T` to both peers, where:
+    /// name it, and let `N_D` and `N_L` be their [names](Self::Name). A successful handshake
+    /// returns the same transcript `T` to both peers, where:
     ///
-    /// 1. `T` commits to `namespace`, to `D` as dialer, and to `L` as listener.
+    /// 1. `T` commits to `namespace`, to `D` and `N_D` as dialer, and to `L` and `N_L` as
+    ///    listener. When a peer's name is injectively determined by its credential, committing the
+    ///    credential binds the name.
     /// 2. `T` is fresh for each handshake and unpredictable to any party other than `D` and `L`.
     /// 3. Each peer returns `T` only after verifying that the other peer holds `T`.
     ///

@@ -101,13 +101,14 @@ pub async fn run(context: tokio::Context, args: Validator) {
     let max_peers_per_set = authenticated::peer_set_limit(&network.participants, &local);
 
     let p2p_config = discovery::Config::local(
-        Cups::<_, ChaCha20Poly1305>::new(Sake {
-            name: node.signer.public_key(),
-            signer: node.signer.clone(),
-            kem: sake::X25519,
-            synchrony_bound: Duration::from_secs(5),
-            max_handshake_age: Duration::from_secs(10),
-        }),
+        Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                node.signer.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(node.signer.clone(), sake::X25519),
+        ),
         &[NAMESPACE, b"_P2P"].concat(),
         node.listen,
         node.dial,
@@ -594,13 +595,14 @@ mod tests {
             // The probe carries the persisted floor.
             let address = SocketAddr::from(([127, 0, 0, 1], 3000));
             let p2p_config = discovery::Config::local(
-                Cups::<_, ChaCha20Poly1305>::new(Sake {
-                    name: signers[0].public_key(),
-                    signer: signers[0].clone(),
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                }),
+                Cups::<_, ChaCha20Poly1305>::new(
+                    Sake::new(
+                        signers[0].public_key(),
+                        Duration::from_secs(5),
+                        Duration::from_secs(10),
+                    )
+                    .with(signers[0].clone(), sake::X25519),
+                ),
                 NAMESPACE,
                 address,
                 address,

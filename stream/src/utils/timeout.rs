@@ -35,11 +35,11 @@ pub enum TimeoutError<E> {
 /// let upgrader = Timeout::new(
 ///     Cups::<_, ChaCha20Poly1305>::new(
 ///         Sake::new(
-///             signer,
-///             sake::X25519,
+///             signer.public_key(),
 ///             Duration::from_secs(5),
 ///             Duration::from_secs(10),
-///         ),
+///         )
+///         .with(signer, sake::X25519),
 ///     ),
 ///     Duration::from_secs(5),
 /// );

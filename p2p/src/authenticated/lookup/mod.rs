@@ -159,13 +159,14 @@
 //! const MAX_MESSAGE_SIZE: u32 = 1_024; // 1KB
 //! let max_peers_per_set = NZUsize!(4); // Local identity and three peers
 //! let p2p_cfg = lookup::Config::local(
-//!     Cups::<_, ChaCha20Poly1305>::new(Sake {
-//!         name: signer.public_key(),
-//!         signer: signer.clone(),
-//!         kem: sake::X25519,
-//!         synchrony_bound: Duration::from_secs(5),
-//!         max_handshake_age: Duration::from_secs(10),
-//!     }),
+//!     Cups::<_, ChaCha20Poly1305>::new(
+//!         Sake::new(
+//!             signer.public_key(),
+//!             Duration::from_secs(5),
+//!             Duration::from_secs(10),
+//!         )
+//!         .with(signer.clone(), sake::X25519),
+//!     ),
 //!     application_namespace,
 //!     my_addr,
 //!     max_peers_per_set,
@@ -660,7 +661,7 @@ mod tests {
 
     #[test]
     fn test_max_message_size_stream_boundary() {
-        let limit = max_size::<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305>>();
+        let limit = max_size::<SakeCups<ed25519::PublicKey, ChaCha20Poly1305>>();
         for size in [0, limit] {
             deterministic::Runner::default().start(|context| async move {
                 let config = Config::test(
@@ -677,7 +678,7 @@ mod tests {
     #[should_panic(expected = "maximum message size exceeds stream limit")]
     fn test_max_message_size_above_stream_boundary() {
         deterministic::Runner::default().start(|context| async move {
-            let limit = max_size::<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305>>();
+            let limit = max_size::<SakeCups<ed25519::PublicKey, ChaCha20Poly1305>>();
             let config = Config::test(
                 ed25519::PrivateKey::from_seed(0),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -2352,9 +2353,9 @@ mod tests {
         type Suite = ();
         type Error = TestHandshakeError;
         type Sender<I: Stream, O: Sink> =
-            TestSender<<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305> as Upgrader>::Sender<I, O>>;
+            TestSender<<SakeCups<ed25519::PublicKey, ChaCha20Poly1305> as Upgrader>::Sender<I, O>>;
         type Receiver<I: Stream, O: Sink> = TestReceiver<
-            <SakeCups<ed25519::PrivateKey, ChaCha20Poly1305> as Upgrader>::Receiver<I, O>,
+            <SakeCups<ed25519::PublicKey, ChaCha20Poly1305> as Upgrader>::Receiver<I, O>,
         >;
 
         fn name(&self) -> Self::Name {
@@ -2389,19 +2390,24 @@ mod tests {
                 .map(|(transport, _)| transport.clone())
                 .ok_or(TestHandshakeError::UnknownApplicationIdentity)?;
             self.authenticate().await?;
-            let (sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(Sake {
-                name: self.transport_signer.public_key(),
-                signer: self.transport_signer,
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-            })
+            let (sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
+                Sake::new(
+                    self.transport_signer.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(self.transport_signer, sake::X25519),
+            )
             .dial(
                 context,
                 namespace,
                 max_message_size,
                 transport_peer.clone(),
-                SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1),
+                SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                    sake::X25519,
+                    sake::Version::V1,
+                    cups::Version::V1,
+                ),
                 stream,
                 sink,
             )
@@ -2443,13 +2449,14 @@ mod tests {
             );
             self.observations.listens.fetch_add(1, Ordering::Relaxed);
             let handshake = self.clone();
-            let (transport_peer, _, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(Sake {
-                name: self.transport_signer.public_key(),
-                signer: self.transport_signer.clone(),
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-            })
+            let (transport_peer, _, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
+                Sake::new(
+                    self.transport_signer.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(self.transport_signer.clone(), sake::X25519),
+            )
             .listen(
                 context,
                 namespace,
@@ -2476,7 +2483,11 @@ mod tests {
                     if handshake.authenticate().await.is_err() {
                         return Vec::new();
                     }
-                    vec![SakeCupsSuite::keyed(sake::Version::V1, cups::Version::V1)]
+                    vec![SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                        sake::X25519,
+                        sake::Version::V1,
+                        cups::Version::V1,
+                    )]
                 },
                 stream,
                 sink,

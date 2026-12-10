@@ -269,13 +269,14 @@ mod tests {
                 Config {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
-                            Cups::<_, ChaCha20Poly1305>::new(Sake {
-                                name: signer.public_key(),
-                                signer,
-                                kem: sake::X25519,
-                                synchrony_bound: Duration::from_secs(5),
-                                max_handshake_age: Duration::from_secs(10),
-                            }),
+                            Cups::<_, ChaCha20Poly1305>::new(
+                                Sake::new(
+                                    signer.public_key(),
+                                    Duration::from_secs(5),
+                                    Duration::from_secs(10),
+                                )
+                                .with(signer, sake::X25519),
+                            ),
                             Duration::from_secs(5),
                         ),
                         b"test",
@@ -333,13 +334,14 @@ mod tests {
             let dialer_cfg = Config {
                 stream: Arc::new(StreamConfig::new(
                     Timeout::new(
-                        Cups::<_, ChaCha20Poly1305>::new(Sake {
-                            name: signer.public_key(),
-                            signer,
-                            kem: sake::X25519,
-                            synchrony_bound: Duration::from_secs(5),
-                            max_handshake_age: Duration::from_secs(10),
-                        }),
+                        Cups::<_, ChaCha20Poly1305>::new(
+                            Sake::new(
+                                signer.public_key(),
+                                Duration::from_secs(5),
+                                Duration::from_secs(10),
+                            )
+                            .with(signer, sake::X25519),
+                        ),
                         Duration::from_secs(5),
                     ),
                     b"test",
@@ -432,13 +434,14 @@ mod tests {
                 Config {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
-                            Cups::<_, ChaCha20Poly1305>::new(Sake {
-                                name: signer.public_key(),
-                                signer,
-                                kem: sake::X25519,
-                                synchrony_bound: Duration::from_secs(5),
-                                max_handshake_age: Duration::from_secs(10),
-                            }),
+                            Cups::<_, ChaCha20Poly1305>::new(
+                                Sake::new(
+                                    signer.public_key(),
+                                    Duration::from_secs(5),
+                                    Duration::from_secs(10),
+                                )
+                                .with(signer, sake::X25519),
+                            ),
                             Duration::from_secs(5),
                         ),
                         b"test",
@@ -505,13 +508,14 @@ mod tests {
                 Config {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
-                            Cups::<_, ChaCha20Poly1305>::new(Sake {
-                                name: signer.public_key(),
-                                signer,
-                                kem: sake::X25519,
-                                synchrony_bound: Duration::from_secs(5),
-                                max_handshake_age: Duration::from_secs(10),
-                            }),
+                            Cups::<_, ChaCha20Poly1305>::new(
+                                Sake::new(
+                                    signer.public_key(),
+                                    Duration::from_secs(5),
+                                    Duration::from_secs(10),
+                                )
+                                .with(signer, sake::X25519),
+                            ),
                             Duration::from_secs(5),
                         ),
                         b"test",
@@ -597,13 +601,14 @@ mod tests {
                 Config {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
-                            Cups::<_, ChaCha20Poly1305>::new(Sake {
-                                name: signer.public_key(),
-                                signer,
-                                kem: sake::X25519,
-                                synchrony_bound: Duration::from_secs(5),
-                                max_handshake_age: Duration::from_secs(10),
-                            }),
+                            Cups::<_, ChaCha20Poly1305>::new(
+                                Sake::new(
+                                    signer.public_key(),
+                                    Duration::from_secs(5),
+                                    Duration::from_secs(10),
+                                )
+                                .with(signer, sake::X25519),
+                            ),
                             Duration::from_secs(5),
                         ),
                         b"test",
@@ -668,13 +673,14 @@ mod tests {
                 Config {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
-                            Cups::<_, ChaCha20Poly1305>::new(Sake {
-                                name: signer.public_key(),
-                                signer,
-                                kem: sake::X25519,
-                                synchrony_bound: Duration::from_secs(5),
-                                max_handshake_age: Duration::from_secs(10),
-                            }),
+                            Cups::<_, ChaCha20Poly1305>::new(
+                                Sake::new(
+                                    signer.public_key(),
+                                    Duration::from_secs(5),
+                                    Duration::from_secs(10),
+                                )
+                                .with(signer, sake::X25519),
+                            ),
                             Duration::from_secs(5),
                         ),
                         b"test",

@@ -20,13 +20,11 @@ const MAX_MESSAGE_SIZE: u32 = 1023 * 1024; // ~1MB buffer
 
 /// Sending half of a [StreamUpgrader] connection over mock channels.
 type Sender =
-    <SakeCups<PrivateKey, ChaCha20Poly1305> as StreamUpgrader>::Sender<mocks::Stream, mocks::Sink>;
+    <SakeCups<PublicKey, ChaCha20Poly1305> as StreamUpgrader>::Sender<mocks::Stream, mocks::Sink>;
 
 /// Receiving half of a [StreamUpgrader] connection over mock channels.
-type Receiver = <SakeCups<PrivateKey, ChaCha20Poly1305> as StreamUpgrader>::Receiver<
-    mocks::Stream,
-    mocks::Sink,
->;
+type Receiver =
+    <SakeCups<PublicKey, ChaCha20Poly1305> as StreamUpgrader>::Receiver<mocks::Stream, mocks::Sink>;
 
 struct TransportPair {
     dialer_sender: Sender,
@@ -44,22 +42,26 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
         let (dialer_sink, listener_stream) = mocks::Channel::init();
         let (listener_sink, dialer_stream) = mocks::Channel::init();
 
-        let suite = SakeCupsSuite::<PublicKey>::keyed(sake, cups);
+        let suite = SakeCupsSuite::keyed::<PublicKey, _>(X25519, sake, cups);
         let listener_suite = suite.clone();
-        let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            dialer_signer.clone(),
-            X25519,
-            Duration::from_secs(3),
-            Duration::from_secs(5),
-        ));
+        let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                dialer_signer.public_key(),
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+            )
+            .with(dialer_signer.clone(), X25519),
+        );
         let dialer_handshake = Timeout::new(dialer_handshake, Duration::from_secs(2));
 
-        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            listener_signer.clone(),
-            X25519,
-            Duration::from_secs(3),
-            Duration::from_secs(5),
-        ));
+        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                listener_signer.public_key(),
+                Duration::from_secs(3),
+                Duration::from_secs(5),
+            )
+            .with(listener_signer.clone(), X25519),
+        );
         let listener_handshake = Timeout::new(listener_handshake, Duration::from_secs(2));
 
         let listener_handle = context.child("listener").spawn(move |context| async move {

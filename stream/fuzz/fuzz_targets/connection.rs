@@ -111,22 +111,26 @@ fn fuzz(input: FuzzInput) {
         let (dialer_sink, listener_stream) = mocks::Channel::init();
         let (listener_sink, dialer_stream) = mocks::Channel::init();
 
-        let suite = SakeCupsSuite::<PublicKey>::keyed(input.sake, input.cups);
+        let suite = SakeCupsSuite::keyed::<PublicKey, _>(X25519, input.sake, input.cups);
         let listener_suite = suite.clone();
-        let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            dialer_signer.clone(),
-            X25519,
-            synchrony_bound,
-            max_handshake_age,
-        ));
+        let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                dialer_signer.public_key(),
+                synchrony_bound,
+                max_handshake_age,
+            )
+            .with(dialer_signer.clone(), X25519),
+        );
         let dialer_handshake = Timeout::new(dialer_handshake, handshake_timeout);
 
-        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            listener_signer.clone(),
-            X25519,
-            synchrony_bound,
-            max_handshake_age,
-        ));
+        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                listener_signer.public_key(),
+                synchrony_bound,
+                max_handshake_age,
+            )
+            .with(listener_signer.clone(), X25519),
+        );
         let listener_handshake = Timeout::new(listener_handshake, handshake_timeout);
 
         let listener_namespace = input.namespace.clone();

@@ -266,21 +266,22 @@ where
 }
 
 #[cfg(test)]
-impl<C: Signer> Config<SakeCups<C, ChaCha20Poly1305>> {
-    pub fn test(
+impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
+    pub fn test<C: Signer<PublicKey = P>>(
         signer: C,
         listen: SocketAddr,
-        bootstrappers: Vec<Bootstrapper<C::PublicKey>>,
+        bootstrappers: Vec<Bootstrapper<P>>,
         max_message_size: u32,
     ) -> Self {
         let mut config = Self::local(
-            Cups::<_, ChaCha20Poly1305>::new(Sake {
-                name: signer.public_key(),
-                signer,
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-            }),
+            Cups::<_, ChaCha20Poly1305>::new(
+                Sake::new(
+                    signer.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(signer, sake::X25519),
+            ),
             b"test_namespace",
             listen,
             listen,

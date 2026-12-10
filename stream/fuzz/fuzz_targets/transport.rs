@@ -34,22 +34,26 @@ fn fuzz(input: FuzzInput) {
         let (dialer_sink, listener_stream) = mocks::Channel::init();
         let (listener_sink, dialer_stream) = mocks::Channel::init();
 
-        let suite = SakeCupsSuite::<PublicKey>::keyed(sake, cups);
+        let suite = SakeCupsSuite::keyed::<PublicKey, _>(X25519, sake, cups);
         let listener_suite = suite.clone();
-        let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            dialer_signer.clone(),
-            X25519,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        ));
+        let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                dialer_signer.public_key(),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .with(dialer_signer.clone(), X25519),
+        );
         let dialer_handshake = Timeout::new(dialer_handshake, Duration::from_secs(1));
 
-        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            listener_signer.clone(),
-            X25519,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        ));
+        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                listener_signer.public_key(),
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .with(listener_signer.clone(), X25519),
+        );
         let listener_handshake = Timeout::new(listener_handshake, Duration::from_secs(1));
 
         let listener_handle = context.child("listener").spawn(move |context| async move {

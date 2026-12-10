@@ -85,14 +85,16 @@ fn exchange(
         };
 
         // Complete the handshake.
-        let suite = SakeCupsSuite::<PublicKey>::keyed(sake, cups);
+        let suite = SakeCupsSuite::keyed::<PublicKey, _>(X25519, sake, cups);
         let listener_suite = suite.clone();
-        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            listener.clone(),
-            X25519,
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-        ));
+        let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                listener.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(listener.clone(), X25519),
+        );
         let handle = context.child("listener").spawn(move |context| async move {
             listener_handshake
                 .listen(
@@ -105,12 +107,14 @@ fn exchange(
                 )
                 .await
         });
-        let (mut dialer_tx, mut dialer_rx) = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            dialer,
-            X25519,
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-        ))
+        let (mut dialer_tx, mut dialer_rx) = Cups::<_, ChaCha20Poly1305>::new(
+            Sake::new(
+                dialer.public_key(),
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+            )
+            .with(dialer, X25519),
+        )
         .dial(
             context.child("dialer"),
             NAMESPACE,
