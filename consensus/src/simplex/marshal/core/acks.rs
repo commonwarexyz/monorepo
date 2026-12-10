@@ -48,6 +48,25 @@ impl<A: Acknowledgement> PendingAcks<A> {
         self.queue.clear();
     }
 
+    /// Drops pending acks at or below `height` while preserving queued acks strictly above it.
+    pub(super) fn retain_above(&mut self, height: Height) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|ack| ack.height <= height)
+        {
+            self.current = None.into();
+        }
+        while self.queue.front().is_some_and(|ack| ack.height <= height) {
+            self.queue.pop_front();
+        }
+        if self.current.is_none()
+            && let Some(next) = self.queue.pop_front()
+        {
+            self.current.replace(next);
+        }
+    }
+
     /// Returns the currently armed ack future (if any) for `select_loop!`.
     pub(super) const fn current(&mut self) -> &mut OptionFuture<PendingAck<A>> {
         &mut self.current
@@ -168,5 +187,44 @@ mod tests {
             pending.next_dispatch_height(Height::new(10)),
             Height::new(10)
         );
+    }
+
+    #[test]
+    fn retain_above_drops_acks_at_or_below_height() {
+        let mut pending = PendingAcks::<Exact>::new(4);
+        let (third, third_ack) = pending_ack(3);
+        let (fourth, fourth_ack) = pending_ack(4);
+        let (fifth, fifth_ack) = pending_ack(5);
+        let (sixth, sixth_ack) = pending_ack(6);
+        pending.enqueue(third);
+        pending.enqueue(fourth);
+        pending.enqueue(fifth);
+        pending.enqueue(sixth);
+        assert!(!pending.has_capacity());
+
+        // Retaining above 4 drops the current ack at 3 and the queued ack at 4.
+        pending.retain_above(Height::new(4));
+        third_ack.acknowledge();
+        fourth_ack.acknowledge();
+        assert!(pending.pop_ready().is_none());
+        assert!(pending.has_capacity());
+        assert_eq!(pending.next_dispatch_height(Height::new(5)), Height::new(7));
+
+        // The acks at 5 and 6 are kept in order, with 5 armed as the current ack.
+        fifth_ack.acknowledge();
+        let (height, result) = pending.pop_ready().expect("ack at 5 should be armed");
+        assert_eq!(height, Height::new(5));
+        assert!(result.is_ok());
+        assert_eq!(pending.next_dispatch_height(Height::new(6)), Height::new(7));
+
+        // Retaining above the highest ack drops everything.
+        let (seventh, seventh_ack) = pending_ack(7);
+        pending.enqueue(seventh);
+        pending.retain_above(Height::new(7));
+        sixth_ack.acknowledge();
+        seventh_ack.acknowledge();
+        assert!(pending.pop_ready().is_none());
+        assert!(pending.has_capacity());
+        assert_eq!(pending.next_dispatch_height(Height::new(8)), Height::new(8));
     }
 }
