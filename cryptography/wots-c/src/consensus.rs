@@ -448,6 +448,8 @@ pub struct EpochTree<V: Variant, E: EpochConfig> {
     nullify_namespace: Vec<u8>,
     /// `E::NUM_ROOTS` complete binary trees in 1-indexed heap layout (`nodes[r][1]` is root).
     subtrees: Vec<Vec<[u8; MAX_N]>>,
+    /// Cached `K_fin(v)` public keys (`E::VIEWS * V::N` bytes) for O(1) `Nullify` signing.
+    k_fins: Vec<u8>,
     roots: EpochRoots<V, E>,
 }
 
@@ -478,6 +480,7 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
 
         let mut subtrees = Vec::with_capacity(E::NUM_ROOTS);
         let mut root_pks = Vec::with_capacity(E::NUM_ROOTS);
+        let mut k_fins = vec![0u8; E::VIEWS * V::N];
 
         for root_idx in 0..E::NUM_ROOTS {
             let base_local_view = root_idx * views_per_root;
@@ -487,9 +490,12 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
 
             let mut tree = vec![[0u8; MAX_N]; 2 * leaves_per_root];
             for v_off in 0..views_per_root {
-                let view = start_view.wrapping_add((base_local_view + v_off) as u64);
+                let local_view = base_local_view + v_off;
+                let view = start_view.wrapping_add(local_view as u64);
                 let k_not = &pks[v_off * 2];
                 let k_fin = &pks[v_off * 2 + 1];
+                let kf_off = local_view * V::N;
+                k_fins[kf_off..kf_off + V::N].copy_from_slice(k_fin.as_ref());
 
                 let n_pre = derive_preimage::<V>(&seed, &label, view, false);
                 let f_pre = derive_preimage::<V>(&seed, &label, view, true);
@@ -542,6 +548,7 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
             start_view,
             nullify_namespace,
             subtrees,
+            k_fins,
             roots,
         }
     }
@@ -594,10 +601,14 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
     }
 
     fn k_fin(&self, view: u64) -> Option<PublicKey<V>> {
-        let counter = self.local_counter(view, true)?;
+        let local = view.checked_sub(self.start_view)?;
+        if local >= E::VIEWS as u64 {
+            return None;
+        }
+        let off = (local as usize) * V::N;
         Some(
-            self.seed
-                .expose(|s| PreparedKey::public_key_only(s, self.label, counter)),
+            PublicKey::decode(Copying(&self.k_fins[off..off + V::N]))
+                .expect("cached k_fin matches PublicKey size"),
         )
     }
 }
