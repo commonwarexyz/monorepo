@@ -12,29 +12,25 @@
 //! them at regular strides, so the address bits alone, even shifted, would
 //! reach only a few shards.
 //!
-//! [`Tasks::register`] allocates each task for its set and retains it before
-//! delivering its first runnable, so every runnable a worker receives belongs
-//! to a retained task. The set holds one reference to each linked task, which
-//! removal or draining hands back. Only removal and a drain unlink a task, and
-//! a drain requires a closed set, so an open set retains every task it accepted
-//! until its removal. Every task carries the identity of the set that retains
-//! it, checked on insertion, removal, and each poll, so a task routed to
-//! another runtime panics before it corrupts that runtime's set or runs on its
-//! rings.
+//! [`Task::register`] allocates each task for its set and inserts it before
+//! delivering its first runnable. In production a worker therefore receives
+//! only runnables of tasks that the set accepted. Teardown can clear an
+//! accepted task before its first runnable is delivered or polled.
+//!
+//! The set holds one reference to each linked task, which removal or draining
+//! hands back. Only removal and a drain unlink a task, and a drain requires a
+//! closed set, so an open set retains every task it accepted until its removal.
+//! Every task carries the identity of the set that retains it, checked on
+//! insertion, removal, and each poll, so a task routed to another runtime
+//! panics before it corrupts that runtime's set or runs on its rings.
 
 use super::{
-    pool::Pool,
-    task::{Header, Task, UnsafeCell},
+    sync::UnsafeCell,
+    task::{Header, Task},
 };
 use commonware_utils::GOLDEN_RATIO;
 use crossbeam_utils::CachePadded;
-use std::{
-    future::Future,
-    num::NonZeroU64,
-    ptr::NonNull,
-    sync::{Weak, atomic::AtomicU64},
-    thread,
-};
+use std::{num::NonZeroU64, ptr::NonNull, sync::atomic::AtomicU64, thread};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
@@ -250,34 +246,6 @@ impl Tasks {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// Allocate a task for this set, run by the pool behind `pool`, retain
-    /// it, then deliver its first runnable to a worker of that pool.
-    ///
-    /// Returns the new task if the set has closed. The caller clears its
-    /// future outside worker borrows.
-    pub fn register<F>(&self, future: F, pool: Weak<Pool>) -> Result<(), Task>
-    where
-        F: Future<Output = ()> + Send + 'static,
-    {
-        let (task, runnable) = Task::new(future, self, pool);
-
-        // The factory runs after the spawn's open check, so the set checks
-        // closure again. Insertion precedes delivery, so a runnable the closed
-        // global queue refuses belongs to a task that teardown clears. A
-        // refused task goes back to its caller to clear, so its runnable may be
-        // discarded.
-        if let Err(task) = self.insert(task) {
-            runnable.discard();
-            return Err(task);
-        }
-
-        #[cfg(test)]
-        tests::after_insert();
-
-        runnable.spawn();
-        Ok(())
-    }
-
     /// Retain `task`, taking over its reference. Returns it, retaining
     /// nothing, once the set is closed.
     pub fn insert(&self, task: Task) -> Result<(), Task> {
@@ -443,27 +411,11 @@ pub mod tests {
     use super::*;
     use crate::{iouring::task::tests::refs, utils::extract_panic_message};
     use std::{
-        cell::RefCell,
         future::pending,
         panic::{AssertUnwindSafe, catch_unwind},
         sync::{Arc, Barrier, Weak},
         thread,
     };
-
-    thread_local! {
-        /// Callback run once by this thread's next registration, after the set
-        /// retains the task and before its first runnable is delivered.
-        pub static AFTER_INSERT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-    }
-
-    /// Run the callback a test installed for the window between retention and
-    /// delivery of the first runnable.
-    pub fn after_insert() {
-        // A spawn from a TLS destructor can run after this key is destroyed.
-        if let Some(callback) = AFTER_INSERT.try_with(RefCell::take).ok().flatten() {
-            callback();
-        }
-    }
 
     /// A pending task for `set` to retain, with no worker. Its first runnable
     /// is discarded, since these tests never poll.

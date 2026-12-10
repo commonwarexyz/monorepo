@@ -43,10 +43,10 @@
 //! - disarms when the park returns.
 //!
 //! The worker waits on the word in two places: in the ring through a one-shot
-//! `IORING_OP_FUTEX_WAIT` ([`ArmGuard::install`]) while it has unfinished
-//! requests, and with a thread futex wait ([`Parker::park`]) when fully idle.
-//! Before either queues, the kernel compares the word with the armed snapshot
-//! under its futex lock and fails the wait at once if they differ.
+//! `IORING_OP_FUTEX_WAIT` while it has unfinished requests, and with a thread
+//! futex wait ([`Parker::park`]) when fully idle. Before either queues, the
+//! kernel compares the word with the armed snapshot under its futex lock and
+//! fails the wait at once if they differ.
 //!
 //! The thread wait uses futex2 `futex_wait` rather than `FUTEX_WAIT`, whose
 //! timeout the kernel may delay by up to the thread's timer slack, 50 us by
@@ -110,11 +110,12 @@
 //! thread is inside the call, one per thread.
 //!
 //! The types bound who waits. A word has one [`Parker`], which is neither
-//! [`Clone`] nor [`Sync`], so one thread at a time can arm it or wait on it, and a
-//! ring wait can be installed only under a live [`ArmGuard`]. [`Unparker`]s can
-//! only notify. The remaining half of the bound, at most one live ring wait,
-//! rests on each worker owning one driver, which installs again only after
-//! reaping its wait's completion.
+//! [`Clone`] nor [`Sync`], so one thread at a time can arm it or wait on it,
+//! and the arguments of a ring wait can be taken only from a live [`ArmGuard`].
+//! [`Unparker`]s can only notify. The rest of the bound rests on each worker
+//! owning one driver. The driver stages a ring wait while it holds the guard
+//! that supplied the arguments, and stages another only after reaping the
+//! completion of the last, so at most one ring wait is live.
 //!
 //! The kernel keeps only the word's address for a queued ring wait, so the
 //! driver holds an [`Unparker`] of the word until it has reaped or cancelled
@@ -139,7 +140,6 @@
 //! timeouts, signals, or syscall errors, which the tests with a real ring and
 //! real futex calls cover.
 
-use super::{sys::SubmissionQueue, waiter::UserData};
 use crossbeam_utils::CachePadded;
 use std::{
     cell::Cell,
@@ -155,7 +155,6 @@ cfg_if::cfg_if! {
         };
         use std::{collections::VecDeque, ops::Deref};
     } else {
-        use super::sys::SqueueEntry;
         use std::sync::{
             Arc,
             atomic::{AtomicU32, Ordering},
@@ -163,9 +162,6 @@ cfg_if::cfg_if! {
         use tracing::warn;
     }
 }
-
-/// Reserved `user_data` value for ring futex wait completions.
-pub const RING_WAIT_USER_DATA: UserData = UserData::MAX;
 
 /// Waiter bit the worker's arm sets while it may block in a thread futex wait.
 /// The disarm, or the notification that wakes the word, clears it. Also the
@@ -223,26 +219,26 @@ impl ArmGuard<'_> {
         self.snapshot
     }
 
-    /// Queue a one-shot ring futex wait that compares against this guard's
-    /// snapshot.
+    /// Capture the word and exact armed snapshot for a one-shot ring futex
+    /// wait. Panics unless this is a ring arm that still permits blocking.
     ///
-    /// Call it only on a ring arm, when [`Self::still_idle`] permits blocking.
-    /// The wait carries the ring bit as its futex bitset, so a wake of a
-    /// thread arm passes over it. The caller reserves the SQ slot before
-    /// arming and installs again only after reaping this wait's completion,
-    /// so the ring holds at most one live wait. The caller also keeps an
-    /// [`Unparker`] of this word until the wait completes or is cancelled, so
-    /// no wait stays queued at a freed word's address. A notification that
-    /// changes the word before the kernel queues the wait completes it at once
-    /// with `EAGAIN`.
+    /// A wake for a thread arm passes over this wait because its bitset carries
+    /// only the ring bit. A notification that changes the word before the
+    /// kernel queues the wait completes it at once with `EAGAIN`.
+    ///
+    /// The driver that stages the wait holds this guard through the enter that
+    /// follows, stages another only after it has reaped this wait's completion,
+    /// so that the ring holds at most one live wait, and keeps an [`Unparker`]
+    /// of the word until the wait completes or is cancelled, so that no wait
+    /// stays queued at a freed word's address.
     ///
     /// On kernels without upstream fix 3eff68bce255, a private wait queued
     /// before the process creates its first thread lands in the global futex
     /// hash, while every wake after that thread looks in the process's private
-    /// hash. So [`Runner`](super::Runner) creates and joins a guard thread on
-    /// every start, before any worker can install a wait.
+    /// hash. So [`Runner`](crate::iouring::Runner) creates and joins a guard
+    /// thread on every start, before any worker can install a wait.
     #[cfg(not(feature = "loom"))]
-    pub fn install(&self, submission_queue: &mut SubmissionQueue<'_>) {
+    pub fn ring_target(&self) -> RingTarget<'_> {
         assert!(
             self.still_idle,
             "a ring wait must be installed only under an arm that permits blocking"
@@ -252,30 +248,56 @@ impl ArmGuard<'_> {
             RING,
             "a ring wait needs a ring arm"
         );
-        let wait = SqueueEntry::futex_wait(
-            self.parker.word.as_ptr(),
-            self.snapshot.into(),
-            RING.into(),
-            FUTEX2_PRIVATE_U32,
-        )
-        .with_user_data(RING_WAIT_USER_DATA);
+        RingTarget {
+            word: self.parker.word.as_ptr(),
+            expected: self.snapshot.into(),
+            bitset: RING.into(),
+            flags: FUTEX2_PRIVATE_U32,
+            _arm: PhantomData,
+        }
+    }
+}
 
-        // SAFETY: The SQE carries only the word's address, and the kernel
-        // reads the word only while the enter that submits it queues the
-        // wait. The caller keeps an unparker of the word until the wait ends,
-        // so the word outlives that enter. A queued wait never reads or writes
-        // the word again, since wakes and cancellations find it through its
-        // futex key and kernel-owned nodes.
-        unsafe { submission_queue.push(&wait) };
+/// The arguments of a ring futex wait captured from its arm.
+#[cfg(not(feature = "loom"))]
+pub struct RingTarget<'a> {
+    /// Address of the armed futex word.
+    word: *const u32,
+    /// Exact armed word against which the kernel compares.
+    expected: u64,
+    /// Bitset that selects ring waiters.
+    bitset: u64,
+    /// Futex2 flags for the word.
+    flags: u32,
+    /// Borrows the guard that supplies the arguments.
+    _arm: PhantomData<&'a ()>,
+}
+
+#[cfg(not(feature = "loom"))]
+impl RingTarget<'_> {
+    /// Address of the armed futex word.
+    #[inline]
+    pub const fn word(&self) -> *const u32 {
+        self.word
     }
 
-    /// Model ring wait installation as a no-op.
-    ///
-    /// The loom tests in this module model a queued ring wait directly instead
-    /// of through the `io_uring` submission queue. Keeping this method present
-    /// lets the crate compile with `loom`.
-    #[cfg(feature = "loom")]
-    pub const fn install(&self, _submission_queue: &mut SubmissionQueue<'_>) {}
+    /// Word value the kernel must observe when queuing the wait.
+    #[inline]
+    pub const fn expected(&self) -> u64 {
+        self.expected
+    }
+
+    /// Bitset used to select ring waiters during wake.
+    #[inline]
+    pub const fn bitset(&self) -> u64 {
+        self.bitset
+    }
+
+    /// Futex2 flags for this word.
+    #[inline]
+    pub const fn flags(&self) -> u32 {
+        self.flags
+    }
 }
 
 impl Drop for ArmGuard<'_> {
@@ -1064,49 +1086,121 @@ pub mod tests {
     #[cfg(not(feature = "loom"))]
     pub mod native {
         use super::*;
-        use crate::iouring::sys::{CqueueEntry, IoUring};
+        use ring_wait::TestRing;
 
-        /// Build a ring with the driver's flags. With deferred task work, a ring
-        /// wait's completion waits until the owner next runs the ring's task
-        /// work instead of interrupting the owner's thread futex wait, as in
-        /// production.
-        fn ring() -> IoUring {
-            IoUring::new(8).unwrap()
+        mod ring_wait {
+            use super::*;
+            use crate::iouring::{
+                driver::RingWait,
+                sys::{CqueueEntry, IoUring},
+                waiter::RING_WAIT,
+            };
+            use std::mem;
+
+            /// Test ring with a keepalive for its staged or submitted futex
+            /// wait.
+            pub(super) struct TestRing {
+                /// Owned ring with no submission poller.
+                ring: IoUring,
+                /// The exact word named by the entry, until reaping or
+                /// teardown.
+                unparker: Option<Unparker>,
+            }
+
+            impl TestRing {
+                /// Use the driver's flags so task work runs on enter.
+                pub(super) fn new() -> Self {
+                    Self {
+                        ring: IoUring::new(8).unwrap(),
+                        unparker: None,
+                    }
+                }
+
+                /// Stage a ring wait and retain the word before it can reach
+                /// the kernel.
+                pub(super) fn stage(&mut self, arm: &ArmGuard<'_>) {
+                    assert!(self.unparker.is_none());
+                    let wait = RingWait::entry(&arm.ring_target());
+
+                    self.unparker = Some(arm.parker.unparker());
+
+                    // SAFETY: The keepalive comes from the arm that supplied
+                    // the address. This fixture owns both it and the only ring
+                    // that can submit the SQE. Reaping ends the wait, and Drop
+                    // cancels the wait or retains the word, including on
+                    // unwind.
+                    unsafe { self.ring.submission().push(&wait) };
+                }
+
+                /// Submit queued SQEs without waiting.
+                pub(super) fn submit(&mut self) {
+                    self.ring.submit().unwrap();
+                }
+
+                /// Run deferred task work without waiting.
+                pub(super) fn run_task_work(&mut self) {
+                    self.ring.submit_and_get_events().unwrap();
+                }
+
+                /// Whether the ring has no completion ready to reap.
+                pub(super) fn completion_is_empty(&mut self) -> bool {
+                    self.ring.completion().is_empty()
+                }
+
+                /// Submit queued SQEs and wait for the ring wait's completion,
+                /// failing by the test timeout instead of blocking forever.
+                pub(super) fn wait(&mut self) -> CqueueEntry {
+                    if let Err(error) = self.ring.submit_and_wait(Some(TEST_TIMEOUT), true) {
+                        assert_eq!(error.raw_os_error(), Some(libc::ETIME), "{error}");
+                    }
+
+                    let cqe = self
+                        .ring
+                        .completion()
+                        .next()
+                        .expect("no ring wait completion by the test timeout");
+                    assert_eq!(cqe.user_data(), RING_WAIT);
+                    self.unparker = None;
+                    cqe
+                }
+            }
+
+            impl Drop for TestRing {
+                fn drop(&mut self) {
+                    let Some(unparker) = self.unparker.take() else {
+                        return;
+                    };
+                    loop {
+                        match self.ring.register_sync_cancel(RING_WAIT) {
+                            Ok(()) => return,
+                            Err(error) => match error.raw_os_error() {
+                                // The wait ended, or its staged SQE cannot run
+                                // because this ring will never enter again.
+                                Some(libc::ENOENT) => return,
+                                Some(libc::EINTR) => continue,
+                                _ => {
+                                    mem::forget(unparker);
+                                    return;
+                                }
+                            },
+                        }
+                    }
+                }
+            }
         }
 
         /// Queue a ring wait against the armed snapshot of a fresh observation,
         /// then disarm, leaving the wait queued as a park that ends without its
         /// completion does.
-        fn queue_ring_wait(parker: &Parker, ring: &mut IoUring) {
+        fn queue_ring_wait(parker: &Parker, ring: &mut TestRing) {
             let arm = parker.arm_ring(parker.observe());
             assert!(arm.still_idle());
-            arm.install(&mut ring.submission());
-            ring.submit().unwrap();
+            ring.stage(&arm);
+            ring.submit();
             drop(arm);
 
             // A wait whose compare failed would have completed during the submit.
-            assert!(ring.completion().is_empty());
-        }
-
-        /// Run deferred task work without waiting, which posts the completion
-        /// of a ring wait that a wake released.
-        fn run_task_work(ring: &mut IoUring) {
-            ring.submit_and_get_events().unwrap();
-        }
-
-        /// Submit queued SQEs and wait for the ring wait's completion, failing
-        /// by the test timeout instead of blocking forever.
-        fn ring_wait_completion(ring: &mut IoUring) -> CqueueEntry {
-            if let Err(error) = ring.submit_and_wait(Some(TEST_TIMEOUT), true) {
-                assert_eq!(error.raw_os_error(), Some(libc::ETIME), "{error}");
-            }
-
-            let cqe = ring
-                .completion()
-                .next()
-                .expect("no ring wait completion by the test timeout");
-            assert_eq!(cqe.user_data(), RING_WAIT_USER_DATA);
-            cqe
+            assert!(ring.completion_is_empty());
         }
 
         /// Wait until `count` waits are queued on the word, failing by the test
@@ -1158,17 +1252,17 @@ pub mod tests {
             // Arm against a fresh observation.
             let parker = Parker::new();
             let unparker = parker.unparker();
-            let mut ring = ring();
+            let mut ring = TestRing::new();
             let seen = parker.observe();
             let arm = parker.arm_ring(seen);
             assert!(arm.still_idle());
 
             // Notify before the wait reaches the kernel, then submit it.
             unparker.unpark();
-            arm.install(&mut ring.submission());
+            ring.stage(&arm);
 
             // The kernel's compare failed, so the wait completed with EAGAIN.
-            let cqe = ring_wait_completion(&mut ring);
+            let cqe = ring.wait();
             assert_eq!(cqe.result(), -libc::EAGAIN);
 
             drop(arm);
@@ -1186,7 +1280,7 @@ pub mod tests {
             let parker = Parker::new();
             parker.word.store(!WAITERS, Ordering::Relaxed);
             let unparker = parker.unparker();
-            let mut ring = ring();
+            let mut ring = TestRing::new();
             queue_ring_wait(&parker, &mut ring);
 
             // Park idle, and notify once the owner's wait is queued behind the
@@ -1204,9 +1298,9 @@ pub mod tests {
             assert!(woken.is_some(), "the ring wait absorbed the idle wake");
 
             // The ring wait is still queued, so running task work posts nothing.
-            run_task_work(&mut ring);
+            ring.run_task_work();
             assert!(
-                ring.completion().is_empty(),
+                ring.completion_is_empty(),
                 "the idle wake released the ring wait"
             );
 
@@ -1215,15 +1309,15 @@ pub mod tests {
             let seen = parker.observe();
             unparker.unpark();
             assert!(!parker.arm_ring(seen).still_idle());
-            run_task_work(&mut ring);
-            assert!(ring.completion().is_empty());
+            ring.run_task_work();
+            assert!(ring.completion_is_empty());
 
             // A ring park reuses it, and a notification releases it.
             let seen = parker.observe();
             let arm = parker.arm_ring(seen);
             assert!(arm.still_idle());
             let producer = std::thread::spawn(move || unparker.unpark());
-            let cqe = ring_wait_completion(&mut ring);
+            let cqe = ring.wait();
             producer.join().unwrap();
             assert_eq!(cqe.result(), 0);
             drop(arm);
@@ -1323,12 +1417,12 @@ mod loom_tests {
     #[derive(Default)]
     struct Ring {
         /// Whether a ring wait was installed and its completion is not yet
-        /// reaped, the inverse of the driver's `ring_wait_needed` flag.
+        /// reaped, the inverse of the driver's `RingWait::needed` flag.
         live: bool,
     }
 
     /// Queue a modeled ring wait that compares against `snapshot`, as the
-    /// kernel does when the enter after [`ArmGuard::install`] submits it.
+    /// kernel does when the driver submits it.
     fn install_ring_wait(parker: &Parker, snapshot: u32) {
         let mut queue = parker.word.futex.lock().unwrap();
         assert!(

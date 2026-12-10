@@ -80,32 +80,27 @@ impl<T> Secret<T> {
     /// Use this when you need to transfer ownership of the secret value (e.g.,
     /// for APIs that consume the value).
     #[inline]
-    pub fn expose_unwrap(mut self) -> T {
-        let ptr = &raw mut *self.0;
-        // SAFETY:
-        // Pointer obtained while self.0 is still initialized,
-        // self.0 is initialized and we have exclusive access
-        let value = unsafe { ManuallyDrop::take(&mut self.0) };
-
-        // Prevent Secret::drop from running (would double-zeroize or double-free on panic)
-        core::mem::forget(self);
-
-        // SAFETY: uses raw pointer (not reference) to zero memory after drop
-        unsafe { zeroize_ptr(ptr) };
-
-        value
+    pub fn expose_unwrap(self) -> T {
+        // Skip Secret::drop, which would drop the value a second time.
+        let mut this = ManuallyDrop::new(self);
+        let ptr: *mut T = &raw mut *this.0;
+        // SAFETY: `this.0` is initialized and never used again. The value is read out and its
+        // old location zeroed through `ptr` alone, so no later borrow invalidates `ptr`.
+        unsafe {
+            let value = ptr.read();
+            zeroize_ptr(ptr);
+            value
+        }
     }
 }
 
 impl<T> Drop for Secret<T> {
     fn drop(&mut self) {
-        let ptr = &raw mut *self.0;
-        // SAFETY:
-        // - Pointer obtained while self.0 is still initialized
-        // - ManuallyDrop::drop: self.0 is initialized and we have exclusive access
-        // - zeroize_ptr: uses raw pointer (not reference) to zero memory after drop
+        let ptr: *mut T = &raw mut *self.0;
+        // SAFETY: `self.0` is initialized and never used again. The value is dropped and its
+        // location zeroed through `ptr` alone, so no later borrow invalidates `ptr`.
         unsafe {
-            ManuallyDrop::drop(&mut self.0);
+            ptr.drop_in_place();
             zeroize_ptr(ptr);
         }
     }
@@ -140,8 +135,50 @@ impl<T: CtEq> PartialEq for Secret<T> {
 impl<T: CtEq> Eq for Secret<T> {}
 
 #[cfg(test)]
+#[commonware_macros::test_group("miri")]
 mod tests {
     use super::*;
+    use core::{cell::Cell, mem::MaybeUninit};
+
+    /// Counts how many times it is dropped.
+    struct CountsDrops<'a>(&'a Cell<u32>);
+
+    impl Drop for CountsDrops<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn test_drop_runs_inner_destructor_once() {
+        let drops = Cell::new(0);
+        drop(Secret::new(CountsDrops(&drops)));
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn test_drop_zeroes_memory() {
+        let mut slot = MaybeUninit::new(Secret::new([0xAAu8; 32]));
+        // SAFETY: `slot` holds an initialized `Secret`, which is dropped only here.
+        unsafe { slot.assume_init_drop() };
+        // SAFETY: `slot` still owns its memory, and `Secret::drop` wrote every byte of it.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                slot.as_ptr().cast::<u8>(),
+                core::mem::size_of::<Secret<[u8; 32]>>(),
+            )
+        };
+        assert_eq!(bytes, [0u8; 32]);
+    }
+
+    #[test]
+    fn test_expose_unwrap_does_not_drop_inner() {
+        let drops = Cell::new(0);
+        let value = Secret::new(CountsDrops(&drops)).expose_unwrap();
+        assert_eq!(drops.get(), 0);
+        drop(value);
+        assert_eq!(drops.get(), 1);
+    }
 
     #[test]
     fn test_debug_redacted() {

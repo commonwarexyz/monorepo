@@ -13,7 +13,8 @@
 //! and the page cache.
 
 use super::{
-    CHECKSUM_SIZE, CacheRef, Replay,
+    CHECKSUM_SIZE, CacheRef, Replay, WarmError,
+    cache::PageLease,
     read::PageReader,
     view::{Tail, View},
 };
@@ -47,13 +48,11 @@ struct SealedInner<B: Blob> {
     /// blob (via the page cache).
     partial_page: Option<IoBuf>,
 
-    /// Reference to the page cache used for reads of full pages.
-    cache_ref: CacheRef,
-
-    /// Page-cache id. [`super::Writer::seal`] preserves the writer id so hot full pages remain
-    /// valid across the transition. Snapshots share this identity. Full pages stay immutable within
-    /// one writer incarnation, and each snapshot owns its frozen partial page.
-    id: u64,
+    /// Page-cache identity for reads of full pages. The writer that produced this handle and every
+    /// other handle it produced share it. Hot full pages remain valid across
+    /// [`super::Writer::seal`], and the blob is retired with the last handle. Full pages stay
+    /// immutable within one writer incarnation, and each snapshot owns its frozen partial page.
+    lease: Arc<PageLease>,
 }
 
 impl<B: Blob> Sealed<B> {
@@ -62,16 +61,14 @@ impl<B: Blob> Sealed<B> {
         blob: Arc<B>,
         size: u64,
         partial_page: Option<IoBuf>,
-        cache_ref: CacheRef,
-        id: u64,
+        lease: Arc<PageLease>,
     ) -> Self {
         Self {
             inner: Arc::new(SealedInner {
                 blob,
                 size,
                 partial_page,
-                cache_ref,
-                id,
+                lease,
             }),
         }
     }
@@ -79,6 +76,11 @@ impl<B: Blob> Sealed<B> {
     /// Returns the size of the blob.
     pub fn size(&self) -> u64 {
         self.inner.size
+    }
+
+    /// Returns the page cache the view reads through.
+    pub fn page_cache(&self) -> &CacheRef {
+        self.inner.lease.cache_ref()
     }
 
     /// Logical offset at which the partial-page bytes begin. Equal to `size` when there is no
@@ -96,8 +98,7 @@ impl<B: Blob> Sealed<B> {
     fn view(&self) -> View<'_, B> {
         View {
             blob: &self.inner.blob,
-            cache_ref: &self.inner.cache_ref,
-            id: self.inner.id,
+            lease: &self.inner.lease,
             size: self.inner.size,
             tail_offset: self.partial_offset(),
             tail: Tail::Sealed(
@@ -173,6 +174,27 @@ impl<B: Blob> Sealed<B> {
         self.view().read_ranges_into(buf, ranges).await
     }
 
+    /// Read the pages covering the `(offset, len)` byte ranges (ascending by offset) into the page
+    /// cache ahead of their first read. Returns how many pages were read from the blob. The count
+    /// excludes pages already cached and pages joined from another reader's read of them.
+    ///
+    /// Each call considers at most half of the page cache's Main capacity (at least one page),
+    /// starting at the lowest offsets. This limit includes resident pages and pages already
+    /// being read. Use a smaller total budget when warming multiple blobs together.
+    ///
+    /// Residency is best effort. Warmed pages are not pinned. They stay cached until their first
+    /// read only while the page cache's Main section, not the whole cache, has room for them
+    /// alongside the pages it admits in the meantime.
+    ///
+    /// A page that fails validation, or that a failed read never supplies, is not cached. A
+    /// failed read does not stop the others. Once every read finishes, the error includes how
+    /// many valid pages the warm read and cached. A read that joins a failed read of the warm's
+    /// fails with it. Dropping the future releases the reads it joined. A read it started still
+    /// completes if another reader joined it.
+    pub async fn warm(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
+        self.view().warm(ranges).await
+    }
+
     /// Like [`Self::read_many_into`], but synchronous and cache-only. Returns the indices of
     /// items that require a blob read. Their slots in `buf` hold unspecified bytes.
     pub fn try_read_many_sync_into(
@@ -207,7 +229,7 @@ impl<B: Blob> Sealed<B> {
         buffer_size: NonZeroUsize,
         read_options: ReadOptions,
     ) -> Result<Replay<B>, Error> {
-        let page_size_nz = self.inner.cache_ref.page_size();
+        let page_size_nz = self.inner.lease.cache_ref().page_size();
         let page_size: u64 = page_size_nz.widen();
         let physical_page_size = page_size
             .checked_add(CHECKSUM_SIZE)
@@ -242,7 +264,7 @@ impl<B: Blob> Sealed<B> {
     /// [`super::Writer::seal`].
     #[cfg(test)]
     pub(super) fn cache_id(&self) -> u64 {
-        self.inner.id
+        self.inner.lease.id()
     }
 }
 

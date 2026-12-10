@@ -1,6 +1,6 @@
-//! Runtime configuration, task placement, worker reservations, pool, search
-//! and park, and cleanup tests, with hooks that pause a pool worker at a point
-//! of its park or at an overflow of its run queue.
+//! Runtime configuration, task placement, worker reservations, pool, search and
+//! park, and cleanup tests, with hooks that pause a pool worker at a point of
+//! its park.
 
 use super::{
     super::{
@@ -11,12 +11,15 @@ use super::{
         idle::tests::{WakePoint, on_wake_point},
         operation::{Operation, start_sync},
         park::{Unparker, tests::waiting},
+        pool::tests::on_next_overflow,
         queue::CAPACITY,
         request::{RecvRequest, Request, RequestOutput, SyncRequest},
         slab::Id,
         sleep,
-        task::{Task, tests::cancelled},
-        tasks::tests::AFTER_INSERT,
+        task::{
+            Task,
+            tests::{AFTER_INSERT, cancelled},
+        },
         waiter::{Observer, WaiterId},
         wheel::BUDGET,
     },
@@ -27,7 +30,7 @@ use crate::{
     Resolver as _, Runner as _, Sink as _, Storage as _, Stream as _, WriteOptions,
     utils::{extract_panic_message, reschedule},
 };
-use commonware_utils::sync::OwnedAsyncMutexGuard;
+use commonware_utils::{channel::oneshot, sync::OwnedAsyncMutexGuard};
 use futures::{
     FutureExt,
     executor::block_on,
@@ -437,7 +440,8 @@ pub enum ParkPoint {
 /// the worker's index, and the point.
 type ParkHook = (usize, u32, ParkPoint, Box<dyn FnOnce() + Send>);
 
-/// Whether a park hook was ever installed, so parks otherwise skip the lock.
+/// Whether a park hook is installed, so parks otherwise skip the lock. Set and
+/// cleared under the hook list's lock.
 static PARK_HOOKS_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Callbacks each run once by one pool worker at one point of its park.
@@ -448,9 +452,8 @@ static PARK_HOOKS: Mutex<Vec<ParkHook>> = Mutex::new(Vec::new());
 /// any borrow of the worker's local state, so it may borrow that state or
 /// install another hook.
 fn on_next_park(pool: &Pool, index: u32, point: ParkPoint, hook: impl FnOnce() + Send + 'static) {
-    PARK_HOOKS
-        .lock()
-        .push((ptr::from_ref(pool).addr(), index, point, Box::new(hook)));
+    let mut hooks = PARK_HOOKS.lock();
+    hooks.push((ptr::from_ref(pool).addr(), index, point, Box::new(hook)));
     PARK_HOOKS_ARMED.store(true, Ordering::Release);
 }
 
@@ -466,20 +469,33 @@ pub fn when_current_worker_waits(hook: impl FnOnce() + Send + 'static) {
     on_next_park(&local.shared.pool, index, ParkPoint::BeforeWait, hook);
 }
 
-/// Remove the hook installed for this worker at this point of its park, if
-/// any, and run it once the hook list is unlocked. The caller holds no borrow
-/// of the worker's local state.
-pub fn at_park(pool: &Pool, index: u32, point: ParkPoint) {
+/// Remove the hook installed for the calling pool worker at this point of its
+/// park, if any, and run it once the hook list is unlocked and the worker's
+/// local state is no longer borrowed. The caller holds no borrow of that state.
+/// Does nothing on a dedicated worker.
+pub fn at_park(point: ParkPoint) {
     if !PARK_HOOKS_ARMED.load(Ordering::Acquire) {
         return;
     }
-    let key = ptr::from_ref(pool).addr();
     let hook = {
+        let local = Local::current().expect("a park hook runs on a worker");
+        let local = local.borrow();
+        let Role::Pool(index) = local.role() else {
+            return;
+        };
+        let key = ptr::from_ref(&*local.shared.pool).addr();
         let mut hooks = PARK_HOOKS.lock();
-        hooks
+        let hook = hooks
             .iter()
             .position(|hook| hook.0 == key && hook.1 == index && hook.2 == point)
-            .map(|at| hooks.swap_remove(at).3)
+            .map(|at| hooks.swap_remove(at).3);
+
+        // Under the lock, so a concurrent registration sets the flag after this
+        // clears it.
+        if hooks.is_empty() {
+            PARK_HOOKS_ARMED.store(false, Ordering::Release);
+        }
+        hook
     };
     if let Some(hook) = hook {
         hook();
@@ -490,47 +506,6 @@ thread_local! {
     /// Callback run once by this thread's runner after the pool has closed and
     /// before the supervision tree is aborted.
     static BEFORE_ABORT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
-}
-
-/// A callback for a pool's next run queue overflow, keyed by the pool's
-/// address.
-type OverflowHook = (usize, Box<dyn FnOnce() + Send>);
-
-/// Whether an overflow hook was ever installed, so overflows otherwise skip
-/// the lock.
-static OVERFLOW_HOOKS_ARMED: AtomicBool = AtomicBool::new(false);
-
-/// Callbacks each run once by the worker whose run queue overflows next.
-static OVERFLOW_HOOKS: Mutex<Vec<OverflowHook>> = Mutex::new(Vec::new());
-
-/// Run `hook` when a run queue of `pool` next overflows, after it hands over
-/// its newest half and before the batch reaches the global queue. The hook runs
-/// on the overflowing worker's thread once the hook list is unlocked, but while
-/// that worker's local state is borrowed, so it must not reach that state.
-fn on_next_overflow(pool: &Pool, hook: impl FnOnce() + Send + 'static) {
-    OVERFLOW_HOOKS
-        .lock()
-        .push((ptr::from_ref(pool).addr(), Box::new(hook)));
-    OVERFLOW_HOOKS_ARMED.store(true, Ordering::Release);
-}
-
-/// Remove the hook installed for this pool's next overflow, if any, and run it
-/// once the hook list is unlocked.
-pub fn before_overflow(pool: &Pool) {
-    if !OVERFLOW_HOOKS_ARMED.load(Ordering::Acquire) {
-        return;
-    }
-    let key = ptr::from_ref(pool).addr();
-    let hook = {
-        let mut hooks = OVERFLOW_HOOKS.lock();
-        hooks
-            .iter()
-            .position(|hook| hook.0 == key)
-            .map(|at| hooks.swap_remove(at).1)
-    };
-    if let Some(hook) = hook {
-        hook();
-    }
 }
 
 /// Whether worker `index` of `pool` is published idle and waits for a wake,
@@ -2723,12 +2698,12 @@ fn test_shutdown_cancels_tasks_before_destruction() {
                         let pool = Arc::downgrade(&shared.pool);
                         if matches!(placement, Placement::Foreign) {
                             thread::spawn(move || {
-                                assert!(shared.tasks.register(future, pool).is_ok())
+                                assert!(Task::register(future, &shared.tasks, pool).is_ok())
                             })
                             .join()
                             .unwrap();
                         } else {
-                            assert!(shared.tasks.register(future, pool).is_ok());
+                            assert!(Task::register(future, &shared.tasks, pool).is_ok());
                         }
 
                         handles.push(handle);
@@ -3478,7 +3453,7 @@ fn test_cleanup_runs_released_wakers_before_waiting_for_retained_io() {
     // or the watchdog releases it.
     let (directory, file) = make_file("cleanup_released_wakers");
     let permit = Arc::new(Mutex::new(Some(
-        file.durability.clone().try_lock_owned().unwrap(),
+        file.gate().clone().try_lock_owned().unwrap(),
     )));
     let released = Arc::new(AtomicBool::new(false));
     let waited = Runner::new(config().with_worker_threads(1)).start(|_| async {
@@ -5282,7 +5257,7 @@ fn test_claim_without_mail_takes_nothing_and_keeps_kernel_service_deferred() {
 #[test]
 fn test_permit_released_after_drive_service_is_polled_before_waiting() {
     let (directory, file) = make_file("drive_permit");
-    let permit = file.durability.clone().try_lock_owned().unwrap();
+    let permit = file.gate().clone().try_lock_owned().unwrap();
     let rescued = Arc::new(AtomicBool::new(false));
     Runner::new(config()).start({
         let rescued = rescued.clone();
@@ -5325,7 +5300,7 @@ fn test_permit_released_after_drive_service_is_polled_before_waiting() {
 #[test]
 fn test_permit_released_after_cleanup_service_is_polled_before_waiting() {
     let (directory, file) = make_file("cleanup_permit");
-    let permit = file.durability.clone().try_lock_owned().unwrap();
+    let permit = file.gate().clone().try_lock_owned().unwrap();
     let rescued = Arc::new(AtomicBool::new(false));
     let (stopped, progress) = mpsc::channel();
     let watchdog = Arc::new(Mutex::new(None));
@@ -5396,10 +5371,7 @@ fn test_wake_from_a_destructor_during_teardown_leaves_no_runnable() {
                 });
                 let shared = context.shared.clone();
                 assert!(
-                    shared
-                        .tasks
-                        .register(future, Arc::downgrade(&shared.pool))
-                        .is_ok()
+                    Task::register(future, &shared.tasks, Arc::downgrade(&shared.pool)).is_ok()
                 );
             }
             while slots.iter().any(|slot| slot.lock().is_none()) {

@@ -63,11 +63,14 @@
 //!
 //! # I/O in Flight
 //!
-//! Workers never refuse I/O or limit how much network I/O is in flight. Every
-//! network request is submitted to the kernel and waits there for its socket,
-//! so a receive waiting on its peer cannot hold back the send that answers it.
-//! Each worker keeps at most [`Config::with_storage_queue_depth`] storage
-//! requests in flight, and further ones wait on the worker in order.
+//! Open workers never refuse I/O or limit how much network I/O is in flight. A
+//! network request is submitted to the kernel as soon as its worker's
+//! submission queue has room and waits there for its socket, so a receive
+//! waiting on its peer cannot hold back the send that answers it. A network
+//! request whose deadline passes, and a network request or read whose future is
+//! dropped or whose worker closes before staging, end without reaching the
+//! kernel. Each worker keeps at most [`Config::with_storage_queue_depth`]
+//! storage requests in flight, and further ones wait on the worker in order.
 //! [`Config::with_ring_size`] only bounds how many requests one submission
 //! passes to the kernel. Completions that do not fit in the completion queue
 //! wait in the kernel. A completion the kernel drops fails its worker, and the
@@ -100,19 +103,23 @@
 //! ```
 
 mod deadlines;
+mod deferred;
 mod driver;
 mod idle;
 mod mailbox;
 pub(crate) mod operation;
+mod panics;
 mod park;
 mod pool;
 mod queue;
+mod queues;
 pub(crate) mod request;
 mod runtime;
 mod slab;
 mod sleep;
 pub(crate) mod sockaddr;
 mod spinner;
+mod sync;
 mod sys;
 mod task;
 mod tasks;
