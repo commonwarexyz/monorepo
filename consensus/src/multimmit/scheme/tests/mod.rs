@@ -12,6 +12,7 @@ macro_rules! for_each_suite {
         $test::<Bls<MinSig>>();
         $test::<Bls<MinPk, bls12381::Aggregate>>();
         $test::<Ed25519>();
+        $test::<FnDsa<FnDsa512>>();
         $test::<Mock>();
     }};
 }
@@ -45,7 +46,7 @@ use crate::{
         },
         config::{Parameters, Protocol},
         mocks::{
-            Bls, Committee, Ed25519, Fixture as Suite, Mock,
+            Bls, Committee, Ed25519, Fixture as Suite, FnDsa, Mock,
             keys::{self, digest},
         },
         types::{
@@ -67,6 +68,7 @@ use commonware_cryptography::{
     ed25519::{PrivateKey as Ed25519PrivateKey, PublicKey as Ed25519PublicKey},
     sha256::Digest,
 };
+use commonware_cryptography_fn_dsa::FnDsa512;
 use commonware_parallel::{Rayon, Sequential};
 use commonware_utils::{Faults as _, N5f1, NZUsize, Participant, TestRng, test_rng};
 use fixture::{
