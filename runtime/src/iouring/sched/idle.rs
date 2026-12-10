@@ -654,13 +654,13 @@ impl<'a> Searcher<'a> {
         // waiting. This look stops before the run queues, so it does not cover
         // a backlog whose kick the returned count suppressed. The last count is
         // handed on as a last return does, after the withdrawal so the wake
-        // cannot claim this worker. This worker goes to take a global runnable,
-        // so the check counts only the others, and a global push wakes a worker
-        // regardless of counts. A claim's count stays held until the worker
-        // returns it before any user code.
+        // cannot claim this worker. The handoff is not gated on remaining work:
+        // this worker can run callbacks before it takes the global runnable,
+        // and they may wait for that runnable. A claim's count stays held until
+        // the worker returns it before any user code.
         if !queues.global().is_empty() {
             if !self.withdraw() && last {
-                idle.kick_if(|| queues.has_work(1));
+                idle.kick();
             }
             return Park::Run;
         }
