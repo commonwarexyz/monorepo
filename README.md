@@ -146,3 +146,5 @@ claude mcp add --transport http commonware-library https://mcp.commonware.xyz
 ## Support
 
 If you have any questions about using the Commonware Library, we encourage you to post in [GitHub Discussions](https://github.com/commonwarexyz/monorepo/discussions). We're happy to help!
+
+<!-- Selective CI demo change (DO NOT MERGE). -->
