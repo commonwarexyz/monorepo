@@ -1551,6 +1551,12 @@ pub(super) fn end_outside_offload_setup() {
     });
 }
 
+/// The calling thread's count of timed inline outside spawns still executing.
+#[cfg(test)]
+pub(super) fn outside_inline_depth() -> u32 {
+    OUTSIDE_BUDGET.with_borrow(|budget| budget.inline_depth)
+}
+
 fn update_ewma(current: u64, next: u64) -> u64 {
     let weighted = u128::from(current) * u128::from(EWMA_PREVIOUS_WEIGHT)
         + u128::from(next) * u128::from(EWMA_NEXT_WEIGHT);

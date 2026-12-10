@@ -4205,38 +4205,64 @@ mod test {
         );
 
         // An unwinding inline outside closure must restore budget depth and release its site token.
+        // Seed a ~60us job, above the clock-free micro-job floor, so the panicking call runs on the
+        // timed path that holds both the budget guard and the site token. The panicking call
+        // records the depth and token it sees, since a failed check inside it would also unwind.
         let unwind_strategy = Rayon::with_pool(Arc::new(
             ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap(),
         ));
+        let observed = Arc::new(Mutex::new(None));
         let submit_panic_or_ok = |s: &Rayon, should_panic: bool| {
-            s.spawn(16, move |_| {
-                assert!(!should_panic, "expected inline panic");
+            let observed = Arc::clone(&observed);
+            s.spawn(16, move |s| {
+                if should_panic {
+                    let (_, in_flight, _) = s.policy.as_ref().unwrap().single_outside_spawn_state();
+                    *observed.lock() = Some((crate::policy::outside_inline_depth(), in_flight));
+                    panic!("expected inline panic");
+                }
+                rayon::spin(Duration::from_micros(60));
                 crate::rayon::current_thread_index().is_some()
             })
         };
-        let release_two = Arc::new(AtomicBool::new(false));
-        let barrier_two = Arc::new(std::sync::Barrier::new(3));
-        for _ in 0..2 {
-            let release_two = Arc::clone(&release_two);
-            let barrier_two = Arc::clone(&barrier_two);
-            unwind_strategy.groups.pool().spawn(move || {
-                barrier_two.wait();
-                while !release_two.load(Ordering::Acquire) {
-                    std::hint::spin_loop();
-                }
-            });
-        }
-        barrier_two.wait();
-        let seed_fut = submit_panic_or_ok(&unwind_strategy, false);
-        std::thread::sleep(Duration::from_millis(2));
-        release_two.store(true, Ordering::Release);
-        assert!(futures::executor::block_on(seed_fut));
-        let _ = futures::executor::block_on(submit_panic_or_ok(&unwind_strategy, false));
 
+        // Hold both workers across the cold seed and the following offload probe so each records
+        // a hand-off overhead of at least 2ms, well above the seeded job time.
+        let hold_two = || {
+            let release = Arc::new(AtomicBool::new(false));
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            for _ in 0..2 {
+                let release = Arc::clone(&release);
+                let barrier = Arc::clone(&barrier);
+                unwind_strategy.groups.pool().spawn(move || {
+                    barrier.wait();
+                    while !release.load(Ordering::Acquire) {
+                        std::hint::spin_loop();
+                    }
+                });
+            }
+            barrier.wait();
+            release
+        };
+        for _ in 0..2 {
+            let release = hold_two();
+            let fut = submit_panic_or_ok(&unwind_strategy, false);
+            std::thread::sleep(Duration::from_millis(2));
+            release.store(true, Ordering::Release);
+            assert!(futures::executor::block_on(fut));
+        }
+
+        // Refill the inline budget so the panicking call runs inline.
+        std::thread::sleep(Duration::from_millis(5));
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(submit_panic_or_ok(&unwind_strategy, true));
         }));
         assert!(unwound.is_err());
+        assert_eq!(
+            *observed.lock(),
+            Some((1, true)),
+            "panicking call must run inline under the budget guard and hold the site token"
+        );
+        assert_eq!(crate::policy::outside_inline_depth(), 0);
         let (_, panic_in_flight, _) = unwind_strategy
             .policy
             .as_ref()
