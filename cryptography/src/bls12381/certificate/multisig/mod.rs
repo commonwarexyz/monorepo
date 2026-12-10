@@ -1927,6 +1927,138 @@ mod tests {
         aggregates_reject_malformed_and_cancelling::<MinSig>();
     }
 
+    /// Cancelling keys (P and -P, both with valid PoPs) must yield identical verdicts across every
+    /// subset of known terms, and an identity aggregate must be rejected for every mask.
+    fn aggregates_known_invariance_with_cancelling_keys<V: Variant>() {
+        use crate::bls12381::primitives::ops;
+        use commonware_math::algebra::Additive;
+
+        let mut rng = test_rng();
+        let identity_keys: Vec<_> = (0..3)
+            .map(|_| Ed25519PrivateKey::random(&mut rng).public_key())
+            .collect();
+        let sk0 = Private::random(&mut rng);
+        let sk1 = Private::random(&mut rng);
+        let sk2 = sk1.expose(|s| Private::new(Scalar::zero() - s));
+        let consensus_keys = [sk0, sk1, sk2];
+        let participants: BiMap<ed25519::PublicKey, V::Public> = identity_keys
+            .into_iter()
+            .zip(consensus_keys.iter().map(compute_public::<V>))
+            .try_collect()
+            .unwrap();
+
+        // Every key has a valid proof of possession.
+        for sk in &consensus_keys {
+            let pk = compute_public::<V>(sk);
+            let pop = ops::sign_proof_of_possession::<V>(sk, NAMESPACE);
+            ops::verify_proof_of_possession::<V>(&pk, NAMESPACE, &pop).unwrap();
+        }
+
+        let schemes: Vec<_> = consensus_keys
+            .into_iter()
+            .map(|sk| {
+                Scheme::<ed25519::PublicKey, V>::signer(NAMESPACE, participants.clone(), sk)
+                    .unwrap()
+            })
+            .collect();
+        let verifier = Scheme::<ed25519::PublicKey, V>::verifier(NAMESPACE, participants);
+        let delta = V::Signature::generator() * &Scalar::random(&mut rng);
+
+        // Check both shapes: (1) cancelling pair on subject(1) + honest on subject(0),
+        // (2) all three on subject(0).
+        for subjects in [[0usize, 1, 1], [0, 0, 0]] {
+            let attestations: Vec<_> = schemes
+                .iter()
+                .zip(subjects)
+                .map(|(scheme, s)| scheme.sign::<Sha256Digest>(subject(s)).unwrap())
+                .collect();
+            for (att, s) in attestations.iter().zip(subjects) {
+                assert!(verifier.verify_attestation::<_, Sha256Digest>(
+                    &mut rng,
+                    subject(s),
+                    att,
+                    &Sequential
+                ));
+            }
+            let assembled = verifier.aggregate(non_empty![@&attestations]).unwrap();
+            let decoded = Lazy::<aggregate::Signature<V>>::decode_cfg(
+                assembled.encode(),
+                &Scheme::<ed25519::PublicKey, V>::aggregate_codec_config(3),
+            )
+            .unwrap();
+            let inner = *decoded.get().unwrap().inner();
+            let corrupted =
+                Lazy::<aggregate::Signature<V>>::deferred(&mut (inner + &delta).encode(), ());
+
+            let base_terms: Vec<Term<'_, _, Sha256Digest>> = attestations
+                .iter()
+                .zip(subjects)
+                .map(|(att, s)| Term {
+                    signer: att.signer,
+                    subject: subject(s),
+                    known: None,
+                })
+                .collect();
+            let expected_valid =
+                verifier.verify_aggregate(&mut rng, &base_terms, &decoded, &Sequential);
+            assert!(expected_valid);
+            assert!(!verifier.verify_aggregate(&mut rng, &base_terms, &corrupted, &Sequential));
+
+            for mask in 0u8..8 {
+                let mut terms = base_terms.clone();
+                for (i, term) in terms.iter_mut().enumerate() {
+                    if (mask >> i) & 1 == 1 {
+                        term.known = Some(&attestations[i]);
+                    }
+                }
+                assert_eq!(
+                    verifier.verify_aggregate(&mut rng, &terms, &decoded, &Sequential),
+                    expected_valid,
+                    "subjects={subjects:?} mask={mask:#05b} valid aggregate verdict must match no-known"
+                );
+                assert!(
+                    !verifier.verify_aggregate(&mut rng, &terms, &corrupted, &Sequential),
+                    "subjects={subjects:?} mask={mask:#05b} corrupted aggregate must fail"
+                );
+            }
+        }
+
+        // An in-memory identity aggregate (sum of cancelling pair on one subject) must be rejected
+        // for every subset of known terms.
+        let pair_atts = [
+            schemes[1].sign::<Sha256Digest>(subject(1)).unwrap(),
+            schemes[2].sign::<Sha256Digest>(subject(1)).unwrap(),
+        ];
+        let identity_agg = verifier.aggregate(non_empty![@&pair_atts]).unwrap();
+        assert_eq!(*identity_agg.get().unwrap().inner(), V::Signature::zero());
+        let pair_terms: Vec<Term<'_, _, Sha256Digest>> = pair_atts
+            .iter()
+            .map(|att| Term {
+                signer: att.signer,
+                subject: subject(1),
+                known: None,
+            })
+            .collect();
+        for mask in 0u8..4 {
+            let mut terms = pair_terms.clone();
+            for (i, term) in terms.iter_mut().enumerate() {
+                if (mask >> i) & 1 == 1 {
+                    term.known = Some(&pair_atts[i]);
+                }
+            }
+            assert!(
+                !verifier.verify_aggregate(&mut rng, &terms, &identity_agg, &Sequential),
+                "identity aggregate must fail for mask={mask:#04b}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_aggregates_known_invariance_with_cancelling_keys() {
+        aggregates_known_invariance_with_cancelling_keys::<MinPk>();
+        aggregates_known_invariance_with_cancelling_keys::<MinSig>();
+    }
+
     #[cfg(feature = "arbitrary")]
     mod conformance {
         use super::*;
