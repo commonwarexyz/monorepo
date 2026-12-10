@@ -15,11 +15,9 @@
 pub mod mocks;
 
 #[commonware_macros::stability(ALPHA)]
-use super::claims::{self, Owned, Prepared};
-#[commonware_macros::stability(ALPHA)]
 use crate::{
     Digest,
-    certificate::{Aggregator, Item},
+    certificate::{Aggregator, Item, distinct_terms},
 };
 use crate::{
     PublicKey,
@@ -39,6 +37,8 @@ use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, Read, ReadExt, Write, types::lazy::Lazy,
 };
+#[commonware_macros::stability(ALPHA)]
+use commonware_math::algebra::Additive;
 use commonware_parallel::Strategy;
 use commonware_utils::{
     Participant, Widen,
@@ -400,20 +400,71 @@ impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
         D: Digest,
     {
         // Decoding signatures and building messages dominate preparation, so items prepare in
-        // parallel.
+        // parallel. Ok(valid) settles an item without pairing; Err((signature, terms)) queues a
+        // claim for the batch.
         let prepared = strategy.map_collect_vec(items, |item| {
-            claims::prepare::<_, _, V, _>(
-                self.participants.len(),
-                item,
-                |aggregate| aggregate.get().map(|signature| *signature.inner()),
-                |signer, subject| {
-                    Some(Owned {
-                        public: *self.participants.value(signer.into())?,
-                        namespace: subject.namespace(&self.namespace),
-                        message: subject.message(),
-                    })
-                },
-            )
+            match item {
+                Item::Attestation {
+                    subject,
+                    attestation,
+                } => {
+                    let Some(signature) = attestation.signature.get() else {
+                        return Ok(false);
+                    };
+                    let Some(&public) = self.participants.value(attestation.signer.into()) else {
+                        return Ok(false);
+                    };
+                    Err((
+                        *signature,
+                        vec![(
+                            public,
+                            subject.namespace(&self.namespace),
+                            subject.message(),
+                        )],
+                    ))
+                }
+                Item::Aggregate { terms, aggregate } => {
+                    if !distinct_terms(self.participants.len(), terms) {
+                        return Ok(false);
+                    }
+                    let Some(mut remainder) = aggregate.get().map(|signature| *signature.inner())
+                    else {
+                        return Ok(false);
+                    };
+                    // Wire decoding rejects the identity signature; reject it here too before any
+                    // subtraction so in-memory and decoded aggregates agree for every known mask.
+                    if remainder == V::Signature::zero() {
+                        return Ok(false);
+                    }
+                    let mut remaining = Vec::with_capacity(terms.len());
+                    for term in terms.iter() {
+                        let Some(known) = term.known else {
+                            let Some(&public) = self.participants.value(term.signer.into()) else {
+                                return Ok(false);
+                            };
+                            remaining.push((
+                                public,
+                                term.subject.namespace(&self.namespace),
+                                term.subject.message(),
+                            ));
+                            continue;
+                        };
+                        if known.signer != term.signer {
+                            return Ok(false);
+                        }
+                        let Some(known) = known.signature.get() else {
+                            return Ok(false);
+                        };
+                        remainder -= known;
+                    }
+
+                    // Every term was discharged, so the aggregate must equal the known signatures.
+                    if remaining.is_empty() {
+                        return Ok(remainder == V::Signature::zero());
+                    }
+                    Err((remainder, remaining))
+                }
+            }
         });
 
         let mut verdicts = vec![false; items.len()];
@@ -421,19 +472,18 @@ impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
         let mut entries = Vec::<batch::Claim<'_, V>>::with_capacity(items.len());
         for (position, prepared) in prepared.iter().enumerate() {
             match prepared {
-                Prepared::Settled(valid) => verdicts[position] = *valid,
-                Prepared::Claim { signature, terms } => {
+                Ok(valid) => verdicts[position] = *valid,
+                Err((signature, terms)) => {
                     verdicts[position] = true;
                     positions.push(position);
                     entries.push(batch::Claim {
                         signature: *signature,
                         terms: terms
-                            .as_slice()
                             .iter()
-                            .map(|term| batch::Term {
-                                public: term.public,
-                                namespace: term.namespace,
-                                message: &term.message,
+                            .map(|(public, namespace, message)| batch::Term {
+                                public: *public,
+                                namespace,
+                                message: message.as_ref(),
                             })
                             .collect(),
                     });
