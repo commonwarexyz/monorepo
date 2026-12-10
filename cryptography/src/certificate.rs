@@ -902,7 +902,7 @@ impl<S: Scheme, Sc: Clone + Send + Sync + 'static> crate::certificate::Provider
 /// Derives a certificate codec configuration for a specific `Scope`.
 ///
 /// Single-scheme configurations (`()` and `usize`) do not vary by scope and return themselves.
-/// Multi-era configurations resolve `scope` to the active era's configuration.
+/// Indexed configurations resolve `scope` to the active era's configuration.
 pub trait ScopeCfg<Scope>: Clone + Send + Sync + 'static {
     /// Returns the certificate codec configuration for `scope`.
     fn for_scope(&self, scope: Scope) -> Result<Self, CodecError>;
@@ -940,7 +940,7 @@ pub mod individual;
         commonware_stability_RESERVED
     ))
 ))] // ALPHA
-pub mod multi;
+pub mod indexed;
 
 #[cfg(feature = "mocks")]
 pub mod mocks;

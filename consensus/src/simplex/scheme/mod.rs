@@ -185,7 +185,7 @@ pub(crate) fn finalize_namespace(namespace: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
-mod multi_tests {
+mod indexed_tests {
     use super::*;
     use crate::{
         simplex::{
@@ -206,8 +206,8 @@ mod multi_tests {
         bls12381::primitives::variant::MinPk,
         certificate::{
             ConstantProvider, Provider as _,
+            indexed::{Index, Signature},
             mocks::Fixture,
-            multi::{Schedule, Signature},
         },
         ed25519::PublicKey,
         sha256::Digest as Sha256Digest,
@@ -218,7 +218,7 @@ mod multi_tests {
     mod three_era {
         use super::*;
 
-        commonware_cryptography::impl_certificate_multi!(
+        commonware_cryptography::impl_certificate_indexed!(
             Epoch;
             Ed25519 => ed25519::Scheme,
             Multisig => bls12381_multisig::Scheme<PublicKey, MinPk>,
@@ -303,7 +303,7 @@ mod multi_tests {
     }
 
     fn make_provider(
-        schedule: Schedule<Epoch, three_era::Era>,
+        schedule: Index<Epoch, three_era::Kind>,
         ed: &Fixture<ed25519::Scheme>,
         ms: &Fixture<bls12381_multisig::Scheme<PublicKey, MinPk>>,
         th: &Fixture<bls12381_threshold_vrf::Scheme<PublicKey, MinPk>>,
@@ -319,10 +319,10 @@ mod multi_tests {
     #[test]
     fn decodes_and_verifies_three_flat_eras_without_tag() {
         let (ed, ms, th) = fixtures();
-        let schedule = Schedule::new();
-        schedule.set(Epoch::new(0), three_era::Era::Ed25519);
-        schedule.set(Epoch::new(1), three_era::Era::Multisig);
-        schedule.set(Epoch::new(2), three_era::Era::Threshold);
+        let schedule = Index::new();
+        schedule.set(Epoch::new(0), three_era::Kind::Ed25519);
+        schedule.set(Epoch::new(1), three_era::Kind::Multisig);
+        schedule.set(Epoch::new(2), three_era::Kind::Threshold);
 
         let provider = make_provider(schedule, &ed, &ms, &th);
         let cfg = provider.certificate_codec_config_unbounded();
@@ -372,7 +372,7 @@ mod multi_tests {
     #[test]
     fn rejects_unknown_epoch_and_unresolved_raw_certificate() {
         let (ed, ms, th) = fixtures();
-        let schedule = Schedule::new();
+        let schedule = Index::new();
         let provider = make_provider(schedule.clone(), &ed, &ms, &th);
         let cfg = provider.certificate_codec_config_unbounded();
 
@@ -385,16 +385,16 @@ mod multi_tests {
         assert!(three_era::Certificate::decode_cfg(raw.clone(), &cfg).is_err());
 
         // Once the epoch is recorded, decoding succeeds.
-        schedule.set(Epoch::new(0), three_era::Era::Ed25519);
+        schedule.set(Epoch::new(0), three_era::Kind::Ed25519);
         assert!(Finalization::<three_era::Scheme, Sha256Digest>::decode_cfg(raw, &cfg).is_ok());
     }
 
     #[test]
     fn batch_verify_checks_all_certificates_and_rejects_mismatched_era() {
         let (ed, ms, th) = fixtures();
-        let schedule = Schedule::new();
-        schedule.set(Epoch::new(0), three_era::Era::Ed25519);
-        schedule.set(Epoch::new(1), three_era::Era::Multisig);
+        let schedule = Index::new();
+        schedule.set(Epoch::new(0), three_era::Kind::Ed25519);
+        schedule.set(Epoch::new(1), three_era::Kind::Multisig);
         let provider = make_provider(schedule, &ed, &ms, &th);
         let cfg = provider.certificate_codec_config_unbounded();
 
@@ -424,12 +424,12 @@ mod multi_tests {
     }
 
     #[test]
-    #[should_panic(expected = "schedule must not change the era")]
+    #[should_panic(expected = "index must not change the kind")]
     fn schedule_panics_on_conflicting_era() {
-        let schedule = Schedule::new();
-        schedule.set(Epoch::new(1), three_era::Era::Ed25519);
-        schedule.set(Epoch::new(1), three_era::Era::Ed25519);
-        schedule.set(Epoch::new(1), three_era::Era::Multisig);
+        let schedule = Index::new();
+        schedule.set(Epoch::new(1), three_era::Kind::Ed25519);
+        schedule.set(Epoch::new(1), three_era::Kind::Ed25519);
+        schedule.set(Epoch::new(1), three_era::Kind::Multisig);
     }
 
     #[test]

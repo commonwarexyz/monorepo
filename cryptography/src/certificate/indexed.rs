@@ -2,9 +2,9 @@
 //! static-dispatch verifier scheme without trait objects.
 //!
 //! When a protocol changes certificate schemes across scopes (such as consensus epochs), consumers
-//! must hold certificates from every era in one archive and type. [`crate::impl_certificate_multi!`]
-//! generates flat enums (`Era`, `Scheme`, `Certificate`, `Config`, and `Provider`) for any number
-//! of eras. Each certificate encodes identically to its native scheme with no tag byte.
+//! must hold certificates from every era in one archive and type. [`crate::impl_certificate_indexed!`]
+//! generates flat enums (`Kind`, `Scheme`, `Certificate`, `Config`, and `Provider`) for any number
+//! of scheme kinds. Each certificate encodes identically to its native scheme with no tag byte.
 //!
 //! # Scope-driven decoding
 //!
@@ -14,7 +14,7 @@
 //! ```text
 //!   container  [ scope ][ ... ][ certificate ]
 //!                 |
-//!                 +--> Config::for_scope(scope) --> Era variant cfg
+//!                 +--> Config::for_scope(scope) --> Kind variant cfg
 //! ```
 //!
 //! Callers obtain storage codec configurations from the `Provider` via
@@ -25,7 +25,7 @@ use commonware_codec::{Buf, Error, FixedSize, Read, Write};
 use commonware_utils::sync::RwLock;
 use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
 
-/// Re-exports used by [`crate::impl_certificate_multi!`] so downstream crates need no extra
+/// Re-exports used by [`crate::impl_certificate_indexed!`] so downstream crates need no extra
 /// imports.
 #[doc(hidden)]
 pub mod __private {
@@ -46,59 +46,59 @@ pub mod __private {
     pub type CfgOf<S> = <<S as Verifier>::Certificate as Read>::Cfg;
 }
 
-/// Dynamic mapping from scope `Sc` to an era `E`, extended as scopes are decided.
+/// Dynamic mapping from scope `Sc` to a scheme kind `K`, extended as scopes are decided.
 ///
-/// Once a scope is named, its era never changes:
+/// Once a scope is named, its scheme kind never changes:
 ///
 /// ```text
 ///   scope             0      1      2      3
-///   Schedule::new()   -      -      -      -
+///   Index::new()   -      -      -      -
 ///   set(0, Bls)       Bls    -      -      -
 ///   set(1, MlDsa)     Bls    MlDsa  -      -
 ///   set(2, FnDsa)     Bls    MlDsa  FnDsa  -
 /// ```
 ///
-/// Clones share one schedule. On restart, repopulate every scope whose certificates may be read
+/// Clones share one index. On restart, repopulate every scope whose certificates may be read
 /// from storage before opening archives.
 #[derive(Clone, Debug)]
-pub struct Schedule<Sc, E>(Arc<RwLock<BTreeMap<Sc, E>>>);
+pub struct Index<Sc, K>(Arc<RwLock<BTreeMap<Sc, K>>>);
 
-impl<Sc, E> Default for Schedule<Sc, E> {
+impl<Sc, K> Default for Index<Sc, K> {
     fn default() -> Self {
         Self(Arc::new(RwLock::new(BTreeMap::new())))
     }
 }
 
-impl<Sc, E> Schedule<Sc, E>
+impl<Sc, K> Index<Sc, K>
 where
     Sc: Ord + Copy + Debug + Send + Sync + 'static,
-    E: Copy + Eq + Debug + Send + Sync + 'static,
+    K: Copy + Eq + Debug + Send + Sync + 'static,
 {
-    /// Returns an empty schedule that names no scope.
+    /// Returns an empty index that names no scope.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Records that `scope` uses `era`.
+    /// Records that `scope` uses `kind`.
     ///
     /// # Panics
     ///
-    /// Panics if `scope` is already assigned a different era.
-    pub fn set(&self, scope: Sc, era: E) {
-        let existing = *self.0.write().entry(scope).or_insert(era);
+    /// Panics if `scope` is already assigned a different kind.
+    pub fn set(&self, scope: Sc, kind: K) {
+        let existing = *self.0.write().entry(scope).or_insert(kind);
         assert_eq!(
-            existing, era,
-            "schedule must not change the era for scope {scope:?}"
+            existing, kind,
+            "index must not change the kind for scope {scope:?}"
         );
     }
 
-    /// Returns the era recorded for `scope`, or `None` if undecided.
-    pub fn get(&self, scope: Sc) -> Option<E> {
+    /// Returns the kind recorded for `scope`, or `None` if undecided.
+    pub fn get(&self, scope: Sc) -> Option<K> {
         self.0.read().get(&scope).copied()
     }
 }
 
-/// Uninhabited signature type for verify-only multi-era schemes.
+/// Uninhabited signature type for verify-only indexed schemes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Signature {}
 
@@ -117,20 +117,20 @@ impl Read for Signature {
 
     fn read_cfg(_: &mut impl Buf, _: &Self::Cfg) -> Result<Self, Error> {
         Err(Error::Invalid(
-            "cryptography::certificate::multi::Signature",
+            "cryptography::certificate::indexed::Signature",
             "Scheme does not sign",
         ))
     }
 }
 
-/// Generates a flat, static-dispatch multi-era certificate verifier scheme in the current module.
+/// Generates a flat, static-dispatch indexed certificate verifier scheme in the current module.
 ///
 /// The first argument names the provider `Scope` type, followed by `Variant => SchemeType` entries.
 /// All listed schemes must share the same `Subject`, `Faults`, and `Name` types, and their
 /// certificate codec configurations must implement [`ScopeCfg`](crate::certificate::ScopeCfg) for
 /// the chosen scope type.
 ///
-/// Generates `Era`, `Scheme`, `Certificate`, `Config`, and `Provider`.
+/// Generates `Kind`, `Scheme`, `Certificate`, `Config`, and `Provider`.
 #[cfg(all(
     feature = "std",
     not(any(
@@ -142,15 +142,15 @@ impl Read for Signature {
     ))
 ))] // ALPHA
 #[macro_export]
-macro_rules! impl_certificate_multi {
+macro_rules! impl_certificate_indexed {
     (
         $scope:ty;
         $first_variant:ident => $first_scheme:ty
         $(, $variant:ident => $scheme:ty)* $(,)?
     ) => {
-        /// Era selector for this multi-scheme verifier.
+        /// Variant selector for this indexed verifier.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-        pub enum Era {
+        pub enum Kind {
             /// First configured era.
             $first_variant,
             $(
@@ -163,10 +163,10 @@ macro_rules! impl_certificate_multi {
         #[derive(Debug)]
         pub enum Scheme {
             /// First configured era.
-            $first_variant($crate::certificate::multi::__private::Arc<$first_scheme>),
+            $first_variant($crate::certificate::indexed::__private::Arc<$first_scheme>),
             $(
                 /// Configured era.
-                $variant($crate::certificate::multi::__private::Arc<$scheme>),
+                $variant($crate::certificate::indexed::__private::Arc<$scheme>),
             )*
         }
 
@@ -186,18 +186,18 @@ macro_rules! impl_certificate_multi {
         pub enum Certificate {
             /// First configured era.
             $first_variant(
-                <$first_scheme as $crate::certificate::multi::__private::Verifier>::Certificate,
+                <$first_scheme as $crate::certificate::indexed::__private::Verifier>::Certificate,
             ),
             $(
                 /// Configured era.
                 $variant(
-                    <$scheme as $crate::certificate::multi::__private::Verifier>::Certificate,
+                    <$scheme as $crate::certificate::indexed::__private::Verifier>::Certificate,
                 ),
             )*
         }
 
-        impl $crate::certificate::multi::__private::Write for Certificate {
-            fn write(&self, writer: &mut impl $crate::certificate::multi::__private::BufMut) {
+        impl $crate::certificate::indexed::__private::Write for Certificate {
+            fn write(&self, writer: &mut impl $crate::certificate::indexed::__private::BufMut) {
                 match self {
                     Self::$first_variant(cert) => cert.write(writer),
                     $(Self::$variant(cert) => cert.write(writer),)*
@@ -205,7 +205,7 @@ macro_rules! impl_certificate_multi {
             }
         }
 
-        impl $crate::certificate::multi::__private::EncodeSize for Certificate {
+        impl $crate::certificate::indexed::__private::EncodeSize for Certificate {
             fn encode_size(&self) -> usize {
                 match self {
                     Self::$first_variant(cert) => cert.encode_size(),
@@ -218,53 +218,53 @@ macro_rules! impl_certificate_multi {
         #[derive(Clone, Debug)]
         pub enum Config {
             /// Decode a certificate of the first era.
-            $first_variant($crate::certificate::multi::__private::CfgOf<$first_scheme>),
+            $first_variant($crate::certificate::indexed::__private::CfgOf<$first_scheme>),
             $(
                 /// Decode a certificate of this era.
-                $variant($crate::certificate::multi::__private::CfgOf<$scheme>),
+                $variant($crate::certificate::indexed::__private::CfgOf<$scheme>),
             )*
-            /// Resolve the era from the scope via
-            /// [`Schedule`]($crate::certificate::multi::Schedule).
+            /// Resolve the scheme kind from the scope via
+            /// [`Index`]($crate::certificate::indexed::Index).
             Select(
-                $crate::certificate::multi::Schedule<$scope, Era>,
-                $crate::certificate::multi::__private::CfgOf<$first_scheme>,
-                $($crate::certificate::multi::__private::CfgOf<$scheme>,)*
+                $crate::certificate::indexed::Index<$scope, Kind>,
+                $crate::certificate::indexed::__private::CfgOf<$first_scheme>,
+                $($crate::certificate::indexed::__private::CfgOf<$scheme>,)*
             ),
         }
 
-        impl $crate::certificate::multi::__private::ScopeCfg<$scope> for Config {
+        impl $crate::certificate::indexed::__private::ScopeCfg<$scope> for Config {
             #[allow(non_snake_case)]
             fn for_scope(
                 &self,
                 scope: $scope,
-            ) -> ::core::result::Result<Self, $crate::certificate::multi::__private::Error> {
+            ) -> ::core::result::Result<Self, $crate::certificate::indexed::__private::Error> {
                 match self {
                     Self::$first_variant(cfg) => ::core::result::Result::Ok(
                         Self::$first_variant(
-                            <$crate::certificate::multi::__private::CfgOf<$first_scheme> as $crate::certificate::multi::__private::ScopeCfg<$scope>>::for_scope(cfg, scope)?,
+                            <$crate::certificate::indexed::__private::CfgOf<$first_scheme> as $crate::certificate::indexed::__private::ScopeCfg<$scope>>::for_scope(cfg, scope)?,
                         ),
                     ),
                     $(Self::$variant(cfg) => ::core::result::Result::Ok(
                         Self::$variant(
-                            <$crate::certificate::multi::__private::CfgOf<$scheme> as $crate::certificate::multi::__private::ScopeCfg<$scope>>::for_scope(cfg, scope)?,
+                            <$crate::certificate::indexed::__private::CfgOf<$scheme> as $crate::certificate::indexed::__private::ScopeCfg<$scope>>::for_scope(cfg, scope)?,
                         ),
                     ),)*
-                    Self::Select(schedule, $first_variant $(, $variant)*) => {
-                        match schedule.get(scope) {
-                            ::core::option::Option::Some(Era::$first_variant) => {
+                    Self::Select(index, $first_variant $(, $variant)*) => {
+                        match index.get(scope) {
+                            ::core::option::Option::Some(Kind::$first_variant) => {
                                 ::core::result::Result::Ok(Self::$first_variant(
-                                    <$crate::certificate::multi::__private::CfgOf<$first_scheme> as $crate::certificate::multi::__private::ScopeCfg<$scope>>::for_scope($first_variant, scope)?,
+                                    <$crate::certificate::indexed::__private::CfgOf<$first_scheme> as $crate::certificate::indexed::__private::ScopeCfg<$scope>>::for_scope($first_variant, scope)?,
                                 ))
                             }
-                            $(::core::option::Option::Some(Era::$variant) => {
+                            $(::core::option::Option::Some(Kind::$variant) => {
                                 ::core::result::Result::Ok(Self::$variant(
-                                    <$crate::certificate::multi::__private::CfgOf<$scheme> as $crate::certificate::multi::__private::ScopeCfg<$scope>>::for_scope($variant, scope)?,
+                                    <$crate::certificate::indexed::__private::CfgOf<$scheme> as $crate::certificate::indexed::__private::ScopeCfg<$scope>>::for_scope($variant, scope)?,
                                 ))
                             })*
                             ::core::option::Option::None => ::core::result::Result::Err(
-                                $crate::certificate::multi::__private::Error::Invalid(
+                                $crate::certificate::indexed::__private::Error::Invalid(
                                     ::core::concat!(::core::module_path!(), "::Certificate"),
-                                    "unknown scope for multi-scheme certificate",
+                                    "unknown scope for indexed certificate",
                                 ),
                             ),
                         }
@@ -273,24 +273,24 @@ macro_rules! impl_certificate_multi {
             }
         }
 
-        impl $crate::certificate::multi::__private::Read for Certificate {
+        impl $crate::certificate::indexed::__private::Read for Certificate {
             type Cfg = Config;
 
             fn read_cfg(
-                reader: &mut impl $crate::certificate::multi::__private::Buf,
+                reader: &mut impl $crate::certificate::indexed::__private::Buf,
                 cfg: &Self::Cfg,
-            ) -> ::core::result::Result<Self, $crate::certificate::multi::__private::Error> {
+            ) -> ::core::result::Result<Self, $crate::certificate::indexed::__private::Error> {
                 match cfg {
                     Config::$first_variant(cfg) => {
-                        <<$first_scheme as $crate::certificate::multi::__private::Verifier>::Certificate as $crate::certificate::multi::__private::Read>::read_cfg(reader, cfg)
+                        <<$first_scheme as $crate::certificate::indexed::__private::Verifier>::Certificate as $crate::certificate::indexed::__private::Read>::read_cfg(reader, cfg)
                             .map(Self::$first_variant)
                     }
                     $(Config::$variant(cfg) => {
-                        <<$scheme as $crate::certificate::multi::__private::Verifier>::Certificate as $crate::certificate::multi::__private::Read>::read_cfg(reader, cfg)
+                        <<$scheme as $crate::certificate::indexed::__private::Verifier>::Certificate as $crate::certificate::indexed::__private::Read>::read_cfg(reader, cfg)
                             .map(Self::$variant)
                     })*
                     Config::Select(..) => ::core::result::Result::Err(
-                        $crate::certificate::multi::__private::Error::Invalid(
+                        $crate::certificate::indexed::__private::Error::Invalid(
                             ::core::concat!(::core::module_path!(), "::Certificate"),
                             "scheme of the certificate is not resolved",
                         ),
@@ -299,11 +299,11 @@ macro_rules! impl_certificate_multi {
             }
         }
 
-        impl $crate::certificate::multi::__private::Verifier for Scheme {
-            type Subject<'a, D: $crate::certificate::multi::__private::Digest> =
-                <$first_scheme as $crate::certificate::multi::__private::Verifier>::Subject<'a, D>;
-            type Faults = <$first_scheme as $crate::certificate::multi::__private::Verifier>::Faults;
-            type Name = <$first_scheme as $crate::certificate::multi::__private::Verifier>::Name;
+        impl $crate::certificate::indexed::__private::Verifier for Scheme {
+            type Subject<'a, D: $crate::certificate::indexed::__private::Digest> =
+                <$first_scheme as $crate::certificate::indexed::__private::Verifier>::Subject<'a, D>;
+            type Faults = <$first_scheme as $crate::certificate::indexed::__private::Verifier>::Faults;
+            type Name = <$first_scheme as $crate::certificate::indexed::__private::Verifier>::Name;
             type Certificate = Certificate;
 
             fn verify_certificate<R, D>(
@@ -311,11 +311,11 @@ macro_rules! impl_certificate_multi {
                 rng: &mut R,
                 subject: Self::Subject<'_, D>,
                 certificate: &Self::Certificate,
-                strategy: &impl $crate::certificate::multi::__private::Strategy,
+                strategy: &impl $crate::certificate::indexed::__private::Strategy,
             ) -> bool
             where
-                R: $crate::certificate::multi::__private::CryptoRng,
-                D: $crate::certificate::multi::__private::Digest,
+                R: $crate::certificate::indexed::__private::CryptoRng,
+                D: $crate::certificate::indexed::__private::Digest,
             {
                 match (self, certificate) {
                     (Self::$first_variant(scheme), Certificate::$first_variant(cert)) => {
@@ -331,38 +331,38 @@ macro_rules! impl_certificate_multi {
             fn verify_certificates<'a, R, D, I>(
                 &self,
                 rng: &mut R,
-                certificates: $crate::certificate::multi::__private::NonEmpty<I>,
-                strategy: &impl $crate::certificate::multi::__private::Strategy,
+                certificates: $crate::certificate::indexed::__private::NonEmpty<I>,
+                strategy: &impl $crate::certificate::indexed::__private::Strategy,
             ) -> bool
             where
-                R: $crate::certificate::multi::__private::CryptoRng,
-                D: $crate::certificate::multi::__private::Digest,
+                R: $crate::certificate::indexed::__private::CryptoRng,
+                D: $crate::certificate::indexed::__private::Digest,
                 I: ::core::iter::Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
             {
                 match self {
                     Self::$first_variant(scheme) => {
-                        let mut batch = $crate::certificate::multi::__private::Vec::new();
+                        let mut batch = $crate::certificate::indexed::__private::Vec::new();
                         for (subject, certificate) in certificates {
                             let Certificate::$first_variant(cert) = certificate else {
                                 return false;
                             };
                             batch.push((subject, cert));
                         }
-                        let batch = $crate::certificate::multi::__private::NonEmpty::try_new(
+                        let batch = $crate::certificate::indexed::__private::NonEmpty::try_new(
                             batch.into_iter(),
                         )
                         .expect("certificate batch must not be empty");
                         scheme.verify_certificates(rng, batch, strategy)
                     }
                     $(Self::$variant(scheme) => {
-                        let mut batch = $crate::certificate::multi::__private::Vec::new();
+                        let mut batch = $crate::certificate::indexed::__private::Vec::new();
                         for (subject, certificate) in certificates {
                             let Certificate::$variant(cert) = certificate else {
                                 return false;
                             };
                             batch.push((subject, cert));
                         }
-                        let batch = $crate::certificate::multi::__private::NonEmpty::try_new(
+                        let batch = $crate::certificate::indexed::__private::NonEmpty::try_new(
                             batch.into_iter(),
                         )
                         .expect("certificate batch must not be empty");
@@ -372,14 +372,14 @@ macro_rules! impl_certificate_multi {
             }
 
             fn is_batchable() -> bool {
-                <$first_scheme as $crate::certificate::multi::__private::Verifier>::is_batchable()
-                    $(&& <$scheme as $crate::certificate::multi::__private::Verifier>::is_batchable())*
+                <$first_scheme as $crate::certificate::indexed::__private::Verifier>::is_batchable()
+                    $(&& <$scheme as $crate::certificate::indexed::__private::Verifier>::is_batchable())*
             }
 
             fn max_certificate_size(participants: u32) -> usize {
-                let mut max = <$first_scheme as $crate::certificate::multi::__private::Verifier>::max_certificate_size(participants);
+                let mut max = <$first_scheme as $crate::certificate::indexed::__private::Verifier>::max_certificate_size(participants);
                 $(
-                    max = max.max(<$scheme as $crate::certificate::multi::__private::Verifier>::max_certificate_size(participants));
+                    max = max.max(<$scheme as $crate::certificate::indexed::__private::Verifier>::max_certificate_size(participants));
                 )*
                 max
             }
@@ -396,12 +396,12 @@ macro_rules! impl_certificate_multi {
             }
         }
 
-        impl $crate::certificate::multi::__private::certificate::Scheme for Scheme {
-            type Signature = $crate::certificate::multi::Signature;
+        impl $crate::certificate::indexed::__private::certificate::Scheme for Scheme {
+            type Signature = $crate::certificate::indexed::Signature;
 
             fn me(
                 &self,
-            ) -> ::core::option::Option<$crate::certificate::multi::__private::Membership> {
+            ) -> ::core::option::Option<$crate::certificate::indexed::__private::Membership> {
                 match self {
                     Self::$first_variant(scheme) => scheme.me(),
                     $(Self::$variant(scheme) => scheme.me(),)*
@@ -410,8 +410,8 @@ macro_rules! impl_certificate_multi {
 
             fn participants(
                 &self,
-            ) -> &$crate::certificate::multi::__private::Set<
-                <Self as $crate::certificate::multi::__private::Verifier>::Name,
+            ) -> &$crate::certificate::indexed::__private::Set<
+                <Self as $crate::certificate::indexed::__private::Verifier>::Name,
             > {
                 match self {
                     Self::$first_variant(scheme) => scheme.participants(),
@@ -419,23 +419,23 @@ macro_rules! impl_certificate_multi {
                 }
             }
 
-            fn sign<D: $crate::certificate::multi::__private::Digest>(
+            fn sign<D: $crate::certificate::indexed::__private::Digest>(
                 &self,
-                _: <Self as $crate::certificate::multi::__private::Verifier>::Subject<'_, D>,
-            ) -> ::core::option::Option<$crate::certificate::multi::__private::Attestation<Self>> {
+                _: <Self as $crate::certificate::indexed::__private::Verifier>::Subject<'_, D>,
+            ) -> ::core::option::Option<$crate::certificate::indexed::__private::Attestation<Self>> {
                 ::core::option::Option::None
             }
 
             fn verify_attestation<R, D>(
                 &self,
                 _: &mut R,
-                _: <Self as $crate::certificate::multi::__private::Verifier>::Subject<'_, D>,
-                _: &$crate::certificate::multi::__private::Attestation<Self>,
-                _: &impl $crate::certificate::multi::__private::Strategy,
+                _: <Self as $crate::certificate::indexed::__private::Verifier>::Subject<'_, D>,
+                _: &$crate::certificate::indexed::__private::Attestation<Self>,
+                _: &impl $crate::certificate::indexed::__private::Strategy,
             ) -> bool
             where
-                R: $crate::certificate::multi::__private::CryptoRng,
-                D: $crate::certificate::multi::__private::Digest,
+                R: $crate::certificate::indexed::__private::CryptoRng,
+                D: $crate::certificate::indexed::__private::Digest,
             {
                 false
             }
@@ -443,23 +443,23 @@ macro_rules! impl_certificate_multi {
             fn optimistic_assemble<'a, R, D, I, J>(
                 &self,
                 _: &mut R,
-                _: <Self as $crate::certificate::multi::__private::Verifier>::Subject<'_, D>,
+                _: <Self as $crate::certificate::indexed::__private::Verifier>::Subject<'_, D>,
                 pending: I,
                 _: J,
-                _: &impl $crate::certificate::multi::__private::Strategy,
+                _: &impl $crate::certificate::indexed::__private::Strategy,
             ) -> ::core::result::Result<
                 Certificate,
-                $crate::certificate::multi::__private::Verification<Self>,
+                $crate::certificate::indexed::__private::Verification<Self>,
             >
             where
-                R: $crate::certificate::multi::__private::CryptoRng,
-                D: $crate::certificate::multi::__private::Digest,
+                R: $crate::certificate::indexed::__private::CryptoRng,
+                D: $crate::certificate::indexed::__private::Digest,
                 I: ::core::iter::IntoIterator<
-                    Item = $crate::certificate::multi::__private::Attestation<Self>,
+                    Item = $crate::certificate::indexed::__private::Attestation<Self>,
                 >,
                 I::IntoIter: ::core::iter::ExactSizeIterator + ::core::marker::Send,
                 J: ::core::iter::IntoIterator<
-                    Item = &'a $crate::certificate::multi::__private::Attestation<Self>,
+                    Item = &'a $crate::certificate::indexed::__private::Attestation<Self>,
                 >,
                 J::IntoIter: ::core::marker::Send,
             {
@@ -468,8 +468,8 @@ macro_rules! impl_certificate_multi {
                     .map(|attestation| attestation.signer)
                     .collect();
                 ::core::result::Result::Err(
-                    $crate::certificate::multi::__private::Verification::new(
-                        $crate::certificate::multi::__private::Vec::new(),
+                    $crate::certificate::indexed::__private::Verification::new(
+                        $crate::certificate::indexed::__private::Vec::new(),
                         invalid,
                     ),
                 )
@@ -477,25 +477,25 @@ macro_rules! impl_certificate_multi {
 
             fn assemble<I>(
                 &self,
-                _: $crate::certificate::multi::__private::NonEmpty<I>,
-                _: &impl $crate::certificate::multi::__private::Strategy,
+                _: $crate::certificate::indexed::__private::NonEmpty<I>,
+                _: &impl $crate::certificate::indexed::__private::Strategy,
             ) -> ::core::result::Result<
                 Certificate,
-                $crate::certificate::multi::__private::AssemblyError,
+                $crate::certificate::indexed::__private::AssemblyError,
             >
             where
                 I: ::core::iter::Iterator<
-                        Item = $crate::certificate::multi::__private::Attestation<Self>,
+                        Item = $crate::certificate::indexed::__private::Attestation<Self>,
                     > + ::core::marker::Send,
             {
                 ::core::result::Result::Err(
-                    $crate::certificate::multi::__private::AssemblyError::RecoveryFailed,
+                    $crate::certificate::indexed::__private::AssemblyError::RecoveryFailed,
                 )
             }
 
             fn is_attributable() -> bool {
-                <$first_scheme as $crate::certificate::multi::__private::certificate::Scheme>::is_attributable()
-                    $(&& <$scheme as $crate::certificate::multi::__private::certificate::Scheme>::is_attributable())*
+                <$first_scheme as $crate::certificate::indexed::__private::certificate::Scheme>::is_attributable()
+                    $(&& <$scheme as $crate::certificate::indexed::__private::certificate::Scheme>::is_attributable())*
             }
         }
 
@@ -503,46 +503,46 @@ macro_rules! impl_certificate_multi {
         /// scope.
         #[derive(Clone, Debug)]
         pub struct Provider<$first_variant $(, $variant)*>(
-            $crate::certificate::multi::Schedule<$scope, Era>,
+            $crate::certificate::indexed::Index<$scope, Kind>,
             $first_variant,
             $($variant,)*
         );
 
         impl<$first_variant $(, $variant)*> Provider<$first_variant $(, $variant)*> {
-            /// Creates a provider backed by `schedule` and one provider per era.
+            /// Creates a provider backed by `index` and one provider per scheme kind.
             #[allow(non_snake_case)]
             pub fn new(
-                schedule: $crate::certificate::multi::Schedule<$scope, Era>,
+                index: $crate::certificate::indexed::Index<$scope, Kind>,
                 $first_variant: $first_variant,
                 $($variant: $variant,)*
             ) -> Self {
-                Self(schedule, $first_variant, $($variant,)*)
+                Self(index, $first_variant, $($variant,)*)
             }
         }
 
         const _: () = {
             struct Schemes;
-            trait EraSchemes {
+            trait KindSchemes {
                 type $first_variant;
                 $(type $variant;)*
             }
 
-            impl EraSchemes for Schemes {
+            impl KindSchemes for Schemes {
                 type $first_variant = $first_scheme;
                 $(type $variant = $scheme;)*
             }
 
             impl<$first_variant $(, $variant)*>
-                $crate::certificate::multi::__private::certificate::Provider
+                $crate::certificate::indexed::__private::certificate::Provider
                 for Provider<$first_variant $(, $variant)*>
             where
-                $first_variant: $crate::certificate::multi::__private::certificate::Provider<
+                $first_variant: $crate::certificate::indexed::__private::certificate::Provider<
                     Scope = $scope,
-                    Scheme = <Schemes as EraSchemes>::$first_variant,
+                    Scheme = <Schemes as KindSchemes>::$first_variant,
                 >,
-                $($variant: $crate::certificate::multi::__private::certificate::Provider<
+                $($variant: $crate::certificate::indexed::__private::certificate::Provider<
                     Scope = $scope,
-                    Scheme = <Schemes as EraSchemes>::$variant,
+                    Scheme = <Schemes as KindSchemes>::$variant,
                 >,)*
             {
                 type Scope = $scope;
@@ -551,30 +551,30 @@ macro_rules! impl_certificate_multi {
                 fn scoped(
                     &self,
                     scope: $scope,
-                ) -> ::core::option::Option<$crate::certificate::multi::__private::Scoped<Scheme>> {
+                ) -> ::core::option::Option<$crate::certificate::indexed::__private::Scoped<Scheme>> {
                     #[allow(non_snake_case)]
-                    let Self(schedule, $first_variant $(, $variant)*) = self;
-                    ::core::option::Option::Some(match schedule.get(scope)? {
-                        Era::$first_variant => {
+                    let Self(index, $first_variant $(, $variant)*) = self;
+                    ::core::option::Option::Some(match index.get(scope)? {
+                        Kind::$first_variant => {
                             $first_variant.scoped(scope)?.map(Scheme::$first_variant)
                         }
-                        $(Era::$variant => $variant.scoped(scope)?.map(Scheme::$variant),)*
+                        $(Kind::$variant => $variant.scoped(scope)?.map(Scheme::$variant),)*
                     })
                 }
 
                 fn scheme(
                     &self,
                     scope: $scope,
-                ) -> ::core::option::Option<$crate::certificate::multi::__private::Arc<Scheme>> {
+                ) -> ::core::option::Option<$crate::certificate::indexed::__private::Arc<Scheme>> {
                     #[allow(non_snake_case)]
-                    let Self(schedule, $first_variant $(, $variant)*) = self;
+                    let Self(index, $first_variant $(, $variant)*) = self;
                     ::core::option::Option::Some(
-                        $crate::certificate::multi::__private::Arc::new(
-                            match schedule.get(scope)? {
-                                Era::$first_variant => {
+                        $crate::certificate::indexed::__private::Arc::new(
+                            match index.get(scope)? {
+                                Kind::$first_variant => {
                                     Scheme::$first_variant($first_variant.scheme(scope)?)
                                 }
-                                $(Era::$variant => Scheme::$variant($variant.scheme(scope)?),)*
+                                $(Kind::$variant => Scheme::$variant($variant.scheme(scope)?),)*
                             },
                         ),
                     )
@@ -582,9 +582,9 @@ macro_rules! impl_certificate_multi {
 
                 fn certificate_codec_config_unbounded(&self) -> Config {
                     #[allow(non_snake_case)]
-                    let Self(schedule, $first_variant $(, $variant)*) = self;
+                    let Self(index, $first_variant $(, $variant)*) = self;
                     Config::Select(
-                        schedule.clone(),
+                        index.clone(),
                         $first_variant.certificate_codec_config_unbounded(),
                         $($variant.certificate_codec_config_unbounded(),)*
                     )
@@ -646,10 +646,10 @@ mod tests {
         impl_certificate_secp256r1!(TestSubject<'a, D>, Vec<u8>, commonware_utils::N3f1);
     }
 
-    mod two_era {
+    mod two_kind {
         use super::{PublicKey, ed, secp};
 
-        crate::impl_certificate_multi!(
+        crate::impl_certificate_indexed!(
             u64;
             Ed25519 => ed::Scheme,
             Secp256r1 => secp::Scheme<PublicKey>,
@@ -679,11 +679,11 @@ mod tests {
         )
         .unwrap();
 
-        let schedule = Schedule::new();
-        schedule.set(0u64, two_era::Era::Ed25519);
-        schedule.set(1u64, two_era::Era::Secp256r1);
-        let provider = two_era::Provider::new(
-            schedule,
+        let index = Index::new();
+        index.set(0u64, two_kind::Kind::Ed25519);
+        index.set(1u64, two_kind::Kind::Secp256r1);
+        let provider = two_kind::Provider::new(
+            index,
             ConstantProvider::<_, u64>::new(ed::Scheme::verifier(b"multi-ed", names.clone())),
             ConstantProvider::<_, u64>::new(secp::Scheme::verifier(
                 b"multi-p256",
@@ -730,7 +730,7 @@ mod tests {
 
         for (scope, raw) in [(0u64, ed_cert), (1u64, secp_cert)] {
             let scoped_cfg = cfg.for_scope(scope).unwrap();
-            let decoded = two_era::Certificate::decode_cfg(raw.clone(), &scoped_cfg).unwrap();
+            let decoded = two_kind::Certificate::decode_cfg(raw.clone(), &scoped_cfg).unwrap();
             assert_eq!(decoded.encode(), raw);
             let verifier = provider.scoped(scope).unwrap();
             assert!(verifier.verify_certificate(&mut rng, subject.clone(), &decoded, &Sequential));
@@ -739,25 +739,25 @@ mod tests {
         }
 
         assert!(cfg.for_scope(2u64).is_err());
-        assert!(two_era::Certificate::decode_cfg(Bytes::new(), &cfg).is_err());
+        assert!(two_kind::Certificate::decode_cfg(Bytes::new(), &cfg).is_err());
         assert!(Signature::decode(Bytes::new()).is_err());
         assert_eq!(
-            <two_era::Scheme as Verifier>::Faults::quorum(4),
+            <two_kind::Scheme as Verifier>::Faults::quorum(4),
             N3f1::quorum(4)
         );
         assert_eq!(
-            two_era::Scheme::max_certificate_size(10),
+            two_kind::Scheme::max_certificate_size(10),
             ed::Scheme::max_certificate_size(10)
                 .max(secp::Scheme::<PublicKey>::max_certificate_size(10))
         );
     }
 
     #[test]
-    #[should_panic(expected = "schedule must not change the era")]
-    fn schedule_panics_on_conflicting_era() {
-        let schedule = Schedule::new();
-        schedule.set(1u64, two_era::Era::Ed25519);
-        schedule.set(1u64, two_era::Era::Ed25519);
-        schedule.set(1u64, two_era::Era::Secp256r1);
+    #[should_panic(expected = "index must not change the kind")]
+    fn index_panics_on_conflicting_kind() {
+        let index = Index::new();
+        index.set(1u64, two_kind::Kind::Ed25519);
+        index.set(1u64, two_kind::Kind::Ed25519);
+        index.set(1u64, two_kind::Kind::Secp256r1);
     }
 }

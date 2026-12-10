@@ -42,8 +42,8 @@ use commonware_cryptography::{
     Committable, Digest as DigestTrait, Digested, Digestible, Hasher, Signer,
     bls12381::primitives::variant::MinPk,
     certificate::{
-        ConstantProvider, Provider, Scheme as CertificateScheme, Scoped, Verifier, mocks::Fixture,
-        multi,
+        ConstantProvider, Provider, Scheme as CertificateScheme, Scoped, Verifier, indexed,
+        mocks::Fixture,
     },
     ed25519::{PrivateKey, PublicKey},
     sha256::{Digest as Sha256Digest, Sha256},
@@ -7934,7 +7934,7 @@ pub type S2 = ed25519_scheme::Scheme;
 pub mod both {
     use super::{Epoch, S, S2};
 
-    commonware_cryptography::impl_certificate_multi!(
+    commonware_cryptography::impl_certificate_indexed!(
         Epoch;
         First => S,
         Second => S2,
@@ -8095,7 +8095,7 @@ impl<H: TestHarness> Chain<H> {
         context: &deterministic::Context,
         mailbox: &Mailbox<Both, H::Variant>,
         heights: impl IntoIterator<Item = u64>,
-        era: both::Era,
+        era: both::Kind,
     ) {
         for height in heights {
             let finalization = loop {
@@ -8105,8 +8105,8 @@ impl<H: TestHarness> Chain<H> {
                 context.sleep(Duration::from_millis(10)).await;
             };
             let held = match finalization.certificate {
-                both::Certificate::First(_) => both::Era::First,
-                both::Certificate::Second(_) => both::Era::Second,
+                both::Certificate::First(_) => both::Kind::First,
+                both::Certificate::Second(_) => both::Kind::Second,
             };
             assert_eq!(held, era, "era of the finalization at height {height}");
             assert_eq!(
@@ -8146,7 +8146,7 @@ pub fn scheme_change<H: TestHarness>() {
             ..
         } = ed25519_scheme::fixture(&mut test_rng(), NAMESPACE, NUM_VALIDATORS);
         assert_eq!(participants, right_participants);
-        let provider = |schedule: &multi::Schedule<Epoch, both::Era>| {
+        let provider = |schedule: &indexed::Index<Epoch, both::Kind>| {
             both::Provider::new(
                 schedule.clone(),
                 ConstantProvider::<S, Epoch>::new(left_verifier.clone()),
@@ -8186,8 +8186,8 @@ pub fn scheme_change<H: TestHarness>() {
         setup.crash().await;
 
         // Reopen the same stores on a marshal that holds both schemes.
-        let schedule = multi::Schedule::new();
-        schedule.set(Epoch::new(0), both::Era::First);
+        let schedule = indexed::Index::new();
+        schedule.set(Epoch::new(0), both::Kind::First);
         let setup = H::setup_validator(
             context.child("both").with_attribute("index", 0),
             &mut oracle,
@@ -8200,7 +8200,7 @@ pub fn scheme_change<H: TestHarness>() {
             extra: setup.extra.clone(),
         };
         chain
-            .assert_finalized(&context, &handle.mailbox, 1..=10, both::Era::First)
+            .assert_finalized(&context, &handle.mailbox, 1..=10, both::Kind::First)
             .await;
 
         // Finish epoch 0 on the first scheme.
@@ -8212,7 +8212,7 @@ pub fn scheme_change<H: TestHarness>() {
 
         // Name the second scheme for epoch 1 once the network decides it, then finalize part of
         // the epoch.
-        schedule.set(Epoch::new(1), both::Era::Second);
+        schedule.set(Epoch::new(1), both::Kind::Second);
         for _ in 20..=30 {
             chain
                 .extend(&mut handle, &right, both::Certificate::Second)
@@ -8224,9 +8224,9 @@ pub fn scheme_change<H: TestHarness>() {
         setup.crash().await;
 
         // Restart with the schedule an application restores from its own state.
-        let schedule = multi::Schedule::new();
-        schedule.set(Epoch::new(0), both::Era::First);
-        schedule.set(Epoch::new(1), both::Era::Second);
+        let schedule = indexed::Index::new();
+        schedule.set(Epoch::new(0), both::Kind::First);
+        schedule.set(Epoch::new(1), both::Kind::Second);
         let setup = H::setup_validator(
             context.child("restarted").with_attribute("index", 0),
             &mut oracle,
@@ -8239,17 +8239,17 @@ pub fn scheme_change<H: TestHarness>() {
             extra: setup.extra.clone(),
         };
         chain
-            .assert_finalized(&context, &handle.mailbox, 1..=19, both::Era::First)
+            .assert_finalized(&context, &handle.mailbox, 1..=19, both::Kind::First)
             .await;
         chain
-            .assert_finalized(&context, &handle.mailbox, 20..=30, both::Era::Second)
+            .assert_finalized(&context, &handle.mailbox, 20..=30, both::Kind::Second)
             .await;
 
         // Start a peer that fetches a notarization of the second scheme. The first validator
         // serves it from the cache it reopened.
-        let peer_schedule = multi::Schedule::new();
-        peer_schedule.set(Epoch::new(0), both::Era::First);
-        peer_schedule.set(Epoch::new(1), both::Era::Second);
+        let peer_schedule = indexed::Index::new();
+        peer_schedule.set(Epoch::new(0), both::Kind::First);
+        peer_schedule.set(Epoch::new(1), both::Kind::Second);
         let peer = H::setup_validator(
             context.child("peer").with_attribute("index", 1),
             &mut oracle,
@@ -8275,8 +8275,8 @@ pub fn scheme_change<H: TestHarness>() {
                 .extend(&mut handle, &right, both::Certificate::Second)
                 .await;
         }
-        schedule.set(Epoch::new(2), both::Era::First);
-        peer_schedule.set(Epoch::new(2), both::Era::First);
+        schedule.set(Epoch::new(2), both::Kind::First);
+        peer_schedule.set(Epoch::new(2), both::Kind::First);
         for _ in 40..=45 {
             chain
                 .extend(&mut handle, &left, both::Certificate::First)
@@ -8286,13 +8286,13 @@ pub fn scheme_change<H: TestHarness>() {
             .assert_delivered(&context, &setup.application, 31, 45)
             .await;
         chain
-            .assert_finalized(&context, &handle.mailbox, 1..=19, both::Era::First)
+            .assert_finalized(&context, &handle.mailbox, 1..=19, both::Kind::First)
             .await;
         chain
-            .assert_finalized(&context, &handle.mailbox, 20..=39, both::Era::Second)
+            .assert_finalized(&context, &handle.mailbox, 20..=39, both::Kind::Second)
             .await;
         chain
-            .assert_finalized(&context, &handle.mailbox, 40..=45, both::Era::First)
+            .assert_finalized(&context, &handle.mailbox, 40..=45, both::Kind::First)
             .await;
 
         // The peer fetches a finalization of each epoch and backfills the whole chain.
@@ -8303,10 +8303,10 @@ pub fn scheme_change<H: TestHarness>() {
             );
         }
         chain
-            .assert_finalized(&context, &peer.mailbox, [5, 45], both::Era::First)
+            .assert_finalized(&context, &peer.mailbox, [5, 45], both::Kind::First)
             .await;
         chain
-            .assert_finalized(&context, &peer.mailbox, [25], both::Era::Second)
+            .assert_finalized(&context, &peer.mailbox, [25], both::Kind::Second)
             .await;
         chain
             .assert_delivered(&context, &peer.application, 1, 45)

@@ -329,7 +329,7 @@ mod tests {
     use commonware_codec::Decode as _;
     use commonware_cryptography::{
         bls12381::primitives::variant::MinPk,
-        certificate::{ConstantProvider, Provider as _, multi},
+        certificate::{ConstantProvider, Provider as _, indexed},
         ed25519::PublicKey as Ed25519PublicKey,
         sha256::Digest as Sha256Digest,
     };
@@ -337,7 +337,7 @@ mod tests {
     mod both {
         use super::*;
 
-        commonware_cryptography::impl_certificate_multi!(
+        commonware_cryptography::impl_certificate_indexed!(
             Epoch;
             Ed25519 => ed25519::Scheme,
             Multisig => bls12381_multisig::Scheme<Ed25519PublicKey, MinPk>,
@@ -351,9 +351,9 @@ mod tests {
         let mut rng = test_rng();
         let left = ed25519::fixture(&mut rng, b"wrapped", 4);
         let right = bls12381_multisig::fixture::<MinPk, _>(&mut rng, b"wrapped", 4);
-        let schedule = multi::Schedule::new();
-        schedule.set(Epoch::new(0), both::Era::Ed25519);
-        schedule.set(Epoch::new(1), both::Era::Multisig);
+        let schedule = indexed::Index::new();
+        schedule.set(Epoch::new(0), both::Kind::Ed25519);
+        schedule.set(Epoch::new(1), both::Kind::Multisig);
         let cfg = both::Provider::new(
             schedule,
             ConstantProvider::<_, Epoch>::new(left.verifier),
