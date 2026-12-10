@@ -514,12 +514,14 @@ impl<T> Owner<T> {
     ///
     /// Every attempt decides from one head snapshot. A failed overflow
     /// exchange retries publication, since a released claim can make room.
+    #[inline]
     pub fn push(&mut self, value: T) -> Push<'_, T> {
         self.push_with(value, || {})
     }
 
     /// Publish as [`Self::push`] does, running `after_snapshot` after each
     /// attempt's head snapshot, where a test pauses the owner.
+    #[inline]
     fn push_with(&mut self, value: T, mut after_snapshot: impl FnMut()) -> Push<'_, T> {
         loop {
             // Acquire completed claim reads before writing a freed slot.
