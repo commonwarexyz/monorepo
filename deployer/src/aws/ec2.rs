@@ -21,8 +21,9 @@ use aws_sdk_ec2::{
     primitives::Blob,
     types::{
         BlockDeviceMapping, EbsBlockDevice, EphemeralNvmeSupport, Filter,
-        InstanceBandwidthWeighting, InstanceNetworkPerformanceOptionsRequest, InstanceStateName,
-        InstanceTypeInfo, ResourceType, SecurityGroup, SummaryStatus, Tag, TagSpecification,
+        IamInstanceProfileSpecification, InstanceBandwidthWeighting,
+        InstanceNetworkPerformanceOptionsRequest, InstanceStateName, InstanceTypeInfo,
+        ResourceType, SecurityGroup, SummaryStatus, Tag, TagSpecification,
         VpcPeeringConnectionStateReasonCode,
     },
 };
@@ -559,6 +560,7 @@ async fn try_launch_instances(
     storage_throughput: Option<i32>,
     bandwidth_weighting: BandwidthWeighting,
     key_name: &str,
+    instance_profile: Option<&str>,
     subnet_id: &str,
     sg_id: &str,
     count: i32,
@@ -611,6 +613,13 @@ async fn try_launch_instances(
                 .ebs(ebs.build())
                 .build(),
         );
+
+    // Instances get an IAM role only when the deployment names an instance profile.
+    let request = request.set_iam_instance_profile(instance_profile.map(|name| {
+        IamInstanceProfileSpecification::builder()
+            .name(name)
+            .build()
+    }));
 
     // The standard split is left unset so instance types without configurable weighting launch
     // unchanged.
@@ -692,6 +701,7 @@ pub async fn launch_instances(
     storage_throughput: Option<i32>,
     bandwidth_weighting: BandwidthWeighting,
     key_name: &str,
+    instance_profile: Option<&str>,
     subnets: &[(String, String)],
     az_support: &BTreeMap<String, BTreeSet<String>>,
     start_idx: usize,
@@ -753,6 +763,7 @@ pub async fn launch_instances(
                     storage_throughput,
                     bandwidth_weighting,
                     key_name,
+                    instance_profile,
                     subnet_id,
                     sg_id,
                     count,
@@ -1542,6 +1553,14 @@ mod tests {
         client: &Client,
         bandwidth_weighting: BandwidthWeighting,
     ) -> Result<(Vec<String>, String), Error> {
+        launch_with_profile(client, bandwidth_weighting, None).await
+    }
+
+    async fn launch_with_profile(
+        client: &Client,
+        bandwidth_weighting: BandwidthWeighting,
+        instance_profile: Option<&str>,
+    ) -> Result<(Vec<String>, String), Error> {
         let subnets = vec![
             ("us-east-1a".to_string(), "subnet-a".to_string()),
             ("us-east-1b".to_string(), "subnet-b".to_string()),
@@ -1568,6 +1587,7 @@ mod tests {
             None,
             bandwidth_weighting,
             "key-test",
+            instance_profile,
             &subnets,
             &az_support,
             0,
@@ -1643,6 +1663,27 @@ mod tests {
         let bodies = connector.request_bodies();
         assert_eq!(bodies.len(), 1);
         assert!(bodies[0].contains("NetworkPerformanceOptions.BandwidthWeighting=vpc-1"));
+    }
+
+    #[tokio::test]
+    async fn instance_profile_is_sent_only_when_configured() {
+        let (client, connector) = client(vec![
+            replay_response(200, LAUNCH_SUCCESS),
+            replay_response(200, LAUNCH_SUCCESS),
+        ]);
+
+        launch(&client, BandwidthWeighting::Default)
+            .await
+            .expect("launch should succeed");
+        launch_with_profile(&client, BandwidthWeighting::Default, Some("profile-test"))
+            .await
+            .expect("launch should succeed");
+
+        // Deployments without an instance profile launch instances without an IAM role.
+        let bodies = connector.request_bodies();
+        assert_eq!(bodies.len(), 2);
+        assert!(!bodies[0].contains("IamInstanceProfile"));
+        assert!(bodies[1].contains("IamInstanceProfile.Name=profile-test"));
     }
 
     #[tokio::test]

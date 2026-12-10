@@ -4,7 +4,7 @@
 //! family (MMR, MMB, etc.) reuses the shared verification and reconstruction logic in this module,
 //! while retaining any family-specific proof helpers in its submodule.
 
-use crate::merkle::{Bagging, Error, Family, Location, Position, hasher::Hasher};
+use crate::merkle::{Bagging, Error, Family, Location, MAX_PINNED_NODES, Position, hasher::Hasher};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
@@ -13,6 +13,33 @@ use commonware_codec::{
 };
 use commonware_cryptography::Digest;
 use core::ops::Range;
+
+/// Supplies the serialized bytes of a leaf during proof verification, optionally writing into a
+/// caller-owned scratch buffer.
+pub(crate) trait LeafBytes {
+    fn as_bytes<'a>(&'a self, scratch: &'a mut Vec<u8>) -> &'a [u8];
+}
+
+impl<T: AsRef<[u8]>> LeafBytes for T {
+    #[inline]
+    fn as_bytes<'a>(&'a self, _scratch: &'a mut Vec<u8>) -> &'a [u8] {
+        self.as_ref()
+    }
+}
+
+/// Encodes a [`Write`] leaf into the proof verifier's reusable scratch buffer.
+#[cfg(feature = "std")]
+pub(crate) struct WriteLeaf<'a, T>(pub(crate) &'a T);
+
+#[cfg(feature = "std")]
+impl<T: Write> LeafBytes for WriteLeaf<'_, T> {
+    #[inline]
+    fn as_bytes<'a>(&'a self, scratch: &'a mut Vec<u8>) -> &'a [u8] {
+        scratch.clear();
+        self.0.write(scratch);
+        scratch.as_slice()
+    }
+}
 
 /// Errors that can occur when reconstructing a digest from a proof due to invalid input.
 #[derive(thiserror::Error, Debug)]
@@ -162,7 +189,22 @@ impl<F: Family, D: Digest> Proof<F, D> {
         H: Hasher<F, Digest = D>,
         E: AsRef<[u8]>,
     {
-        match self.reconstruct_root(hasher, start_loc, elements) {
+        self.verify_range_inclusion_leaves(hasher, start_loc, elements, root)
+    }
+
+    /// Like [`Self::verify_range_inclusion`], accepting any [`LeafBytes`] elements.
+    pub(crate) fn verify_range_inclusion_leaves<H, E>(
+        &self,
+        hasher: &H,
+        start_loc: Location<F>,
+        elements: impl IntoIterator<Item = E, IntoIter: ExactSizeIterator>,
+        root: &D,
+    ) -> bool
+    where
+        H: Hasher<F, Digest = D>,
+        E: LeafBytes,
+    {
+        match self.reconstruct_root_inner(hasher, start_loc, elements, None) {
             Ok(reconstructed_root) => *root == reconstructed_root,
             Err(_error) => {
                 #[cfg(feature = "std")]
@@ -199,6 +241,20 @@ impl<F: Family, D: Digest> Proof<F, D> {
         H: Hasher<F, Digest = D>,
         E: AsRef<[u8]>,
     {
+        self.verify_multi_inclusion_leaves(hasher, elements, root)
+    }
+
+    /// Like [`Self::verify_multi_inclusion`], accepting any [`LeafBytes`] elements.
+    pub(crate) fn verify_multi_inclusion_leaves<H, E>(
+        &self,
+        hasher: &H,
+        elements: &[(Location<F>, E)],
+        root: &D,
+    ) -> bool
+    where
+        H: Hasher<F, Digest = D>,
+        E: LeafBytes,
+    {
         // Empty proof is valid only for an empty tree with no extra digest data.
         if elements.is_empty() {
             return self.digests.is_empty()
@@ -212,8 +268,7 @@ impl<F: Family, D: Digest> Proof<F, D> {
 
         // The proof must hold exactly one digest for each position in `positions`, in the same
         // order. Computing `positions` also rejects invalid locations.
-        let locations: Vec<_> = elements.iter().map(|(loc, _)| *loc).collect();
-        let Ok(positions) = multi_proof_positions(self.leaves, &locations) else {
+        let Ok(positions) = multi_proof_positions_by(self.leaves, elements, |(loc, _)| *loc) else {
             return false;
         };
         if positions.len() != self.digests.len() {
@@ -228,11 +283,14 @@ impl<F: Family, D: Digest> Proof<F, D> {
 
         // Compute the digest of each peak that holds selected elements, and take the other peaks'
         // digests from the proof. If a peak holds only some of the selected elements, its digest is
-        // also in the proof and must equal the computed one.
+        // also in the proof and must equal the computed one. A structure has at most
+        // `MAX_PINNED_NODES` peaks, so their digests are gathered on the stack.
         let Ok(size) = Position::try_from(self.leaves) else {
             return false;
         };
-        let mut peaks = Vec::new();
+        let mut peaks = [D::EMPTY; MAX_PINNED_NODES];
+        let mut peak_count = 0;
+        let mut scratch = Vec::new();
         let mut remaining = elements;
         let mut leaf_start = Location::new(0);
         for (pos, height) in F::peaks(size) {
@@ -248,7 +306,7 @@ impl<F: Family, D: Digest> Proof<F, D> {
             let digest = if selected.is_empty() {
                 witness(pos)
             } else {
-                peak.reconstruct_multi(hasher, selected, &witness)
+                peak.reconstruct_multi(hasher, selected, &witness, &mut scratch)
                     .filter(|digest| {
                         selected.len() == elements.len() || witness(pos) == Some(*digest)
                     })
@@ -256,10 +314,11 @@ impl<F: Family, D: Digest> Proof<F, D> {
             let Some(digest) = digest else {
                 return false;
             };
-            peaks.push(digest);
+            peaks[peak_count] = digest;
+            peak_count += 1;
         }
         hasher
-            .root(self.leaves, self.inactive_peaks, peaks.iter())
+            .root(self.leaves, self.inactive_peaks, &peaks[..peak_count])
             .is_ok_and(|reconstructed| reconstructed == *root)
     }
 
@@ -299,6 +358,22 @@ impl<F: Family, D: Digest> Proof<F, D> {
         H: Hasher<F, Digest = D>,
         E: AsRef<[u8]>,
     {
+        self.verify_range_inclusion_and_extract_digests_leaves(hasher, start_loc, elements, root)
+    }
+
+    /// Like [`Self::verify_range_inclusion_and_extract_digests`], accepting any [`LeafBytes`]
+    /// elements.
+    pub(crate) fn verify_range_inclusion_and_extract_digests_leaves<H, E>(
+        &self,
+        hasher: &H,
+        start_loc: Location<F>,
+        elements: impl IntoIterator<Item = E, IntoIter: ExactSizeIterator>,
+        root: &D,
+    ) -> Result<Vec<(Position<F>, D)>, Error<F>>
+    where
+        H: Hasher<F, Digest = D>,
+        E: LeafBytes,
+    {
         let mut collected_digests = Vec::new();
         let Ok(reconstructed_root) =
             self.reconstruct_root_inner(hasher, start_loc, elements, Some(&mut collected_digests))
@@ -325,12 +400,12 @@ impl<F: Family, D: Digest> Proof<F, D> {
     ) -> Result<(Vec<(Position<F>, D)>, usize), Error<F>>
     where
         H: Hasher<F, Digest = D>,
-        E: AsRef<[u8]>,
+        E: LeafBytes,
     {
         // Reconstruction accepts only an iterator that yields exactly its reported length, so
         // the number of elements it consumed is the verified range length.
         let mut elements_len = 0usize;
-        let digests = self.verify_range_inclusion_and_extract_digests(
+        let digests = self.verify_range_inclusion_and_extract_digests_leaves(
             hasher,
             start_loc,
             elements.into_iter().inspect(|_| elements_len += 1),
@@ -387,6 +462,29 @@ impl<F: Family, D: Digest> Proof<F, D> {
         H: Hasher<F, Digest = D>,
         E: AsRef<[u8]>,
     {
+        self.verify_range_inclusion_with_pinned_nodes_leaves(
+            hasher,
+            start_loc,
+            elements,
+            pinned_nodes,
+            root,
+        )
+    }
+
+    /// Like [`Self::verify_range_inclusion_with_pinned_nodes`], accepting any [`LeafBytes`]
+    /// elements.
+    pub(crate) fn verify_range_inclusion_with_pinned_nodes_leaves<H, E>(
+        &self,
+        hasher: &H,
+        start_loc: Location<F>,
+        elements: impl IntoIterator<Item = E, IntoIter: ExactSizeIterator>,
+        pinned_nodes: &[D],
+        root: &D,
+    ) -> bool
+    where
+        H: Hasher<F, Digest = D>,
+        E: LeafBytes,
+    {
         self.try_verify_range_inclusion_with_pinned_nodes(
             hasher,
             start_loc,
@@ -400,8 +498,8 @@ impl<F: Family, D: Digest> Proof<F, D> {
     /// Fallible implementation of [Self::verify_range_inclusion_with_pinned_nodes].
     ///
     /// Returns `Some(())` if the proof and pins are consistent with `root`, `None` otherwise. The
-    /// `Option` return lets the body use `?` on each fallible step; the public wrapper converts to
-    /// `bool` via `.is_some()`.
+    /// `Option` return lets the body use `?` on each fallible step; the wrapper converts to `bool`
+    /// via `.is_some()`.
     fn try_verify_range_inclusion_with_pinned_nodes<H, E>(
         &self,
         hasher: &H,
@@ -412,7 +510,7 @@ impl<F: Family, D: Digest> Proof<F, D> {
     ) -> Option<()>
     where
         H: Hasher<F, Digest = D>,
-        E: AsRef<[u8]>,
+        E: LeafBytes,
     {
         let bagging = hasher.root_bagging();
         let (collected, elements_len) = self
@@ -502,7 +600,7 @@ impl<F: Family, D: Digest> Proof<F, D> {
     ) -> Result<D, ReconstructionError>
     where
         H: Hasher<F, Digest = D>,
-        E: AsRef<[u8]>,
+        E: LeafBytes,
     {
         let mut elements = elements.into_iter();
         let elements_len = elements.len();
@@ -545,23 +643,31 @@ impl<F: Family, D: Digest> Proof<F, D> {
 
         let proof_digests = bp.split_proof_digests(&self.digests)?;
 
-        // Collect all peak digests to provide to hasher.root().
-        let mut peak_digests = Vec::new();
+        // Collect all peak digests to provide to hasher.root(). A structure has at most
+        // `MAX_PINNED_NODES` peaks and each accumulator stands in for at least one of them, so the
+        // digests are gathered on the stack.
+        let mut peak_digests = [D::EMPTY; MAX_PINNED_NODES];
+        let mut peak_count = 0;
+        let mut push_peak = |digest| {
+            peak_digests[peak_count] = digest;
+            peak_count += 1;
+        };
         if let Some(&digest) = proof_digests.fold_prefix {
-            peak_digests.push(digest);
+            push_peak(digest);
         }
         for (sub, &digest) in bp
             .prefix_active_peaks
             .iter()
             .zip(proof_digests.prefix_active_peaks)
         {
-            peak_digests.push(digest);
+            push_peak(digest);
             if let Some(ref mut cd) = collected {
                 cd.push((sub.pos, digest));
             }
         }
 
         let mut sibling_cursor = 0usize;
+        let mut scratch = Vec::new();
         for peak in &bp.range_peaks {
             let peak_digest = peak.reconstruct_digest(
                 hasher,
@@ -570,21 +676,22 @@ impl<F: Family, D: Digest> Proof<F, D> {
                 proof_digests.siblings,
                 &mut sibling_cursor,
                 collected.as_deref_mut(),
+                &mut scratch,
             )?;
             if let Some(ref mut cd) = collected {
                 cd.push((peak.pos, peak_digest));
             }
-            peak_digests.push(peak_digest);
+            push_peak(peak_digest);
         }
 
         for (&after_peak_pos, &digest) in bp.after_peaks.iter().zip(proof_digests.after_peaks) {
             if let Some(ref mut cd) = collected {
                 cd.push((after_peak_pos, digest));
             }
-            peak_digests.push(digest);
+            push_peak(digest);
         }
         if let Some(&digest) = proof_digests.suffix_acc {
-            peak_digests.push(digest);
+            push_peak(digest);
         }
 
         // Verify all elements were consumed.
@@ -602,7 +709,7 @@ impl<F: Family, D: Digest> Proof<F, D> {
                 self.leaves,
                 bp.inactive_peaks_after_prefix_fold(self.inactive_peaks),
                 self.inactive_peaks,
-                peak_digests.iter(),
+                &peak_digests[..peak_count],
             )
             .ok_or(ReconstructionError::InvalidProof)
     }
@@ -677,24 +784,29 @@ impl<F: Family> Subtree<F> {
         }
     }
 
-    /// Append the position of each sibling along the paths from the leaves at `locations` up to
-    /// this subtree's root, once and in postorder. `locations` must be strictly ascending and
-    /// within this subtree.
-    fn collect_multi_siblings(&self, locations: &[Location<F>], out: &mut Vec<Position<F>>) {
+    /// Append the position of each sibling along the paths from the leaves selected by `items` up
+    /// to this subtree's root, once and in postorder. The projected locations must be strictly
+    /// ascending and within this subtree.
+    fn collect_multi_siblings_by<T>(
+        &self,
+        items: &[T],
+        loc_of: &impl Fn(&T) -> Location<F>,
+        out: &mut Vec<Position<F>>,
+    ) {
         if self.height == 0 {
             return;
         }
         let (left, right) = self.children();
-        let (left_locations, right_locations) =
-            locations.split_at(locations.partition_point(|loc| *loc < right.leaf_start));
-        if !left_locations.is_empty() {
-            left.collect_multi_siblings(left_locations, out);
+        let (left_items, right_items) =
+            items.split_at(items.partition_point(|item| loc_of(item) < right.leaf_start));
+        if !left_items.is_empty() {
+            left.collect_multi_siblings_by(left_items, loc_of, out);
         }
-        if !right_locations.is_empty() {
+        if !right_items.is_empty() {
             out.push(left.pos);
-            right.collect_multi_siblings(right_locations, out);
+            right.collect_multi_siblings_by(right_items, loc_of, out);
         }
-        if !left_locations.is_empty() {
+        if !left_items.is_empty() {
             out.push(right.pos);
         }
     }
@@ -707,16 +819,17 @@ impl<F: Family> Subtree<F> {
         hasher: &H,
         elements: &[(Location<F>, E)],
         witness: &impl Fn(Position<F>) -> Option<H::Digest>,
+        scratch: &mut Vec<u8>,
     ) -> Option<H::Digest>
     where
         H: Hasher<F>,
-        E: AsRef<[u8]>,
+        E: LeafBytes,
     {
         if self.height == 0 {
             let [(_, element)] = elements else {
                 return None;
             };
-            return Some(hasher.leaf_digest(self.pos, element.as_ref()));
+            return Some(hasher.leaf_digest(self.pos, element.as_bytes(scratch)));
         }
 
         // A child's digest comes from the proof if it holds no selected elements, and is computed
@@ -725,18 +838,21 @@ impl<F: Family> Subtree<F> {
         let (left, right) = self.children();
         let (left_elements, right_elements) =
             elements.split_at(elements.partition_point(|(loc, _)| *loc < right.leaf_start));
-        let child = |node: Self, selected: &[(Location<F>, E)], sibling_selected: bool| {
+        let child = |node: Self,
+                     selected: &[(Location<F>, E)],
+                     sibling_selected: bool,
+                     scratch: &mut Vec<u8>| {
             if selected.is_empty() {
                 return witness(node.pos);
             }
-            let digest = node.reconstruct_multi(hasher, selected, witness)?;
+            let digest = node.reconstruct_multi(hasher, selected, witness, scratch)?;
             if sibling_selected && witness(node.pos)? != digest {
                 return None;
             }
             Some(digest)
         };
-        let left_digest = child(left, left_elements, !right_elements.is_empty())?;
-        let right_digest = child(right, right_elements, !left_elements.is_empty())?;
+        let left_digest = child(left, left_elements, !right_elements.is_empty(), scratch)?;
+        let right_digest = child(right, right_elements, !left_elements.is_empty(), scratch)?;
         Some(hasher.node_digest(self.pos, &left_digest, &right_digest))
     }
 
@@ -797,6 +913,7 @@ impl<F: Family> Subtree<F> {
     ///
     /// If `collected` is `Some`, every child `(position, digest)` pair encountered during
     /// reconstruction is appended to the vector.
+    #[allow(clippy::too_many_arguments)]
     fn reconstruct_digest<H, E>(
         &self,
         hasher: &H,
@@ -805,10 +922,11 @@ impl<F: Family> Subtree<F> {
         siblings: &[H::Digest],
         cursor: &mut usize,
         mut collected: Option<&mut Vec<(Position<F>, H::Digest)>>,
+        scratch: &mut Vec<u8>,
     ) -> Result<H::Digest, ReconstructionError>
     where
         H: Hasher<F>,
-        E: Iterator<Item: AsRef<[u8]>>,
+        E: Iterator<Item: LeafBytes>,
     {
         // Entirely outside the range: consume a sibling digest.
         if self.is_outside(range) {
@@ -824,7 +942,7 @@ impl<F: Family> Subtree<F> {
             let elem = elements
                 .next()
                 .ok_or(ReconstructionError::MissingElements)?;
-            return Ok(hasher.leaf_digest(self.pos, elem.as_ref()));
+            return Ok(hasher.leaf_digest(self.pos, elem.as_bytes(scratch)));
         }
 
         // Recurse into children.
@@ -836,6 +954,7 @@ impl<F: Family> Subtree<F> {
             siblings,
             cursor,
             collected.as_deref_mut(),
+            scratch,
         )?;
         let right_d = right.reconstruct_digest(
             hasher,
@@ -844,6 +963,7 @@ impl<F: Family> Subtree<F> {
             siblings,
             cursor,
             collected.as_deref_mut(),
+            scratch,
         )?;
 
         if let Some(ref mut cd) = collected {
@@ -1149,6 +1269,13 @@ impl<F: Family> Blueprint<F> {
         (!self.suffix_peaks.is_empty()).then_some(&self.suffix_peaks)
     }
 
+    /// Consume the blueprint and return the active after-peaks that are collapsed into a
+    /// backward-folded suffix accumulator. The list is empty when there is no such accumulator.
+    #[cfg(feature = "std")]
+    pub(crate) fn into_suffix_peaks(self) -> Vec<Position<F>> {
+        self.suffix_peaks
+    }
+
     /// Split a proof's digest vector according to this blueprint's range-proof layout, in the
     /// order [Self::build_proof] emits it.
     pub(crate) fn split_proof_digests<'a, D>(
@@ -1270,10 +1397,20 @@ pub fn multi_proof_positions<F: Family>(
     leaves: Location<F>,
     locations: &[Location<F>],
 ) -> Result<Vec<Position<F>>, super::Error<F>> {
+    multi_proof_positions_by(leaves, locations, |loc| *loc)
+}
+
+/// Like [`multi_proof_positions`], projecting each leaf location from `items` via `loc_of`.
+fn multi_proof_positions_by<F: Family, T>(
+    leaves: Location<F>,
+    items: &[T],
+    loc_of: impl Fn(&T) -> Location<F>,
+) -> Result<Vec<Position<F>>, super::Error<F>> {
     // Check the locations in input order so the first invalid one determines the error.
-    let Some((&first, rest)) = locations.split_first() else {
+    let Some((first_item, rest)) = items.split_first() else {
         return Err(super::Error::Empty);
     };
+    let first = loc_of(first_item);
     let check_bounds = |loc: Location<F>| -> Result<(), super::Error<F>> {
         let end = loc
             .checked_add(1)
@@ -1286,7 +1423,8 @@ pub fn multi_proof_positions<F: Family>(
     check_bounds(first)?;
     let size = Position::try_from(leaves)?;
     let mut previous = first;
-    for &loc in rest {
+    for item in rest {
+        let loc = loc_of(item);
         if loc == previous {
             return Err(super::Error::DuplicateLocation(loc));
         }
@@ -1301,7 +1439,7 @@ pub fn multi_proof_positions<F: Family>(
     // its peak. The union over all selected leaves is every peak that does not hold all of them,
     // plus the siblings along each leaf's path. The walk emits each position once.
     let mut positions = Vec::new();
-    let mut remaining = locations;
+    let mut remaining = items;
     let mut leaf_start = Location::new(0);
     for (pos, height) in F::peaks(size) {
         let peak = Subtree {
@@ -1311,12 +1449,12 @@ pub fn multi_proof_positions<F: Family>(
         };
         leaf_start = peak.leaf_end();
         let (selected, rest) =
-            remaining.split_at(remaining.partition_point(|loc| *loc < leaf_start));
+            remaining.split_at(remaining.partition_point(|item| loc_of(item) < leaf_start));
         remaining = rest;
         if !selected.is_empty() {
-            peak.collect_multi_siblings(selected, &mut positions);
+            peak.collect_multi_siblings_by(selected, &loc_of, &mut positions);
         }
-        if selected.len() != locations.len() {
+        if selected.len() != items.len() {
             positions.push(pos);
         }
     }
