@@ -469,28 +469,39 @@ impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
 
         let mut verdicts = vec![false; items.len()];
         let mut positions = Vec::with_capacity(items.len());
-        let mut entries = Vec::<batch::Claim<'_, V>>::with_capacity(items.len());
+        let term_count = prepared
+            .iter()
+            .filter_map(|item| item.as_ref().err().map(|(_, terms)| terms.len()))
+            .sum();
+        let mut flat_terms = Vec::<batch::Term<'_, V>>::with_capacity(term_count);
+        let mut pending =
+            Vec::<(V::Signature, core::ops::Range<usize>)>::with_capacity(items.len());
         for (position, prepared) in prepared.iter().enumerate() {
             match prepared {
                 Ok(valid) => verdicts[position] = *valid,
                 Err((signature, terms)) => {
                     verdicts[position] = true;
                     positions.push(position);
-                    entries.push(batch::Claim {
-                        signature: *signature,
-                        terms: terms
-                            .iter()
-                            .map(|(public, namespace, message)| batch::Term {
-                                public: *public,
-                                namespace,
-                                message: message.as_ref(),
-                            })
-                            .collect(),
-                    });
+                    let start = flat_terms.len();
+                    flat_terms.extend(terms.iter().map(|(public, namespace, message)| {
+                        batch::Term {
+                            public: *public,
+                            namespace,
+                            message: message.as_ref(),
+                        }
+                    }));
+                    pending.push((*signature, start..flat_terms.len()));
                 }
             }
         }
-        if !entries.is_empty() {
+        if !pending.is_empty() {
+            let entries: Vec<batch::Claim<'_, V>> = pending
+                .into_iter()
+                .map(|(signature, range)| batch::Claim {
+                    signature,
+                    terms: &flat_terms[range],
+                })
+                .collect();
             for index in batch::verify_claims(rng, &entries, strategy) {
                 verdicts[positions[index]] = false;
             }
