@@ -67,10 +67,11 @@
 //! keepalive of the word. See [`super::idle`] for how pool worker selection
 //! fits with this wait.
 //!
-//! A park counts as iowait while storage requests are in flight. Otherwise it
-//! passes NO_IOWAIT, so waiting only on network requests is not iowait. A
-//! request still waiting for its durability permit does not count, since the
-//! request holding the permit already counts on the worker that staged it.
+//! A park counts as iowait while a storage SQE is in flight, from its staging
+//! to its operation CQE. Otherwise it passes NO_IOWAIT, so waiting only on
+//! network requests is not iowait. A request waiting for its durability
+//! permit, or holding it with no SQE staged, has nothing in flight and does
+//! not count.
 //!
 //! # Cleanup
 //!
@@ -3235,12 +3236,15 @@ pub mod tests {
         let mut harness = Harness::new(1);
 
         // A live ring wait must not make a CPU-only turn enter the kernel.
+        // An enter would submit the control SQE staged after the park.
         assert!(harness.park(0, Some(Instant::now())).unwrap());
+        harness.fill_with_control();
         harness.service();
 
         assert!(harness.driver.is_empty());
         assert!(!harness.driver.has_pending_submissions());
         assert!(!harness.driver.state.ring_wait.needed());
+        assert_eq!(harness.driver.ring.submission().len(), 1);
 
         harness.drain();
     }

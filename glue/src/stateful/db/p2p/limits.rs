@@ -24,8 +24,7 @@ use std::num::NonZeroU64;
 ///
 /// # Panics
 ///
-/// Panics if `max_serve_ops` exceeds `u32::MAX`, or if the largest response exceeds
-/// `u32::MAX` bytes.
+/// Panics if `max_serve_ops` exceeds `u32::MAX`.
 pub fn max_payload_size<F: Family, D: Digest>(
     max_serve_ops: NonZeroU64,
     max_operation_size: usize,
