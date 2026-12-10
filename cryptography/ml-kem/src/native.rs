@@ -20,6 +20,7 @@ pub mod ntt;
 mod params;
 pub mod poly;
 pub mod sample;
+pub mod stream;
 
 #[cfg(any(test, feature = "fuzz"))]
 mod backends;

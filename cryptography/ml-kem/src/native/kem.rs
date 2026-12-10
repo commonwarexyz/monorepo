@@ -27,12 +27,10 @@
 //! multiply value by value. Encryption transforms `y`, multiplies in that domain, and transforms
 //! each product back.
 use super::{
-    encode,
-    keccak::{SHA3, SHA3_256, SHA3_512, SHAKE, SHAKE256, Sponge},
-    ntt,
+    encode, ntt,
     params::Parameters,
     poly::{self, Poly},
-    sample,
+    stream::{self, Stream},
 };
 #[cfg(all(test, not(feature = "std")))]
 use alloc::vec::Vec;
@@ -104,36 +102,39 @@ impl<const K: usize> DecapsulationKey<K> {
     }
 }
 
-/// Returns SHA3-256 of `input`, the function `H` of FIPS 203.
-fn h<S: Simd>(simd: S, input: &[u8]) -> [u8; SEED] {
-    let mut sponge = Sponge::<SHA3_256, SHA3>::new();
-    sponge.absorb(simd, input);
-    let mut output = [0; SEED];
-    sponge.finish().squeeze(simd, &mut output);
-    output
+/// Returns the two halves of the output of the function `G` of FIPS 203.
+fn halves(hash: &[u8; 2 * SEED]) -> (&[u8; SEED], &[u8; SEED]) {
+    let (first, second) = hash.split_at(SEED);
+    (
+        first.try_into().expect("a half must hold 32 bytes"),
+        second.try_into().expect("a half must hold 32 bytes"),
+    )
 }
 
-/// Returns the two halves of SHA3-512 of the concatenation of `parts`, the function `G` of
-/// FIPS 203.
-fn g<S: Simd>(simd: S, parts: &[&[u8]]) -> Zeroizing<[[u8; SEED]; 2]> {
-    let mut sponge = Sponge::<SHA3_512, SHA3>::new();
-    for part in parts {
-        sponge.absorb(simd, part);
-    }
-    let mut output = Zeroizing::new([[0; SEED]; 2]);
-    sponge.finish().squeeze(simd, output.as_flattened_mut());
-    output
+/// Returns the streams that expand `rho` into the rows `a` of the matrix (FIPS 203, Algorithm 13,
+/// lines 3 to 7).
+fn matrix<'a, const K: usize>(
+    rho: &'a [u8; SEED],
+    a: &'a mut [[Poly; K]],
+) -> impl Iterator<Item = Stream<'a>> {
+    a.as_flattened_mut()
+        .iter_mut()
+        .zip(0..)
+        .map(move |(poly, index)| Stream::matrix(rho, index / K as u8, index % K as u8, poly))
 }
 
-/// Returns 32 bytes of SHAKE256 of the concatenation of `parts`, the function `J` of FIPS 203.
-fn j<S: Simd>(simd: S, parts: &[&[u8]]) -> Zeroizing<[u8; SEED]> {
-    let mut sponge = Sponge::<SHAKE256, SHAKE>::new();
-    for part in parts {
-        sponge.absorb(simd, part);
-    }
-    let mut output = Zeroizing::new([0; SEED]);
-    sponge.finish().squeeze(simd, output.as_mut_slice());
-    output
+/// Returns the streams that expand `seed` into `polys`, with coefficients between `-eta` and
+/// `eta`. Polynomial `n` comes from `PRF(seed, first + n)`.
+fn noise<'a>(
+    seed: &'a [u8; SEED],
+    first: u8,
+    eta: usize,
+    polys: &'a mut [Poly],
+) -> impl Iterator<Item = Stream<'a>> {
+    polys
+        .iter_mut()
+        .zip(first..)
+        .map(move |(poly, nonce)| Stream::noise(seed, nonce, eta, poly))
 }
 
 /// Expands the seed `d || z` into a decapsulation key, and writes the encapsulation key to `ek`
@@ -152,16 +153,21 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
     let (d, z) = seed.split_at(SEED);
 
     // Split the hash of `d` into the seed of the matrix and the seed of `s` and `e`.
-    let seeds = g(simd, &[d, &[K as u8]]);
-    let [rho, sigma] = &*seeds;
+    let mut seeds = Zeroizing::new([0; 2 * SEED]);
+    stream::run(simd, [Stream::sha3_512(d, &[K as u8], &mut seeds)]);
+    let (rho, sigma) = halves(&seeds);
+
+    // The polynomials of the matrix expand side by side with those of `s` and then `e`.
     let mut key = DecapsulationKey::zero();
-    sample::expand_a(simd, rho, &mut key.a);
-    let mut noise = [const { [Poly::ZERO; K] }; 2];
-    sample::expand_noise(simd, sigma, 0, P::ETA1, noise.as_flattened_mut());
+    let mut secrets = [const { [Poly::ZERO; K] }; 2];
+    stream::run(
+        simd,
+        matrix(rho, &mut key.a).chain(noise(sigma, 0, P::ETA1, secrets.as_flattened_mut())),
+    );
 
     // t = A * s + e, in the domain of the NTT.
-    ntt::forward(simd, noise.as_flattened_mut());
-    let [s, e] = &noise;
+    ntt::forward(simd, secrets.as_flattened_mut());
+    let [s, e] = &secrets;
     ntt::twist(simd, s, &mut key.s_twisted);
     for (row, t) in key.a.iter().zip(key.t.iter_mut()) {
         ntt::dot(simd, &row.each_ref(), s, &key.s_twisted, t);
@@ -169,7 +175,7 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
     ntt::scale(simd, &mut key.t);
     poly::add(simd, &mut key.t, e);
     key.s.clone_from(s);
-    noise.as_flattened_mut().iter_mut().zeroize();
+    secrets.as_flattened_mut().iter_mut().zeroize();
 
     // The encapsulation key is `t` and then `rho`.
     let (packed, public_rho) = ek.split_at_mut(KEY_POLY * K);
@@ -179,7 +185,7 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
     public_rho.copy_from_slice(rho);
     #[cfg(test)]
     key.rho.copy_from_slice(rho);
-    key.h = h(simd, ek);
+    stream::run(simd, [Stream::sha3_256(ek, &[], &mut key.h)]);
     key.z.copy_from_slice(z);
     key
 }
@@ -188,6 +194,7 @@ pub fn generate<S: Simd, P: Parameters, const K: usize>(
 /// randomness that `r` expands to, and writes the ciphertext to `ct` (`K-PKE.Encrypt`, FIPS 203,
 /// Algorithm 14, from line 9).
 ///
+/// The stream `alongside`, if there is one, runs side by side with the streams that expand `r`.
 /// The function zeroizes what it computes from `m` and `r` other than the ciphertext.
 fn encrypt<S: Simd, P: Parameters, const K: usize>(
     simd: S,
@@ -196,14 +203,20 @@ fn encrypt<S: Simd, P: Parameters, const K: usize>(
     m: &[u8; SEED],
     r: &[u8; SEED],
     ct: &mut [u8],
+    alongside: Option<Stream<'_>>,
 ) {
     // The index of a stream counts the polynomials of `y`, then those of `e1`, then `e2`. The
     // last polynomial of `e` in use is `e2`.
     let mut y = [Poly::ZERO; K];
     let mut e = [Poly::ZERO; MAX_K + 1];
     let e = &mut e[..K + 1];
-    sample::expand_noise(simd, r, 0, P::ETA1, &mut y);
-    sample::expand_noise(simd, r, K as u8, P::ETA2, e);
+    stream::run(
+        simd,
+        alongside
+            .into_iter()
+            .chain(noise(r, 0, P::ETA1, &mut y))
+            .chain(noise(r, K as u8, P::ETA2, e)),
+    );
     ntt::forward(simd, &mut y);
     let mut y_twisted = [Poly::ZERO; K];
     ntt::twist(simd, &y, &mut y_twisted);
@@ -270,13 +283,20 @@ pub fn encapsulate<S: Simd, P: Parameters, const K: usize>(
         return None;
     }
     let rho = rho.try_into().expect("a seed must hold 32 bytes");
+
+    // The key hashes side by side with the polynomials of the matrix that it expands to.
     let mut a = [const { [Poly::ZERO; K] }; K];
-    sample::expand_a(simd, rho, &mut a);
+    let mut h = [0; SEED];
+    stream::run(
+        simd,
+        core::iter::once(Stream::sha3_256(ek, &[], &mut h)).chain(matrix(rho, &mut a)),
+    );
 
     // The hash of the message and of the key gives the secret and the seed of the randomness.
-    let mut hashes = g(simd, &[m, &h(simd, ek)]);
-    let [secret, r] = &mut *hashes;
-    encrypt::<S, P, K>(simd, &a, &t, m, r, ct);
+    let mut hashes = Zeroizing::new([0; 2 * SEED]);
+    stream::run(simd, [Stream::sha3_512(m, &h, &mut hashes)]);
+    let (secret, r) = halves(&hashes);
+    encrypt::<S, P, K>(simd, &a, &t, m, r, ct, None);
     Some(Zeroizing::new(*secret))
 }
 
@@ -322,19 +342,29 @@ pub fn decapsulate<S: Simd, P: Parameters, const K: usize>(
     encode::pack(&w, 1, m.as_mut_slice());
     w.zeroize();
 
-    // Encrypt the message again, as the sender of `ct` would have.
-    let mut hashes = g(simd, &[m.as_slice(), &key.h]);
-    let [secret, r] = &mut *hashes;
+    // Encrypt the message again, as the sender of `ct` would have. The secret of a rejected
+    // ciphertext, a hash of `z` and `ct`, hashes side by side with the randomness.
+    let mut hashes = Zeroizing::new([0; 2 * SEED]);
+    stream::run(simd, [Stream::sha3_512(m.as_slice(), &key.h, &mut hashes)]);
+    let (secret, r) = halves(&hashes);
+    let mut rejection = Zeroizing::new([0; SEED]);
     let mut expected = [0; encode::bytes(11) * MAX_K + encode::bytes(5)];
     let expected = &mut expected[..ct.len()];
-    encrypt::<S, P, K>(simd, &key.a, &key.t, &m, r, expected);
+    encrypt::<S, P, K>(
+        simd,
+        &key.a,
+        &key.t,
+        &m,
+        r,
+        expected,
+        Some(Stream::shake256(&key.z, ct, &mut rejection)),
+    );
 
     // Return the secret of the sender if the two ciphertexts agree, and the secret of a rejected
     // ciphertext if not. Neither the comparison nor the choice branches on a secret.
-    let rejection = j(simd, &[&key.z, ct]);
     let accept = ct.ct_eq(expected);
     let mut output = Zeroizing::new([0; SEED]);
-    for ((output, secret), rejection) in output.iter_mut().zip(&*secret).zip(&*rejection) {
+    for ((output, secret), rejection) in output.iter_mut().zip(secret).zip(&*rejection) {
         *output = u8::conditional_select(rejection, secret, accept);
     }
     expected.zeroize();
@@ -371,7 +401,9 @@ impl<const K: usize> DecapsulationKey<K> {
         key.rho.copy_from_slice(&ek[KEY_POLY * K..]);
         key.h.copy_from_slice(&rest[..SEED]);
         key.z.copy_from_slice(&rest[SEED..]);
-        if h(simd, ek) != key.h {
+        let mut hash = [0; SEED];
+        stream::run(simd, [Stream::sha3_256(ek, &[], &mut hash)]);
+        if hash != key.h {
             return None;
         }
         for (poly, packed) in key
@@ -383,7 +415,7 @@ impl<const K: usize> DecapsulationKey<K> {
             encode::unpack(packed, KEY_BITS, poly);
         }
         ntt::twist(simd, &key.s, &mut key.s_twisted);
-        sample::expand_a(simd, &key.rho, &mut key.a);
+        stream::run(simd, matrix(&key.rho, &mut key.a));
         Some(key)
     }
 }

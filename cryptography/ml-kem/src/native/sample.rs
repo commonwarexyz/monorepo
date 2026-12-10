@@ -1,13 +1,13 @@
 //! Expansion of seeds into the matrix and the noise of ML-KEM (FIPS 203, Section 4.2.2).
 //!
-//! The matrix and the noise each expand one SHAKE stream per polynomial, and the streams run side
-//! by side in a [Batch].
+//! The matrix and the noise each expand one SHAKE stream per polynomial. [Matrix] and [Noise] are
+//! those streams, which [super::stream::run] runs side by side.
 //!
 //! # Rejection
 //!
 //! A value of the matrix is uniform below `q`, which is not a power of two. A kernel therefore
-//! reads candidates of 12 bits from a stream, keeps the ones below `q`, and squeezes blocks until
-//! it has 256.
+//! reads candidates of 12 bits from a stream, keeps the ones below `q`, and reads blocks until it
+//! has 256.
 //!
 //! # Noise
 //!
@@ -16,19 +16,37 @@
 //! kernels count the ones of all the coefficients of a word at once, without a branch.
 use super::{
     field::{Q, reduce_once},
-    keccak::{Batch, SHAKE128, SHAKE256, STREAMS},
+    keccak::{SHAKE, SHAKE128, SHAKE256, States},
     poly::{MAX_LANES, N, Poly},
 };
 use commonware_simd::{Operation, Simd, X86V4C};
 use zeroize::Zeroize;
 
+/// Number of words of a block of SHAKE128.
+const MATRIX_WORDS: usize = SHAKE128 / 8;
+
+/// Number of words of a block of SHAKE256.
+const NOISE_WORDS: usize = SHAKE256 / 8;
+
+/// Number of words of a block of SHAKE256 that hold whole groups of 32 coefficients of noise with
+/// `eta = 3`. A group takes three words.
+const WHOLE_WORDS: usize = NOISE_WORDS / 3 * 3;
+
+/// Number of words of a block of SHAKE256 after the whole groups.
+const CARRY_WORDS: usize = NOISE_WORDS - WHOLE_WORDS;
+
+/// Number of words of the second block of SHAKE256 that a polynomial of noise with `eta = 3`
+/// reads. The polynomial takes 192 bytes.
+const SECOND_WORDS: usize = 3 * N / 32 - NOISE_WORDS;
+
 /// Reads two candidates of 12 bits from every three bytes of a block of SHAKE128 and writes the
 /// candidates below `q` to `coefficients`, until the block ends or `coefficients` is full. Returns
 /// how many candidates it wrote (the loop of FIPS 203, Algorithm 7).
 ///
-/// The operation may overwrite coefficients after the ones it wrote.
+/// The block is the words of a state, whose bytes are in little-endian order. The operation may
+/// overwrite coefficients after the ones it wrote.
 struct RejectUniform<'a> {
-    block: &'a [u8; SHAKE128],
+    block: &'a [u64; MATRIX_WORDS],
     coefficients: &'a mut [u16],
 }
 
@@ -97,8 +115,12 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
     type Output = usize;
 
     fn portable(self, _: S) -> usize {
+        let mut bytes = [0; SHAKE128];
+        for (bytes, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.block) {
+            *bytes = word.to_le_bytes();
+        }
         let mut accepted = 0;
-        for bytes in self.block.as_chunks::<3>().0 {
+        for bytes in bytes.as_chunks::<3>().0 {
             let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
             for candidate in [word & 0xfff, word >> 12] {
                 if accepted == self.coefficients.len() {
@@ -130,9 +152,9 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
             // the two bytes of each candidate into a lane. A lane then holds four bits of the
             // other candidate of its pair: above the candidate in an even lane, and below it in
             // an odd lane.
-            let bytes = simd.u8_load(&self.block[*offset..]);
+            let bytes = simd.u64_load(&self.block[offset / 8..]);
             let lanes = simd.u32_permute(
-                simd.u8_as_u32(bytes),
+                simd.u64_as_u32(bytes),
                 simd.u32_add(groups, simd.u32_splat(*first_lane)),
             );
             let pairs = simd.u8_as_u32(simd.u8_shuffle128(simd.u32_as_u8(lanes), spread));
@@ -171,49 +193,69 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
     }
 }
 
-/// Expands `rho` into the matrix `A`, in the domain of the NTT (FIPS 203, Algorithm 13, lines 3
-/// to 7).
+/// The stream that expands one polynomial of the matrix `A`, in the domain of the NTT (FIPS 203,
+/// Algorithm 7).
 ///
-/// `a` holds the rows of the matrix. Every value is below `q`.
-pub fn expand_a<S: Simd, const K: usize>(simd: S, rho: &[u8; 32], a: &mut [[Poly; K]]) {
-    let polys = a.as_flattened_mut();
-    let mut blocks = [[0; SHAKE128]; STREAMS];
-    for (batch, polys) in polys.chunks_mut(STREAMS).enumerate() {
-        // The stream of the polynomial in row `i` and column `j` absorbs `j` and then `i`.
-        let mut suffixes = [[0; 2]; STREAMS];
-        for (stream, suffix) in suffixes.iter_mut().enumerate() {
-            let index = batch * STREAMS + stream;
-            *suffix = [(index % K) as u8, (index / K) as u8];
+/// Every value of the polynomial comes out below `q`. The time taken depends on the stream, which
+/// is public.
+pub struct Matrix<'a> {
+    rho: &'a [u8; 32],
+
+    /// The column and then the row of the polynomial, the two bytes that its stream absorbs after
+    /// `rho` (FIPS 203, Algorithm 13, line 5).
+    indices: [u8; 2],
+
+    poly: &'a mut Poly,
+
+    /// Number of values of `poly` that the stream has filled.
+    filled: usize,
+}
+
+impl<'a> Matrix<'a> {
+    /// Returns the stream of the polynomial in row `row` and column `column`.
+    pub const fn new(rho: &'a [u8; 32], row: u8, column: u8, poly: &'a mut Poly) -> Self {
+        Self {
+            rho,
+            indices: [column, row],
+            poly,
+            filled: 0,
         }
-        let mut batch = Batch::<SHAKE128>::new(rho, &suffixes[..polys.len()]);
-        let mut filled = [0; STREAMS];
-        while filled[..polys.len()].iter().any(|&filled| filled < N) {
-            batch.squeeze(simd, &mut blocks, 0);
-            for ((poly, block), filled) in polys.iter_mut().zip(&blocks).zip(&mut filled) {
-                *filled += simd.execute(RejectUniform {
-                    block,
-                    coefficients: &mut poly.0[*filled..],
-                });
-            }
-        }
+    }
+
+    /// Adds the input of the stream to state `state`, which holds zeros.
+    pub fn start(&self, states: &mut States, state: usize) {
+        states.add_bytes(state, 0, self.rho);
+        states.add_bytes(state, self.rho.len(), &self.indices);
+        states.pad(state, self.rho.len() + self.indices.len(), SHAKE128, SHAKE);
+    }
+
+    /// Reads a block of the stream from state `state` and returns whether the polynomial is full.
+    pub fn step<S: Simd>(&mut self, simd: S, states: &States, state: usize) -> bool {
+        let mut block = [0; MATRIX_WORDS];
+        states.read_words(state, &mut block);
+        self.filled += simd.execute(RejectUniform {
+            block: &block,
+            coefficients: &mut self.poly.0[self.filled..],
+        });
+        self.filled == N
     }
 }
 
-/// Sets the coefficients of `poly` from 128 bytes, each coefficient from four bits
+/// Sets the coefficients of `poly` from the 128 bytes of `words`, each coefficient from four bits
 /// (`SamplePolyCBD` with `eta = 2`, FIPS 203, Algorithm 8).
 ///
 /// The coefficients are residues of numbers between -2 and 2, below `q`. The time taken does not
 /// depend on the bytes.
 #[inline(always)]
-fn binomial2<S: Simd>(simd: S, bytes: &[u8], poly: &mut Poly) {
-    let pieces = bytes[..N / 2]
-        .chunks_exact(S::U8_LANES)
+fn binomial2<S: Simd>(simd: S, words: &[u64], poly: &mut Poly) {
+    let pieces = words[..N / 16]
+        .chunks_exact(S::U64_LANES)
         .zip(poly.0.chunks_exact_mut(4 * S::U16_LANES));
-    for (bytes, coefficients) in pieces {
+    for (words, coefficients) in pieces {
         // Add the two bits of each pair, which leaves four sums of two bits in a byte. A
         // coefficient is the first sum of a half byte minus the second. Adding 3 to each half
         // byte keeps every difference positive, so no half byte borrows from the next.
-        let bits = simd.u8_load(bytes);
+        let bits = simd.u64_as_u8(simd.u64_load(words));
         let ones = simd.u8_splat(0x55);
         let sums = simd.u8_add(
             simd.u8_and(bits, ones),
@@ -249,72 +291,122 @@ fn binomial2<S: Simd>(simd: S, bytes: &[u8], poly: &mut Poly) {
     }
 }
 
-/// Sets the coefficients of `poly` from 192 bytes, each coefficient from six bits
-/// (`SamplePolyCBD` with `eta = 3`, FIPS 203, Algorithm 8).
+/// Sets `coefficients` from the bytes of `words`, 32 coefficients from every three words and
+/// each coefficient from six bits (`SamplePolyCBD` with `eta = 3`, FIPS 203, Algorithm 8).
 ///
 /// The coefficients are residues of numbers between -3 and 3, below `q`. The time taken does not
 /// depend on the bytes.
-fn binomial3(bytes: &[u8], poly: &mut Poly) {
-    let pieces = bytes[..3 * N / 4]
+fn binomial3(words: &[u64], coefficients: &mut [u16]) {
+    let pieces = words
         .as_chunks::<3>()
         .0
         .iter()
-        .zip(poly.0.as_chunks_mut::<4>().0);
-    for (bytes, coefficients) in pieces {
-        // Add the three bits of each triple, which leaves eight sums of three bits in a word. A
-        // coefficient is one sum minus the next.
-        let bits = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0]);
-        let ones = 0x24_9249;
-        let sums = (bits & ones) + ((bits >> 1) & ones) + ((bits >> 2) & ones);
-        for (coefficient, position) in coefficients.iter_mut().zip(0..) {
-            let difference = ((sums >> (6 * position)) & 7) as u16;
-            let difference = difference.wrapping_sub(((sums >> (6 * position + 3)) & 7) as u16);
+        .zip(coefficients.as_chunks_mut::<32>().0);
+    for (words, coefficients) in pieces {
+        // Three words hold eight groups of 24 bits, and a group gives four coefficients. The
+        // first five groups are in the first two words, and the other three start at bit 120.
+        let low = u128::from(words[0]) | u128::from(words[1]) << 64;
+        let high = u128::from(words[1] >> 56) | u128::from(words[2]) << 8;
+        let groups = (0..5)
+            .map(|group| low >> (24 * group))
+            .chain((0..3).map(|group| high >> (24 * group)));
+        for (group, coefficients) in groups.zip(coefficients.as_chunks_mut::<4>().0) {
+            // Add the three bits of each triple, which leaves eight sums of three bits. A
+            // coefficient is one sum minus the next.
+            let bits = group as u32 & 0xff_ffff;
+            let ones = 0x24_9249;
+            let sums = (bits & ones) + ((bits >> 1) & ones) + ((bits >> 2) & ones);
+            for (coefficient, position) in coefficients.iter_mut().zip(0..) {
+                let difference = ((sums >> (6 * position)) & 7) as u16;
+                let difference = difference.wrapping_sub(((sums >> (6 * position + 3)) & 7) as u16);
 
-            // A negative difference has its top bit set, and its residue is `q` more.
-            *coefficient = difference.wrapping_add(Q & (difference >> 15).wrapping_neg());
+                // A negative difference has its top bit set, and its residue is `q` more.
+                *coefficient = difference.wrapping_add(Q & (difference >> 15).wrapping_neg());
+            }
         }
     }
 }
 
-/// Expands `seed` into the noise `polys`: polynomial `n` comes from the bytes of
-/// `PRF(seed, first + n)`, with coefficients between `-eta` and `eta` (FIPS 203, Algorithm 8 on
+/// The stream that expands one polynomial of the secret or of the noise: its coefficients come
+/// from the bytes of `PRF(seed, nonce)` and are between `-eta` and `eta` (FIPS 203, Algorithm 8 on
 /// the output of the function `PRF` of Section 4.1).
 ///
-/// `eta` is 2 or 3. The coefficients are residues below `q`. The seed is secret, so the function
-/// zeroizes the bytes that it reads from the streams.
-pub fn expand_noise<S: Simd>(simd: S, seed: &[u8; 32], first: u8, eta: usize, polys: &mut [Poly]) {
-    assert!(eta == 2 || eta == 3);
+/// The coefficients are residues below `q`. The seed is secret, so the stream zeroizes the words
+/// that it reads, and the time it takes does not depend on them.
+pub struct Noise<'a> {
+    seed: &'a [u8; 32],
+    nonce: u8,
+    eta: usize,
+    poly: &'a mut Poly,
 
-    // A polynomial takes `64 * eta` bytes: one block of SHAKE256 if `eta` is 2, and two if it
-    // is 3.
-    let mut blocks = [[0; 2 * SHAKE256]; STREAMS];
-    let mut nonce = first;
-    for polys in polys.chunks_mut(STREAMS) {
-        let mut suffixes = [[0]; STREAMS];
-        for suffix in &mut suffixes[..polys.len()] {
-            *suffix = [nonce];
-            nonce += 1;
-        }
-        let mut batch = Batch::<SHAKE256>::new(seed, &suffixes[..polys.len()]);
-        for offset in (0..64 * eta).step_by(SHAKE256) {
-            batch.squeeze(simd, &mut blocks, offset);
-        }
-        if eta == 2 {
-            simd.execute(
-                #[inline(always)]
-                |simd: S| {
-                    for (poly, block) in polys.iter_mut().zip(&blocks) {
-                        binomial2(simd, block, poly);
-                    }
-                },
-            );
-        } else {
-            for (poly, block) in polys.iter_mut().zip(&blocks) {
-                binomial3(block, poly);
-            }
+    /// The last words of the first block of a stream with `eta = 3`, which the stream reads with
+    /// the second block.
+    carry: [u64; CARRY_WORDS],
+
+    /// Whether the stream has read its first block.
+    read: bool,
+}
+
+impl<'a> Noise<'a> {
+    /// Returns the stream of `PRF(seed, nonce)` for a polynomial with coefficients between
+    /// `-eta` and `eta`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `eta` is neither 2 nor 3.
+    pub const fn new(seed: &'a [u8; 32], nonce: u8, eta: usize, poly: &'a mut Poly) -> Self {
+        assert!(eta == 2 || eta == 3);
+        Self {
+            seed,
+            nonce,
+            eta,
+            poly,
+            carry: [0; CARRY_WORDS],
+            read: false,
         }
     }
-    blocks.as_flattened_mut().zeroize();
+
+    /// Adds the input of the stream to state `state`, which holds zeros.
+    pub fn start(&self, states: &mut States, state: usize) {
+        states.add_bytes(state, 0, self.seed);
+        states.add_bytes(state, self.seed.len(), &[self.nonce]);
+        states.pad(state, self.seed.len() + 1, SHAKE256, SHAKE);
+    }
+
+    /// Reads a block of the stream from state `state`, sets the coefficients that the block
+    /// gives, and returns whether the polynomial is full.
+    ///
+    /// A polynomial takes `64 * eta` bytes. That is less than one block of SHAKE256 if `eta` is
+    /// 2. If `eta` is 3 it is more than a block, and the first block ends inside a group of 32
+    /// coefficients, so the stream keeps the words of that group for the second block.
+    pub fn step<S: Simd>(&mut self, simd: S, states: &States, state: usize) -> bool {
+        let mut words = [0; NOISE_WORDS];
+        let full = if self.eta == 2 {
+            states.read_words(state, &mut words);
+            simd.execute(
+                #[inline(always)]
+                |simd: S| binomial2(simd, &words, self.poly),
+            );
+            true
+        } else if !self.read {
+            states.read_words(state, &mut words);
+            let (whole, carry) = words.split_at(WHOLE_WORDS);
+            binomial3(whole, &mut self.poly.0);
+            self.carry.copy_from_slice(carry);
+            self.read = true;
+            false
+        } else {
+            let words = &mut words[..CARRY_WORDS + SECOND_WORDS];
+            let (carry, rest) = words.split_at_mut(CARRY_WORDS);
+            carry.copy_from_slice(&self.carry);
+            states.read_words(state, rest);
+            binomial3(words, &mut self.poly.0[32 * WHOLE_WORDS / 3..]);
+            self.carry.as_mut_slice().zeroize();
+            true
+        };
+        words.as_mut_slice().zeroize();
+        full
+    }
 }
 
 #[cfg(any(test, feature = "fuzz"))]
@@ -323,18 +415,21 @@ pub mod fuzz {
     //! of the `sha3` crate.
 
     use super::*;
-    use crate::native::backends;
+    use crate::native::{
+        backends,
+        stream::{self, Stream},
+    };
     use arbitrary::{Arbitrary, Unstructured};
     use sha3::{
         Shake128, Shake256,
         digest::{ExtendableOutput as _, Update as _, XofReader as _},
     };
 
-    /// FIPS 203, Algorithm 7, on the input `rho || j || i`.
-    fn reference_sample_ntt(rho: &[u8; 32], j: u8, i: u8) -> Poly {
+    /// FIPS 203, Algorithm 7, on the input `rho || column || row`.
+    pub fn reference_matrix(rho: &[u8; 32], row: u8, column: u8) -> Poly {
         let mut shake = Shake128::default();
         shake.update(rho);
-        shake.update(&[j, i]);
+        shake.update(&[column, row]);
         let mut reader = shake.finalize_xof();
         let mut poly = Poly::ZERO;
         let mut filled = 0;
@@ -354,7 +449,7 @@ pub mod fuzz {
     }
 
     /// FIPS 203, Algorithm 8, on the output of `PRF(seed, nonce)`, one bit at a time.
-    fn reference_noise(seed: &[u8; 32], nonce: u8, eta: usize) -> Poly {
+    pub fn reference_noise(seed: &[u8; 32], nonce: u8, eta: usize) -> Poly {
         let mut shake = Shake256::default();
         shake.update(seed);
         shake.update(&[nonce]);
@@ -372,7 +467,7 @@ pub mod fuzz {
 
     /// Runs [RejectUniform] on one block, with room for `room` coefficients.
     struct Reject {
-        block: [u8; SHAKE128],
+        block: [u64; MATRIX_WORDS],
         room: usize,
     }
 
@@ -390,45 +485,59 @@ pub mod fuzz {
         }
     }
 
-    /// Runs [expand_a] for a matrix of `K` rows.
-    struct ExpandA<const K: usize>([u8; 32]);
+    /// Runs the [Matrix] streams of a matrix of `K` rows.
+    struct Expand<const K: usize>([u8; 32]);
 
-    impl<S: Simd, const K: usize> Operation<S> for &ExpandA<K> {
+    impl<S: Simd, const K: usize> Operation<S> for &Expand<K> {
         type Output = Vec<[Poly; K]>;
 
         fn portable(self, simd: S) -> Self::Output {
             let mut a = vec![[const { Poly::ZERO }; K]; K];
-            expand_a(simd, &self.0, &mut a);
+            stream::run(
+                simd,
+                a.as_flattened_mut()
+                    .iter_mut()
+                    .zip(0..)
+                    .map(|(poly, index)| {
+                        Stream::matrix(&self.0, index / K as u8, index % K as u8, poly)
+                    }),
+            );
             a
         }
     }
 
-    impl<const K: usize> ExpandA<K> {
+    impl<const K: usize> Expand<K> {
         /// Checks every polynomial of the matrix on every backend against Algorithm 7.
         fn check(self) {
             let a = backends::run!(&self);
-            for (i, row) in a.iter().enumerate() {
-                for (j, poly) in row.iter().enumerate() {
-                    assert_eq!(poly, &reference_sample_ntt(&self.0, j as u8, i as u8));
+            for (row, polys) in a.iter().enumerate() {
+                for (column, poly) in polys.iter().enumerate() {
+                    assert_eq!(poly, &reference_matrix(&self.0, row as u8, column as u8));
                 }
             }
         }
     }
 
-    /// Runs [expand_noise].
-    struct Noise {
+    /// Runs [Noise] streams with consecutive nonces.
+    struct Expansion {
         seed: [u8; 32],
         first: u8,
         eta: usize,
         polys: usize,
     }
 
-    impl<S: Simd> Operation<S> for &Noise {
+    impl<S: Simd> Operation<S> for &Expansion {
         type Output = Vec<Poly>;
 
         fn portable(self, simd: S) -> Vec<Poly> {
             let mut polys = vec![Poly::ZERO; self.polys];
-            expand_noise(simd, &self.seed, self.first, self.eta, &mut polys);
+            stream::run(
+                simd,
+                polys
+                    .iter_mut()
+                    .zip(self.first..)
+                    .map(|(poly, nonce)| Stream::noise(&self.seed, nonce, self.eta, poly)),
+            );
             polys
         }
     }
@@ -440,9 +549,9 @@ pub mod fuzz {
         /// candidates favor the values next to `q`, and the room for coefficients ends before,
         /// at, and after the last candidate to keep.
         Reject,
-        /// Check [expand_a] against Algorithm 7.
-        ExpandA,
-        /// Check [expand_noise] against Algorithm 8.
+        /// Check the streams of a matrix against Algorithm 7.
+        Matrix,
+        /// Check streams of noise against Algorithm 8.
         Noise,
     }
 
@@ -461,16 +570,18 @@ pub mod fuzz {
                             _ => u.int_in_range(0..=0xfff)?,
                         };
                     }
-                    let mut block = [0; SHAKE128];
+                    let mut bytes = [0; SHAKE128];
                     for (pair, bytes) in candidates
                         .as_chunks::<2>()
                         .0
                         .iter()
-                        .zip(block.as_chunks_mut::<3>().0)
+                        .zip(bytes.as_chunks_mut::<3>().0)
                     {
                         let word = u32::from(pair[0]) | u32::from(pair[1]) << 12;
                         bytes.copy_from_slice(&word.to_le_bytes()[..3]);
                     }
+                    let block = bytes.as_chunks::<8>().0;
+                    let block = core::array::from_fn(|word| u64::from_le_bytes(block[word]));
                     let room = u.int_in_range(0..=candidates.len() + 1)?;
                     let coefficients = backends::run!(&Reject { block, room });
                     let expected: Vec<u16> = candidates
@@ -480,24 +591,27 @@ pub mod fuzz {
                         .collect();
                     assert_eq!(coefficients, expected);
                 }
-                Self::ExpandA => {
+                Self::Matrix => {
                     let rho = u.arbitrary()?;
                     match u.int_in_range(2..=4)? {
-                        2 => ExpandA::<2>(rho).check(),
-                        3 => ExpandA::<3>(rho).check(),
-                        _ => ExpandA::<4>(rho).check(),
+                        2 => Expand::<2>(rho).check(),
+                        3 => Expand::<3>(rho).check(),
+                        _ => Expand::<4>(rho).check(),
                     }
                 }
                 Self::Noise => {
-                    let noise = Noise {
+                    let expansion = Expansion {
                         seed: u.arbitrary()?,
                         first: u.int_in_range(0..=16)?,
                         eta: u.int_in_range(2..=3)?,
                         polys: u.int_in_range(0..=9)?,
                     };
-                    let polys = backends::run!(&noise);
-                    for (poly, nonce) in polys.iter().zip(noise.first..) {
-                        assert_eq!(poly, &reference_noise(&noise.seed, nonce, noise.eta));
+                    let polys = backends::run!(&expansion);
+                    for (poly, nonce) in polys.iter().zip(expansion.first..) {
+                        assert_eq!(
+                            poly,
+                            &reference_noise(&expansion.seed, nonce, expansion.eta)
+                        );
                     }
                 }
             }
@@ -519,11 +633,11 @@ pub mod fuzz {
         }
 
         #[test]
-        fn minifuzz_expand_a() {
+        fn minifuzz_matrix() {
             minifuzz::Builder::default()
                 .with_seed(0)
                 .with_search_limit(64)
-                .test(|u| Plan::ExpandA.run(u));
+                .test(|u| Plan::Matrix.run(u));
         }
 
         #[test]

@@ -1,0 +1,361 @@
+//! SHA-3 and SHAKE computations that share permutations.
+//!
+//! Almost all the time of ML-KEM goes to Keccak. Much of what it hashes does not depend on the
+//! rest: each polynomial of the matrix and of the noise expands from its own input, and
+//! encapsulation hashes the key that the matrix expands from. A [Stream] is one such computation,
+//! and [run] gives each stream one of the eight states of a [States], so that up to eight streams
+//! share every permutation. A stream that ends leaves its state to the next stream.
+//!
+//! On a backend whose vectors have fewer than eight lanes of 64 bits, a permutation costs one
+//! pass per vector of states in use. [run] fills the first states first, which keeps the streams
+//! in as few vectors as it can.
+use super::{
+    keccak::{SHA3, SHA3_256, SHA3_512, SHAKE, SHAKE256, STATES, States},
+    poly::Poly,
+    sample::{Matrix, Noise},
+};
+use commonware_simd::Simd;
+
+/// A SHA-3 or SHAKE computation that hashes the concatenation of two byte strings and writes the
+/// first bytes of the output, at most a block of them.
+pub struct Digest<'a> {
+    /// Rate in bytes of the function.
+    rate: usize,
+
+    /// The byte that ends the input of the function.
+    end: u8,
+
+    /// The two parts of the input.
+    input: [&'a [u8]; 2],
+
+    /// Number of bytes of the input that the state has absorbed.
+    absorbed: usize,
+
+    /// Whether the state has absorbed the last block of the input, with its padding.
+    padded: bool,
+
+    output: &'a mut [u8],
+}
+
+impl Digest<'_> {
+    /// Adds the next block of the input to state `state`, and pads the block if it is the last.
+    fn absorb(&mut self, states: &mut States, state: usize) {
+        // The next bytes come from the first part until it ends, and then from the second.
+        let [first, second] = self.input;
+        let rest = match self.absorbed.checked_sub(first.len()) {
+            None => [&first[self.absorbed..], second],
+            Some(position) => [&[], &second[position..]],
+        };
+        let mut filled = 0;
+        for part in rest {
+            let bytes = &part[..part.len().min(self.rate - filled)];
+            states.add_bytes(state, filled, bytes);
+            filled += bytes.len();
+        }
+        self.absorbed += filled;
+
+        // A block that the input does not fill is the last. An input that ends where a block ends
+        // leaves the padding to one more block.
+        if filled < self.rate {
+            states.pad(state, filled, self.rate, self.end);
+            self.padded = true;
+        }
+    }
+}
+
+/// One computation that [run] gives a state to.
+pub enum Stream<'a> {
+    /// A hash of an input of any length.
+    Digest(Digest<'a>),
+    /// The expansion of one polynomial of the matrix.
+    Matrix(Matrix<'a>),
+    /// The expansion of one polynomial of the secret or of the noise.
+    Noise(Noise<'a>),
+}
+
+impl<'a> Stream<'a> {
+    /// Returns the stream that writes SHA3-256 of `first || second` to `output` (the function
+    /// `H` of FIPS 203).
+    pub const fn sha3_256(first: &'a [u8], second: &'a [u8], output: &'a mut [u8; 32]) -> Self {
+        Self::digest(SHA3_256, SHA3, [first, second], output)
+    }
+
+    /// Returns the stream that writes SHA3-512 of `first || second` to `output` (the function
+    /// `G` of FIPS 203).
+    pub const fn sha3_512(first: &'a [u8], second: &'a [u8], output: &'a mut [u8; 64]) -> Self {
+        Self::digest(SHA3_512, SHA3, [first, second], output)
+    }
+
+    /// Returns the stream that writes 32 bytes of SHAKE256 of `first || second` to `output` (the
+    /// function `J` of FIPS 203).
+    pub const fn shake256(first: &'a [u8], second: &'a [u8], output: &'a mut [u8; 32]) -> Self {
+        Self::digest(SHAKE256, SHAKE, [first, second], output)
+    }
+
+    /// Returns the stream that hashes `input` with the function of rate `rate` whose input ends
+    /// with `end`.
+    const fn digest(rate: usize, end: u8, input: [&'a [u8]; 2], output: &'a mut [u8]) -> Self {
+        assert!(output.len() <= rate);
+        Self::Digest(Digest {
+            rate,
+            end,
+            input,
+            absorbed: 0,
+            padded: false,
+            output,
+        })
+    }
+
+    /// Returns the stream that expands the polynomial of the matrix in row `row` and column
+    /// `column` from `rho` (FIPS 203, Algorithm 7 on the input of Algorithm 13, line 5).
+    pub const fn matrix(rho: &'a [u8; 32], row: u8, column: u8, poly: &'a mut Poly) -> Self {
+        Self::Matrix(Matrix::new(rho, row, column, poly))
+    }
+
+    /// Returns the stream that expands a polynomial with coefficients between `-eta` and `eta`
+    /// from the bytes of `PRF(seed, nonce)` (FIPS 203, Algorithm 8 on the output of the function
+    /// `PRF` of Section 4.1). `eta` is 2 or 3.
+    pub const fn noise(seed: &'a [u8; 32], nonce: u8, eta: usize, poly: &'a mut Poly) -> Self {
+        Self::Noise(Noise::new(seed, nonce, eta, poly))
+    }
+
+    /// Starts the stream in state `state`: clears the state and adds the first block of the
+    /// input.
+    fn start(&mut self, states: &mut States, state: usize) {
+        states.clear(state);
+        match self {
+            Self::Digest(digest) => digest.absorb(states, state),
+            Self::Matrix(matrix) => matrix.start(states, state),
+            Self::Noise(noise) => noise.start(states, state),
+        }
+    }
+
+    /// Continues the stream after a permutation of state `state`, and returns whether the stream
+    /// has ended.
+    ///
+    /// A digest adds its next block of input, or reads its output if the input has ended. The
+    /// other streams read a block of output.
+    fn step<S: Simd>(&mut self, simd: S, states: &mut States, state: usize) -> bool {
+        match self {
+            Self::Digest(digest) => {
+                if digest.padded {
+                    states.read_bytes(state, digest.output);
+                    true
+                } else {
+                    digest.absorb(states, state);
+                    false
+                }
+            }
+            Self::Matrix(matrix) => matrix.step(simd, states, state),
+            Self::Noise(noise) => noise.step(simd, states, state),
+        }
+    }
+}
+
+/// Runs every stream of `streams` to its end.
+///
+/// Up to eight streams run at a time, in the order of `streams`, so the longest should come
+/// first. The function zeroizes the states when it returns.
+pub fn run<'a, S: Simd>(simd: S, streams: impl IntoIterator<Item = Stream<'a>>) {
+    let mut streams = streams.into_iter();
+    let mut states = States::new();
+    let mut running: [Option<Stream<'a>>; STATES] = [const { None }; STATES];
+    loop {
+        // Start a waiting stream in every state that is free.
+        let mut active = 0;
+        for (state, slot) in running.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = streams.next();
+                if let Some(stream) = slot {
+                    stream.start(&mut states, state);
+                }
+            }
+            active |= u8::from(slot.is_some()) << state;
+        }
+        if active == 0 {
+            return;
+        }
+        states.permute(simd, active);
+        for (state, slot) in running.iter_mut().enumerate() {
+            if let Some(stream) = slot
+                && stream.step(simd, &mut states, state)
+            {
+                *slot = None;
+            }
+        }
+    }
+}
+
+#[cfg(any(test, feature = "fuzz"))]
+pub mod fuzz {
+    //! Checks that streams of every kind, more of them than there are states, each give what
+    //! their own reference computation gives.
+
+    use super::*;
+    use crate::native::{
+        backends,
+        keccak::fuzz::{FUNCTIONS, reference},
+        sample::fuzz::{reference_matrix, reference_noise},
+    };
+    use arbitrary::{Arbitrary, Unstructured};
+    use commonware_simd::Operation;
+
+    /// The inputs of one stream.
+    #[derive(Debug)]
+    enum Input {
+        /// A digest of `len` bytes of two parts, by the function of the given rate and end.
+        Digest {
+            rate: usize,
+            end: u8,
+            parts: [Vec<u8>; 2],
+            len: usize,
+        },
+        /// A polynomial of the matrix.
+        Matrix { rho: [u8; 32], row: u8, column: u8 },
+        /// A polynomial of noise.
+        Noise {
+            seed: [u8; 32],
+            nonce: u8,
+            eta: usize,
+        },
+    }
+
+    /// What one stream writes.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Output {
+        Digest(Vec<u8>),
+        Poly(Box<Poly>),
+    }
+
+    impl Input {
+        /// Draws a stream of any kind. The parts of a digest end before, at, and after the end
+        /// of a block.
+        fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
+            Ok(match u.int_in_range(0..=3)? {
+                0 => Self::Matrix {
+                    rho: u.arbitrary()?,
+                    row: u.arbitrary()?,
+                    column: u.arbitrary()?,
+                },
+                1 => Self::Noise {
+                    seed: u.arbitrary()?,
+                    nonce: u.arbitrary()?,
+                    eta: u.int_in_range(2..=3)?,
+                },
+                _ => {
+                    let (rate, end) = *u.choose(&FUNCTIONS)?;
+                    let mut part = || {
+                        let len = u.int_in_range(0..=2 * rate + 1)?;
+                        Ok(u.bytes(len)?.to_vec())
+                    };
+                    let parts = [part()?, part()?];
+
+                    // A SHA-3 function gives no more bytes than its digest holds, which is half
+                    // of what its rate leaves of the state.
+                    let limit = if end == SHA3 { (200 - rate) / 2 } else { rate };
+                    Self::Digest {
+                        rate,
+                        end,
+                        parts,
+                        len: u.int_in_range(0..=limit)?,
+                    }
+                }
+            })
+        }
+
+        /// Returns what the stream must write.
+        fn expected(&self) -> Output {
+            match self {
+                Self::Digest {
+                    rate,
+                    end,
+                    parts,
+                    len,
+                } => Output::Digest(reference(*rate, *end, &parts.concat(), *len)),
+                Self::Matrix { rho, row, column } => {
+                    Output::Poly(Box::new(reference_matrix(rho, *row, *column)))
+                }
+                Self::Noise { seed, nonce, eta } => {
+                    Output::Poly(Box::new(reference_noise(seed, *nonce, *eta)))
+                }
+            }
+        }
+    }
+
+    /// Runs streams side by side.
+    struct Streams(Vec<Input>);
+
+    impl<S: Simd> Operation<S> for &Streams {
+        type Output = Vec<Output>;
+
+        fn portable(self, simd: S) -> Vec<Output> {
+            let mut outputs: Vec<Output> = self
+                .0
+                .iter()
+                .map(|input| match input {
+                    Input::Digest { len, .. } => Output::Digest(vec![0; *len]),
+                    _ => Output::Poly(Box::new(Poly::ZERO)),
+                })
+                .collect();
+            run(
+                simd,
+                self.0
+                    .iter()
+                    .zip(&mut outputs)
+                    .map(|(input, output)| match (input, output) {
+                        (
+                            Input::Digest {
+                                rate, end, parts, ..
+                            },
+                            Output::Digest(output),
+                        ) => Stream::digest(*rate, *end, [&parts[0], &parts[1]], output),
+                        (Input::Matrix { rho, row, column }, Output::Poly(poly)) => {
+                            Stream::matrix(rho, *row, *column, poly)
+                        }
+                        (Input::Noise { seed, nonce, eta }, Output::Poly(poly)) => {
+                            Stream::noise(seed, *nonce, *eta, poly)
+                        }
+                        _ => unreachable!("an output must be of the kind of its input"),
+                    }),
+            );
+            outputs
+        }
+    }
+
+    /// A check of [run] on every backend.
+    #[derive(Debug, Arbitrary)]
+    pub enum Plan {
+        /// Check up to 24 streams of any kind, in any order, each against its own reference.
+        Streams,
+    }
+
+    impl Plan {
+        /// Runs the check on inputs drawn from `u`.
+        pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
+            match self {
+                Self::Streams => {
+                    let streams = (0..u.int_in_range(0..=24)?)
+                        .map(|_| Input::arbitrary(u))
+                        .collect::<arbitrary::Result<Vec<_>>>()?;
+                    let expected: Vec<Output> = streams.iter().map(Input::expected).collect();
+                    assert_eq!(backends::run!(&Streams(streams)), expected);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::Plan;
+        use commonware_invariants::minifuzz;
+
+        #[test]
+        fn minifuzz_streams() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(256)
+                .test(|u| Plan::Streams.run(u));
+        }
+    }
+}

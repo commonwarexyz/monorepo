@@ -7,7 +7,7 @@ use arbitrary::{Arbitrary, Unstructured};
 pub enum Plan {
     /// Exercise the encodings and the compression of polynomials.
     Encode(crate::native::encode::fuzz::Plan),
-    /// Exercise the SHA-3 and SHAKE functions.
+    /// Exercise the states of the SHA-3 and SHAKE functions.
     Keccak(crate::native::keccak::fuzz::Plan),
     /// Exercise key generation, encapsulation, and decapsulation.
     Kem(crate::native::kem::fuzz::Plan),
@@ -17,6 +17,8 @@ pub enum Plan {
     Poly(crate::native::poly::fuzz::Plan),
     /// Exercise the expansions of seeds.
     Sample(crate::native::sample::fuzz::Plan),
+    /// Exercise computations that share permutations.
+    Stream(crate::native::stream::fuzz::Plan),
 }
 
 impl Plan {
@@ -29,6 +31,7 @@ impl Plan {
             Self::Ntt(plan) => plan.run(u),
             Self::Poly(plan) => plan.run(u),
             Self::Sample(plan) => plan.run(u),
+            Self::Stream(plan) => plan.run(u),
         }
     }
 }
