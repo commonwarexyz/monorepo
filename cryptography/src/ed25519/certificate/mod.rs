@@ -3,7 +3,7 @@
 //! This module provides both the generic Ed25519 implementation and a macro to generate
 //! protocol-specific wrappers.
 
-#[cfg(feature = "mocks")]
+#[cfg(any(test, feature = "mocks"))]
 pub mod mocks;
 
 use super::{PrivateKey, PublicKey, Signature as Ed25519Signature};
@@ -841,7 +841,7 @@ mod tests {
     use crate::{
         certificate::{
             Aggregator as _, Membership, Scheme as _, Term, Verifier as _,
-            aggregator_tests::{Suite, malformed},
+            mocks::{Suite, malformed},
         },
         sha256::Digest as Sha256Digest,
     };

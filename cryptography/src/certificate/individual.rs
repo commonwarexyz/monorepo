@@ -1767,7 +1767,7 @@ macro_rules! certificate_tests {
         #[test]
         fn test_aggregator_suite() {
             let (schemes, verifier) = setup_signers(&mut test_rng(), 5);
-            $crate::certificate::aggregator_tests::Suite {
+            $crate::certificate::mocks::Suite {
                 schemes: &schemes,
                 verifier: &verifier,
                 subject: indexed_subject,
@@ -1806,7 +1806,7 @@ macro_rules! certificate_tests {
             };
             assert!(verify(&mut rng, &terms, &aggregate));
 
-            aggregate[1] = $crate::certificate::aggregator_tests::malformed::<TestScheme>();
+            aggregate[1] = $crate::certificate::mocks::malformed::<TestScheme>();
             assert!(!verify(&mut rng, &terms, &aggregate));
             terms[1].known = Some(&attestations[1]);
             assert!(!verify(&mut rng, &terms, &aggregate));
