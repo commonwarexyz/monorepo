@@ -63,5 +63,6 @@ std = [
 	"commonware-parallel/std",
 	"commonware-simd/std",
 	"commonware-utils/std",
+	"thiserror/std",
 	"zeroize/std",
 ]

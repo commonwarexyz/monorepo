@@ -2950,7 +2950,9 @@ mod tests {
         notarization_recover_insufficient_signatures(ml_dsa::fixture::<MlDsa65, _>);
         notarization_recover_insufficient_signatures(fn_dsa::fixture::<FnDsa512, _>);
         notarization_recover_insufficient_signatures(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        notarization_recover_insufficient_signatures(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        notarization_recover_insufficient_signatures(
+            wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>,
+        );
         notarization_recover_insufficient_signatures(bls12381_multisig::fixture::<MinPk, _>);
         notarization_recover_insufficient_signatures(bls12381_multisig::fixture::<MinSig, _>);
         notarization_recover_insufficient_signatures(bls12381_threshold_vrf::fixture::<MinPk, _>);
