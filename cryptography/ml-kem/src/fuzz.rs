@@ -5,7 +5,7 @@ use arbitrary::{Arbitrary, Unstructured};
 /// A fuzzing operation.
 #[derive(Debug, Arbitrary)]
 pub enum Plan {
-    /// Exercise the encodings and the compression of polynomials.
+    /// Exercise the encodings of polynomials and the modulus check.
     Encode(crate::native::encode::fuzz::Plan),
     /// Exercise the states of the SHA-3 and SHAKE functions.
     Keccak(crate::native::keccak::fuzz::Plan),

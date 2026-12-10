@@ -225,9 +225,8 @@ pub mod fuzz {
     //! coefficient at a time.
 
     use super::*;
-    use crate::native::backends;
+    use crate::native::poly::fuzz::{poly, polys};
     use arbitrary::{Arbitrary, Unstructured};
-    use commonware_simd::Operation;
 
     /// The numbers of bits that ML-KEM packs a coefficient into.
     const BITS: [u32; 6] = [1, 4, 5, 10, 11, 12];
@@ -244,74 +243,15 @@ pub mod fuzz {
         bytes
     }
 
-    /// `Compress` of FIPS 203, Section 4.2.1, with exact integers.
-    pub fn reference_compress(x: u16, bits: u32) -> u16 {
-        // The nearest integer to `n / d`, with a half rounding up, is `floor((2n + d) / 2d)`.
-        let (n, d) = (u32::from(x) << bits, u32::from(Q));
-        (((2 * n + d) / (2 * d)) % (1 << bits)) as u16
-    }
-
-    /// `Decompress` of FIPS 203, Section 4.2.1, with exact integers.
-    pub fn reference_decompress(y: u16, bits: u32) -> u16 {
-        let (n, d) = (u32::from(y) * u32::from(Q), 1u32 << bits);
-        ((2 * n + d) / (2 * d)) as u16
-    }
-
-    /// Runs [compress] on one polynomial.
-    struct Compress(Poly, u32);
-
-    impl<S: Simd> Operation<S> for &Compress {
-        type Output = Poly;
-
-        fn portable(self, simd: S) -> Poly {
-            let mut poly = self.0.clone();
-            compress(simd, core::slice::from_mut(&mut poly), self.1);
-            poly
-        }
-    }
-
-    /// Runs [decompress] on one polynomial.
-    struct Decompress(Poly, u32);
-
-    impl<S: Simd> Operation<S> for &Decompress {
-        type Output = Poly;
-
-        fn portable(self, simd: S) -> Poly {
-            let mut poly = self.0.clone();
-            decompress(simd, core::slice::from_mut(&mut poly), self.1);
-            poly
-        }
-    }
-
-    /// Checks [compress] with `bits` bits on the coefficients from `first` on, reduced modulo `q`.
-    fn check_compress(first: u16, bits: u32) {
-        let input = Poly(core::array::from_fn(|i| {
-            ((first as usize + i) % Q as usize) as u16
-        }));
-        let output = backends::run!(&Compress(input.clone(), bits));
-        assert_eq!(output.0, input.0.map(|x| reference_compress(x, bits)));
-    }
-
-    /// Checks [decompress] with `bits` bits on the coefficients from `first` on, reduced modulo
-    /// `2^bits`.
-    fn check_decompress(first: u16, bits: u32) {
-        let input = Poly(core::array::from_fn(|i| {
-            ((first as usize + i) % (1 << bits)) as u16
-        }));
-        let output = backends::run!(&Decompress(input.clone(), bits));
-        assert_eq!(output.0, input.0.map(|y| reference_decompress(y, bits)));
-        assert!(output.0.iter().all(|&coefficient| coefficient < Q));
-    }
-
     /// A check of the encodings.
     #[derive(Debug, Arbitrary)]
     pub enum Plan {
-        /// Check [pack] against Algorithm 5, and that [unpack] returns what [pack] took.
+        /// Check [pack] against the bit layout of Algorithm 5, and that [unpack] returns what
+        /// [pack] took.
         Pack,
-        /// Check [compress] on every backend against exact integers.
-        Compress,
-        /// Check [decompress] on every backend against exact integers.
-        Decompress,
+        /// Check [is_canonical] on canonical polynomials, and on the same polynomials with one
+        /// coefficient set to `q` or above.
+        Canonical,
     }
 
     impl Plan {
@@ -320,26 +260,29 @@ pub mod fuzz {
             match self {
                 Self::Pack => {
                     let bits = *u.choose(&BITS)?;
-                    let mut poly = Poly::ZERO;
-                    for coefficient in &mut poly.0 {
-                        *coefficient = u.int_in_range(0..=(1 << bits) - 1)?;
-                    }
+                    let input = poly(u, 1 << bits)?;
                     let mut bytes = vec![0; super::bytes(bits)];
-                    pack(&poly, bits, &mut bytes);
-                    assert_eq!(bytes, reference_pack(&poly, bits));
+                    pack(&input, bits, &mut bytes);
+                    assert_eq!(bytes, reference_pack(&input, bits));
                     let mut unpacked = Poly::ZERO;
                     unpack(&bytes, bits, &mut unpacked);
-                    assert_eq!(unpacked, poly);
-                    assert_eq!(
-                        is_canonical(core::slice::from_ref(&poly)),
-                        poly.0.iter().all(|&coefficient| coefficient < Q)
-                    );
+                    assert_eq!(unpacked, input);
                 }
-                Self::Compress => {
-                    check_compress(u.int_in_range(0..=Q - 1)?, *u.choose(&BITS[..5])?);
-                }
-                Self::Decompress => {
-                    check_decompress(u.arbitrary()?, *u.choose(&BITS[..5])?);
+                Self::Canonical => {
+                    // Choose where the coefficient goes before the polynomials, so that a short
+                    // input still places it.
+                    let len = u.int_in_range(1..=4)?;
+                    let position = (u.choose_index(len)?, u.choose_index(N)?);
+                    let coefficient = match u.int_in_range(0..=3u8)? {
+                        0 => None,
+                        1 => Some(Q),
+                        _ => Some(u.int_in_range(Q..=0xfff)?),
+                    };
+                    let mut polys = polys(u, len, Q)?;
+                    if let Some(coefficient) = coefficient {
+                        polys[position.0].0[position.1] = coefficient;
+                    }
+                    assert_eq!(is_canonical(&polys), coefficient.is_none());
                 }
             }
             Ok(())
@@ -349,18 +292,86 @@ pub mod fuzz {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::native::backends;
         use commonware_invariants::minifuzz;
+        use commonware_simd::Operation;
+
+        /// `Compress` of FIPS 203, Section 4.2.1, with exact integers.
+        fn reference_compress(x: u16, bits: u32) -> u16 {
+            // The nearest integer to `n / d`, with a half rounding up, is `floor((2n + d) / 2d)`.
+            let (n, d) = (u32::from(x) << bits, u32::from(Q));
+            (((2 * n + d) / (2 * d)) % (1 << bits)) as u16
+        }
+
+        /// `Decompress` of FIPS 203, Section 4.2.1, with exact integers.
+        fn reference_decompress(y: u16, bits: u32) -> u16 {
+            let (n, d) = (u32::from(y) * u32::from(Q), 1u32 << bits);
+            ((2 * n + d) / (2 * d)) as u16
+        }
+
+        /// Returns every number below `bound` in order as the coefficients of polynomials, the
+        /// last of them padded with zeros.
+        fn every_coefficient(bound: u16) -> Vec<Poly> {
+            let mut coefficients: Vec<u16> = (0..bound).collect();
+            coefficients.resize(coefficients.len().next_multiple_of(N), 0);
+            coefficients
+                .as_chunks::<N>()
+                .0
+                .iter()
+                .map(|chunk| Poly(*chunk))
+                .collect()
+        }
+
+        /// Runs [compress] on polynomials.
+        struct Compress(Vec<Poly>, u32);
+
+        impl<S: Simd> Operation<S> for &Compress {
+            type Output = Vec<Poly>;
+
+            fn portable(self, simd: S) -> Vec<Poly> {
+                let mut polys = self.0.clone();
+                compress(simd, &mut polys, self.1);
+                polys
+            }
+        }
+
+        /// Runs [decompress] on polynomials.
+        struct Decompress(Vec<Poly>, u32);
+
+        impl<S: Simd> Operation<S> for &Decompress {
+            type Output = Vec<Poly>;
+
+            fn portable(self, simd: S) -> Vec<Poly> {
+                let mut polys = self.0.clone();
+                decompress(simd, &mut polys, self.1);
+                polys
+            }
+        }
 
         /// Checks [compress] on every coefficient below `q` and [decompress] on every compressed
-        /// coefficient, for each number of bits that ML-KEM compresses to.
+        /// coefficient, for every number of bits that each accepts.
+        ///
+        /// [compress] divides by multiplying with an approximation of the inverse of `q`, and a
+        /// check of every input confirms that it rounds each as FIPS 203 does. An input of either
+        /// kernel is one coefficient, so this test leaves nothing for a [Plan] to draw.
         #[test]
-        fn every_coefficient() {
-            for bits in &BITS[..5] {
-                for first in (0..Q).step_by(N) {
-                    check_compress(first, *bits);
+        fn every_coefficient_rounds() {
+            for bits in 0..=11 {
+                let input = every_coefficient(Q);
+                let output = backends::run!(&Compress(input.clone(), bits));
+                for (x, y) in input.iter().zip(&output) {
+                    assert_eq!(y.0, x.0.map(|x| reference_compress(x, bits)), "{bits} bits");
                 }
-                for first in (0..1 << bits).step_by(N) {
-                    check_decompress(first, *bits);
+            }
+            for bits in 1..=11 {
+                let input = every_coefficient(1 << bits);
+                let output = backends::run!(&Decompress(input.clone(), bits));
+                for (y, x) in input.iter().zip(&output) {
+                    assert_eq!(
+                        x.0,
+                        y.0.map(|y| reference_decompress(y, bits)),
+                        "{bits} bits"
+                    );
                 }
             }
         }
@@ -374,19 +385,11 @@ pub mod fuzz {
         }
 
         #[test]
-        fn minifuzz_compress() {
+        fn minifuzz_canonical() {
             minifuzz::Builder::default()
                 .with_seed(0)
-                .with_search_limit(256)
-                .test(|u| Plan::Compress.run(u));
-        }
-
-        #[test]
-        fn minifuzz_decompress() {
-            minifuzz::Builder::default()
-                .with_seed(0)
-                .with_search_limit(256)
-                .test(|u| Plan::Decompress.run(u));
+                .with_search_limit(1024)
+                .test(|u| Plan::Canonical.run(u));
         }
     }
 }
