@@ -84,6 +84,9 @@ search picks their instances
 differential: of the 31 generated functions the statement reaches, 17 ran on every arm (4 of them
 branch), 5 on some arms only and 9 never ran. Of the 1 that the conclusion is about, 0 ran on every
 arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 7 of the 31 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 7
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 1
@@ -134,6 +137,9 @@ search picks their instances
 differential: of the 27 generated functions the statement reaches, 14 ran on every arm (0 of them
 branch), 3 on some arms only and 10 never ran. Of the 2 that the conclusion is about, 1 ran on every
 arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 3 of the 27 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 3
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 1
@@ -196,6 +202,9 @@ search picks their instances
 differential: of the 2 generated functions the statement reaches, 0 ran on every arm (0 of them
 branch), 1 on some arms only and 1 never ran. Of the 1 that the conclusion is about, 0 ran on every
 arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 2 of the 2 generated functions of the statement
+cone: a panic that passes through one of them skips the drops Rust runs in its frame. By crate:
+commonware_runtime 2
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 0
@@ -207,7 +216,6 @@ serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
   Commonware.Proofs.Interface.Journal.Real.live_script_real
   Commonware.Proofs.Interface.Journal.Real.realFresh
@@ -280,6 +288,9 @@ search picks their instances
 differential: of the 31 generated functions the statement reaches, 17 ran on every arm (4 of them
 branch), 5 on some arms only and 9 never ran. Of the 1 that the conclusion is about, 0 ran on every
 arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 7 of the 31 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 7
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 1
@@ -403,6 +414,9 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 search picks their instances
 differential: of the 71 generated functions the statement reaches, 44 ran on every arm (6 of them
 branch), 14 on some arms only and 13 never ran
+unwind: the targets key unwind_edges does not select 46 of the 71 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 46
 world premises: 6, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -527,6 +541,9 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 search picks their instances
 differential: of the 40 generated functions the statement reaches, 27 ran on every arm (2 of them
 branch), 9 on some arms only and 4 never ran
+unwind: the targets key unwind_edges does not select 39 of the 40 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 39
 world premises: 6, listed in TRUST.md
 witness of the premises: none
 flags: 3
@@ -663,6 +680,9 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 search picks their instances
 differential: of the 71 generated functions the statement reaches, 44 ran on every arm (6 of them
 branch), 14 on some arms only and 13 never ran
+unwind: the targets key unwind_edges does not select 46 of the 71 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 46
 world premises: 6, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -796,6 +816,9 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 search picks their instances
 differential: of the 40 generated functions the statement reaches, 27 ran on every arm (2 of them
 branch), 9 on some arms only and 4 never ran
+unwind: the targets key unwind_edges does not select 39 of the 40 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 39
 world premises: 6, listed in TRUST.md
 witness of the premises: none
 flags: 3
@@ -900,6 +923,9 @@ search picks their instances
 differential: of the 61 generated functions the statement reaches, 42 ran on every arm (7 of them
 branch), 13 on some arms only and 6 never ran. Of the 1 that the conclusion is about, 1 ran on every
 arm (1 of them branch), 0 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 54 of the 61 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 54
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -916,7 +942,6 @@ serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
 ```
 
@@ -1003,6 +1028,9 @@ search picks their instances
 differential: of the 105 generated functions the statement reaches, 52 ran on every arm (5 of them
 branch), 31 on some arms only and 22 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 89 of the 106 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 89
 world premises: 2, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -1130,6 +1158,9 @@ search picks their instances
 differential: of the 50 generated functions the statement reaches, 34 ran on every arm (3 of them
 branch), 8 on some arms only and 8 never ran. Of the 1 that the conclusion is about, 0 ran on every
 arm (0 of them branch), 0 on some arms only and 1 never ran
+unwind: the targets key unwind_edges does not select 42 of the 51 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 42
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -1147,7 +1178,6 @@ serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
 ```
 
@@ -1246,6 +1276,9 @@ search picks their instances
 differential: of the 50 generated functions the statement reaches, 34 ran on every arm (3 of them
 branch), 8 on some arms only and 8 never ran. Of the 1 that the conclusion is about, 0 ran on every
 arm (0 of them branch), 0 on some arms only and 1 never ran
+unwind: the targets key unwind_edges does not select 42 of the 51 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 42
 world premises: 4, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -1385,6 +1418,9 @@ search picks their instances
 differential: of the 101 generated functions the statement reaches, 67 ran on every arm (9 of them
 branch), 24 on some arms only and 10 never ran. Of the 2 that the conclusion is about, 2 ran on
 every arm (0 of them branch), 0 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 83 of the 101 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 83
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -1521,6 +1557,9 @@ search picks their instances
 differential: of the 211 generated functions the statement reaches, 105 ran on every arm (13 of them
 branch), 59 on some arms only and 47 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 134 of the 212 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 134
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -1669,6 +1708,9 @@ search picks their instances
 differential: of the 211 generated functions the statement reaches, 105 ran on every arm (13 of them
 branch), 59 on some arms only and 47 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 134 of the 212 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 134
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 3
@@ -1820,6 +1862,9 @@ search picks their instances
 differential: of the 185 generated functions the statement reaches, 95 ran on every arm (13 of them
 branch), 37 on some arms only and 53 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 138 of the 187 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 138
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -1838,7 +1883,6 @@ serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
 ```
 
@@ -1983,6 +2027,9 @@ search picks their instances
 differential: of the 185 generated functions the statement reaches, 95 ran on every arm (13 of them
 branch), 37 on some arms only and 53 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 138 of the 187 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 138
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -2001,7 +2048,6 @@ serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
 ```
 
@@ -2156,6 +2202,9 @@ search picks their instances
 differential: of the 295 generated functions the statement reaches, 138 ran on every arm (18 of them
 branch), 76 on some arms only and 81 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 185 of the 297 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 185
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 3
@@ -2178,7 +2227,6 @@ serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
   Commonware.Proofs.Interface.Journal.Real.live_script_real
   Commonware.Proofs.Interface.Journal.Real.realFresh
@@ -2351,6 +2399,9 @@ search picks their instances
 differential: of the 295 generated functions the statement reaches, 138 ran on every arm (18 of them
 branch), 76 on some arms only and 81 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 185 of the 297 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 185
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 3
@@ -2373,7 +2424,6 @@ serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
 ```
 
@@ -2518,6 +2568,9 @@ search picks their instances
 differential: of the 222 generated functions the statement reaches, 116 ran on every arm (18 of them
 branch), 59 on some arms only and 47 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 142 of the 223 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 142
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -2538,7 +2591,6 @@ serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
 ```
 
@@ -2666,6 +2718,9 @@ search picks their instances
 differential: of the 79 generated functions the statement reaches, 52 ran on every arm (4 of them
 branch), 19 on some arms only and 8 never ran. Of the 1 that the conclusion is about, 1 ran on every
 arm (0 of them branch), 0 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 67 of the 79 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 67
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -2682,7 +2737,6 @@ serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
 ```
 
@@ -2816,6 +2870,9 @@ search picks their instances
 differential: of the 79 generated functions the statement reaches, 52 ran on every arm (4 of them
 branch), 19 on some arms only and 8 never ran. Of the 1 that the conclusion is about, 1 ran on every
 arm (0 of them branch), 0 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 67 of the 79 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 67
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -2831,7 +2888,6 @@ serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
 ```
 
@@ -2967,6 +3023,9 @@ search picks their instances
 differential: of the 213 generated functions the statement reaches, 107 ran on every arm (13 of them
 branch), 59 on some arms only and 47 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 136 of the 214 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 136
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -2982,12 +3041,12 @@ flags: 2
     commonware_utils::cache::SlotState::earned_promotion, commonware_utils::cache::SlotState::reset,
     commonware_utils::cache::SlotState::take_reference
 serves: the proofs of these interface statements use it:
-  Commonware.Proofs.Interface.Paged.Real.realSpec: seal_spec (Writer::seal), seal_healthy
-  (Writer::seal)
+  Commonware.Proofs.Interface.Paged.Real.realSpec: startSyncAwait_spec (Writer::start_sync),
+  seal_spec (Writer::seal), sealAwait_spec (Writer::seal), seal_healthy (Writer::seal),
+  startSyncAwait_healthy (Writer::start_sync), sealAwait_healthy (Writer::seal)
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
 ```
 
@@ -3105,6 +3164,9 @@ search picks their instances
 differential: of the 29 generated functions the statement reaches, 23 ran on every arm (3 of them
 branch), 5 on some arms only and 1 never ran. Of the 1 that the conclusion is about, 0 ran on every
 arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 25 of the 29 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 25
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -3116,11 +3178,11 @@ flags: 2
     commonware_runtime::iobuf::owner::Owner::release_record
 serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.realSpec: waitForSync_spec (Writer::wait_for_sync),
-  seal_spec (Writer::seal), script_shows (B), call_healthy (M.Healthy), seal_healthy (Writer::seal)
+  seal_spec (Writer::seal), sealAwait_spec (Writer::seal), script_shows (B), call_healthy
+  (M.Healthy), seal_healthy (Writer::seal), sealAwait_healthy (Writer::seal)
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
 ```
 
@@ -3267,6 +3329,9 @@ search picks their instances
 differential: of the 185 generated functions the statement reaches, 95 ran on every arm (13 of them
 branch), 37 on some arms only and 53 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 138 of the 187 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 138
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -3285,7 +3350,6 @@ serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
 ```
 
@@ -3437,6 +3501,9 @@ search picks their instances
 differential: of the 147 generated functions the statement reaches, 69 ran on every arm (8 of them
 branch), 26 on some arms only and 52 never ran. Of the 1 that the conclusion is about, 1 ran on
 every arm (0 of them branch), 0 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 109 of the 149 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 109
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -3452,7 +3519,6 @@ serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
 ```
 
@@ -3603,6 +3669,9 @@ search picks their instances
 differential: of the 295 generated functions the statement reaches, 138 ran on every arm (18 of them
 branch), 76 on some arms only and 81 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 185 of the 297 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 185
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -3623,7 +3692,6 @@ serves: the proofs of these interface statements use it:
   Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
   Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.recover_runs
 ```
 
@@ -3676,6 +3744,9 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 search picks their instances
 differential: of the 1 generated functions the statement reaches, 0 ran on every arm (0 of them
 branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 1 of the 1 generated functions of the statement
+cone: a panic that passes through one of them skips the drops Rust runs in its frame. By crate:
+commonware_storage 1
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 0
@@ -3735,6 +3806,9 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 search picks their instances
 differential: of the 1 generated functions the statement reaches, 0 ran on every arm (0 of them
 branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 1 of the 1 generated functions of the statement
+cone: a panic that passes through one of them skips the drops Rust runs in its frame. By crate:
+commonware_storage 1
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 0
@@ -3854,6 +3928,9 @@ search picks their instances
 differential: of the 244 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 56 never ran. Of the 34 that the conclusion is about, 20 ran on
 every arm (0 of them branch), 4 on some arms only and 10 never ran
+unwind: the targets key unwind_edges does not select 164 of the 248 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 3
@@ -3999,6 +4076,9 @@ search picks their instances
 differential: of the 244 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 56 never ran. Of the 40 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 8 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 164 of the 248 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 world premises: 0, listed in TRUST.md
 witness of the premises: none needed, the statement binds nothing and states that something exists
 flags: 2
@@ -4153,6 +4233,9 @@ search picks their instances
 differential: of the 254 generated functions the statement reaches, 142 ran on every arm (7 of them
 branch), 56 on some arms only and 56 never ran. Of the 1 that the conclusion is about, 1 ran on
 every arm (0 of them branch), 0 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 172 of the 258 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 60
 world premises: 2, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -4310,6 +4393,9 @@ search picks their instances
 differential: of the 253 generated functions the statement reaches, 141 ran on every arm (7 of them
 branch), 56 on some arms only and 56 never ran. Of the 1 that the conclusion is about, 1 ran on
 every arm (1 of them branch), 0 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 171 of the 257 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 59
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -4448,6 +4534,9 @@ search picks their instances
 differential: of the 132 generated functions the statement reaches, 84 ran on every arm (4 of them
 branch), 32 on some arms only and 16 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 87 of the 133 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 76, commonware_storage 11
 world premises: 2, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -4588,6 +4677,9 @@ search picks their instances
 differential: of the 132 generated functions the statement reaches, 84 ran on every arm (4 of them
 branch), 32 on some arms only and 16 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 87 of the 132 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 76, commonware_storage 11
 world premises: 2, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -4744,6 +4836,9 @@ search picks their instances
 differential: of the 244 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 56 never ran. Of the 40 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 8 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 164 of the 248 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -4887,6 +4982,9 @@ search picks their instances
 differential: of the 244 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 56 never ran. Of the 40 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 8 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 164 of the 248 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -5018,6 +5116,9 @@ search picks their instances
 differential: of the 160 generated functions the statement reaches, 78 ran on every arm (4 of them
 branch), 32 on some arms only and 50 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 106 of the 163 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 94, commonware_storage 12
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -5149,6 +5250,9 @@ search picks their instances
 differential: of the 160 generated functions the statement reaches, 78 ran on every arm (4 of them
 branch), 32 on some arms only and 50 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 106 of the 163 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 94, commonware_storage 12
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -5314,6 +5418,9 @@ search picks their instances
 differential: of the 244 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 56 never ran. Of the 40 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 8 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 164 of the 248 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -5407,6 +5514,9 @@ search picks their instances
 differential: of the 22 generated functions the statement reaches, 18 ran on every arm (2 of them
 branch), 3 on some arms only and 1 never ran. Of the 2 that the conclusion is about, 2 ran on every
 arm (0 of them branch), 0 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 22 of the 22 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 22
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -5514,6 +5624,9 @@ search picks their instances
 differential: of the 29 generated functions the statement reaches, 23 ran on every arm (2 of them
 branch), 5 on some arms only and 1 never ran. Of the 1 that the conclusion is about, 1 ran on every
 arm (0 of them branch), 0 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 29 of the 29 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 22, commonware_storage 7
 world premises: 2, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -5644,6 +5757,9 @@ search picks their instances
 differential: of the 132 generated functions the statement reaches, 84 ran on every arm (4 of them
 branch), 32 on some arms only and 16 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 87 of the 133 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 76, commonware_storage 11
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -5794,6 +5910,9 @@ search picks their instances
 differential: of the 246 generated functions the statement reaches, 134 ran on every arm (6 of them
 branch), 56 on some arms only and 56 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 166 of the 251 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 54
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -5951,6 +6070,9 @@ search picks their instances
 differential: of the 246 generated functions the statement reaches, 134 ran on every arm (6 of them
 branch), 56 on some arms only and 56 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 166 of the 251 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 54
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -6081,6 +6203,9 @@ search picks their instances
 differential: of the 163 generated functions the statement reaches, 80 ran on every arm (4 of them
 branch), 33 on some arms only and 50 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 109 of the 166 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 94, commonware_storage 15
 world premises: 2, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -6220,6 +6345,9 @@ search picks their instances
 differential: of the 163 generated functions the statement reaches, 80 ran on every arm (4 of them
 branch), 33 on some arms only and 50 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 109 of the 166 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 94, commonware_storage 15
 world premises: 2, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -6311,6 +6439,8 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
 differential: the statement reaches no generated function
+unwind: the targets key unwind_edges selects each of the 1 generated functions of the statement
+cone: a panic runs the drops Rust runs in each of their frames
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 0
@@ -6484,6 +6614,9 @@ search picks their instances
 differential: of the 375 generated functions the statement reaches, 194 ran on every arm (15 of them
 branch), 95 on some arms only and 86 never ran. Of the 1 that the conclusion is about, 1 ran on
 every arm (0 of them branch), 0 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 228 of the 379 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 169, commonware_storage 59
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -6648,6 +6781,9 @@ search picks their instances
 differential: of the 246 generated functions the statement reaches, 134 ran on every arm (6 of them
 branch), 56 on some arms only and 56 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 166 of the 251 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 54
 world premises: 6, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -6799,6 +6935,9 @@ search picks their instances
 differential: of the 244 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 56 never ran. Of the 40 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 8 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 164 of the 249 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -6997,6 +7136,9 @@ search picks their instances
 differential: of the 469 generated functions the statement reaches, 249 ran on every arm (24 of them
 branch), 123 on some arms only and 97 never ran. Of the 43 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 11 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 294 of the 474 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 198, commonware_storage 96
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -7147,6 +7289,9 @@ search picks their instances
 differential: of the 244 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 56 never ran. Of the 40 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 8 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 164 of the 249 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -7205,6 +7350,7 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
 differential: the statement reaches no generated function
+unwind: the statement cone holds no generated function
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 1
@@ -7356,6 +7502,9 @@ search picks their instances
 differential: of the 244 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 56 never ran. Of the 40 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 8 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 164 of the 249 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -7510,6 +7659,9 @@ search picks their instances
 differential: of the 244 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 56 never ran. Of the 40 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 8 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 164 of the 249 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -7725,6 +7877,9 @@ search picks their instances
 differential: of the 464 generated functions the statement reaches, 247 ran on every arm (24 of them
 branch), 121 on some arms only and 96 never ran. Of the 42 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 10 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 289 of the 469 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 198, commonware_storage 91
 world premises: 9, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -7922,6 +8077,9 @@ search picks their instances
 differential: of the 442 generated functions the statement reaches, 237 ran on every arm (24 of them
 branch), 111 on some arms only and 94 never ran. Of the 41 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 9 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 272 of the 447 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 198, commonware_storage 74
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -7976,6 +8134,7 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
 differential: the statement reaches no generated function
+unwind: the statement cone holds no generated function
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 1

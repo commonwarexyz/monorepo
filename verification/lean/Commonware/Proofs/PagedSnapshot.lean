@@ -415,6 +415,207 @@ theorem sealed_read_at (h : SealedOf x ps A w) (off : U64) (len : Usize)
     rw [h.bytes, extract_tail hlo hhi]
   exact he ▸ hh
 
+/--
+`Sealed::read_at` of a range that is not empty and ends past the bytes `A` of a handle: `Err` with
+`BlobInsufficientLength`, or `OffsetOverflow` when the end overflows `u64`, before any buffer or
+read: the world is as before.
+
+Premises: `SealedOf x ps A w`, `0 < len`, `A.size < off + len`. Outcomes: ok as above. Panic, crash,
+divergence: never.
+-/
+theorem sealed_read_at_past (h : SealedOf x ps A w) (off : U64) (len : Usize)
+    (hlen : 0 < len.val.toNat) (hpast : A.size < off.toNat + len.val.toNat) :
+    wp (do let fut ← Sealed.read_at x off len; Future.await fut)
+      { ok := fun r w' => w' = w ∧ r = .Err (if off.toNat + len.val.toNat < 2 ^ 64 then
+          commonware_runtime.Error.BlobInsufficientLength
+        else commonware_runtime.Error.OffsetOverflow) } w := by
+  have hle := h.wf.tail_le
+  have hb0 : Buf.Bufs w (partialHandles x ++ []) := by rw [List.append_nil]; exact h.bufs
+  refine PagedSealed.Laws.read_at_rule x off len hb0 hle ?_
+  unfold view.View.read_at
+  simp only [pure_bind, wp_await]
+  have hpast' : (PagedSealed.Laws.viewOf w x).size.toNat < off.toNat + PagedTip.un len := by
+    show x.inner.val.size.toNat < _
+    rw [h.size]
+    unfold PagedTip.un
+    omega
+  rw [PagedView.Laws.read_at_past _ off len (by unfold PagedTip.un; omega) hpast', wp_onDrops,
+    wp_pure]
+  exact ⟨rfl, rfl⟩
+
+/--
+`Sealed::read_at` of no byte, at any offset, of a handle that holds `A` ("A zero-length read
+succeeds at any offset"): Ok with a buffer list that holds no byte (`Interface.Buf.Holds`). No
+cell that existed changed, and the handle still holds `A`.
+
+Premises: `SealedOf x ps A w`, `len = 0`. Outcomes: ok as above. Err, panic, crash, divergence:
+never.
+-/
+theorem sealed_read_at_none (h : SealedOf x ps A w) (off : U64) (len : Usize)
+    (h0 : len.val.toNat = 0) :
+    wp (do let fut ← Sealed.read_at x off len; Future.await fut)
+      { ok := fun r w' => Buf.Stays [] w w' ∧ SealedOf x ps A w' ∧ ∃ bs, r = .Ok bs ∧
+          Interface.Buf.Holds bs #[] w' } w := by
+  have hb0 : Buf.Bufs w (partialHandles x ++ []) := by rw [List.append_nil]; exact h.bufs
+  refine PagedSealed.Laws.read_at_rule x off len hb0 h.wf.tail_le ?_
+  unfold view.View.read_at
+  simp only [pure_bind, wp_await]
+  refine wp_mono (PagedView.Laws.read_at_none _ (Buf.bufs_nil w) off len h0) ?_ id
+    (fun _ h => h) id
+  rintro r w' ⟨bs, rfl, -, hh, -, -, hst⟩
+  exact ⟨hst, h.of_stays hst, bs, rfl, hh⟩
+
+/--
+`Sealed::read_into` of an empty buffer, at any offset, of a handle that holds `A` ("An empty
+`buf` succeeds at any offset"): Ok and the empty buffer, the world as before.
+
+Premise: `SealedOf x ps A w`. Outcomes: ok as above. Err, panic, crash, divergence: never.
+-/
+theorem sealed_read_into_none (h : SealedOf x ps A w) (off : U64) :
+    wp (do let fut ← Sealed.read_into x #[] off; Future.await fut)
+      { ok := fun r w' => Buf.Stays [] w w' ∧ SealedOf x ps A w' ∧ r = (.Ok (), #[]) } w := by
+  have hb0 : Buf.Bufs w (partialHandles x ++ []) := by rw [List.append_nil]; exact h.bufs
+  refine PagedSealed.Laws.read_into_rule x #[] off hb0 h.wf.tail_le ?_
+  unfold view.View.read_into
+  simp only [pure_bind, wp_await]
+  refine wp_mono (PagedView.Laws.read_into_none _ off) ?_ id (fun _ h => h) id
+  rintro r w' ⟨rfl, rfl⟩
+  exact ⟨Buf.stays_refl [] _, h, rfl⟩
+
+/--
+`Sealed::try_read_sync_into` of an empty buffer, at any offset, of a handle that holds `A`: true
+and the empty buffer, the world as before.
+
+Premise: `SealedOf x ps A w`. Outcomes: ok as above. Panic, crash, divergence: never.
+-/
+theorem sealed_try_read_none (h : SealedOf x ps A w) (off : U64) :
+    wp (Sealed.try_read_sync_into x #[] off)
+      { ok := fun r w' => Buf.Stays [] w w' ∧ SealedOf x ps A w' ∧ r = (true, #[]) } w := by
+  have hb0 : Buf.Bufs w (partialHandles x ++ []) := by rw [List.append_nil]; exact h.bufs
+  refine PagedSealed.Laws.try_read_sync_into_rule x #[] off hb0 h.wf.tail_le ?_
+  rw [PagedView.try_read_sync_empty _ #[] off rfl, wp_pure]
+  exact ⟨Buf.stays_refl [] _, h, rfl⟩
+
+/--
+`Sealed::read_up_to` of a handle that holds `A`, into a new buffer of capacity `n` the caller
+makes (`IoBufMut::with_capacity`) and that covers the bytes available: "Reads up to `len` bytes
+starting at `offset`, but only as many as are available." No cell that existed changed, and the
+handle still holds `A`.
+
+Premises: `SealedOf x ps A w`; the read asks for no byte or starts at or after the last whole
+page of `A`; the bytes available, `min (A.size - off) len`, are at most `n`, and `n < 2 ^ 63`.
+Outcomes: what `UpTo` says. No byte asked or a byte available: Ok with a buffer that holds the
+bytes of `A` from `off` on, as many as are available, and their count. A byte asked and none
+available: Err `BlobInsufficientLength`. Panic, crash, divergence: never.
+-/
+theorem sealed_read_up_to_new (h : SealedOf x ps A w) (off : U64) (len n : Usize)
+    (hr : len.val.toNat = 0 ∨ A.size / ps * ps ≤ off.toNat)
+    (hcap : min (A.size - off.toNat) len.val.toNat ≤ n.val.toNat) (hn : n.val.toNat < 2 ^ 63) :
+    wp (do
+        let b ← commonware_runtime.iobuf.buf.IoBufMut.with_capacity n
+        let fut ← Sealed.read_up_to x off len b
+        Future.await fut)
+      { ok := fun r w' => Buf.Stays [] w w' ∧ SealedOf x ps A w' ∧
+          Interface.Paged.UpTo A off len r w' } w := by
+  have hq := h.start
+  have hsm := h.small
+  have hsz := x.inner.val.size.toNat_lt
+  rw [wp_bind]
+  refine wp_mono (Buf.wp_and (Buf.wp_and (Buf.with_capacity n (Buf.bufs_nil w))
+    (Buf.with_capacity_stays n w)) (Buf.with_capacity_fresh n w)) ?_
+    (fun h' => absurd hn h'.1.1) (fun _ h' => h'.1.1) (fun h' => h'.1.1)
+  rintro b w1 ⟨⟨⟨hb1, -, hc1, -, -, -⟩, hs1⟩, hf1⟩
+  have hs1' : Buf.Stays [] w w1 := Buf.stays_foot_nil.mp hs1
+  have hfr1 : ∀ c ∈ Buf.foot w1 [.mut b], w.cells.length ≤ c := fun c hc =>
+    (hf1 c hc).resolve_left (by rw [Buf.foot_nil]; exact List.not_mem_nil)
+  have h1 := h.of_stays hs1'
+  have hb0 : Buf.Bufs w1 (partialHandles x ++ []) := by rw [List.append_nil]; exact h1.bufs
+  have hle := h1.wf.tail_le
+  simp only [Post.bind_ok]
+  refine PagedSealed.Laws.read_up_to_rule x off len b hb0 hle ?_
+  unfold view.View.read_up_to
+  simp only [pure_bind, wp_await]
+  have hoff : (PagedSealed.Laws.viewOf w1 x).tail_offset.toNat =
+      x.inner.val.size.toNat - partialLen x := PagedRead.toNat_toUInt64 (by omega)
+  have hvs : (PagedSealed.Laws.viewOf w1 x).size.toNat = A.size := h.size
+  have hav : PagedView.available (PagedSealed.Laws.viewOf w1 x) off len =
+      min (A.size - off.toNat) len.val.toNat := by
+    unfold PagedView.available
+    rw [hvs]
+  have hr' : un len = 0 ∨ (PagedSealed.Laws.viewOf w1 x).size.toNat ≤ off.toNat ∨
+      (PagedSealed.Laws.viewOf w1 x).tail_offset.toNat ≤ off.toNat ∧
+        PagedView.Laws.lastChunkStart w1 (PagedSealed.Laws.viewOf w1 x).tail ≤
+          off.toNat - (PagedSealed.Laws.viewOf w1 x).tail_offset.toNat := by
+    rcases hr with h0 | hlo
+    · exact Or.inl h0
+    · exact Or.inr (Or.inr ⟨by rw [hoff, hq]; exact hlo, Nat.zero_le _⟩)
+  refine wp_mono (PagedView.Laws.read_up_to_fits (PagedSealed.Laws.viewOf w1 x)
+    (PagedSealed.Laws.viewInv_viewOf h1.wf hb0) off len b b rfl hb1
+    (by rw [hav, hc1]; exact hcap) hr') ?_ id (fun _ h => h) id
+  rintro r w2 ⟨hst, -, -, hok, herr⟩
+  have hs12 : Buf.Stays [] w w2 := PagedView.Laws.stays_fresh_trans hs1' hst hfr1
+  refine ⟨hs12, h.of_stays hs12, fun hk => ?_, fun hl hp => herr hl (by rw [hav]; omega)⟩
+  have hk' : un len = 0 ∨ 0 < PagedView.available (PagedSealed.Laws.viewOf w1 x) off len := by
+    rcases hk with h0 | hlt
+    · exact Or.inl h0
+    · by_cases h0 : un len = 0
+      · exact Or.inl h0
+      · right; rw [hav]; unfold un at h0; omega
+  obtain ⟨b', rfl, hb', hview⟩ := hok hk'
+  have hav64 : min (A.size - off.toNat) len.val.toNat < 2 ^ 64 := by omega
+  have hk64 : (PagedTip.uz (PagedView.available (PagedSealed.Laws.viewOf w1 x) off len)).val.toNat
+      = min (A.size - off.toNat) len.val.toNat := by
+    rw [hav]; exact PagedTip.un_uz _ hav64
+  refine ⟨b', _, rfl, hk64, ?_⟩
+  have hh := Interface.Buf.holdsMut_of hb' hview
+  rw [hk64]
+  rw [hav] at hh
+  by_cases h0 : len.val.toNat = 0
+  · rw [h0, Nat.min_zero] at hh ⊢
+    rw [PagedView.Laws.tailRange_zero] at hh
+    rw [Nat.add_zero, Array.extract_empty_of_stop_le_start (Nat.le_refl _)]
+    exact hh
+  have hlo : A.size / ps * ps ≤ off.toNat := hr.resolve_left h0
+  have hhi : off.toNat + min (A.size - off.toNat) len.val.toNat ≤ A.size := by omega
+  unfold PagedView.Laws.tailRange at hh
+  rw [hoff, hq] at hh
+  have he : (partialBytes w1 x).extract (off.toNat - A.size / ps * ps)
+      (off.toNat - A.size / ps * ps + min (A.size - off.toNat) len.val.toNat) =
+      A.extract off.toNat (off.toNat + min (A.size - off.toNat) len.val.toNat) := by
+    rw [h1.bytes, extract_tail hlo hhi]
+  exact he ▸ hh
+
+/--
+`Sealed::read_up_to` of a handle that holds `A`, into a new buffer of capacity `n` that is
+less than the bytes available, at any offset: "Panics if `bufs` has less capacity than the
+number of bytes read". `IoBufMut::with_capacity n` panics when `n` exceeds `isize::MAX`, and
+`read_up_to` otherwise, at the index of the spare capacity.
+
+Premises: `SealedOf x ps A w`, `n < min (A.size - off) len`.
+Outcomes: panic, nothing else. No crash or divergence.
+-/
+theorem sealed_read_up_to_small (h : SealedOf x ps A w) (off : U64) (len n : Usize)
+    (hsmall : n.val.toNat < min (A.size - off.toNat) len.val.toNat) :
+    wp (do
+        let b ← commonware_runtime.iobuf.buf.IoBufMut.with_capacity n
+        let fut ← Sealed.read_up_to x off len b
+        Future.await fut)
+      { ok := fun _ _ => False, panic := True } w := by
+  rw [wp_bind]
+  refine wp_mono (Buf.wp_and (Buf.with_capacity n (Buf.bufs_nil w))
+    (Buf.with_capacity_stays n w)) ?_ (fun _ => trivial) (fun _ h' => h'.1.elim)
+    (fun h' => h'.1.elim)
+  rintro b w1 ⟨⟨hb1, -, hc1, -, -, -⟩, hs1⟩
+  have h1 := h.of_stays (Buf.stays_foot_nil.mp hs1)
+  have hb0 : Buf.Bufs w1 (partialHandles x ++ []) := by rw [List.append_nil]; exact h1.bufs
+  simp only [Post.bind_ok]
+  refine PagedSealed.Laws.read_up_to_rule x off len b hb0 h1.wf.tail_le ?_
+  unfold view.View.read_up_to
+  simp only [pure_bind, wp_await]
+  have hvs : (PagedSealed.Laws.viewOf w1 x).size.toNat = A.size := h.size
+  exact PagedView.Laws.read_up_to_small_buffer_panics _ off len b b rfl hb1
+    (by unfold PagedView.available; rw [hvs, hc1]; exact hsmall)
+
 end sealed
 
 /-! ## No I/O: every crash predicate is kept -/
@@ -766,50 +967,118 @@ theorem sealedSize_clause (v : SealedView) (x : Sealed Blob) (w : World) (h : Re
     ∃ n, realOps.sealedSize x = pure n ∧ n.toNat = v.bytes.size :=
   ⟨x.inner.val.size, PagedSnapshot.sealed_size_eq x, h.size⟩
 
-/-- `Sealed::read_into` of a range in the page that holds the end of the bytes. -/
+/-- `Sealed::read_into` of a range in the page that holds the end of the bytes, or of an empty
+buffer at any offset. -/
 theorem sealedRead_clause (v : SealedView) (x : Sealed Blob) (w : World) (buf : Array U8)
     (off : U64) (I : Disk → Prop) (h : RealSRep v x w)
-    (hlo : v.bytes.size / v.ps * v.ps ≤ off.toNat) (hhi : off.toNat + buf.size ≤ v.bytes.size)
+    (hr : buf.size = 0 ∨ v.bytes.size / v.ps * v.ps ≤ off.toNat ∧
+      off.toNat + buf.size ≤ v.bytes.size)
     (hI : CrashSafe I w) :
     wpv (fun u => u.disk.WellFormed → CrashSafe I u) (call (realOps.sealedReadInto x buf off))
       { ok := fun r w' => r = (.Ok (), v.bytes.extract off.toNat (off.toNat + buf.size)) ∧
           RealSRep v x w' ∧ w'.disk = w.disk ∧ w'.pending = w.pending } w := by
   show wpv _ (do let fut ← Sealed.read_into x buf off; Future.await fut) _ w
+  by_cases hb : buf.size = 0
+  · obtain rfl : buf = #[] := Array.eq_empty_of_size_eq_zero hb
+    rw [Array.size_empty, Nat.add_zero, Array.extract_empty_of_stop_le_start (Nat.le_refl _)]
+    exact ⟨wp_mono (PagedSnapshot.sealed_read_into_none h off)
+      (fun r w' ⟨hst, h', hr⟩ => ⟨hr, h', hst.1, hst.2.1⟩) id (fun _ h => h) id,
+      PagedSnapshot.always_of_stays (fun τ => wp_mono
+        (PagedSnapshot.sealed_read_into_none (h.withTape τ) off) (fun _ _ hr => hr.1) id
+        (fun _ h => h) id) hI⟩
+  obtain ⟨hlo, hhi⟩ := hr.resolve_left hb
   refine ⟨wp_mono (PagedSnapshot.sealed_read_into h buf off hlo hhi)
     (fun r w' ⟨hst, h', hr⟩ => ⟨hr, h', hst.1, hst.2.1⟩) id (fun _ h => h) id,
     PagedSnapshot.always_of_stays (fun τ => wp_mono
       (PagedSnapshot.sealed_read_into (h.withTape τ) buf off hlo hhi) (fun _ _ hr => hr.1) id
       (fun _ h => h) id) hI⟩
 
-/-- `Sealed::try_read_sync_into` of a range in the page that holds the end of the bytes. -/
+/-- `Sealed::try_read_sync_into` of a range in the page that holds the end of the bytes, or of
+an empty buffer at any offset. -/
 theorem sealedTryRead_clause (v : SealedView) (x : Sealed Blob) (w : World) (buf : Array U8)
     (off : U64) (I : Disk → Prop) (h : RealSRep v x w)
-    (hlo : v.bytes.size / v.ps * v.ps ≤ off.toNat) (hhi : off.toNat + buf.size ≤ v.bytes.size)
+    (hr : buf.size = 0 ∨ v.bytes.size / v.ps * v.ps ≤ off.toNat ∧
+      off.toNat + buf.size ≤ v.bytes.size)
     (hI : CrashSafe I w) :
     wpv (fun u => u.disk.WellFormed → CrashSafe I u) (realOps.sealedTryRead x buf off)
       { ok := fun r w' => r = (true, v.bytes.extract off.toNat (off.toNat + buf.size)) ∧
-          RealSRep v x w' ∧ w'.disk = w.disk ∧ w'.pending = w.pending } w :=
-  ⟨wp_mono (PagedSnapshot.sealed_try_read h buf off hlo hhi)
+          RealSRep v x w' ∧ w'.disk = w.disk ∧ w'.pending = w.pending } w := by
+  by_cases hb : buf.size = 0
+  · obtain rfl : buf = #[] := Array.eq_empty_of_size_eq_zero hb
+    rw [Array.size_empty, Nat.add_zero, Array.extract_empty_of_stop_le_start (Nat.le_refl _)]
+    exact ⟨wp_mono (PagedSnapshot.sealed_try_read_none h off)
+      (fun r w' ⟨hst, h', hr⟩ => ⟨hr, h', hst.1, hst.2.1⟩) id (fun _ h => h) id,
+      PagedSnapshot.always_of_stays (fun τ => wp_mono
+        (PagedSnapshot.sealed_try_read_none (h.withTape τ) off) (fun _ _ hr => hr.1) id
+        (fun _ h => h) id) hI⟩
+  obtain ⟨hlo, hhi⟩ := hr.resolve_left hb
+  exact ⟨wp_mono (PagedSnapshot.sealed_try_read h buf off hlo hhi)
     (fun _ _ ⟨hst, h', hr⟩ => ⟨hr, h', hst.1, hst.2.1⟩) id (fun _ h => h) id,
     PagedSnapshot.always_of_stays (fun τ => wp_mono
       (PagedSnapshot.sealed_try_read (h.withTape τ) buf off hlo hhi) (fun _ _ hr => hr.1) id
       (fun _ h => h) id) hI⟩
 
-/-- `Sealed::read_at` of at least one byte in the page that holds the end of the bytes. -/
+/-- `Sealed::read_at` of a range in the page that holds the end of the bytes, or of no byte at
+any offset. -/
 theorem sealedReadAt_clause (v : SealedView) (x : Sealed Blob) (w : World) (off : U64)
-    (len : Usize) (I : Disk → Prop) (h : RealSRep v x w) (hl : 0 < len.val.toNat)
-    (hlo : v.bytes.size / v.ps * v.ps ≤ off.toNat)
-    (hhi : off.toNat + len.val.toNat ≤ v.bytes.size) (hI : CrashSafe I w) :
+    (len : Usize) (I : Disk → Prop) (h : RealSRep v x w)
+    (hr : len.val.toNat = 0 ∨ v.bytes.size / v.ps * v.ps ≤ off.toNat ∧
+      off.toNat + len.val.toNat ≤ v.bytes.size) (hI : CrashSafe I w) :
     wpv (fun u => u.disk.WellFormed → CrashSafe I u) (call (realOps.sealedReadAt x off len))
       { ok := fun r w' => (∃ bs, r = .Ok bs ∧
           Buf.Holds bs (v.bytes.extract off.toNat (off.toNat + len.val.toNat)) w') ∧
           RealSRep v x w' ∧ w'.disk = w.disk ∧ w'.pending = w.pending } w := by
   show wpv _ (do let fut ← Sealed.read_at x off len; Future.await fut) _ w
-  refine ⟨wp_mono (PagedSnapshot.sealed_read_at h off len hl hlo hhi)
+  by_cases hl : len.val.toNat = 0
+  · rw [hl, Nat.add_zero, Array.extract_empty_of_stop_le_start (Nat.le_refl _)]
+    refine ⟨wp_mono (PagedSnapshot.sealed_read_at_none h off len hl)
+      (fun r w' ⟨hst, h', hr⟩ => ⟨hr, h', hst.1, hst.2.1⟩) id (fun _ h => h) id,
+      PagedSnapshot.always_of_stays (fun τ => wp_mono
+        (PagedSnapshot.sealed_read_at_none (h.withTape τ) off len hl) (fun _ _ hr => hr.1) id
+        (fun _ h => h) id) hI⟩
+  obtain ⟨hlo, hhi⟩ := hr.resolve_left hl
+  refine ⟨wp_mono (PagedSnapshot.sealed_read_at h off len (by omega) hlo hhi)
     (fun r w' ⟨hst, h', hr⟩ => ⟨hr, h', hst.1, hst.2.1⟩) id (fun _ h => h) id,
     PagedSnapshot.always_of_stays (fun τ => wp_mono
-      (PagedSnapshot.sealed_read_at (h.withTape τ) off len hl hlo hhi) (fun _ _ hr => hr.1) id
-      (fun _ h => h) id) hI⟩
+      (PagedSnapshot.sealed_read_at (h.withTape τ) off len (by omega) hlo hhi)
+      (fun _ _ hr => hr.1) id (fun _ h => h) id) hI⟩
+
+/-- `Sealed::read_at` of a range that is not empty and ends past the bytes. -/
+theorem sealedReadAtPast_clause (v : SealedView) (x : Sealed Blob) (w : World) (off : U64)
+    (len : Usize) (h : RealSRep v x w) (hl : 0 < len.val.toNat)
+    (hpast : v.bytes.size < off.toNat + len.val.toNat) :
+    wp (call (realOps.sealedReadAt x off len))
+      { ok := fun r w' => w' = w ∧ r = .Err (if off.toNat + len.val.toNat < 2 ^ 64 then
+          .BlobInsufficientLength else .OffsetOverflow) } w := by
+  show wp (do let fut ← Sealed.read_at x off len; Future.await fut) _ w
+  exact PagedSnapshot.sealed_read_at_past h off len hl hpast
+
+/-- `Sealed::read_up_to` into a new buffer with room for the bytes available, of no byte at any
+offset, or from an offset in or past the page that holds the end of the bytes. -/
+theorem sealedReadUpTo_clause (v : SealedView) (x : Sealed Blob) (w : World) (off : U64)
+    (len n : Usize) (I : Disk → Prop) (h : RealSRep v x w)
+    (hr : len.val.toNat = 0 ∨ v.bytes.size / v.ps * v.ps ≤ off.toNat)
+    (hcap : min (v.bytes.size - off.toNat) len.val.toNat ≤ n.val.toNat)
+    (hn : n.val.toNat < 2 ^ 63) (hI : CrashSafe I w) :
+    wpv (fun u => u.disk.WellFormed → CrashSafe I u) (Spec.sealedReadUpToNew realOps x off len n)
+      { ok := fun r w' => UpTo v.bytes off len r w' ∧ RealSRep v x w' ∧ w'.disk = w.disk ∧
+          w'.pending = w.pending } w := by
+  show wpv _ (do
+    let b ← commonware_runtime.iobuf.buf.IoBufMut.with_capacity n
+    let fut ← Sealed.read_up_to x off len b
+    Future.await fut) _ w
+  exact ⟨wp_mono (PagedSnapshot.sealed_read_up_to_new h off len n hr hcap hn)
+    (fun r w' ⟨hst, h', hr⟩ => ⟨hr, h', hst.1, hst.2.1⟩) id (fun _ h => h) id,
+    PagedSnapshot.always_of_stays (fun τ => wp_mono
+      (PagedSnapshot.sealed_read_up_to_new (h.withTape τ) off len n hr hcap hn)
+      (fun _ _ hr => hr.1) id (fun _ h => h) id) hI⟩
+
+/-- `Sealed::read_up_to` into a new buffer with less room than the bytes available. -/
+theorem sealedReadUpToSmall_clause (v : SealedView) (x : Sealed Blob) (w : World) (off : U64)
+    (len n : Usize) (h : RealSRep v x w)
+    (hsmall : n.val.toNat < min (v.bytes.size - off.toNat) len.val.toNat) :
+    wp (Spec.sealedReadUpToNew realOps x off len n) { ok := fun _ _ => False, panic := True } w :=
+  PagedSnapshot.sealed_read_up_to_small h off len n hsmall
 
 
 /-- `Writer::seal` of a writer that stands for a view. -/

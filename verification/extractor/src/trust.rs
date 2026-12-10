@@ -54,8 +54,8 @@ const RULES: &[(&str, &str, &str)] = &[
     ),
     (
         "drop glue",
-        "emit_types.rs drop_chain, fields_kept",
-        "The destructor generated for a struct or an enum of this crate drops its fields in declaration order with one drop call each, one stack entry each (Core/Conc.lean M.dropParts), after the drop method of its Drop impl when it has one, as rustc's drop glue does: when a part panics the later parts still drop, and a panic that leaves one of them aborts. The parts drop the fields of the value the destructor was given, so a drop method that may change a field dropped after it is refused: its MIR writes, borrows mutably or raw a field through self, or hands self on. Trusted: a field that a drop method reaches through a shared borrow changes only through interior mutability, which the model keeps in the world (cells.rs) or refuses.",
+        "emit_types.rs drop_chain, fields_kept, lent_destructor",
+        "The destructor generated for a struct or an enum of this crate drops its fields in declaration order with one drop call each, one stack entry each (Core/Conc.lean M.dropParts), after the drop method of its Drop impl when it has one, as rustc's drop glue does: when a part panics the later parts still drop, and a panic that leaves one of them aborts. The parts drop the fields of the value the destructor was given, so a drop method that may change a field dropped after it (its MIR writes, borrows mutably or raw a field through self, or hands self on) is refused, unless it is the drop method of a struct that takes the drops of the fields as lent (sync_lent names it and unwind_edges selects it): then the parts drop the fields of the value the method returns, and where it panics the method runs their drops on self as it left it. Trusted: a field that a drop method reaches through a shared borrow changes only through interior mutability, which the model keeps in the world (cells.rs) or refuses.",
     ),
     (
         "panic messages",
@@ -310,6 +310,10 @@ pub fn page(targets: &str, stats: &str) -> Result<String, String> {
     }
     out.push_str("\n## OWNED_UNDROPPED (discards.rs)\n\nHand models of functions that own a value of a type parameter and take no destructor of it: by_value_drops accepts their calls. The list only shrinks: the change that gives a model the binder deletes its row.\n\n| model | parameter | why |\n| --- | --- | --- |\n");
     for (m, p, why) in crate::discards::OWNED_UNDROPPED {
+        let _ = writeln!(out, "| {m} | {p} | {} |", cell(why));
+    }
+    out.push_str("\n## BUILT_UNDROPPED (discards.rs)\n\nHand models of functions whose result holds values of a type parameter that they make by code of their caller, and that take no destructor of it: built_drops accepts their calls, because no value they made is left to drop when that code panics.\n\n| model | parameter | why |\n| --- | --- | --- |\n");
+    for (m, p, why) in crate::discards::BUILT_UNDROPPED {
         let _ = writeln!(out, "| {m} | {p} | {} |", cell(why));
     }
     out.push_str("\n## CALLS_ONCE (discards.rs)\n\nHand models that call their callable exactly once on every path, so they never drop it uncalled: check_closures accepts any callable at them.\n\n| model | why |\n| --- | --- |\n");

@@ -275,8 +275,9 @@ The generated store has an instance `sp` of `Pinned`, as for `script_real`. Prem
   opens of `d` leave when they crash (each a cut of `d`) reopen to the synced entries or the
   entries of a point of the script, or hold a copy that passes the check of a reopen and is a
   prefix of a copy that `d` holds torn in that world: a write the crash tore, or what an open's
-  reset of it left, whose bytes happen to pass the check (a checksum coincidence, out of scope
-  by the owner's rule).
+  reset of it left, that passes the check. A checksum coincidence makes such a copy, and so do
+  some crash states that need none: `TornAt` counts some whole outcomes as torn
+  (`Proofs/JournalTornScope.lean`).
 
 The bound does not depend on the instance: the lax twin, whose exceptions are every disk that
 passes the check and every disk, met the statement without it (`script_then_open_real_lax`) and
@@ -308,7 +309,7 @@ and the run of the prefix `q` from `s` in `w` returned Ok with `s1` in `w1`.
   every cut of every crash state reopens to the synced entries or the entries of `b` or of a
   view of `c`, or holds a copy that passes the check of a reopen and is a prefix of a copy that
   the crash state holds torn in that world (`PinV`). After a sync of `q` that returned Ok, so,
-  no crash state reopens to the entries before it, but for that coincidence.
+  no crash state reopens to the entries before it, but for such a copy.
 - Ok, Err, panic, divergence of `c`: as in `script_real`.
 -/
 theorem prefix_then_open_real (ctx : Storage) :

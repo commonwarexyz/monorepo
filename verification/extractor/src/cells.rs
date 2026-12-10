@@ -32,6 +32,25 @@
 //!
 //! So a Shared of a future can live in a cell. reqs.txt lists the parameters that each instance
 //! asks for ("cell" lines), and a crate that names the type checks those arguments only.
+//!
+//! A generic definition whose model calls keep a value of a type parameter in a cell takes the
+//! Cell instance of that parameter as a binder. Lean's search fills it at each use: from the
+//! instance of the argument, or from a binder of a generic user, which takes it in turn. A call
+//! of the definition, the value of a closure made in it and a drop that runs its Drop impl are
+//! such uses, and each checks its arguments here.
+//!
+//! ```text
+//!  fn take<T>(k: &LocalKey<RefCell<(bool, Option<T>)>>)    def take {T} [Commonware.Cell T] ..
+//!    k.with(|c| c.borrow_mut() ..)                            RefCell.borrow_mut needs
+//!                                                             Cell (Bool x Option T)
+//!  take::<Vec<u8>>(..)                                      Cell (Array U8): an instance
+//!  take::<F>(..), F a closure                               refused here, at the call
+//! ```
+//!
+//! Only a function, a method of an inherent impl or of a Drop impl, and a closure or async body
+//! made in one take such a binder (takes_binders). A Drop impl gives its binders to the
+//! destructor of its type, and reqs.txt lists those of every function ("keep" lines) and
+//! destructor ("dropkeep" lines) for the crates that import them.
 
 use crate::{
     cx::{Class, Cx},
@@ -203,17 +222,31 @@ fn referent<'tcx>(
     None
 }
 
-/// Refuses a value that cannot live in a cell. A generic definition has no Cell instance for
-/// a type parameter whose value the cell would store. what names the value in the message.
+/// A type parameter whose Cell instance the definition or destructor being emitted needs:
+/// where, and the value that needs it.
+#[derive(Clone)]
+pub struct Need<'tcx> {
+    pub param: Ty<'tcx>,
+    pub span: Span,
+    pub what: String,
+}
+
+/// Refuses a value that cannot live in a cell. The type parameters whose values the cell would
+/// store become needs of the definition being emitted (settle). what names the value.
 fn keep<'tcx>(cx: &Cx<'_, 'tcx>, value: Ty<'tcx>, span: Span, what: &str) -> Res<()> {
     let mut params = Vec::new();
-    let why = blocker(cx, value, &mut Vec::new(), &mut Vec::new(), &mut params).or_else(|| {
-        params.first().map(|t| {
-            format!("{t} is a type parameter, for which a generic definition has no Cell instance")
-        })
-    });
-    if let Some(why) = why {
+    if let Some(why) = blocker(cx, value, &mut Vec::new(), &mut Vec::new(), &mut params) {
         return cx.err(span, format!("{what} cannot live in a cell of the world, which holds first-order data only: {why}"));
+    }
+    let mut needs = cx.cell_needs.borrow_mut();
+    for param in params {
+        if !needs.iter().any(|n| n.param == param) {
+            needs.push(Need {
+                param,
+                span,
+                what: what.to_string(),
+            });
+        }
     }
     Ok(())
 }
@@ -223,6 +256,159 @@ fn keep<'tcx>(cx: &Cx<'_, 'tcx>, value: Ty<'tcx>, span: Span, what: &str) -> Res
 pub fn require<'tcx>(cx: &Cx<'_, 'tcx>, ty: Ty<'tcx>, span: Span) -> Res<()> {
     if let Some(why) = blocker(cx, ty, &mut Vec::new(), &mut Vec::new(), &mut Vec::new()) {
         return cx.err(span, format!("a value behind a raw pointer cannot live in a cell of the world, which holds first-order data only: {why}"));
+    }
+    Ok(())
+}
+
+/// True for a definition that takes the Cell instances of type parameters as binders, which its
+/// users give: a function, a method of an inherent impl or of a Drop impl, and a closure or the
+/// body of an async fn or block made in one, outside the default body of a class field. A
+/// method of any other trait impl would take them as binders of its instance, which the use of
+/// a trait method does not give.
+pub fn takes_binders(cx: &Cx<'_, '_>, def: DefId) -> bool {
+    use rustc_hir::def::DefKind;
+    let tcx = cx.tcx;
+    cx.default_body.borrow().is_none()
+        && match tcx.def_kind(def) {
+            DefKind::Fn => true,
+            DefKind::AssocFn => match (tcx.trait_of_assoc(def), tcx.trait_impl_of_assoc(def)) {
+                (None, None) => true,
+                (None, Some(imp)) => {
+                    Some(
+                        tcx.impl_trait_ref(imp)
+                            .instantiate_identity()
+                            .skip_normalization()
+                            .def_id,
+                    ) == tcx.lang_items().drop_trait()
+                }
+                _ => false,
+            },
+            DefKind::Closure => {
+                let maker = tcx.parent(def);
+                maker != def && takes_binders(cx, maker)
+            }
+            _ => false,
+        }
+}
+
+/// The type parameters whose Cell instances the body of def takes as binders, from the needs it
+/// collected, in their order. A definition that takes no such binder is refused at its first
+/// need.
+pub fn settle<'tcx>(cx: &Cx<'_, 'tcx>, def: DefId, needs: Vec<Need<'tcx>>) -> Res<Vec<Ty<'tcx>>> {
+    if let Some(n) = needs.first() {
+        if !takes_binders(cx, def) {
+            return cx.err(n.span, format!("{} lives in a cell of the world, and {} is a type parameter: only a function, a method of an inherent impl or of a Drop impl, or a closure or async body made in one takes its Cell instance as a binder for its users to give", n.what, n.param));
+        }
+    }
+    Ok(needs.into_iter().map(|n| n.param).collect())
+}
+
+/// Runs f with an empty list of needs and returns its result with the needs it collected. The
+/// needs of the definition around it are kept aside meanwhile.
+pub fn collect<'tcx, T>(
+    cx: &Cx<'_, 'tcx>,
+    f: impl FnOnce() -> Res<T>,
+) -> Res<(T, Vec<Need<'tcx>>)> {
+    let outer = std::mem::take(&mut *cx.cell_needs.borrow_mut());
+    let result = f();
+    let inner = std::mem::replace(&mut *cx.cell_needs.borrow_mut(), outer);
+    Ok((result?, inner))
+}
+
+/// The Cell instances that a use of the generated function def at args needs: each type
+/// parameter it takes one for, at its argument. The function is extracted first when needed.
+pub fn callee<'tcx>(
+    cx: &Cx<'_, 'tcx>,
+    def: DefId,
+    args: ty::GenericArgs<'tcx>,
+    span: Span,
+) -> Res<()> {
+    let tcx = cx.tcx;
+    let path = tcx.def_path_str(def);
+    for p in crate::extract::cells_of(cx, def, span)? {
+        let t = ty::EarlyBinder::bind(tcx, p)
+            .instantiate(tcx, args)
+            .skip_normalization();
+        keep(
+            cx,
+            t,
+            span,
+            &format!("the value of type {t} that {path} keeps"),
+        )?;
+    }
+    Ok(())
+}
+
+/// The generic indices of the parameters of the data type def whose Cell instances its
+/// destructor takes as binders: those of the methods of its Drop impl, or those an imported
+/// crate wrote. Empty for a type without a generated Drop impl.
+pub fn destructor_keeps<'tcx>(cx: &Cx<'_, 'tcx>, def: DefId) -> Res<Vec<u32>> {
+    let tcx = cx.tcx;
+    if !def.is_local() {
+        return Ok(cx
+            .imported_drop_keeps
+            .get(&cx.lean_name(def)?)
+            .cloned()
+            .unwrap_or_default());
+    }
+    let Some(imp) = crate::emit_types::wired_impl(cx, def)? else {
+        return Ok(Vec::new());
+    };
+    if !cx.impls.borrow().contains(&imp) {
+        return Ok(Vec::new());
+    }
+    // An always applicable Drop impl names each parameter of the type once in its self type.
+    let ty::Adt(_, own) = tcx
+        .type_of(imp)
+        .instantiate_identity()
+        .skip_normalization()
+        .kind()
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for item in tcx
+        .associated_items(imp)
+        .in_definition_order()
+        .filter(|a| a.is_fn())
+    {
+        if !matches!(cx.class(item.def_id), Ok(crate::cx::Class::Extract)) {
+            continue;
+        }
+        for p in crate::extract::cells_of(cx, item.def_id, tcx.def_span(item.def_id))? {
+            let at = own
+                .iter()
+                .position(|a| a.as_type() == Some(p))
+                .map(|k| k as u32);
+            let Some(k) = at else {
+                return cx.err(tcx.def_span(imp), format!("the Drop impl of {} keeps a value of {p} in a cell, which its self type does not name", tcx.def_path_str(def)));
+            };
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// The Cell instances that a use of the destructor of the data type def at args needs
+/// (destructor_keeps), each at its argument. ty is the dropped type, for the message.
+pub fn destructor<'tcx>(
+    cx: &Cx<'_, 'tcx>,
+    def: DefId,
+    args: ty::GenericArgs<'tcx>,
+    ty: Ty<'tcx>,
+    span: Span,
+) -> Res<()> {
+    for k in destructor_keeps(cx, def)? {
+        let t = args.type_at(k as usize);
+        keep(
+            cx,
+            t,
+            span,
+            &format!("the value of type {t} that the destructor of {ty} keeps"),
+        )?;
     }
     Ok(())
 }
@@ -371,6 +557,8 @@ fn blocker<'tcx>(
         }
         // A crate that makes stored futures keeps a dyn future as data (Core/DynFut.lean).
         ty::Dynamic(..) if cx.future_output(ty).is_some() && !cx.cfg.dyn_futures.is_empty() => None,
+        // A fn pointer is the code of the function it points to (fnptr.rs).
+        ty::FnPtr(..) => cx.ty_in(ty, rustc_span::DUMMY_SP).err(),
         _ => Some(format!("{ty} is not first-order data")),
     }
 }

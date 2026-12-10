@@ -1,0 +1,1 @@
+opaque = ["pos_keep_bodiless::ext::* | test: another crate", "pos_keep_bodiless::Read | trait, a generated class"]

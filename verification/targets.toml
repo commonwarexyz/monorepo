@@ -93,6 +93,13 @@ roots = [
     # under its lock. No function of theirs is selected.
     "commonware_utils::futures::shared::Shared",
     "commonware_utils::futures::shared::WeakShared",
+    # The thread-local cache (thread_local.rs): its guard takes the value out of a key of
+    # thread_local! and puts it back at its drop (Std/ThreadLocal.lean).
+    "commonware_utils::thread_local::Cached::take",
+    "commonware_utils::thread_local::Cached::Drop",
+    "commonware_utils::thread_local::Cached::Deref",
+    "commonware_utils::thread_local::Cached::DerefMut",
+    "commonware_utils::thread_local::TakeCleanup::Drop",
 ]
 opaque = [
     "commonware_utils::Widen | trait, a generated class",
@@ -123,11 +130,32 @@ cells = [
     "core::sync::atomic::* | an atomic is a handle to a cell in the world (Core/Sync.lean)",
     "lock_api::* | a lock is a handle to a cell in the world (Core/Sync.lean)",
     "parking_lot::* | as lock_api",
+    "core::cell::RefCell | a RefCell is a handle to a cell in the world (Std/ThreadLocal.lean)",
+    "core::cell::RefMut | a guard holds the exclusive hold of the cell and the value behind it, which only the guard changes (Std/ThreadLocal.lean)",
+]
+drop_models = [
+    "core::cell::RefMut | the guard model of Std/ThreadLocal.lean: its drop (BorrowRefMut::drop, core/src/cell.rs 2055-2061) frees the cell, and Rust wrote through the guard at once. The model (RefMut.drop) stores the value of the guard in the cell and frees it. Its field BorrowRefMut resets the borrow flag of the cell (BorrowRefMut::drop), which is that release | destructors: core::cell::BorrowRefMut",
+]
+# Functions that borrow by &mut a place their caller drops on the unwind edge of the call: each
+# takes those drops as lent and runs them on the place as it left it, at each of its panics.
+# Cached::take hands its reset callable the drops of the edge of its call (fnstate.rs arg_lent).
+sync_lent = [
+    "commonware_utils::thread_local::TakeCleanup::disarm",
+    "commonware_utils::thread_local::TakeCleanup::Drop::drop",
+    "commonware_utils::thread_local::Cached::Drop::drop",
+    "commonware_utils::thread_local::Cached::take",
 ]
 
 [commonware_storage]
 # An Arc<T> whose content's drop runs code, or a generic one, counts its references (Std/Arc.lean).
 memory = ["arc"]
+# The bodies whose panics unwind through rustc's cleanup drops (drops_gen.rs unwinds), each named.
+# Every other body of the crate ends at a panic without them.
+unwind_edges = [
+    "commonware_storage::metadata::storage::Inner::put",
+    "commonware_storage::metadata::storage::Inner::remove",
+    "commonware_storage::metadata::storage::Wrapper::empty",
+]
 roots = [
     "commonware_storage::journal::durability::Barrier::*",
     "commonware_storage::journal::contiguous::position_to_blob",

@@ -3,12 +3,14 @@
 
 Usage: raw/miri.py <dir> [cases-per-program]
 
-The expected result of a case of <dir>/raw.txt is the native run of the program, or ub for a
-program named ub_*, which the native side does not run (src/pure/raw.rs). raw/check.sh writes the
+The expected result of a case of <dir>/raw.txt is the native run of the program, ub for a
+program named ub_*, or the native run of the defined pair of a program named alias_*: the native
+side runs neither (src/pure/raw.rs). raw/check.sh writes the
 generated Lean's result of each case to <dir>/raw-lean.txt. This script runs the first cases of
 each program under Miri (raw/miri, a crate of std alone) in four configurations and judges each
-case. It first judges the lines of raw/miri-selftest.txt, wrong expectations with the verdict
-each must get, and fails unless each gets it. It writes <dir>/miri.tsv (a row per case) and
+case. It fails when a program of raw/eval.rs has no case. It first judges the lines of
+raw/miri-selftest.txt, wrong expectations with the verdict each must get, and fails unless each
+gets it. It writes <dir>/miri.tsv (a row per case) and
 <dir>/miri.md (the section of COVERAGE.md that run.sh appends), prints one summary line, and fails
 on any case it does not judge agree or outside the model.
 
@@ -112,6 +114,12 @@ def judge(prog, expected, lean, v):
     return "disagree"
 
 
+def programs():
+    """The programs that raw/eval.rs runs: the name of each arm of its match."""
+    with open(os.path.join(HERE, "eval.rs")) as f:
+        return re.findall(r'^\s*\("([a-z_]+)", \[', f.read(), re.M)
+
+
 def parse(line):
     """(program, argument words, expected) of a line of raw.txt, or None."""
     if " = " not in line:
@@ -190,6 +198,10 @@ def main():
             c = parse(l.rstrip("\n"))
             if c and len(picked.setdefault(c[0], [])) < per:
                 picked[c[0]].append((i,) + c)
+    # Every program has a judged case, so the stage judges each program the native side runs.
+    unjudged = [p for p in programs() if p not in picked]
+    if unjudged:
+        sys.exit("raw/miri.py: raw.txt has no case of %s" % ", ".join(unjudged))
     rows = []
     for prog, cases in picked.items():
         for (i, p, words, expected) in cases:
@@ -214,8 +226,10 @@ def main():
           "not the language contract, which no tool implements whole. Its borrow models "
           "(Stacked Borrows, its default, and Tree Borrows) check aliasing rules, and the model "
           "has none (Core/RawMem.lean). The program alias_read_write breaks the documented "
-          "safety contract of slice::from_raw_parts_mut, so in Rust it is undefined behaviour, "
-          "and the model gives it a value. A case of an alias_* program that only a borrow model "
+          "safety contract of slice::from_raw_parts_mut, so in Rust it is undefined behaviour: "
+          "the Rust side does not run it, its expected result is the native result of its "
+          "defined pair slice_read_write, and the model gives it that value. A case of an "
+          "alias_* program that only a borrow model "
           "reports is outside the model: aliasing. On any other program such a report is a "
           "disagreement. "
           "raw/miri.py explains the "

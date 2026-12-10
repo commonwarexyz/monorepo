@@ -94,12 +94,12 @@ theorem whole_ops_of {v : World} (hl : LiveIdle s w) (hQ : SyncEnds s w Q)
     · exact allowed_failed _ m t
   · intro v' hc
     simp only [Post.bind_ok, syncOps, Bool.false_eq_true, ite_false, wp_pure]
+    have hb : applyLog (oldBytes w s._0) ([] ++ [.write 0 (newBytes s._0) true]) =
+        newBytes s._0 := applyWrite_whole hsz
     have hd := hc.landed hl (by
       intro m hm
       cases List.mem_singleton.mp hm
-      rfl)
-    have hb : applyLog (oldBytes w s._0) ([] ++ [.write 0 (newBytes s._0) true]) =
-        newBytes s._0 := applyWrite_whole hsz
+      rfl) ⟨[], by rw [hb]⟩
     rw [hb] at hd
     exact ops_ok hl hQ hd
 

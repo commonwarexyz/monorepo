@@ -51,7 +51,29 @@ structure StatusEntry where
   witness : Option Name := none
   /-- The statement binds nothing and states that something exists: no premise to witness. -/
   noPremise : Bool := false
+  /-- The generated functions of the statement cone that the targets key `unwind_edges` does
+  not select (`unwindSelected`): a panic that passes through one of them skips the drops Rust
+  runs in its frame. -/
+  noUnwind : Array Name := #[]
   deriving Inhabited
+
+/-- What a page says of the unwinding of the statement cone: how many of its `total` generated
+functions the targets key `unwind_edges` does not select, by crate. -/
+def unwindLine (noUnwind : Array Name) (total : Nat) : String :=
+  if total == 0 then "unwind: the statement cone holds no generated function"
+  else if noUnwind.isEmpty then
+    s!"unwind: the targets key unwind_edges selects each of the {total} generated functions " ++
+      "of the statement cone: a panic runs the drops Rust runs in each of their frames"
+  else
+    let crates := noUnwind.foldl (fun (acc : Array (String × Nat)) c =>
+      let k := (c.components.headD .anonymous).toString
+      match acc.findIdx? (·.1 == k) with
+      | some i => acc.modify i fun (s, n) => (s, n + 1)
+      | none => acc.push (k, 1)) #[]
+    let parts := (crates.qsort (·.1 < ·.1)).map fun (k, n) => s!"{k} {n}"
+    s!"unwind: the targets key unwind_edges does not select {noUnwind.size} of the {total} " ++
+      "generated functions of the statement cone: a panic that passes through one of them " ++
+      s!"skips the drops Rust runs in its frame. By crate: {", ".intercalate parts.toList}"
 
 /-- The entries of the status page, in the order of the headline list. -/
 initialize statusExt : SimplePersistentEnvExtension StatusEntry (Array StatusEntry) ←

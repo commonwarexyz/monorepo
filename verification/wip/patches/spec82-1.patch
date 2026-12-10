@@ -1,0 +1,365 @@
+diff --git a/verification/lean/Commonware/Proofs/BundleRegistry.lean b/verification/lean/Commonware/Proofs/BundleRegistry.lean
+index 9861d1c39..5d0628960 100644
+--- a/verification/lean/Commonware/Proofs/BundleRegistry.lean
++++ b/verification/lean/Commonware/Proofs/BundleRegistry.lean
+@@ -164,6 +164,7 @@ import Commonware.Proofs.JournalRealPinPageWalk
+ import Commonware.Proofs.JournalRealPinClauses
+ import Commonware.Proofs.JournalRealPinReset
+ import Commonware.Proofs.JournalRealOpenPin
++import Commonware.Proofs.JournalRealOpenKeeps
+ import Commonware.Proofs.JournalTornScope
+ import Commonware.Proofs.JournalRealNames
+ import Commonware.Proofs.JournalRealScopeRest
+diff --git a/verification/lean/Commonware/Proofs/JournalRealOpenKeeps.lean b/verification/lean/Commonware/Proofs/JournalRealOpenKeeps.lean
+new file mode 100644
+index 000000000..e53e840ff
+--- /dev/null
++++ b/verification/lean/Commonware/Proofs/JournalRealOpenKeeps.lean
+@@ -0,0 +1,347 @@
++import Commonware.Proofs.JournalRealOpenPin
++
++/-!
++# Crashes inside a reopen of the fixed journal keep the disk in scope
++
++`Spec.init_spec` of the journal interface asks that `Journal::init` on a disk in scope
++(`KeepsS`) leaves every crash state of every world it passes through in scope again, or shows
++the exception of the open. This file proves it call by call. `KeepsS` splits into parts, each
++a function of one partition of the disk:
++
++```text
++ part      what it says of a disk                              partition it reads
++ MetaJ     each copy of at most 29 bytes, a version with room   {p}-metadata
++           for four commits (six with no watermark), a reopen
++           loads the watermark only, 0 or in blob lo, at most b
++ StoreD    a well formed disk whose store reopens with room     {p}-metadata
++           for four commits and the keys of a checkpoint
++ BlobsJ    no blob in {p}-blobs but blob lo, room for a page    {p}-blobs
++           in it, the kept position x and b backed, no
++           position above m backed
++ legacy    no blob in {p}                                       {p}
++```
++
++`keepsS_parts` and `keepsS_of_parts` go from `KeepsS` to the parts and back.
++
++```text
++ call of the open     what it does in scope                  why the parts hold
++ Checkpoint::open     resets a copy that fails validation    a reset keeps how each copy
++                                                             loads and shortens it (MetaJ,
++                                                             StoreD), or stops part way
++                                                             (StopView); the other partitions
++                                                             are framed (BlobsJ, legacy)
++```
++
++`checkpoint_open_keepsS_pin` pins the stopped reset at the world of the crash: the exception of
++the open, `RealOpenTornP`.
++-/
++
++namespace Commonware.Proofs.Interface.Journal.Real
++
++open Commonware Commonware.Runtime Commonware.Glue
++open Commonware.Proofs.Metadata Commonware.Proofs.Metadata.Real Commonware.Proofs.Checkpoint
++open Commonware.Proofs.FixedJournal
++open Commonware.Proofs.FixedJournal.LawsW (Geom Backed)
++open Commonware.Proofs.FixedJournal.R3Pub (JCfg homeOf StopView)
++open Commonware.Proofs.FixedJournal.R3Reboot (rebootCells CallerMem StoreD SameView)
++open commonware_storage.journal.contiguous.checkpoint (Checkpoint)
++
++/-! ## A reset of a copy keeps how the copies load -/
++
++section reset
++
++variable {part : String} {w0 w : World} {i j : Nat} {b bj : Blob} {bytes bytesj : Bytes}
++
++/-- A fact about disks that only reads how each copy of the store in `part` loads and how long
++it is, and does not grow with a shorter copy. -/
++def CopiesStable (part : String) (Q : Disk → Prop) : Prop :=
++  ∀ d d', (∀ k, k < 2 → copyOf (copyBytes d' part k) = copyOf (copyBytes d part k) ∧
++    (copyBytes d' part k).size ≤ (copyBytes d part k).size) → Q d → Q d'
++
++/-- A fact of `CopiesStable` holds of a disk that shows the bytes of a disk where it holds. -/
++theorem CopiesStable.of_bytes {Q : Disk → Prop} (hQ : CopiesStable part Q) {d d' : Disk}
++    (he : bytesAt d' = bytesAt d) (h : Q d) : Q d' :=
++  hQ d d' (fun _ _ => by
++    rw [copyBytes_eq_bytesAt, copyBytes_eq_bytesAt, he]
++    exact ⟨rfl, Nat.le_refl _⟩) h
++
++/-- A crash that cuts the reset of copy `i`, which fails validation, keeps a fact of
++`CopiesStable` of a crash state before, or leaves a stopped reset: the reset cuts copy `i` to
++a prefix, which loads as the copy did, or is a nonempty proper prefix that verifies. -/
++theorem copiesOrStop_cut_resize {Q : Disk → Prop} (hQ : CopiesStable part Q)
++    (hs0 : CrashSafe Q w0) (hr : Ready w) (hO : Old bytesAt w0 w)
++    (hi : Held w.disk part i b bytes) (hj : Held w.disk part j bj bytesj) (hi2 : i < 2)
++    (hj2 : j < 2) (hij : i ≠ j) (himg : image bytes = .invalid) :
++    CrashSafe (fun d => Q d ∨ StopBad part w0 d) (w.cutAt (.resize b.id 0)) := by
++  intro d' hd'
++  rcases cut_resize_cases hr hi hj hi2 hj2 hij hd' with hd | ⟨m, hm, hci, hcj⟩
++  · obtain ⟨d0, hd0, he⟩ := hO d' hd
++    exact .inl (hQ.of_bytes he (hs0 d0 hd0))
++  · obtain ⟨d1, hd1⟩ := crashed_exists w.disk
++    obtain ⟨d0, hd0, he⟩ := hO d1 ((crashStates_idle hr.idle _).mpr hd1)
++    have hi0 : copyBytes d0 part i = bytes := by
++      rw [copyBytes_eq_bytesAt, ← he]; exact hi.crashed hd1
++    have hj0 : copyBytes d0 part j = bytesj := by
++      rw [copyBytes_eq_bytesAt, ← he]; exact hj.crashed hd1
++    by_cases hstop : 0 < m ∧ m < bytes.size ∧ Verifies (bytes.extract 0 m)
++    · obtain ⟨h0, hlt, hv⟩ := hstop
++      have hji : j = 1 - i := by omega
++      subst hji
++      exact .inr ⟨d0, hd0, i, hi2, by rw [hi0]; exact himg, m, h0, by rw [hi0]; exact hlt,
++        by rw [hci, hi0], by rw [hci]; exact hv, by rw [hcj, hj0]⟩
++    · have hcp := (prefix_or_stop himg hm).resolve_right hstop
++      refine .inl (hQ d0 d' (fun k hk => ?_) (hs0 d0 hd0))
++      rcases (by omega : k = i ∨ k = j) with rfl | rfl
++      · exact ⟨by rw [hci, hi0, hcp], by rw [hci, hi0, Array.size_extract]; omega⟩
++      · exact ⟨by rw [hcj, hj0], Nat.le_of_eq (by rw [hcj, hj0])⟩
++
++/-- A fact of `CopiesStable` meets `InitSteps` up to a stopped reset, when every crash state
++of `w0` meets it. -/
++theorem InitSteps.copies {Q : Disk → Prop} (hQ : CopiesStable part Q) (hs0 : CrashSafe Q w0) :
++    InitSteps (SafeAt fun d => Q d ∨ StopBad part w0 d) part w0 :=
++  InitSteps.safeAt (fun _ _ hO d' hd' =>
++      let ⟨d0, hd0, he⟩ := hO d' hd'
++      .inl (hQ.of_bytes he (hs0 d0 hd0)))
++    fun _ _ _ _ _ _ _ hr hO hi hj hi2 hj2 hij himg =>
++      copiesOrStop_cut_resize hQ hs0 hr hO hi hj hi2 hj2 hij himg
++
++end reset
++
++/--
++`Metadata::init` keeps a fact that only reads how the copies of its store load and how long
++they are (`CopiesStable`), up to a stopped reset, in every world it passes through.
++
++Premises: a world at rest from which the store opens (`Openable`), every crash state of it
++meets the fact. Outcomes: those of `init_safe`, and the claim covers every visited world of
++every outcome.
++-/
++theorem init_copies_v {Q : Disk → Prop} (ctx : Storage)
++    (cfg : commonware_storage.metadata.Config Unit) (w : World) (ho : Openable cfg.partition w) (hQ : CopiesStable cfg.partition Q)
++    (hs0 : CrashSafe Q w) :
++    wpv (SafeAt fun d => Q d ∨ StopBad cfg.partition w d)
++      (commonware_storage.metadata.storage.Metadata.init.closure_0 (K := U64) (V := V64) ctx cfg)
++      (initPostSafe cfg w) w :=
++  init_v ctx cfg w ho (InitSteps.copies hQ hs0)
++    ⟨Tame.of_pending_nil ho.wf ho.idle, fun d hd => .inl (hs0 d hd)⟩
++
++/-! ## The parts of `KeepsS` -/
++
++variable {A : Type} [commonware_codec.codec.FixedSize A]
++
++/-- The copies of the checkpoint store of a journal with configuration `cfg` on disk `d` are in
++the scope of a reopen whose oldest blob is `lo`, with every watermark at most `b`: the parts of
++`KeepsR` and `ScopeJ` that read the copies. -/
++structure MetaJ (cfg : JCfg) (lo : Nat) (b : U64) (d : Disk) : Prop where
++  wm_only : Scope.WmOnly (durableOf (homeOf cfg.partition).partition d)
++  copies_le : Scope.CopiesLe (homeOf cfg.partition).partition 29 d
++  vroom : ∀ i, i < 2 →
++    (copyOf (copyBytes d (homeOf cfg.partition).partition i)).1.toNat + 1 + 4 < 2 ^ 64
++  wm_room : (∃ x, wmOf (durableOf (homeOf cfg.partition).partition d) = some x) ∨
++    ∀ i, i < 2 →
++      (copyOf (copyBytes d (homeOf cfg.partition).partition i)).1.toNat + 1 + 6 < 2 ^ 64
++  wm_lo : wmAt cfg d = 0 ∨ lo * cfg.items_per_blob.val.toNat ≤ wmAt cfg d
++  wm_lt : wmAt cfg d < (lo + 1) * cfg.items_per_blob.val.toNat
++  wm_le : Commonware.Proofs.Journal.WmLe (durableOf (homeOf cfg.partition).partition d) b
++
++/-- `MetaJ` reads how the copies load and how long they are. -/
++theorem metaJ_stable (cfg : JCfg) (lo : Nat) (b : U64) :
++    CopiesStable (homeOf cfg.partition).partition (MetaJ cfg lo b) := by
++  intro d d' hc h
++  have hd : durableOf (homeOf cfg.partition).partition d' =
++      durableOf (homeOf cfg.partition).partition d := by
++    funext k
++    unfold Metadata.Real.durableOf
++    rw [(hc 0 (by decide)).1, (hc 1 (by decide)).1]
++  have hw : wmAt cfg d' = wmAt cfg d := by unfold wmAt; rw [hd]
++  refine ⟨by rw [hd]; exact h.wm_only, fun i hi => Nat.le_trans (hc i hi).2 (h.copies_le i hi),
++    fun i hi => by rw [(hc i hi).1]; exact h.vroom i hi, ?_, by rw [hw]; exact h.wm_lo,
++    by rw [hw]; exact h.wm_lt, by rw [hd]; exact h.wm_le⟩
++  rcases h.wm_room with h1 | h1
++  · exact .inl (by rw [hd]; exact h1)
++  · exact .inr fun i hi => by rw [(hc i hi).1]; exact h1 i hi
++
++/-- The blob part of `KeepsS` on disk `d`: no blob in `{p}-blobs` but blob `lo`, which has room
++for one more page, the positions `x` and `b` backed, and no position above `m` backed. -/
++structure BlobsJ (cfg : JCfg) (lo m : Nat) (x b : U64) (d : Disk) : Prop where
++  only : d.names (blobsName cfg.partition) = [] ∨
++    d.names (blobsName cfg.partition) = [(geomOf (A := A) cfg).key lo]
++  room : ∀ (j : Nat) (f : File), d.files[j]? = some f →
++    f.name = some ⟨blobsName cfg.partition, (geomOf (A := A) cfg).key lo⟩ →
++    f.durable.size + (psOfCfg cfg + 12) + dataOffset ≤ fileMax
++  upper : ∀ y : U64, Backed (geomOf (A := A) cfg) lo d y → y.toNat ≤ m
++  kept : Backed (geomOf (A := A) cfg) lo d x
++  wm : Backed (geomOf (A := A) cfg) lo d b
++
++/-- `BlobsJ` reads the blob partition only. -/
++theorem blobsJ_local (cfg : JCfg) (lo m : Nat) (x b : U64) :
++    Disk.LocalTo (blobsName cfg.partition) (BlobsJ (A := A) cfg lo m x b) := by
++  intro d d' hs h
++  have hbk : ∀ {d1 d2 : Disk}, d1.SameOn (blobsName cfg.partition) d2 → ∀ y : U64,
++      Backed (geomOf (A := A) cfg) lo d1 y → Backed (geomOf (A := A) cfg) lo d2 y :=
++    fun hs12 y hy => backed_local (geomOf (A := A) cfg) lo y _ _ hs12 hy
++  refine ⟨by rw [← hs.names]; exact h.only, fun j f hf hn => ?_,
++    fun y hy => h.upper y (hbk hs.symm y hy), hbk hs x h.kept, hbk hs b h.wm⟩
++  exact h.room j f (hs.right j f hf (.inl ⟨_, hn, rfl⟩)) hn
++
++/-- A disk that shows the files of another lists the same names. -/
++theorem sameView_names {d d' : Disk} (h : SameView d d') (P : String) :
++    d'.names P = d.names P := by
++  have key : ∀ e : Disk, e.names P = (e.files.map fileView).filterMap (fun v =>
++      match v.1 with
++      | some n => if n.partition == P then some n.name else none
++      | none => none) := fun e => by
++    unfold Disk.names
++    rw [List.filterMap_map]
++    rfl
++  rw [key, key, h.views]
++
++/-- `BlobsJ` holds of a disk that shows the files of a disk where it holds. -/
++theorem BlobsJ.of_sameView {cfg : JCfg} {lo m : Nat} {x b : U64} {d d' : Disk}
++    (hv : SameView d d') (h : BlobsJ (A := A) cfg lo m x b d) :
++    BlobsJ (A := A) cfg lo m x b d' := by
++  refine ⟨by rw [sameView_names hv]; exact h.only, fun j f hf hn => ?_,
++    fun y hy => h.upper y (hv.symm.backed hy), hv.backed h.kept, hv.backed h.wm⟩
++  have hm : (d.files.map fileView)[j]? = some (fileView f) := by
++    rw [← hv.views, List.getElem?_map, hf]
++    rfl
++  rw [List.getElem?_map] at hm
++  cases hg : d.files[j]? with
++  | none => rw [hg] at hm; cases hm
++  | some g =>
++    rw [hg] at hm
++    have he : fileView g = fileView f := Option.some.inj hm
++    have hname : g.name = f.name := congrArg Prod.fst he
++    have hvis : g.visible = f.visible := congrArg Prod.snd he
++    rw [← R3Reboot.settled_visible (hv.settled' j f hf), ← hvis,
++      R3Reboot.settled_visible (hv.settled j g hg)]
++    exact h.room j g hg (hname.trans hn)
++
++/-- `KeepsS` in parts: the kept position `x` and a backed position `b` above the watermark, a
++well formed disk whose store reopens, no blob in `{p}`, `BlobsJ`, `MetaJ`, and the two bounds
++of `ScopeJ` that read no disk. -/
++theorem keepsS_parts {cfg : JCfg} {v : Nat → A} {p k m : Nat} {d : Disk}
++    (hk : KeepsS (A := A) cfg v p k m d) :
++    ∃ x b : U64, x.toNat = k ∧ d.WellFormed ∧ Opens (homeOf cfg.partition).partition d ∧
++      d.names cfg.partition = [] ∧ BlobsJ (A := A) cfg (loOf cfg p) m x b d ∧
++      MetaJ cfg (loOf cfg p) b d ∧ loOf cfg p < 2 ^ 64 ∧
++      m < (loOf cfg p + 1) * cfg.items_per_blob.val.toNat := by
++  obtain ⟨⟨x, hx, hbx, ho, ⟨b, hw, hbb⟩, hwo, hcl⟩, hs⟩ := hk
++  exact ⟨x, b, hx, hs.wf, ho, hs.legacy, ⟨hs.only, hs.room, hs.upper, hbx, hbb⟩,
++    ⟨hwo, hcl, hs.vroom, hs.wm_room, hs.wm_lo, hs.wm_lt, hw⟩, hs.lo_lt, hs.m_lt⟩
++
++/-- `KeepsS` from its parts (`keepsS_parts`). -/
++theorem keepsS_of_parts {cfg : JCfg} {v : Nat → A} {p k m : Nat} {d : Disk} {x b : U64}
++    (hx : x.toNat = k) (hwf : d.WellFormed) (ho : Opens (homeOf cfg.partition).partition d)
++    (hleg : d.names cfg.partition = []) (hbl : BlobsJ (A := A) cfg (loOf cfg p) m x b d)
++    (hme : MetaJ cfg (loOf cfg p) b d) (hlo : loOf cfg p < 2 ^ 64)
++    (hm : m < (loOf cfg p + 1) * cfg.items_per_blob.val.toNat) :
++    KeepsS (A := A) cfg v p k m d :=
++  ⟨⟨x, hx, hbl.kept, ho, ⟨b, hme.wm_le, hbl.wm⟩, hme.wm_only, hme.copies_le⟩,
++    { wf := hwf, legacy := hleg, only := hbl.only, lo_lt := hlo, room := hbl.room,
++      vroom := hme.vroom, wm_room := hme.wm_room, wm_lo := hme.wm_lo, wm_lt := hme.wm_lt,
++      upper := hbl.upper, m_lt := hm }⟩
++
++
++/-! ## `Checkpoint::open` -/
++
++/--
++`Checkpoint::open` in a new run on a disk in scope keeps every crash state of every world it
++passes through in scope, or shows a stopped reset of a copy of the checkpoint (`StopView`).
++
++Premises: `d` is a crash state, `KeepsS` of it, `w` is a new run on it (`NextRunR`), items of
++nonzero size. They hold at once on the reboot of an empty storage (`init_keepsS_premises`).
++Outcomes: the claim covers every visited world of every outcome (Ok, Err, panic, crash,
++divergence). A reset changes a copy that fails validation: it keeps how each copy loads and
++makes the copy shorter (`MetaJ`, `StoreD`), or stops part way at a nonempty proper prefix that
++verifies (`StopView`). Its least member: a crash inside the reset of a copy that fails
++validation, the resize to zero stopped at a length m with 0 < m < size, the first m bytes ending
++in the CRC-32C of the bytes before them. The other partitions are framed (`BlobsJ`, no blob in
++`{p}`). An open that also committed the store with a boundary hint would fail the claim: the
++crash that lands that commit whole shows a copy of 46 bytes that loads a key other than the
++watermark (`MetaJ.copies_le`, `MetaJ.wm_only`).
++-/
++theorem checkpoint_open_keepsS
++    (hA : commonware_codec.codec.FixedSize.SIZE (Self := A) ≠ 0) (ctx : Storage)
++    {cfg : JCfg} {v : Nat → A} {p k m : Nat} {w₀ : World} {d : Disk} (hd : crashStates w₀ d)
++    (hk : KeepsS (A := A) cfg v p k m d) {w : World} (hn : NextRunR cfg d w) :
++    (Checkpoint.«open».closure_0 ctx cfg.partition).Always (SafeAt fun d' =>
++      KeepsS (A := A) cfg v p k m d' ∨
++        StopView (homeOf cfg.partition).partition w
++          (copiesView (homeOf cfg.partition).partition d')) w := by
++  obtain ⟨tape, cs, rfl, hreb, -⟩ := reopen_premises hA hd hk hn
++  have ho : (storeContract 4).Openable (homeOf cfg.partition) (rebootCells d tape cs) :=
++    R3Reboot.reboot_openable hd hreb.1 tape cs
++  obtain ⟨x, b, hx, -, -, hleg, hbl, hme, hlo, hm⟩ := keepsS_parts hk
++  have hv : ∀ d', crashStates (rebootCells d tape cs) d' → SameView d d' :=
++    fun _ hd' => R3Reboot.sameView_reboot (tape := tape) hd hd'
++  have hwf : (rebootCells d tape cs).disk.WellFormed := ho.1.wf
++  have hS0 : CrashSafe (StoreD 4 (homeOf cfg.partition).partition) (rebootCells d tape cs) :=
++    fun d' hd' => (hv d' hd').storeD hreb.1 (hwf.crashStates hd')
++  have hM0 : CrashSafe (MetaJ cfg (loOf cfg p) b) (rebootCells d tape cs) :=
++    fun d' hd' => metaJ_stable cfg (loOf cfg p) b d d' (fun i _ => by
++      rw [(hv d' hd').copyBytes]; exact ⟨rfl, Nat.le_refl _⟩) hme
++  have hB0 : CrashSafe (BlobsJ (A := A) cfg (loOf cfg p) m x b) (rebootCells d tape cs) :=
++    fun d' hd' => hbl.of_sameView (hv d' hd')
++  have hL0 : CrashSafe (fun d' => d'.names cfg.partition = []) (rebootCells d tape cs) :=
++    fun d' hd' => by
++      show d'.names cfg.partition = []
++      rw [sameView_names (hv d' hd')]
++      exact hleg
++  have hparts := R3Open.partNames_holds cfg.partition
++  have hS := (init_store_v ctx (homeOf cfg.partition) _ ho.1 hS0).always
++  have hM := (init_copies_v ctx (homeOf cfg.partition) _ ho.1
++    (metaJ_stable cfg (loOf cfg p) b) hM0).always
++  have hF := (initFrame_store_always 4 (geomOf (A := A) cfg) (loOf cfg p) (homeOf cfg.partition)
++    hparts.1 ctx _ ho).always
++  have hw0 : InitFramed (homeOf cfg.partition).partition (rebootCells d tape cs)
++      (rebootCells d tape cs) := InitFramed.start ho.1
++  have hA' : ((storeContract 4).initF ctx (homeOf cfg.partition)).Always (SafeAt fun d' =>
++      KeepsS (A := A) cfg v p k m d' ∨
++        StopView (homeOf cfg.partition).partition (rebootCells d tape cs)
++          (copiesView (homeOf cfg.partition).partition d')) (rebootCells d tape cs) := by
++    refine ((hS.and hM).and hF).mono fun u h => ?_
++    obtain ⟨⟨hs, hmu⟩, -, hfr⟩ := h
++    refine ⟨hs.1, fun d' hd' => ?_⟩
++    have hB := (hw0.1 _ hparts.1).crashSafe (hfr.1 _ hparts.1)
++      (blobsJ_local cfg (loOf cfg p) m x b) hB0
++    have hL := (hw0.1 _ hparts.2).crashSafe (hfr.1 _ hparts.2)
++      (names_nil_local cfg.partition) hL0
++    have hstop : StopBad (homeOf cfg.partition).partition (rebootCells d tape cs) d' →
++        StopView (homeOf cfg.partition).partition (rebootCells d tape cs)
++          (copiesView (homeOf cfg.partition).partition d') :=
++      fun ⟨d0, hd0, hrs⟩ => ⟨d0, d', hd0, hrs, rfl⟩
++    rcases hs.2 d' hd' with hsd | hsb
++    · rcases hmu.2 d' hd' with hmj | hsb
++      · exact .inl (keepsS_of_parts hx hsd.wf hsd.opens (hL d' hd') (hB d' hd') hmj hlo hm)
++      · exact .inr (hstop hsb)
++    · exact .inr (hstop hsb)
++  unfold Checkpoint.«open».closure_0
++  simp only [M.onDrops_pure_bind, M.always_onDrops, Commonware.Std.Fmt.new_display_str,
++    core.fmt.Arguments.new, Commonware.Std.Fmt.format_metadata, core.hint.must_use,
++    minit_eq (storeContract 4), pure_bind, Future.await]
++  refine M.always_bind.mpr ⟨hA', fun r w' hr => ?_⟩
++  cases r with
++  | Ok m => exact M.always_pure.mpr (hA'.result_ok hr)
++  | Err e => exact M.always_pure.mpr (hA'.result_ok hr)
++
++/--
++`checkpoint_open_keepsS` with the exception pinned at the world of the crash: in every world `u`
++`Checkpoint::open` passes through, every crash state is in scope or shows the exception of the
++open with a copy of `{p}-metadata` that verifies and is torn at `u` (`RealOpenTornP`).
++
++Premises: those of `checkpoint_open_keepsS`. Outcomes: the claim covers every visited world of
++every outcome. The stopped reset is torn at the world of the crash (`checkpoint_open_stopPin`).
++-/
++theorem checkpoint_open_keepsS_pin
++    (hA : commonware_codec.codec.FixedSize.SIZE (Self := A) ≠ 0) (ctx : Storage)
++    {cfg : JCfg} {v : Nat → A} {p k m : Nat} {w₀ : World} {d : Disk} (hd : crashStates w₀ d)
++    (hk : KeepsS (A := A) cfg v p k m d) {w : World} (hn : NextRunR cfg d w) :
++    (Checkpoint.«open».closure_0 ctx cfg.partition).Always (fun u => SafeAt (fun d' =>
++      KeepsS (A := A) cfg v p k m d' ∨ RealOpenTornP (A := A) cfg w u d') u) w := by
++  have h1 := checkpoint_open_keepsS hA ctx hd hk hn
++  obtain ⟨tape, cs, rfl, hreb, -⟩ := reopen_premises hA hd hk hn
++  have h2 := checkpoint_open_stopPin_reboot (n := 4) (p := cfg.partition) hd hreb.1 tape cs ctx
++  exact (h1.and h2).mono fun u ⟨hs, hp⟩ => ⟨hs.1, fun d' hd' =>
++    (hs.2 d' hd').imp_right fun hsv => ⟨⟨ctx, .inl hsv⟩, hp d' hd' hsv⟩⟩
++
++end Commonware.Proofs.Interface.Journal.Real

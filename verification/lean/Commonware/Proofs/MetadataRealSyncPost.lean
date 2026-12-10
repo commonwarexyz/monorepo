@@ -38,7 +38,7 @@ theorem Landed.stays {b : Bytes} {v' : World} {fp : List Nat} (hd : Landed s w v
 /-- After the commit landed, the committed handle is live and idle in the new world. -/
 theorem Landed.live {s' : InnerS} (hl : LiveIdle s w) (hd : Landed s w v (newBytes s._0))
     (hc : Committed v s._0 s' (copiesOf w s._0 (cur s._0)) none) : LiveIdle ⟨s'⟩ v := by
-  obtain ⟨f, g, hf, hdisk, hn, hlk, ht, hle, hvis, hp⟩ := hd.file
+  obtain ⟨f, g, hf, hdisk, hn, hlk, ht, hle, hvis, hp, hz⟩ := hd.file
   obtain ⟨ft, hft⟩ := hl.copies (tgt s._0) (tgt_lt_two _)
   obtain ⟨fc, hfc⟩ := hl.copies (cur s._0) hl.valid.cursor
   cases hf.symm.trans hft.file
@@ -46,7 +46,7 @@ theorem Landed.live {s' : InnerS} (hl : LiveIdle s w) (hd : Landed s w v (newByt
   have htgt : HoldsCopy v.disk s._0.partition (tgt s._0) (copy s' (tgt s._0))
       (copiesOf v s' (tgt s._0)) g := by
     refine ⟨?_, hn.trans hft.name, hlk.trans hft.link, ht.trans hft.tentative,
-      hle.trans hft.held, ?_, hvis.trans hc.data.symm, hp⟩
+      hle.trans hft.held, ?_, hvis.trans hc.data.symm, hp, by rw [hc.data]; exact hz⟩
     · rw [hc.blob, hdisk]
       exact Disk.files_setFile_self hf
     · intro j g' hj hg'
@@ -57,7 +57,8 @@ theorem Landed.live {s' : InnerS} (hl : LiveIdle s w) (hd : Landed s w v (newByt
   have hcur : HoldsCopy v.disk s._0.partition (cur s._0) (copy s' (cur s._0))
       (copiesOf v s' (cur s._0)) fc := by
     rw [hkb, hc.kept]
-    refine ⟨?_, hfc.name, hfc.link, hfc.tentative, hfc.held, ?_, hfc.bytes, hfc.pinned⟩
+    refine ⟨?_, hfc.name, hfc.link, hfc.tentative, hfc.held, ?_, hfc.bytes, hfc.pinned,
+      hfc.last⟩
     · rw [hdisk, Disk.files_setFile_of_ne hne]
       exact hfc.file
     · intro j g' hj hg'

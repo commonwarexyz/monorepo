@@ -55,8 +55,6 @@ instance core.time.Duration.instDestruct : core.marker.Destruct core.time.Durati
 
 attribute [-instance] core.time.Duration.instDestruct
 
-structure core.marker.PhantomData (T : Type) where
-
 class commonware_runtime.Clock (Self : Type) where
   current : Self → M std.time.SystemTime
   -- no field for sleep: runtime/src/lib.rs:556:9: 556:102: impl futures::Future<Output = ()> + std::marker::Send + 'static is the future of a trait method, which the translation writes as a computation that owes nothing once its poll panicked, and <iouring::runtime::Context as Clock>::sleep (runtime/src/iouring/runtime.rs:960:5: 960:93) returns a future of type iouring::sleep::Sleep, a data type whose drop runs code: Rust drops that future as its poll left it

@@ -30,6 +30,8 @@ rest on the theorems of `PagedWriterClient*.lean`:
  read       live_read, live_read_always                sync       live_sync_flushed
  tryRead    live_try_read, live_try_read_always
  readAt     live_read_at, live_read_at_always       PagedViewReadAt, this file
+ no byte    live_read_none, live_try_read_none,     PagedViewLaws, PagedViewReadAt, this
+            live_read_at_none, live_always_of_stays file
  start_sync live_start_sync_started                    wait       live_wait_for_sync,
                                                                   live_wait_started
  Started    Live, every buffered byte flushed, the     this file
@@ -77,6 +79,7 @@ noncomputable def realOps : Ops where
   readInto s buf off := Writer.read_into s buf off
   tryRead := Writer.try_read_sync_into
   readAt := Writer.read_at
+  readUpTo s off len b := Writer.read_up_to s off len b
   sync := Writer.sync
   startSync := Writer.start_sync
   waitForSync := Writer.wait_for_sync
@@ -89,6 +92,7 @@ noncomputable def realOps : Ops where
   sealedReadInto x buf off := sealed.Sealed.read_into x buf off
   sealedTryRead := sealed.Sealed.try_read_sync_into
   sealedReadAt := sealed.Sealed.read_at
+  sealedReadUpTo x off len b := sealed.Sealed.read_up_to x off len b
   sealedReplay := sealed.Sealed.replay
   replaySeek := read.Replay.seek_to
   replayEnsure r n := read.Replay.ensure r n
@@ -379,21 +383,78 @@ theorem append_clause
   unfold psOf
   rw [hcr]
 
+/-- The end of the tip of a live writer fits `u64`: `tip_range` at the end of the bytes. -/
+theorem live_tip_end {Phase : Type} {s : Writer Blob Phase} {w : World} {nm : BlobName}
+    {A S : Bytes} (h : Live s w nm A S) : s.buffer.offset.toNat + un s.buffer.len < 2 ^ 64 := by
+  have hlt := h.size_lt
+  have hA : A.size.toUInt64.toNat = A.size := PagedRead.toNat_toUInt64 (by omega)
+  have hcp : cpOf s * psOf s ≤ A.size.toUInt64.toNat := by
+    rw [hA, live_cp_eq h]
+    exact Nat.div_mul_le_self _ _
+  exact (h.tip_range #[] A.size.toUInt64 hcp (by rw [hA]; simp)).2.1
+
+/-- A call of a live writer that changes no cell that existed, from every oracle, keeps `S`
+recoverable at each visited world whose disk is well formed, as `M.crashSafe_of_wp` asks. -/
+theorem live_always_of_stays {Phase α : Type} {s : Writer Blob Phase} {w : World}
+    {nm : BlobName} {A S : Bytes} {m : M α} (h : Live s w nm A S)
+    (hm : ∀ τ, wp m { ok := fun _ w' => Buf.Stays [] (w.withTape τ) w' } (w.withTape τ)) :
+    M.Always m
+      (fun v => v.disk.WellFormed → CrashSafe (Recoverable s.blob.val.id nm (psOf s) S) v) w :=
+  fun _ ⟨_, hv⟩ hwfv => M.crashSafe_of_wp
+    (Q := { ok := fun _ w' => CrashSafe (Recoverable s.blob.val.id nm (psOf s) S) w' })
+    (fun τ => wp_mono (hm τ)
+      (fun _ _ hr => PagedInv.crashSafe_of_stays (h.withTape τ).safeAt.2 hr) id
+      (fun _ h => h) id)
+    (fun _ _ h => h) (fun _ h => h.elim) id id hv hwfv
+
+/-- `Writer::read_into` of an empty buffer, at any offset ("An empty `buf` succeeds at any
+offset"): Ok and the empty buffer, the world as before, so the writer stays live.
+Premise: `Live s w nm A S`. Outcomes: ok as above. Err, panic, crash, divergence: never. -/
+theorem live_read_none {Phase : Type} {s : Writer Blob Phase} {w : World} {nm : BlobName}
+    {A S : Bytes} (h : Live s w nm A S) (offset : U64) :
+    wp (Writer.read_into.closure_0 s #[] offset)
+      { ok := fun r w' => Buf.Stays [] w w' ∧ Live s w' nm A S ∧ r = (.Ok (), #[]) } w :=
+  wp_mono (PagedView.Laws.writer_read_into_none s (live_tip_end h) offset)
+    (fun _ _ ⟨hw, hr⟩ => by subst hw; exact ⟨Buf.stays_refl [] _, h, hr⟩) id (fun _ h => h) id
+
+/-- `Writer::try_read_sync_into` of an empty buffer, at any offset: true and the empty buffer,
+the world as before, so the writer stays live.
+Premise: `Live s w nm A S`. Outcomes: ok as above. Panic, crash, divergence: never. -/
+theorem live_try_read_none {Phase : Type} {s : Writer Blob Phase} {w : World} {nm : BlobName}
+    {A S : Bytes} (h : Live s w nm A S) (offset : U64) :
+    wp (Writer.try_read_sync_into s #[] offset)
+      { ok := fun r w' => Buf.Stays [] w w' ∧ Live s w' nm A S ∧ r = (true, #[]) } w := by
+  rw [PagedView.Laws.writer_try_read_none s (live_tip_end h) offset, wp_pure]
+  exact ⟨Buf.stays_refl [] w, h, rfl⟩
+
 /-- `Writer::size` returns the number of bytes. -/
 theorem size_clause (a : View) (s : Writer Blob Append) (w : World) (h : RealRep a s w) :
     ∃ v, realOps.size s = pure v ∧ v.toNat = a.bytes.size :=
   PagedClient.live_size h.1
 
-/-- `Writer::read_into` of a range in the page that holds the end of the bytes. -/
+/-- `Writer::read_into` of a range in the page that holds the end of the bytes, or of an empty
+buffer at any offset. -/
 theorem read_clause (a : View) (s : Writer Blob Append) (w : World) (buf : Array U8) (off : U64)
-    (h : RealRep a s w) (hlo : a.bytes.size / a.ps * a.ps ≤ off.toNat)
-    (hhi : off.toNat + buf.size ≤ a.bytes.size) :
+    (h : RealRep a s w)
+    (hr : buf.size = 0 ∨ a.bytes.size / a.ps * a.ps ≤ off.toNat ∧
+      off.toNat + buf.size ≤ a.bytes.size) :
     wpv (fun v => v.disk.WellFormed → CrashSafe (Keeps validData a.name a.ps a.synced) v)
       (call (realOps.readInto s buf off))
       { ok := fun r w' => r = (.Ok (), a.bytes.extract off.toNat (off.toNat + buf.size)) ∧
           RealRep a s w' } w := by
   obtain ⟨hl, hps⟩ := h
   have hpos := live_ps_pos hl
+  by_cases hb : buf.size = 0
+  · obtain rfl : buf = #[] := Array.eq_empty_of_size_eq_zero hb
+    rw [Array.size_empty, Nat.add_zero, Array.extract_empty_of_stop_le_start (Nat.le_refl _)]
+    have ha := live_always_of_stays (nm := a.name) hl fun τ =>
+      wp_mono (live_read_none (hl.withTape τ) off) (fun _ _ hr => hr.1) id (fun _ h => h) id
+    rw [hps] at ha hpos
+    show wpv _ (Writer.read_into.closure_0 s #[] off) _ w
+    refine ⟨wp_mono (live_read_none hl off) (fun r w' ⟨_, hl', hr⟩ => ⟨hr, hl', hps⟩) id
+      (fun _ h => h) id, ?_⟩
+    exact ha.mono fun v hv hwf => keeps_of_recoverable hwf hpos (hv hwf)
+  obtain ⟨hlo, hhi⟩ := hr.resolve_left hb
   have hlo' : cpOf s * psOf s ≤ off.toNat := by
     rw [live_cp_eq hl, hps]
     exact hlo
@@ -404,16 +465,28 @@ theorem read_clause (a : View) (s : Writer Blob Append) (w : World) (buf : Array
   refine ⟨wp_mono hw (fun r w' ⟨_, hl', hr⟩ => ⟨hr, hl', hps⟩) id (fun _ h => h) id, ?_⟩
   exact ha.mono fun v hv hwf => keeps_of_recoverable hwf hpos (hv hwf)
 
-/-- `Writer::try_read_sync_into` of a range in the page that holds the end of the bytes. -/
+/-- `Writer::try_read_sync_into` of a range in the page that holds the end of the bytes, or of
+an empty buffer at any offset. -/
 theorem tryRead_clause (a : View) (s : Writer Blob Append) (w : World) (buf : Array U8)
-    (off : U64) (h : RealRep a s w) (hlo : a.bytes.size / a.ps * a.ps ≤ off.toNat)
-    (hhi : off.toNat + buf.size ≤ a.bytes.size) :
+    (off : U64) (h : RealRep a s w)
+    (hr : buf.size = 0 ∨ a.bytes.size / a.ps * a.ps ≤ off.toNat ∧
+      off.toNat + buf.size ≤ a.bytes.size) :
     wpv (fun v => v.disk.WellFormed → CrashSafe (Keeps validData a.name a.ps a.synced) v)
       (realOps.tryRead s buf off)
       { ok := fun r w' => r = (true, a.bytes.extract off.toNat (off.toNat + buf.size)) ∧
           RealRep a s w' ∧ w'.disk = w.disk ∧ w'.pending = w.pending } w := by
   obtain ⟨hl, hps⟩ := h
   have hpos := live_ps_pos hl
+  by_cases hb : buf.size = 0
+  · obtain rfl : buf = #[] := Array.eq_empty_of_size_eq_zero hb
+    rw [Array.size_empty, Nat.add_zero, Array.extract_empty_of_stop_le_start (Nat.le_refl _)]
+    have ha := live_always_of_stays (nm := a.name) hl fun τ =>
+      wp_mono (live_try_read_none (hl.withTape τ) off) (fun _ _ hr => hr.1) id (fun _ h => h) id
+    rw [hps] at ha hpos
+    refine ⟨wp_mono (live_try_read_none hl off)
+      (fun r w' ⟨hst, hl', hr⟩ => ⟨hr, ⟨hl', hps⟩, hst.1, hst.2.1⟩) id (fun _ h => h) id, ?_⟩
+    exact ha.mono fun v hv hwf => keeps_of_recoverable hwf hpos (hv hwf)
+  obtain ⟨hlo, hhi⟩ := hr.resolve_left hb
   have hlo' : cpOf s * psOf s ≤ off.toNat := by
     rw [live_cp_eq hl, hps]
     exact hlo
@@ -475,10 +548,32 @@ theorem live_read_at_always {Phase : Type} {s : Writer Blob Phase} {w : World} {
       (fun _ h => h) id)
     (fun _ _ h => h) (fun _ h => h.elim) id id hv hwfv
 
-/-- `Writer::read_at` of at least one byte in the page that holds the end of the bytes. -/
+/--
+`Writer::read_at` of no byte, at any offset ("A zero-length read succeeds at any offset"): Ok
+with a buffer list, valid on its own, that holds no byte (`Buf.Holds`). The call changes no
+cell that existed (`Stays []`), so the writer stays live.
+
+Premises: `Live s w nm A S`, `len = 0`. Outcomes: ok as above. Err, panic, crash, divergence:
+never.
+-/
+theorem live_read_at_none {Phase : Type} {s : Writer Blob Phase} {w : World} {nm : BlobName}
+    {A S : Bytes} (h : Live s w nm A S) (offset : U64) (len : Usize)
+    (h0 : len.val.toNat = 0) :
+    wp (Writer.read_at.closure_0 s offset len)
+      { ok := fun r w' => Buf.Stays [] w w' ∧ Live s w' nm A S ∧ ∃ bs, r = .Ok bs ∧
+          Buf.Bufs w' [.bufs bs] ∧ Buf.Holds bs #[] w' } w := by
+  obtain ⟨g, hi, -, -, -, -⟩ := h.inv
+  refine wp_mono (PagedView.Laws.writer_read_at_none s hi.shape.tip (live_tip_end h) offset len
+    h0) ?_ id (fun _ h => h) id
+  rintro r w' ⟨bs, rfl, hb', hh', hst⟩
+  exact ⟨hst, h.of_stays hst, bs, rfl, hb', hh'⟩
+
+/-- `Writer::read_at` of a range in the page that holds the end of the bytes, or of no byte at
+any offset. -/
 theorem readAt_clause (a : View) (s : Writer Blob Append) (w : World) (off : U64) (len : Usize)
-    (h : RealRep a s w) (hl : 0 < len.val.toNat) (hlo : a.bytes.size / a.ps * a.ps ≤ off.toNat)
-    (hhi : off.toNat + len.val.toNat ≤ a.bytes.size) :
+    (h : RealRep a s w)
+    (hr : len.val.toNat = 0 ∨ a.bytes.size / a.ps * a.ps ≤ off.toNat ∧
+      off.toNat + len.val.toNat ≤ a.bytes.size) :
     wpv (fun v => v.disk.WellFormed → CrashSafe (Keeps validData a.name a.ps a.synced) v)
       (call (realOps.readAt s off len))
       { ok := fun r w' => (∃ bs, r = .Ok bs ∧
@@ -486,16 +581,159 @@ theorem readAt_clause (a : View) (s : Writer Blob Append) (w : World) (off : U64
           RealRep a s w' } w := by
   obtain ⟨hl', hps⟩ := h
   have hpos := live_ps_pos hl'
+  by_cases hl : len.val.toNat = 0
+  · rw [hl, Nat.add_zero, Array.extract_empty_of_stop_le_start (Nat.le_refl _)]
+    have hw := live_read_at_none hl' off len hl
+    have ha := live_always_of_stays (nm := a.name) hl' fun τ =>
+      wp_mono (live_read_at_none (hl'.withTape τ) off len hl) (fun _ _ hr => hr.1) id
+        (fun _ h => h) id
+    rw [hps] at ha hpos
+    show wpv _ (Writer.read_at.closure_0 s off len) _ w
+    refine ⟨wp_mono hw (fun r w' ⟨_, hl'', bs, hr, _, hh⟩ => ⟨⟨bs, hr, hh⟩, hl'', hps⟩) id
+      (fun _ h => h) id, ?_⟩
+    exact ha.mono fun v hv hwf => keeps_of_recoverable hwf hpos (hv hwf)
+  obtain ⟨hlo, hhi⟩ := hr.resolve_left hl
   have hlo' : cpOf s * psOf s ≤ off.toNat := by
     rw [live_cp_eq hl', hps]
     exact hlo
-  have hw := live_read_at hl' off len hl hlo' hhi
-  have ha := live_read_at_always (nm := a.name) hl' off len hl hlo' hhi
+  have hw := live_read_at hl' off len (by omega) hlo' hhi
+  have ha := live_read_at_always (nm := a.name) hl' off len (by omega) hlo' hhi
   rw [hps] at ha hpos
   show wpv _ (Writer.read_at.closure_0 s off len) _ w
   refine ⟨wp_mono hw (fun r w' ⟨_, hl'', bs, hr, _, _, hh⟩ => ⟨⟨bs, hr, hh⟩, hl'', hps⟩) id
     (fun _ h => h) id, ?_⟩
   exact ha.mono fun v hv hwf => keeps_of_recoverable hwf hpos (hv hwf)
+
+/-! ## `Writer::read_up_to` -/
+
+/--
+`Writer::read_up_to` into a new buffer (`IoBufMut::with_capacity n`) with room for the bytes
+available, of no byte at any offset, or from an offset at or above `current_page`: what `UpTo`
+says of `A`. The call changes no cell that existed (`Stays []`): it writes only into the
+buffer it made, so the writer stays live.
+
+Premises: `Live s w nm A S`, no byte asked or the offset at or above `current_page`, the bytes
+available `min (A.size - off) len` at most `n`, and `n < 2 ^ 63`.
+Outcomes: ok as above. Panic, crash, divergence: never.
+-/
+theorem live_read_up_to_new {Phase : Type} {s : Writer Blob Phase} {w : World} {nm : BlobName}
+    {A S : Bytes} (h : Live s w nm A S) (off : U64) (len n : Usize)
+    (hr : len.val.toNat = 0 ∨ cpOf s * psOf s ≤ off.toNat)
+    (hcap : min (A.size - off.toNat) len.val.toNat ≤ n.val.toNat) (hn : n.val.toNat < 2 ^ 63) :
+    wp (commonware_runtime.iobuf.buf.IoBufMut.with_capacity n >>= fun b =>
+        Writer.read_up_to.closure_0 s off len b)
+      { ok := fun r w' => Buf.Stays [] w w' ∧ Live s w' nm A S ∧ UpTo A off len r w' } w := by
+  have hsum := h.tip_sum
+  have hsz := live_tip_end h
+  rw [wp_bind]
+  refine wp_mono (Buf.wp_and (Buf.wp_and (Buf.with_capacity n (Buf.bufs_nil w))
+    (Buf.with_capacity_stays n w)) (Buf.with_capacity_fresh n w)) ?_
+    (fun h' => absurd hn h'.1.1) (fun _ h' => h'.1.1) (fun h' => h'.1.1)
+  rintro b w1 ⟨⟨⟨hb1, -, hc1, -, -, -⟩, hs1⟩, hf1⟩
+  have hs1' : Buf.Stays [] w w1 := Buf.stays_foot_nil.mp hs1
+  have hfr1 : ∀ c ∈ Buf.foot w1 [.mut b], w.cells.length ≤ c := fun c hc =>
+    (hf1 c hc).resolve_left (by rw [Buf.foot_nil]; exact List.not_mem_nil)
+  have h1 := h.of_stays hs1'
+  obtain ⟨g1, hi1, -, -, -, -⟩ := h1.inv
+  -- The range is empty, at or past the end, or starts in the tip at or past its prefix.
+  have hr' : un len = 0 ∨ s.buffer.offset.toNat + un s.buffer.len ≤ off.toNat ∨
+      s.buffer.offset.toNat ≤ off.toNat ∧
+        (PagedTip.Laws.prefixBytes w1 s.buffer).size ≤ off.toNat - s.buffer.offset.toNat := by
+    rcases hr with h0 | hlo
+    · exact Or.inl h0
+    by_cases hp : A.size ≤ off.toNat
+    · exact Or.inr (Or.inl (by rw [hsum]; exact hp))
+    obtain ⟨-, -, h3, -, h5, -⟩ := h1.tip_range #[] off hlo (by simp; omega)
+    exact Or.inr (Or.inr ⟨h3, h5⟩)
+  simp only [Post.bind_ok]
+  refine wp_mono (PagedView.Laws.writer_read_up_to_buffered s hi1.shape.tip hsz off len b b rfl
+    hb1 (by rw [hsum, hc1]; exact hcap) hr') ?_ id (fun _ h => h) id
+  rintro r w2 ⟨hst, hok, herr⟩
+  have hs12 : Buf.Stays [] w w2 := PagedView.Laws.stays_fresh_trans hs1' hst hfr1
+  rw [hsum] at hok herr
+  refine ⟨hs12, h.of_stays hs12, fun hk => ?_, fun hl hp => herr hl hp⟩
+  obtain ⟨b', rfl, hb', hview⟩ := hok hk
+  have hk64 : (PagedTip.uz (min (A.size - off.toNat) len.val.toNat)).val.toNat =
+      min (A.size - off.toNat) len.val.toNat := PagedTip.un_uz _ (by
+    have := PagedTip.un_lt len
+    unfold un at this
+    omega)
+  refine ⟨b', _, rfl, hk64, ?_⟩
+  rw [hk64]
+  -- The tip holds the bytes of `A` in the range read.
+  have hbytes : PagedView.Laws.bufferedRange w1 s.buffer off
+      (min (A.size - off.toNat) len.val.toNat) =
+      A.extract off.toNat (off.toNat + min (A.size - off.toNat) len.val.toNat) := by
+    by_cases h0 : len.val.toNat = 0
+    · rw [h0, Nat.min_zero, Nat.add_zero, Array.extract_empty_of_stop_le_start (Nat.le_refl _)]
+      unfold PagedView.Laws.bufferedRange
+      rw [Nat.add_zero, Array.extract_empty_of_stop_le_start (Nat.le_refl _)]
+    · have hlo := hr.resolve_left h0
+      have hin : off.toNat < A.size := hk.resolve_left h0
+      have hX := (h1.tip_range (Array.replicate (min (A.size - off.toNat) len.val.toNat) 0) off
+        hlo (by rw [Array.size_replicate]; omega)).2.2.2.2.2
+      rw [Array.size_replicate] at hX
+      exact hX
+  exact Interface.Buf.holdsMut_of hb' (hbytes ▸ hview)
+
+/--
+`Writer::read_up_to` into a new buffer with less capacity than the bytes available, at any
+offset: a panic. `IoBufMut::with_capacity n` panics when `n` exceeds `isize::MAX`, and
+`read_up_to` otherwise, at the index of the spare capacity.
+
+Premises: `Live s w nm A S`, `n < min (A.size - off) len`.
+Outcomes: panic, nothing else. No crash or divergence.
+-/
+theorem live_read_up_to_small {Phase : Type} {s : Writer Blob Phase} {w : World}
+    {nm : BlobName} {A S : Bytes} (h : Live s w nm A S) (off : U64) (len n : Usize)
+    (hsmall : n.val.toNat < min (A.size - off.toNat) len.val.toNat) :
+    wp (commonware_runtime.iobuf.buf.IoBufMut.with_capacity n >>= fun b =>
+        Writer.read_up_to.closure_0 s off len b)
+      { ok := fun _ _ => False, panic := True } w := by
+  have hsum := h.tip_sum
+  have hsz := live_tip_end h
+  rw [wp_bind]
+  refine wp_mono (Buf.with_capacity n (Buf.bufs_nil w)) ?_ (fun _ => trivial)
+    (fun _ h' => h'.elim) (fun h' => h'.elim)
+  rintro b w1 ⟨hb1, -, hc1, -, -, -⟩
+  simp only [Post.bind_ok]
+  exact PagedView.Laws.writer_read_up_to_small s hsz off len b b rfl hb1
+    (by rw [hsum, hc1]; exact hsmall)
+
+/-- `Writer::read_up_to` into a new buffer with room for the bytes available, of no byte at
+any offset, or from an offset in or past the page that holds the end of the bytes. -/
+theorem readUpTo_clause (a : View) (s : Writer Blob Append) (w : World) (off : U64)
+    (len n : Usize) (h : RealRep a s w)
+    (hr : len.val.toNat = 0 ∨ a.bytes.size / a.ps * a.ps ≤ off.toNat)
+    (hcap : min (a.bytes.size - off.toNat) len.val.toNat ≤ n.val.toNat)
+    (hn : n.val.toNat < 2 ^ 63) :
+    wpv (fun v => v.disk.WellFormed → CrashSafe (Keeps validData a.name a.ps a.synced) v)
+      (Spec.readUpToNew realOps s off len n)
+      { ok := fun r w' => UpTo a.bytes off len r w' ∧ RealRep a s w' } w := by
+  obtain ⟨hl, hps⟩ := h
+  have hpos := live_ps_pos hl
+  have hr' : len.val.toNat = 0 ∨ cpOf s * psOf s ≤ off.toNat := by
+    rcases hr with h0 | hlo
+    · exact Or.inl h0
+    · right
+      rw [live_cp_eq hl, hps]
+      exact hlo
+  have ha := live_always_of_stays (nm := a.name) hl fun τ =>
+    wp_mono (live_read_up_to_new (hl.withTape τ) off len n hr' hcap hn) (fun _ _ hr => hr.1) id
+      (fun _ h => h) id
+  rw [hps] at ha hpos
+  show wpv _ (commonware_runtime.iobuf.buf.IoBufMut.with_capacity n >>= fun b =>
+    Writer.read_up_to.closure_0 s off len b) _ w
+  refine ⟨wp_mono (live_read_up_to_new hl off len n hr' hcap hn)
+    (fun r w' ⟨_, hl', hu⟩ => ⟨hu, hl', hps⟩) id (fun _ h => h) id, ?_⟩
+  exact ha.mono fun v hv hwf => keeps_of_recoverable hwf hpos (hv hwf)
+
+/-- `Writer::read_up_to` into a new buffer with less room than the bytes available. -/
+theorem readUpToSmall_clause (a : View) (s : Writer Blob Append) (w : World) (off : U64)
+    (len n : Usize) (h : RealRep a s w)
+    (hsmall : n.val.toNat < min (a.bytes.size - off.toNat) len.val.toNat) :
+    wp (Spec.readUpToNew realOps s off len n) { ok := fun _ _ => False, panic := True } w :=
+  live_read_up_to_small h.1 off len n hsmall
 
 /-- `Writer::wait_for_sync`. -/
 theorem waitForSync_clause
@@ -1134,7 +1372,7 @@ theorem script_showsAtMost
     | read buf off =>
       obtain ⟨hlo, hhi, hp'⟩ := hp
       have hA := read_showsAtMost buf off h hlo hhi hs
-      have hW := (read_clause a s w buf off h hlo hhi).1
+      have hW := (read_clause a s w buf off h (Or.inr ⟨hlo, hhi⟩)).1
       simp only [Spec.runScript]
       refine M.always_bind.mpr ⟨hA, fun r w' hres => ?_⟩
       obtain ⟨-, hr⟩ := wp_ok_of_result hW hres
@@ -1142,7 +1380,7 @@ theorem script_showsAtMost
     | tryRead buf off =>
       obtain ⟨hlo, hhi, hp'⟩ := hp
       have hA := tryRead_showsAtMost buf off h hlo hhi hs
-      have hW := (tryRead_clause a s w buf off h hlo hhi).1
+      have hW := (tryRead_clause a s w buf off h (Or.inr ⟨hlo, hhi⟩)).1
       simp only [Spec.runScript]
       refine M.always_bind.mpr ⟨hA, fun r w' hres => ?_⟩
       obtain ⟨-, hr, -, -⟩ := wp_ok_of_result hW hres
@@ -1150,7 +1388,7 @@ theorem script_showsAtMost
     | readAt off len =>
       obtain ⟨hl0, hlo, hhi, hp'⟩ := hp
       have hA := readAt_showsAtMost off len h hl0 hlo hhi hs
-      have hW := (readAt_clause a s w off len h hl0 hlo hhi).1
+      have hW := (readAt_clause a s w off len h (Or.inr ⟨hlo, hhi⟩)).1
       simp only [Spec.runScript]
       refine M.always_bind.mpr ⟨hA, fun r w' hres => ?_⟩
       obtain ⟨-, hr⟩ := wp_ok_of_result hW hres
@@ -1414,6 +1652,32 @@ theorem ex_result : ∃ s w', (Spec.openThenScript realOps ⟨0⟩ 0 0 (exCache 
 
 /-- The empty blob recovers no byte. -/
 theorem ex_load : PagedSession.validData 8 #[] = #[] := by
+  decide +kernel
+
+/-- A run that the kernel found to return Ok within the fuel gives its result. -/
+theorem result_of_okOf {m : M (RRes (Writer Blob Append))} {w : World}
+    (h : okOf (m.run 100 w) = true) : ∃ s w', m.result w = .ok (.Ok s) w' := by
+  revert h
+  cases hr : m.run 100 w with
+  | ok r w' =>
+    cases r with
+    | Ok s =>
+      intro _
+      exact ⟨s, w', by rw [M.result_eq_run _ _ 100 (by rw [hr]; exact fun h => nomatch h), hr]⟩
+    | Err e => intro h; exact absurd h (by simp [okOf])
+  | panic => intro h; exact absurd h (by simp [okOf])
+  | ub => intro h; exact absurd h (by simp [okOf])
+  | crash w' => intro h; exact absurd h (by simp [okOf])
+  | div => intro h; exact absurd h (by simp [okOf])
+
+/-- A script whose bytes a sync that `start_sync` started and `wait_for_sync` awaited makes
+durable. -/
+def pipeScript : List Call := [.append #[1, 2, 3], .startSync, .waitForSync]
+
+/-- The recovery calls and `pipeScript` on the example blob, run by the kernel: Ok. -/
+theorem exPipe_run_ok :
+    okOf ((Spec.openThenScript realOps ⟨0⟩ 0 0 (exCache ⟨0⟩) exBuf exOpts pipeScript).run 100
+      exW1) = true := by
   decide +kernel
 
 end oneRun

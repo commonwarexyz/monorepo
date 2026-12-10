@@ -491,7 +491,8 @@ theorem loads_of_reopenOf {c0 c1 : Bytes} (h : reopenOf c0 c1 ≠ .corrupt) :
 /--
 File `f` of disk `d` is the blob of copy `i` with bytes `b`: open, linked under its name, the
 only file a crash can link under that name, and showing `b`. Its log holds only writes with the
-SYNC option, so every crash state shows the same bytes.
+SYNC option, so every crash state shows the same bytes. The last of them writes all of `b` at
+offset 0, so a later write over the blob that a crash drops leaves no older write in view.
 -/
 structure HoldsCopy (d : Disk) (part : String) (i : Nat) (wr : Wrap) (b : Bytes) (f : File) :
     Prop where
@@ -504,6 +505,7 @@ structure HoldsCopy (d : Disk) (part : String) (i : Nat) (wr : Wrap) (b : Bytes)
     g.name ≠ some ⟨part, nameOf i⟩ ∧ g.link ≠ .unsettled ⟨part, nameOf i⟩
   bytes : f.visible = b
   pinned : ∀ m ∈ f.log, m.pinned = true
+  last : f.log = [] ∨ ∃ pre, f.log = pre ++ [.write 0 b true]
 
 /--
 The handle is usable in this world and no started sync is unobserved: the world is idle, the

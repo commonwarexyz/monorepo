@@ -230,7 +230,7 @@ theorem inner_put_eq (s : Store) (k : U64) (v : V64) {cb : Copies} (hv : ValidAt
     exact insert_returns k v hv.sorted
   unfold commonware_storage.metadata.storage.Inner.put putS
   simp only [alloc.collections.btree.map.BTreeMap.insert_eq, core.option.Option.is_some,
-    hclone, bind_pure_comp, pure_bind, hr]
+    hclone, M.unwinding_pure, bind_pure_comp, pure_bind, hr]
   obtain ⟨b0, b1, hb⟩ := blobs_two s._0 hv
   have hs0 : Usize.sub 1 (⟨0⟩ : Usize) = pure ⟨1⟩ := rfl
   have hs1 : Usize.sub 1 (⟨1⟩ : Usize) = pure ⟨0⟩ := rfl

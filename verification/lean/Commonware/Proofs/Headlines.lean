@@ -128,12 +128,16 @@ entry in the same change.
     Recovery::open, recoverable_prefix_len from 0, Recovery::truncate to its result, \
     From<Recovery>, append and try_append of data that completes no page (try_append then \
     answers Some), size, needs_sync, \
-    read_into, try_read_sync_into and read_at of a byte or more inside the page that holds the \
-    end, sync (needs_sync then answers no), start_sync (an opaque `Started`: the started sync \
+    read_into, try_read_sync_into and read_at inside the page that holds the end or of no \
+    byte at any offset, read_up_to into a new buffer from an offset in or past that page \
+    or of no byte (Ok with the bytes available and their count, an error when a byte is \
+    asked and none is left, a panic when the buffer has less room), sync (needs_sync then answers no), start_sync (an opaque `Started`: the started sync \
     covers every byte), wait_for_sync (after start_sync: every byte durable), try_snapshot, \
     snapshot, and of the Sealed handle \
     they return (an opaque `SRep` of the captured bytes): size, and read_into, \
-    try_read_sync_into and read_at inside its last page, with no I/O, and seal (a sealed \
+    try_read_sync_into, read_at and read_up_to inside its last page or of no byte at any \
+    offset, with no \
+    I/O, and seal (a sealed \
     handle of the bytes, every crash state keeps the synced bytes). On a blob as \
     Storage::open returns it: Writer::read_range of a range inside the bytes recovery keeps \
     (exactly those bytes) or ending past them (an error), and Writer::read_tail of at most \
@@ -142,18 +146,21 @@ entry in the same change.
     later appends preserve its view: an append that completes no page keeps a sealed \
     handle held apart from the writer (`Both`) standing for its bytes. The bytes of a \
     buffer list read_at returns are stated through its public functions: what \
-    IoBufs::coalesce and AsRef<[u8]> return (`Buf.Holds`). Not covered: the flush of full \
-    pages, reads below that page, Writer::new, the bounded scan, try_append_value, \
-    append_owned, read_at of no byte, the other reads, read_range and read_tail of a blob \
-    with pages past those recovery keeps, replay, the \
-    other methods of Sealed, Replay, what awaiting the handle of start_sync or seal makes \
-    durable, and that sync, start_sync and wait_for_sync keep a sealed handle. On a healthy \
+    IoBufs::coalesce and AsRef<[u8]> return (`Buf.Holds`). Sealed::replay of the handle (a \
+    replay of its bytes at position 0 when its pages fit u64) and the methods of Replay \
+    (seek_to, ensure, blob_size, is_exhausted, remaining, chunk, advance). Not covered: the \
+    flush of full pages, reads below that page, Writer::new, the bounded scan, \
+    try_append_value, append_owned, the other reads, read_range and read_tail \
+    of a blob with pages past those recovery keeps, Writer::replay, Replay::seek_to_range, \
+    an ensure that returns Ok on a healthy run, a nonempty chunk whenever a byte is buffered, \
+    and that sync, start_sync and wait_for_sync keep a sealed handle. On a healthy \
     run (no storage request fails, the process is not killed): Recovery::open from a fresh \
     handle returns Ok, and so do recoverable_prefix_len on what it left and \
     Recovery::truncate to its result, so the recovery calls return a writer. From a writer \
     with no failed sync \
     (`Unfailed`, which recovery returns): every call of a script returns Ok with its effect, \
-    seal returns Ok, and try_snapshot and snapshot return. A writer whose started sync failed \
+    seal returns Ok, start_sync or seal and the await of the handle it returns return Ok, \
+    and try_snapshot and snapshot return. A writer whose started sync failed \
     on an unhealthy run reports that error from the next wait_for_sync or sync, as \
     start_sync's doc says. Wrong writers that do less than the docs say, or fail on a healthy \
     run, have no instance (PagedMutants), nor does an open, a scan or a truncate that \
@@ -162,13 +169,15 @@ entry in the same change.
     (PagedWitnessShrink), nor readers that return other bytes, an error on a healthy run, Ok \
     past the bytes, or leave a request in flight, or die or never return on a healthy run \
     (PagedReadWitness, PagedReadLoneWitness, PagedReadInflight, PagedReadTailWitness, \
-    PagedReadTailAbort). The cache is a premise \
+    PagedReadTailAbort). Readers that fail a read of no byte past the end break their clauses \
+    (readFailsPast and its siblings, PagedMutants). The cache is a premise \
     (`CacheOk`), which the cache CacheRef::new returns meets (`newCache_spec`), with no \
     I/O and the page size it was given; wrong constructors have no instance \
-    (PagedNewCacheWitness). No clause states what awaiting the handle that start_sync or \
-    seal returns does: a handle whose await panics meets the clauses. At the generated \
-    writer startAwait_real states the await of the handle of start_sync. Nothing states the \
-    handle of seal"
+    (PagedNewCacheWitness). start_sync or seal, then an await of the completion handle it \
+    returns: Ok makes every byte durable, an error or a crash keeps the synced bytes, never a \
+    panic. Handles that panic when awaited have no instance (startSyncSpent_no_spec, \
+    sealSpent_no_spec), nor handles that fail on a healthy run (startSyncErrH_no_spec, \
+    sealErrH_no_spec). The await of a handle after later calls is not stated"
     Commonware.Proofs.Interface.Paged.Real.realSpec
     witness Commonware.Proofs.Interface.Paged.Real.recover_runs
   "paged interface. Some instance of the interface at the generated functions is witnessed \
@@ -203,21 +212,15 @@ entry in the same change.
     and a script q1 ++ q2 of writer calls. Once the recovery calls and q1 returned Ok, a crash \
     anywhere in q2 (in every world it passes through, the world of a failed call among them), \
     then a new run on the crash state, recovers bytes that start with the bytes synced at the \
-    end of q1: every sync that returned Ok is kept through every later call, including one \
+    end of q1, counting a start_sync that wait_for_sync then awaited with only reads between \
+    (View.finalS): every sync that returned Ok is kept through every later call, including one \
     that fails. A lower bound with no premise on the checksum. The premises hold at a run whose \
-    synced bytes are [1, 2, 3]. A wait_for_sync that loses them and fails has no instance \
-    (waitForSyncForget_no_spec)"
+    synced bytes are [1, 2, 3], made durable by sync or by start_sync and wait_for_sync \
+    (pipelined_reboot_premises_real). A wait_for_sync that loses them and fails has no \
+    instance (waitForSyncForget_no_spec), nor one that returns before the started sync \
+    completes (waitNoWait_no_spec)"
     Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
     witness Commonware.Proofs.Interface.Paged.Real.prefix_reboot_premises_real
-  "paged interface, the completion handle of start_sync. Some instance of the interface at the \
-    generated functions is witnessed, and under it, from a writer that stands for a view: \
-    start_sync, then an await of the handle it returns. Ok of the await: every crash state \
-    recovers bytes that start with every byte of the view. An error or a crash: they start with \
-    the synced bytes. Never a panic or divergence. Not a clause of the interface: an instance \
-    whose handles panic when awaited meets every clause (startSyncSpent_breaks). The handle \
-    of seal is not stated"
-    Commonware.Proofs.Interface.Paged.Real.startAwait_real
-    witness Commonware.Proofs.Interface.Paged.Real.recover_runs
   "paged interface. Some instance of the interface at the generated functions is witnessed: \
     each of its relations holds of a value the generated code returns. Runs computed by the \
     kernel on a disk with one empty blob and an oracle that injects no failure: the recovery \
@@ -237,6 +240,14 @@ entry in the same change.
     other handles of the blob), crashes in seal, at the clone in sealed_handle, in a run the \
     kernel computed. It is not a writer with no failed sync: from one, seal returns Ok"
     Commonware.Proofs.Interface.Paged.Real.seal_aborts finding
+  "paged interface, recovered bytes that no call appended. Under the witnessed instance, from \
+    an empty blob: the recovery calls, an append of seven bytes and start_sync return Ok, and a \
+    crash state of the world they return in recovers seven zero bytes. The crash kept, as the \
+    Blob contract allows for a write no sync covers, the CRC record of the page write and none \
+    of the bytes it covers, and the CRC-32C of the appended bytes is that of seven zero bytes. \
+    An upper bound on the recovered bytes needs the premise that no crash state holds a page \
+    whose CRC slot verifies over bytes the write did not put there. Run computed by the kernel"
+    Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence finding
   "paged interface, the buffer types its reads return. The statement is the type `Buf.Spec`: \
     the buffers a caller holds stand for byte strings through an opaque `Own`, and each shows \
     its bytes through its public functions (AsRef<[u8]>, and IoBufs::coalesce for a list). \
@@ -300,8 +311,9 @@ entry in the same change.
     every disk an open of it leaves when a crash stops its reset of a copy) reopens to the \
     synced entries or to the entries of the commit, or holds a copy that passes the check of \
     a reopen and is a prefix of a copy that the crash state holds torn in that world (PinV): \
-    a write the crash tore, or what a reset left of it, whose bytes pass the check by \
-    coincidence. No field reads the instance's `Torn` or `TornCut`. Proved for \
+    a write the crash tore, or what a reset left of it, that passes the check. TornAt counts \
+    some whole outcomes as torn, so such a copy may need no coincidence \
+    (Proofs/JournalTornScope.lean). No field reads the instance's `Torn` or `TornCut`. Proved for \
     `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page). Not \
     covered: the worlds after start_sync returns while its commit is in flight"
     Commonware.Proofs.Interface.Metadata.Real.realPinned
@@ -318,7 +330,8 @@ entry in the same change.
     model, the same for every instance (PinV): a crash state, or a disk an open of it leaves, \
     that reopens to neither the synced entries nor the entries of a point of the script \
     holds a copy that passes the check and is a prefix of a copy that the crash state holds \
-    torn in that world. Without that bound the formula also held with every disk that \
+    torn in that world. That bound also admits crash states that need no coincidence \
+    (Proofs/JournalTornScope.lean). Without that bound the formula also held with every disk that \
     passes the check, and every disk for a cut, as the exceptions \
     (script_then_open_real_lax), a world the bound refuses (lax_pin_refused). A point of the \
     script can be its start: after a sync that returned Ok this statement alone does not \
@@ -333,8 +346,9 @@ entry in the same change.
     world the next call passes through every cut of every crash state reopens to the synced \
     entries or the entries of that view or of the next call, or holds a copy that passes the \
     check and is a prefix of a copy the crash state holds torn in that world (PinV). So no \
-    crash rolls back past a sync that returned Ok, but for a checksum coincidence (out of \
-    scope by the owner's rule). Proved for an instance of `Pinned` at \
+    crash rolls back past a sync that returned Ok, but for such a copy: a checksum \
+    coincidence, or a crash state that needs none (Proofs/JournalTornScope.lean). Proved for \
+    an instance of `Pinned` at \
     `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page). Covered: get, \
     put, remove, sync, clear, get_mut, put_sync, keys, retain"
     Commonware.Proofs.Interface.Metadata.Real.prefix_then_open_real
@@ -453,14 +467,15 @@ entry in the same change.
     its public functions (`realFresh`). A script of sync, commit, size and pruning_boundary \
     from a handle that meets its `Rep`, with a crash at any point: Ok gives a handle of the \
     view at the end of the script, no panic, no divergence. The crash states meet `Keeps` of \
-    the instance, which `Fresh` does not pin, or meet its exception `Torn`, which `Fresh` \
-    bounds by the bytes alone (`TornOf`, `torn_crc`: a checkpoint copy ends in the CRC-32C of \
-    the bytes before it, or a page holds a CRC slot that verifies, as a copy a commit wrote \
-    whole does). An instance may take `Keeps` true of every disk and `Torn` false, so this \
-    says nothing of the bytes a crash leaves: a journal whose sync and commit write nothing \
-    meets it (`JournalTornScope.noop_fresh`). `Spec.torn_pin` pins `Torn` to a unit torn at \
-    the world of the crash (no instance yet). Not proved: `init_spec` (what a reopen of a crash \
-    state returns)"
+    the instance, which `Fresh` does not pin, or meet its exception `Torn`, which `Live` \
+    pins to a unit torn at the world of the crash (`TornOf`, `torn_pin`: a checkpoint copy \
+    that ends in the CRC-32C of the bytes before it, or a CRC slot of a page of the blob of a \
+    section of the view that verifies, with bytes that no crash of that world leaves when \
+    each pending write and resize lands entirely or not at all). An instance may take \
+    `Keeps` true of every disk and \
+    `Torn` false, so this says nothing of the bytes a crash leaves: a journal whose sync and \
+    commit write nothing meets it (`JournalTornScope.noop_fresh`). Not proved: `init_spec` \
+    (what a reopen of a crash state returns)"
     Commonware.Proofs.Interface.Journal.Real.live_script_real
     witness Commonware.Proofs.Interface.Journal.Real.init_runs_real
   "fixed journal interface. The statement is the type `Appends`: `Live` and the clause of append. \
@@ -470,8 +485,9 @@ entry in the same change.
     and every crash state is in the scope of a reopen: no blob in `{p}`, at most the tail blob \
     in `{p}-blobs`, a watermark in the store, room for a page and for four commits (`RealRepS`). \
     `Keeps` also bounds the items from above: a crash state backs no position at or above the \
-    size, but for a torn tail page whose CRC slot verifies by coincidence, and it is in the \
-    scope of the recovery theorems (`KeepsS`, `ScopeJ`, `RealTornU`). \
+    size, but for a torn tail page whose CRC slot verifies by coincidence, torn at the world of \
+    the crash, and it is in the scope of the recovery theorems (`KeepsS`, `ScopeJ`, \
+    `RealTornS`). \
     Not covered: an append that fills a page or a blob (the slow path, the rollover to a new \
     blob), item types other than `u64`. Alone the type says nothing (`Appends.vacuous`), as for \
     `realLive`"
@@ -485,9 +501,8 @@ entry in the same change.
     246 bytes (init opens `{partition}-metadata`, nine bytes longer: with 247 bytes it returns \
     an error on every healthy run, init_letters246_refused), the write buffer fits once \
     rounded to whole pages (`NextRunR`, `CfgOk`), and a whole blob and two pages fit the file \
-    limit (`NextRunS`, `CfgFits`: not checked by init). `Torn` is bounded by disks whose bytes \
-    pass the check of a reopen (`torn_crc`), not pinned to a torn unit (`Spec.torn_pin`). Not \
-    pinned: `Keeps`, which only \
+    limit (`NextRunS`, `CfgFits`: not checked by init). `Torn` is pinned to a unit torn at \
+    the world of the crash (`torn_pin`). Not pinned: `Keeps`, which only \
     `init_spec` of `Spec` pins (no instance yet): a journal whose sync and commit write \
     nothing also meets `Fresh` (`JournalTornScope.noop_fresh`)"
     Commonware.Proofs.Interface.Journal.Real.realFresh
@@ -495,8 +510,8 @@ entry in the same change.
   "fixed journal interface. As `live_script_real`, and append on the fast path (`sp.Fits`, at \
     least every view of at most one item from position 0): append returns the positions size, \
     size + 1, ... The crash states meet `Keeps` of the instance, which `Fresh` does not pin, \
-    or meet its exception, bounded by the bytes alone (`TornOf`, `torn_crc`): as for \
-    `live_script_real`, this says nothing of the bytes a crash leaves"
+    or meet its exception, pinned to a unit torn at the world of the crash (`TornOf`, \
+    `torn_pin`): as for `live_script_real`, this says nothing of the bytes a crash leaves"
     Commonware.Proofs.Interface.Journal.Real.append_script_real
     witness Commonware.Proofs.Interface.Journal.Real.init_runs_real
   "fixed journal interface. The same script on a healthy machine: every call returns Ok and the \

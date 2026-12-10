@@ -7,9 +7,10 @@ import Std.Data.HashMap
 
 Usage: `lake exe differential-pure <case file or directory>...`. Compares every case the Rust
 driver wrote with the extracted Lean function. Prints the number of cases and mismatches per
-function and, for each function that mismatched, its shortest mismatching case, then the rows of
-`Buf.Spec` (`Clauses.lean`) that the buffer programs drive, counted from the programs that
-returned (`iobCalls`), each on a line that starts with `clause`. Exits with 1 on any mismatch.
+function and, for each function that mismatched, its shortest mismatching case, then per public
+function of the buffers how many programs that returned call it (`iobCalls`): the counts of the
+rows of `Buf.Spec` (`Clauses.lean`), each on a line that starts with `tally`. Exits with 1 on
+any mismatch.
 
 `lake exe differential-pure async <file>` checks the async storage cases of the file instead
 (`Commonware/Differential/Async.lean`).
@@ -69,10 +70,8 @@ def main (args : List String) : IO UInt32 := do
     IO.println s!"  {name}: {n} cases, {bad.getD name 0} mismatches"
   for (name, (line, model)) in shortest.toArray.qsort (·.1 < ·.1) do
     IO.println s!"MISMATCH {name}\n  runtime: {line}\n  model:   {model}"
-  unless iob.isEmpty do
-    let tally := iob.toList.map fun (f, n) => ((Clauses.iob, f, "ok"), n)
-    for l in Clauses.render tally (Clauses.table.filter (·.onIob)) do
-      IO.println s!"clause {l}"
+  for (f, n) in iob.toArray.qsort (·.1 < ·.1) do
+    IO.println s!"tally {Clauses.tallyLine (Clauses.iob, f, "ok") n}"
   let total := cases.fold (fun a _ n => a + n) 0
   let failures := bad.fold (fun a _ n => a + n) 0
   IO.println s!"cases {total} mismatches {failures}"

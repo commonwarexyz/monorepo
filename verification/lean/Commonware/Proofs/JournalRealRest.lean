@@ -37,6 +37,15 @@ open Commonware.Proofs.PagedTip (un)
 def RecordLe (l : Nat) (p : Bytes) : Prop :=
   ∀ o : Slot, (slotOf (footer p) o).1.toNat ≤ l
 
+/-- Page `cp` of the bytes `c` is whole or lies past their end: `c` does not end inside it. -/
+def PageWhole (ps cp : Nat) (c : Bytes) : Prop :=
+  c.size ≤ cp * (ps + 12) ∨ (cp + 1) * (ps + 12) ≤ c.size
+
+/-- Page `cp` of the bytes `c` is whole or lies past their end, and its record claims at most
+`l` bytes. -/
+def PageGood (ps cp l : Nat) (c : Bytes) : Prop :=
+  PageWhole ps cp c ∧ RecordLe l (pageAt ps c cp)
+
 /-- A record that claims at most `l` bytes claims at most every larger length. -/
 theorem RecordLe.mono {l l' : Nat} {p : Bytes} (h : RecordLe l p) (hl : l ≤ l') :
     RecordLe l' p :=
@@ -129,11 +138,11 @@ open commonware_storage.metadata (Config)
 
 variable {G : Geom} {lo : Nat} {home : Config Unit}
 
-/-- The record of page `current_page` of the tail blob of `blobs`, blob `lo`, claims at most the
-buffered bytes. -/
+/-- Page `current_page` of the tail blob of `blobs`, blob `lo`, is whole or lies past the end of
+the blob, and its record claims at most the buffered bytes. -/
 def RecJ (G : Geom) (lo : Nat) (blobs : Writable Storage) : Disk → Prop :=
   FileIn blobs.tail.blob.val.id ⟨G.part, G.key lo⟩
-    (fun c => RecordLe (un blobs.tail.buffer.len) (pageAt G.ps c (cpOf blobs.tail)))
+    (PageGood G.ps (cpOf blobs.tail) (un blobs.tail.buffer.len))
 
 /-- `RecJ` reads the objects of the blob partition only. -/
 theorem recJ_local (G : Geom) (lo : Nat) (blobs : Writable Storage) :
@@ -154,19 +163,20 @@ theorem recJ_of_cuts {blobs : Writable Storage} {g : Ghost} {n : U64} {w : World
   have hsz := t.inv.shape.tip_size
   have hv := t.inv.vis
   have h := (t.inv.rel.crashSafe_iff t.inv.held.plain
-    (P := fun c => RecordLe (un blobs.tail.buffer.len) (pageAt G.ps c (cpOf blobs.tail)))).mpr
+    (P := PageGood G.ps (cpOf blobs.tail) (un blobs.tail.buffer.len))).mpr
     (fun c hc' => by
       rw [hc c hc', ← t.ps]
+      have hvs := hv.size
       cases hp : blobs.tail.partial_page_state with
       | none =>
-        apply recordLe_past
-        have := hv.size
-        rw [hp] at this
-        simp at this
-        omega
+        rw [hp] at hvs
+        simp at hvs
+        exact ⟨.inl (by omega), recordLe_past (by omega) _⟩
       | some a =>
+        rw [hp] at hvs
+        simp at hvs
         obtain ⟨hr, -, hi, hle, -⟩ := hv.part a hp
-        intro o
+        refine ⟨.inr (by omega), fun o => ?_⟩
         have := recordLe_of_inert hr hi o
         omega)
   rw [t.name] at h
@@ -250,9 +260,9 @@ theorem recJ_of_empty {blobs : Writable Storage} {g : Ghost} {n : U64} {w : Worl
   have hlog := (crashStates_clean hd hf).1
   have hvis : f.visible = f.durable := by simp [File.visible, hlog, applyLog]
   refine ⟨f, hf, hn, ?_⟩
-  show RecordLe _ (pageAt G.ps f.durable (cpOf blobs.tail))
+  show PageGood G.ps (cpOf blobs.tail) _ f.durable
   rw [← hvis, hb]
-  exact recordLe_past (by simp) _
+  exact ⟨.inl (by simp), recordLe_past (by simp) _⟩
 
 /-- The handle that `Writable::start_sync` returns is the one of a state that is not `Dirty`. -/
 theorem notDirty_of_syncOf

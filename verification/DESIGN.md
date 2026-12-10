@@ -635,6 +635,8 @@ A Rust def path maps to a dotted Lean name: crate, modules, then the item.
                                   and variant names and order
  Option, Result                   Option, core.result.Result (Ok | Err)
  closure                          A → B → M C  (captures applied when the closure is built)
+ fn pointer fn(A) -> B            <crate>.FnPtr.fn_oA_c_s_d_g_sB (its Rust text, escaped): the
+                                  code of the function it points to (below)
  impl Future<Output = T>, dyn Future<Output = T>,  Future T
  and the result of a trait method declared
  `-> impl Future<Output = T>`
@@ -686,6 +688,28 @@ A Rust def path maps to a dotted Lean name: crate, modules, then the item.
   `DynFut.mk "<closure>" (Cell.enc captures)`, and a table per output type, generated after the
   last body, maps the code to the body. Await, poll and drop run the body after the recorded
   answers. Every other way to make a dyn future is a hard error (extractor/src/dynfut.rs).
+- A fn pointer is data too: the code of the function it points to (extractor/src/fnptr.rs).
+  Each fn pointer type, its regions erased, is an inductive of the crate with one constructor
+  per function item or closure without captures that some body of the crate, generated or not,
+  makes into a pointer of that type (rustc's typeck adjustments ReifyFnPointer and
+  ClosureFnPointer). Its Cell instance is the constructor's index, and it drops nothing. A
+  coercion is the constructor, and a call matches on the code, each arm the Lean value of the
+  function, so the caller follows every function the pointer may call:
+
+  ```text
+   Rust   (b.insert)(&mut c, 7)          b.insert : k.FnPtr.fn_o_rmut_sCache_m_su64_c
+   Lean   ((match b.insert with | .«Cache::cache» => k.Cache.cache | ..) : k.Cache → U64 →
+            M (Unit × k.Cache)) c 7
+  ```
+
+  The list is closed because nothing else makes a value: an item that rustc exports and whose
+  declared type names a used pointer type, where a caller outside could hand in any function,
+  and an item of another crate whose declared type names a fn pointer, are hard errors. So are
+  a fn pointer type that names a type parameter, is unsafe, has another ABI or takes or returns
+  code, a coercion at a type parameter of its body to a type that may be a used one (each
+  instance is another function), and a call through a pointer inside a function it may call.
+  Comparing, hashing, ordering or formatting a pointer and casting it to an integer have no
+  model: rustc fixes no address for a function.
 
 ### 4.4 Mutable references
 
@@ -732,6 +756,12 @@ Lean values are immutable, so `&mut` is compiled away using what the borrow chec
    Lean   get_mut self k : M (Option V × (V → M Self) × Self)
    call   let (r, wb, self) ← get_mut self k       then  self ← wb v  after each write to v
   ```
+
+  A struct of an extracted crate whose field is a mutable reference carries it the same way
+  (utils' SlotEntry { slot, value: &mut V, prior }): its Lean structure holds the referent in
+  that field (types.rs mut_refs, emit_types.rs), and the caller takes it apart at once, the
+  reference field becoming the variable that keeps the write-back. A reference to a slice in
+  such a field, and an enum that holds one, are hard errors.
 
   Inside the body every assignment of the result records how a new referent goes back:
   through the write-back of the reference a model lent, or into the place of the parameter
@@ -861,6 +891,11 @@ Lean values are immutable, so `&mut` is compiled away using what the borrow chec
   `Lends.lends h : M S`. The contract of `lends` is: the borrowed place as it is after
   dropping the handle now. `S` is an output of the instance, so the handle type fixes the
   type of the place and a model that gives back the wrong collection does not elaborate. A
+  handle type that does not fix the type of its place (std's hash map entries do not name the
+  map's hasher) has instead a model function `lends` in the namespace of its type, with the same
+  contract and generic in what the handle type leaves open
+  (`std.collections.hash.map.OccupiedEntry.lends`), and the extractor states the place's type at
+  each read-back. A
   handle type without a hand-written instance is a hard error. The extractor emits
   `place ← Lends.lends h` when the handle is made and after every write to the handle
   variable, so the borrowed place is always current and the drop of a handle needs no code

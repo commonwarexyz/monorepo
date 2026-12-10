@@ -222,8 +222,8 @@ theorem valid_removeS (s : Store) (k : U64) {cb : Copies} (hv : ValidAt s._0 cb)
 theorem HoldsCopy.congr {d : Disk} {part : String} {i : Nat} {wr wr' : Wrap} {b : Bytes}
     {f : File} (hb : wr'.blob = wr.blob) (h : HoldsCopy d part i wr b f) :
     HoldsCopy d part i wr' b f := by
-  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8⟩ := h
-  exact ⟨hb ▸ h1, h2, h3, h4, h5, hb ▸ h6, h7, h8⟩
+  obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9⟩ := h
+  exact ⟨hb ▸ h1, h2, h3, h4, h5, hb ▸ h6, h7, h8, h9⟩
 
 /-- `put` keeps a handle matching its world: the copies and their blobs do not change. -/
 theorem liveIdle_putS (s : Store) (k : U64) (v : V64) (w : World) (hl : LiveIdle s w) :

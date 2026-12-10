@@ -1314,7 +1314,9 @@ check of a reopen and is a prefix of a copy that the crash state holds torn in t
 Its least exceptions: a crash part way through the write of a new copy, whose landed bytes
 happen to end in the CRC-32C of the bytes before them, and an open's reset of such a torn copy
 stopped where the bytes left end in the CRC-32C of the bytes before them (checksum
-coincidences, out of scope by the owner's rule).
+coincidences, out of scope by the owner's rule). The bound also admits crash states that need no
+coincidence: `TornAt` counts some whole outcomes as torn, and the copy may be either blob
+(`Proofs/JournalTornScope.lean`).
 -/
 structure Pinned (ops : PubOps S E K V C) extends Created ops where
   /-- `Metadata::sync`: in every world the call passes through, every cut of every crash state
@@ -1558,7 +1560,8 @@ the next call `c` passes through, every crash state is explained by `b` or by a 
 entries of `b` or of a view of `c`, or holds a copy that passes the check of a reopen and is a
 prefix of a copy that the crash state holds torn in that world (`PinV`). So after a `sync` of
 `q` returned Ok with entries `E`, every later crash state reopens to `E` or to later entries,
-but for a torn copy whose bytes pass the check by coincidence.
+but for a copy that passes the check and is torn in that world, which may need no coincidence
+(`Proofs/JournalTornScope.lean`).
 
 Premises: `Rep a s w`, the scope of the script `q ++ [c]`, and the run of `q` from `s` in
 `w` returned Ok with the handle `s1` in world `w1`.

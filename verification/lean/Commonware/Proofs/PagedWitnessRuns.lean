@@ -611,4 +611,116 @@ theorem truncateAbortShort_no_spec (sp : Spec ops) (hops : ops = truncateAbortSh
 
 end wrongRecovery
 
+/-! ## Handles that fail on a healthy run are refused
+
+CLASS: a promise of a returned value on a healthy run that no clause states. `start_sync` and
+`seal` return a completion handle. A handle that always fails meets `startSyncAwait_spec` and
+`sealAwait_spec` (an error keeps the synced bytes), and the clauses `startSyncAwait_healthy` and
+`sealAwait_healthy` refuse it: after the example's recovery, start_sync or seal and the await of
+the handle run no failed request and return an error. The runs are computed by the kernel.
+
+```text
+ wrong call       in place of          its handle          refused by
+ startSyncErrH    Writer::start_sync   ready with Closed   startSyncAwait_healthy
+ sealErrH         Writer::seal         ready with Closed   sealAwait_healthy
+```
+-/
+
+section errHandle
+
+/-- A completion handle that is ready with an error: its await returns `Err(Closed)`. -/
+def errHandle : commonware_runtime.utils.handle.Handle Unit :=
+  ⟨commonware_runtime.utils.handle.Handle.readyFut (.Err .Closed)⟩
+
+/-- `Writer::start_sync` that returns `errHandle` in place of its completion handle. The flush
+and the writer are those of the generated start_sync. -/
+noncomputable def startSyncErrH (s : Writer Blob Append) :
+    M (Future (RRes (Writer Blob Append × commonware_runtime.utils.handle.Handle Unit))) := do
+  let f ← realOps.startSync s
+  pure (f >>= fun r => pure (match r with
+    | .Ok x => .Ok (x.1, errHandle)
+    | .Err e => .Err e))
+
+/-- The operations of the generated writer with `startSyncErrH`. -/
+noncomputable def errStartOps : Ops := { realOps with startSync := startSyncErrH }
+
+/-- `Writer::seal` that returns `errHandle` in place of its completion handle. The sealed handle
+is the one the generated seal returns. -/
+noncomputable def sealErrH (s : Writer Blob Append) :
+    M (Future (RRes (sealed.Sealed Blob × commonware_runtime.utils.handle.Handle Unit))) := do
+  let f ← realOps.«seal» s
+  pure (f >>= fun r => pure (match r with
+    | .Ok x => .Ok (x.1, errHandle)
+    | .Err e => .Err e))
+
+/-- The operations of the generated writer with `sealErrH`. -/
+noncomputable def errSealOps : Ops := { realOps with «seal» := sealErrH }
+
+/-- Whether the run of `m` from `w` with fuel 100 returns an error. -/
+def runErrs (m : M (RRes Unit)) (w : World) : Bool :=
+  match m.run 100 w with
+  | .ok (.Err _) _ => true
+  | _ => false
+
+/-- The example's recovery, then `startSyncErrH` and the await of its handle: an error. -/
+theorem errStart_chk :
+    runErrs (afterRecovery errStartOps (.Ok ()) fun s => Spec.startAwait errStartOps s)
+      exW1 = true := by
+  decide +kernel
+
+/-- The example's recovery, then `sealErrH` and the await of its handle: an error. -/
+theorem errSeal_chk :
+    runErrs (afterRecovery errSealOps (.Ok ()) fun s => Spec.sealAwait errSealOps s)
+      exW1 = true := by
+  decide +kernel
+
+variable {ops : Ops}
+
+/-- A client whose run after the example's recovery returns an error refutes every instance
+that accepts the example's cache and says that the client returns Ok on a healthy run from a
+writer with no failed sync: the run from the example is healthy (its oracle answers 0 forever,
+and it returns within the fuel), and recovery returns such a writer (`recover_healthy`). -/
+theorem err_refutes (sp : Spec ops) (hps : ops.pageSize = realOps.pageSize)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) (k : Writer Blob Append → M (RRes Unit))
+    (hk : ∀ a s w, sp.Unfailed a s w → wph (k s) (okWith fun _ _ => True) w)
+    (he : runErrs (afterRecovery ops (.Ok ()) k) exW1 = true) : False := by
+  have hr := sp.recover_healthy (nm := exName) (c := #[]) (cap := 0) (p := ps8) exBuf exOpts
+    exW1_fresh hc (by rw [hps]; exact ex_pageSize) (by decide)
+    (by unfold fileMax dataOffset; decide)
+  have h : wph (afterRecovery ops (.Ok ()) k) (okWith fun _ _ => True) exW1 := by
+    unfold afterRecovery
+    refine wph_bind (wph_mono hr (fun r w' hr' => ?_) id (fun _ h => h) id)
+    obtain ⟨s, rfl, hu⟩ := hr'
+    dsimp only [Post.bindH]
+    exact hk _ s w' hu
+  unfold runErrs at he
+  revert he
+  cases hm : (afterRecovery ops (.Ok ()) k).run 100 exW1 with
+  | ok r w' =>
+    cases r with
+    | Err e =>
+      intro _
+      have hw := h (M.healthy_of_zeros exW1_zeros (M.misses_bounded hm))
+      unfold wp at hw
+      rw [M.result_eq_run _ _ 100 (by rw [hm]; exact fun h => nomatch h), hm] at hw
+      simp [Post.holds, okWith] at hw
+    | Ok _ => intro h; simp at h
+  | _ => intro h; simp at h
+
+/-- No instance that accepts the example's cache accepts a start_sync whose handle fails on a
+healthy run. -/
+theorem startSyncErrH_no_spec (sp : Spec ops) (hops : ops = errStartOps)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) : False := by
+  subst hops
+  exact err_refutes sp rfl hc _ (fun a s w h => sp.startSyncAwait_healthy a s w h) errStart_chk
+
+/-- No instance that accepts the example's cache accepts a seal whose handle fails on a healthy
+run. -/
+theorem sealErrH_no_spec (sp : Spec ops) (hops : ops = errSealOps)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) : False := by
+  subst hops
+  exact err_refutes sp rfl hc _ (fun a s w h => sp.sealAwait_healthy a s w h) errSeal_chk
+
+end errHandle
+
 end Commonware.Proofs.Interface.Paged.Real

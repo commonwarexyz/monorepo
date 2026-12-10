@@ -34,6 +34,9 @@ cases=(
     "pos_visibility_items||visibility.txt:trait${tab}pos_visibility_items.Open${tab}exported"
     "pos_visibility_items||visibility.txt:trait${tab}pos_visibility_items.Closed${tab}internal"
     "pos_visibility_items||visibility.txt:trait${tab}pos_visibility_items.Source.Out_U8${tab}exported"
+    # A trait whose class no generated file declares has no line, though the coverage table runs
+    # the method of its impl.
+    "pos_visibility_unused_trait||visibility.txt:fn${tab}pos_visibility_unused_trait.f${tab}exported|visibility.txt:trait${tab}pos_visibility_unused_trait.Other"
     # The proof-side names and order of verification/fields.toml (fields.rs): a listed field has
     # its proof-side name in the structure, its projection, its update and visibility.txt, the
     # structure carries the tag fields_table and has the fields in the order of the section, a
@@ -152,6 +155,8 @@ cases=(
     "neg_forget_box_leak|neg_forget_box_leak.rs:5:.*alloc::boxed::Box::leak takes a value that keeps a mutable borrow and ends it without its destructor"
     "neg_forget_item_value|neg_forget_item_value.rs:5:.*a value that keeps a mutable borrow goes by value to a function used as a value"
     "neg_handle_no_model|no hand model says what it leaves in the borrowed place"
+    # A std hash map entry stored in another value, which the read-backs of its map do not follow.
+    "neg_hash_entry_option|neg_hash_entry_option.rs:7:.*a value that keeps a mutable borrow is used in a way the extractor does not follow"
     # The builder chain of a Debug impl: the DebugStruct keeps a mutable borrow of the Formatter.
     "neg_debug_struct_builder|DebugStruct.* keeps a mutable borrow, and no hand model says what it leaves in the borrowed place"
     "neg_handle_escape|keeps a mutable borrow is used in a way the extractor does not follow"
@@ -314,10 +319,20 @@ cases=(
     "pos_cell_instance||Types.lean:instance : Commonware.Cell pos_cell_instance.Phase where"
     # A type parameter that a data type keeps only under the handle of another cell asks for no
     # Cell instance (cells.rs), so the type lives in a cell over a future. A field that stores the
-    # parameter asks for its instance, and a generic definition has none.
+    # parameter asks for its instance. A generic function takes it as a binder, a method of a
+    # trait impl other than Drop is refused.
     "pos_cell_param_handle||Types.lean:instance {F : Type} : Commonware.Cell (pos_cell_param_handle.Slot F) where"
     "neg_cell_param_stored|the value under this lock or atomic cannot live in a cell of the world, which holds first-order data only: F is a future or a closure"
-    "neg_cell_param_generic|cannot live in a cell of the world.*T is a type parameter, for which a generic definition has no Cell instance"
+    "neg_cell_param_generic||def neg_cell_param_generic.f {T : Type} [Commonware.Cell T]"
+    "neg_cell_param_trait|neg_cell_param_trait.rs:27:.*lives in a cell of the world, and T is a type parameter: only a function, a method of an inherent impl or of a Drop impl"
+    # A call counts the Cell binders of the declaration it names (extract.rs cells_of). A function
+    # of this crate that is not extracted and a trait method take none, so the body behind them is
+    # never read, here a body that holds a type the translation refuses.
+    "pos_keep_opaque_fn||Decls.lean:opaque pos_keep_opaque_fn.ext.helper {T : Type} (a0 : T) : M T|def pos_keep_opaque_fn.ext.helper"
+    "pos_keep_provided||def pos_keep_provided.f {S : Type} [pos_keep_provided.ext.Supply S] (s_1_ : S) : M U32"
+    "pos_keep_bodiless||def pos_keep_bodiless.f {T : Type} [pos_keep_bodiless.Read T] (buf : (Array U8))"
+    "pos_keep_opaque_method||Decls.lean:opaque pos_keep_opaque_method.ext.Stash.keep {T : Type}|def pos_keep_opaque_method.ext.Stash.keep"
+    "neg_keep_hidden|neg_keep_hidden.rs:35:21: .*an instance at the hidden result type of ext::Supply::many"
     "neg_cell_closure|cannot live in a cell of the world.*F is a future or a closure"
     "neg_cell_recursive|cannot live in a cell of the world.*neg_cell_recursive::Node contains itself"
     "pos_forward_mut||let p : U64 ← pos_forward_mut.Counter.Source.peek t"
@@ -378,6 +393,24 @@ cases=(
     # made of a model's item: the pointer type is refused, and the item names F where it is made.
     "neg_closure_item_const|neg_closure_item_const.rs:11:5: .*unsupported type fn(std::option::Option<u32>, F) -> bool"
     "neg_closure_item_dyn|neg_closure_item_dyn.rs:15:5: .*is given to outer, which hands it to a model that cannot run its destructor"
+    # Function pointers are codes (fnptr.rs): one closed Lean type per pointer type, whose
+    # constructors are the functions the crate makes into one in any body, also one that the
+    # extraction does not generate. Refused: comparing pointers or casting one to an integer
+    # (rustc fixes no address for a function), a pointer type in an exported signature or a pub
+    # field, a generic function made into a pointer at a type parameter (each instance is another
+    # function), a function that calls itself through a pointer, and an unsafe pointer type.
+    "lean_fnptr_unseen||Types.lean:triple"
+    "neg_fnptr_eq|neg_fnptr_eq.rs:15:5: .*comparison Eq on values of type fn(u64) -> u64"
+    "neg_fnptr_addr|neg_fnptr_addr.rs:9:5: .*unsupported cast PointerExposeProvenance from fn(u64) -> u64 to usize"
+    "neg_fnptr_exported|neg_fnptr_exported.rs:8:1: .*which rustc exports"
+    "neg_fnptr_field_pub|neg_fnptr_field_pub.rs:5:5: .*which rustc exports"
+    "neg_fnptr_generic|neg_fnptr_generic.rs:10:5: .*at a type parameter of its body"
+    "neg_fnptr_recurse|neg_fnptr_recurse.rs:6:28: .*a fixed point is written only for a function that calls itself by name"
+    "neg_fnptr_unsafe|neg_fnptr_unsafe.rs:8:36: .*an unsafe function pointer"
+    # A struct that carries a mutable reference out of a call is a carrier like a tuple
+    # (DESIGN.md 4.4): two references, and a carrier passed whole to a call, are refused.
+    "neg_carrier_struct_two|neg_carrier_struct_two.rs:25:25: .*must hold one reference into one argument"
+    "neg_carrier_struct_passed|neg_carrier_struct_passed.rs:24:5: .*a value that holds a mutable reference is passed to a call"
     "neg_closure_need_inner|is given to wrap, which hands it to a model that cannot run its destructor"
     "neg_closure_need_trait|C, a callable that the caller of this body chooses"
     "neg_closure_opaque|neg_closure_opaque.rs:15:5: .*a closure that captures a value whose destructor can run code is given to std::option::Option::<T>::is_some_and"
@@ -439,6 +472,17 @@ cases=(
     "neg_model_drops_fold_generic|neg_model_drops_fold_generic.rs:13:5: .*std::iter::Iterator::fold owns a value of B, here B, whose drop runs code"
     "neg_model_drops_fold_opaque|neg_model_drops_fold_opaque.rs:23:14: .*std::iter::Iterator::fold owns a value of B, here Loud, whose drop runs code"
     "neg_model_drops_fold_closure|neg_model_drops_fold_closure.rs:19:23: .*std::iter::Iterator::fold owns a value of B, here Loud, whose drop runs code"
+    # A hand model of a function whose result holds values of a type parameter that it makes by
+    # code of its caller takes their destructor (discards.rs built_drops): Rust drops the values
+    # made so far when that code panics. Refused without it: <[T]>::to_vec and
+    # core::array::from_fn as their models were before they took it (tests/models
+    # BuiltDropsModel.lean), and a function of another crate at a type parameter of a generic
+    # caller. Accepted with the destructor, and at a type whose drop runs no code.
+    "neg_built_to_vec|neg_built_to_vec.rs:30:5: .*to_vec returns values of T, here C, whose drop runs code, and makes them by code of its caller (T: std::clone::Clone).*its hand model alloc.slice.Slice.to_vec takes no destructor of T"
+    "neg_built_from_fn|neg_built_from_fn.rs:18:5: .*std::array::from_fn returns values of T, here D<'_>, whose drop runs code, and makes them by code of its caller (F: std::ops::FnMut).*its hand model core.array.from_fn'lend takes no destructor of T"
+    "neg_built_drops_generic|neg_built_drops_generic.rs:10:5: .*ext::make_two returns values of T, here T, whose drop runs code"
+    "pos_built_drops_binder|"
+    "pos_built_drops_quiet|"
     # A trait object formats through its vtable: unknown code, the uninterpreted fmt. An impl of
     # std for a trait object itself and a Box of a concrete type are fixed code (exact.rs fmt_model).
     "pos_fmt_dyn|"
@@ -1045,6 +1089,45 @@ for case in "${xsize_cases[@]}"; do
     fi
 done
 
+# Two crates. A function of another extracted crate made into a pointer of this crate: the arm of
+# the call names that crate's generated function, and the joined Lean of both crates proves the
+# value of the Rust run (tests/lean/xfn_b.lean). A pointer of this crate handed to a function of
+# the other crate whose declared signature names the pointer type is refused there (fnptr.rs
+# foreign_use).
+printf '[xfn_a]\nroots = ["xfn_a::inc"]\n' > "$tmp/targets.toml"
+if ! xcell_case xfn_a; then
+    echo "FAIL xfn_a: expected success"; grep 'error' "$tmp/xfn_a.log" | head -3; failed=1
+else
+    echo "ok   xfn_a"
+fi
+xfn_cases=(
+    "xfn_b||| .«xfn_a::inc» => (xfn_a.inc)"
+    "xfn_b_neg|xfn_b_neg.rs:9:5: .*names the function pointer type fn(u64) -> u64 in its declared type|"
+)
+for case in "${xfn_cases[@]}"; do
+    IFS='|' read -r name want has <<< "$case"
+    printf '[%s]\nroots = ["%s::f"]\nimports = ["Commonware.Extracted.xfn_a.Funs"]\n' "$name" "$name" > "$tmp/targets.toml"
+    xcell_case "$name" --extern "xfn_a=$tmp/libxfn_a.rmeta"
+    status=$?
+    if [ -z "$want" ] && [ $status -ne 0 ]; then
+        echo "FAIL $name: expected success"; grep 'error' "$tmp/$name.log" | head -3; failed=1
+    elif [ -n "$has" ] && ! grep -qF -- "$has" "$tmp/xout/$name/Funs.lean"; then
+        echo "FAIL $name: Funs.lean lacks: $has"; failed=1
+    elif [ -n "$want" ] && [ $status -eq 0 ]; then
+        echo "FAIL $name: accepted, expected: $want"; failed=1
+    elif [ -n "$want" ] && ! grep -q "commonware-extractor: .*$want" "$tmp/$name.log"; then
+        echo "FAIL $name: wrong error, expected: $want"; grep 'commonware-extractor' "$tmp/$name.log" | head -3; failed=1
+    elif [ -z "$want" ] && ! {
+        { grep -h '^import ' "$tmp/xout/xfn_a/Stubs.lean" "$tmp/xout/$name/Stubs.lean" | grep -v 'Commonware.Extracted.xfn_a' | sort -u
+          joined_parts "$tmp/xout/xfn_a"; joined_parts "$tmp/xout/$name"; cat "$here/lean/$name.lean"; } > "$tmp/$name.lean"
+        (cd "$here/../../lean" && ${LAKE:-lake} env lean "$tmp/$name.lean") > "$tmp/$name.lean.log" 2>&1
+    }; then
+        echo "FAIL $name: Lean rejects the joined files"; grep -E 'error' "$tmp/$name.lean.log" | head -3 | cut -c1-300; failed=1
+    else
+        echo "ok   $name"
+    fi
+done
+
 # A build without debug assertions would drop debug_assert! from the extracted code.
 printf '[pos_basic]\nroots = ["pos_basic::f"]\n' > "$tmp/targets.toml"
 COMMONWARE_EXTRACT_TARGETS="$tmp/targets.toml" COMMONWARE_EXTRACT_OUT="$tmp/out" \
@@ -1123,6 +1206,14 @@ select_cases=(
     "pos_select_loser||(fun s => [M.cancel (Prod.fst s), M.cancel (Prod.snd s)])"
     "pos_select_drops3||(fun s => [M.cancel (Prod.fst s), M.cancel (Prod.fst (Prod.snd s)), M.cancel (Prod.snd (Prod.snd s))])"
     "pos_select_drops4||(fun s => [M.cancel (Prod.fst s), M.cancel (Prod.fst (Prod.snd s)), M.cancel (Prod.fst (Prod.snd (Prod.snd s))), M.cancel (Prod.snd (Prod.snd (Prod.snd s)))])"
+    # A function pointer under a parking_lot Mutex, called through the guard and replaced through
+    # it (fnptr.rs): tests/lean/select_pos_fnptr_lock.lean states the value that cargo test checks.
+    "pos_fnptr_lock||"
+    # The residency lists of the paged cache: an AHashMap read with get, written with insert and
+    # remove, and popped through a std hash_map entry of the map it dereferences to, whose read-backs
+    # state the type of that map (tests/lean/select_pos_residency.lean states the value that cargo
+    # test checks).
+    "pos_residency||"
     # The select owns its tuple of branch futures: it drops it once, as the polls left it, after
     # its await, at a panic of a branch's poll (a generated poll hands back its state), or when the
     # frame is dropped while it waits, before the frame's values (tests/lean/select_pos_select_
@@ -1419,6 +1510,9 @@ done
 # is a text Lean's output must contain, empty when the file must elaborate. LAKE names the
 # lake command.
 lean_cases=(
+    # An impl of DerefMut, whose class takes the instance of Deref in its header: the head names
+    # the instance of the Deref impl, which is emitted first (assemble.rs dependent_head).
+    "lean_deref_mut_head|"
     "lean_overlap_local_binder|"
     "lean_overlap_bound|"
     # Instances whose Lean heads meet: each call passes the instance of the impl rustc chose by
@@ -1536,6 +1630,22 @@ lean_cases=(
     # the cell to the end of its statement.
     "lean_refcell_local|"
     "lean_refcell_temp|"
+    # Function pointers (fnptr.rs), each value equal to the Rust run of tests/droplogs: a struct
+    # field, a table, a closure and a function item joined by an if, functions of core and a
+    # generic function at one instance, a pointer that only an ungenerated body makes.
+    "lean_fnptr_field|"
+    "lean_fnptr_table|"
+    "lean_fnptr_closure|"
+    "lean_fnptr_core|"
+    "lean_fnptr_unseen|"
+    # Pointers whose type takes the struct that holds them: the code type names no other type,
+    # so the types have no cycle.
+    "lean_fnptr_cycle|"
+    # A struct that carries a mutable reference out of a call, taken apart at once.
+    "lean_carrier_struct|"
+    # A std HashMap through its entries, whose model functions lends give the map back at the type
+    # the generated code states, and remove.
+    "lean_hashmap_entry|"
 )
 lean_dir="$here/../../lean"
 for case in "${lean_cases[@]}"; do
@@ -1550,6 +1660,16 @@ for case in "${lean_cases[@]}"; do
         joined_parts "$out"
         cat "$here/lean/$name.lean"
     } > "$tmp/$name.lean"
+    # The DerefMut case also keeps the lines that hide each instance, as in the build.
+    if [ "$name" = lean_deref_mut_head ]; then
+        {
+            grep '^import ' "$out/Stubs.lean"
+            for part in Stubs Types Decls Funs; do
+                grep -v -E '^(import |extracted_no_search|extracted_end$)' "$out/$part.lean"
+            done
+            cat "$here/lean/$name.lean"
+        } > "$tmp/${name}_hidden.lean"
+    fi
     (cd "$lean_dir" && ${LAKE:-lake} env lean "$tmp/$name.lean") > "$tmp/$name.lean.log" 2>&1
     status=$?
     if [ -z "$want" ] && [ $status -ne 0 ]; then
@@ -1562,6 +1682,16 @@ for case in "${lean_cases[@]}"; do
         echo "ok   $name"
     fi
 done
+# The instance of DerefMut elaborates while every instance before it is hidden, as the guard
+# hides them in a generated file: its head and body name the instance of Deref.
+if [ -f "$tmp/lean_deref_mut_head_hidden.lean" ]; then
+    if (cd "$lean_dir" && ${LAKE:-lake} env lean "$tmp/lean_deref_mut_head_hidden.lean") > "$tmp/lean_deref_mut_head_hidden.log" 2>&1; then
+        echo "ok   lean_deref_mut_head_hidden"
+    else
+        echo "FAIL lean_deref_mut_head_hidden: Lean rejects the generated file whose instances are hidden"
+        grep -E 'error' "$tmp/lean_deref_mut_head_hidden.log" | head -3 | cut -c1-300; failed=1
+    fi
+fi
 # The block of pick evaluated at Small for every instance, as a constant computed once would be:
 # pick at Big gives 1, and the case refuses it.
 if [ -f "$tmp/lean_inline_const.lean" ]; then
@@ -1610,6 +1740,9 @@ guarded_cases=(
     # through the uninterpreted instance made with the trait object's type (builtin.rs).
     "lean_debug_derive|core.fmt.Debug.Dyn.ofRef (T := U16)"
     "pos_debug_dyn_error|(letI : core.fmt.Debug core.error.Error.Dyn := core.error.Error.Dyn.instDebug;"
+    # The entries of a std HashMap under the guard: the destructor of the key that
+    # OccupiedEntry::remove drops is named at the call of its variant 'lend.
+    "lean_hashmap_entry|(letI : core.marker.Destruct U64 := instDestructU64; std.collections.hash.map.OccupiedEntry.remove'lend"
 )
 for case in "${guarded_cases[@]}"; do
     IFS='|' read -r name has <<< "$case"
@@ -1802,11 +1935,14 @@ gen_lean() {
 # panics runs the drops its caller lends it on its state as the call left it (rdx_uw_fnst: a
 # closure that pushes into the vector it borrows, one that takes a value out, one with a guard
 # of its own, one called once, nested closures, and callables of a caller that is not extracted).
-# of its own, so the parts after one that panics still drop (rdx_glue).
 # The shapes of the paged buffer that take their caller's drops as lent (rdx_uw_paged): a check
 # before the write, a write in two frames, a write then an assert, and an out-parameter that
-# receives values before a panic. A Drop impl whose body writes a field, then panics, is refused
-# (neg_unwind, rdx_uw_paged_drop).
+# receives values before a panic. A Drop impl whose drop method changes a field it drops after
+# it takes the drops of the fields as lent, so the fields drop as the method left them where it
+# panics and after it returns (rdx_uw_paged_drop: a write in a callee, then a panic.
+# rdx_uw_dropwrite: a write, then a return, a part taken out, the second part in a callee, a
+# method of the whole value, an old part that panics when it drops, such a value inside another
+# one, a generic value). Without that lent it is refused (neg_unwind).
 # A panic whose message formats a value runs its Debug or Display before the unwind (rdx_msg).
 # Every case runs with its unwind edges.
 gen_cases=(rd_l1 rd_l3 rd_l4 rd_l5 rd_l6 rd_l7 rd_l8 rd_flagloop rd_partial rd_closure rd_boxmove rd_enum
@@ -1816,7 +1952,8 @@ gen_cases=(rd_l1 rd_l3 rd_l4 rd_l5 rd_l6 rd_l7 rd_l8 rd_flagloop rd_partial rd_c
     rdx_replace rdx_early rdx_uw_call rdx_uw_flag rdx_uw_frames rdx_uw_async
     rdx_uw_assert rdx_uw_part rdx_uw_loop rdx_uw_lent rdx_uw_mut rdx_uw_sync rdx_uw_lentsync
     rdx_uw_refill rdx_uw_index rdx_uw_iter rdx_uw_iter2 rdx_uw_rawpoll rdx_handback rdx_hb_inner rdx_hb_refill
-    rdx_hb_attack rdx_hb_view_write rdx_fix_drops rdx_glue rdx_uw_fnst rdx_uw_paged rdx_msg)
+    rdx_hb_attack rdx_hb_view_write rdx_fix_drops rdx_glue rdx_uw_fnst rdx_uw_paged rdx_uw_paged_drop
+    rdx_uw_dropwrite rdx_msg)
 # A panic that starts while std formats a panic message aborts the process before any cleanup,
 # of the frames inside the formatting and around it (rdx_uw_hook, rdx_uw_hook2). droplogs runs
 # each such case in a child process.
@@ -1831,6 +1968,10 @@ gen_cases+=(rdx_uw_offn)
 # local, a seal that fails while it holds a handle, and an open that fails at its arithmetic while
 # it holds the blob handle.
 gen_cases+=(rdx_uw_writer)
+# The shapes of Metadata's own bodies (rdx_uw_meta): a put whose clone of the key or whose cursor
+# step fails while it owns its key, its value or the previous entry, and a remove and a
+# constructor that fail at a checked step while they own the removed entry or the blob handle.
+gen_cases+=(rdx_uw_meta)
 # The future of a trait method declared with impl Future, awaited at a type parameter, owes what
 # the future of every impl of the method owes once its poll panicked (drops_gen.rs
 # rpitit_owes_nothing). rdx_uw_rpit: an async fn, an async block, two forwards, a provided method,
@@ -1867,6 +2008,11 @@ gen_cases+=(rdx_arc_slice)
 # aborts (rdx_slice_drop: two elements, a deque, a Vec of Vecs, a Vec in a struct;
 # Std/CoreData.lean instDestructArray, Std/Deque.lean, Std.dropSlice).
 gen_cases+=(rdx_slice_drop)
+# Values that a std function makes by code of its caller and holds when that code panics: the
+# clones that <[T]>::to_vec made before a clone panics, and the elements that
+# core::array::from_fn made before its closure panics, drop first to last while the panic
+# unwinds (rdx_built: Std/WriteBack.lean to_vec, Std/CoreArray.lean from_fn'lend).
+gen_cases+=(rdx_built)
 # The drop of a callable value (Std/FnState.lean Callable, fnstate.rs callable_ty): a callable
 # type parameter and a closure that owns a value whose drop runs code carry their drop. Rust's
 # FnOnce shim for a callable whose call borrows it (rdx_cl_shim: after a call by reference, on
@@ -1900,6 +2046,10 @@ gen_cases+=(rdx_uw_refill_moved)
 # takes its caller's drops as lent and replaces the part behind the guard it borrows (the holder
 # of refill_holders). lean/NAME.lean states what each cell holds after the run of the Rust program
 # (tests/droplogs).
+# The shape of utils thread_local.rs Cached::take (rdx_cl_take): a guard whose drop puts the value
+# back into a RefCell of a thread_local! key through LocalKey::with, and a type parameter kept in
+# a cell (the binder Commonware.Cell T).
+gen_cases+=(rdx_cl_take)
 gen_cases+=(rdx_rr_refmut rdx_rr_local rdx_rr_vec_index rdx_rr_struct_vec rdx_rr_as_mut rdx_rr_guard_vec
     rdx_rr_holder rdx_rr_two_writes rdx_rr_part_ref rdx_rr_two_guards rdx_rr_live rdx_rr_live_local
     rdx_rr_nested rdx_rr_closure_in rdx_rr_writes_first rdx_rr_loop rdx_rr_reborrows rdx_rr_lent)
@@ -1911,6 +2061,12 @@ gen_cases+=(rdx_rr_refmut rdx_rr_local rdx_rr_vec_index rdx_rr_struct_vec rdx_rr
 # (drops_gen.rs refill_target).
 gen_cases+=(rdx_rr_branch rdx_rr_match rdx_rr_rebind rdx_rr_reborrow_phi rdx_rr_branch_local rdx_rr_param
     rdx_rr_lent_branch)
+# An instance declares the destructor of each associated type of its impl, which names the
+# instances of the Drop impls that its value reaches. It comes after them, wherever the source
+# writes those Drop impls (assemble.rs flush_late): the Target of a Deref impl whose DerefMut
+# impl a guard uses (rdx_rr_two_guards_field2), and the associated types of Iterator, Add,
+# Deref, IntoIterator (two of them) and a generic Deref (rdx_order_destruct).
+gen_cases+=(rdx_rr_two_guards_field2 rdx_order_destruct)
 for name in "${gen_cases[@]}"; do
     write_config "$name"
     printf 'unwind_edges = ["%s::*"]\n' "$name" >> "$tmp/targets.toml"
@@ -1940,6 +2096,22 @@ for name in "${gen_cases[@]}"; do
             echo "ok   gen_${name}_stale (a lender of the state before the call fails)"
         fi
     fi
+    if [ "$name" = rdx_uw_paged_drop ]; then
+        # The destructor of Sub lends the drops of the parts of the value it was given, not of
+        # the parts as the drop method left them: the old 1 drops twice and the new 7 never, so
+        # f logs P 112 where Rust logs P 172.
+        f="$tmp/out/$name/Funs.lean"
+        sed -i '/Sub.Drop.drop x (lent := \[/s/fun x =>/fun _ =>/g' "$f"
+        if ! grep -q 'Sub.Drop.drop x (lent := \[fun _ =>' "$f" || grep -q 'Sub.Drop.drop x (lent := .*fun x =>' "$f"; then
+            echo "FAIL gen_${name}_stale: the edit changes nothing"; failed=1
+        elif gen_lean "$name"; then
+            echo "FAIL gen_${name}_stale: a destructor that drops the parts it was given gives the log of the Rust program"; failed=1
+        elif ! grep -q 'some (true, 172)' "$tmp/$name.lean.log"; then
+            echo "FAIL gen_${name}_stale: the edit breaks the file elsewhere than the check of f"; failed=1
+        else
+            echo "ok   gen_${name}_stale (a destructor that drops the parts it was given fails)"
+        fi
+    fi
     if [ "$name" = rdx_uw_writer ]; then
         # The overflow of the flush drops the drained tip on its unwind edge. Without that drop
         # the writer drops first and the tip is lost: f at 2^63 logs P 329 where Rust logs P 1329.
@@ -1954,6 +2126,23 @@ for name in "${gen_cases[@]}"; do
             echo "FAIL gen_${name}_stale: the edit breaks the file elsewhere than the check of f"; failed=1
         else
             echo "ok   gen_${name}_stale (an overflow that loses the drained tip fails)"
+        fi
+    fi
+    if [ "$name" = rdx_uw_meta ]; then
+        # The cursor step of put fails while the previous entry is live, and its unwind edge
+        # drops that entry. Without that drop the entry is lost: f at cursor 2 logs P 3749 where
+        # Rust logs P 123749.
+        f="$tmp/out/$name/Funs.lean"
+        sub='(U64.sub (1 : U64) t[0-9]*)$'
+        sed -i "/^def rdx_uw_meta.St.put /,/^def /{/$sub/s/M.unwinding (\[(letI[^[]*drop_glue)))) previous, /M.unwinding ([/}" "$f"
+        if grep -q "previous, .*$sub" "$f" || ! grep -q "$sub" "$f"; then
+            echo "FAIL gen_${name}_stale: the edit changes nothing"; failed=1
+        elif gen_lean "$name"; then
+            echo "FAIL gen_${name}_stale: a cursor step that loses the previous entry gives the logs of the Rust program"; failed=1
+        elif ! grep -q 'some (true, 123749)' "$tmp/$name.lean.log"; then
+            echo "FAIL gen_${name}_stale: the edit breaks the file elsewhere than the check of f"; failed=1
+        else
+            echo "ok   gen_${name}_stale (a cursor step that loses the previous entry fails)"
         fi
     fi
     if [ "$name" = rdx_uw_fnst ]; then
@@ -2148,13 +2337,17 @@ fi
 # _assert, _nested, _helper). Refused too, though the call changes nothing before it panics: a
 # call that UNWIND_UNCHANGED does not list (rdx_hb_neg_getmut: Pin::get_mut, rdx_hb_neg_asmut:
 # Option::as_mut), and an unsafe function that unsafe_models does not list (rdx_hb_neg_unchecked).
+# Refused too: a Drop impl whose drop method changes a field it drops after it, where that method
+# takes no lent (rdx_uw_paged_drop with only f selected), and such a Drop impl of an enum
+# (rdx_uw_dropwrite_enum): the destructor would drop the parts of the value it was given.
 # tests/droplogs refused_logs runs each in Rust.
 neg_unwind=(
     "rdx_uw_rpit_data|rdx_uw_rpit_data|rdx_uw_rpit_data::*|rdx_uw_rpit_data.rs:.*the future of a trait method at a type this body does not know.*<Dat as Store>::put .*returns a future of type Fut, a data type whose drop runs code"
     "rdx_uw_rpit_named|rdx_uw_rpit_named|rdx_uw_rpit_named::*|rdx_uw_rpit_named.rs:.*<Named as Store>::put .*returns a future of type Fut, a data type whose drop runs code"
     "rdx_uw_rpit_dyn|rdx_uw_rpit_dyn|rdx_uw_rpit_dyn::*|rdx_uw_rpit_dyn.rs:.*<Dyn as Store>::put .*returns a future of type dyn .*which is no coroutine and no data type"
     "rdx_uw_rpit_data_unselected|rdx_uw_rpit_data|rdx_uw_rpit_data::nothing|rdx_uw_rpit_data.rs:.*is the future of a trait method, which the translation writes as a computation.*<Dat as Store>::put .*a data type whose drop runs code"
-    "rdx_uw_paged_drop|rdx_uw_paged_drop|rdx_uw_paged_drop::*|rdx_uw_paged_drop.rs:.*the drop method of Sub may change the field a, which its destructor drops after it"
+    "rdx_uw_paged_drop_unselected|rdx_uw_paged_drop|rdx_uw_paged_drop::f|rdx_uw_paged_drop.rs:33:15: .*the drop method of Sub may change the field a, which its destructor drops after it.*sync_lent names and unwind_edges selects takes the drops of the fields as lent instead"
+    "rdx_uw_dropwrite_enum|rdx_uw_dropwrite_enum|rdx_uw_dropwrite_enum::*|rdx_uw_dropwrite_enum.rs:27:26: .*the drop method of E may change self as a whole, which its destructor drops after it"
     "rdx_uw_mut_unselected|rdx_uw_mut|rdx_uw_mut::f|rdx_uw_mut.rs:.*that the call borrows by &mut.*unwind_edges does not select its body"
     "rdx_uw_unnamed|rdx_uw_unnamed|rdx_uw_unnamed::*|rdx_uw_unnamed.rs:.*that the call borrows by &mut.*the targets key sync_lent does not name it"
     "rdx_uw_lentsync_unselected|rdx_uw_lentsync|rdx_uw_lentsync::f\", \"rdx_uw_lentsync::inner|rdx_uw_lentsync.rs:.*runs the drops this body was lent.*unwind_edges does not select its body"
@@ -2184,7 +2377,7 @@ neg_unwind=(
     # giver's parameter, a returned closure, a closure without state at a root whose callable has
     # state, a function item or a closure that keeps a mutable borrow handed to a lent giver, and
     # a handed closure whose body unwind_edges does not select and that can unwind.
-    "rdx_argl_fnptr|rdx_argl_fnptr|rdx_argl_fnptr::*|rdx_argl_fnptr.rs:29:18: .*unsupported cast PointerCoercion.ReifyFnPointer"
+    "rdx_argl_fnptr|rdx_argl_fnptr|rdx_argl_fnptr::*|rdx_argl_fnptr.rs:20:5: .*called through a value whose Lean type takes no lent"
     "rdx_argl_field|rdx_argl_field|rdx_argl_field::*|rdx_argl_field.rs:25:5: .*called through a value whose Lean type takes no lent"
     "rdx_argl_ret|rdx_argl_ret|rdx_argl_ret::*|rdx_argl_ret.rs:29:5: .*called through a value whose Lean type takes no lent"
     "rdx_argl_option|rdx_argl_option|rdx_argl_option::*|rdx_argl_option.rs:21:9: .*called through a value whose Lean type takes no lent"
@@ -2202,7 +2395,6 @@ neg_unwind=(
     "neg_cl_held_once|neg_cl_held_once|neg_cl_held_once::*|neg_cl_held_once.rs:37:5: .*is given to run_hold, which takes it as a plain function without its destructor"
     "neg_cl_held_drop|neg_cl_held_drop|neg_cl_held_drop::*|neg_cl_held_drop.rs:31:5: .*is given to drop_hold, which takes it as a plain function without its destructor"
     "neg_cl_held_bound|neg_cl_held_bound|neg_cl_held_bound::*|neg_cl_held_bound.rs:30:5: .*is given to feed, which takes it as a plain function without its destructor"
-    "rdx_cl_take|rdx_cl_take|rdx_cl_take::*|rdx_cl_take.rs:27:28: .*T is a type parameter, for which a generic definition has no Cell instance"
     # A drop and replace of the whole value behind a RefMut whose old part panics: the cleanup
     # block moves in an aggregate that the table of rustc's drops does not name, so the holder of
     # the guard cannot get it (drops_gen.rs local_refills). tests/droplogs refused_logs runs it.
@@ -2213,6 +2405,9 @@ neg_unwind=(
     # A drop and replace through a reference that control flow picks between two owners: the
     # borrows pass refuses the use after the join. tests/droplogs refused_logs runs it.
     "rdx_rr_owners|rdx_rr_owners|rdx_rr_owners::*|rdx_rr_owners.rs:28:5: .*conflicting mutable borrow: predecessors disagree on the borrowed place"
+    # The destructor of an associated type follows the Drop impls its value reaches. One that is
+    # not extracted, where no body drops the type, is refused at the impl (assemble.rs functions).
+    "neg_order_destruct_root|neg_order_destruct_root|neg_order_destruct_root::*|neg_order_destruct_root.rs:12:1: .*the destructor of an associated type of <Once as std::iter::Iterator> reaches DA, whose Drop impl is not extracted"
 )
 for row in "${neg_unwind[@]}"; do
     IFS='|' read -r label name key want <<< "$row"

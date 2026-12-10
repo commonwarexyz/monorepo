@@ -1,8 +1,12 @@
-# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b
+core.ops.drop.Drop (commonware_utils.thread_local.TakeCleanup _)
 core.default.Default commonware_utils.cache.SlotState
 core.default.Default commonware_utils.cache.ResidentSlot
 core.cmp.PartialEq commonware_utils.cache.Location commonware_utils.cache.Location
 core.clone.Clone commonware_utils.cache.ResidentSlot
+core.ops.drop.Drop (commonware_utils.thread_local.Cached _)
+core.ops.deref.Deref (commonware_utils.thread_local.Cached _)
+core.ops.deref.DerefMut (commonware_utils.thread_local.Cached _)
 core.future.future.Future (commonware_utils.futures.try_join_all.Indexed (Future (core.result.Result _ _)))
 core.future.future.Future (commonware_utils.futures.try_join_all.Unordered (Future (core.result.Result _ _)) _)
 core.iter.traits.iterator.Iterator (commonware_utils.futures.try_join_all.Bounded _)

@@ -1990,10 +1990,7 @@ impl<'c, 'a, 'tcx> Pass<'c, 'a, 'tcx> {
                     }
                 };
                 if self.emit {
-                    let referent = dest_ty.walk().find_map(|a| match a.as_type().map(|t| t.kind()) {
-                        Some(ty::Ref(_, inner, m)) if m.is_mut() => Some(*inner),
-                        _ => None,
-                    });
+                    let referent = crate::types::mut_referent(tcx, dest_ty);
                     let place_ty = match target.as_local().and_then(|l| body.locals[l.as_usize()].lean_ty.clone()) {
                         Some(t) => t,
                         None => self.cx.ty(body.place_ty(tcx, *target).ty, span)?,
@@ -2711,12 +2708,7 @@ impl<'c, 'a, 'tcx> Pass<'c, 'a, 'tcx> {
                 "a result with a mutable reference borrows from a parameter that is not a &mut",
             );
         };
-        let referent = ret_ty
-            .walk()
-            .find_map(|a| match a.as_type().map(|t| t.kind()) {
-                Some(ty::Ref(_, inner, m)) if m.is_mut() => Some(*inner),
-                _ => None,
-            });
+        let referent = crate::types::mut_referent(tcx, ret_ty);
         let (r, p) = (
             self.cx.ty_in(referent.expect("counted"), span)?,
             self.cx.ty(pointee, span)?,

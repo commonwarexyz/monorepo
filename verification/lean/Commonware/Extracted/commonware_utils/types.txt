@@ -1,4 +1,4 @@
-# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b
 commonware_utils.sequence.vec_u64.VecU64
 commonware_utils.futures.try_join_all.Bounded
 commonware_utils.futures.try_join_all.Indexed
@@ -14,6 +14,8 @@ commonware_utils.cache.ResidentSlot
 commonware_utils.cache.SlotState
 commonware_utils.cache.Entry
 commonware_utils.cache.Cache
+commonware_utils.thread_local.TakeCleanup
+commonware_utils.thread_local.Cached
 commonware_utils.futures.shared.WeakShared
 commonware_utils.futures.shared.Inner
 commonware_utils.futures.shared.Shared

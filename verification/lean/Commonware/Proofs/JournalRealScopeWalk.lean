@@ -414,8 +414,8 @@ def commitPostS
   ok r w' :=
     match r with
     | .Ok j' => RepI a.committed j' w' ∧ RepS a.committed j' w'
-    | .Err _ => SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => False ∨ TornJ j w d)) w'
-  crash w' := SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => False ∨ TornJ j w d)) w'
+    | .Err _ => SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => False ∨ TornJX a j w d)) w'
+  crash w' := SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => False ∨ TornJX a j w d)) w'
 
 /-- What an awaited `Inner::sync` from the boxed state of a handle of view `a` leaves, in the
 scope of a reopen: on Ok the boxed state of a handle of the persisted view with the scope. -/
@@ -425,8 +425,8 @@ def syncPostS
   ok r w' :=
     match r with
     | .Ok j' => RepI a.persisted j' w' ∧ RepS a.persisted j' w'
-    | .Err _ => SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => TornR j w d ∨ TornJ j w d)) w'
-  crash w' := SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => TornR j w d ∨ TornJ j w d)) w'
+    | .Err _ => SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => TornR j w d ∨ TornJX a j w d)) w'
+  crash w' := SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => TornR j w d ∨ TornJX a j w d)) w'
 
 section commit
 
@@ -447,7 +447,7 @@ Premises: `RepI a j w`, `RepS a j w`, items of nonzero size.
 theorem commit_innerS [LawProof.OwnerDropsRun RawBytes.callerOwners]
     (a : View A JCfg) (j : Inner Storage A) (w : World) (h : RepI a j w) (hs : RepS a j w)
     (hit : 0 < (FixedRecovery.chunk A).toNat) :
-    wpv (SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => False ∨ TornJ j w d)))
+    wpv (SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => False ∨ TornJX a j w d)))
       (Inner.commit.closure_0 j) (commitPostS a j w) w := by
   obtain ⟨k, -, hr, -⟩ := h.ready
   obtain ⟨-, -, -, -, -, -, g, t, -⟩ := hr.holds
@@ -462,7 +462,7 @@ theorem commit_innerS [LawProof.OwnerDropsRun RawBytes.callerOwners]
   have hv0 := vroomD_rest hr.live hr.home h.cp_quiet (by have := hs.margin; omega)
   have hst : a.start < 2 ^ 64 := by rw [← h.start]; exact UInt64.toNat_lt _
   have hall := (hU.2.and (hN.and (hSt.and hR))).mono (V' := fun v =>
-      SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => False ∨ TornJ j w d)) v ∧
+      SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => False ∨ TornJX a j w d)) v ∧
       SafeAt (NamesS (A := A) a.cfg (loOf a.cfg a.start)) v ∧
       SafeAt (R3Always.StopD (geomOf (A := A) a.cfg) (loOf a.cfg a.start)
         (homeOf a.cfg.partition) k w) v ∧
@@ -518,7 +518,7 @@ Premises: `RepI a j w`, `RepS a j w`, `0 < a.room`, items of nonzero size.
 theorem sync_innerS [LawProof.OwnerDropsRun RawBytes.callerOwners]
     (a : View A JCfg) (j : Inner Storage A) (w : World) (h : RepI a j w) (hs : RepS a j w)
     (hroom0 : 0 < a.room) (hit : 0 < (FixedRecovery.chunk A).toNat) :
-    wpv (SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => TornR j w d ∨ TornJ j w d)))
+    wpv (SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => TornR j w d ∨ TornJX a j w d)))
       (Inner.sync.closure_0 j) (syncPostS a j w) w := by
   obtain ⟨k, -, hr, -⟩ := h.ready
   obtain ⟨-, -, -, -, -, -, g, t, -⟩ := hr.holds
@@ -541,7 +541,7 @@ theorem sync_innerS [LawProof.OwnerDropsRun RawBytes.callerOwners]
   have hend : loOf a.cfg a.start * a.cfg.items_per_blob.val.toNat ≤ j.bounds.«end».toNat := by
     rw [h.size]; exact h.lo_le
   have hall := (hU.2.and (hm.2.and (hN1.and (hN2.and (hV.and hR))))).mono (V' := fun v =>
-      SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => TornR j w d ∨ TornJ j w d)) v ∧
+      SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => TornR j w d ∨ TornJX a j w d)) v ∧
       SafeAt (fun d => d.names a.cfg.partition = []) v ∧
       SafeAt (fun d => d.names (blobsName a.cfg.partition) = [] ∨
         d.names (blobsName a.cfg.partition) =
@@ -600,13 +600,6 @@ open commonware_storage.journal.contiguous.fixed (Journal)
 variable {A : Type} [commonware_codec.codec.FixedSize A]
   [commonware_codec.codec.Write A] [commonware_codec.codec.EncodeSize A]
 
-/-- The clause `torn_crc` with the scope: the exception passes the check of a reopen
-(`torn_crc_clauseU`). -/
-theorem torn_crc_clauseS
-    (a : View A JCfg) (s : Journal Storage A) (w : World) (d : Disk)
-    (h : RealRepS a s w) (ht : RealTornU s w d) : CrcOf (realOps (A := A)) a.cfg d :=
-  torn_crc_clauseU a s w d h.1 ht
-
 omit [commonware_codec.codec.Write A] [commonware_codec.codec.EncodeSize A] in
 /-- The scope reads no answer of the oracle. -/
 theorem RepS.withTape
@@ -623,16 +616,18 @@ theorem rep_tape_clauseS
     RealRepS a s (w.withTape τ) :=
   ⟨h.1.withTape τ, h.2.withTape τ⟩
 
-/-- The clause `sync_spec` at `KeepsS`: `sync_innerS` through the handle. -/
+/-- The clause `sync_spec` at `KeepsS`, with the exception of the call from the world of the
+call: `sync_innerS` through the handle. -/
 theorem sync_clauseS [LawProof.OwnerDropsRun RawBytes.callerOwners]
     (hit : 0 < (FixedRecovery.chunk A).toNat) (a : View A JCfg)
     (s : Journal Storage A) (w : World) (h : RealRepS a s w) (hr : 0 < a.room) :
-    wpv (SafeAt (SyncCrash (KeepsS (A := A)) a (RealTornU s w)))
+    wpv (SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => TornR s._0 w d ∨ TornJX a s._0 w d)))
       (call ((realOps (A := A)).sync s))
-      (syncPost RealRepS (KeepsS (A := A)) a fun _ => RealTornU s w) w := by
-  have hw : wpv (SafeAt (SyncCrash (KeepsS (A := A)) a (RealTornU s w)))
+      (syncPost RealRepS (KeepsS (A := A)) a fun _ d => TornR s._0 w d ∨ TornJX a s._0 w d) w := by
+  have hw : wpv (SafeAt (SyncCrash (KeepsS (A := A)) a
+        (fun d => TornR s._0 w d ∨ TornJX a s._0 w d)))
       (Inner.sync.closure_0 s._0 >>= fun r => pure (rewrap s r))
-      (syncPost RealRepS (KeepsS (A := A)) a fun _ => RealTornU s w) w := by
+      (syncPost RealRepS (KeepsS (A := A)) a fun _ d => TornR s._0 w d ∨ TornJX a s._0 w d) w := by
     refine wpv_rewrap (Q := syncPostS a s._0 w) (sync_innerS a s._0 w h.1 h.2 hr hit) ?_
       (fun _ h => h) id id
     intro r w' hq _
@@ -651,37 +646,30 @@ section commit
 
 variable [PagedInv.PathEnv]
 
-/-- The clause `commit_spec` at `KeepsS`: `commit_innerS` through the handle. -/
+/-- The clause `commit_spec` at `KeepsS`, with the exception of the call from the world of the
+call: `commit_innerS` through the handle. -/
 theorem commit_clauseS [LawProof.OwnerDropsRun RawBytes.callerOwners]
     (hit : 0 < (FixedRecovery.chunk A).toNat) (a : View A JCfg)
     (s : Journal Storage A) (w : World) (h : RealRepS a s w) :
-    wpv (SafeAt (SyncCrash (KeepsS (A := A)) a (RealTornU s w)))
+    wpv (SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => False ∨ TornJX a s._0 w d)))
       (call ((realOps (A := A)).commit s))
-      (commitPost RealRepS (KeepsS (A := A)) a fun _ => RealTornU s w) w := by
-  have hk : ∀ w', SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => False ∨ TornJ s._0 w d)) w' →
-      SafeAt (SyncCrash (KeepsS (A := A)) a (RealTornU s w)) w' := by
-    rintro w' ⟨ht, hc⟩
-    refine ⟨ht, fun d hd => ?_⟩
-    rcases hc d hd with h1 | h1 | h1
-    · exact .inl h1
-    · exact h1.elim
-    · exact .inr (.inr h1)
-  have hw : wpv (SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => False ∨ TornJ s._0 w d)))
+      (commitPost RealRepS (KeepsS (A := A)) a fun _ d => False ∨ TornJX a s._0 w d) w := by
+  have hw : wpv (SafeAt (SyncCrash (KeepsS (A := A)) a (fun d => False ∨ TornJX a s._0 w d)))
       (Inner.commit.closure_0 s._0 >>= fun r => pure (rewrap s r))
-      (commitPost RealRepS (KeepsS (A := A)) a fun _ => RealTornU s w) w := by
+      (commitPost RealRepS (KeepsS (A := A)) a fun _ d => False ∨ TornJX a s._0 w d) w := by
     refine wpv_rewrap (Q := commitPostS a s._0 w) (commit_innerS a s._0 w h.1 h.2 hit) ?_
-      (fun _ h => hk _ h) id id
+      (fun _ h => h) id id
     intro r w' hq _
     cases r with
     | Ok j' => exact hq
-    | Err e => exact hk _ hq
+    | Err e => exact hq
   have hc : call ((realOps (A := A)).commit s) = Journal.commit.closure_0 s := by
     simp only [call, realOps, Journal.commit, pure_bind]
   have he : (Journal.commit.closure_0 s).erase =
       (Inner.commit.closure_0 s._0 >>= fun r => pure (rewrap s r)).erase := by
     rw [commit_body, M.erase_onDrop]
   rw [hc]
-  exact wpv_mono ((wpv_congr_erase he _ _ _).mpr hw) (fun _ _ h => h) id (fun _ h => h) id hk
+  exact (wpv_congr_erase he _ _ _).mpr hw
 
 end commit
 

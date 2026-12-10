@@ -1,4 +1,4 @@
-<!-- Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162 -->
+<!-- Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b -->
 ### commonware_runtime
 
 | defined in | Lean name or instance | Rust item | status |
@@ -26,7 +26,7 @@ Items of other crates, by the crate that defines them. externals.txt names each 
 | ahash | 4 | 0 |
 | alloc | 40 | 11 |
 | bytes | 11 | 3 |
-| core | 307 | 58 |
+| core | 307 | 57 |
 | futures_util | 3 | 2 |
 | lock_api | 18 | 0 |
 | parking_lot | 0 | 3 |

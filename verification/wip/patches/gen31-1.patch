@@ -1,0 +1,1195 @@
+diff --git a/verification/extractor/src/borrows.rs b/verification/extractor/src/borrows.rs
+index 8112898dd1..dad19828f9 100644
+--- a/verification/extractor/src/borrows.rs
++++ b/verification/extractor/src/borrows.rs
+@@ -1652,6 +1652,13 @@ impl<'c, 'a, 'tcx> Pass<'c, 'a, 'tcx> {
+             _ => vec![],
+         };
+         let tenv = ty::TypingEnv::non_body_analysis(tcx, tcx.typeck_root_def_id(body.def_id));
++        // A result that downgrades a mutable borrow to a shared reference reads the place as
++        // the call left it: nothing may change behind that reference.
++        if let Callee::Fn(def, _) = &func {
++            if tcx.def_kind(*def).is_fn_like() {
++                crate::captures::shared_result_frozen(self.cx, tenv, *def, dest_ty, span)?;
++            }
++        }
+         let mut by_generic = false;
+         // Arguments whose mutable references the result wraps at type parameters: the index of
+         // each and the places it brings.
+diff --git a/verification/extractor/src/captures.rs b/verification/extractor/src/captures.rs
+index 947064956a..0b8c90c92e 100644
+--- a/verification/extractor/src/captures.rs
++++ b/verification/extractor/src/captures.rs
+@@ -122,10 +122,81 @@ pub fn rewrite<'tcx>(cx: &Cx<'_, 'tcx>, body: &mut Body<'tcx>, mir: &mir::Body<'
+ }
+ 
+ /// For each input of a function: true when it is a mutable reference whose lifetime the
+-/// result type mentions. Such a borrow stays alive in the result.
++/// result type mentions outside shared references (kept_parts). Such a borrow stays alive in
++/// the result.
+ pub fn kept_borrows<'tcx>(tcx: TyCtxt<'tcx>, def: DefId) -> Vec<bool> {
++    mut_inputs_named(tcx, def, kept_parts)
++}
++
++/// For each input of a function: true when it is a mutable reference whose lifetime the
++/// result type mentions only inside shared references. The result downgrades that borrow: it
++/// freezes the place while the result lives, so the result reads the value the call left
++/// there, which the call hands back as the new value of the argument. Each call checks that
++/// the value behind those references can neither change behind them nor hold a borrow of its
++/// own (shared_result_frozen).
++///
++/// ```text
++///  fn peek(&'a mut self) -> Option<&'a Item>     let (x, it) <- Peekable.peek it
++///  it.peek() == Some(&idx)                       x == some idx
++/// ```
++pub fn downgraded_borrows<'tcx>(tcx: TyCtxt<'tcx>, def: DefId) -> Vec<bool> {
++    let kept = kept_borrows(tcx, def);
++    mut_inputs_named(tcx, def, held_parts)
++        .into_iter()
++        .zip(kept)
++        .map(|(named, kept)| named && !kept)
++        .collect()
++}
++
++/// Refuses a call of def whose result downgrades a mutable borrow (downgraded_borrows) when a
++/// shared reference in the result, at the types of the call, points at a value that can change
++/// behind it or that holds a borrow of its own: one with an UnsafeCell (not Freeze), a raw
++/// pointer or a mutable reference inside, also one that a struct carries in a field (types.rs
++/// mut_refs, as borrows.rs counts it). A write through it would change the place, which the call
++/// already handed back, and a borrow inside would be followed twice: here and by borrows.rs.
++pub fn shared_result_frozen<'tcx>(
++    cx: &crate::cx::Cx<'_, 'tcx>,
++    tenv: ty::TypingEnv<'tcx>,
++    def: DefId,
++    result: Ty<'tcx>,
++    span: rustc_span::Span,
++) -> crate::ir::Res<()> {
++    let tcx = cx.tcx;
++    if !downgraded_borrows(tcx, def).iter().any(|d| *d) {
++        return Ok(());
++    }
++    for a in result.walk() {
++        let Some(ty::Ref(_, inner, m)) = a.as_type().map(|t| t.kind()) else {
++            continue;
++        };
++        if m.is_mut() {
++            continue;
++        }
++        if crate::types::mut_refs(*inner) > 0 {
++            return cx.err(span, format!("the result of {} keeps a mutable borrow as a shared reference to {inner}, which holds a mutable reference of its own", tcx.def_path_str(def)));
++        }
++        let writable = inner.walk().any(|p| {
++            matches!(
++                p.as_type().map(|t| t.kind()),
++                Some(ty::RawPtr(..)) | Some(ty::Ref(_, _, ty::Mutability::Mut))
++            )
++        });
++        if writable || !inner.is_freeze(tcx, tenv) {
++            return cx.err(span, format!("the result of {} keeps a mutable borrow as a shared reference to {inner}, whose value can change behind that reference", tcx.def_path_str(def)));
++        }
++    }
++    Ok(())
++}
++
++/// For each input of a function: true when it is a mutable reference (or a pinned one) whose
++/// lifetime parts(result type) names.
++fn mut_inputs_named<'tcx>(
++    tcx: TyCtxt<'tcx>,
++    def: DefId,
++    parts: fn(Ty<'tcx>) -> Vec<ty::GenericArg<'tcx>>,
++) -> Vec<bool> {
+     let sig = tcx.fn_sig(def).skip_binder().skip_binder();
+-    let output = held_parts(sig.output());
++    let output = parts(sig.output());
+     sig.inputs()
+         .iter()
+         .map(|input| {
+@@ -144,6 +215,23 @@ pub fn kept_borrows<'tcx>(tcx: TyCtxt<'tcx>, def: DefId) -> Vec<bool> {
+         .collect()
+ }
+ 
++/// The parts of a result type that keep a mutable borrow alive: held_parts without the shared
++/// references and what they point at (downgraded_borrows).
++fn kept_parts<'tcx>(output: Ty<'tcx>) -> Vec<ty::GenericArg<'tcx>> {
++    let mut out = Vec::new();
++    let mut walk = output.walk();
++    while let Some(a) = walk.next() {
++        if let Some(ty::Ref(_, inner, m)) = a.as_type().map(|t| t.kind()) {
++            if !m.is_mut() || crate::types::value_ref(*inner) {
++                walk.skip_current_subtree();
++                continue;
++            }
++        }
++        out.push(a);
++    }
++    out
++}
++
+ /// The parts of a result type that can hold a borrow: all of them, except a reference that
+ /// is a value (types.rs value_ref), whose writes go to memory and not to the borrowed place.
+ fn held_parts<'tcx>(output: Ty<'tcx>) -> Vec<ty::GenericArg<'tcx>> {
+diff --git a/verification/extractor/src/drops_gen.rs b/verification/extractor/src/drops_gen.rs
+index f21180e627..f6cdb84627 100644
+--- a/verification/extractor/src/drops_gen.rs
++++ b/verification/extractor/src/drops_gen.rs
+@@ -156,7 +156,7 @@ pub const LENT_METHODS: &[(&str, &str)] = &[
+ pub const LENT_MODELS: &[(&str, usize, &str)] = &[(
+     "std::thread::local::LocalKey::with",
+     1,
+-    "Std/ThreadLocal.lean with'lend: f is called once by value (thread/local.rs 430-438), so where it panics its own drop runs, then the caller's",
++    "Std/ThreadLocal.lean with'lend: f is called once by value (std/src/thread/local.rs 430-438), so where it panics its own drop runs, then the caller's",
+ )];
+ 
+ /// The callable parameter of def when it is on LENT_MODELS.
+diff --git a/verification/extractor/src/overlap.rs b/verification/extractor/src/overlap.rs
+index a3d87c31f0..7319b63ad5 100644
+--- a/verification/extractor/src/overlap.rs
++++ b/verification/extractor/src/overlap.rs
+@@ -1642,6 +1642,12 @@ pub const NAMED: &[(&str, &str, &[&str], &str)] = &[
+         &["core.iter.adapters.enumerate.instIteratorEnumerate"],
+         "helper: the hand model of impl<I: Iterator> Iterator for Enumerate<I> (Std/Adapters.lean)",
+     ),
++    (
++        "core::iter::traits::iterator::Iterator",
++        "core::iter::adapters::peekable::Peekable<I>",
++        &["core.iter.adapters.peekable.instIteratorPeekable"],
++        "helper: the hand model of impl<I: Iterator> Iterator for Peekable<I> (Std/Peekable.lean)",
++    ),
+     (
+         "core::clone::Clone",
+         "futures_util::future::future::shared::Shared<Fut>",
+diff --git a/verification/extractor/src/trust.rs b/verification/extractor/src/trust.rs
+index d0ba2cc2aa..e4240b90eb 100644
+--- a/verification/extractor/src/trust.rs
++++ b/verification/extractor/src/trust.rs
+@@ -82,6 +82,11 @@ const RULES: &[(&str, &str, &str)] = &[
+         "exact.rs call_rules",
+         "Every call that generated code makes of a hand model is a call statement of a generated body or a call through a function item that a generated body uses as a value, and the rules of a call (evidence, range_walk, value_region, check_call, check_closures, by_value_drops) run at both, at the types rustc gives them there, an impl Trait type at the type it hides. Where such a type is one the caller of the body chooses, each rule decides for every instantiation: it refuses, or accepts a bound of the body that states what it needs, which every caller of the body is then checked against at its call. A callable that a free function or an inherent method takes as a type parameter and hands to a model that drops it unrun is a need of the function: every call of it in the generated code must give a callable whose drop runs no code (discards.rs callable_needs), and a theorem about the function itself speaks of such callables. The hand model of a function takes the destructor of each type parameter whose value the function owns by its Rust signature, where that value's drop runs code: Rust drops it on every path that does not move it on, the unwind of a panic among them (discards.rs by_value_drops). The where clauses of every impl of this crate that rustc selects for generated code are checked by evidence where it is selected (cx.rs need_impl).",
+     ),
++    (
++        "downgraded borrows",
++        "captures.rs downgraded_borrows, shared_result_frozen",
++        "A call whose result keeps the mutable borrow of an argument only inside shared references (Peekable::peek, a method that returns &T from &mut self) hands back the new value of that argument at the call, and the result holds the referent as the call left it: Rust freezes the place while the result lives. Refused where the referent can change behind a shared reference or holds a borrow of its own: it holds an UnsafeCell, a raw pointer or a mutable reference, also one that a struct carries in a field (types.rs mut_refs). A mutable reference inside a struct that carries none is refused where it is read.",
++    ),
+     (
+         "wrapped references",
+         "borrows.rs keeps_refs",
+@@ -326,6 +331,10 @@ pub fn page(targets: &str, stats: &str) -> Result<String, String> {
+     for (p, why) in crate::drops_gen::AWAIT_HANDS_BACK {
+         let _ = writeln!(out, "| {p} | {} |", cell(why));
+     }
++    out.push_str("\n## LENT_MODELS (drops_gen.rs)\n\nFunctions of dependencies whose model takes a callable with state and the drops of the caller's unwind edge as lent, each a function of the callable: the callable runs them where it panics, on its state there.\n\n| function | callable parameter | the model that shows it |\n| --- | --- | --- |\n");
++    for (p, k, why) in crate::drops_gen::LENT_MODELS {
++        let _ = writeln!(out, "| {p} | {k} | {} |", cell(why));
++    }
+     out.push_str("\n## LENT_METHODS (drops_gen.rs)\n\nTrait methods whose class field takes the drops of the caller's unwind edge as lent: a call of one whose edge drops a value the call borrows by &mut hands those drops to the method at any Self, and every instance runs them at each of its panics on the value as Rust has it there (an impl of the crate by its body, refused where its body cannot; a hand instance by its model).\n\n| trait method | the class and the rule of its instances |\n| --- | --- |\n");
+     for (p, why) in crate::drops_gen::LENT_METHODS {
+         let _ = writeln!(out, "| {p} | {} |", cell(why));
+diff --git a/verification/extractor/tests/droplogs/src/lib.rs b/verification/extractor/tests/droplogs/src/lib.rs
+index 06d86042bd..7afecade22 100644
+--- a/verification/extractor/tests/droplogs/src/lib.rs
++++ b/verification/extractor/tests/droplogs/src/lib.rs
+@@ -63,6 +63,28 @@ mod rdx_uw_dropwrite_enum;
+ mod rdx_rr_two_guards_field2;
+ #[path = "../../inputs/rdx_order_destruct.rs"]
+ mod rdx_order_destruct;
++#[path = "../../inputs/rdx_downgrade.rs"]
++mod rdx_downgrade;
++#[path = "../../inputs/rdx_peek.rs"]
++mod rdx_peek;
++#[path = "../../inputs/rdx_downgrade_cell.rs"]
++mod rdx_downgrade_cell;
++#[path = "../../inputs/rdx_peek_drop.rs"]
++mod rdx_peek_drop;
++#[path = "../../inputs/rdx_downgrade_carrier.rs"]
++mod rdx_downgrade_carrier;
++#[path = "../../inputs/rdx_downgrade_carrier_option.rs"]
++mod rdx_downgrade_carrier_option;
++#[path = "../../inputs/rdx_downgrade_carrier_shared.rs"]
++mod rdx_downgrade_carrier_shared;
++#[path = "../../inputs/rdx_downgrade_carrier_tuple.rs"]
++mod rdx_downgrade_carrier_tuple;
++#[path = "../../inputs/rdx_downgrade_carrier_nested.rs"]
++mod rdx_downgrade_carrier_nested;
++#[path = "../../inputs/rdx_downgrade_carrier_pattern.rs"]
++mod rdx_downgrade_carrier_pattern;
++#[path = "../../inputs/rdx_peek_items.rs"]
++mod rdx_peek_items;
+ #[path = "../../inputs/rdx_uw_writer.rs"]
+ mod rdx_uw_writer;
+ #[path = "../../inputs/rdx_uw_meta.rs"]
+@@ -433,6 +455,8 @@ fn rows() -> Vec<(String, String)> {
+     add("uw_dropwrite n", sync(rdx_uw_dropwrite::n));
+     add("uw_dropwrite p", sync(rdx_uw_dropwrite::p));
+     add("order_destruct f", sync(rdx_order_destruct::f));
++    add("downgrade f", sync(rdx_downgrade::f));
++    add("peek f", sync(rdx_peek::f));
+     for fail in [true, false] {
+         add(&format!("uw_rpit f fail={fail}"), run(|l| rdx_uw_rpit::f(l, fail), End));
+         add(&format!("uw_rpit block fail={fail}"), run(|l| rdx_uw_rpit::f_block(l, fail), End));
+@@ -823,6 +847,8 @@ const EXPECTED: &[(&str, &str)] = &[
+     ("uw_dropwrite n", "P 2173"),
+     ("uw_dropwrite p", "P 12"),
+     ("order_destruct f", "1111110"),
++    ("downgrade f", "1223"),
++    ("peek f", "1283458"),
+     ("uw_rpit f fail=true", "P 31"),
+     ("uw_rpit block fail=true", "P 41"),
+     ("uw_rpit wrap fail=true", "P 31"),
+@@ -1416,6 +1442,15 @@ const REFUSED: &[(&str, &str)] = &[
+     ("rr_owners b=true", "P 952"),
+     ("rr_owners b=false", "P 529"),
+     ("uw_dropwrite_enum", "17"),
++    ("downgrade_cell", "5"),
++    ("peek_drop", "132"),
++    ("downgrade_carrier", "1106111"),
++    ("downgrade_carrier_option", "1106111"),
++    ("downgrade_carrier_shared", "1106011"),
++    ("downgrade_carrier_tuple", "1106111"),
++    ("downgrade_carrier_nested", "1106111"),
++    ("downgrade_carrier_pattern", "1106111"),
++    ("peek_items", "123"),
+ ];
+ 
+ #[test]
+@@ -1476,6 +1511,21 @@ fn refused_logs() {
+     // A Drop impl of an enum whose drop method replaces the part of a variant: the part drops as
+     // the method left it.
+     rows.push(("uw_dropwrite_enum", sync(rdx_uw_dropwrite_enum::f)));
++    // A write through a shared reference to a Cell that a call lent out of its mutable borrow,
++    // and a Peekable dropped with an item taken ahead.
++    rows.push(("downgrade_cell", sync(rdx_downgrade_cell::f)));
++    rows.push(("peek_drop", sync(rdx_peek_drop::f)));
++    // A shared result of a call that keeps a mutable borrow and reaches a struct that holds a
++    // mutable reference: directly, behind an Option, a shared reference or a tuple, and inside
++    // a struct that is no carrier, read in place or through a pattern.
++    rows.push(("downgrade_carrier", sync(rdx_downgrade_carrier::f)));
++    rows.push(("downgrade_carrier_option", sync(rdx_downgrade_carrier_option::f)));
++    rows.push(("downgrade_carrier_shared", sync(rdx_downgrade_carrier_shared::f)));
++    rows.push(("downgrade_carrier_tuple", sync(rdx_downgrade_carrier_tuple::f)));
++    rows.push(("downgrade_carrier_nested", sync(rdx_downgrade_carrier_nested::f)));
++    rows.push(("downgrade_carrier_pattern", sync(rdx_downgrade_carrier_pattern::f)));
++    // A Peekable over values whose drop runs code, dropped.
++    rows.push(("peek_items", sync(rdx_peek_items::f)));
+     for (name, log) in &rows {
+         println!("{name}: {log}");
+     }
+diff --git a/verification/extractor/tests/inputs/neg_peek_mut.rs b/verification/extractor/tests/inputs/neg_peek_mut.rs
+new file mode 100644
+index 0000000000..98ae4dc7f0
+--- /dev/null
++++ b/verification/extractor/tests/inputs/neg_peek_mut.rs
+@@ -0,0 +1,8 @@
++// Peekable::peek_mut has no model (Std/Peekable.lean): a call of it is refused.
++pub fn f(v: Vec<usize>) -> usize {
++    let mut p = v.into_iter().peekable();
++    if let Some(x) = p.peek_mut() {
++        *x += 1;
++    }
++    p.count()
++}
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade.rs b/verification/extractor/tests/inputs/rdx_downgrade.rs
+new file mode 100644
+index 0000000000..2c11c97084
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade.rs
+@@ -0,0 +1,51 @@
++// A function whose result keeps its mutable borrow only inside shared references: the call hands
++// back the new value of the borrowed place, and the result reads it as the call left it, while
++// Rust freezes the place (captures.rs downgraded_borrows).
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// A counter and the last value it handed out.
++pub struct Counter {
++    pub n: usize,
++    pub last: Option<usize>,
++}
++
++impl Counter {
++    /// Counts one, keeps the count as the last value, and lends it out.
++    pub fn bump(&mut self) -> &usize {
++        self.n += 1;
++        self.last = Some(self.n);
++        &self.n
++    }
++
++    /// The last value, counted first when there is none.
++    pub fn last_or_bump(&mut self) -> Option<&usize> {
++        if self.last.is_none() {
++            self.n += 1;
++            self.last = Some(self.n);
++        }
++        self.last.as_ref()
++    }
++}
++
++/// Appends d to the log.
++fn put(log: &'static AtomicUsize, d: usize) {
++    let v = log.load(Ordering::Relaxed);
++    log.fetch_add(v * 9 + d, Ordering::Relaxed);
++}
++
++/// bump gives 1, then 2; last_or_bump gives 2 without counting; after the last value is taken
++/// it counts 3: 1223.
++pub fn f(log: &'static AtomicUsize) {
++    let mut c = Counter { n: 0, last: None };
++    let a = *c.bump();
++    put(log, a);
++    let b = *c.bump();
++    put(log, b);
++    if let Some(x) = c.last_or_bump() {
++        put(log, *x);
++    }
++    c.last = None;
++    if let Some(x) = c.last_or_bump() {
++        put(log, *x);
++    }
++}
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade_carrier.rs b/verification/extractor/tests/inputs/rdx_downgrade_carrier.rs
+new file mode 100644
+index 0000000000..80d91f6997
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade_carrier.rs
+@@ -0,0 +1,45 @@
++// A method whose result keeps its mutable borrow as a shared reference to a struct that holds a
++// mutable reference.
++// The extractor refuses the call of get in g. Rust: f starts x at 1, get writes 10 through the
++// carried reference and counts 1, its result reads 11, then g writes 100 more and counts 5, so g
++// returns 11 * 100 + 6 = 1106 and x is 111. The log is 1106 * 1000 + x = 1106111.
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// A struct that carries a mutable reference.
++pub struct Carrier<'a> {
++    pub r: &'a mut usize,
++}
++
++/// A carrier and a counter.
++pub struct Holder<'a> {
++    pub c: Carrier<'a>,
++    pub n: usize,
++}
++
++impl<'a> Holder<'a> {
++    /// Writes 10 through the carried reference, counts one, and lends the carrier out.
++    pub fn get(&mut self) -> &Carrier<'a> {
++        *self.c.r += 10;
++        self.n += 1;
++        &self.c
++    }
++}
++
++/// Reads through the lent carrier, then writes 100 more and counts 5.
++pub fn g(h: &mut Holder<'_>) -> usize {
++    let v = *h.get().r;
++    *h.c.r += 100;
++    h.n += 5;
++    v * 100 + h.n
++}
++
++/// Runs g on a holder of x: the log is 1106111.
++pub fn f(log: &'static AtomicUsize) {
++    let mut x = 1;
++    let mut h = Holder {
++        c: Carrier { r: &mut x },
++        n: 0,
++    };
++    let v = g(&mut h);
++    log.store(v * 1000 + x, Ordering::Relaxed);
++}
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade_carrier.toml b/verification/extractor/tests/inputs/rdx_downgrade_carrier.toml
+new file mode 100644
+index 0000000000..fccb11c172
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade_carrier.toml
+@@ -0,0 +1 @@
++roots = ["rdx_downgrade_carrier::g"]
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade_carrier_nested.rs b/verification/extractor/tests/inputs/rdx_downgrade_carrier_nested.rs
+new file mode 100644
+index 0000000000..d599da5c31
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade_carrier_nested.rs
+@@ -0,0 +1,52 @@
++// A method whose result keeps its mutable borrow as a shared reference to a struct whose field is
++// a struct that holds a mutable reference: a carrier inside a carrier.
++// The extractor refuses the call of get in g. Rust: f starts x at 1, get writes 10 through the
++// carried reference and counts 1, its result reads 11, then g writes 100 more and counts 5, so g
++// returns 11 * 100 + 6 = 1106 and x is 111. The log is 1106 * 1000 + x = 1106111.
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// A struct that carries a mutable reference.
++pub struct Carrier<'a> {
++    pub r: &'a mut usize,
++}
++
++/// A struct whose field carries a mutable reference.
++pub struct Wrap<'a> {
++    pub c: Carrier<'a>,
++}
++
++/// A wrapped carrier and a counter.
++pub struct Holder<'a> {
++    pub w: Wrap<'a>,
++    pub n: usize,
++}
++
++impl<'a> Holder<'a> {
++    /// Writes 10 through the inner reference, counts one, and lends the wrapper out.
++    pub fn get(&mut self) -> &Wrap<'a> {
++        *self.w.c.r += 10;
++        self.n += 1;
++        &self.w
++    }
++}
++
++/// Reads through the lent wrapper, then writes 100 more and counts 5.
++pub fn g(h: &mut Holder<'_>) -> usize {
++    let v = *h.get().c.r;
++    *h.w.c.r += 100;
++    h.n += 5;
++    v * 100 + h.n
++}
++
++/// Runs g on a holder of x: the log is 1106111.
++pub fn f(log: &'static AtomicUsize) {
++    let mut x = 1;
++    let mut h = Holder {
++        w: Wrap {
++            c: Carrier { r: &mut x },
++        },
++        n: 0,
++    };
++    let v = g(&mut h);
++    log.store(v * 1000 + x, Ordering::Relaxed);
++}
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade_carrier_nested.toml b/verification/extractor/tests/inputs/rdx_downgrade_carrier_nested.toml
+new file mode 100644
+index 0000000000..13f9700fe4
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade_carrier_nested.toml
+@@ -0,0 +1 @@
++roots = ["rdx_downgrade_carrier_nested::g"]
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade_carrier_option.rs b/verification/extractor/tests/inputs/rdx_downgrade_carrier_option.rs
+new file mode 100644
+index 0000000000..402ae81a96
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade_carrier_option.rs
+@@ -0,0 +1,52 @@
++// A method whose result keeps its mutable borrow as a shared reference to a struct that holds a
++// mutable reference, behind an Option.
++// The extractor refuses the call of get in g. Rust: f starts x at 1, get writes 10 through the
++// carried reference and counts 1, its result reads 11, then g writes 100 more and counts 5, so g
++// returns 11 * 100 + 6 = 1106 and x is 111. The log is 1106 * 1000 + x = 1106111.
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// A struct that carries a mutable reference.
++pub struct Carrier<'a> {
++    pub r: &'a mut usize,
++}
++
++/// A carrier and a counter.
++pub struct Holder<'a> {
++    pub c: Carrier<'a>,
++    pub n: usize,
++}
++
++impl<'a> Holder<'a> {
++    /// Writes 10 through the carried reference, counts one, and lends the carrier out when asked.
++    pub fn get(&mut self, give: bool) -> Option<&Carrier<'a>> {
++        *self.c.r += 10;
++        self.n += 1;
++        if give {
++            Some(&self.c)
++        } else {
++            None
++        }
++    }
++}
++
++/// Reads through the lent carrier, then writes 100 more and counts 5.
++pub fn g(h: &mut Holder<'_>) -> usize {
++    let v = match h.get(true) {
++        Some(c) => *c.r,
++        None => 0,
++    };
++    *h.c.r += 100;
++    h.n += 5;
++    v * 100 + h.n
++}
++
++/// Runs g on a holder of x: the log is 1106111.
++pub fn f(log: &'static AtomicUsize) {
++    let mut x = 1;
++    let mut h = Holder {
++        c: Carrier { r: &mut x },
++        n: 0,
++    };
++    let v = g(&mut h);
++    log.store(v * 1000 + x, Ordering::Relaxed);
++}
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade_carrier_option.toml b/verification/extractor/tests/inputs/rdx_downgrade_carrier_option.toml
+new file mode 100644
+index 0000000000..d92cd2fd4b
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade_carrier_option.toml
+@@ -0,0 +1 @@
++roots = ["rdx_downgrade_carrier_option::g"]
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade_carrier_pattern.rs b/verification/extractor/tests/inputs/rdx_downgrade_carrier_pattern.rs
+new file mode 100644
+index 0000000000..242a6184ad
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade_carrier_pattern.rs
+@@ -0,0 +1,55 @@
++// A method whose result keeps its mutable borrow as a shared reference to a struct whose field is
++// a struct that holds a mutable reference, taken apart by a pattern before the read.
++// The extractor refuses the read in g. Rust: f starts x at 1, get writes 10 through the
++// carried reference and counts 1, its result reads 11, then g writes 100 more and counts 5, so g
++// returns 11 * 100 + 6 = 1106 and x is 111. The log is 1106 * 1000 + x = 1106111.
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// A struct that carries a mutable reference.
++pub struct Carrier<'a> {
++    pub r: &'a mut usize,
++}
++
++/// A struct whose field carries a mutable reference.
++pub struct Wrap<'a> {
++    pub c: Carrier<'a>,
++}
++
++/// A wrapped carrier and a counter.
++pub struct Holder<'a> {
++    pub w: Wrap<'a>,
++    pub n: usize,
++}
++
++impl<'a> Holder<'a> {
++    /// Writes 10 through the inner reference, counts one, and lends the wrapper out.
++    pub fn get(&mut self) -> &Wrap<'a> {
++        *self.w.c.r += 10;
++        self.n += 1;
++        &self.w
++    }
++}
++
++/// Reads the inner carrier of the lent wrapper through a pattern, then writes 100 more and
++/// counts 5.
++pub fn g(h: &mut Holder<'_>) -> usize {
++    let Wrap { c } = h.get();
++    let Carrier { r } = c;
++    let v = **r;
++    *h.w.c.r += 100;
++    h.n += 5;
++    v * 100 + h.n
++}
++
++/// Runs g on a holder of x: the log is 1106111.
++pub fn f(log: &'static AtomicUsize) {
++    let mut x = 1;
++    let mut h = Holder {
++        w: Wrap {
++            c: Carrier { r: &mut x },
++        },
++        n: 0,
++    };
++    let v = g(&mut h);
++    log.store(v * 1000 + x, Ordering::Relaxed);
++}
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade_carrier_pattern.toml b/verification/extractor/tests/inputs/rdx_downgrade_carrier_pattern.toml
+new file mode 100644
+index 0000000000..1d99edff67
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade_carrier_pattern.toml
+@@ -0,0 +1 @@
++roots = ["rdx_downgrade_carrier_pattern::g"]
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade_carrier_shared.rs b/verification/extractor/tests/inputs/rdx_downgrade_carrier_shared.rs
+new file mode 100644
+index 0000000000..f028e66ae6
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade_carrier_shared.rs
+@@ -0,0 +1,41 @@
++// A method whose result keeps its mutable borrow as a shared reference to a shared reference to
++// a struct that holds a mutable reference. The extractor refuses the call of get in g. Rust: f
++// starts x at 1 and writes 10 through the carrier, get counts 1 and its result reads 11, then g
++// counts 5, so g returns 11 * 100 + 6 = 1106 and x is 11. The log is 1106 * 1000 + x = 1106011.
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// A struct that carries a mutable reference.
++pub struct Carrier<'a> {
++    pub r: &'a mut usize,
++}
++
++/// A shared reference to a carrier and a counter.
++pub struct Holder<'c, 'a> {
++    pub c: &'c Carrier<'a>,
++    pub n: usize,
++}
++
++impl<'c, 'a> Holder<'c, 'a> {
++    /// Counts one and lends the reference to the carrier out.
++    pub fn get(&mut self) -> &&'c Carrier<'a> {
++        self.n += 1;
++        &self.c
++    }
++}
++
++/// Reads through the lent reference, then counts 5.
++pub fn g(h: &mut Holder<'_, '_>) -> usize {
++    let v = *h.get().r;
++    h.n += 5;
++    v * 100 + h.n
++}
++
++/// Runs g on a holder of a carrier of x: the log is 1106011.
++pub fn f(log: &'static AtomicUsize) {
++    let mut x = 1;
++    let c = Carrier { r: &mut x };
++    *c.r += 10;
++    let mut h = Holder { c: &c, n: 0 };
++    let v = g(&mut h);
++    log.store(v * 1000 + x, Ordering::Relaxed);
++}
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade_carrier_shared.toml b/verification/extractor/tests/inputs/rdx_downgrade_carrier_shared.toml
+new file mode 100644
+index 0000000000..9421172b4a
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade_carrier_shared.toml
+@@ -0,0 +1 @@
++roots = ["rdx_downgrade_carrier_shared::g"]
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade_carrier_tuple.rs b/verification/extractor/tests/inputs/rdx_downgrade_carrier_tuple.rs
+new file mode 100644
+index 0000000000..ad232ef3ef
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade_carrier_tuple.rs
+@@ -0,0 +1,43 @@
++// A method whose result keeps its mutable borrow as a shared reference to a tuple whose first part
++// is a struct that holds a mutable reference. The extractor refuses the call of get in g. Rust: f
++// starts x at 1, get writes 10 through the carried reference and counts 1, its result reads 11,
++// then g writes 100 more and counts 5, so g returns 11 * 100 + 6 = 1106 and x is 111. The log is
++// 1106 * 1000 + x = 1106111.
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// A struct that carries a mutable reference.
++pub struct Carrier<'a> {
++    pub r: &'a mut usize,
++}
++
++/// A carrier with a counter in a tuple.
++pub struct Holder<'a> {
++    pub t: (Carrier<'a>, usize),
++}
++
++impl<'a> Holder<'a> {
++    /// Writes 10 through the carried reference, counts one, and lends the tuple out.
++    pub fn get(&mut self) -> &(Carrier<'a>, usize) {
++        *self.t.0.r += 10;
++        self.t.1 += 1;
++        &self.t
++    }
++}
++
++/// Reads through the lent tuple, then writes 100 more and counts 5.
++pub fn g(h: &mut Holder<'_>) -> usize {
++    let v = *h.get().0.r;
++    *h.t.0.r += 100;
++    h.t.1 += 5;
++    v * 100 + h.t.1
++}
++
++/// Runs g on a holder of x: the log is 1106111.
++pub fn f(log: &'static AtomicUsize) {
++    let mut x = 1;
++    let mut h = Holder {
++        t: (Carrier { r: &mut x }, 0),
++    };
++    let v = g(&mut h);
++    log.store(v * 1000 + x, Ordering::Relaxed);
++}
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade_carrier_tuple.toml b/verification/extractor/tests/inputs/rdx_downgrade_carrier_tuple.toml
+new file mode 100644
+index 0000000000..e5a3104932
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade_carrier_tuple.toml
+@@ -0,0 +1 @@
++roots = ["rdx_downgrade_carrier_tuple::g"]
+diff --git a/verification/extractor/tests/inputs/rdx_downgrade_cell.rs b/verification/extractor/tests/inputs/rdx_downgrade_cell.rs
+new file mode 100644
+index 0000000000..3e197fd234
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_downgrade_cell.rs
+@@ -0,0 +1,25 @@
++// A function whose result keeps its mutable borrow as a shared reference to a Cell: a write
++// through the result changes the place after the call handed it back, so the extractor refuses
++// the call. Rust writes 5 into the counter: the log is 5.
++use core::cell::Cell;
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// A counter in a cell.
++pub struct Holder {
++    pub c: Cell<usize>,
++}
++
++impl Holder {
++    /// Lends the cell out after it counted one.
++    pub fn cell(&mut self) -> &Cell<usize> {
++        self.c.set(self.c.get() + 1);
++        &self.c
++    }
++}
++
++/// The cell counts 1, the result sets it to 5, and the log reads it: 5.
++pub fn f(log: &'static AtomicUsize) {
++    let mut h = Holder { c: Cell::new(0) };
++    h.cell().set(5);
++    log.store(h.c.get(), Ordering::Relaxed);
++}
+diff --git a/verification/extractor/tests/inputs/rdx_peek.rs b/verification/extractor/tests/inputs/rdx_peek.rs
+new file mode 100644
+index 0000000000..c9209297b7
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_peek.rs
+@@ -0,0 +1,48 @@
++// Peekable over an iterator whose next appends to a log (the model of Peekable, Std/Peekable.lean):
++// a peek runs next once and keeps the item ahead, a second peek and the next after it run none,
++// and a peek at the end keeps None ahead. Rust's logs (tests/droplogs) judge it.
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// Yields 1, 2, 3, then None. Each next appends its count to the log: v becomes 10 v + n.
++pub struct Count {
++    pub log: &'static AtomicUsize,
++    pub n: usize,
++}
++
++impl Iterator for Count {
++    type Item = usize;
++    fn next(&mut self) -> Option<usize> {
++        self.n += 1;
++        let v = self.log.load(Ordering::Relaxed);
++        self.log.fetch_add(v * 9 + self.n, Ordering::Relaxed);
++        if self.n <= 3 { Some(self.n) } else { None }
++    }
++}
++
++/// Appends 8 to the log.
++fn mark(log: &'static AtomicUsize) {
++    let v = log.load(Ordering::Relaxed);
++    log.fetch_add(v * 9 + 8, Ordering::Relaxed);
++}
++
++/// Two peeks and a next run one next (1), the item ahead is 1, a peek then runs the second (2)
++/// and sees 2 (8), two nexts take 2 and run the third (3), a peek runs the fourth (4) and keeps
++/// None ahead, next gives that None, and the next after it runs the fifth (5): 1283458 is
++/// 1, 2, 8, 3, 4, 5, 8 with the end checks.
++pub fn f(log: &'static AtomicUsize) {
++    let mut p = Count { log, n: 0 }.peekable();
++    let _ = p.peek();
++    let _ = p.peek();
++    let a = p.next();
++    if p.peek() == Some(&2) && a == Some(1) {
++        mark(log);
++    }
++    let _ = p.next();
++    let _ = p.next();
++    let _ = p.peek();
++    let end = p.next();
++    let after = p.next();
++    if end.is_none() && after.is_none() {
++        mark(log);
++    }
++}
+diff --git a/verification/extractor/tests/inputs/rdx_peek_drop.roots b/verification/extractor/tests/inputs/rdx_peek_drop.roots
+new file mode 100644
+index 0000000000..53ff1605e8
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_peek_drop.roots
+@@ -0,0 +1 @@
++"rdx_peek_drop::D::Drop"
+\ No newline at end of file
+diff --git a/verification/extractor/tests/inputs/rdx_peek_drop.rs b/verification/extractor/tests/inputs/rdx_peek_drop.rs
+new file mode 100644
+index 0000000000..7ebed7fad8
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_peek_drop.rs
+@@ -0,0 +1,29 @@
++// A Peekable over values whose drops log, dropped with an item taken ahead: Rust drops the
++// iterator (3), then the item ahead (2). The unwind edge of peek drops the peekable, and the
++// extractor hands no lent to a model of another crate: refused at the peek.
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// A value whose drop appends its number to the log: the log v becomes 10 v + id.
++pub struct D {
++    pub log: &'static AtomicUsize,
++    pub id: usize,
++}
++
++impl Drop for D {
++    fn drop(&mut self) {
++        let v = self.log.load(Ordering::Relaxed);
++        self.log.fetch_add(v * 9 + self.id, Ordering::Relaxed);
++    }
++}
++
++/// 1 drops after next took it, then the peekable drops: 3, then the item ahead 2: 132.
++pub fn f(log: &'static AtomicUsize) {
++    let mut v = Vec::new();
++    v.push(D { log, id: 1 });
++    v.push(D { log, id: 2 });
++    v.push(D { log, id: 3 });
++    let mut p = v.into_iter().peekable();
++    drop(p.next());
++    let _ = p.peek();
++    drop(p);
++}
+diff --git a/verification/extractor/tests/inputs/rdx_peek_items.roots b/verification/extractor/tests/inputs/rdx_peek_items.roots
+new file mode 100644
+index 0000000000..d17fe8b788
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_peek_items.roots
+@@ -0,0 +1 @@
++"rdx_peek_items::D::Drop"
+\ No newline at end of file
+diff --git a/verification/extractor/tests/inputs/rdx_peek_items.rs b/verification/extractor/tests/inputs/rdx_peek_items.rs
+new file mode 100644
+index 0000000000..87f6b73e4d
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_peek_items.rs
+@@ -0,0 +1,35 @@
++// A Peekable over a vector of values whose drop runs code. The hand destructor of Peekable binds
++// the destructor of the items as that of an associated type of the iterator, which the extractor
++// does not bind: refused where the peekable is made. Rust: 1 drops, then the peekable drops its
++// iterator (2 3) and no item taken ahead. The log is 123.
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// A value whose drop appends its id to the log: the log v becomes 10 v + id.
++pub struct D {
++    pub log: &'static AtomicUsize,
++    pub id: usize,
++}
++
++impl Drop for D {
++    fn drop(&mut self) {
++        let v = self.log.load(Ordering::Relaxed);
++        self.log.fetch_add(v * 9 + self.id, Ordering::Relaxed);
++    }
++}
++
++/// The values 1, 2 and 3, built by push.
++fn ds(log: &'static AtomicUsize) -> Vec<D> {
++    let mut v = Vec::new();
++    v.push(D { log, id: 1 });
++    v.push(D { log, id: 2 });
++    v.push(D { log, id: 3 });
++    v
++}
++
++/// Takes 1 and drops it, then the peekable: the log is 123.
++pub fn f(log: &'static AtomicUsize) {
++    let mut p = ds(log).into_iter().peekable();
++    let a = p.next();
++    drop(a);
++    drop(p);
++}
+diff --git a/verification/extractor/tests/lean/rdx_downgrade.lean b/verification/extractor/tests/lean/rdx_downgrade.lean
+new file mode 100644
+index 0000000000..d0365b9f3f
+--- /dev/null
++++ b/verification/extractor/tests/lean/rdx_downgrade.lean
+@@ -0,0 +1,35 @@
++
++/-! ## The logs of the Rust program
++
++Each destructor of the program appends its digit to one atomic counter (the log v becomes
++10 v + d). The checks below state the log of the Rust program (tests/droplogs runs it) and
++whether a panic ended the run. -/
++
++/-- The world a program ends in, and whether a panic ended it. -/
++def logRun {α : Type} : Commonware.Prog α → World → Option (Bool × World)
++  | .ret _, w => some (false, w)
++  | .panic, w => some (true, w)
++  | .op e k, w =>
++    match w.exec e with
++    | .next r w' => logRun (k r) w'
++    | _ => none
++  | .mark _ p, w => logRun p w
++  | _, _ => none
++
++/-- Whether a panic ended body, and the log it leaves. -/
++def logOf (body : core.sync.atomic.Atomic Usize → M Unit) : Option (Bool × Nat) :=
++  match (core.sync.atomic.Atomic_Usize.new (0 : Usize)).run 40 (World.init []) with
++  | .ok c w0 =>
++    match logRun ((body c).tree 80) w0 with
++    | some (p, w1) =>
++      match (core.sync.atomic.Atomic_Usize.load c core.sync.atomic.Ordering.Relaxed).run 10 w1 with
++      | .ok v _ => some (p, v.val.toNat)
++      | _ => none
++    | none => none
++  | _ => none
++
++-- Rust: the drop of s replaces a (the old 1 drops) and panics, then a (7) and b (2) drop as the
++
++-- Rust: bump gives 1, then 2, last_or_bump gives 2 without counting, and after the last value
++-- is taken it counts 3: 1223.
++example : logOf (fun c => rdx_downgrade.f c) = some (false, 1223) := by rfl
+diff --git a/verification/extractor/tests/lean/rdx_peek.lean b/verification/extractor/tests/lean/rdx_peek.lean
+new file mode 100644
+index 0000000000..80f72fa887
+--- /dev/null
++++ b/verification/extractor/tests/lean/rdx_peek.lean
+@@ -0,0 +1,36 @@
++
++/-! ## The logs of the Rust program
++
++Each destructor of the program appends its digit to one atomic counter (the log v becomes
++10 v + d). The checks below state the log of the Rust program (tests/droplogs runs it) and
++whether a panic ended the run. -/
++
++/-- The world a program ends in, and whether a panic ended it. -/
++def logRun {α : Type} : Commonware.Prog α → World → Option (Bool × World)
++  | .ret _, w => some (false, w)
++  | .panic, w => some (true, w)
++  | .op e k, w =>
++    match w.exec e with
++    | .next r w' => logRun (k r) w'
++    | _ => none
++  | .mark _ p, w => logRun p w
++  | _, _ => none
++
++/-- Whether a panic ended body, and the log it leaves. -/
++def logOf (body : core.sync.atomic.Atomic Usize → M Unit) : Option (Bool × Nat) :=
++  match (core.sync.atomic.Atomic_Usize.new (0 : Usize)).run 40 (World.init []) with
++  | .ok c w0 =>
++    match logRun ((body c).tree 80) w0 with
++    | some (p, w1) =>
++      match (core.sync.atomic.Atomic_Usize.load c core.sync.atomic.Ordering.Relaxed).run 10 w1 with
++      | .ok v _ => some (p, v.val.toNat)
++      | _ => none
++    | none => none
++  | _ => none
++
++-- Rust: the drop of s replaces a (the old 1 drops) and panics, then a (7) and b (2) drop as the
++
++-- Rust: two peeks and a next run one next (1), a peek runs the second (2) and sees 2 after 1 (8),
++-- two nexts take 2 and run the third (3), a peek runs the fourth (4), next gives the None kept
++-- ahead, and the next after it runs the fifth (5), then the end check (8): 1283458.
++example : logOf (fun c => rdx_peek.f c) = some (false, 1283458) := by rfl
+diff --git a/verification/extractor/tests/run.sh b/verification/extractor/tests/run.sh
+index 099aaaa3d7..abee934860 100755
+--- a/verification/extractor/tests/run.sh
++++ b/verification/extractor/tests/run.sh
+@@ -2051,6 +2051,12 @@ gen_cases+=(rdx_rr_branch rdx_rr_match rdx_rr_rebind rdx_rr_reborrow_phi rdx_rr_
+ # impl a guard uses (rdx_rr_two_guards_field2), and the associated types of Iterator, Add,
+ # Deref, IntoIterator (two of them) and a generic Deref (rdx_order_destruct).
+ gen_cases+=(rdx_rr_two_guards_field2 rdx_order_destruct)
++# A call whose result keeps its mutable borrow only inside shared references hands back the new
++# value of the place, and the result reads it as the call left it (captures.rs
++# downgraded_borrows): a method that counts and lends the count, one that lends a value it may
++# write first (rdx_downgrade), and Peekable::peek over an iterator whose next logs, peeked twice,
++# at the end, and before next (rdx_peek, the model Std/Peekable.lean).
++gen_cases+=(rdx_downgrade rdx_peek)
+ for name in "${gen_cases[@]}"; do
+     write_config "$name"
+     printf 'unwind_edges = ["%s::*"]\n' "$name" >> "$tmp/targets.toml"
+@@ -2096,6 +2102,23 @@ for name in "${gen_cases[@]}"; do
+             echo "ok   gen_${name}_stale (a destructor that drops the parts it was given fails)"
+         fi
+     fi
++    if [ "$name" = rdx_downgrade ]; then
++        # The call of bump hands back the counter it left. A caller that keeps the counter from
++        # before the call counts 1 twice, and the log is no longer that of the Rust program.
++        f="$tmp/out/$name/Funs.lean"
++        back='^  let c : rdx_downgrade.Counter := t[0-9]*$'
++        n=$(grep -c "$back" "$f")
++        sed -i "0,/$back/{//d}" "$f"
++        if [ "$(grep -c "$back" "$f")" -ne $((n - 1)) ]; then
++            echo "FAIL gen_${name}_stale: the edit changes nothing"; failed=1
++        elif gen_lean "$name"; then
++            echo "FAIL gen_${name}_stale: a caller that keeps the place from before the call gives the log of the Rust program"; failed=1
++        elif ! grep -q 'some (false, 1223)' "$tmp/$name.lean.log"; then
++            echo "FAIL gen_${name}_stale: the edit breaks the file elsewhere than the check of f"; failed=1
++        else
++            echo "ok   gen_${name}_stale (a caller that keeps the place from before the call fails)"
++        fi
++    fi
+     if [ "$name" = rdx_uw_writer ]; then
+         # The overflow of the flush drops the drained tip on its unwind edge. Without that drop
+         # the writer drops first and the tip is lost: f at 2^63 logs P 329 where Rust logs P 1329.
+@@ -2389,6 +2412,25 @@ neg_unwind=(
+     # A drop and replace through a reference that control flow picks between two owners: the
+     # borrows pass refuses the use after the join. tests/droplogs refused_logs runs it.
+     "rdx_rr_owners|rdx_rr_owners|rdx_rr_owners::*|rdx_rr_owners.rs:28:5: .*conflicting mutable borrow: predecessors disagree on the borrowed place"
++    # A result that keeps a mutable borrow as a shared reference to a value that can change
++    # behind it (a Cell) is refused at the call. Peekable::peek where its unwind edge drops the
++    # peekable is refused (no lent to a model of another crate yet), Peekable::peek_mut has no
++    # model, and a Peekable over items whose drop runs code is refused where it is made: its hand
++    # destructor binds the destructor of an associated type, which the extractor does not bind.
++    "rdx_downgrade_cell|rdx_downgrade_cell|rdx_downgrade_cell::*|rdx_downgrade_cell.rs:23:5: .*the result of Holder::cell keeps a mutable borrow as a shared reference to std::cell::Cell<usize>, whose value can change behind that reference"
++    "rdx_peek_drop|rdx_peek_drop|rdx_peek_drop::*|rdx_peek_drop.rs:27:13: .*a panic that unwinds out of core::iter::adapters::peekable::Peekable::peek drops a value of type std::iter::Peekable<std::vec::IntoIter<D>> that the call borrows by &mut"
++    "neg_peek_mut|neg_peek_mut|neg_peek_mut::*|neg_peek_mut.rs:4:22: .*std::iter::Peekable::<I>::peek_mut of the crate core has no model"
++    "rdx_peek_items|rdx_peek_items|rdx_peek_items::*|rdx_peek_items.rs:32:13: .*the hand destructor of (core.iter.adapters.peekable.Peekable (alloc.vec.into_iter.IntoIter rdx_peek_items.D alloc.alloc.Global)) takes the instance core.marker.Destruct _, and no part of std::iter::Peekable<std::vec::IntoIter<D>> is that type"
++    # A result that keeps a mutable borrow as a shared reference to a value that holds a mutable
++    # reference that borrows.rs counts (a struct that carries one: directly, behind an Option, a
++    # shared reference or in a tuple) is refused at the call. One inside a struct that carries
++    # none is refused where it is read, in place or through a pattern.
++    "rdx_downgrade_carrier|rdx_downgrade_carrier|rdx_downgrade_carrier::*|rdx_downgrade_carrier.rs:30:14: .*the result of Holder::<'a>::get keeps a mutable borrow as a shared reference to Carrier<'_>, which holds a mutable reference of its own"
++    "rdx_downgrade_carrier_option|rdx_downgrade_carrier_option|rdx_downgrade_carrier_option::*|rdx_downgrade_carrier_option.rs:34:19: .*the result of Holder::<'a>::get keeps a mutable borrow as a shared reference to Carrier<'_>, which holds a mutable reference of its own"
++    "rdx_downgrade_carrier_shared|rdx_downgrade_carrier_shared|rdx_downgrade_carrier_shared::*|rdx_downgrade_carrier_shared.rs:28:14: .*the result of Holder::<'c, 'a>::get keeps a mutable borrow as a shared reference to &Carrier<'_>, which holds a mutable reference of its own"
++    "rdx_downgrade_carrier_tuple|rdx_downgrade_carrier_tuple|rdx_downgrade_carrier_tuple::*|rdx_downgrade_carrier_tuple.rs:29:14: .*the result of Holder::<'a>::get keeps a mutable borrow as a shared reference to (Carrier<'_>, usize), which holds a mutable reference of its own"
++    "rdx_downgrade_carrier_nested|rdx_downgrade_carrier_nested|rdx_downgrade_carrier_nested::*|rdx_downgrade_carrier_nested.rs:35:13: .*a mutable reference stored inside a value is dereferenced"
++    "rdx_downgrade_carrier_pattern|rdx_downgrade_carrier_pattern|rdx_downgrade_carrier_pattern::*|rdx_downgrade_carrier_pattern.rs:38:13: .*a mutable reference stored inside a value is dereferenced"
+     # The destructor of an associated type follows the Drop impls its value reaches. One that is
+     # not extracted, where no body drops the type, is refused at the impl (assemble.rs functions).
+     "neg_order_destruct_root|neg_order_destruct_root|neg_order_destruct_root::*|neg_order_destruct_root.rs:12:1: .*the destructor of an associated type of <Once as std::iter::Iterator> reaches DA, whose Drop impl is not extracted"
+diff --git a/verification/lean/Commonware/Core/TrustPage.lean b/verification/lean/Commonware/Core/TrustPage.lean
+index a17298e437..d2e5c7d58d 100644
+--- a/verification/lean/Commonware/Core/TrustPage.lean
++++ b/verification/lean/Commonware/Core/TrustPage.lean
+@@ -942,7 +942,15 @@ def refusedUses : List (String × List String) := [
+     "The survey of extract.sh, whose output is never built, declares them instead.",
+     ["neg_dep_unwrap_or", "neg_dep_option_xor", "neg_dep_slice_inclusive",
+       "neg_dep_bound_inclusive", "neg_dep_vec_from_slice", "neg_dep_option_lt",
+-      "neg_std_skip_hint", "neg_put_chain"])]
++      "neg_std_skip_hint", "neg_put_chain"]),
++  ("Peekable (Std/Peekable.lean): peekable, peek, next, size_hint and the drop. Every other " ++
++    "method of Peekable and every override of an Iterator method on it has no model and is " ++
++    "refused at its call. A call of peek whose unwind edge drops a value the call borrows by " ++
++    "&mut is refused: peek takes no drops of its caller as lent (drops_gen.rs written_check). " ++
++    "A Peekable over an iterator whose items drop with code is refused where it would drop: " ++
++    "its hand destructor binds the destructor of the items as that of an associated type of " ++
++    "the iterator, which the extractor does not bind (overlap.rs hand_matches).",
++    ["neg_peek_mut", "rdx_peek_drop", "rdx_peek_items"])]
+ 
+ /-- The section of TRUST.md on the uses of dependencies that the extractor refuses. Each test
+ it names must be a case of extractor/tests/run.sh. -/
+diff --git a/verification/lean/Commonware/Std/ModelShapesAll.lean b/verification/lean/Commonware/Std/ModelShapesAll.lean
+index ac81e4f5a6..29b8dcb58c 100644
+--- a/verification/lean/Commonware/Std/ModelShapesAll.lean
++++ b/verification/lean/Commonware/Std/ModelShapesAll.lean
+@@ -55,6 +55,7 @@ import Commonware.Std.ModelShapes
+ import Commonware.Std.NonZeroLaws
+ import Commonware.Std.Opaque
+ import Commonware.Std.Panicking
++import Commonware.Std.Peekable
+ import Commonware.Std.Prelude
+ import Commonware.Std.RangeBounds
+ import Commonware.Std.RawDrops
+diff --git a/verification/lean/Commonware/Std/Peekable.lean b/verification/lean/Commonware/Std/Peekable.lean
+new file mode 100644
+index 0000000000..4a5781ab5c
+--- /dev/null
++++ b/verification/lean/Commonware/Std/Peekable.lean
+@@ -0,0 +1,104 @@
++import Commonware.Std.Adapters
++
++/-!
++# `Iterator::peekable` and `Peekable`
++
++```text
++ Rust (nightly-2026-11-12 core/src/iter)      Lean
++ iter.peekable()  (traits/iterator.rs 1129,   Peekable: the iterator and no item taken ahead
++   adapters/peekable.rs 24-26)
++ Peekable::peek  (peekable.rs 216-219)       the item taken ahead, else next of the iterator,
++                                             kept as the item taken ahead (also a None)
++ Peekable::next  (peekable.rs 38-43)         the item taken ahead, else next of the iterator
++ Peekable::size_hint  (peekable.rs 76-89)    the inner hint plus the item taken ahead, or
++                                             (0, Some(0)) after a peek found the end
++ drop  (peekable.rs 17-21)                   the iterator, then the item taken ahead
++```
++
++`peek` returns a reference into the `Peekable`. The extractor passes the referent as a value: the
++mutable borrow of `peek` turns into a shared one for the life of the result, so nothing changes
++the item while the result lives (extractor captures.rs downgraded_borrows). A panic of the inner
++`next` inside `peek` or `next` leaves the `Peekable` with its iterator as `next` left it and no
++item taken ahead, where the drops `lent` of the caller run, as in Rust.
++
++The other methods of `Peekable` (`peek_mut`, `next_if`, `next_if_eq`, `next_if_map`) and its
++overrides of `count`, `nth`, `last`, `fold`, `try_fold` and `next_back` have no model: a call of
++one is refused where the extractor meets it.
++-/
++
++/-- `core::iter::Peekable<I>` (peekable.rs 17-21): the inner iterator, then the item taken ahead:
++`none` when nothing was taken, `some none` when a peek found the end. -/
++structure core.iter.adapters.peekable.Peekable (I : Type) [core.iter.traits.iterator.Iterator I]
++    where
++  iter : I
++  peeked : Option (Option (core.iter.traits.iterator.Iterator.Item I))
++
++namespace core.iter.adapters.peekable.Peekable
++
++open core.iter.traits.iterator
++
++variable {I : Type} [Iterator I]
++
++/-- `Peekable::peek` (peekable.rs 216-219): `self.peeked.get_or_insert_with(|| iter.next())`, as
++a reference. The item taken ahead when there is one, else `next` of the iterator under the drops
++`lent` of the caller, kept as the item taken ahead. -/
++def peek (p : Peekable I) (lent : List (Peekable I → M Unit) := []) :
++    M (Option (Iterator.Item I) × Peekable I) :=
++  match p.peeked with
++  | some x => pure (x, p)
++  | none => do
++    let (x, it) ← Iterator.next p.iter (lent := lent.map fun l i => l { p with iter := i })
++    pure (x, { iter := it, peeked := some x })
++
++end core.iter.adapters.peekable.Peekable
++
++/-- `Iterator::peekable` (traits/iterator.rs 1129, `Peekable::new`, peekable.rs 24-26): the
++iterator with no item taken ahead. It owns the iterator and takes its destructor, which it never
++runs: nothing between can panic. -/
++def core.iter.traits.iterator.Iterator.peekable {Self : Type}
++    [core.iter.traits.iterator.Iterator Self] [core.marker.Destruct Self] (self : Self) :
++    M (core.iter.adapters.peekable.Peekable Self) :=
++  pure ⟨self, none⟩
++
++/-- `Iterator for Peekable<I>` (peekable.rs 34-89). `next` (38-43): `self.peeked.take()`, then its
++item, else `next` of the iterator with nothing taken ahead, under the drops `lent` of the caller.
++`size_hint` (76-89): `(0, Some(0))` after a peek found the end, else the inner hint plus one for
++an item taken ahead, the lower bound saturating and the upper bound checked. -/
++instance core.iter.adapters.peekable.instIteratorPeekable {I : Type}
++    [core.iter.traits.iterator.Iterator I] :
++    core.iter.traits.iterator.Iterator (core.iter.adapters.peekable.Peekable I) where
++  Item := core.iter.traits.iterator.Iterator.Item I
++  next p lent :=
++    match p.peeked with
++    | some x => pure (x, { p with peeked := none })
++    | none => do
++      let (x, it) ← core.iter.traits.iterator.Iterator.next p.iter
++        (lent := lent.map fun l i => l { iter := i, peeked := none })
++      pure (x, { iter := it, peeked := none })
++  size_hint p :=
++    match p.peeked with
++    | some none => pure (⟨0⟩, some ⟨0⟩)
++    | peeked => do
++      let n : Nat := if peeked.isSome then 1 else 0
++      let (lo, hi) ← core.iter.traits.iterator.Iterator.size_hint p.iter
++      let max := 18446744073709551615
++      let lo' := Commonware.Std.Iter.usz (min (lo.val.toNat + n) max)
++      let hi' := hi.bind fun h =>
++        if h.val.toNat + n ≤ max then some (Commonware.Std.Iter.usz (h.val.toNat + n)) else none
++      pure (lo', hi')
++
++/-- The drop of a `Peekable` drops its fields in order (peekable.rs 17-21): the iterator, then
++the item taken ahead. A panic in the first drop still runs the second. The instance of
++`Iterator` comes from the type, so a use binds the destructors alone. -/
++instance core.iter.adapters.peekable.instDestructPeekable {I : Type}
++    {inst : core.iter.traits.iterator.Iterator I} [core.marker.Destruct I]
++    [core.marker.Destruct (core.iter.traits.iterator.Iterator.Item I)] :
++    core.marker.Destruct (core.iter.adapters.peekable.Peekable I) where
++  drop_glue p := M.dropParts [core.mem.drop_glue p.iter, core.mem.drop_glue p.peeked]
++
++/-- An item of a `Peekable` is an item of the inner iterator, which drops as that iterator's
++items do. -/
++instance core.iter.adapters.peekable.instItemDropPeekable {I : Type}
++    [core.iter.traits.iterator.Iterator I] [Commonware.Std.ItemDrop I] :
++    Commonware.Std.ItemDrop (core.iter.adapters.peekable.Peekable I) :=
++  ⟨fun x => Commonware.Std.ItemDrop.drop_item (I := I) x⟩
+diff --git a/verification/lean/Commonware/Std/Prelude.lean b/verification/lean/Commonware/Std/Prelude.lean
+index 08976a52e3..1a7fd8235a 100644
+--- a/verification/lean/Commonware/Std/Prelude.lean
++++ b/verification/lean/Commonware/Std/Prelude.lean
+@@ -25,6 +25,7 @@ import Commonware.Std.Adapters
+ import Commonware.Std.ExactSize
+ import Commonware.Std.IterMore
+ import Commonware.Std.Flatten
++import Commonware.Std.Peekable
+ import Commonware.Std.Sync
+ import Commonware.Std.ThreadLocal
+ import Commonware.Std.Weak

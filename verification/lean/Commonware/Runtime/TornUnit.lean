@@ -24,12 +24,17 @@ A whole crash of `v` for unit `u` (`wholeCrashes`):
   (`Disk.failedWrite`), leave a torn unit. A completed SYNC write is not pending.
 - every pending resize that lands and reaches the unit (`Reaches`) comes with a landed write of
   the same blob that covers all of it: one logged after the resize, or the last write logged
-  before it that shares a byte with the unit. So a shrinking rewrite whose resize landed and
-  whose write did not, which leaves the old bytes cut short, leaves a torn unit, also when an
-  older SYNC write of the blob covers the unit. That older write may cover the unit exactly, so
-  that the blob shows it whole: a SYNC write of a 12-byte copy over 20 bytes, an unsynced write
-  of the next copy dropped, a resize to 12 landed. That crash state needs no coincidence and
-  counts as torn all the same. A reset to length zero leaves an empty blob and needs no write.
+  before it that shares a byte with the unit, or an older landed write that ends at or before
+  the length of the resize when every later write before the resize that shares a byte with the
+  unit was dropped. The blob then shows that older write whole. So a shrinking rewrite whose
+  resize landed and whose write did not, which leaves the old bytes cut short, leaves a torn
+  unit: an older write that covers the unit ends past the cut. A SYNC write of a 12-byte copy
+  over 20 bytes, an unsynced write of the next copy dropped, a resize to 12 landed, leaves the
+  12-byte copy whole (`JournalTornScope.state1_refused`). A reset to length zero leaves an
+  empty blob and needs no write. A resize with no write logged before it needs one as well. The
+  model logs a failed resize as a resize to the length it reached (`Disk.completeResize`), so
+  such a log may be a reset that stopped part way. A completed resize counts as torn with it: 13
+  bytes, a resize to 12 landed, nothing else logged (`JournalTornScope.state5_tornAt`).
 - every other choice (the order of the requests in flight, the names a crash settles, the
   partitions it keeps) is as free as in any crash.
 
@@ -119,7 +124,9 @@ def Reaches (len : Nat) (u : CheckedUnit) (e : Disk) : Prop :=
 /-- The disks a crash at world `w` can leave when every pending write and resize lands entirely
 or not at all, every landed write without the SYNC option that shares a byte with unit `u`
 covers it, and every landed resize that reaches `u` comes with a landed write that covers it:
-one logged after the resize, or the last write before it that shares a byte with `u`. -/
+one logged after the resize, or one logged before it such that every write in between that
+shares a byte with `u` was dropped, and then the cover ends at or before the length of the
+resize. -/
 def wholeCrashes (w : World) (u : CheckedUnit) (e : Disk) : Prop :=
   ∃ order choices cuts pick bare parts, order.Perm ((inflight w).map (·.1)) ∧
     (∀ i j, (cuts i j).Whole) ∧
@@ -135,7 +142,8 @@ def wholeCrashes (w : World) (u : CheckedUnit) (e : Disk) : Prop :=
         (sy = true ∨ cuts i k' = Cut.all) ∧ Covers off b.size (u.spans e) ∧
         (k < k' ∨ ∀ k'' off' b' sy', k' < k'' → k'' < k →
           (Disk.interruptAllWhole order choices w.disk).logAt i k'' = some (.write off' b' sy') →
-          ¬ Overlaps off' b'.size (u.spans e))
+          Overlaps off' b'.size (u.spans e) →
+          sy' = false ∧ cuts i k'' ≠ Cut.all ∧ off + b.size ≤ len)
 
 /-- Disk `d`, a crash state of world `w`, holds on unit `u` bytes that are a partial
 application of a write or resize pending in `w`: no whole crash of `w` leaves them. -/

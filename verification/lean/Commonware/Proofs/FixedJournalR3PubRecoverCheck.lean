@@ -202,7 +202,8 @@ theorem holdsCopy_fileAt (q : String) (i : Nat) (hi : i < 2) (wr : Wrap) (hid : 
     HoldsCopy (worldAt q).disk q i wr #[] (fileAt q i) := by
   match i, hi with
   | 0, _ =>
-    refine ⟨by rw [hid]; rfl, rfl, rfl, rfl, rfl, ?_, rfl, fun _ h => absurd h List.not_mem_nil⟩
+    refine ⟨by rw [hid]; rfl, rfl, rfl, rfl, rfl, ?_, rfl, fun _ h => absurd h List.not_mem_nil,
+      .inl rfl⟩
     intro j g hj hg
     rcases j with _ | _ | j
     · exact absurd hid.symm hj
@@ -212,7 +213,8 @@ theorem holdsCopy_fileAt (q : String) (i : Nat) (hi : i < 2) (wr : Wrap) (hid : 
       exact ⟨by simp [fileAt, nameOf], by simp [fileAt]⟩
     · simp [worldAt] at hg
   | 1, _ =>
-    refine ⟨by rw [hid]; rfl, rfl, rfl, rfl, rfl, ?_, rfl, fun _ h => absurd h List.not_mem_nil⟩
+    refine ⟨by rw [hid]; rfl, rfl, rfl, rfl, rfl, ?_, rfl, fun _ h => absurd h List.not_mem_nil,
+      .inl rfl⟩
     intro j g hj hg
     rcases j with _ | _ | j
     · simp only [worldAt, List.getElem?_cons_zero, Option.some.injEq] at hg

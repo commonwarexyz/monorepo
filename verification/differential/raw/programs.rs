@@ -4,11 +4,11 @@
 //! raw/miri.py runs every program under Miri.
 //!
 //! ```text
-//!  name       std docs                      native run  model                Miri
-//!  ub_*       undefined behaviour           never       undefined behaviour  reports UB
-//!  alias_*    undefined by an aliasing      yes         defined: the model   reports UB under a
-//!             rule of from_raw_parts_mut                has no aliasing      borrow model only
-//!                                                       rules
+//!  name       std docs                      native run  expected result      Miri
+//!  ub_*       undefined behaviour           never       ub                   reports UB
+//!  alias_*    undefined by an aliasing      never       that of its defined  reports UB under a
+//!             rule of from_raw_parts_mut                pair: the model has  borrow model only
+//!                                                       no aliasing rules
 //!  any other  defined                       yes         the native result    the native result
 //! ```
 #![allow(dead_code)]
@@ -262,6 +262,20 @@ pub fn alias_read_write(vals: &[u8], v: u8) -> u64 {
     let d = digest(unsafe { std::slice::from_raw_parts(p, n) });
     s[0] = v;
     let e = digest(unsafe { std::slice::from_raw_parts(p, n) });
+    unsafe { dealloc(p, layout(n)) };
+    d + e
+}
+
+/// The defined pair of alias_read_write: the reads go through the mutable slice, so no other
+/// pointer accesses the memory while it lives.
+pub fn slice_read_write(vals: &[u8], v: u8) -> u64 {
+    let n = vals.len();
+    let p = unsafe { alloc(layout(n)) };
+    unsafe { ptr::copy_nonoverlapping(vals.as_ptr(), p, n) };
+    let s = unsafe { std::slice::from_raw_parts_mut(p, n) };
+    let d = digest(s);
+    s[0] = v;
+    let e = digest(s);
     unsafe { dealloc(p, layout(n)) };
     d + e
 }

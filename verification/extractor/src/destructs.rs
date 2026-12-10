@@ -174,6 +174,8 @@ pub fn chain<'tcx>(
                 if let Some(reqs) = generated_reqs(cx, adt.did())? {
                     let name = name_for(&cx.lean_name(adt.did())?);
                     push(name, out);
+                    // The Cell instances its destructor takes, which Lean's search gives here.
+                    crate::cells::destructor(cx, adt.did(), *args, ty, span)?;
                     for r in reqs {
                         let r = ty::EarlyBinder::bind(tcx, r)
                             .instantiate(tcx, *args)
@@ -257,9 +259,14 @@ pub fn chain<'tcx>(
             push("core.marker.Destruct.none".into(), out);
             Ok(())
         }
+        // A fn pointer is the code of the function it points to, which drops nothing (fnptr.rs).
+        ty::FnPtr(..) => {
+            push("core.marker.Destruct.none".into(), out);
+            Ok(())
+        }
         // A callable that drops with code is a callable without state, whose hand destructor
         // runs the drop it carries (fnstate.rs callable_ty). Any other one drops without code.
-        ty::Closure(..) | ty::FnDef(..) | ty::FnPtr(..) => cx.err(
+        ty::Closure(..) | ty::FnDef(..) => cx.err(
             span,
             format!("a drop of the callable {ty}, whose Lean value {text} carries no destructor"),
         ),

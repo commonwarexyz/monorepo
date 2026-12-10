@@ -1,4 +1,4 @@
-<!-- Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162 -->
+<!-- Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b -->
 ## commonware_utils
 
 ### utils/src/cache.rs
@@ -121,3 +121,16 @@ extracted 6, opaque 0, erased 0, not selected 2, blocked 0
 | 40 | Write::write | extracted |  |
 | 48 | EncodeSize::encode_size | extracted |  |
 | 57 | Read::read_cfg | extracted |  |
+
+### utils/src/thread_local.rs
+
+extracted 6, opaque 0, erased 0, not selected 0, blocked 0
+
+| line | function | status | detail |
+| --- | --- | --- | --- |
+| 55 | TakeCleanup::disarm | extracted |  |
+| 61 | Drop::drop | extracted |  |
+| 95 | Cached::take | extracted |  |
+| 133 | Deref::deref | extracted |  |
+| 139 | DerefMut::deref_mut | extracted |  |
+| 145 | Drop::drop | extracted |  |

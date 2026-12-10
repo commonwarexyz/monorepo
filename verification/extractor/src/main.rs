@@ -52,6 +52,7 @@ mod erase;
 mod exact;
 mod extract;
 mod fields;
+mod fnptr;
 mod fnstate;
 mod forward;
 mod futcount;

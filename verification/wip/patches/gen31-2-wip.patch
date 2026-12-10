@@ -1,0 +1,403 @@
+diff --git a/verification/extractor/src/drops_gen.rs b/verification/extractor/src/drops_gen.rs
+index f6cdb84627..5d9972f435 100644
+--- a/verification/extractor/src/drops_gen.rs
++++ b/verification/extractor/src/drops_gen.rs
+@@ -159,6 +159,25 @@ pub const LENT_MODELS: &[(&str, usize, &str)] = &[(
+     "Std/ThreadLocal.lean with'lend: f is called once by value (std/src/thread/local.rs 430-438), so where it panics its own drop runs, then the caller's",
+ )];
+ 
++/// Functions of dependencies whose model takes the drops of its caller's unwind edge as lent,
++/// each a function of the value the call borrows by &mut, and runs them where it panics, on that
++/// value as it left it there. A call whose unwind edge drops what it borrows hands those drops to
++/// the model (Gen::sync_lent_site). Each row names the model that shows it.
++///
++/// ~~~text
++///  o.v.resize(n, x)    edge drops o    Vec.resize o.v n x (lent := [fun v => drop { o with v }])
++/// ~~~
++pub const LENT_FNS: &[(&str, &str)] = &[(
++    "alloc::vec::Vec::resize",
++    "Std/Collections.lean resize: a panic of the reserve, of a clone of the value or of a dropped element drops the value unless it was written, then runs the lent on the vector with what was written before it (alloc/src/vec/mod.rs 3635-3643, spec_extend_with.rs 13-37: SetLenOnDrop counts each clone as it is written)",
++)];
++
++/// True when def is on LENT_FNS.
++fn lent_fn(cx: &Cx<'_, '_>, def: DefId) -> bool {
++    crate::names::path(cx.tcx, def)
++        .is_ok_and(|p| LENT_FNS.iter().any(|(f, _)| *f == crate::names::rust_path(&p)))
++}
++
+ /// The callable parameter of def when it is on LENT_MODELS.
+ pub fn lent_model(cx: &Cx<'_, '_>, def: DefId) -> Option<usize> {
+     let path = crate::names::rust_path(&crate::names::path(cx.tcx, def).ok()?);
+@@ -2912,7 +2931,9 @@ impl<'a, 'b, 'tcx> Gen<'a, 'b, 'tcx> {
+                 {
+                     return Ok(false);
+                 }
+-                let found = if takes_sync_lent(cx, def)? || (*lend && lent_model(cx, def).is_some())
++                let found = if takes_sync_lent(cx, def)?
++                    || (*lend && lent_model(cx, def).is_some())
++                    || lent_fn(cx, def)
+                 {
+                     Some((def, gargs))
+                 } else if tcx.trait_of_assoc(def).is_some_and(|t| !tcx.is_fn_trait(t)) {
+diff --git a/verification/extractor/src/trust.rs b/verification/extractor/src/trust.rs
+index e4240b90eb..f969ad4568 100644
+--- a/verification/extractor/src/trust.rs
++++ b/verification/extractor/src/trust.rs
+@@ -335,6 +335,10 @@ pub fn page(targets: &str, stats: &str) -> Result<String, String> {
+     for (p, k, why) in crate::drops_gen::LENT_MODELS {
+         let _ = writeln!(out, "| {p} | {k} | {} |", cell(why));
+     }
++    out.push_str("\n## LENT_FNS (drops_gen.rs)\n\nFunctions of dependencies whose model takes the drops of the caller's unwind edge as lent, each a function of the value the call borrows by &mut: the model runs them where it panics, on that value as it left it there.\n\n| function | the model that shows it |\n| --- | --- |\n");
++    for (p, why) in crate::drops_gen::LENT_FNS {
++        let _ = writeln!(out, "| {p} | {} |", cell(why));
++    }
+     out.push_str("\n## LENT_METHODS (drops_gen.rs)\n\nTrait methods whose class field takes the drops of the caller's unwind edge as lent: a call of one whose edge drops a value the call borrows by &mut hands those drops to the method at any Self, and every instance runs them at each of its panics on the value as Rust has it there (an impl of the crate by its body, refused where its body cannot; a hand instance by its model).\n\n| trait method | the class and the rule of its instances |\n| --- | --- |\n");
+     for (p, why) in crate::drops_gen::LENT_METHODS {
+         let _ = writeln!(out, "| {p} | {} |", cell(why));
+diff --git a/verification/extractor/tests/droplogs/src/lib.rs b/verification/extractor/tests/droplogs/src/lib.rs
+index 7afecade22..6cfa4fa7e9 100644
+--- a/verification/extractor/tests/droplogs/src/lib.rs
++++ b/verification/extractor/tests/droplogs/src/lib.rs
+@@ -67,6 +67,8 @@ mod rdx_order_destruct;
+ mod rdx_downgrade;
+ #[path = "../../inputs/rdx_peek.rs"]
+ mod rdx_peek;
++#[path = "../../inputs/rdx_resize.rs"]
++mod rdx_resize;
+ #[path = "../../inputs/rdx_downgrade_cell.rs"]
+ mod rdx_downgrade_cell;
+ #[path = "../../inputs/rdx_peek_drop.rs"]
+@@ -457,6 +459,11 @@ fn rows() -> Vec<(String, String)> {
+     add("order_destruct f", sync(rdx_order_destruct::f));
+     add("downgrade f", sync(rdx_downgrade::f));
+     add("peek f", sync(rdx_peek::f));
++    add("resize f", sync(rdx_resize::f));
++    add("resize grow_panic", sync(rdx_resize::grow_panic));
++    add("resize shrink", sync(rdx_resize::shrink));
++    add("resize overflow", sync(rdx_resize::overflow));
++    add("resize guarded", sync(rdx_resize::guarded));
+     for fail in [true, false] {
+         add(&format!("uw_rpit f fail={fail}"), run(|l| rdx_uw_rpit::f(l, fail), End));
+         add(&format!("uw_rpit block fail={fail}"), run(|l| rdx_uw_rpit::f_block(l, fail), End));
+@@ -849,6 +856,11 @@ const EXPECTED: &[(&str, &str)] = &[
+     ("order_destruct f", "1111110"),
+     ("downgrade f", "1223"),
+     ("peek f", "1283458"),
++    ("resize f", "99712665"),
++    ("resize grow_panic", "P 957126"),
++    ("resize shrink", "23571"),
++    ("resize overflow", "P 5712"),
++    ("resize guarded", "P 958126"),
+     ("uw_rpit f fail=true", "P 31"),
+     ("uw_rpit block fail=true", "P 41"),
+     ("uw_rpit wrap fail=true", "P 31"),
+diff --git a/verification/extractor/tests/inputs/rdx_resize.roots b/verification/extractor/tests/inputs/rdx_resize.roots
+new file mode 100644
+index 0000000000..14bf11c597
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_resize.roots
+@@ -0,0 +1 @@
++"rdx_resize::grow_panic", "rdx_resize::shrink", "rdx_resize::overflow", "rdx_resize::guarded", "rdx_resize::D::Drop", "rdx_resize::D::Clone", "rdx_resize::Owner::Drop", "rdx_resize::Guard::Drop"
+\ No newline at end of file
+diff --git a/verification/extractor/tests/inputs/rdx_resize.rs b/verification/extractor/tests/inputs/rdx_resize.rs
+new file mode 100644
+index 0000000000..090d261e65
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_resize.rs
+@@ -0,0 +1,129 @@
++// Vec::resize at an unwind edge: the model takes the caller's drops as lent (drops_gen.rs
++// LENT_FNS), so a panic inside resize drops the value, then the caller's values with the vector as
++// resize left it, the clones it made before the panic included (Std/WriteBack.lean).
++use core::ops::{Deref, DerefMut};
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// A value whose drop appends its id to the log, one decimal digit per drop: the log v becomes
++/// 10 v + id. A clone appends 9 and has the next id. It panics instead once the log reaches cap.
++pub struct D {
++    pub log: &'static AtomicUsize,
++    pub id: usize,
++    pub cap: usize,
++}
++
++impl Drop for D {
++    fn drop(&mut self) {
++        let v = self.log.load(Ordering::Relaxed);
++        self.log.fetch_add(v * 9 + self.id, Ordering::Relaxed);
++    }
++}
++
++impl Clone for D {
++    fn clone(&self) -> D {
++        let v = self.log.load(Ordering::Relaxed);
++        if v >= self.cap {
++            panic!("clone");
++        }
++        self.log.fetch_add(v * 9 + 9, Ordering::Relaxed);
++        D {
++            log: self.log,
++            id: self.id + 1,
++            cap: self.cap,
++        }
++    }
++}
++
++/// A vector whose drop appends 7 before its elements drop.
++pub struct Owner {
++    pub log: &'static AtomicUsize,
++    pub v: Vec<D>,
++}
++
++impl Drop for Owner {
++    fn drop(&mut self) {
++        let v = self.log.load(Ordering::Relaxed);
++        self.log.fetch_add(v * 9 + 7, Ordering::Relaxed);
++    }
++}
++
++/// A vector behind Deref and DerefMut whose drop appends 8 before its elements drop.
++pub struct Guard {
++    pub log: &'static AtomicUsize,
++    pub v: Vec<D>,
++}
++
++impl Deref for Guard {
++    type Target = Vec<D>;
++    fn deref(&self) -> &Vec<D> {
++        &self.v
++    }
++}
++
++impl DerefMut for Guard {
++    fn deref_mut(&mut self) -> &mut Vec<D> {
++        &mut self.v
++    }
++}
++
++impl Drop for Guard {
++    fn drop(&mut self) {
++        let v = self.log.load(Ordering::Relaxed);
++        self.log.fetch_add(v * 9 + 8, Ordering::Relaxed);
++    }
++}
++
++/// The values 1 to n, at most 3, in a new vector. Built by push: the vec! macro of this
++/// toolchain writes its elements through MaybeUninit, which the extractor refuses.
++fn ds(log: &'static AtomicUsize, n: usize) -> Vec<D> {
++    let mut v = Vec::new();
++    let mut id = 1;
++    while id <= n {
++        v.push(D {
++            log,
++            id,
++            cap: usize::MAX,
++        });
++        id += 1;
++    }
++    v
++}
++
++/// The value the vector grows with: id 5, whose clones panic once the log reaches cap.
++fn five(log: &'static AtomicUsize, cap: usize) -> D {
++    D { log, id: 5, cap }
++}
++
++/// Grows 2 to 5: two clones (99) and the value, then the owner drops (7) and its elements
++/// 1 2 6 6 5. The log is 99712665.
++pub fn f(log: &'static AtomicUsize) {
++    let mut o = Owner { log, v: ds(log, 2) };
++    o.v.resize(5, five(log, usize::MAX));
++}
++
++/// Grows 2 to 5, and the second clone panics: the value drops (5), then the owner as resize
++/// left it (7), with the first clone (1 2 6). The log is P 957126.
++pub fn grow_panic(log: &'static AtomicUsize) {
++    let mut o = Owner { log, v: ds(log, 2) };
++    o.v.resize(5, five(log, 9));
++}
++
++/// Shrinks 3 to 1: 2 and 3 drop, then the value (5), then the owner (7) and 1. The log is 23571.
++pub fn shrink(log: &'static AtomicUsize) {
++    let mut o = Owner { log, v: ds(log, 3) };
++    o.v.resize(1, five(log, usize::MAX));
++}
++
++/// Grows past isize::MAX bytes: the reserve panics before any write, the value drops (5), then
++/// the owner (7) and 1 2. The log is P 5712.
++pub fn overflow(log: &'static AtomicUsize) {
++    let mut o = Owner { log, v: ds(log, 2) };
++    o.v.resize(usize::MAX / 4, five(log, usize::MAX));
++}
++
++/// Through DerefMut, and the second clone panics: the value drops (5), then the guard as resize
++/// left it (8), with the first clone (1 2 6). The log is P 958126.
++pub fn guarded(log: &'static AtomicUsize) {
++    let mut g = Guard { log, v: ds(log, 2) };
++    g.resize(5, five(log, 9));
++}
+diff --git a/verification/extractor/tests/lean/rdx_resize.lean b/verification/extractor/tests/lean/rdx_resize.lean
+new file mode 100644
+index 0000000000..2db5466590
+--- /dev/null
++++ b/verification/extractor/tests/lean/rdx_resize.lean
+@@ -0,0 +1,44 @@
++
++/-! ## The logs of the Rust program
++
++Each destructor of the program appends its digit to one atomic counter (the log v becomes
++10 v + d), and each clone appends 9. The checks below state the log of the Rust program
++(tests/droplogs runs it) and whether a panic ended the run. -/
++
++/-- The world a program ends in, and whether a panic ended it. -/
++def logRun {α : Type} : Commonware.Prog α → World → Option (Bool × World)
++  | .ret _, w => some (false, w)
++  | .panic, w => some (true, w)
++  | .op e k, w =>
++    match w.exec e with
++    | .next r w' => logRun (k r) w'
++    | _ => none
++  | .mark _ p, w => logRun p w
++  | _, _ => none
++
++/-- Whether a panic ended body, and the log it leaves. -/
++def logOf (body : core.sync.atomic.Atomic Usize → M Unit) : Option (Bool × Nat) :=
++  match (core.sync.atomic.Atomic_Usize.new (0 : Usize)).run 40 (World.init []) with
++  | .ok c w0 =>
++    match logRun ((body c).tree 80) w0 with
++    | some (p, w1) =>
++      match (core.sync.atomic.Atomic_Usize.load c core.sync.atomic.Ordering.Relaxed).run 10 w1 with
++      | .ok v _ => some (p, v.val.toNat)
++      | _ => none
++    | none => none
++  | _ => none
++
++-- Rust: 99712665. Two clones of 5 (6 each, 99) and 5 itself grow the vector to 1 2 6 6 5, then
++-- the owner drops (7) and its elements in order.
++example : logOf (fun c => rdx_resize.f c) = some (false, 99712665) := by rfl
++-- Rust: P 957126. The second clone panics: resize drops the value (5), then the caller drops the
++-- owner as resize left it (7) with the first clone in its vector (1 2 6).
++example : logOf (fun c => rdx_resize.grow_panic c) = some (true, 957126) := by rfl
++-- Rust: 23571. The truncate drops 2 and 3, then the value drops (5), then the owner (7) and 1.
++example : logOf (fun c => rdx_resize.shrink c) = some (false, 23571) := by rfl
++-- Rust: P 5712. The reserve of 2^62 - 3 more elements of 24 bytes panics before any write: the
++-- value drops (5), then the owner (7) and 1 2.
++example : logOf (fun c => rdx_resize.overflow c) = some (true, 5712) := by rfl
++-- Rust: P 958126. Through DerefMut: the second clone panics, the value drops (5), then the guard
++-- as resize left it (8) with the first clone (1 2 6).
++example : logOf (fun c => rdx_resize.guarded c) = some (true, 958126) := by rfl
+diff --git a/verification/extractor/tests/run.sh b/verification/extractor/tests/run.sh
+index abee934860..2a5e35aa2c 100755
+--- a/verification/extractor/tests/run.sh
++++ b/verification/extractor/tests/run.sh
+@@ -2057,6 +2057,10 @@ gen_cases+=(rdx_rr_two_guards_field2 rdx_order_destruct)
+ # write first (rdx_downgrade), and Peekable::peek over an iterator whose next logs, peeked twice,
+ # at the end, and before next (rdx_peek, the model Std/Peekable.lean).
+ gen_cases+=(rdx_downgrade rdx_peek)
++# Vec::resize, whose model takes the caller's drops as lent (drops_gen.rs LENT_FNS): grown, a
++# clone that panics with an earlier clone written, shrunk, a reserve past isize::MAX bytes, and
++# through DerefMut, each with the caller's drop of the vector on the unwind edge (rdx_resize).
++gen_cases+=(rdx_resize)
+ for name in "${gen_cases[@]}"; do
+     write_config "$name"
+     printf 'unwind_edges = ["%s::*"]\n' "$name" >> "$tmp/targets.toml"
+diff --git a/verification/lean/Commonware/Std/Collections.lean b/verification/lean/Commonware/Std/Collections.lean
+index a1eac8f6be..af3c398a95 100644
+--- a/verification/lean/Commonware/Std/Collections.lean
++++ b/verification/lean/Commonware/Std/Collections.lean
+@@ -470,6 +470,85 @@ theorem alloc.vec.Vec.truncate_eq {T A : Type} [core.marker.Destruct T]
+     alloc.vec.Vec.truncate self len = pure ((), self.take len.val.toNat) := by
+   simp [alloc.vec.Vec.truncate]
+ 
++/-- `k` clones of `value` pushed onto `v`, each as it is made, then `value` itself
++(alloc/src/vec/spec_extend_with.rs 13-37: the length grows with each write). A clone that
++panics drops `value`, then the drops `lent` of the caller run on the vector as it stands, with
++the clones made before it. -/
++def Commonware.Std.extendWith {T A : Type} [core.clone.Clone T] [core.marker.Destruct T]
++    (lent : List (alloc.vec.Vec T A → M Unit)) (value : T) :
++    Nat → alloc.vec.Vec T A → M (alloc.vec.Vec T A)
++  | 0, v => pure (Array.push v value)
++  | k + 1, v => do
++    let c ← M.unwinding (core.mem.drop_glue value :: lent.map (· v))
++      (core.clone.Clone.clone value)
++    Commonware.Std.extendWith lent value k (Array.push v c)
++
++/-- With clones that copy, `extendWith` appends `k + 1` copies of the value. -/
++theorem Commonware.Std.extendWith_pure {T A : Type} [core.clone.Clone T]
++    [core.marker.Destruct T] (h : ∀ x : T, core.clone.Clone.clone x = pure x)
++    (lent : List (alloc.vec.Vec T A → M Unit)) (value : T) (k : Nat) (v : alloc.vec.Vec T A) :
++    Commonware.Std.extendWith lent value k v
++      = pure (v ++ (List.replicate (k + 1) value).toArray) := by
++  induction k generalizing v with
++  | zero => simp [Commonware.Std.extendWith]
++  | succ k ih =>
++    simp only [Commonware.Std.extendWith, h, M.unwinding_pure, pure_bind, ih]
++    congr 1
++    simp [List.replicate_succ]
++
++/--
++`Vec::resize` (alloc/src/vec/mod.rs 3635-3643): "Resizes the `Vec` in-place so that `len` is
++equal to `new_len`." A longer `new_len` reserves the difference (`Vec.reserve`), then appends
++`new_len - len - 1` clones of `value` and `value` itself (`Commonware.Std.extendWith`).
++Otherwise `truncate` drops the elements past `new_len` in order, then `value` drops.
++"Panics if the new capacity exceeds `isize::MAX` bytes", where `Vec.reserve` panics. A panic
++of the reserve, of a clone, of a dropped element or of the drop of `value` leaves the vector
++with what was written before it: `value` drops unless it was written, then the drops `lent`
++of the caller run on that vector. A failed allocation aborts the process in Rust and has no
++outcome here.
++-/
++def alloc.vec.Vec.resize {T A : Type} [core.clone.Clone T] [core.marker.Destruct T]
++    [Commonware.Std.MemSize T] (self : alloc.vec.Vec T A) (new_len : Usize) (value : T)
++    (lent : List (alloc.vec.Vec T A → M Unit) := []) : M (Unit × alloc.vec.Vec T A) :=
++  if self.size < new_len.val.toNat then do
++    let ((), v) ← M.unwinding (core.mem.drop_glue value :: lent.map (· self))
++      (alloc.vec.Vec.reserve self ⟨(new_len.val.toNat - self.size).toUInt64⟩)
++    let v ← Commonware.Std.extendWith lent value (new_len.val.toNat - self.size - 1) v
++    pure ((), v)
++  else do
++    let kept := self.take new_len.val.toNat
++    M.unwinding (core.mem.drop_glue value :: lent.map (· kept))
++      (Commonware.Std.dropSlice (self.toList.drop new_len.val.toNat))
++    M.unwinding (lent.map (· kept)) (core.mem.drop_glue value)
++    pure ((), kept)
++
++/-- A vector of values that copy and drop without effect grows to `new_len` with copies of the
++value, where the reserve does not panic. -/
++theorem alloc.vec.Vec.resize_grow_quiet {T A : Type} [core.clone.Clone T]
++    [core.marker.Destruct T] [Commonware.Std.MemSize T] [Commonware.Std.QuietDrop T]
++    (h : ∀ x : T, core.clone.Clone.clone x = pure x) (self : alloc.vec.Vec T A)
++    (new_len : Usize) (value : T) (lent : List (alloc.vec.Vec T A → M Unit))
++    (hlt : self.size < new_len.val.toNat)
++    (hfit : new_len.val.toNat * Commonware.Std.MemSize.bytes T < 2 ^ 63) :
++    alloc.vec.Vec.resize self new_len value lent
++      = pure ((), self ++ (List.replicate (new_len.val.toNat - self.size) value).toArray) := by
++  have hn : new_len.val.toNat < 2 ^ 64 := new_len.val.toNat_lt
++  have hadd : self.size + (UInt64.ofNat (new_len.val.toNat - self.size)).toNat
++      = new_len.val.toNat := by
++    rw [UInt64.toNat_ofNat_of_lt' (by simp only [UInt64.size]; omega)]
++    omega
++  have hk : new_len.val.toNat - self.size - 1 + 1 = new_len.val.toNat - self.size := by omega
++  simp only [alloc.vec.Vec.resize, hlt, ite_true, alloc.vec.Vec.reserve, Nat.toUInt64_eq, hadd,
++    hn, hfit, and_self, M.unwinding_pure, pure_bind, Commonware.Std.extendWith_pure h, hk]
++
++/-- A vector of values that drop without effect shrinks to its first `new_len` elements. -/
++theorem alloc.vec.Vec.resize_shrink_quiet {T A : Type} [core.clone.Clone T]
++    [core.marker.Destruct T] [Commonware.Std.MemSize T] [Commonware.Std.QuietDrop T]
++    (self : alloc.vec.Vec T A) (new_len : Usize) (value : T)
++    (lent : List (alloc.vec.Vec T A → M Unit)) (hle : new_len.val.toNat ≤ self.size) :
++    alloc.vec.Vec.resize self new_len value lent = pure ((), self.take new_len.val.toNat) := by
++  simp [alloc.vec.Vec.resize, Nat.not_lt.mpr hle]
++
+ /-- `Vec::as_slice`: "Extracts a slice containing the entire vector." -/
+ def alloc.vec.Vec.as_slice {T : Type} {A : Type} (self : alloc.vec.Vec T A) : M (Array T) :=
+   pure self
+diff --git a/verification/targets.toml b/verification/targets.toml
+index 1bc94881b4..e31984167d 100644
+--- a/verification/targets.toml
++++ b/verification/targets.toml
+@@ -244,6 +244,7 @@ cells = [
+     "commonware_runtime::utils::handle::* | the model is the future of the reply. Core stores the reply in the world, and every copy reads it",
+     "core::sync::atomic::* | an atomic is a handle to a cell in the world (Core/Sync.lean)",
+     "lock_api::* | a lock is a handle to a cell in the world (Core/Sync.lean)",
++    "core::cell::RefCell | a RefCell is a handle to a cell in the world (Std/ThreadLocal.lean): the scratch buffers of thread_local_cache!",
+ ]
+ erase = [
+     "tracing::* | observability: events and spans go to a subscriber, assumed to change no modelled state",

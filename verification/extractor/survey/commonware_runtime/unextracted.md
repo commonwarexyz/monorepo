@@ -36,7 +36,7 @@ Items of other crates, by the crate that defines them. externals.txt names each 
 | ahash | 4 | 0 |
 | alloc | 36 | 13 |
 | bytes | 9 | 2 |
-| core | 271 | 45 |
+| core | 271 | 44 |
 | futures_core | 3 | 0 |
 | futures_util | 3 | 0 |
 | lock_api | 10 | 0 |

@@ -64,11 +64,6 @@ instance commonware_runtime.«commonware_runtime::utils::buffer::paged::cache::{
 
 attribute [-instance] commonware_runtime.«commonware_runtime::utils::buffer::paged::cache::{impl#7}»
 
-instance commonware_runtime.«commonware_runtime::utils::buffer::paged::cache::{impl#7}».destruct_Item : core.marker.Destruct (futures_core.stream.Stream.Item (self := commonware_runtime.«commonware_runtime::utils::buffer::paged::cache::{impl#7}») commonware_runtime.utils.buffer.paged.cache.Subscription) :=
-  (letI : core.marker.Destruct Usize := instDestructUsize; (letI : core.marker.Destruct commonware_runtime.iobuf.buf.IoBuf := commonware_runtime.iobuf.buf.IoBuf.instDestruct; (letI : core.marker.Destruct (Usize × commonware_runtime.iobuf.buf.IoBuf) := instDestructProd; (letI : core.marker.Destruct commonware_runtime.Error := commonware_runtime.Error.instDestruct; (instDestructResult : core.marker.Destruct (core.result.Result (Usize × commonware_runtime.iobuf.buf.IoBuf) commonware_runtime.Error))))))
-
-attribute [-instance] commonware_runtime.«commonware_runtime::utils::buffer::paged::cache::{impl#7}».destruct_Item
-
 instance commonware_runtime.«commonware_runtime::utils::buffer::paged::cache::{impl#1}» : core.ops.drop.Drop commonware_runtime.utils.buffer.paged.cache.PageFetchGuard where
   drop := commonware_runtime.utils.buffer.paged.cache.PageFetchGuard.Drop.drop
 
@@ -9672,6 +9667,11 @@ def commonware_runtime.utils.buffer.paged.cache.fetch_cacheable_page.closure_0 {
 def commonware_runtime.utils.buffer.paged.cache.fetch_cacheable_page {Impl0 : Type} [commonware_runtime.Blob Impl0] (blob : Impl0) (page_num : U64) (page_size_3_ : (core.num.nonzero.NonZero U16)) : M (Future (core.result.Result commonware_runtime.iobuf.buf.IoBuf commonware_runtime.Error)) := do
   let ret : (Future (core.result.Result commonware_runtime.iobuf.buf.IoBuf commonware_runtime.Error)) := (commonware_runtime.utils.buffer.paged.cache.fetch_cacheable_page.closure_0 blob page_num page_size_3_)
   pure ret
+
+instance commonware_runtime.«commonware_runtime::utils::buffer::paged::cache::{impl#7}».destruct_Item : core.marker.Destruct (futures_core.stream.Stream.Item (self := commonware_runtime.«commonware_runtime::utils::buffer::paged::cache::{impl#7}») commonware_runtime.utils.buffer.paged.cache.Subscription) :=
+  (letI : core.marker.Destruct Usize := instDestructUsize; (letI : core.marker.Destruct commonware_runtime.iobuf.buf.IoBuf := commonware_runtime.iobuf.buf.IoBuf.instDestruct; (letI : core.marker.Destruct (Usize × commonware_runtime.iobuf.buf.IoBuf) := instDestructProd; (letI : core.marker.Destruct commonware_runtime.Error := commonware_runtime.Error.instDestruct; (instDestructResult : core.marker.Destruct (core.result.Result (Usize × commonware_runtime.iobuf.buf.IoBuf) commonware_runtime.Error))))))
+
+attribute [-instance] commonware_runtime.«commonware_runtime::utils::buffer::paged::cache::{impl#7}».destruct_Item
 
 def commonware_runtime.ownerDropsOver (other : Commonware.RawBytes.OwnerDrops) : Commonware.RawBytes.OwnerDrops := ⟨fun tag v =>
   letI : Commonware.RawBytes.OwnerDrops := other

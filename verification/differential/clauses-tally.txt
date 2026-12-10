@@ -1,0 +1,185 @@
+# Written by run.sh: per case function, step and outcome, the cases of its last run that
+# reached it. Commonware/Differential/ClausesPage.lean counts the clauses of CLAUSES.md
+# from it. Do not edit.
+checkpoint_api	await	ok	98
+checkpoint_api	cp_destroy	ok	37
+checkpoint_api	cp_finish_clear	ok	33
+checkpoint_api	cp_get	ok	205
+checkpoint_api	cp_lower	ok	72
+checkpoint_api	cp_persist	crash	2
+checkpoint_api	cp_persist	err	2
+checkpoint_api	cp_persist	ok	78
+checkpoint_api	cp_persist	panic	4
+checkpoint_api	cp_stage_clear	ok	39
+checkpoint_api	cp_start_watermark_sync	err	2
+checkpoint_api	cp_start_watermark_sync	ok	99
+checkpoint_api	cp_sync	ok	131
+checkpoint_api	open	crash	1
+checkpoint_api	open	err	41
+checkpoint_api	open	ok	59
+checkpoint_api	open	panic	7
+checkpoint_child	child	ok	28
+checkpoint_child	child	panic	59
+checkpoint_child	open	err	10
+checkpoint_child	open	ok	17
+checkpoint_child	open	panic	1
+checkpoint_open	open	err	38
+checkpoint_open	open	ok	49
+checkpoint_open	open	panic	10
+iob	append	ok	5768
+iob	bufsLen	ok	4433
+iob	copy	ok	15501
+iob	dropBuf	ok	6571
+iob	dropBufs	ok	5761
+iob	empty	ok	1551
+iob	fromBuf	ok	5736
+iob	len	ok	990
+iob	slice	ok	990
+journal	await	ok	42
+journal	empty jinit	crash	6
+journal	empty jinit	err	2
+journal	empty jinit	ok	47
+journal	healthy jappend	ok	129
+journal	healthy jcommit	ok	61
+journal	healthy jinit	err	3
+journal	healthy jinit	ok	210
+journal	healthy jsync	ok	71
+journal	jappend	crash	3
+journal	jappend	err	1
+journal	jappend	ok	129
+journal	jappend_many	crash	1
+journal	jappend_many	err	1
+journal	jappend_many	ok	3
+journal	jcommit	crash	5
+journal	jcommit	err	1
+journal	jcommit	ok	61
+journal	jinit	crash	33
+journal	jinit	err	24
+journal	jinit	ok	210
+journal	jinit_at_size	crash	6
+journal	jinit_at_size	err	5
+journal	jinit_at_size	ok	53
+journal	jprune	crash	1
+journal	jprune	err	1
+journal	jprune	ok	53
+journal	jsnapshot	ok	56
+journal	jstart_sync	crash	4
+journal	jstart_sync	err	3
+journal	jstart_sync	ok	42
+journal	jsync	crash	13
+journal	jsync	err	7
+journal	jsync	ok	71
+metadata_api	await	ok	36
+metadata_api	clear	ok	44
+metadata_api	destroy	ok	35
+metadata_api	empty init	ok	66
+metadata_api	get	ok	39
+metadata_api	get_mut	ok	51
+metadata_api	healthy destroy	ok	35
+metadata_api	healthy init	err	34
+metadata_api	healthy init	ok	198
+metadata_api	healthy init	panic	6
+metadata_api	healthy put_sync	ok	41
+metadata_api	healthy sync	ok	212
+metadata_api	healthy sync	panic	6
+metadata_api	healthy upsert_sync	ok	47
+metadata_api	init	crash	32
+metadata_api	init	err	36
+metadata_api	init	ok	198
+metadata_api	init	panic	6
+metadata_api	keys	ok	41
+metadata_api	put	ok	219
+metadata_api	put_sync	crash	13
+metadata_api	put_sync	err	1
+metadata_api	put_sync	ok	41
+metadata_api	remove	ok	65
+metadata_api	retain	ok	45
+metadata_api	start_sync	crash	6
+metadata_api	start_sync	err	1
+metadata_api	start_sync	ok	38
+metadata_api	start_sync	panic	1
+metadata_api	sync	crash	35
+metadata_api	sync	err	1
+metadata_api	sync	ok	212
+metadata_api	sync	panic	6
+metadata_api	upsert	ok	45
+metadata_api	upsert_sync	crash	11
+metadata_api	upsert_sync	err	2
+metadata_api	upsert_sync	ok	47
+metadata_init	empty init	ok	2
+metadata_init	healthy init	err	29
+metadata_init	healthy init	ok	66
+metadata_init	healthy init	panic	8
+metadata_init	init	crash	4
+metadata_init	init	err	34
+metadata_init	init	ok	66
+metadata_init	init	panic	8
+metadata_sync	empty init	ok	2
+metadata_sync	healthy init	err	35
+metadata_sync	healthy init	ok	63
+metadata_sync	healthy init	panic	9
+metadata_sync	healthy sync	ok	84
+metadata_sync	healthy sync	panic	8
+metadata_sync	init	crash	5
+metadata_sync	init	err	37
+metadata_sync	init	ok	63
+metadata_sync	init	panic	9
+metadata_sync	put	ok	155
+metadata_sync	sync	crash	2
+metadata_sync	sync	err	4
+metadata_sync	sync	ok	84
+metadata_sync	sync	panic	8
+paged	append	crash	1
+paged	append	err	1
+paged	append	ok	246
+paged	append_sealed	ok	15
+paged	await	ok	114
+paged	healthy append	ok	246
+paged	healthy append_sealed	ok	15
+paged	healthy await	ok	113
+paged	healthy popen	ok	495
+paged	healthy read_into	ok	116
+paged	healthy scan	ok	56
+paged	healthy seal	ok	16
+paged	healthy start_sync	ok	100
+paged	healthy sync	ok	178
+paged	healthy truncate	ok	16
+paged	healthy wait_for_sync	ok	57
+paged	healthy wait_started	ok	4
+paged	into	ok	124
+paged	needs_sync	ok	50
+paged	popen	crash	20
+paged	popen	err	12
+paged	popen	ok	508
+paged	popen	panic	26
+paged	read	ok	592
+paged	read_at	err	20
+paged	read_at	ok	48
+paged	read_into	ok	116
+paged	scan	crash	4
+paged	scan	err	4
+paged	scan	ok	84
+paged	seal	crash	1
+paged	seal	err	1
+paged	seal	ok	16
+paged	sealed_read	err	4
+paged	sealed_read	ok	8
+paged	sealed_read_at	err	1
+paged	sealed_read_at	ok	9
+paged	sealed_size	ok	9
+paged	sealed_try_read	ok	21
+paged	size	ok	73
+paged	snapshot	ok	16
+paged	start_sync	crash	1
+paged	start_sync	err	1
+paged	start_sync	ok	100
+paged	sync	crash	8
+paged	sync	err	3
+paged	sync	ok	179
+paged	truncate	crash	37
+paged	truncate	err	18
+paged	truncate	ok	127
+paged	try_append	ok	90
+paged	try_snapshot	ok	9
+paged	wait_for_sync	ok	59
+paged	wait_started	ok	4

@@ -49,12 +49,19 @@ pub fn run<'tcx>(tcx: TyCtxt<'tcx>, krate: &str, cfg: &CrateConfig, out: &Path) 
     cx.imported_instances = models.imported_instances;
     cx.imported_funs = models.imported_funs;
     cx.imported_types = models.imported_types;
+    let _ = crate::types::CARRIER_SCOPE.set(crate::types::CarrierScope {
+        opaque: cfg.opaque.clone(),
+        erase: cfg.erase.clone(),
+        imported: cx.imported_types.clone(),
+    });
     cx.imported_fn_reqs = models.imported_fn_reqs;
     cx.imported_sized = models.imported_sized;
     cx.imported_sizes = models.imported_sizes;
     cx.imported_impl_reqs = models.imported_impl_reqs;
     cx.imported_drop_reqs = models.imported_drop_reqs;
     cx.imported_cells = models.imported_cells;
+    cx.imported_keeps = models.imported_keeps;
+    cx.imported_drop_keeps = models.imported_drop_keeps;
     cx.imported_unknown_drops = models.imported_unknown_drops;
     cx.imported_lends = models.imported_lends;
     cx.imported_arg_lents = models.imported_arg_lents;
@@ -242,6 +249,14 @@ pub fn run<'tcx>(tcx: TyCtxt<'tcx>, krate: &str, cfg: &CrateConfig, out: &Path) 
     crate::cells::instances(&cx, &mut types)?;
     let adt_defs: Vec<DefId> = types.iter().map(|t| t.def).collect();
     let (base, types) = crate::assemble::types(&cx, types)?;
+    // The code types of fn pointers name no other type, so they open the first file of types.
+    crate::fnptr::check_exported(&cx)?;
+    let codes = crate::fnptr::types_text(&cx);
+    let (base, types) = if cx.cfg.base.is_empty() {
+        (base, format!("{codes}{types}"))
+    } else {
+        (format!("{codes}{base}"), types)
+    };
     crate::assemble::write(
         &cx,
         krate,
@@ -346,6 +361,12 @@ fn write_reqs<'tcx>(cx: &Cx<'_, 'tcx>, krate: &str, out: &Path) -> Res<()> {
         ) {
             lines.push(format!("unknown_drop\t{}\n", cx.lean_name(def)?));
         }
+        // The type parameters whose Cell instances the destructor takes as binders (cells.rs).
+        let keeps = crate::cells::destructor_keeps(cx, def)?;
+        if !keeps.is_empty() {
+            let params: String = keeps.iter().map(|i| format!("\t{i}")).collect();
+            lines.push(format!("dropkeep\t{}{params}\n", cx.lean_name(def)?));
+        }
     }
     // The default bodies that take the size of Self (process_default).
     for name in cx.sized_defaults.borrow().iter() {
@@ -371,6 +392,24 @@ fn write_reqs<'tcx>(cx: &Cx<'_, 'tcx>, krate: &str, out: &Path) -> Res<()> {
             })
             .collect();
         lines.push(format!("size\t{}{texts}\n", cx.lean_name(def)?));
+    }
+    // The type parameters whose Cell instances each definition takes as binders (cells.rs).
+    let keeps: Vec<(DefId, Vec<rustc_middle::ty::Ty<'tcx>>)> = cx
+        .fn_cells
+        .borrow()
+        .iter()
+        .filter(|(_, ts)| !ts.is_empty())
+        .map(|(d, ts)| (*d, ts.clone()))
+        .collect();
+    for (def, ts) in keeps {
+        let params: String = ts
+            .iter()
+            .map(|t| match t.kind() {
+                rustc_middle::ty::Param(p) => format!("\t{}", p.index),
+                _ => format!("\t{}", crate::xreqs::UNKNOWN),
+            })
+            .collect();
+        lines.push(format!("keep\t{}{params}\n", cx.lean_name(def)?));
     }
     // The type parameters whose Cell instances each Cell instance asks for (cells.rs).
     for (name, params) in cx.cell_params.borrow().iter() {
@@ -411,6 +450,7 @@ pub fn ensure<'tcx>(cx: &Cx<'_, 'tcx>, def_id: DefId) -> Res<()> {
     );
     cx.fn_pins.borrow_mut().insert(def_id, out.pin_reqs.clone());
     cx.fn_sizes.borrow_mut().insert(def_id, out.sizes.clone());
+    cx.fn_cells.borrow_mut().insert(def_id, out.cells.clone());
     let mut outs = cx.outs.borrow_mut();
     outs.push(out);
     cx.progress
@@ -465,6 +505,63 @@ pub fn sizes_of<'tcx>(
             Ok(t) => out.push(t),
             Err(e) => return cx.err(span, format!("sizes of {name}: {e}")),
         }
+    }
+    Ok(out)
+}
+
+/// The type parameters whose Cell instances a generated function takes as binders (cells.rs
+/// settle): of a local one once it is extracted, of one that an imported crate generated from
+/// that crate's reqs.txt. Empty for any other function. Only the declaration a call names
+/// decides, so a body that is not translated is never extracted here.
+///
+/// ```text
+///  callee                                  Lean declaration               binders
+///  local fn, selected                      def from its body              fn_cells
+///  local fn, opaque or not selected        opaque or stub, no body        none
+///  trait method (with or without body)     field of the class instance    none
+///  function of an imported crate           def written there              its keep line
+/// ```
+///
+/// A trait method takes none (takes_binders): the call runs the method of the impl it resolves
+/// to, a definition of its own, or a provided method, which is refused where it would need one.
+pub fn cells_of<'tcx>(
+    cx: &Cx<'_, 'tcx>,
+    def_id: DefId,
+    span: rustc_span::Span,
+) -> Res<Vec<rustc_middle::ty::Ty<'tcx>>> {
+    let tcx = cx.tcx;
+    if tcx.trait_of_assoc(def_id).is_some() {
+        return Ok(Vec::new());
+    }
+    if def_id.is_local() {
+        if cx.class(def_id)? != crate::cx::Class::Extract {
+            return Ok(Vec::new());
+        }
+        ensure(cx, def_id)?;
+        return Ok(cx
+            .fn_cells
+            .borrow()
+            .get(&def_id)
+            .cloned()
+            .unwrap_or_default());
+    }
+    let Some(indices) = cx.imported_keeps.get(&cx.lean_name(def_id)?) else {
+        return Ok(Vec::new());
+    };
+    let generics = tcx.generics_of(def_id);
+    let mut out = Vec::new();
+    for i in indices {
+        if *i as usize >= generics.count() {
+            return cx.err(
+                span,
+                format!(
+                    "the keep line of {} names its generic parameter {i}, which it does not have",
+                    tcx.def_path_str(def_id)
+                ),
+            );
+        }
+        let p = generics.param_at(*i as usize, tcx);
+        out.push(rustc_middle::ty::Ty::new_param(tcx, p.index, p.name));
     }
     Ok(out)
 }
@@ -738,10 +835,12 @@ fn process_in<'tcx>(
     // far are kept aside, because this body collects its own from an empty list.
     let named = std::mem::take(&mut *cx.proj_reqs.borrow_mut());
     let needs = std::mem::take(&mut *cx.size_needs.borrow_mut());
+    let cell_needs = std::mem::take(&mut *cx.cell_needs.borrow_mut());
     let result = passes(cx, &mir, companion);
     if result.is_err() {
         cx.failed_mir.borrow_mut().entry(def_id).or_insert(mir);
     }
+    *cx.cell_needs.borrow_mut() = cell_needs;
     *cx.size_needs.borrow_mut() = needs;
     *cx.proj_reqs.borrow_mut() = named;
     *cx.current.borrow_mut() = before;
@@ -799,6 +898,19 @@ fn passes<'tcx>(
     for t in &out.sizes {
         let binder = format!(
             "Commonware.Std.MemSize ({})",
+            cx.ty_in(*t, cx.tcx.def_span(body.def_id))?
+        );
+        if !out.pin_binders.contains(&binder) {
+            out.pin_binders.push(binder);
+        }
+    }
+    // The Cell instances of type parameters that the body keeps in cells, which its users give
+    // (cells.rs settle).
+    let needs = std::mem::take(&mut *cx.cell_needs.borrow_mut());
+    out.cells = crate::cells::settle(cx, body.def_id, needs)?;
+    for t in &out.cells {
+        let binder = format!(
+            "Commonware.Cell {}",
             cx.ty_in(*t, cx.tcx.def_span(body.def_id))?
         );
         if !out.pin_binders.contains(&binder) {

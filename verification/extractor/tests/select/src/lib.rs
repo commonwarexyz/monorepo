@@ -53,6 +53,8 @@ pub mod neg_dep_vec_from_slice;
 pub mod neg_dep_option_lt;
 pub mod neg_std_flat_map_impl;
 pub mod rr_mutex;
+pub mod pos_fnptr_lock;
+pub mod pos_residency;
 
 // The logs the Lean checks of tests/lean/select_*.lean state. A run that aborts runs in a child
 // process: the panic hook prints the log at each panic, and the last line before the abort is
@@ -366,6 +368,19 @@ mod tests {
         assert_eq!(crate::neg_dep_vec_from_slice::f(&[1, 2]), 2);
         assert!(crate::neg_dep_option_lt::f(1, 2));
         assert!(!crate::neg_dep_option_lt::f(2, 1));
+    }
+
+    // The run of pos_fnptr_lock::f in Rust: inc through the guard, then triple, then the old inc.
+    #[test]
+    fn fnptr_lock_value() {
+        assert_eq!(crate::pos_fnptr_lock::f(), 271);
+    }
+
+    // The run of pos_residency::f in Rust: two blobs' residency lists linked, moved, popped and
+    // unlinked through an AHashMap and a std hash_map entry.
+    #[test]
+    fn residency_value() {
+        assert_eq!(crate::pos_residency::f(), 9992110);
     }
 
     // The runs of rr_mutex::f in Rust, with an old part that panics and with a quiet one:

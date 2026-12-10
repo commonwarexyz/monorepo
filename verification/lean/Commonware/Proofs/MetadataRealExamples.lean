@@ -75,8 +75,9 @@ theorem wrapper_empty_runs (w : World) {hs : List Buf.Handle} (hb : Buf.Bufs w h
           Buf.view w' (.mut b) = some #[] ∧ Buf.Unmoved hs w w' ∧ Buf.Stays [] w w' } w := by
     unfold Wrapper.empty
     simp only [std.collections.hash.map.HashMap_RandomState_Global.new,
-      alloc.collections.btree.set.BTreeSet_Global.new, pure_bind, wp_bind]
-    refine wp_mono (Buf.wp_and (Buf.default_mut hb) (Buf.default_mut_stays w)) ?_
+      alloc.collections.btree.set.BTreeSet_Global.new, M.unwinding_pure, pure_bind, wp_bind]
+    refine wp_mono (M.wp_unwinding _ _ _ _ (by exact fun h => h.1.elim)
+      (Buf.wp_and (Buf.default_mut hb) (Buf.default_mut_stays w))) ?_
       (fun h => h.1.elim) (fun _ h => h.1.elim) (fun h => h.1.elim)
     rintro b w' ⟨⟨hb', hl0, -, -, hu⟩, hst⟩
     simp only [Buf.staysPost] at hst
@@ -178,7 +179,8 @@ theorem holdsCopy_file0 (i : Nat) (hi : i < 2) (wr : Wrap) (hid : wr.blob.id = i
     HoldsCopy world0.disk part0 i wr #[] (file0 i) := by
   match i, hi with
   | 0, _ =>
-    refine ⟨by rw [hid]; rfl, rfl, rfl, rfl, rfl, ?_, rfl, fun _ h => absurd h List.not_mem_nil⟩
+    refine ⟨by rw [hid]; rfl, rfl, rfl, rfl, rfl, ?_, rfl, fun _ h => absurd h List.not_mem_nil,
+      .inl rfl⟩
     intro j g hj hg
     rcases j with _ | _ | j
     · exact absurd hid.symm hj
@@ -187,7 +189,8 @@ theorem holdsCopy_file0 (i : Nat) (hi : i < 2) (wr : Wrap) (hid : wr.blob.id = i
       exact ⟨by simp [file0, nameOf], by simp [file0]⟩
     · simp [world0] at hg
   | 1, _ =>
-    refine ⟨by rw [hid]; rfl, rfl, rfl, rfl, rfl, ?_, rfl, fun _ h => absurd h List.not_mem_nil⟩
+    refine ⟨by rw [hid]; rfl, rfl, rfl, rfl, rfl, ?_, rfl, fun _ h => absurd h List.not_mem_nil,
+      .inl rfl⟩
     intro j g hj hg
     rcases j with _ | _ | j
     · simp only [world0, List.getElem?_cons_zero, Option.some.injEq] at hg

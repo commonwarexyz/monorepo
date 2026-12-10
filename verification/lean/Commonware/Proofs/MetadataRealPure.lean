@@ -85,14 +85,13 @@ theorem put_eq (s : Store) (k : U64) (v : V64) {cb : Copies} (hv : ValidAt s._0 
     commonware_storage.metadata.storage.Metadata.put s k v =
       pure (stagedOf s._0 k, putS s k v) := by
   have hclone : ∀ x : U64, core.clone.Clone.clone x = pure x := fun _ => rfl
-  have hdrop : ∀ x : U64, core.mem.drop_glue x = pure () := fun _ => rfl
   have hr : (insertEntry k v s._0.map.entries).1 = stagedOf s._0 k := by
     unfold stagedOf; rw [Std.CollectionsLaws.lookup_u64]
     exact Std.CollectionsLaws.insert_returns k v hv.sorted
   unfold commonware_storage.metadata.storage.Metadata.put
     commonware_storage.metadata.storage.Inner.put putS
   simp only [alloc.collections.btree.map.BTreeMap.insert_eq, core.option.Option.is_some,
-    hclone, bind_pure_comp, pure_bind, hr]
+    hclone, M.unwinding_pure, bind_pure_comp, pure_bind, hr]
   obtain ⟨b0, b1, hb⟩ := blobs_two s._0 hv
   have hs0 : Usize.sub 1 (⟨0⟩ : Usize) = pure ⟨1⟩ := rfl
   have hs1 : Usize.sub 1 (⟨1⟩ : Usize) = pure ⟨0⟩ := rfl
@@ -100,7 +99,7 @@ theorem put_eq (s : Store) (k : U64) (v : V64) {cb : Copies} (hv : ValidAt s._0 
   have h1 : RInt.toInt (⟨1⟩ : Usize) < 2 := by decide
   rcases cursor_cases s._0 hv.cursor with hc | hc <;>
   · simp [hc, hb, hs0, hs1, h0, h1, massert, core.slice.index_usize, core.slice.set_usize,
-      alloc.collections.btree.set.BTreeSet.insert_eq, core.mem.drop_glue_if, hdrop,
+      alloc.collections.btree.set.BTreeSet.insert_eq, core.mem.drop_glue_if,
       alloc.collections.btree.map.BTreeMap.len, markAt, mark, cur, tgt]
     split <;> rfl
 
@@ -114,7 +113,7 @@ theorem remove_eq (s : Store) (k : U64) :
   unfold commonware_storage.metadata.storage.Metadata.remove
     commonware_storage.metadata.storage.Inner.remove removeS
   simp only [alloc.collections.btree.map.BTreeMap.remove_eq, core.option.Option.is_some,
-    alloc.collections.btree.map.BTreeMap.len, bind_pure_comp, pure_bind, hr]
+    alloc.collections.btree.map.BTreeMap.len, M.unwinding_pure, bind_pure_comp, pure_bind, hr]
   split <;> rfl
 
 /-! ## List laws -/

@@ -232,7 +232,7 @@ theorem Commit.busy (hl : LiveIdle s w)
     rw [hdisk, hcm.partition, htgt, hcm.kept_bytes, hcm.kept,
       show (issued v (.sync (tid s._0))).disk = v.disk from rfl, hc.disk]
     exact ⟨fc, HoldsCopy.of_named (hfc.named.other_logMuts hne.symm _) hfc.held hfc.bytes
-      hfc.pinned⟩
+      hfc.pinned hfc.last⟩
   · rw [hpend]
     show [(⟨v.next, .sync (tid s._0), v.disk.mark (.sync (tid s._0))⟩ : Pending)] = _
     rw [hcm.cursor, hcm.blob]

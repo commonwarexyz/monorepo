@@ -42,6 +42,7 @@ import Commonware.Core.WeakTransferTests
 import Commonware.Differential.Async
 import Commonware.Differential.Clauses
 import Commonware.Differential.ClausesCheck
+import Commonware.Differential.ClausesPage
 import Commonware.Differential.Executed
 import Commonware.Differential.Forward
 import Commonware.Differential.HandleColl
@@ -107,6 +108,9 @@ them over all of it:
                      differential std suite (Core/StatusRender.lean)
  #check_doc_mentions every file, key of targets.toml, declaration and section of DESIGN.md
                      that README.md, DESIGN.md and TRUST.md name exists (Core/DocMentions.lean)
+ #check_clause_counts
+                     README.md counts the stated clauses that no case judges as the rows of
+                     Differential/Clauses.lean do (Differential/ClausesPage.lean)
  #check_open_classes every class that the generated files name as open or of the models is
                      taken from Lean's search by one of them (Core/ExtractedGuard.lean)
  #interface_statements_all
@@ -137,6 +141,7 @@ concrete inputs, so only this module imports them.
 #status_page
 
 #check_doc_mentions "../README.md" "../DESIGN.md" "../TRUST.md"
+#check_clause_counts "../README.md"
 #check_doc_parts "../README.md" Commonware.Prog Commonware.Mark Commonware.Eff Commonware.TaskOp
   World Commonware.Post
 #check_open_classes

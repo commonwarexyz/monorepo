@@ -174,12 +174,15 @@ def «with» {R : Type} [Cell T] (k : LocalKey T) (f : T → M R) : M R := do
   f (← k.get)
 
 /-- `with` with a callable that keeps a mutable borrow: the callable comes back with the state
-its call left, as `Option::map` in Std/FnState.lean. -/
+its call left, as `Option::map` in Std/FnState.lean. `lent` are the drops of the caller's
+unwind edge, each a function of the callable. `f` is called once by value, so where it panics
+its own drop runs, then those, on the callable as the call left it. -/
 def «with'lend» {R S : Type} [Cell T] (k : LocalKey T)
-    (f : Commonware.Std.FnSt S (S → T → M (R × S))) :
+    (f : Commonware.Std.FnSt S (S → T → M (R × S)))
+    (lent : List (Commonware.Std.FnSt S (S → T → M (R × S)) → M Unit) := []) :
     M (R × Commonware.Std.FnSt S (S → T → M (R × S))) := do
   let x ← k.get
-  let (r, f) ← Commonware.Std.FnSt.run f x (lent := [fun f => f.dropNow])
+  let (r, f) ← Commonware.Std.FnSt.run f x (lent := (fun f => f.dropNow) :: lent)
   f.dropNow
   pure (r, f)
 

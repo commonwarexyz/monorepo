@@ -440,3 +440,57 @@ pub fn decode<'tcx>(tcx: TyCtxt<'tcx>, text: &str) -> Result<ty::TraitRef<'tcx>,
     let def = def_of(tcx, word(&parts[1])?)?;
     Ok(ty::TraitRef::new(tcx, def, args_of(tcx, &parts[2..])?))
 }
+/// Types as text, `(f T1 .. Tn)`, or None when one of them cannot be written.
+pub fn encode_tys<'tcx>(tcx: TyCtxt<'tcx>, tys: &[Ty<'tcx>]) -> Option<String> {
+    let mut out = String::from("(f");
+    for t in tys {
+        out.push(' ');
+        out.push_str(&ty_text(tcx, *t)?);
+    }
+    Some(out + ")")
+}
+
+/// The types that encode_tys wrote.
+pub fn decode_tys<'tcx>(tcx: TyCtxt<'tcx>, text: &str) -> Result<Vec<Ty<'tcx>>, String> {
+    let Node::List(parts) = parse(text)? else {
+        return Err("bad type list text".into());
+    };
+    if parts.first().map(word).transpose()? != Some("f") {
+        return Err("bad type list text".into());
+    }
+    parts[1..]
+        .iter()
+        .map(|n| match n {
+            Node::List(p) => ty_of(tcx, p),
+            Node::Word(_) => Err("a type was expected in type list text".to_string()),
+        })
+        .collect()
+}
+
+/// An item at generic arguments as text, `(i ITEM A1 .. An)`, or None when it cannot be written.
+pub fn encode_item<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: DefId,
+    args: ty::GenericArgs<'tcx>,
+) -> Option<String> {
+    Some(format!(
+        "(i {}{})",
+        def_text(tcx, def)?,
+        args_text(tcx, args.iter())?
+    ))
+}
+
+/// The item and generic arguments that encode_item wrote.
+pub fn decode_item<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    text: &str,
+) -> Result<(DefId, ty::GenericArgs<'tcx>), String> {
+    let Node::List(parts) = parse(text)? else {
+        return Err("bad item text".into());
+    };
+    if parts.len() < 2 || word(&parts[0])? != "i" {
+        return Err("bad item text".into());
+    }
+    let def = def_of(tcx, word(&parts[1])?)?;
+    Ok((def, tcx.mk_args(&args_of(tcx, &parts[2..])?)))
+}

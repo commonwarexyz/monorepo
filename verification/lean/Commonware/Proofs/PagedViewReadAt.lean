@@ -83,6 +83,14 @@ theorem spare_put_guar {w : World} {b : IoBufMut} {hs : List Handle} (src : Arra
     omega
   | _ => rw [hr] at h1; simp [Post.holds] at h1
 
+/-- `set_len` to the length a handle has gives the handle back. -/
+theorem setLen_self (b : IoBufMut) : setLen b (len b) = b := by
+  unfold setLen len
+  have h : (⟨b.len.val.toNat.toUInt64⟩ : Usize) = b.len := by
+    cases b.len
+    simp
+  rw [h]
+
 end Commonware.LawProof
 
 
@@ -170,10 +178,11 @@ theorem arrayU8_err {n : Nat} (h : Commonware.Raw.isizeMax < n) :
 /-- `View::read_at` of a range inside the view whose length one buffer can hold, exactly:
 `View::checked_end` passes, so does `Layout::array::<u8>(len)`, then a buffer of capacity `len`,
 `readUpToFill` of `len` bytes on it, then on `Ok` the buffer as an `IoBufs`.
-Premises: `hin`, the range ends within the size of the view; `hlen`, `len` is at most
-`isize::MAX`, the largest read of a blob (past it `Error::OffsetOverflow`, `read_at_overflow`). -/
+Premises: `hin`, the range is empty (at any offset) or ends within the size of the view;
+`hlen`, `len` is at most `isize::MAX`, the largest read of a blob (past it
+`Error::OffsetOverflow`, `read_at_overflow`). -/
 theorem read_at_eq {B : Type} [commonware_runtime.Blob B] (v : view.View B) (offset : U64)
-    (len : Usize) (hin : offset.toNat + un len ≤ v.size.toNat)
+    (len : Usize) (hin : un len = 0 ∨ offset.toNat + un len ≤ v.size.toNat)
     (hlen : un len ≤ Commonware.Raw.isizeMax) :
     view.View.read_at.closure_0 v offset len = M.onDrops [] (do
       let b ← IoBufMut.with_capacity len
@@ -183,7 +192,8 @@ theorem read_at_eq {B : Type} [commonware_runtime.Blob B] (v : view.View B) (off
         let bs ← core.convert.From.from (Self := IoBufs) x.1
         pure (.Ok bs)
       | .Err e => pure (.Err e)) := by
-  have hlt : offset.toNat + un len < 2 ^ 64 := by have := v.size.toNat_lt; omega
+  have hlt : offset.toNat + un len < 2 ^ 64 := by
+    have := v.size.toNat_lt; have := offset.toNat_lt; omega
   have hnp : ¬(un len ≠ 0 ∧ v.size.toNat < offset.toNat + un len) := by omega
   have hl : Commonware.Raw.Layout.arrayU8 len.val.toNat = .Ok ⟨un len, 1⟩ := arrayU8_ok hlen
   unfold view.View.read_at.closure_0 readUpToFill
@@ -213,15 +223,36 @@ theorem read_at_overflow {B : Type} [commonware_runtime.Blob B] (v : view.View B
     view.View.read_at.closure_0.closure_0]
   all_goals first | rfl | simp [M.onDrops] | simp [M.onDrops, Functor.map]
 
-/-- The premises of `read_at_eq` hold: at offset 0 a read of one byte from a view of at least one
-byte, and of no byte from every view. -/
+/-- The refused case of `read_at_eq` past the view: `View::read_at` of a range that is not empty and
+ends past the view returns `BlobInsufficientLength` when its end fits `u64`, `OffsetOverflow`
+when it does not, before it makes a buffer or reads a byte (`View::checked_end`). -/
+theorem read_at_past {B : Type} [commonware_runtime.Blob B] (v : view.View B) (offset : U64)
+    (len : Usize) (h0 : un len ≠ 0) (hpast : v.size.toNat < offset.toNat + un len) :
+    view.View.read_at.closure_0 v offset len =
+      M.onDrops [] (pure (.Err (if offset.toNat + un len < 2 ^ 64 then
+        commonware_runtime.Error.BlobInsufficientLength
+      else commonware_runtime.Error.OffsetOverflow))) := by
+  unfold view.View.read_at.closure_0
+  by_cases hend : offset.toNat + un len < 2 ^ 64
+  · simp [checked_end_eq, hend, h0, hpast, core.result.Result.map_err_eq,
+      core.ops.try_trait.Try.branch, core.ops.try_trait.FromResidual.from_residual,
+      core.convert.From.from]
+    all_goals first | rfl | simp [M.onDrops] | simp [M.onDrops, Functor.map]
+  · simp [checked_end_eq, hend, core.result.Result.map_err_eq, core.ops.try_trait.Try.branch,
+      core.ops.try_trait.FromResidual.from_residual, core.convert.From.from]
+    all_goals first | rfl | simp [M.onDrops] | simp [M.onDrops, Functor.map]
+
+/-- The premises of `read_at_eq` hold: a read of no byte at every offset of every view, and at
+offset 0 a read of one byte from a view of at least one byte. -/
 theorem read_at_eq_premises {B : Type} (v : view.View B) :
-    ((0 : U64).toNat + un (0 : Usize) ≤ v.size.toNat ∧ un (0 : Usize) ≤ Commonware.Raw.isizeMax) ∧
+    (∀ offset : U64, (un (0 : Usize) = 0 ∨ offset.toNat + un (0 : Usize) ≤ v.size.toNat) ∧
+      un (0 : Usize) ≤ Commonware.Raw.isizeMax) ∧
       (0 < v.size.toNat →
-        (0 : U64).toNat + un (1 : Usize) ≤ v.size.toNat ∧
+        (un (1 : Usize) = 0 ∨ (0 : U64).toNat + un (1 : Usize) ≤ v.size.toNat) ∧
           un (1 : Usize) ≤ Commonware.Raw.isizeMax) := by
-  refine ⟨⟨by simp [un], by simp [un, Commonware.Raw.isizeMax]⟩, fun h => ⟨?_, ?_⟩⟩ <;>
-    simp [un, Commonware.Raw.isizeMax] <;> omega
+  refine ⟨fun _ => ⟨Or.inl rfl, by simp [un, Commonware.Raw.isizeMax]⟩, fun h => ⟨?_, ?_⟩⟩
+  · exact Or.inr (by simp [un]; omega)
+  · simp [un, Commonware.Raw.isizeMax]
 
 /-- A step that keeps the cells of the tail's handles and of `hs` keeps the invariant of the
 tail, its bytes and where its last chunk starts. -/
@@ -285,7 +316,8 @@ theorem read_at_tail {B : Type} [commonware_runtime.Blob B] {w : World} {hs : Li
           ∧ Interface.Buf.Holds bs (tailRange w v offset (un len)) w'
           ∧ Keeps (foot w (handles v.tail ++ hs)) w w'
           ∧ Unmoved (handles v.tail ++ hs) w w' ∧ Stays [] w w' } w := by
-  rw [read_at_eq v offset len hend (by unfold Commonware.Raw.isizeMax; omega), wp_onDrops, wp_bind]
+  rw [read_at_eq v offset len (Or.inr hend) (by unfold Commonware.Raw.isizeMax; omega), wp_onDrops,
+    wp_bind]
   refine wp_mono (Buf.wp_and (Buf.wp_and (Buf.with_capacity len hb) (Buf.with_capacity_stays len w))
     (Buf.with_capacity_fresh len w)) ?_ (fun h => absurd h63 h.1.1) (fun _ h => h.1.1)
     (fun h => h.1.1)
@@ -315,6 +347,137 @@ theorem read_at_tail {B : Type} [commonware_runtime.Blob B] {w : World} {hs : Li
     stays_fresh_trans hs12 hs3 hfr2⟩
   · exact Buf.keeps_trans_foot hk1 (Buf.keeps_trans_foot hk2 hk3)
   · exact PagedTip.Laws.unmoved_trans hu1 (PagedTip.Laws.unmoved_trans hu2 hu3)
+
+/-- `readUpToFill` of no byte, at any offset, on a buffer with no readable byte and no capacity:
+`Ok` with the buffer and 0, the world as before. The region it lends to `fill` is empty, so
+`fill` returns before it reads.
+Premises: the buffer is valid with `hs`, holds no readable byte and has no capacity.
+Outcomes: ok as above. Panic, UB, crash, divergence: none. -/
+theorem readUpToFill_none {B : Type} [commonware_runtime.Blob B] {w : World}
+    (v : view.View B) (offset : U64) {hs : List Handle} {b0 : IoBufMut}
+    (hb0 : Bufs w (.mut b0 :: hs)) (hl0 : LawProof.len b0 = 0) (hc0 : cap b0 = 0) :
+    wp (readUpToFill v offset 0 b0) { ok := fun r w' => r = .Ok (b0, uz 0) ∧ w' = w } w := by
+  have hun : (uz 0).val.toNat = 0 := un_uz 0 (by omega)
+  have hadv := LawProof.advance_mut_eq b0 (uz 0) (by rw [hl0]; omega) (by rw [hun]; omega)
+  rw [hun, Nat.add_zero, LawProof.setLen_self] at hadv
+  have hidx : ∀ p : Raw.Ptr, Raw.UninitSlice.index ⟨p, 0⟩ 0 0 = pure ⟨p, 0⟩ := by
+    intro p
+    simp [Raw.UninitSlice.index, massert, Raw.add]
+  unfold readUpToFill
+  rw [wp_bind, LawProof.chunk_mut_empty hb0 hc0]
+  simp only [Post.bind_ok]
+  rw [wp_bind, hidx]
+  simp only [Post.bind_ok, wp_pure, view.View.fill, wp_bind, wp_withDrops, wp_await]
+  refine fill_empty v ⟨_, 0⟩ offset rfl ?_
+  simp only [Post.bind_ok, hadv, pure_bind, wp_pure]
+  simp
+
+/-- `truncate` keeps the cells a buffer handle reaches. -/
+theorem foot_truncTo (w : World) (b : IoBufMut) (n : Nat) :
+    foot w [.mut (truncTo b n)] = foot w [.mut b] := rfl
+
+/--
+`View::read_up_to` into a buffer with room for the bytes available, of no byte at any offset,
+at or past the end, or of a range that starts in the last chunk of the tail: "Reads up to `len`
+bytes starting at `offset`, but only as many as are available."
+
+Premises: the view invariant in `w`, `hinto` (the buffer argument converts to `b` without an
+effect), the buffer is valid with `hs`, and its capacity covers the bytes available.
+Outcomes.
+- `len = 0`, or a byte available: Ok with a valid buffer whose readable bytes are exactly the
+  tail bytes of the available range (none for `len = 0`), and their count.
+- `len > 0` and no byte available (the offset is at or past the size): Err
+  `BlobInsufficientLength`, the buffer dropped.
+In each only cells of the buffer changed (`Stays`), and the other handles keep their cells and
+bytes. Panic, UB, crash, divergence: none.
+-/
+theorem read_up_to_fits {B Impl2 : Type} [core.marker.Destruct Impl2]
+    [core.convert.Into Impl2 IoBufMut] [commonware_runtime.Blob B] {w : World} {vs : List Handle}
+    (v : view.View B) (hv : ViewInv w vs v) (offset : U64) (len : Usize) (bufs : Impl2)
+    (b : IoBufMut) (hinto : core.convert.Into.into (T := IoBufMut) bufs = pure b)
+    {hs : List Handle} (hb : Bufs w (.mut b :: hs)) (hcap : available v offset len ≤ cap b)
+    (hr : un len = 0 ∨ v.size.toNat ≤ offset.toNat ∨ v.tail_offset.toNat ≤ offset.toNat ∧
+      lastChunkStart w v.tail ≤ offset.toNat - v.tail_offset.toNat) :
+    wp (view.View.read_up_to.closure_0 v offset len bufs)
+      { ok := fun r w' => Stays (foot w [.mut b]) w w' ∧ Keeps (foot w hs) w w' ∧
+          Unmoved hs w w' ∧
+          ((un len = 0 ∨ 0 < available v offset len) →
+            ∃ b', r = .Ok (b', uz (available v offset len)) ∧ Bufs w' (.mut b' :: hs) ∧
+              view w' (.mut b') = some (tailRange w v offset (available v offset len))) ∧
+          (0 < un len → available v offset len = 0 →
+            r = .Err commonware_runtime.Error.BlobInsufficientLength) } w := by
+  by_cases h0 : un len = 0
+  · have ha : available v offset len = 0 := by unfold available; omega
+    rw [read_up_to_zero v offset len bufs b hinto h0, wp_onDrops, wp_pure]
+    obtain ⟨hb0, -, -⟩ := truncTo_ok 0 hb
+    have hl0 : LawProof.len (truncTo b 0) = 0 := by rw [LawProof.len_truncTo]; simp
+    refine ⟨stays_refl _ w, keeps_refl _ w, fun _ _ => rfl, fun _ => ⟨truncTo b 0, ?_, hb0, ?_⟩,
+      fun h => absurd h0 (by omega)⟩
+    · rw [ha]; rfl
+    · rw [ha, tailRange_zero]; exact LawProof.view_mut_empty hl0
+  by_cases hz : available v offset len = 0
+  · have heof : v.size.toNat ≤ offset.toNat := by unfold available at hz; omega
+    rw [read_up_to_eof v offset len bufs b hinto (by omega) heof, wp_onDrops, wp_bind]
+    refine wp_mono (Buf.wp_and (Buf.drop_mut hb) (Buf.drop_mut_stays b w hb)) ?_
+      (fun h => h.1) (fun _ h => h.1) (fun h => h.1)
+    rintro _ w' ⟨⟨-, hk, hu⟩, hst⟩
+    simp only [Post.bind_ok, wp_pure]
+    exact ⟨hst, hk, hu, fun h => absurd (h.resolve_left h0) (by omega),
+      fun _ _ => by first | rfl | trivial⟩
+  have hin : offset.toNat < v.size.toNat := by unfold available at hz; omega
+  obtain ⟨hlo, hchunk⟩ := (hr.resolve_left h0).resolve_left (by omega)
+  have hend : offset.toNat + available v offset len ≤ v.size.toNat := by
+    unfold available; omega
+  rw [read_up_to_eq v offset len bufs b hinto, wp_onDrops]
+  simp only [h0, hz, ite_false]
+  obtain ⟨hb0, -, -⟩ := truncTo_ok 0 hb
+  have hl0 : LawProof.len (truncTo b 0) = 0 := by rw [LawProof.len_truncTo]; simp
+  refine wp_mono (readUpToFill_tail v hv offset _ (by omega) hlo hend hchunk hb0 hl0 hcap) ?_ id
+    (fun _ h => h) id
+  rintro r w' ⟨rfl, hb', hview, hk, hu, hst, -⟩
+  rw [foot_truncTo] at hst
+  exact ⟨hst, hk, hu, fun _ => ⟨_, rfl, hb', hview⟩,
+    fun _ h => by first | exact h.elim | exact absurd h hz⟩
+
+/--
+`View::read_at` of no byte, at any offset: `Ok` with a buffer list that holds no byte, valid
+with `hs`, whose handles keep their bytes ("A zero-length read succeeds at any offset").
+`View::checked_end` passes, the buffer has no capacity, and `fill` returns before it reads.
+The call changes no cell that existed (`Stays []`).
+
+Premises: the handles `hs` are valid together, `len = 0`.
+Outcomes: ok as above. Panic, UB, crash, divergence: none.
+-/
+theorem read_at_none {B : Type} [commonware_runtime.Blob B] {w : World} {hs : List Handle}
+    (v : view.View B) (hb : Bufs w hs) (offset : U64) (len : Usize) (h0 : un len = 0) :
+    wp (view.View.read_at.closure_0 v offset len)
+      { ok := fun r w' => ∃ bs, r = .Ok bs ∧ Bufs w' (.bufs bs :: hs)
+          ∧ Interface.Buf.Holds bs #[] w'
+          ∧ Keeps (foot w hs) w w' ∧ Unmoved hs w w' ∧ Stays [] w w' } w := by
+  have h0' : len.val.toNat = 0 := h0
+  rw [read_at_eq v offset len (Or.inl h0) (by rw [h0]; unfold Commonware.Raw.isizeMax; omega),
+    wp_onDrops, wp_bind, h0]
+  refine wp_mono (Buf.wp_and (Buf.wp_and (Buf.with_capacity len hb)
+    (Buf.with_capacity_stays len w)) (Buf.with_capacity_fresh len w)) ?_
+    (fun h => h.1.1 (by omega)) (fun _ h => h.1.1) (fun h => h.1.1)
+  rintro b w1 ⟨⟨⟨hb1, hl1, hc1, -, hk1, hu1⟩, hs1⟩, hf1⟩
+  have hs1' : Stays [] w w1 := Buf.stays_foot_nil.mp hs1
+  have hfr1 : ∀ c ∈ foot w1 [.mut b], w.cells.length ≤ c := fun c hc =>
+    (hf1 c hc).resolve_left (by rw [Buf.foot_nil]; exact List.not_mem_nil)
+  simp only [Post.bind_ok]
+  rw [wp_bind]
+  refine wp_mono (readUpToFill_none v offset hb1 hl1 (by rw [hc1]; exact h0')) ?_ id
+    (fun _ h => h) id
+  rintro r w2 ⟨rfl, rfl⟩
+  simp only [Post.bind_ok]
+  rw [wp_bind]
+  refine wp_mono (Buf.wp_and (Interface.Buf.into_holds hb1) (Buf.into_bufs_stays _ w2 hb1)) ?_
+    (fun h => h.1) (fun _ h => h.1) (fun h => h.1)
+  rintro bs w3 ⟨⟨hb3, hv3, hk3, hu3, hh3⟩, hs3⟩
+  simp only [Post.bind_ok]
+  rw [wp_pure]
+  exact ⟨bs, rfl, hb3, hh3 _ (LawProof.view_mut_empty hl1), Buf.keeps_trans_foot hk1 hk3,
+    PagedTip.Laws.unmoved_trans hu1 hu3, stays_fresh_trans hs1' hs3 hfr1⟩
 
 /--
 `Writer::read_at` for a range inside the tip buffer: `Ok` with a buffer list whose bytes are
@@ -348,5 +511,100 @@ theorem writer_read_at_buffered {B Phase : Type} [commonware_runtime.Blob B] {w 
   rintro r w' ⟨bs, rfl, hb', hv', hh', -, -, hst⟩
   rw [wp_pure]
   exact ⟨bs, rfl, hb', hv', hh', hst⟩
+
+/--
+`Writer::read_at` of no byte, at any offset: `Ok` with a buffer list, valid on its own, that
+holds no byte. The call changes no cell that existed (`Stays []`).
+
+Premises: the tip buffer's invariant with `hs`, its end fits `u64`, `len = 0`.
+Outcomes: ok as above. Panic, UB, crash, divergence: none.
+-/
+theorem writer_read_at_none {B Phase : Type} [commonware_runtime.Blob B] {w : World}
+    {hs : List Handle} (wr : writer.Writer B Phase) (h : PagedTip.Laws.Inv w hs wr.buffer)
+    (hsz : wr.buffer.offset.toNat + un wr.buffer.len < 2 ^ 64) (offset : U64) (len : Usize)
+    (h0 : un len = 0) :
+    wp (writer.Writer.read_at.closure_0 wr offset len)
+      { ok := fun r w' => ∃ bs, r = .Ok bs ∧ Bufs w' [.bufs bs]
+          ∧ Interface.Buf.Holds bs #[] w' ∧ Stays [] w w' } w := by
+  unfold writer.Writer.read_at.closure_0
+  simp only [M.onDrops_pure_bind, wp_onDrops, writer_view_eq, hsz, ite_true, pure_bind,
+    view.View.read_at, Future.await]
+  refine wp_seq' (read_at_none _ h.bufs offset len h0) ?_
+  rintro r w' ⟨bs, rfl, hb', hh', -, -, hst⟩
+  rw [wp_pure]
+  exact ⟨bs, rfl, PagedTip.Laws.forget_all
+    (Buf.perm hb' (List.perm_append_comm (l₁ := [Buf.Handle.bufs bs]))), hh', hst⟩
+
+/--
+`Writer::read_up_to` into a buffer with room for the bytes available, of no byte at any offset,
+at or past the end `e` of the tip buffer, or of a range that starts in the tip at or past its
+prefix: `read_up_to_fits` on the writer's view, whose tail is the tip buffer.
+
+Premises: the tip buffer's invariant with `hs`, `e` fits `u64`, `hinto`, the buffer is valid
+with `hs'` and its capacity covers the bytes available, `min (e - offset) len`.
+Outcomes: as `read_up_to_fits`, with the buffered bytes of the range. Panic, UB, crash,
+divergence: none.
+-/
+theorem writer_read_up_to_buffered {B Phase Impl2 : Type} [core.marker.Destruct Impl2]
+    [core.convert.Into Impl2 IoBufMut] [commonware_runtime.Blob B] {w : World}
+    {hs : List Handle} (wr : writer.Writer B Phase) (h : PagedTip.Laws.Inv w hs wr.buffer)
+    (hsz : wr.buffer.offset.toNat + un wr.buffer.len < 2 ^ 64) (offset : U64) (len : Usize)
+    (bufs : Impl2) (b : IoBufMut) (hinto : core.convert.Into.into (T := IoBufMut) bufs = pure b)
+    {hs' : List Handle} (hb : Bufs w (.mut b :: hs'))
+    (hcap : min (wr.buffer.offset.toNat + un wr.buffer.len - offset.toNat) (un len) ≤ cap b)
+    (hr : un len = 0 ∨ wr.buffer.offset.toNat + un wr.buffer.len ≤ offset.toNat ∨
+      wr.buffer.offset.toNat ≤ offset.toNat ∧
+        (PagedTip.Laws.prefixBytes w wr.buffer).size ≤ offset.toNat - wr.buffer.offset.toNat) :
+    wp (writer.Writer.read_up_to.closure_0 wr offset len bufs)
+      { ok := fun r w' => Stays (foot w [.mut b]) w w' ∧
+          ((un len = 0 ∨ offset.toNat < wr.buffer.offset.toNat + un wr.buffer.len) →
+            ∃ b', r = .Ok (b', uz (min (wr.buffer.offset.toNat + un wr.buffer.len -
+              offset.toNat) (un len))) ∧ Bufs w' (.mut b' :: hs') ∧
+              view w' (.mut b') = some (bufferedRange w wr.buffer offset
+                (min (wr.buffer.offset.toNat + un wr.buffer.len - offset.toNat) (un len)))) ∧
+          (0 < un len → wr.buffer.offset.toNat + un wr.buffer.len ≤ offset.toNat →
+            r = .Err commonware_runtime.Error.BlobInsufficientLength) } w := by
+  have hv := writer_view_inv wr h hsz
+  have he := PagedTip.size_toNat _ hsz
+  unfold writer.Writer.read_up_to.closure_0
+  simp only [M.onDrops_pure_bind, wp_onDrops, writer_view_eq, hsz, ite_true, pure_bind,
+    core.mem.drop_glue_if, Bool.false_eq_true, ite_false, M.unwinding_pure,
+    M.unwinding_cons_pure, M.unwinding_nil, view.View.read_up_to, Future.await, bind_pure]
+  refine wp_mono (read_up_to_fits _ hv offset len bufs b hinto hb
+    (by simp only [available, he]; exact hcap) (by simp only [he]; exact hr)) ?_ id
+    (fun _ h => h) id
+  rintro r w' ⟨hst, -, -, hok, herr⟩
+  simp only [available, he] at hok herr
+  refine ⟨hst, fun hk => hok ?_, fun hl hp => herr hl (by omega)⟩
+  rcases hk with h0 | hlt
+  · exact Or.inl h0
+  · by_cases h0 : un len = 0
+    · exact Or.inl h0
+    · right; omega
+
+/--
+`Writer::read_up_to` into a buffer with less capacity than the bytes available,
+`min (e - offset) len` with `e` the end of the tip buffer: `read_up_to_small_buffer_panics`
+on the writer's view.
+
+Premises: `e` fits `u64`, `hinto`, the buffer is valid with `hs`, `hsmall`.
+Outcomes: panic, nothing else. No UB, crash or divergence.
+-/
+theorem writer_read_up_to_small {B Phase Impl2 : Type} [core.marker.Destruct Impl2]
+    [core.convert.Into Impl2 IoBufMut] [commonware_runtime.Blob B] {w : World}
+    (wr : writer.Writer B Phase) (hsz : wr.buffer.offset.toNat + un wr.buffer.len < 2 ^ 64)
+    (offset : U64) (len : Usize) (bufs : Impl2) (b : IoBufMut)
+    (hinto : core.convert.Into.into (T := IoBufMut) bufs = pure b)
+    {hs : List Handle} (hb : Bufs w (.mut b :: hs))
+    (hsmall : cap b < min (wr.buffer.offset.toNat + un wr.buffer.len - offset.toNat) (un len)) :
+    wp (writer.Writer.read_up_to.closure_0 wr offset len bufs)
+      { ok := fun _ _ => False, panic := True } w := by
+  have he := PagedTip.size_toNat _ hsz
+  unfold writer.Writer.read_up_to.closure_0
+  simp only [M.onDrops_pure_bind, wp_onDrops, writer_view_eq, hsz, ite_true, pure_bind,
+    core.mem.drop_glue_if, Bool.false_eq_true, ite_false, M.unwinding_pure,
+    M.unwinding_cons_pure, M.unwinding_nil, view.View.read_up_to, Future.await, bind_pure]
+  exact read_up_to_small_buffer_panics _ offset len bufs b hinto hb
+    (by simp only [available, he]; exact hsmall)
 
 end Commonware.Proofs.PagedView.Laws

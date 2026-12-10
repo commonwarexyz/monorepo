@@ -85,6 +85,10 @@ pub struct Models {
     /// The type parameters that the Cell instance of each of their data types asks a Cell
     /// instance of, as generic indices (cells.rs).
     pub imported_cells: std::collections::BTreeMap<String, Vec<u32>>,
+    /// The type parameters whose Cell instances their functions take as binders, and those of
+    /// the destructors of their data types, as generic indices (cells.rs keep).
+    pub imported_keeps: std::collections::BTreeMap<String, Vec<u32>>,
+    pub imported_drop_keeps: std::collections::BTreeMap<String, Vec<u32>>,
     /// Their data types whose destructor stays uninterpreted (unknown_drops).
     pub imported_unknown_drops: BTreeSet<String>,
     /// Their roots whose callable has state, with the index of that parameter.
@@ -824,15 +828,20 @@ pub fn provided_names(cfg: &CrateConfig, out: &Path) -> Result<Models, String> {
                         None
                     }
                     "size" => models.imported_sizes.insert(key.to_string(), reqs),
-                    "cell" => {
+                    "cell" | "keep" | "dropkeep" => {
                         let params = reqs
                             .iter()
                             .map(|i| i.parse::<u32>())
                             .collect::<Result<Vec<u32>, _>>();
                         let params = params.map_err(|e| {
-                            format!("{}: the cell line of {key}: {e}", path.display())
+                            format!("{}: the {kind} line of {key}: {e}", path.display())
                         })?;
-                        models.imported_cells.insert(key.to_string(), params);
+                        let map = match kind {
+                            "cell" => &mut models.imported_cells,
+                            "keep" => &mut models.imported_keeps,
+                            _ => &mut models.imported_drop_keeps,
+                        };
+                        map.insert(key.to_string(), params);
                         None
                     }
                     "unknown_drop" => {

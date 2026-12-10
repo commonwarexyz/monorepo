@@ -11,9 +11,9 @@ exceptions at every tape: none of them reads the oracle. `repairLaw_model_always
 
 ```text
  lemma                what does not read the oracle
- inv_withTape         the invariant of a paged writer
- wApart_withTape      writers apart from the store's buffers
- storeLive_withTape   the store contract's Live
+ inv_withTape         the invariant of a paged writer (FixedJournalCopyPin.lean)
+ wApart_withTape      writers apart from the store's buffers (FixedJournalCopyPin.lean)
+ storeLive_withTape   the store contract's Live (FixedJournalCopyPin.lean)
  copiesOf_withTape    the copies a live store shows
  repTorn_withTape     the exception of the commit of repair_to
  openTorn_withTape    the exception of the finish_clear commit of Recovery::open
@@ -97,24 +97,6 @@ variable {A : Type} {n : Nat} {G : Geom} {lo : Nat} {home : Config Unit}
 section tape
 
 variable {w : World} (τ : Nat → Nat)
-
-/-- The invariant of a paged writer does not read the oracle. -/
-theorem inv_withTape {Phase : Type} {s} {g} (h : PagedInv.Inv (Phase := Phase) s w g) :
-    PagedInv.Inv s (w.withTape τ) g :=
-  h.frame (Buf.keeps_of_cells rfl)
-    ⟨⟨h.held.fresh.done, h.held.fresh.pending⟩, h.held.wf, h.held.plain⟩
-    (PagedClient.syncRel_withTape h.rel τ) (PagedInv.CountKept.of_cells rfl)
-
-/-- Writers apart, the buffers of the store and their cells do not read the oracle. -/
-theorem wApart_withTape {l : List (U64 × Wr Storage)} (h : WApart l w) :
-    WApart l (w.withTape τ) :=
-  h.of_cellsOut (Buf.CellsOut.of_cells rfl) (outsideW_nil l w)
-
-/-- The store contract's `Live` does not read the oracle. -/
-theorem storeLive_withTape
-    {s : Store} (h : (storeContract n).Live s w) (hf : w.Fresh) :
-    (storeContract n).Live s (w.withTape τ) :=
-  ⟨Metadata.Real.Live.congr h.1 rfl rfl ⟨hf.done, hf.pending⟩ rfl fun _ => rfl, h.2⟩
 
 /-- A live store handle shows the same copies with every oracle tape. -/
 theorem copiesOf_withTape

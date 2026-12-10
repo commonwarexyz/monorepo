@@ -131,12 +131,12 @@ theorem load_exR {ops : Ops} (sp : Spec ops)
       rfl
     -- a read of the three bytes: the bytes recovery keeps
     have hq1 := (realSpec.read_spec _ s w1 #[0, 0, 0] 0 (realSpec.unfailed_rep _ _ _ hR)
-      (by show (validData 8 exR).size / 8 * 8 ≤ 0; rw [exR_valid]; decide)
-      (by show 0 + 3 ≤ (validData 8 exR).size; rw [exR_valid]; decide)).1
+      (Or.inr ⟨by show (validData 8 exR).size / 8 * 8 ≤ 0; rw [exR_valid]; decide,
+        by show 0 + 3 ≤ (validData 8 exR).size; rw [exR_valid]; decide⟩)).1
     have hq2 := (sp.read_spec _ s w1 #[0, 0, 0] 0 (sp.unfailed_rep _ _ _ hS)
-      (by show (sp.load ps8.val.toNat exR).size / ps8.val.toNat * ps8.val.toNat ≤ 0
-          rw [hsize]; decide)
-      (by show 0 + 3 ≤ (sp.load ps8.val.toNat exR).size; rw [hsize]; decide)).1
+      (Or.inr ⟨by show (sp.load ps8.val.toNat exR).size / ps8.val.toNat * ps8.val.toNat ≤ 0
+                  rw [hsize]; decide,
+        by show 0 + 3 ≤ (sp.load ps8.val.toNat exR).size; rw [hsize]; decide⟩)).1
     rw [hrd] at hq2
     obtain ⟨a, w2, ⟨ha1, -⟩, ⟨ha2, -⟩⟩ := wp_ok_both hq1 hq2
     have hx := (Prod.mk.inj (ha1.symm.trans ha2)).2

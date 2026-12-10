@@ -483,6 +483,7 @@ pub fn functions<'tcx>(cx: &Cx<'_, 'tcx>, mut fns: Vec<FnOut<'tcx>>) -> Res<Stri
                     out.push_str(&crate::emit_types::wired_destructor(cx, imp, &binders)?);
                 }
                 emitted.push(imp);
+                flush_late(cx, &emitted, &mut out);
             }
         }
     }
@@ -504,6 +505,22 @@ pub fn functions<'tcx>(cx: &Cx<'_, 'tcx>, mut fns: Vec<FnOut<'tcx>>) -> Res<Stri
         let binders = binder_closure(cx, default_reqs(cx, *imp, span)?, span)?.0;
         out = format!("{}{out}", instance(cx, *imp, &binders)?);
     }
+    // The destructors of associated types that wait for a Drop impl. One whose Drop impl was
+    // never written would name an instance that does not exist.
+    flush_late(cx, &emitted, &mut out);
+    if let Some((imp, reached, _)) = cx.late_destructs.borrow().first() {
+        let late = reached
+            .iter()
+            .find(|d| !emitted.contains(*d))
+            .copied()
+            .unwrap_or(*imp);
+        let ty = tcx
+            .type_of(late)
+            .instantiate_identity()
+            .skip_normalization();
+        let root = tcx.def_path_str(ty.ty_adt_def().map(|a| a.did()).unwrap_or(late));
+        return cx.err(tcx.def_span(*imp), format!("the destructor of an associated type of {} reaches {ty}, whose Drop impl is not extracted: extract that Drop impl (a root such as {root}::Drop)", tcx.def_path_str(*imp)));
+    }
     // The tables of stored futures, after every body they run.
     let krate = tcx.crate_name(rustc_hir::def_id::LOCAL_CRATE).to_string();
     let needs = |head: &str| {
@@ -513,6 +530,27 @@ pub fn functions<'tcx>(cx: &Cx<'_, 'tcx>, mut fns: Vec<FnOut<'tcx>>) -> Res<Stri
     };
     out.push_str(&crate::dynfut::tables(cx, &krate, &needs)?);
     Ok(out)
+}
+
+/// Writes each destructor of an associated type that waits for Drop impls (instance_in) once
+/// the instances of all of them are written, in the order the instances declared them.
+///
+/// ```text
+///  impl Deref for Pane { type Target = Inner }     Inner holds a D, and impl Drop for D
+///
+///  instance Pane.Deref                  the methods of the impl, then its instance
+///  instance D.Drop, D.instDestruct      after D's drop method, which comes later
+///  instance Pane.Deref.destruct_Target  names D.instDestruct: written here
+/// ```
+fn flush_late(cx: &Cx<'_, '_>, emitted: &[DefId], out: &mut String) {
+    let mut late = cx.late_destructs.borrow_mut();
+    let (ready, wait): (Vec<_>, Vec<_>) = late
+        .drain(..)
+        .partition(|(_, reached, _)| reached.iter().all(|d| emitted.contains(d)));
+    for (_, _, text) in ready {
+        out.push_str(&text);
+    }
+    *late = wait;
 }
 
 /// The parameters of a definition as its text writes them: the name and the type of each
@@ -753,6 +791,47 @@ fn instance<'tcx>(cx: &Cx<'_, 'tcx>, imp: DefId, binders: &[String]) -> Res<Stri
     out
 }
 
+/// The head of the instance of imp at a hand class whose header takes the instances of the
+/// trait's supertraits (Cx::dependent_classes), with each of those by name: the instance of the
+/// impl of this crate that rustc chose for it at the type of imp. Lean's search would find
+/// none, because the guard hides every instance (guard.rs). The methods of imp follow that
+/// impl (emit_fn.rs), so its instance comes first. Any other class: the head as it is.
+///
+/// ```text
+///  impl DerefMut for Cached<T>    instance .. : @core.ops.deref.DerefMut (Cached T) D :=
+///                                   letI : core.ops.deref.Deref (Cached T) := D
+///                                   { deref_mut := .. }
+///                                 D: the instance of impl Deref for Cached<T>
+/// ```
+///
+/// Returns the head and, for the body, each supertrait's class head with its instance. None
+/// for any other class.
+fn dependent_head<'tcx>(
+    cx: &Cx<'_, 'tcx>,
+    imp: DefId,
+    tr: ty::TraitRef<'tcx>,
+    head: &str,
+    span: rustc_span::Span,
+) -> Res<Option<(String, Vec<(String, String)>)>> {
+    if !cx.dependent_classes.contains(&cx.lean_name(tr.def_id)?) {
+        return Ok(None);
+    }
+    let tenv = ty::TypingEnv::non_body_analysis(cx.tcx, imp);
+    let mut out = format!("@{head}");
+    let mut binds = Vec::new();
+    for sup in cx.supertraits(tr) {
+        match cx.need_all(sup, tenv, span)?.top {
+            Some(i) if i.is_local() && cx.impls.borrow().contains(&i) => {
+                let inst = crate::overlap::local_instance_name(cx, i);
+                out.push_str(&format!(" {inst}"));
+                binds.push((instance_binder(cx, sup, span)?, inst));
+            }
+            _ => return cx.err(span, format!("the instance of {} takes the instance of {sup}, which rustc resolves to no impl of this crate that is extracted", cx.tcx.def_path_str(imp))),
+        }
+    }
+    Ok(Some((out, binds)))
+}
+
 /// The instance of imp. With knot (field, type), NAME.of instead: a function of the value of
 /// that field (instance_of).
 fn instance_in<'tcx>(
@@ -779,6 +858,11 @@ fn instance_in<'tcx>(
     // Two impls whose Lean heads unify would be one instance for Lean, which takes the last
     // one: [u8; N], &[u8; N], &[u8] and Vec<u8> are all Array U8 (overlap.rs).
     crate::overlap::binders_apart(cx, binders, &vars, span)?;
+    let dependent = if knot.is_none() {
+        dependent_head(cx, imp, tr, &head, span)?
+    } else {
+        None
+    };
     let mut out = match knot {
         Some((field, ty)) => {
             let own = crate::overlap::local_instance_name(cx, imp);
@@ -789,7 +873,10 @@ fn instance_in<'tcx>(
         None => {
             let keyword = crate::overlap::register(cx, imp, "instance", &head, &vars, binders);
             cx.instance_heads.borrow_mut().push(shape);
-            format!("\n{keyword}{generics}{insts} : {head} where\n")
+            format!(
+                "\n{keyword}{generics}{insts} : {} where\n",
+                dependent.as_ref().map_or(head.as_str(), |d| d.0.as_str())
+            )
         }
     };
     let class_name = cx.trait_name(tr.def_id)?;
@@ -930,6 +1017,20 @@ fn instance_in<'tcx>(
     if knot.is_some() {
         return Ok(out);
     }
+    // Lean's structure instance asks the search for the instance parameters of the class's
+    // constructor even where the head gives them, and the guard leaves the search empty: a letI
+    // gives each.
+    if let Some((_, binds)) = &dependent {
+        let Some((first, fields)) = out.split_once(" where\n") else {
+            return cx.err(span, "the head of an instance does not end in where");
+        };
+        let lets: String = binds
+            .iter()
+            .map(|(h, i)| format!("  letI : {h} := {i}\n"))
+            .collect();
+        let body: String = fields.lines().map(|l| format!("  {l}\n")).collect();
+        out = format!("{first} :=\n{lets}  {{\n{body}  }}\n");
+    }
     // A future with a hand-written poll: the state, its Output and its poll (poll.rs).
     if crate::poll::is_future_trait(tcx, tr.def_id) {
         let output = types
@@ -991,7 +1092,18 @@ fn instance_in<'tcx>(
             // The associated type of this impl's own instance, by name.
             let projected = head.replacen(&class, &format!("{class}.{field} (self := {own})"), 1);
             let drops = value_drop_binders(cx, imp, rust, binders, span)?;
-            out.push_str(&format!("\ninstance {own}.destruct_{field}{generics}{insts}{drops} : core.marker.Destruct ({projected}) :=\n  {value}\n"));
+            let text = format!(
+                "\ninstance {own}.destruct_{field}{generics}{insts}{drops} : core.marker.Destruct ({projected}) :=\n  {value}\n"
+            );
+            // A value that reaches a Drop impl of this crate names the instance of its wired
+            // destructor, which functions writes after the methods of that impl, so it waits
+            // there for that instance.
+            let reached = crate::emit_types::reached_drop_impls(cx, tenv, [rust])?;
+            if reached.is_empty() {
+                out.push_str(&text);
+            } else {
+                cx.late_destructs.borrow_mut().push((imp, reached, text));
+            }
         }
     }
     Ok(out)

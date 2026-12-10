@@ -230,7 +230,7 @@ theorem blobs_start_up
         RecordLe (un blobs.tail.buffer.len) (pageAt G.ps c (cpOf blobs.tail))) w := by
     refine ⟨tame_of_rest hr, fun d hd => ?_⟩
     obtain ⟨f, hf, hn, hc⟩ := hup d hd
-    exact ⟨f, hf, hn, ⟨d, hd, f, hf, hn, rfl⟩, hc⟩
+    exact ⟨f, hf, hn, ⟨d, hd, f, hf, hn, rfl⟩, hc.2⟩
   have h0 : SafeAt (UpJ G lo blobs w) w :=
     PagedAlways.safeAt_file_mono (fun c hc => upPage_of_le hc.2) hO
   -- The wait keeps the records of the start, which the start of the tail's sync rests on.
@@ -350,7 +350,8 @@ theorem backed_le_of_recJ {blobs : Writable Storage} {g : Ghost} {n : U64} {w : 
     {d : Disk} (hnd : d.namesDistinct) (hu : RecJ G lo blobs d) {x : U64}
     (hx : Backed G lo d x) : x.toNat ≤ n.toNat := by
   rcases backed_le_of_up (P := fun _ => False) t hsm hlt hit hlo hnd
-    (PagedSync.FileIn.mono (fun c hc => upPage_of_le hc) hu) hx with h | ⟨f, -, -, ⟨c0, -, -, -, -,
+    (PagedSync.FileIn.mono (fun c hc => upPage_of_le hc.2) hu) hx with
+    h | ⟨f, -, -, ⟨c0, -, -, -, -,
       h0, -⟩, -⟩
   · exact h
   · exact h0.elim

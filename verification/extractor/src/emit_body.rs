@@ -89,7 +89,10 @@ impl<'c, 'a, 'tcx> Emit<'c, 'a, 'tcx> {
             StmtKind::Assign(place, rv) => {
                 let cs = self.unwind.take();
                 self.lent_arg = self.lent_arg_for(*place, rv, ind, span)?;
-                let (e, monadic) = self.rvalue(rv, ind, span)?;
+                let (e, monadic) = match rv {
+                    Rv::Finish(h) => self.finish(h, Some(*place), ind, span)?,
+                    _ => self.rvalue(rv, ind, span)?,
+                };
                 self.lent_arg = None;
                 if cs.is_some() && !monadic {
                     return self
@@ -859,6 +862,7 @@ impl<'c, 'a, 'tcx> Emit<'c, 'a, 'tcx> {
         }
         self.embed_items(def, gargs, &mut argv, &shaped, span)?;
         if !tcx.trait_of_assoc(def).is_some_and(|t| tcx.is_fn_trait(t)) {
+            crate::fnptr::embed_codes(self, def, args, &mut argv, span)?;
             self.embed_callables(def, gargs, args, &mut argv, span)?;
         }
         let head = match tcx.trait_of_assoc(def) {
@@ -989,6 +993,18 @@ impl<'c, 'a, 'tcx> Emit<'c, 'a, 'tcx> {
         span: Span,
     ) -> Res<String> {
         let tcx = self.cx.tcx;
+        // A call through a fn pointer runs the function its code names (fnptr.rs).
+        let fty = crate::types::peel(self.body.operand_ty(tcx, op));
+        if let ty::FnPtr(..) = fty.kind() {
+            if self.call_lent.is_some() {
+                return self.cx.err(span, "a call through a function pointer hands it the drops of its unwind edge, and the functions it may call take no lent");
+            }
+            let head = crate::fnptr::dispatch(self, fty, f, span)?;
+            if argv.is_empty() {
+                argv.push("()".into());
+            }
+            return Ok(format!("{head} {}", argv.join(" ")));
+        }
         let lent_taking = op
             .place()
             .is_some_and(|q| q.projection.is_empty() && self.body.arg_lent.contains(&q.local));

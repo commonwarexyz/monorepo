@@ -34,6 +34,8 @@ which that file imports.
  assumed laws         the hypothesis bundles about code that no theorem proves
  undefined behaviour  excluded by a wp or wpv judgment, not by an Always judgment alone
  unwinding            a panic that the conclusion allows, and where the drops of its unwind run
+ unwind               the generated functions of the statement cone that the targets key
+                      unwind_edges does not select, by crate: a panic skips their drops
  atomics              the sites of the statement cone with an ordering weaker than SeqCst
 ```
 
@@ -192,9 +194,9 @@ def unwindText (posts : Array String) : String :=
     (if noJudgment posts then "the page reads no judgment of a run here (HEADLINES.md prints " ++
       "the statement). Where a clause of it allows a panic or states a fact of every visited " ++
       "world: " else "a panic is an outcome the conclusion allows or does not judge. ") ++
-    "a panic in a body that the targets key unwind_edges does not select ends the run there. " ++
-      "The drops Rust runs while that body unwinds are not modelled, and nothing is claimed " ++
-      "of the worlds they pass through. The bodies it selects run them (TRUST.md, Unwinding)"
+    "a body that the targets key unwind_edges does not select passes a panic on without the " ++
+      "drops Rust runs in its frame, and nothing is claimed of the worlds those drops pass " ++
+      "through. The bodies it selects run them (TRUST.md, Unwinding)"
   else "no panic outcome: the drops of an unwind do not arise"
 
 /-- One judgment of the entry accepts divergence. -/
@@ -279,6 +281,7 @@ def StatusEntry.lines (e : StatusEntry) (refused : Array (String × Array Name))
   -- What the statement leaves open.
   out := out ++ wrapWords 0 s!"undefined behaviour: {ubText e.posts}"
   out := out ++ wrapWords 0 s!"unwinding: {unwindText e.posts}"
+  out := out ++ wrapWords 0 (unwindLine e.noUnwind e.gen)
   if e.weak.isEmpty then
     out := out.push "atomics: no access with an ordering weaker than SeqCst in the statement cone"
   else
@@ -305,6 +308,8 @@ def summaryLines (vis : Option Visibility) (iface : NameSet) (es : Array StatusE
     line "no judgment of a run that the page reads" (fun e => noJudgment e.posts) ++
     line "a panic allowed, or not judged by a judgment the page reads"
       (fun e => panicAllowed e.posts) ++
+    line ("reach a generated function that the targets key unwind_edges does not select: a " ++
+      "panic skips the drops of its frame") (fun e => !e.noUnwind.isEmpty) ++
     line "partial: a run that diverges meets the claim" (fun e => partialPost e.posts) ++
     line "reach uninterpreted Commonware code" (fun e => !e.rests.own.isEmpty) ++
     line "reach a model that says less or other than what it models"
@@ -325,7 +330,7 @@ def overviewRow (vis : Option Visibility) (iface : NameSet) (title : String)
   s!" {padRight title 14}" ++ padLeft (toString heads.size) 9 ++
     padLeft (toString (es.filter (·.kind == "lemma")).size) 9 ++
     n (fun e => ubOpen e.posts) ++ n (fun e => panicAllowed e.posts) ++
-    n (fun e => partialPost e.posts) ++ n (fun e => !e.rests.own.isEmpty) ++
+    n (fun e => !e.noUnwind.isEmpty) ++ n (fun e => partialPost e.posts) ++ n (fun e => !e.rests.own.isEmpty) ++
     n (fun e => !e.shaped.isEmpty) ++ n (fun e => !e.premises.isEmpty) ++
     n (fun e => !e.weak.isEmpty) ++ n (fun e => aboutKind vis e == "NONE") ++
     n (fun e => !e.bodyOf.isEmpty) ++ n (fun e => !(privateFields vis e).isEmpty) ++
@@ -373,6 +378,8 @@ def statusPage (entries : Array StatusEntry) (refusedTexts : Array String) (diff
     " unwinding            a panic in a body that the targets key unwind_edges selects runs the",
     "                      drops of its unwind (README.md, State of the claims, lists those",
     "                      bodies). Any other body ends the run at the panic, without them",
+    " unwind               the generated functions of the statement cone that the key does not",
+    "                      select, by crate: a panic skips the drops of their frames",
     " atomics              accesses weaker than SeqCst, and whether each runs as one SeqCst",
     "                      step on a cell or on the weak memory (TRUST.md, Atomic accesses)",
     " interface            what the conclusion is about: PUB an exported function, BODY the",
@@ -397,9 +404,10 @@ def statusPage (entries : Array StatusEntry) (refusedTexts : Array String) (diff
     "Headlines of each component, its internal lemmas (lemmas), and how many headlines have",
     "each mark. ub: undefined behaviour not excluded by a judgment the page reads (Always only,",
     "or judgments inside a structure, which the page does not open: HEADLINES.md prints them).",
-    "panic: a panic allowed, or not judged by a judgment the page reads. A panic in a body that",
-    "the targets key unwind_edges does not select ends the run without the drops of its unwind",
-    "(README.md, Destructors). partial: a diverging run meets the claim. uninterp: reach",
+    "panic: a panic allowed, or not judged by a judgment the page reads. unwind: reach a",
+    "generated function that the targets key unwind_edges does not select: a panic that passes",
+    "through it skips the drops Rust runs in its frame (README.md, Destructors). Each entry",
+    "below counts them by crate. partial: a diverging run meets the claim. uninterp: reach",
     "uninterpreted Commonware code. less: reach a model that says less or other than what it",
     "models. premise: take a premise about code. weak: reach an access weaker than SeqCst. none:",
     "about no",
@@ -414,7 +422,8 @@ def statusPage (entries : Array StatusEntry) (refusedTexts : Array String) (diff
     "headline below names its witness, none needed, or none. Out of scope by the owner's rule:",
     "a torn image that passes its checksum (HEADLINES.md, Findings).",
     "", "```text",
-    s!" {padRight "component" 14}" ++ String.join (["heads", "lemmas", "ub", "panic", "partial",
+    s!" {padRight "component" 14}" ++ String.join (["heads", "lemmas", "ub", "panic", "unwind",
+      "partial",
       "uninterp", "less", "premise", "weak", "none", "body", "field", "iface", "witness"].map
       (padLeft · 9))] ++
     groups.map (fun (t, es) => overviewRow vis iface t es) ++ #["```"]

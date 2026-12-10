@@ -238,9 +238,9 @@ cone of the statement:
     Commonware.Std.WriteBack (6):
       Commonware.Std.MemSize, Commonware.Std.spliceBack, alloc.vec.Vec,
       alloc.vec.Vec_Global.with_capacity, core.ops.index.IndexMut, core.slice.instIndexMutRangeFull
-  rest of Commonware.Core: 97 definitions and types
-    Commonware.Core.Cells 17, Commonware.Core.Conc 1, Commonware.Core.Int 9, Commonware.Core.Loop 2,
-    Commonware.Core.Monad 11, Commonware.Core.Ops 1, Commonware.Core.Prog 15,
+  rest of Commonware.Core: 99 definitions and types
+    Commonware.Core.Cells 17, Commonware.Core.Conc 2, Commonware.Core.Int 9, Commonware.Core.Loop 2,
+    Commonware.Core.Monad 11, Commonware.Core.Ops 1, Commonware.Core.Prog 16,
     Commonware.Core.RawMem 8, Commonware.Core.RawPtr 7, Commonware.Core.RawUninit 1,
     Commonware.Core.Result 1, Commonware.Core.Scalars 12, Commonware.Core.Unwind 3,
     Commonware.Core.Val 4, Commonware.Core.Weak 1, Commonware.Core.WeakWorld 3,
@@ -3588,7 +3588,7 @@ never ran: 2
 Target: paged replay and read.
 
 ```text
-theorem, Commonware/Proofs/PagedViewLaws.lean:873
+theorem, Commonware/Proofs/PagedViewLaws.lean:912
 
 STATEMENT
 generated definitions in the statement: functions 3, instances 4
@@ -5144,7 +5144,7 @@ cone of the statement:
       core.sync.atomic.Ordering, core.sync.atomic.Ordering.toSync, lock_api.mutex.Mutex,
       lock_api.rwlock.RwLock
     Commonware.Std.WriteBack (7):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.vecCapacity,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.vecCapacity,
       alloc.slice.Slice.to_vec, alloc.vec.Vec, alloc.vec.Vec.capacity,
       alloc.vec.Vec_Global.with_capacity
   rest of Commonware.Core: 391 definitions and types
@@ -5597,7 +5597,7 @@ cone of the statement:
       core.sync.atomic.Ordering, core.sync.atomic.Ordering.toSync, lock_api.mutex.Mutex,
       lock_api.rwlock.RwLock
     Commonware.Std.WriteBack (7):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.vecCapacity,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.vecCapacity,
       alloc.slice.Slice.to_vec, alloc.vec.Vec, alloc.vec.Vec.capacity,
       alloc.vec.Vec_Global.with_capacity
   rest of Commonware.Core: 391 definitions and types
@@ -6132,7 +6132,7 @@ cone of the statement:
       lock_api.rwlock.RwLock, lock_api.rwlock.RwLock.write, lock_api.rwlock.RwLockWriteGuard
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (15):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.slice.Slice.to_vec, alloc.vec.Vec, alloc.vec.Vec.capacity,
       alloc.vec.Vec_Global.with_capacity, alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize,
       core.ops.deref.DerefMut, core.ops.index.IndexMut, core.slice.instIndexMutRangeFull,
@@ -6738,7 +6738,7 @@ cone of the statement:
       lock_api.rwlock.RwLock, lock_api.rwlock.RwLock.write, lock_api.rwlock.RwLockWriteGuard
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (15):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.slice.Slice.to_vec, alloc.vec.Vec, alloc.vec.Vec.capacity,
       alloc.vec.Vec_Global.with_capacity, alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize,
       core.ops.deref.DerefMut, core.ops.index.IndexMut, core.slice.instIndexMutRangeFull,
@@ -7485,7 +7485,7 @@ never ran: 47
 Target: paged writer client. `Live` holds less than one page buffered (`SmallTip`): the flush of full pages is not covered.
 
 ```text
-theorem, Commonware/Proofs/PagedWriterClient.lean:315
+theorem, Commonware/Proofs/PagedWriterClient.lean:325
 
 STATEMENT
 generated definitions in the statement: functions 1, instances 0
@@ -7756,7 +7756,7 @@ never ran: 8
 Target: paged writer client. `Live` holds less than one page buffered (`SmallTip`): the flush of full pages is not covered. A death at any point of the call, at each visited world with a well formed disk.
 
 ```text
-theorem, Commonware/Proofs/PagedWriterClient.lean:340
+theorem, Commonware/Proofs/PagedWriterClient.lean:350
 
 STATEMENT
 generated definitions in the statement: functions 1, instances 0
@@ -8051,7 +8051,7 @@ never ran: 8
 Target: paged writer client. `Live` holds less than one page buffered (`SmallTip`): the flush of full pages is not covered.
 
 ```text
-theorem, Commonware/Proofs/PagedWriterClient.lean:453
+theorem, Commonware/Proofs/PagedWriterClient.lean:463
 
 STATEMENT
 generated definitions in the statement: functions 2, instances 4
@@ -8577,7 +8577,7 @@ never ran: 47
 Target: paged writer client. `Live` holds less than one page buffered (`SmallTip`): the flush of full pages is not covered.
 
 ```text
-theorem, Commonware/Proofs/PagedWriterClient.lean:517
+theorem, Commonware/Proofs/PagedWriterClient.lean:527
 
 STATEMENT
 generated definitions in the statement: functions 2, instances 4
@@ -9099,7 +9099,7 @@ never ran: 47
 Target: paged writer client. `Live` holds less than one page buffered (`SmallTip`): the flush of full pages is not covered.
 
 ```text
-theorem, Commonware/Proofs/PagedWriterClient.lean:602
+theorem, Commonware/Proofs/PagedWriterClient.lean:612
 
 STATEMENT
 generated definitions in the statement: functions 2, instances 4
@@ -9594,7 +9594,7 @@ cone of the statement:
       core.sync.atomic.Ordering, core.sync.atomic.Ordering.toSync, lock_api.mutex.Mutex,
       lock_api.rwlock.RwLock
     Commonware.Std.WriteBack (7):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.vecCapacity,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.vecCapacity,
       alloc.slice.Slice.to_vec, alloc.vec.Vec, alloc.vec.Vec.capacity,
       alloc.vec.Vec_Global.with_capacity
   rest of Commonware.Core: 391 definitions and types
@@ -10541,7 +10541,7 @@ cone of the statement:
       lock_api.rwlock.RwLock, lock_api.rwlock.RwLock.write, lock_api.rwlock.RwLockWriteGuard
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (15):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.slice.Slice.to_vec, alloc.vec.Vec, alloc.vec.Vec.capacity,
       alloc.vec.Vec_Global.with_capacity, alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize,
       core.ops.deref.DerefMut, core.ops.index.IndexMut, core.slice.instIndexMutRangeFull,
@@ -10790,15 +10790,21 @@ never ran: 81
 
 ## Commonware.Proofs.Interface.Paged.Real.realSpec
 
-Target: paged interface. The statement is the type `Spec`: an abstract view (blob name, page size, bytes, synced bytes), opaque relations `Rep`, `Opened`, `Trimmed` and one clause per public function. Proved for the generated writer on the model storage. Covered: Recovery::open, recoverable_prefix_len from 0, Recovery::truncate to its result, From<Recovery>, append and try_append of data that completes no page (try_append then answers Some), size, needs_sync, read_into, try_read_sync_into and read_at of a byte or more inside the page that holds the end, sync (needs_sync then answers no), start_sync (an opaque `Started`: the started sync covers every byte), wait_for_sync (after start_sync: every byte durable), try_snapshot, snapshot, and of the Sealed handle they return (an opaque `SRep` of the captured bytes): size, and read_into, try_read_sync_into and read_at inside its last page, with no I/O, and seal (a sealed handle of the bytes, every crash state keeps the synced bytes). On a blob as Storage::open returns it: Writer::read_range of a range inside the bytes recovery keeps (exactly those bytes) or ending past them (an error), and Writer::read_tail of at most those bytes (their length and the last bytes) or of more (an error), each leaving the disk as it was and Ok on a healthy run. Snapshot's promise that later appends preserve its view: an append that completes no page keeps a sealed handle held apart from the writer (`Both`) standing for its bytes. The bytes of a buffer list read_at returns are stated through its public functions: what IoBufs::coalesce and AsRef<[u8]> return (`Buf.Holds`). Not covered: the flush of full pages, reads below that page, Writer::new, the bounded scan, try_append_value, append_owned, read_at of no byte, the other reads, read_range and read_tail of a blob with pages past those recovery keeps, replay, the other methods of Sealed, Replay, what awaiting the handle of start_sync or seal makes durable, and that sync, start_sync and wait_for_sync keep a sealed handle. On a healthy run (no storage request fails, the process is not killed): Recovery::open from a fresh handle returns Ok, and so do recoverable_prefix_len on what it left and Recovery::truncate to its result, so the recovery calls return a writer. From a writer with no failed sync (`Unfailed`, which recovery returns): every call of a script returns Ok with its effect, seal returns Ok, and try_snapshot and snapshot return. A writer whose started sync failed on an unhealthy run reports that error from the next wait_for_sync or sync, as start_sync's doc says. Wrong writers that do less than the docs say, or fail on a healthy run, have no instance (PagedMutants), nor does an open, a scan or a truncate that returns an error, aborts, panics or never returns on a healthy run (PagedWitnessRuns), nor a truncate that does so, or returns the handle unchanged, only when it shrinks (PagedWitnessShrink), nor readers that return other bytes, an error on a healthy run, Ok past the bytes, or leave a request in flight, or die or never return on a healthy run (PagedReadWitness, PagedReadLoneWitness, PagedReadInflight, PagedReadTailWitness, PagedReadTailAbort). The cache is a premise (`CacheOk`), which the cache CacheRef::new returns meets (`newCache_spec`), with no I/O and the page size it was given; wrong constructors have no instance (PagedNewCacheWitness). No clause states what awaiting the handle that start_sync or seal returns does: a handle whose await panics meets the clauses. At the generated writer startAwait_real states the await of the handle of start_sync. Nothing states the handle of seal.
+Target: paged interface. The statement is the type `Spec`: an abstract view (blob name, page size, bytes, synced bytes), opaque relations `Rep`, `Opened`, `Trimmed` and one clause per public function. Proved for the generated writer on the model storage. Covered: Recovery::open, recoverable_prefix_len from 0, Recovery::truncate to its result, From<Recovery>, append and try_append of data that completes no page (try_append then answers Some), size, needs_sync, read_into, try_read_sync_into and read_at inside the page that holds the end or of no byte at any offset, read_up_to into a new buffer from an offset in or past that page or of no byte (Ok with the bytes available and their count, an error when a byte is asked and none is left, a panic when the buffer has less room), sync (needs_sync then answers no), start_sync (an opaque `Started`: the started sync covers every byte), wait_for_sync (after start_sync: every byte durable), try_snapshot, snapshot, and of the Sealed handle they return (an opaque `SRep` of the captured bytes): size, and read_into, try_read_sync_into, read_at and read_up_to inside its last page or of no byte at any offset, with no I/O, and seal (a sealed handle of the bytes, every crash state keeps the synced bytes). On a blob as Storage::open returns it: Writer::read_range of a range inside the bytes recovery keeps (exactly those bytes) or ending past them (an error), and Writer::read_tail of at most those bytes (their length and the last bytes) or of more (an error), each leaving the disk as it was and Ok on a healthy run. Snapshot's promise that later appends preserve its view: an append that completes no page keeps a sealed handle held apart from the writer (`Both`) standing for its bytes. The bytes of a buffer list read_at returns are stated through its public functions: what IoBufs::coalesce and AsRef<[u8]> return (`Buf.Holds`). Sealed::replay of the handle (a replay of its bytes at position 0 when its pages fit u64) and the methods of Replay (seek_to, ensure, blob_size, is_exhausted, remaining, chunk, advance). Not covered: the flush of full pages, reads below that page, Writer::new, the bounded scan, try_append_value, append_owned, the other reads, read_range and read_tail of a blob with pages past those recovery keeps, Writer::replay, Replay::seek_to_range, an ensure that returns Ok on a healthy run, a nonempty chunk whenever a byte is buffered, and that sync, start_sync and wait_for_sync keep a sealed handle. On a healthy run (no storage request fails, the process is not killed): Recovery::open from a fresh handle returns Ok, and so do recoverable_prefix_len on what it left and Recovery::truncate to its result, so the recovery calls return a writer. From a writer with no failed sync (`Unfailed`, which recovery returns): every call of a script returns Ok with its effect, seal returns Ok, start_sync or seal and the await of the handle it returns return Ok, and try_snapshot and snapshot return. A writer whose started sync failed on an unhealthy run reports that error from the next wait_for_sync or sync, as start_sync's doc says. Wrong writers that do less than the docs say, or fail on a healthy run, have no instance (PagedMutants), nor does an open, a scan or a truncate that returns an error, aborts, panics or never returns on a healthy run (PagedWitnessRuns), nor a truncate that does so, or returns the handle unchanged, only when it shrinks (PagedWitnessShrink), nor readers that return other bytes, an error on a healthy run, Ok past the bytes, or leave a request in flight, or die or never return on a healthy run (PagedReadWitness, PagedReadLoneWitness, PagedReadInflight, PagedReadTailWitness, PagedReadTailAbort). Readers that fail a read of no byte past the end break their clauses (readFailsPast and its siblings, PagedMutants). The cache is a premise (`CacheOk`), which the cache CacheRef::new returns meets (`newCache_spec`), with no I/O and the page size it was given; wrong constructors have no instance (PagedNewCacheWitness). start_sync or seal, then an await of the completion handle it returns: Ok makes every byte durable, an error or a crash keeps the synced bytes, never a panic. Handles that panic when awaited have no instance (startSyncSpent_no_spec, sealSpent_no_spec), nor handles that fail on a healthy run (startSyncErrH_no_spec, sealErrH_no_spec). The await of a handle after later calls is not stated.
 
 ```text
-definition, Commonware/Proofs/Interface/PagedReal.lean:66
+definition, Commonware/Proofs/Interface/PagedReal.lean:67
 
 STATEMENT
-generated definitions in the statement: functions 36, instances 4
+generated definitions in the statement: functions 41, instances 6
   commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref
     Rust: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.Drop.drop
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::Drop::drop
+  commonware_runtime.iobuf.buf.IoBufMut.with_capacity
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::with_capacity
   commonware_runtime.iobuf.bufs.IoBufs.coalesce
     Rust: commonware_runtime::iobuf::bufs::IoBufs::coalesce
   commonware_runtime.iobuf.owner.BytesOwner.Drop.drop
@@ -10825,6 +10831,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_at
   commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_into
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_up_to
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.size
@@ -10839,6 +10847,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_at
   commonware_runtime.utils.buffer.paged.writer.Writer.read_into
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_into
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_up_to
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::recoverable_prefix_len
   commonware_runtime.utils.buffer.paged.writer.Writer.size
@@ -10869,12 +10879,16 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open
   commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::truncate
+  commonware_runtime.iobuf.buf.IoBufMut.instDestruct
+    instance core.marker.Destruct commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.iobuf.owner.BytesOwner.instDestruct
     instance core.marker.Destruct commonware_runtime.iobuf.owner.BytesOwner
   commonware_runtime.ownerDrops
     instance Commonware.RawBytes.OwnerDrops
   commonware_runtime.ownerDropsOver
     instance Commonware.RawBytes.OwnerDrops
+  commonware_runtime.«commonware_runtime::iobuf::buf::{impl#31}»
+    instance core.ops.drop.Drop commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.«commonware_runtime::iobuf::owner::{impl#5}»
     instance core.ops.drop.Drop commonware_runtime.iobuf.owner.BytesOwner
 hypothesis bundles: 0
@@ -10885,6 +10899,8 @@ bundles in the result: 1
       Commonware.Std.Opaque.pick.«Blob::read_at_buf is not modelled»,
       Commonware.Std.Opaque.pick.«Blob::read_many»,
       commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.with_capacity,
       commonware_runtime.iobuf.bufs.IoBufs.coalesce,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.new,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size',
@@ -10897,6 +10913,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.read.Replay.seek_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into,
+      commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.replay,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.size,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_sync_into,
@@ -10904,6 +10921,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer.needs_sync,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_at,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_into,
+      commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to,
       commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len,
       commonware_runtime.utils.buffer.paged.writer.Writer.size,
       commonware_runtime.utils.buffer.paged.writer.Writer.start_sync,
@@ -10919,13 +10937,15 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate,
-      core.convert.Into.into [method]
-proof code that the statement unfolds: 19 definitions and types
-  Commonware.Proofs.Interface.BufSpec (1): Commonware.Proofs.Interface.Buf.Holds
+      commonware_runtime.utils.handle.Handle.await,
+      core.convert.From.from at core.convert.instFromSelf, core.convert.Into.into [method]
+proof code that the statement unfolds: 26 definitions and types
+  Commonware.Proofs.Interface.BufSpec (2), in Commonware.Proofs.Interface.Buf: Holds, HoldsMut
   Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
-  Commonware.Proofs.Interface.PagedSpec (15), in Commonware.Proofs.Interface.Paged:
-    Call, Fresh, Keeps, Ops, ReplayView, ScriptOk, SealedView, ShowsAtMost, Spec, Spec.recoverRun,
-    Spec.runScript, View, View.step, okWith, resultPost
+  Commonware.Proofs.Interface.PagedSpec (21), in Commonware.Proofs.Interface.Paged:
+    Call, Fresh, Keeps, Ops, ReplayView, ScriptOk, SealedView, ShowsAtMost, Spec, Spec.readUpToNew,
+    Spec.recoverRun, Spec.runScript, Spec.sealAwait, Spec.sealedReadUpToNew, Spec.startAwait, UpTo,
+    View, View.step, awaitPost, okWith, resultPost
   Commonware.Proofs.MetadataRealInitCrash (1): Commonware.Proofs.Metadata.Real.bytesAt
   Commonware.Proofs.PagedRealClauses (1): Commonware.Proofs.Interface.Paged.Real.realOps
 cone of the statement:
@@ -11271,7 +11291,7 @@ cone of the statement:
     Commonware.Std.VecClone (3):
       Commonware.Std.VecFromElem.cloneN, alloc.vec.from_elem_global, core.ops.range.instCloneRange
     Commonware.Std.WriteBack (18):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -11286,7 +11306,7 @@ cone of the statement:
     Commonware.Core.Run 4, Commonware.Core.Scalars 25, Commonware.Core.Unwind 3,
     Commonware.Core.Val 14, Commonware.Core.Weak 36, Commonware.Core.WeakSync 9,
     Commonware.Core.WeakWorld 7, Commonware.Core.World 9, Commonware.Core.Wp 3
-  generated: functions 455, instances 84, types 72
+  generated: functions 462, instances 84, types 72
 
 PROOF ONLY
   no body: 3 axioms and opaque constants
@@ -11393,7 +11413,7 @@ WEAK ATOMIC ORDERINGS IN THE CONE: 11
 
 AXIOMS: propext, Classical.choice, Quot.sound
 DIFFERENTIAL (differential/COVERAGE.md; an arm is a branch of the function's own body)
-generated functions of the statement: 451, ran on every arm: 221 (32 of them branch)
+generated functions of the statement: 458, ran on every arm: 222 (32 of them branch)
 ran on some arms only: 104 (arms that ran/arms)
   commonware_codec.codec.EncodeFixed.encode_fixed 2/4
   commonware_codec.codec.Read.read_array.default 4/6
@@ -11499,7 +11519,7 @@ ran on some arms only: 104 (arms that ran/arms)
   commonware_utils.cache.InsertionPlan.victim 1/7
   commonware_utils.cache.MainRing.push 7/12
   commonware_utils.cache.SmallQueue.push 3/10
-never ran: 126
+never ran: 132
   commonware_codec.codec.Read.read_array.closure_0
   commonware_codec.codec.Write.write_bufs.default
   commonware_codec.codec.Write.write_slice_bufs.default
@@ -11593,9 +11613,15 @@ never ran: 126
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to_range
   commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.copy_to_bytes
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay.closure_0
   commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0.closure_0
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_1
   commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page
@@ -11633,12 +11659,18 @@ never ran: 126
 Target: paged interface. Some instance of the interface at the generated functions is witnessed (each of its relations holds of a real run, and that run is healthy), and under it, from an openable disk, on a run of the recovery calls and a script on which every storage request succeeds: the recovery calls return a writer (Recovery::open, the scan and Recovery::truncate each return Ok: open_healthy, scan_healthy, truncate_healthy), every append, sync, start_sync, wait_for_sync and read of the script returns Ok, and the writer at its end stands for the view at the end of the script. Never an error, a panic, a crash or divergence on such a run.
 
 ```text
-theorem, Commonware/Proofs/Interface/PagedWitness.lean:446
+theorem, Commonware/Proofs/Interface/PagedWitness.lean:447
 
 STATEMENT
-generated definitions in the statement: functions 36, instances 4
+generated definitions in the statement: functions 41, instances 6
   commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref
     Rust: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.Drop.drop
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::Drop::drop
+  commonware_runtime.iobuf.buf.IoBufMut.with_capacity
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::with_capacity
   commonware_runtime.iobuf.bufs.IoBufs.coalesce
     Rust: commonware_runtime::iobuf::bufs::IoBufs::coalesce
   commonware_runtime.iobuf.owner.BytesOwner.Drop.drop
@@ -11665,6 +11697,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_at
   commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_into
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_up_to
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.size
@@ -11679,6 +11713,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_at
   commonware_runtime.utils.buffer.paged.writer.Writer.read_into
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_into
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_up_to
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::recoverable_prefix_len
   commonware_runtime.utils.buffer.paged.writer.Writer.size
@@ -11709,12 +11745,16 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open
   commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::truncate
+  commonware_runtime.iobuf.buf.IoBufMut.instDestruct
+    instance core.marker.Destruct commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.iobuf.owner.BytesOwner.instDestruct
     instance core.marker.Destruct commonware_runtime.iobuf.owner.BytesOwner
   commonware_runtime.ownerDrops
     instance Commonware.RawBytes.OwnerDrops
   commonware_runtime.ownerDropsOver
     instance Commonware.RawBytes.OwnerDrops
+  commonware_runtime.«commonware_runtime::iobuf::buf::{impl#31}»
+    instance core.ops.drop.Drop commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.«commonware_runtime::iobuf::owner::{impl#5}»
     instance core.ops.drop.Drop commonware_runtime.iobuf.owner.BytesOwner
 hypothesis bundles: 0
@@ -11725,6 +11765,8 @@ bundles in the result: 1
       Commonware.Std.Opaque.pick.«Blob::read_at_buf is not modelled»,
       Commonware.Std.Opaque.pick.«Blob::read_many»,
       commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.with_capacity,
       commonware_runtime.iobuf.bufs.IoBufs.coalesce,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.new,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size',
@@ -11737,6 +11779,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.read.Replay.seek_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into,
+      commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.replay,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.size,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_sync_into,
@@ -11744,6 +11787,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer.needs_sync,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_at,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_into,
+      commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to,
       commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len,
       commonware_runtime.utils.buffer.paged.writer.Writer.size,
       commonware_runtime.utils.buffer.paged.writer.Writer.start_sync,
@@ -11759,16 +11803,18 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate,
-      core.convert.Into.into [method]
-proof code that the statement unfolds: 32 definitions and types
-  Commonware.Proofs.Interface.BufSpec (1): Commonware.Proofs.Interface.Buf.Holds
+      commonware_runtime.utils.handle.Handle.await,
+      core.convert.From.from at core.convert.instFromSelf, core.convert.Into.into [method]
+proof code that the statement unfolds: 39 definitions and types
+  Commonware.Proofs.Interface.BufSpec (2), in Commonware.Proofs.Interface.Buf: Holds, HoldsMut
   Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
   Commonware.Proofs.Interface.PagedMutants (1): Commonware.Proofs.Interface.Paged.Real.cutDisk
   Commonware.Proofs.Interface.PagedReal (1): Commonware.Proofs.Interface.Paged.Real.rebootMem
-  Commonware.Proofs.Interface.PagedSpec (18), in Commonware.Proofs.Interface.Paged:
+  Commonware.Proofs.Interface.PagedSpec (24), in Commonware.Proofs.Interface.Paged:
     Call, Fresh, Keeps, Ops, ReplayView, ScriptOk, SealedView, ShowsAtMost, Spec,
-    Spec.openThenScript, Spec.recoverRun, Spec.recovered, Spec.runScript, View, View.final,
-    View.step, okWith, resultPost
+    Spec.openThenScript, Spec.readUpToNew, Spec.recoverRun, Spec.recovered, Spec.runScript,
+    Spec.sealAwait, Spec.sealedReadUpToNew, Spec.startAwait, UpTo, View, View.final, View.step,
+    awaitPost, okWith, resultPost
   Commonware.Proofs.Interface.PagedWitness (1): Commonware.Proofs.Interface.Paged.Real.Witnessed
   Commonware.Proofs.MetadataRealInitCrash (1): Commonware.Proofs.Metadata.Real.bytesAt
   Commonware.Proofs.PagedRealClauses (4), in Commonware.Proofs.Interface.Paged.Real:
@@ -12120,7 +12166,7 @@ cone of the statement:
     Commonware.Std.VecClone (3):
       Commonware.Std.VecFromElem.cloneN, alloc.vec.from_elem_global, core.ops.range.instCloneRange
     Commonware.Std.WriteBack (18):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -12135,7 +12181,7 @@ cone of the statement:
     Commonware.Core.Run 4, Commonware.Core.Scalars 25, Commonware.Core.Unwind 3,
     Commonware.Core.Val 14, Commonware.Core.Weak 37, Commonware.Core.WeakSync 9,
     Commonware.Core.WeakWorld 7, Commonware.Core.World 9, Commonware.Core.Wp 3
-  generated: functions 455, instances 84, types 73
+  generated: functions 462, instances 84, types 73
 
 PROOF ONLY
   no body: 3 axioms and opaque constants
@@ -12242,7 +12288,7 @@ WEAK ATOMIC ORDERINGS IN THE CONE: 11
 
 AXIOMS: propext, Classical.choice, Quot.sound
 DIFFERENTIAL (differential/COVERAGE.md; an arm is a branch of the function's own body)
-generated functions of the statement: 451, ran on every arm: 221 (32 of them branch)
+generated functions of the statement: 458, ran on every arm: 222 (32 of them branch)
 ran on some arms only: 104 (arms that ran/arms)
   commonware_codec.codec.EncodeFixed.encode_fixed 2/4
   commonware_codec.codec.Read.read_array.default 4/6
@@ -12348,7 +12394,7 @@ ran on some arms only: 104 (arms that ran/arms)
   commonware_utils.cache.InsertionPlan.victim 1/7
   commonware_utils.cache.MainRing.push 7/12
   commonware_utils.cache.SmallQueue.push 3/10
-never ran: 126
+never ran: 132
   commonware_codec.codec.Read.read_array.closure_0
   commonware_codec.codec.Write.write_bufs.default
   commonware_codec.codec.Write.write_slice_bufs.default
@@ -12442,9 +12488,15 @@ never ran: 126
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to_range
   commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.copy_to_bytes
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay.closure_0
   commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0.closure_0
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_1
   commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page
@@ -12482,12 +12534,18 @@ never ran: 126
 Target: paged interface. Some instance of the interface at the generated functions is witnessed (each of its relations holds of a real run), and under it, from an openable disk (the handle `Storage::open` returns): the recovery calls, a script of writer calls, a crash at any point, then a new run whose caller builds its memory (the page cache among it), `Storage::open` of the name and the recovery calls. No append completes a page and reads lie in the page that holds the end. A crash state recovers bytes that start with the synced bytes of a point of the script: a lower bound with no premise on the checksum, stated at every visited world. It says no more than the bytes synced before the script (Spec.View.synced_trace_iff): the bytes of each sync that returned Ok are kept by prefix_then_reboot_real. The caches of both runs are premises (`CacheOk`, met by the cache CacheRef::new returns: `newCache_spec`), and the cache of a new run is met when its caller holds the memory of the first run. The first run needs room for two pages past its blob below the file limit. Every crash state of every visited world is at most one page longer than that blob, so the new run's room is derived, not assumed.
 
 ```text
-theorem, Commonware/Proofs/Interface/PagedWitness.lean:421
+theorem, Commonware/Proofs/Interface/PagedWitness.lean:422
 
 STATEMENT
-generated definitions in the statement: functions 36, instances 4
+generated definitions in the statement: functions 41, instances 6
   commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref
     Rust: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.Drop.drop
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::Drop::drop
+  commonware_runtime.iobuf.buf.IoBufMut.with_capacity
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::with_capacity
   commonware_runtime.iobuf.bufs.IoBufs.coalesce
     Rust: commonware_runtime::iobuf::bufs::IoBufs::coalesce
   commonware_runtime.iobuf.owner.BytesOwner.Drop.drop
@@ -12514,6 +12572,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_at
   commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_into
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_up_to
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.size
@@ -12528,6 +12588,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_at
   commonware_runtime.utils.buffer.paged.writer.Writer.read_into
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_into
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_up_to
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::recoverable_prefix_len
   commonware_runtime.utils.buffer.paged.writer.Writer.size
@@ -12558,12 +12620,16 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open
   commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::truncate
+  commonware_runtime.iobuf.buf.IoBufMut.instDestruct
+    instance core.marker.Destruct commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.iobuf.owner.BytesOwner.instDestruct
     instance core.marker.Destruct commonware_runtime.iobuf.owner.BytesOwner
   commonware_runtime.ownerDrops
     instance Commonware.RawBytes.OwnerDrops
   commonware_runtime.ownerDropsOver
     instance Commonware.RawBytes.OwnerDrops
+  commonware_runtime.«commonware_runtime::iobuf::buf::{impl#31}»
+    instance core.ops.drop.Drop commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.«commonware_runtime::iobuf::owner::{impl#5}»
     instance core.ops.drop.Drop commonware_runtime.iobuf.owner.BytesOwner
 hypothesis bundles: 0
@@ -12574,6 +12640,8 @@ bundles in the result: 1
       Commonware.Std.Opaque.pick.«Blob::read_at_buf is not modelled»,
       Commonware.Std.Opaque.pick.«Blob::read_many»,
       commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.with_capacity,
       commonware_runtime.iobuf.bufs.IoBufs.coalesce,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.new,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size',
@@ -12586,6 +12654,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.read.Replay.seek_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into,
+      commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.replay,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.size,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_sync_into,
@@ -12593,6 +12662,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer.needs_sync,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_at,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_into,
+      commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to,
       commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len,
       commonware_runtime.utils.buffer.paged.writer.Writer.size,
       commonware_runtime.utils.buffer.paged.writer.Writer.start_sync,
@@ -12608,17 +12678,19 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate,
-      core.convert.Into.into [method]
-proof code that the statement unfolds: 37 definitions and types
-  Commonware.Proofs.Interface.BufSpec (1): Commonware.Proofs.Interface.Buf.Holds
+      commonware_runtime.utils.handle.Handle.await,
+      core.convert.From.from at core.convert.instFromSelf, core.convert.Into.into [method]
+proof code that the statement unfolds: 44 definitions and types
+  Commonware.Proofs.Interface.BufSpec (2), in Commonware.Proofs.Interface.Buf: Holds, HoldsMut
   Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
   Commonware.Proofs.Interface.PagedMutants (1): Commonware.Proofs.Interface.Paged.Real.cutDisk
   Commonware.Proofs.Interface.PagedReal (2), in Commonware.Proofs.Interface.Paged.Real:
     CrashThenReboot, rebootMem
-  Commonware.Proofs.Interface.PagedSpec (22), in Commonware.Proofs.Interface.Paged:
+  Commonware.Proofs.Interface.PagedSpec (28), in Commonware.Proofs.Interface.Paged:
     Call, Fresh, Keeps, Ops, ReplayView, ScriptOk, SealedView, ShowsAtMost, Spec, Spec.RecoverChain,
-    Spec.ScriptCrash, Spec.openThenScript, Spec.recoverRun, Spec.recovered, Spec.runScript,
-    Spec.scriptPost, View, View.final, View.step, View.trace, okWith, resultPost
+    Spec.ScriptCrash, Spec.openThenScript, Spec.readUpToNew, Spec.recoverRun, Spec.recovered,
+    Spec.runScript, Spec.scriptPost, Spec.sealAwait, Spec.sealedReadUpToNew, Spec.startAwait, UpTo,
+    View, View.final, View.step, View.trace, awaitPost, okWith, resultPost
   Commonware.Proofs.Interface.PagedWitness (1): Commonware.Proofs.Interface.Paged.Real.Witnessed
   Commonware.Proofs.MetadataRealInitCrash (1): Commonware.Proofs.Metadata.Real.bytesAt
   Commonware.Proofs.PagedRealClauses (4), in Commonware.Proofs.Interface.Paged.Real:
@@ -12970,7 +13042,7 @@ cone of the statement:
     Commonware.Std.VecClone (3):
       Commonware.Std.VecFromElem.cloneN, alloc.vec.from_elem_global, core.ops.range.instCloneRange
     Commonware.Std.WriteBack (18):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -12985,7 +13057,7 @@ cone of the statement:
     Commonware.Core.Run 4, Commonware.Core.Scalars 25, Commonware.Core.Unwind 3,
     Commonware.Core.Val 14, Commonware.Core.Weak 37, Commonware.Core.WeakSync 9,
     Commonware.Core.WeakWorld 7, Commonware.Core.World 9, Commonware.Core.Wp 3
-  generated: functions 455, instances 84, types 73
+  generated: functions 462, instances 84, types 73
 
 PROOF ONLY
   no body: 3 axioms and opaque constants
@@ -13092,7 +13164,7 @@ WEAK ATOMIC ORDERINGS IN THE CONE: 11
 
 AXIOMS: propext, Classical.choice, Quot.sound
 DIFFERENTIAL (differential/COVERAGE.md; an arm is a branch of the function's own body)
-generated functions of the statement: 451, ran on every arm: 221 (32 of them branch)
+generated functions of the statement: 458, ran on every arm: 222 (32 of them branch)
 ran on some arms only: 104 (arms that ran/arms)
   commonware_codec.codec.EncodeFixed.encode_fixed 2/4
   commonware_codec.codec.Read.read_array.default 4/6
@@ -13198,7 +13270,7 @@ ran on some arms only: 104 (arms that ran/arms)
   commonware_utils.cache.InsertionPlan.victim 1/7
   commonware_utils.cache.MainRing.push 7/12
   commonware_utils.cache.SmallQueue.push 3/10
-never ran: 126
+never ran: 132
   commonware_codec.codec.Read.read_array.closure_0
   commonware_codec.codec.Write.write_bufs.default
   commonware_codec.codec.Write.write_slice_bufs.default
@@ -13292,9 +13364,15 @@ never ran: 126
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to_range
   commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.copy_to_bytes
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay.closure_0
   commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0.closure_0
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_1
   commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page
@@ -13329,15 +13407,21 @@ never ran: 126
 
 ## Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
 
-Target: paged interface, at every prefix of a script. Some instance of the interface at the generated functions is witnessed, and under it, from an openable disk: the recovery calls and a script q1 ++ q2 of writer calls. Once the recovery calls and q1 returned Ok, a crash anywhere in q2 (in every world it passes through, the world of a failed call among them), then a new run on the crash state, recovers bytes that start with the bytes synced at the end of q1: every sync that returned Ok is kept through every later call, including one that fails. A lower bound with no premise on the checksum. The premises hold at a run whose synced bytes are [1, 2, 3]. A wait_for_sync that loses them and fails has no instance (waitForSyncForget_no_spec).
+Target: paged interface, at every prefix of a script. Some instance of the interface at the generated functions is witnessed, and under it, from an openable disk: the recovery calls and a script q1 ++ q2 of writer calls. Once the recovery calls and q1 returned Ok, a crash anywhere in q2 (in every world it passes through, the world of a failed call among them), then a new run on the crash state, recovers bytes that start with the bytes synced at the end of q1, counting a start_sync that wait_for_sync then awaited with only reads between (View.finalS): every sync that returned Ok is kept through every later call, including one that fails. A lower bound with no premise on the checksum. The premises hold at a run whose synced bytes are [1, 2, 3], made durable by sync or by start_sync and wait_for_sync (pipelined_reboot_premises_real). A wait_for_sync that loses them and fails has no instance (waitForSyncForget_no_spec), nor one that returns before the started sync completes (waitNoWait_no_spec).
 
 ```text
-theorem, Commonware/Proofs/Interface/PagedWitness.lean:524
+theorem, Commonware/Proofs/Interface/PagedWitness.lean:526
 
 STATEMENT
-generated definitions in the statement: functions 36, instances 4
+generated definitions in the statement: functions 41, instances 6
   commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref
     Rust: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.Drop.drop
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::Drop::drop
+  commonware_runtime.iobuf.buf.IoBufMut.with_capacity
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::with_capacity
   commonware_runtime.iobuf.bufs.IoBufs.coalesce
     Rust: commonware_runtime::iobuf::bufs::IoBufs::coalesce
   commonware_runtime.iobuf.owner.BytesOwner.Drop.drop
@@ -13364,6 +13448,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_at
   commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_into
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_up_to
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.size
@@ -13378,6 +13464,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_at
   commonware_runtime.utils.buffer.paged.writer.Writer.read_into
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_into
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_up_to
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::recoverable_prefix_len
   commonware_runtime.utils.buffer.paged.writer.Writer.size
@@ -13408,12 +13496,16 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open
   commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::truncate
+  commonware_runtime.iobuf.buf.IoBufMut.instDestruct
+    instance core.marker.Destruct commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.iobuf.owner.BytesOwner.instDestruct
     instance core.marker.Destruct commonware_runtime.iobuf.owner.BytesOwner
   commonware_runtime.ownerDrops
     instance Commonware.RawBytes.OwnerDrops
   commonware_runtime.ownerDropsOver
     instance Commonware.RawBytes.OwnerDrops
+  commonware_runtime.«commonware_runtime::iobuf::buf::{impl#31}»
+    instance core.ops.drop.Drop commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.«commonware_runtime::iobuf::owner::{impl#5}»
     instance core.ops.drop.Drop commonware_runtime.iobuf.owner.BytesOwner
 hypothesis bundles: 0
@@ -13424,6 +13516,8 @@ bundles in the result: 1
       Commonware.Std.Opaque.pick.«Blob::read_at_buf is not modelled»,
       Commonware.Std.Opaque.pick.«Blob::read_many»,
       commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.with_capacity,
       commonware_runtime.iobuf.bufs.IoBufs.coalesce,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.new,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size',
@@ -13436,6 +13530,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.read.Replay.seek_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into,
+      commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.replay,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.size,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_sync_into,
@@ -13443,6 +13538,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer.needs_sync,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_at,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_into,
+      commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to,
       commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len,
       commonware_runtime.utils.buffer.paged.writer.Writer.size,
       commonware_runtime.utils.buffer.paged.writer.Writer.start_sync,
@@ -13458,17 +13554,20 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate,
-      core.convert.Into.into [method]
-proof code that the statement unfolds: 37 definitions and types
-  Commonware.Proofs.Interface.BufSpec (1): Commonware.Proofs.Interface.Buf.Holds
+      commonware_runtime.utils.handle.Handle.await,
+      core.convert.From.from at core.convert.instFromSelf, core.convert.Into.into [method]
+proof code that the statement unfolds: 47 definitions and types
+  Commonware.Proofs.Interface.BufSpec (2), in Commonware.Proofs.Interface.Buf: Holds, HoldsMut
   Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
   Commonware.Proofs.Interface.PagedMutants (1): Commonware.Proofs.Interface.Paged.Real.cutDisk
   Commonware.Proofs.Interface.PagedReal (2), in Commonware.Proofs.Interface.Paged.Real:
     CrashThenReboot, rebootMem
-  Commonware.Proofs.Interface.PagedSpec (22), in Commonware.Proofs.Interface.Paged:
+  Commonware.Proofs.Interface.PagedSpec (31), in Commonware.Proofs.Interface.Paged:
     Call, Fresh, Keeps, Ops, ReplayView, ScriptOk, SealedView, ShowsAtMost, Spec, Spec.RecoverChain,
-    Spec.ScriptCrash, Spec.openThenScript, Spec.recoverRun, Spec.recovered, Spec.runScript,
-    Spec.scriptPost, View, View.final, View.step, View.trace, okWith, resultPost
+    Spec.ScriptCrash, Spec.openThenScript, Spec.readUpToNew, Spec.recoverRun, Spec.recovered,
+    Spec.runScript, Spec.scriptPost, Spec.sealAwait, Spec.sealedReadUpToNew, Spec.startAwait, UpTo,
+    View, View.final, View.finalF, View.finalS, View.step, View.stepS, View.trace, awaitPost,
+    okWith, resultPost
   Commonware.Proofs.Interface.PagedWitness (1): Commonware.Proofs.Interface.Paged.Real.Witnessed
   Commonware.Proofs.MetadataRealInitCrash (1): Commonware.Proofs.Metadata.Real.bytesAt
   Commonware.Proofs.PagedRealClauses (4), in Commonware.Proofs.Interface.Paged.Real:
@@ -13820,7 +13919,7 @@ cone of the statement:
     Commonware.Std.VecClone (3):
       Commonware.Std.VecFromElem.cloneN, alloc.vec.from_elem_global, core.ops.range.instCloneRange
     Commonware.Std.WriteBack (18):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -13835,7 +13934,7 @@ cone of the statement:
     Commonware.Core.Run 4, Commonware.Core.Scalars 25, Commonware.Core.Unwind 3,
     Commonware.Core.Val 14, Commonware.Core.Weak 37, Commonware.Core.WeakSync 9,
     Commonware.Core.WeakWorld 7, Commonware.Core.World 9, Commonware.Core.Wp 3
-  generated: functions 455, instances 84, types 73
+  generated: functions 462, instances 84, types 73
 
 PROOF ONLY
   no body: 3 axioms and opaque constants
@@ -13942,7 +14041,7 @@ WEAK ATOMIC ORDERINGS IN THE CONE: 11
 
 AXIOMS: propext, Classical.choice, Quot.sound
 DIFFERENTIAL (differential/COVERAGE.md; an arm is a branch of the function's own body)
-generated functions of the statement: 451, ran on every arm: 221 (32 of them branch)
+generated functions of the statement: 458, ran on every arm: 222 (32 of them branch)
 ran on some arms only: 104 (arms that ran/arms)
   commonware_codec.codec.EncodeFixed.encode_fixed 2/4
   commonware_codec.codec.Read.read_array.default 4/6
@@ -14048,7 +14147,7 @@ ran on some arms only: 104 (arms that ran/arms)
   commonware_utils.cache.InsertionPlan.victim 1/7
   commonware_utils.cache.MainRing.push 7/12
   commonware_utils.cache.SmallQueue.push 3/10
-never ran: 126
+never ran: 132
   commonware_codec.codec.Read.read_array.closure_0
   commonware_codec.codec.Write.write_bufs.default
   commonware_codec.codec.Write.write_slice_bufs.default
@@ -14142,858 +14241,15 @@ never ran: 126
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to_range
   commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.copy_to_bytes
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay.closure_0
   commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0.closure_0
-  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_0
-  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_1
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page.closure_0
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range.closure_0
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0.closure_0
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0.closure_1
-  commonware_utils.cache.Cache.find_slot
-  commonware_utils.cache.Cache.get
-  commonware_utils.cache.Cache.index_slot.closure_0
-  commonware_utils.cache.Cache.insert.closure_0
-  commonware_utils.cache.Cache.insert.closure_1
-  commonware_utils.cache.Cache.unlink_resident
-  commonware_utils.cache.GhostQueue.discard.closure_0
-  commonware_utils.cache.GhostQueue.push
-  commonware_utils.cache.GhostQueue.push.closure_0
-  commonware_utils.cache.GhostQueue.push.closure_1
-  commonware_utils.cache.GhostQueue.unlink
-  commonware_utils.cache.Location.PartialEq_commonware_utils_cache_Location.eq
-  commonware_utils.cache.MainRing.select
-  commonware_utils.cache.MainRing.unlink
-  commonware_utils.cache.ResidentSlot.location
-  commonware_utils.cache.SlotState.earned_promotion
-  commonware_utils.cache.SlotState.reset
-  commonware_utils.cache.SlotState.take_reference
-  commonware_utils.cache.SmallQueue.unlink
-  commonware_utils.cache.linked
-```
-
-## Commonware.Proofs.Interface.Paged.Real.startAwait_real
-
-Target: paged interface, the completion handle of start_sync. Some instance of the interface at the generated functions is witnessed, and under it, from a writer that stands for a view: start_sync, then an await of the handle it returns. Ok of the await: every crash state recovers bytes that start with every byte of the view. An error or a crash: they start with the synced bytes. Never a panic or divergence. Not a clause of the interface: an instance whose handles panic when awaited meets every clause (startSyncSpent_breaks). The handle of seal is not stated.
-
-```text
-theorem, Commonware/Proofs/Interface/PagedWitness.lean:590
-
-STATEMENT
-generated definitions in the statement: functions 36, instances 4
-  commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref
-    Rust: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref
-  commonware_runtime.iobuf.bufs.IoBufs.coalesce
-    Rust: commonware_runtime::iobuf::bufs::IoBufs::coalesce
-  commonware_runtime.iobuf.owner.BytesOwner.Drop.drop
-    Rust: commonware_runtime::iobuf::owner::BytesOwner::Drop::drop
-  commonware_runtime.utils.buffer.paged.cache.CacheRef.new
-    Rust: commonware_runtime::utils::buffer::paged::cache::CacheRef::new
-  commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size'
-    Rust: commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size
-  commonware_runtime.utils.buffer.paged.read.Replay.Buf.advance
-    Rust: commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance
-  commonware_runtime.utils.buffer.paged.read.Replay.Buf.chunk
-    Rust: commonware_runtime::utils::buffer::paged::read::Replay::Buf::chunk
-  commonware_runtime.utils.buffer.paged.read.Replay.Buf.remaining
-    Rust: commonware_runtime::utils::buffer::paged::read::Replay::Buf::remaining
-  commonware_runtime.utils.buffer.paged.read.Replay.blob_size
-    Rust: commonware_runtime::utils::buffer::paged::read::Replay::blob_size
-  commonware_runtime.utils.buffer.paged.read.Replay.ensure
-    Rust: commonware_runtime::utils::buffer::paged::read::Replay::ensure
-  commonware_runtime.utils.buffer.paged.read.Replay.is_exhausted
-    Rust: commonware_runtime::utils::buffer::paged::read::Replay::is_exhausted
-  commonware_runtime.utils.buffer.paged.read.Replay.seek_to
-    Rust: commonware_runtime::utils::buffer::paged::read::Replay::seek_to
-  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at
-    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_at
-  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into
-    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_into
-  commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
-    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::replay
-  commonware_runtime.utils.buffer.paged.sealed.Sealed.size
-    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::size
-  commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_sync_into
-    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::try_read_sync_into
-  commonware_runtime.utils.buffer.paged.writer.Writer.append
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::append
-  commonware_runtime.utils.buffer.paged.writer.Writer.needs_sync
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::needs_sync
-  commonware_runtime.utils.buffer.paged.writer.Writer.read_at
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_at
-  commonware_runtime.utils.buffer.paged.writer.Writer.read_into
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_into
-  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::recoverable_prefix_len
-  commonware_runtime.utils.buffer.paged.writer.Writer.size
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::size
-  commonware_runtime.utils.buffer.paged.writer.Writer.start_sync
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::start_sync
-  commonware_runtime.utils.buffer.paged.writer.Writer.sync
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::sync
-  commonware_runtime.utils.buffer.paged.writer.Writer.try_append
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::try_append
-  commonware_runtime.utils.buffer.paged.writer.Writer.try_read_sync_into
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::try_read_sync_into
-  commonware_runtime.utils.buffer.paged.writer.Writer.wait_for_sync
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::wait_for_sync
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.From_commonware_runtime_utils_buffer_paged_writer_Writer.from
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Append::From_commonware_runtime_utils_buffer_paged_writer_Writer::from
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Append::read_range
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Append::read_tail
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.seal
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Append::seal
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.snapshot
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Append::snapshot
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Append::try_snapshot
-  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open
-  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate
-    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::truncate
-  commonware_runtime.iobuf.owner.BytesOwner.instDestruct
-    instance core.marker.Destruct commonware_runtime.iobuf.owner.BytesOwner
-  commonware_runtime.ownerDrops
-    instance Commonware.RawBytes.OwnerDrops
-  commonware_runtime.ownerDropsOver
-    instance Commonware.RawBytes.OwnerDrops
-  commonware_runtime.«commonware_runtime::iobuf::owner::{impl#5}»
-    instance core.ops.drop.Drop commonware_runtime.iobuf.owner.BytesOwner
-hypothesis bundles: 0
-bundles in the result: 1
-  Commonware.Proofs.Interface.Paged.Spec
-    mentions:
-      Commonware.Buf.ioBytes, Commonware.Buf.readOut,
-      Commonware.Std.Opaque.pick.«Blob::read_at_buf is not modelled»,
-      Commonware.Std.Opaque.pick.«Blob::read_many»,
-      commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref,
-      commonware_runtime.iobuf.bufs.IoBufs.coalesce,
-      commonware_runtime.utils.buffer.paged.cache.CacheRef.new,
-      commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size',
-      commonware_runtime.utils.buffer.paged.read.Replay.Buf.advance,
-      commonware_runtime.utils.buffer.paged.read.Replay.Buf.chunk,
-      commonware_runtime.utils.buffer.paged.read.Replay.Buf.remaining,
-      commonware_runtime.utils.buffer.paged.read.Replay.blob_size,
-      commonware_runtime.utils.buffer.paged.read.Replay.ensure,
-      commonware_runtime.utils.buffer.paged.read.Replay.is_exhausted,
-      commonware_runtime.utils.buffer.paged.read.Replay.seek_to,
-      commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at,
-      commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into,
-      commonware_runtime.utils.buffer.paged.sealed.Sealed.replay,
-      commonware_runtime.utils.buffer.paged.sealed.Sealed.size,
-      commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_sync_into,
-      commonware_runtime.utils.buffer.paged.writer.Writer.append,
-      commonware_runtime.utils.buffer.paged.writer.Writer.needs_sync,
-      commonware_runtime.utils.buffer.paged.writer.Writer.read_at,
-      commonware_runtime.utils.buffer.paged.writer.Writer.read_into,
-      commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len,
-      commonware_runtime.utils.buffer.paged.writer.Writer.size,
-      commonware_runtime.utils.buffer.paged.writer.Writer.start_sync,
-      commonware_runtime.utils.buffer.paged.writer.Writer.sync,
-      commonware_runtime.utils.buffer.paged.writer.Writer.try_append,
-      commonware_runtime.utils.buffer.paged.writer.Writer.try_read_sync_into,
-      commonware_runtime.utils.buffer.paged.writer.Writer.wait_for_sync,
-      commonware_runtime.utils.buffer.paged.writer.Writer_Append.From_commonware_runtime_utils_buffer_paged_writer_Writer.from,
-      commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range,
-      commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail,
-      commonware_runtime.utils.buffer.paged.writer.Writer_Append.seal,
-      commonware_runtime.utils.buffer.paged.writer.Writer_Append.snapshot,
-      commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot,
-      commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open,
-      commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate,
-      core.convert.Into.into [method]
-proof code that the statement unfolds: 33 definitions and types
-  Commonware.Proofs.Interface.BufSpec (1): Commonware.Proofs.Interface.Buf.Holds
-  Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
-  Commonware.Proofs.Interface.PagedMutants (1): Commonware.Proofs.Interface.Paged.Real.cutDisk
-  Commonware.Proofs.Interface.PagedReal (1): Commonware.Proofs.Interface.Paged.Real.rebootMem
-  Commonware.Proofs.Interface.PagedSpec (19), in Commonware.Proofs.Interface.Paged:
-    Call, Fresh, Keeps, Ops, ReplayView, ScriptOk, SealedView, ShowsAtMost, Spec,
-    Spec.openThenScript, Spec.recoverRun, Spec.recovered, Spec.runScript, Spec.startAwait, View,
-    View.step, awaitPost, okWith, resultPost
-  Commonware.Proofs.Interface.PagedWitness (1): Commonware.Proofs.Interface.Paged.Real.Witnessed
-  Commonware.Proofs.MetadataRealInitCrash (1): Commonware.Proofs.Metadata.Real.bytesAt
-  Commonware.Proofs.PagedRealClauses (4), in Commonware.Proofs.Interface.Paged.Real:
-    exBuf, exName, ps8, realOps
-  Commonware.Proofs.PagedWitnessRuns (4), in Commonware.Proofs.Interface.Paged.Real:
-    exReplay, exSnap, exStarted, exTrim
-cone of the statement:
-  no body: 22 axioms and opaque constants
-    Commonware.Extracted.commonware_codec.Stubs (1): core.error.Error.Dyn
-    Commonware.Extracted.commonware_runtime.Decls (1):
-      commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_page_fault
-    Commonware.Extracted.commonware_runtime.Stubs (1): parking_lot.raw_rwlock.RawRwLock
-    Commonware.Extracted.commonware_utils.Stubs (2):
-      commonware_utils.futures.shared.State, parking_lot.raw_mutex.RawMutex
-    Commonware.Glue.ErrorConv (4), in Commonware.Glue:
-      expectedVersions, foundVersion, ioPayload, payloadText
-    Commonware.Glue.Model (1): Commonware.Glue.readCapacity
-    Commonware.Std.CoreData (1): Commonware.Std.unknown_drop
-    Commonware.Std.CrcFast (1): Commonware.Std.crcOther
-    Commonware.Std.Flatten (1): Commonware.Std.Iter.Fused
-    Commonware.Std.Formatter (3), in Commonware.Std.Fmt:
-      debugFmt, escapesUnicode, writeUninterpreted
-    Commonware.Std.HashTableOps (1): Commonware.Std.HashTable.target
-    Commonware.Std.Opaque (2), in Commonware.Std.Opaque: Ty, pick
-    Commonware.Std.Sets (1): Commonware.Std.ahashOf
-    Init.Data.String.Bootstrap (1): String.Internal.append
-    Init.Prelude (1): Classical.choice
-  uninterpreted values of generated instances, by tag: 2
-    "Blob::read_at_buf is not modelled", "Blob::read_many"
-  written directly: 836 definitions and types
-    Commonware.Core.Sync (33), in Commonware.Sync:
-      Atomic, Atomic.fetch_add, Atomic.fetch_sub, Atomic.get_mut, Atomic.load, Atomic.load_ord,
-      Atomic.new, AtomicOrdering, AtomicOrdering.validLoad, Mutex, Mutex.new, ReadGuard,
-      ReadGuard.drop, RwLock, RwLock.new, RwLock.read, RwLock.unlock_read, RwLock.unlock_write,
-      RwLock.write, WriteGuard, WriteGuard.drop, WriteGuard.set, decode, instCellAtomic,
-      instCellMutex, instDecidableEqAtomicOrdering, lockCell, newCell, readCell, rlockCell,
-      runlockCell, swapCell, unlockCell
-    Commonware.Glue.Destructors (1): Commonware.Glue.instDestructBlob_1
-    Commonware.Glue.ErrorConv (3), in Commonware.Glue: errorOfTag, ofModel, tagOfCode
-    Commonware.Glue.Fresh (1): World.Fresh
-    Commonware.Glue.Instances (5), in Commonware.Glue:
-      instBlobBlob, instStorageStorage, startSyncFut, syncBit, writeAtFut
-    Commonware.Glue.Model (13), in Commonware.Glue:
-      RRes, openFut, openVersionedFut, openedOf, readAtFut, readRes, removeFut, resOf, resizeFut,
-      scanFut, syncFut, syncHandleFut, writeFut
-    Commonware.Glue.ReadMany (4), in Commonware.Glue:
-      rangesOf, readsHandleFut, readsRes, startReadManyAtFut
-    Commonware.Runtime.Blob (16), in Commonware.Runtime:
-      Blob.close, Blob.read_at, Blob.resize, Blob.startSyncTicket, Blob.start_sync, Blob.sync,
-      Blob.write_at, Storage.open, Storage.open_versioned, Storage.remove, Storage.scan, awaitBytes,
-      awaitNames, awaitOpened, awaitReply, awaitUnit
-    Commonware.Runtime.ClosureDefs (4), in Commonware.Runtime:
-      Disk.WellFormed, Disk.namesDistinct, Disk.unfinishedEmpty, Request.logs?
-    Commonware.Runtime.Complete (7), in Commonware.Runtime.Disk:
-      complete, crashStates, drains, interrupt, interruptAll, mark, reboot
-    Commonware.Runtime.CompleteBlob (8), in Commonware.Runtime:
-      Disk.completeClose, Disk.completeRead, Disk.completeResize, Disk.completeSync,
-      Disk.completeWrite, Request.blob?, Request.mutationOn, readView
-    Commonware.Runtime.CompleteStorage (9), in Commonware.Runtime:
-      Disk.claim, Disk.completeOpen, Disk.completeRemove, Disk.completeScan, Disk.failOpen,
-      Disk.ghostFiles, File.fresh, nameError, removeTarget
-    Commonware.Runtime.Crash (6), in Commonware.Runtime:
-      Cut, Cut.none, Cut.ofNat, Mutation.crash, crashLog, resizeReach
-    Commonware.Runtime.CrashRun (1): Commonware.Runtime.SafeAt
-    Commonware.Runtime.Disk (21), in Commonware.Runtime:
-      BlobName, Bytes, Disk, File, File.visible, Lease, Link, Mutation, Mutation.apply, applyLog,
-      applyResize, applyWrite, instDecidableEqBlobName, instDecidableEqBlobName.decEq,
-      instDecidableEqLease, instDecidableEqLink, instDecidableEqLink.decEq, keptEnd, writeEnd,
-      writeMasked, writeMaskedSize
-    Commonware.Runtime.DiskCrash (9), in Commonware.Runtime:
-      Disk.claimed, Disk.crash, Disk.hasPartition, Disk.lookup, Disk.names, File.bare, File.crash,
-      File.resolve, File.tombstone
-    Commonware.Runtime.ErrorProjection (3), in Commonware.Runtime:
-      Error.ofRust, RustError, RustError.code
-    Commonware.Runtime.FileOps (22), in Commonware.Runtime:
-      Disk.addFile, Disk.addPart, Disk.dropPart, Disk.find, Disk.handle?, Disk.logMuts,
-      Disk.mapFiles, Disk.setFile, File.ghost, File.remove, File.reopen, File.settle, bufMax,
-      choiceCuts, dataOffset, failedWrite, fileMax, namesFit, permute, tornWrites, u64Max,
-      validPartition
-    Commonware.Runtime.Healthy (8):
-      Commonware.Prog.StepsOk, Commonware.Prog.misses, Commonware.wph, M.Healthy, World.BgOk,
-      World.ExecOk, World.TicketOk, World.missOf
-    Commonware.Runtime.ReadMany (12), in Commonware.Runtime:
-      Blob.issueReads, Blob.startReadTickets, Blob.startReads, Blob.start_read_many, awaitReads,
-      batchFits, finishReads, pickStart, readsFut, readsRest, startAt, unstart
-    Commonware.Runtime.Request (12), in Commonware.Runtime:
-      Blob, Error, Reply, Reply.error?, Reply.isOk, Request, Request.instant, Res, Storage,
-      instDecidableEqError, instDecidableEqError.decEq, instInhabitedStorage
-    Commonware.Runtime.Storage (4), in Commonware.Runtime: CrashSafe, crashStates, inflight, reboot
-    Commonware.Runtime.StorageCrashLaws (1): Commonware.Runtime.Disk.linksAgree
-    Commonware.Runtime.TapeLocal (1): World.withTape
-    Commonware.Runtime.Visited (2), in M: Always, Visits
-    Commonware.Runtime.VisitedWp (1): Commonware.wpv
-    Commonware.Runtime.WorldCrashLaws (1): Commonware.Runtime.Tame
-    Commonware.Runtime.WorldRunLaws (1): Commonware.Prog.Visits
-    Commonware.Std.Adapters (55):
-      Commonware.Std.ArrayIter, Commonware.Std.IntoItems, Commonware.Std.Iter.allStep,
-      Commonware.Std.Iter.filterCheck, Commonware.Std.Iter.filterStep,
-      Commonware.Std.Iter.forEachStep, Commonware.Std.TypeEq, Commonware.Std.chunksExactOf,
-      Commonware.Std.chunksOf, Commonware.Std.instIntoItemsOfTypeEqItemOfDestruct,
-      Commonware.Std.instIteratorArrayIter, Commonware.Std.instTypeEq,
-      core.iter.adapters.chain.Chain, core.iter.adapters.enumerate.Enumerate,
-      core.iter.adapters.enumerate.instDestructEnumerate,
-      core.iter.adapters.enumerate.instIteratorEnumerate, core.iter.adapters.filter.Filter,
-      core.iter.adapters.map.Map, core.iter.sources.once.Once, core.iter.sources.once.once,
-      core.iter.traits.collect.Extend, core.iter.traits.collect.Extend.extend,
-      core.iter.traits.iterator.Iterator.Item__Array_U8_, core.iter.traits.iterator.Iterator.all,
-      core.iter.traits.iterator.Iterator.chain, core.iter.traits.iterator.Iterator.enumerate,
-      core.iter.traits.iterator.Iterator.filter, core.iter.traits.iterator.Iterator.map,
-      core.slice.Slice.chunks, core.slice.Slice.chunks_exact, core.slice.Slice.iter,
-      core.slice.iter.Chunks, core.slice.iter.ChunksExact, core.slice.iter.Iter, instCloneMap,
-      instCloneOnce, instDestructArrayIter, instDestructChunksExact, instDestructFilter,
-      instDestructMap, instItemDropFilter, instItemDropMapForallMOfDestruct,
-      instItemDropRangeOfDestruct, instItem__Array_U8_OfTypeEqItemArrayU8,
-      instIteratorChainOfTypeEqItemOfDestruct, instIteratorChunks, instIteratorChunksExact,
-      instIteratorFilter, instIteratorMapForallMOfTypeEqItem, instIteratorOfItem__Array_U8_,
-      instIteratorOnce, instIteratorRangeOfOrdOfStep, instIteratorSliceIter, instRefArrayIter,
-      instStepUsize
-    Commonware.Std.Alloc (3), in alloc: alloc.Global, boxed.Box_Global.new, string.String
-    Commonware.Std.Arc (9), in Commonware.Std:
-      Arc, Arc.Weak, Arc.clone, Arc.drop, Arc.instClone, Arc.new, instCellArc, instCellWeak,
-      instDestructArc
-    Commonware.Std.BufferIO (4), in Commonware.Buf: chunksOf, ioBytes, readCap, readOut
-    Commonware.Std.Bytes (25):
-      Commonware.Std.beBytes, Commonware.Std.beValue, Commonware.Std.bufChunksVectored,
-      Commonware.Std.bufCopy, Commonware.Std.bufCopyToBytes, Commonware.Std.bufFill,
-      Commonware.Std.bufGet, Commonware.Std.bufTryCopy, Commonware.Std.bufTryGet,
-      Commonware.Std.mutSlicePut, Commonware.Std.mutSlicePutSlice, bytes.TryGetError,
-      bytes.buf.buf_impl.Buf, bytes.buf.buf_impl.Buf.get_u16, bytes.buf.buf_impl.Buf.get_u32,
-      bytes.buf.buf_impl.Buf.try_get_u16, bytes.buf.buf_impl.Buf.try_get_u32,
-      bytes.buf.buf_mut.BufMut, bytes.buf.buf_mut.BufMut.put_u16, bytes.buf.buf_mut.BufMut.put_u32,
-      bytes.bytes.Bytes, core.io.io_slice.IoSlice, core.io.io_slice.IoSlice.new, instBufArrayU8,
-      instBufMutMutSliceU8
-    Commonware.Std.BytesAdapters (6):
-      Commonware.Std.takeChunksVectored, Commonware.Std.takeChunksVectored.go,
-      bytes.buf.buf_impl.Buf.take, bytes.buf.buf_impl.instBufRefMut, bytes.buf.take.Take,
-      bytes.buf.take.Take.instBuf
-    Commonware.Std.BytesMutRaw (9), in Commonware.RawBytes:
-      Bytes.tryIntoMut, BytesMut, BytesMut.extendFromSlice, BytesMut.freeze, BytesMut.put'lend,
-      BytesMut.reserve, BytesMut.reserved, BytesMut.withCapacity, maxVecPos
-    Commonware.Std.BytesRaw (18), in Commonware.RawBytes:
-      Bytes.asPtr, Bytes.asRef, Bytes.clone, Bytes.copyFromSlice, Bytes.drop, Bytes.emptyAt,
-      Bytes.fromOwner, Bytes.fromStatic, Bytes.length, Bytes.slice, Kind.count?, Kind.ofSum,
-      Kind.toSum, OwnerDrops, callerOwners, instCellBytes, instCellKind,
-      instDestructBytesOfOwnerDrops
-    Commonware.Std.BytesRep (4), in Commonware.RawBytes: Bytes, Bytes.fromVecCap, Bytes.new, Kind
-    Commonware.Std.Collections (6), in alloc.vec:
-      Vec.is_empty, Vec.len, Vec.pop, Vec.push, Vec_Global.new, instDefaultVec
-    Commonware.Std.CoreArray (2): Commonware.Std.ArrayFromFn.callsFrom, core.array.from_fn'lend
-    Commonware.Std.CoreData (45):
-      Commonware.Std.dropAll, Commonware.Std.dropSlice, core.cmp.Ordering, core.io.error.Error,
-      core.marker.Destruct, core.marker.Destruct.none, core.mem.drop_glue, core.mem.drop_glue_if,
-      core.num.error.IntErrorKind, core.num.error.TryFromIntError, core.num.nonzero.NonZero,
-      core.num.nonzero.NonZero.get, core.num.nonzero.NonZero_Usize.MIN,
-      core.ops.control_flow.ControlFlow, core.ops.range.Range, core.ops.range.RangeFrom,
-      core.ops.range.RangeFull, core.ops.range.RangeInclusive, core.ops.range.RangeTo,
-      core.option.Option.as_ref, core.option.Option.expect, core.option.Option.is_none,
-      core.option.Option.is_none_or, core.option.Option.is_some, core.option.Option.is_some_and,
-      core.option.Option.map, core.option.Option.map_or, core.option.Option.ok_or,
-      core.result.Result.map_err, instCellNonZero, instDestructArray, instDestructBool,
-      instDestructOption, instDestructProd, instDestructRange, instDestructRangeFrom,
-      instDestructRangeTo, instDestructResult, instDestructTryFromIntError, instDestructU16,
-      instDestructU32, instDestructU64, instDestructU8, instDestructUnit, instDestructUsize
-    Commonware.Std.CoreInst (20):
-      Commonware.Std.eqOf, Commonware.Std.ordOf, core.cmp.min, instCloneNonZero, instCloneOption,
-      instDefaultProd, instDefaultU64, instDefaultU8, instFromU64Bool, instFromU64U16,
-      instFromU64U32, instFromUsizeU16, instOrdU64, instOrdUsize_1, instPartialEqOption,
-      instPartialEqProd, instPartialEqU16, instPartialEqU32, instPartialEqU64, instPartialEqUsize
-    Commonware.Std.CoreNum (29), in core:
-      num.U64.checked_add, num.U64.checked_mul, num.U64.checked_sub, num.U64.div_ceil,
-      num.U64.is_multiple_of, num.U64.saturating_mul, num.U64.saturating_sub, num.U64.wrapping_add,
-      num.U64.wrapping_mul, num.Usize.checked_add, num.Usize.checked_next_multiple_of,
-      num.Usize.div_ceil, num.Usize.is_multiple_of, num.Usize.next_multiple_of,
-      num.Usize.next_power_of_two, num.Usize.saturating_add, num.Usize.saturating_mul,
-      num.Usize.saturating_sub, slice.MutSlice, slice.MutSlice.new, slice.MutSlice.view,
-      slice.Slice.copy_from_slice, slice.Slice.is_empty, slice.Slice.len, slice.Slice.reverse,
-      slice.Slice.split_at, slice.index_usize, slice.raw_len, slice.set_usize
-    Commonware.Std.CoreOps (21):
-      Commonware.Std.trailingZeros64, core.bool.Bool.then_some, core.num.Usize.checked_mul,
-      core.num.Usize.checked_sub, core.num.Usize.trailing_zeros, core.num.Usize.wrapping_add,
-      core.num.Usize.wrapping_sub, core.ops.range.Bound, core.ops.range.RangeBounds,
-      core.option.Option.and_then, core.option.Option.get_or_insert, core.option.Option.map_or_else,
-      core.option.Option.take, core.option.Option.unwrap_or, core.option.Option.unwrap_or_default,
-      core.option.Option.unwrap_or_else, core.result.Result.ok, core.result.Result.unwrap_or,
-      core.result.Result.unwrap_or_else, instTryFromU16Usize, instTryFromU32Usize
-    Commonware.Std.CoreTraits (30):
-      core.array.try_from_vec, core.clone.Clone, core.clone.Clone.ofRef, core.cmp.Ord,
-      core.cmp.PartialEq, core.convert.AsMut, core.convert.AsRef, core.convert.From,
-      core.convert.Into, core.convert.TryFrom, core.convert.instFromSelf, core.default.Default,
-      core.mem.replace, core.mem.take, core.ops.bit.BitOr, core.ops.deref.Deref, core.ops.drop.Drop,
-      core.ops.index.Index, core.ops.try_trait.FromResidual, core.ops.try_trait.Try,
-      core.slice.instIndexRange, core.slice.instIndexRangeFrom, core.slice.instIndexRangeFull,
-      core.slice.instIndexRangeTo, instFromResidualOptionEmpty, instFromResidualResultEmptyOfFrom,
-      instIntoOfFrom, instTryFromUsizeU64, instTryOption, instTryResult
-    Commonware.Std.Count (2), in Commonware.Std.Count: release, retain
-    Commonware.Std.CrcFast (1): crc_fast.checksum
-    Commonware.Std.Deque (23):
-      Commonware.Std.dequeAt, alloc.collections.vec_deque.VecDeque,
-      alloc.collections.vec_deque.VecDeque.back, alloc.collections.vec_deque.VecDeque.clear,
-      alloc.collections.vec_deque.VecDeque.front, alloc.collections.vec_deque.VecDeque.front_mut,
-      alloc.collections.vec_deque.VecDeque.is_empty, alloc.collections.vec_deque.VecDeque.iter,
-      alloc.collections.vec_deque.VecDeque.len, alloc.collections.vec_deque.VecDeque.pop_front,
-      alloc.collections.vec_deque.VecDeque.pop_front_if,
-      alloc.collections.vec_deque.VecDeque.push_back,
-      alloc.collections.vec_deque.VecDeque_Global.new,
-      alloc.collections.vec_deque.VecDeque_Global.with_capacity,
-      alloc.collections.vec_deque.into_iter.IntoIter, alloc.collections.vec_deque.iter.Iter,
-      instDestructVecDeque, instDestructVecDequeIntoIter, instExtendVecDeque,
-      instIndexVecDequeUsize, instIteratorVecDequeIntoIter, instIteratorVecDequeIter,
-      instRefVecDequeIter
-    Commonware.Std.ExactSize (2):
-      Commonware.Std.Iter.lenOfHint, core.iter.traits.exact_size.ExactSizeIterator
-    Commonware.Std.Flatten (9):
-      Commonware.Std.Iter.checkedAdd, Commonware.Std.Iter.flatHint, Commonware.Std.Iter.flatStep,
-      Commonware.Std.Iter.fuseNext, Commonware.Std.Iter.saturatingAdd,
-      core.iter.adapters.flatten.FlatMap, core.iter.adapters.flatten.FlatMap.instDestruct,
-      core.iter.adapters.flatten.instIteratorFlatMap, core.iter.traits.iterator.Iterator.flat_map
-    Commonware.Std.FnState (12):
-      Commonware.Std.Callable, Commonware.Std.Callable.plain, Commonware.Std.FnSt,
-      Commonware.Std.FnSt.dropNow, Commonware.Std.FnSt.mkPlain1, Commonware.Std.FnSt.ofFn1,
-      Commonware.Std.FnSt.run, Commonware.Std.FnSt.run', core.option.Option.map'lend,
-      instDestructCallable, instDestructFnSt, instLendsFnSt
-    Commonware.Std.Format (10), in Commonware.Std.Fmt:
-      Display, Step, decimal, instDisplayU64, instDisplayU8, instDisplayUsize, steps, stepsGo, utf8,
-      utf8Go
-    Commonware.Std.Formatter (68):
-      Commonware.Std.Fmt.DebugStruct, Commonware.Std.Fmt.DebugTuple, Commonware.Std.Fmt.callFmt,
-      Commonware.Std.Fmt.debugStr, Commonware.Std.Fmt.debugStrGo, Commonware.Std.Fmt.escapeDebug,
-      Commonware.Std.Fmt.fmtWrite, Commonware.Std.Fmt.hasSpace, Commonware.Std.Fmt.hexLower,
-      Commonware.Std.Fmt.hookTree, Commonware.Std.Fmt.inHook, Commonware.Std.Fmt.kindName,
-      Commonware.Std.Fmt.lines, Commonware.Std.Fmt.linesGo, Commonware.Std.Fmt.literalGo,
-      Commonware.Std.Fmt.padIntegral, Commonware.Std.Fmt.padPieces, Commonware.Std.Fmt.padWrite,
-      Commonware.Std.Fmt.padded, Commonware.Std.Fmt.prettyField, Commonware.Std.Fmt.runSteps,
-      Commonware.Std.Fmt.spaces, Commonware.Std.Fmt.spacesGo, Commonware.Std.Fmt.structField,
-      Commonware.Std.Fmt.structFields, Commonware.Std.Fmt.structFinish,
-      Commonware.Std.Fmt.structNew, Commonware.Std.Fmt.thenOk, Commonware.Std.Fmt.tupleField,
-      Commonware.Std.Fmt.tupleFinish, Commonware.Std.Fmt.tupleNew, Commonware.Std.Fmt.unpad,
-      Commonware.Std.Fmt.unwrapFailed, Commonware.Std.Fmt.writeFmt, core.fmt.Arguments,
-      core.fmt.Arguments.from_str, core.fmt.Arguments.new, core.fmt.Debug, core.fmt.Debug.Dyn,
-      core.fmt.Debug.Dyn.ofRef, core.fmt.Display, core.fmt.Error, core.fmt.Formatter,
-      core.fmt.Formatter.debug_struct_field1_finish, core.fmt.Formatter.debug_struct_field2_finish,
-      core.fmt.Formatter.debug_struct_fields_finish, core.fmt.Formatter.ofString,
-      core.fmt.Formatter.ofWriter, core.fmt.Formatter.withDefaults, core.fmt.Formatter.write_char,
-      core.fmt.Formatter.write_str, core.fmt.Write, core.fmt.instDebugDyn,
-      core.fmt.instDebugIntErrorKind, core.fmt.instDebugOption, core.fmt.instDebugStr,
-      core.fmt.instDebugTryFromIntError, core.fmt.instDebugU64, core.fmt.instDebugU8,
-      core.fmt.instDebugUsize, core.fmt.instDisplayString, core.fmt.instDisplayU64,
-      core.fmt.instDisplayU8, core.fmt.instDisplayUsize, core.fmt.instWriteString,
-      core.fmt.rt.Argument, core.fmt.rt.Argument.new_display, core.result.Result.expect
-    Commonware.Std.Futures (7):
-      Commonware.Std.Awaitable, Commonware.Std.instAwaitableFuture,
-      futures_util.future.future.FutureExt.boxed, futures_util.future.future.FutureExt.shared,
-      futures_util.future.future.shared.Shared, futures_util.future.future.shared.Shared.await,
-      instCloneShared
-    Commonware.Std.Handle (7):
-      commonware_runtime.utils.handle.Handle, commonware_runtime.utils.handle.Handle.await,
-      commonware_runtime.utils.handle.Handle.coopYield,
-      commonware_runtime.utils.handle.Handle.from_future,
-      commonware_runtime.utils.handle.Handle.ready, commonware_runtime.utils.handle.Handle.readyFut,
-      instAwaitableHandle
-    Commonware.Std.HandleDrop (2): commonware_runtime.utils.handle.Handle.drop, instDestructHandle
-    Commonware.Std.HashTable (15):
-      Commonware.Std.HashTable.Bucket, Commonware.Std.HashTable.Bucket.values,
-      Commonware.Std.HashTable.instCellBucket, core.fmt.instDebugAbsentEntry,
-      hashbrown.alloc.inner.Global, hashbrown.table.AbsentEntry, hashbrown.table.HashTable,
-      hashbrown.table.OccupiedEntry, hashbrown.table.VacantEntry, instCellHashTable,
-      instDestructAbsentEntry, instDestructHashTable, instLendsAbsentEntry, instLendsOccupiedEntry,
-      instLendsVacantEntry
-    Commonware.Std.HashTableOps (42):
-      Commonware.Std.HashTable.Bucket.ctrl, Commonware.Std.HashTable.Group,
-      Commonware.Std.HashTable.Group.matchTag, Commonware.Std.HashTable.Group.width,
-      Commonware.Std.HashTable.Work, Commonware.Std.HashTable.Work.buckets,
-      Commonware.Std.HashTable.Work.pending, Commonware.Std.HashTable.bucketsFor,
-      Commonware.Std.HashTable.bytes8, Commonware.Std.HashTable.capacityOf,
-      Commonware.Std.HashTable.ctrlAt, Commonware.Std.HashTable.eqFirst,
-      Commonware.Std.HashTable.findIndex, Commonware.Std.HashTable.genericMatch,
-      Commonware.Std.HashTable.groupAt, Commonware.Std.HashTable.insertSlot,
-      Commonware.Std.HashTable.insertSlotGo, Commonware.Std.HashTable.insertWith,
-      Commonware.Std.HashTable.layoutFits, Commonware.Std.HashTable.layoutFitsAt,
-      Commonware.Std.HashTable.leadingZeros, Commonware.Std.HashTable.lookup,
-      Commonware.Std.HashTable.matchEmpty, Commonware.Std.HashTable.matchSpecial,
-      Commonware.Std.HashTable.minCapFor, Commonware.Std.HashTable.newTable,
-      Commonware.Std.HashTable.nextProbe, Commonware.Std.HashTable.placeGo,
-      Commonware.Std.HashTable.rehashGo, Commonware.Std.HashTable.removeWith,
-      Commonware.Std.HashTable.reserveOne, Commonware.Std.HashTable.resizeGo,
-      Commonware.Std.HashTable.shaped, Commonware.Std.HashTable.tagOf,
-      Commonware.Std.HashTable.trailingZeros, Commonware.Std.HashTable.withCapacity,
-      Commonware.Std.HashTable.wordLE, hashbrown.table.HashTable.find,
-      hashbrown.table.HashTable.find_entry, hashbrown.table.HashTable.insert_unique,
-      hashbrown.table.HashTable_Global.with_capacity, hashbrown.table.OccupiedEntry.remove
-    Commonware.Std.Iter (24):
-      Commonware.Std.ItemDrop, Commonware.Std.Iter.exactHint, Commonware.Std.Iter.foldStep,
-      Commonware.Std.Iter.unwindingAt, Commonware.Std.Iter.usz, Commonware.Std.instItemDropOwned,
-      core.iter.adapters.take.Take, core.iter.instIntoIteratorIter, core.iter.range.Step,
-      core.iter.traits.collect.IntoIterator, core.iter.traits.collect.IntoIterator.Ref,
-      core.iter.traits.collect.IntoIterator.ofRef, core.iter.traits.iterator.Iterator,
-      core.iter.traits.iterator.Iterator.fold, core.iter.traits.iterator.Iterator.take,
-      core.ops.range.RangeInclusive.new, core.option.IntoIter, core.option.Option_RefT.copied,
-      instDestructTake, instIntoIteratorOption, instIteratorOptionIntoIter,
-      instIteratorRangeInclusiveOfOrdOfStep, instIteratorTake, instStepU64
-    Commonware.Std.IterMore (10):
-      Commonware.Std.Iter.nthBy, Commonware.Std.Iter.skipOne, Commonware.Std.Iter.stepCount,
-      Commonware.Std.Iter.sumStep, Commonware.Std.SumFold, Commonware.Std.instSumFoldUsize,
-      core.iter.adapters.step_by.StepBy, core.iter.traits.iterator.Iterator.step_by,
-      core.iter.traits.iterator.Iterator.sum, instIteratorStepBy
-    Commonware.Std.IterMut (15):
-      Commonware.Std.LendsItem, alloc.collections.vec_deque.VecDeque.iter_mut,
-      alloc.collections.vec_deque.iter_mut.IterMut,
-      alloc.collections.vec_deque.iter_mut.IterMut.put,
-      alloc.collections.vec_deque.iter_mut.IterMut.step, core.slice.Slice.iter_mut,
-      core.slice.iter.IterMut, core.slice.iter.IterMut.put, core.slice.iter.IterMut.step,
-      instIteratorIterMut, instIteratorIterMut_1, instLendsItemIterMut, instLendsItemIterMut_1,
-      instLendsIterMutArray, instLendsIterMutVecDequeGlobal
-    Commonware.Std.IterPinned (10):
-      core.iter.traits.collect.IntoIterator.Pinned, core.iter.traits.iterator.Iterator.Pinned,
-      instDestructIntoIterPinned, instIntoIteratorOfPinned, instIntoIteratorPinnedArray,
-      instIntoIteratorPinnedIter, instIntoIteratorPinnedVecDeque, instIteratorIntoIterPinned,
-      instIteratorOfPinned, instPinnedItem
-    Commonware.Std.Lends (2), in Commonware.Std: Lends, instLendsResult
-    Commonware.Std.Panicking (9):
-      Commonware.Std.Fmt.assertFailedInner, Commonware.Std.Fmt.assertOp,
-      Commonware.Std.Fmt.panicSteps, Commonware.Std.Fmt.panicWith, bytes.instDisplayTryGetError,
-      core.fmt.instDisplayArguments, core.panicking.AssertKind, core.panicking.assert_failed,
-      core.panicking.panic_fmt
-    Commonware.Std.RangeBounds (3), in core.ops.range:
-      instRangeBoundsRange, instRangeBoundsRangeFrom, instRangeBoundsRangeTo
-    Commonware.Std.RawDrops (2): core.fmt.instDebugLayoutError, instDestructLayoutError
-    Commonware.Std.RuntimeItems (3), in Commonware.Std: crc32, crc32cImpl, crc32cTable
-    Commonware.Std.Sets (11):
-      ahash.hash_map.AHashMap, ahash.hash_map.AHashMap.default,
-      ahash.hash_map.AHashMap_RandomState.new, ahash.random_state.RandomState,
-      ahash.random_state.RandomState.hash_one, instCellAHashMap, instCellAhashRandomState,
-      instCellHashMap, instDefaultAHashMapRandomState, instDefaultAhashRandomState,
-      std.collections.hash.map.HashMap
-    Commonware.Std.SliceIndex (5):
-      Commonware.Std.Slice.atMut, core.slice.Slice.get, core.slice.Slice.get_mut,
-      core.slice.index.SliceIndex, instSliceIndexUsize
-    Commonware.Std.Sync (26):
-      Commonware.Std.AtomicOps.fetch_add, Commonware.Std.AtomicOps.fetch_sub,
-      Commonware.Std.AtomicOps.load, Commonware.Std.AtomicOps.new, core.sync.atomic.Atomic,
-      core.sync.atomic.Atomic_Usize.fetch_add, core.sync.atomic.Atomic_Usize.fetch_sub,
-      core.sync.atomic.Atomic_Usize.load, core.sync.atomic.Atomic_Usize.new,
-      core.sync.atomic.Ordering, core.sync.atomic.Ordering.toSync, instDefaultMutexOfCell,
-      instDerefMutRwLockWriteGuard, instDerefRwLockReadGuard, instDerefRwLockWriteGuard,
-      instDestructReadGuard, instDestructWriteGuard, lock_api.mutex.Mutex,
-      lock_api.mutex.Mutex.default, lock_api.mutex.Mutex.new, lock_api.rwlock.RwLock,
-      lock_api.rwlock.RwLock.new, lock_api.rwlock.RwLock.read, lock_api.rwlock.RwLock.write,
-      lock_api.rwlock.RwLockReadGuard, lock_api.rwlock.RwLockWriteGuard
-    Commonware.Std.VecClone (3):
-      Commonware.Std.VecFromElem.cloneN, alloc.vec.from_elem_global, core.ops.range.instCloneRange
-    Commonware.Std.WriteBack (18):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
-      Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
-      alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
-      alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
-      core.ops.index.IndexMut, core.slice.instIndexMutRangeFrom, core.slice.instIndexMutRangeFull,
-      core.slice.instIndexMutRangeTo, instDerefMutVec, instDerefVec
-  rest of Commonware.Core: 334 definitions and types
-    Commonware.Core.BuiltinImpls 1, Commonware.Core.Cells 22, Commonware.Core.Conc 6,
-    Commonware.Core.Drops 2, Commonware.Core.Exec 8, Commonware.Core.Fix 4, Commonware.Core.Int 21,
-    Commonware.Core.Loop 2, Commonware.Core.Monad 19, Commonware.Core.Ops 47,
-    Commonware.Core.PollCell 2, Commonware.Core.Prog 17, Commonware.Core.RawMem 33,
-    Commonware.Core.RawPtr 25, Commonware.Core.RawUninit 13, Commonware.Core.Result 1,
-    Commonware.Core.Run 4, Commonware.Core.Scalars 25, Commonware.Core.Unwind 3,
-    Commonware.Core.Val 14, Commonware.Core.Weak 37, Commonware.Core.WeakSync 9,
-    Commonware.Core.WeakWorld 7, Commonware.Core.World 9, Commonware.Core.Wp 3
-  generated: functions 455, instances 84, types 73
-
-PROOF ONLY
-  no body: 3 axioms and opaque constants
-    Init.Core (2): Lean.opaqueId, propext
-    Init.Prelude (1): Quot.sound
-  written directly: 113 definitions and types
-    Commonware.Core.Sync (5):
-      Commonware.Sync.Atomic.wrapAdd, Commonware.Sync.Atomic.wrapSub,
-      Commonware.Sync.instDecidableEqAtomic, Commonware.Sync.instDecidableEqAtomic.decEq,
-      World.Holds
-    Commonware.Glue.Closure (1): Commonware.Glue.CompletionWithin
-    Commonware.Glue.Fresh (3), in Commonware.Glue: Exec.Keeps, Stable, keeps
-    Commonware.Glue.OpLaws (1): Commonware.Glue.openResult
-    Commonware.Glue.Perform (5), in World: after, closed, completion, cutAt, fateOf
-    Commonware.Glue.Reach (1): Commonware.Glue.DiskStable
-    Commonware.Glue.ReadMany (3), in Commonware.Glue: oneReply, readHandle, readsHandle
-    Commonware.Glue.ReadManyLaws (4), in Commonware.Glue: NoCell, ReadBufs, ReadsOut, readOne
-    Commonware.Glue.SyncHandle (2), in Commonware.Glue: Handle, syncHandle
-    Commonware.Runtime.ClosureDefs (4), in Commonware.Runtime:
-      Disk.StaysWithin, Disk.openIndex, Disk.settledDistinct, crashWithin
-    Commonware.Runtime.ClosureLaws (1): Commonware.Runtime.Request.closes
-    Commonware.Runtime.ClosureRemoveLaws (2), in Commonware.Runtime:
-      Disk.setVersion, File.setVersion
-    Commonware.Runtime.ClosureSim (12), in Commonware.Runtime:
-      Disk.Calm, Disk.CalmRun, Disk.crashFile, Disk.crashName, Disk.holder, DiskSim, FileLive,
-      FileSim, NameSim, Request.interruptMuts, simBare, simPick
-    Commonware.Runtime.Crash (3), in Commonware.Runtime: Cut.all, Mutation.pinned, crashContents
-    Commonware.Runtime.CrashContentLaws (1): Commonware.Runtime.ReachClosed
-    Commonware.Runtime.CrashStateLaws (1): Commonware.Runtime.Request.leavesNothing
-    Commonware.Runtime.DeathPoints (5), in Commonware:
-      Disk.Closes, IdleAfter, Prog.Reaches, setAt, zeroFrom
-    Commonware.Runtime.Disk (4), in Commonware.Runtime:
-      Disk.empty, instInhabitedFile, instInhabitedLease, instInhabitedLink
-    Commonware.Runtime.DiskCrash (1): Commonware.Runtime.Disk.crashed
-    Commonware.Runtime.FrameSteps (7), in Commonware.Runtime:
-      Disk.Evolves, Disk.FileStep, Disk.NewFile, Disk.Pointwise, File.DataStep, Request.target,
-      Request.touches
-    Commonware.Runtime.Healthy (3): Commonware.Post.bindH, Commonware.Post.both, World.Zeros
-    Commonware.Runtime.NamesLaws (7), in Commonware.Runtime:
-      Evolves, File.linkOk, File.unfinishedOk, Fresh, Pointwise, Step, reqTarget
-    Commonware.Runtime.NoIssue (4):
-      Commonware.Cleanup.NoIssue, Commonware.Mark.NoIssue, Commonware.Prog.NoIssue, M.NoIssue
-    Commonware.Runtime.ReadTicketLaws (4), in Commonware.Runtime:
-      ReadError, ReadResult, ReadState, ReadTicket
-    Commonware.Runtime.Request (3), in Commonware.Runtime:
-      instDecidableEqRequest, instDecidableEqRequest.decEq, instInhabitedError
-    Commonware.Runtime.SteadyLaws (4), in Commonware:
-      Eff.Spares, Runtime.Request.Spares, Runtime.Steady, Runtime.Kept
-    Commonware.Runtime.VisitedWp (1): Commonware.Post.bindV
-    Commonware.Runtime.WorldCrashLaws (3), in Commonware.Runtime: Issuable, beforeIssue, Within
-    Commonware.Std.ArcLaws (1): Commonware.Std.Arc.Alive
-    Commonware.Std.BufferLawsAlways (2), in Commonware.Buf: CellBlind, StaysStable
-    Commonware.Std.BufferLawsBytes (1): Commonware.Buf.bytesIn
-    Commonware.Std.BytesRep (4), in Commonware.RawBytes:
-      instDecidableEqBytes, instDecidableEqBytes.decEq, instDecidableEqKind,
-      instDecidableEqKind.decEq
-    Commonware.Std.CoreData (1): Commonware.Std.QuietDrop
-    Commonware.Std.Count (2), in Commonware.Std.Count: down, up
-    Commonware.Std.DropSliceLaws (1): Commonware.Std.DropsEach
-    Commonware.Std.FnState (1): Commonware.Std.FnSt.call
-    Commonware.Std.HashTableOps (1): Commonware.Std.HashTable.instInhabitedGroup
-    Commonware.Std.IterLaws (1): Commonware.Std.IterLaws.rangeStep
-    Commonware.Std.UninitView (2), in Commonware.Raw.UninitSlice: endBorrow, lentAlloc
-    Commonware.Std.WriteBack (1): instMemSizeU8
-  rest of Commonware.Core: 141 definitions and types
-    Commonware.Core.CellLaws 2, Commonware.Core.Cells 1, Commonware.Core.Conc 2,
-    Commonware.Core.ConcLaws 1, Commonware.Core.Exec 1, Commonware.Core.Footprint 6,
-    Commonware.Core.Prog 4, Commonware.Core.RawConc 1, Commonware.Core.RawConcRep 27,
-    Commonware.Core.RawPtr 2, Commonware.Core.RawRep 68, Commonware.Core.Result 2,
-    Commonware.Core.TicketLaws 3, Commonware.Core.TicketsOk 1, Commonware.Core.Until 2,
-    Commonware.Core.UnwindLaws 1, Commonware.Core.Val 4, Commonware.Core.WeakCounter 2,
-    Commonware.Core.WeakRobust 4, Commonware.Core.World 4, Commonware.Core.Wp 2,
-    Commonware.Core.WpLoop 1
-  generated: functions 0, instances 0, types 0
-
-PENDING IN THE CONE, BUNDLE NOT TAKEN: 16
-  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most,
-  commonware_runtime.utils.buffer.paged.writer.Writer.size,
-  commonware_runtime.utils.buffer.paged.writer.Writer.sync,
-  commonware_runtime.utils.buffer.paged.writer.Writer.sync.closure_0,
-  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open,
-  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open.closure_0,
-  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate,
-  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate.closure_0,
-  core.bool.Bool.then_some,
-  core.clone.Clone.clone at commonware_runtime.«commonware_runtime::utils::buffer::paged::cache::{impl#13}»,
-  core.iter.traits.collect.IntoIterator.into_iter at core.iter.instIntoIteratorIter,
-  core.iter.traits.iterator.Iterator.next at instIteratorRangeInclusiveOfOrdOfStep,
-  core.marker.Destruct.drop_glue at Commonware.Std.instDestructArc,
-  core.ops.range.RangeInclusive.new, core.option.Option.unwrap_or, core.option.Option_RefT.copied
-
-WEAK ATOMIC ORDERINGS IN THE CONE: 11
-  commonware_runtime::iobuf::owner::Owner::clone_shared: Atomic_Usize.fetch_add Relaxed; one SeqCst step on a cell
-  commonware_runtime::iobuf::owner::Owner::drop_shared_race_final: Ordering.toSync Acquire; one SeqCst step on a cell
-  commonware_runtime::iobuf::owner::Owner::drop_unless_unique: Atomic_Usize.load Acquire, Atomic_Usize.fetch_sub Release; one SeqCst step on a cell
-  commonware_runtime::iobuf::owner::Owner::release_record: Atomic_Usize.load Relaxed; one SeqCst step on a cell
-  commonware_runtime::iobuf::owner::OwnerCell::load: Ordering.toSync Acquire; one SeqCst step on a cell
-  commonware_runtime::iobuf::owner::OwnerCell::promote: Ordering.toSync Release, Ordering.toSync Acquire; one SeqCst step on a cell
-  commonware_runtime::utils::buffer::paged::cache::CacheRef::next_id: Weak.fetch_add rlx; on the weak memory, covered by Commonware.Proofs.PagedOpen.from_next_id, Commonware.Proofs.PagedOpen.next_id_spec, _private.Commonware.Proofs.FixedJournalR3PubRecoverCheck.0.Commonware.Proofs.FixedJournal.R3Pub.NoCounter.next_id_ub
-  commonware_utils::cache::SlotState::earned_promotion: Weak.load rlx; on the weak memory, covered by no theorem
-  commonware_utils::cache::SlotState::record_hit: Weak.load rlx, Weak.store rlx; on the weak memory, covered by no theorem
-  commonware_utils::cache::SlotState::reset: Weak.store rlx; on the weak memory, covered by no theorem
-  commonware_utils::cache::SlotState::take_reference: Weak.load rlx, Weak.store rlx; on the weak memory, covered by no theorem
-
-AXIOMS: propext, Classical.choice, Quot.sound
-DIFFERENTIAL (differential/COVERAGE.md; an arm is a branch of the function's own body)
-generated functions of the statement: 451, ran on every arm: 221 (32 of them branch)
-ran on some arms only: 104 (arms that ran/arms)
-  commonware_codec.codec.EncodeFixed.encode_fixed 2/4
-  commonware_codec.codec.Read.read_array.default 4/6
-  commonware_codec.codec.Read.read_vec.default 6/8
-  commonware_codec.codec.Write.write_slice.default 3/4
-  commonware_codec.error.Error.Debug.fmt 14/25
-  commonware_runtime.iobuf.buf.Bytes.From_commonware_runtime_iobuf_buf_IoBuf.from 7/16
-  commonware_runtime.iobuf.buf.IoBuf.Buf.advance 1/2
-  commonware_runtime.iobuf.buf.IoBuf.Buf.copy_to_bytes 7/18
-  commonware_runtime.iobuf.buf.IoBuf.retain 3/4
-  commonware_runtime.iobuf.buf.IoBuf.slice 1/2
-  commonware_runtime.iobuf.buf.IoBuf.split_to 5/6
-  commonware_runtime.iobuf.buf.IoBufMut.BufMut.advance_mut 1/2
-  commonware_runtime.iobuf.buf.IoBufMut.BufMut.put_bytes 1/2
-  commonware_runtime.iobuf.buf.IoBufMut.BufMut.put_slice 1/2
-  commonware_runtime.iobuf.buf.IoBufMut.From_alloc_vec_Vec.from 1/2
-  commonware_runtime.iobuf.buf.IoBufMut.set_len 1/2
-  commonware_runtime.iobuf.buf.IoBufMut.try_with_alignment 3/6
-  commonware_runtime.iobuf.buf.IoBufMut.zeroed_with_alignment 1/2
-  commonware_runtime.iobuf.buf.resolve_range 8/18
-  commonware_runtime.iobuf.bufs.IoBufs.Buf.advance 8/24
-  commonware_runtime.iobuf.bufs.IoBufs.Buf.copy_to_bytes 11/22
-  commonware_runtime.iobuf.bufs.IoBufs.Buf.remaining 9/18
-  commonware_runtime.iobuf.bufs.IoBufs.append 35/84
-  commonware_runtime.iobuf.bufs.IoBufs.canonicalize 9/24
-  commonware_runtime.iobuf.bufs.IoBufs.chunk_count 5/10
-  commonware_runtime.iobuf.bufs.IoBufs.coalesce 6/8
-  commonware_runtime.iobuf.bufs.IoBufs.from_chunks_iter 3/16
-  commonware_runtime.iobuf.bufs.IoBufs.is_empty 5/6
-  commonware_runtime.iobuf.bufs.IoBufs.iter.closure_0 5/14
-  commonware_runtime.iobuf.bufs.IoBufsMut.coalesce 4/8
-  commonware_runtime.iobuf.bufs.advance_small_chunks 5/6
-  commonware_runtime.iobuf.bufs.copy_to_bytes_small_chunks 2/10
-  commonware_runtime.iobuf.owner.Descriptor.new 2/4
-  commonware_runtime.iobuf.owner.Descriptor.with_tail 2/4
-  commonware_runtime.iobuf.owner.Format.pack 5/10
-  commonware_runtime.iobuf.owner.Format.tail_field 1/2
-  commonware_runtime.iobuf.owner.Format.with_tail 2/4
-  commonware_runtime.iobuf.owner.Owner.adopt_vec 1/2
-  commonware_runtime.iobuf.owner.Owner.allocate 3/4
-  commonware_runtime.iobuf.owner.Owner.clone_shared 3/4
-  commonware_runtime.iobuf.owner.Owner.drop_unless_unique 5/6
-  commonware_runtime.iobuf.owner.Owner.frozen 2/4
-  commonware_runtime.iobuf.owner.Owner.release_record 8/12
-  commonware_runtime.iobuf.owner.Owner.release_unique 3/4
-  commonware_runtime.iobuf.owner.Owner.storage 1/2
-  commonware_runtime.iobuf.owner.OwnerCell.promote 1/6
-  commonware_runtime.iobuf.owner.OwnerCell.retain_mut 3/4
-  commonware_runtime.utils.buffer.SyncState.resize.closure_0 4/8
-  commonware_runtime.utils.buffer.SyncState.start_sync.closure_0 2/5
-  commonware_runtime.utils.buffer.SyncState.sync.closure_0 8/12
-  commonware_runtime.utils.buffer.SyncState.wait_for_pending.closure_0 4/8
-  commonware_runtime.utils.buffer.SyncState.write_at.closure_0 14/21
-  commonware_runtime.utils.buffer.paged.Checksum.Read.read_cfg 16/24
-  commonware_runtime.utils.buffer.paged.Checksum.validate_page 7/8
-  commonware_runtime.utils.buffer.paged.cache.Cache.cache' 1/2
-  commonware_runtime.utils.buffer.paged.cache.Cache.get_page 2/4
-  commonware_runtime.utils.buffer.paged.cache.Cache.read_at 2/4
-  commonware_runtime.utils.buffer.paged.cache.CacheRef.cache_pages 6/10
-  commonware_runtime.utils.buffer.paged.cache.CacheRef.new 3/4
-  commonware_runtime.utils.buffer.paged.cache.CacheRef.read_cached 3/4
-  commonware_runtime.utils.buffer.paged.get_page_with_checksum_from_blob.closure_0 6/12
-  commonware_runtime.utils.buffer.paged.physical_page 10/18
-  commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.advance 11/14
-  commonware_runtime.utils.buffer.paged.read.ReplayBuf.chunk_range 5/8
-  commonware_runtime.utils.buffer.paged.tip.Buffer.drain_full_pages 10/12
-  commonware_runtime.utils.buffer.paged.tip.Buffer.try_append 4/8
-  commonware_runtime.utils.buffer.paged.validate_physical_page 3/4
-  commonware_runtime.utils.buffer.paged.view.Tail.copy_into 6/8
-  commonware_runtime.utils.buffer.paged.view.Tail.cursor 2/6
-  commonware_runtime.utils.buffer.paged.view.View.checked_end 6/10
-  commonware_runtime.utils.buffer.paged.view.View.fill.closure_0 11/14
-  commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0 5/12
-  commonware_runtime.utils.buffer.paged.view.View.try_read_sync_into 9/10
-  commonware_runtime.utils.buffer.paged.writer.Writer.append.closure_0 3/8
-  commonware_runtime.utils.buffer.paged.writer.Writer.append_full_pages 13/18
-  commonware_runtime.utils.buffer.paged.writer.Writer.append_full_pages.closure_0 1/2
-  commonware_runtime.utils.buffer.paged.writer.Writer.append_owned.closure_0 18/38
-  commonware_runtime.utils.buffer.paged.writer.Writer.build_crc_record 5/6
-  commonware_runtime.utils.buffer.paged.writer.Writer.flush_internal.closure_0 20/28
-  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0 30/66
-  commonware_runtime.utils.buffer.paged.writer.Writer.start_sync.closure_0 3/4
-  commonware_runtime.utils.buffer.paged.writer.Writer.sync.closure_0 9/12
-  commonware_runtime.utils.buffer.paged.writer.Writer.to_physical_pages 9/10
-  commonware_runtime.utils.buffer.paged.writer.Writer.wait_for_sync.closure_0 1/4
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_last_valid_page.closure_0 11/14
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.seal.closure_0 4/8
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.sealed_handle 3/4
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.snapshot.closure_0 1/4
-  commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot 1/2
-  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open.closure_0 27/38
-  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.shrink.closure_0 28/56
-  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.shrink_to_partial.closure_0 9/14
-  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.sync_shrunk_page.closure_0 17/36
-  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate.closure_0 6/8
-  commonware_utils.cache.Cache.admission 5/8
-  commonware_utils.cache.Cache.get_at 4/10
-  commonware_utils.cache.Cache.get_or_insert_mut 3/4
-  commonware_utils.cache.Cache.insert 7/18
-  commonware_utils.cache.Cache.new 1/2
-  commonware_utils.cache.Cache.plan 5/12
-  commonware_utils.cache.GhostQueue.discard 1/4
-  commonware_utils.cache.InsertionPlan.victim 1/7
-  commonware_utils.cache.MainRing.push 7/12
-  commonware_utils.cache.SmallQueue.push 3/10
-never ran: 126
-  commonware_codec.codec.Read.read_array.closure_0
-  commonware_codec.codec.Write.write_bufs.default
-  commonware_codec.codec.Write.write_slice_bufs.default
-  commonware_codec.types.primitives.U16.Read.read_array
-  commonware_codec.types.primitives.U16.Read.read_array.closure_0
-  commonware_codec.types.primitives.U16.Read.read_vec
-  commonware_codec.types.primitives.U32.Read.read_array
-  commonware_codec.types.primitives.U32.Read.read_array.closure_0
-  commonware_codec.types.primitives.U32.Read.read_vec
-  commonware_codec.util.at_least
-  commonware_codec.util.at_least_items
-  commonware_runtime.Arc_Global.Blob.read_at_buf
-  commonware_runtime.Arc_Global.Blob.read_many
-  commonware_runtime.Arc_Global.Blob.start_read_many
-  commonware_runtime.iobuf.buf.IoBuf.Buf.chunk
-  commonware_runtime.iobuf.buf.IoBuf.Buf.copy_to_slice
-  commonware_runtime.iobuf.buf.IoBuf.Buf.try_copy_to_slice
-  commonware_runtime.iobuf.buf.IoBufMut.Buf.advance
-  commonware_runtime.iobuf.buf.IoBufMut.Buf.chunk
-  commonware_runtime.iobuf.buf.IoBufMut.Buf.copy_to_bytes
-  commonware_runtime.iobuf.buf.IoBufMut.Buf.copy_to_slice
-  commonware_runtime.iobuf.buf.IoBufMut.Buf.remaining
-  commonware_runtime.iobuf.buf.IoBufMut.Buf.try_copy_to_slice
-  commonware_runtime.iobuf.buf.IoBufMut.BufMut.put
-  commonware_runtime.iobuf.buf.IoBufMut.is_empty
-  commonware_runtime.iobuf.buf.panic_try_get
-  commonware_runtime.iobuf.bufs.IoBufs.Buf.chunk
-  commonware_runtime.iobuf.bufs.IoBufs.Buf.chunks_vectored
-  commonware_runtime.iobuf.bufs.IoBufs.Buf.chunks_vectored.closure_0
-  commonware_runtime.iobuf.bufs.IoBufs.Buf.has_remaining
-  commonware_runtime.iobuf.bufs.IoBufs.Buf.remaining.closure_0
-  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.advance
-  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunk
-  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunks_vectored
-  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunks_vectored.closure_0
-  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.copy_to_bytes
-  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.has_remaining
-  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.remaining
-  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.remaining.closure_0
-  commonware_runtime.iobuf.bufs.IoBufsMut.Default.default
-  commonware_runtime.iobuf.bufs.IoBufsMut.canonicalize
-  commonware_runtime.iobuf.bufs.IoBufsMut.coalesce.closure_0
-  commonware_runtime.iobuf.bufs.IoBufsMut.from_chunks_iter
-  commonware_runtime.iobuf.bufs.IoBufsMut.from_writable_chunks_iter
-  commonware_runtime.iobuf.bufs.IoBufsMut.from_writable_chunks_iter.closure_0
-  commonware_runtime.iobuf.bufs.IoBufsMut.is_empty
-  commonware_runtime.iobuf.bufs.IoBufsMut.len
-  commonware_runtime.iobuf.bufs.advance_chunked_front
-  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked
-  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_0
-  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_1
-  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_2
-  commonware_runtime.iobuf.bufs.fill_vectored_from_chunks
-  commonware_runtime.iobuf.bufs.fill_vectored_from_chunks.closure_0
-  commonware_runtime.iobuf.owner.Owner.allocate.closure_0
-  commonware_runtime.iobuf.owner.Owner.discard
-  commonware_runtime.iobuf.owner.Owner.drop_shared_race_final
-  commonware_runtime.iobuf.owner.Owner.frozen.closure_0
-  commonware_runtime.iobuf.owner.Owner.native.closure_0
-  commonware_runtime.iobuf.owner.native_record
-  commonware_runtime.iobuf.panic_advance
-  commonware_runtime.utils.buffer.paged.cache.Cache.cache.closure_0
-  commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_miss
-  commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_miss.closure_0
-  commonware_runtime.utils.buffer.paged.physical_page.closure_0
-  commonware_runtime.utils.buffer.paged.read.Inflight.end
-  commonware_runtime.utils.buffer.paged.read.Inflight.wait
-  commonware_runtime.utils.buffer.paged.read.Inflight.wait.closure_0
-  commonware_runtime.utils.buffer.paged.read.PageReader.blob_size
-  commonware_runtime.utils.buffer.paged.read.PageReader.fill
-  commonware_runtime.utils.buffer.paged.read.PageReader.fill.closure_0
-  commonware_runtime.utils.buffer.paged.read.PageReader.new
-  commonware_runtime.utils.buffer.paged.read.PageReader.page_size'
-  commonware_runtime.utils.buffer.paged.read.PageReader.physical_page_size'
-  commonware_runtime.utils.buffer.paged.read.PageReader.read_batch
-  commonware_runtime.utils.buffer.paged.read.PageReader.read_batch.closure_0
-  commonware_runtime.utils.buffer.paged.read.PageReader.read_batch.closure_0.closure_0
-  commonware_runtime.utils.buffer.paged.read.PageReader.seek_to_page
-  commonware_runtime.utils.buffer.paged.read.PageReader.start_batch
-  commonware_runtime.utils.buffer.paged.read.PageReader.start_batch.closure_0
-  commonware_runtime.utils.buffer.paged.read.PageReader.top_up
-  commonware_runtime.utils.buffer.paged.read.PageReader.top_up.closure_0
-  commonware_runtime.utils.buffer.paged.read.Replay.Buf.advance
-  commonware_runtime.utils.buffer.paged.read.Replay.Buf.chunk
-  commonware_runtime.utils.buffer.paged.read.Replay.Buf.remaining
-  commonware_runtime.utils.buffer.paged.read.Replay.blob_size
-  commonware_runtime.utils.buffer.paged.read.Replay.ensure
-  commonware_runtime.utils.buffer.paged.read.Replay.ensure.closure_0
-  commonware_runtime.utils.buffer.paged.read.Replay.is_exhausted
-  commonware_runtime.utils.buffer.paged.read.Replay.new
-  commonware_runtime.utils.buffer.paged.read.Replay.seek_to
-  commonware_runtime.utils.buffer.paged.read.Replay.seek_to_range
-  commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.copy_to_bytes
-  commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
-  commonware_runtime.utils.buffer.paged.sealed.Sealed.replay.closure_0
-  commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0.closure_0
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_1
   commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page
@@ -15031,12 +14287,18 @@ never ran: 126
 Target: paged interface. Some instance of the interface at the generated functions is witnessed: each of its relations holds of a value the generated code returns. Runs computed by the kernel on a disk with one empty blob and an oracle that injects no failure: the recovery calls, append and sync return Ok and the writer stands for the appended bytes, all synced (Rep), and open, truncate, the recovery calls, start_sync and try_snapshot return values that are Opened, Trimmed, Unfailed, Started and Both. That run is healthy. A new run on a crash state whose caller holds the first run's memory accepts the cache and opens the blob. The cache is built from its fields: the kernel cannot run the generated CacheRef::new, whose page table depends on the uninterpreted hash group of the target.
 
 ```text
-theorem, Commonware/Proofs/Interface/PagedWitness.lean:403
+theorem, Commonware/Proofs/Interface/PagedWitness.lean:404
 
 STATEMENT
-generated definitions in the statement: functions 36, instances 4
+generated definitions in the statement: functions 41, instances 6
   commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref
     Rust: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.Drop.drop
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::Drop::drop
+  commonware_runtime.iobuf.buf.IoBufMut.with_capacity
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::with_capacity
   commonware_runtime.iobuf.bufs.IoBufs.coalesce
     Rust: commonware_runtime::iobuf::bufs::IoBufs::coalesce
   commonware_runtime.iobuf.owner.BytesOwner.Drop.drop
@@ -15063,6 +14325,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_at
   commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_into
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_up_to
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.size
@@ -15077,6 +14341,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_at
   commonware_runtime.utils.buffer.paged.writer.Writer.read_into
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_into
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_up_to
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::recoverable_prefix_len
   commonware_runtime.utils.buffer.paged.writer.Writer.size
@@ -15107,12 +14373,16 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open
   commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::truncate
+  commonware_runtime.iobuf.buf.IoBufMut.instDestruct
+    instance core.marker.Destruct commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.iobuf.owner.BytesOwner.instDestruct
     instance core.marker.Destruct commonware_runtime.iobuf.owner.BytesOwner
   commonware_runtime.ownerDrops
     instance Commonware.RawBytes.OwnerDrops
   commonware_runtime.ownerDropsOver
     instance Commonware.RawBytes.OwnerDrops
+  commonware_runtime.«commonware_runtime::iobuf::buf::{impl#31}»
+    instance core.ops.drop.Drop commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.«commonware_runtime::iobuf::owner::{impl#5}»
     instance core.ops.drop.Drop commonware_runtime.iobuf.owner.BytesOwner
 hypothesis bundles: 0
@@ -15123,6 +14393,8 @@ bundles in the result: 1
       Commonware.Std.Opaque.pick.«Blob::read_at_buf is not modelled»,
       Commonware.Std.Opaque.pick.«Blob::read_many»,
       commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.with_capacity,
       commonware_runtime.iobuf.bufs.IoBufs.coalesce,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.new,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size',
@@ -15135,6 +14407,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.read.Replay.seek_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into,
+      commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.replay,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.size,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_sync_into,
@@ -15142,6 +14415,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer.needs_sync,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_at,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_into,
+      commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to,
       commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len,
       commonware_runtime.utils.buffer.paged.writer.Writer.size,
       commonware_runtime.utils.buffer.paged.writer.Writer.start_sync,
@@ -15157,16 +14431,18 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate,
-      core.convert.Into.into [method]
-proof code that the statement unfolds: 31 definitions and types
-  Commonware.Proofs.Interface.BufSpec (1): Commonware.Proofs.Interface.Buf.Holds
+      commonware_runtime.utils.handle.Handle.await,
+      core.convert.From.from at core.convert.instFromSelf, core.convert.Into.into [method]
+proof code that the statement unfolds: 38 definitions and types
+  Commonware.Proofs.Interface.BufSpec (2), in Commonware.Proofs.Interface.Buf: Holds, HoldsMut
   Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
   Commonware.Proofs.Interface.PagedMutants (1): Commonware.Proofs.Interface.Paged.Real.cutDisk
   Commonware.Proofs.Interface.PagedReal (1): Commonware.Proofs.Interface.Paged.Real.rebootMem
-  Commonware.Proofs.Interface.PagedSpec (17), in Commonware.Proofs.Interface.Paged:
+  Commonware.Proofs.Interface.PagedSpec (23), in Commonware.Proofs.Interface.Paged:
     Call, Fresh, Keeps, Ops, ReplayView, ScriptOk, SealedView, ShowsAtMost, Spec,
-    Spec.openThenScript, Spec.recoverRun, Spec.recovered, Spec.runScript, View, View.step, okWith,
-    resultPost
+    Spec.openThenScript, Spec.readUpToNew, Spec.recoverRun, Spec.recovered, Spec.runScript,
+    Spec.sealAwait, Spec.sealedReadUpToNew, Spec.startAwait, UpTo, View, View.step, awaitPost,
+    okWith, resultPost
   Commonware.Proofs.Interface.PagedWitness (1): Commonware.Proofs.Interface.Paged.Real.Witnessed
   Commonware.Proofs.MetadataRealInitCrash (1): Commonware.Proofs.Metadata.Real.bytesAt
   Commonware.Proofs.PagedRealClauses (4), in Commonware.Proofs.Interface.Paged.Real:
@@ -15518,7 +14794,7 @@ cone of the statement:
     Commonware.Std.VecClone (3):
       Commonware.Std.VecFromElem.cloneN, alloc.vec.from_elem_global, core.ops.range.instCloneRange
     Commonware.Std.WriteBack (18):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -15533,7 +14809,7 @@ cone of the statement:
     Commonware.Core.Run 4, Commonware.Core.Scalars 25, Commonware.Core.Unwind 3,
     Commonware.Core.Val 14, Commonware.Core.Weak 37, Commonware.Core.WeakSync 9,
     Commonware.Core.WeakWorld 7, Commonware.Core.World 9, Commonware.Core.Wp 3
-  generated: functions 455, instances 84, types 73
+  generated: functions 462, instances 84, types 73
 
 PROOF ONLY
   no body: 3 axioms and opaque constants
@@ -15640,7 +14916,7 @@ WEAK ATOMIC ORDERINGS IN THE CONE: 11
 
 AXIOMS: propext, Classical.choice, Quot.sound
 DIFFERENTIAL (differential/COVERAGE.md; an arm is a branch of the function's own body)
-generated functions of the statement: 451, ran on every arm: 221 (32 of them branch)
+generated functions of the statement: 458, ran on every arm: 222 (32 of them branch)
 ran on some arms only: 104 (arms that ran/arms)
   commonware_codec.codec.EncodeFixed.encode_fixed 2/4
   commonware_codec.codec.Read.read_array.default 4/6
@@ -15746,7 +15022,7 @@ ran on some arms only: 104 (arms that ran/arms)
   commonware_utils.cache.InsertionPlan.victim 1/7
   commonware_utils.cache.MainRing.push 7/12
   commonware_utils.cache.SmallQueue.push 3/10
-never ran: 126
+never ran: 132
   commonware_codec.codec.Read.read_array.closure_0
   commonware_codec.codec.Write.write_bufs.default
   commonware_codec.codec.Write.write_slice_bufs.default
@@ -15840,9 +15116,15 @@ never ran: 126
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to_range
   commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.copy_to_bytes
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay.closure_0
   commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0.closure_0
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_1
   commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page
@@ -15880,12 +15162,18 @@ never ran: 126
 Target: paged interface. A new run whose caller built nothing accepts no cache: its weak memory is empty and the id counter of a cache is an atomic of the weak memory, so the new run of a statement carries the memory its caller built first.
 
 ```text
-theorem, Commonware/Proofs/Interface/PagedWitness.lean:621
+theorem, Commonware/Proofs/Interface/PagedWitness.lean:631
 
 STATEMENT
-generated definitions in the statement: functions 36, instances 4
+generated definitions in the statement: functions 41, instances 6
   commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref
     Rust: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.Drop.drop
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::Drop::drop
+  commonware_runtime.iobuf.buf.IoBufMut.with_capacity
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::with_capacity
   commonware_runtime.iobuf.bufs.IoBufs.coalesce
     Rust: commonware_runtime::iobuf::bufs::IoBufs::coalesce
   commonware_runtime.iobuf.owner.BytesOwner.Drop.drop
@@ -15912,6 +15200,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_at
   commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_into
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_up_to
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.size
@@ -15926,6 +15216,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_at
   commonware_runtime.utils.buffer.paged.writer.Writer.read_into
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_into
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_up_to
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::recoverable_prefix_len
   commonware_runtime.utils.buffer.paged.writer.Writer.size
@@ -15956,12 +15248,16 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open
   commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::truncate
+  commonware_runtime.iobuf.buf.IoBufMut.instDestruct
+    instance core.marker.Destruct commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.iobuf.owner.BytesOwner.instDestruct
     instance core.marker.Destruct commonware_runtime.iobuf.owner.BytesOwner
   commonware_runtime.ownerDrops
     instance Commonware.RawBytes.OwnerDrops
   commonware_runtime.ownerDropsOver
     instance Commonware.RawBytes.OwnerDrops
+  commonware_runtime.«commonware_runtime::iobuf::buf::{impl#31}»
+    instance core.ops.drop.Drop commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.«commonware_runtime::iobuf::owner::{impl#5}»
     instance core.ops.drop.Drop commonware_runtime.iobuf.owner.BytesOwner
 hypothesis bundles: 0
@@ -15972,6 +15268,8 @@ bundles in the result: 1
       Commonware.Std.Opaque.pick.«Blob::read_at_buf is not modelled»,
       Commonware.Std.Opaque.pick.«Blob::read_many»,
       commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.with_capacity,
       commonware_runtime.iobuf.bufs.IoBufs.coalesce,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.new,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size',
@@ -15984,6 +15282,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.read.Replay.seek_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into,
+      commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.replay,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.size,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_sync_into,
@@ -15991,6 +15290,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer.needs_sync,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_at,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_into,
+      commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to,
       commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len,
       commonware_runtime.utils.buffer.paged.writer.Writer.size,
       commonware_runtime.utils.buffer.paged.writer.Writer.start_sync,
@@ -16006,16 +15306,18 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate,
-      core.convert.Into.into [method]
-proof code that the statement unfolds: 31 definitions and types
-  Commonware.Proofs.Interface.BufSpec (1): Commonware.Proofs.Interface.Buf.Holds
+      commonware_runtime.utils.handle.Handle.await,
+      core.convert.From.from at core.convert.instFromSelf, core.convert.Into.into [method]
+proof code that the statement unfolds: 38 definitions and types
+  Commonware.Proofs.Interface.BufSpec (2), in Commonware.Proofs.Interface.Buf: Holds, HoldsMut
   Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
   Commonware.Proofs.Interface.PagedMutants (1): Commonware.Proofs.Interface.Paged.Real.cutDisk
   Commonware.Proofs.Interface.PagedReal (1): Commonware.Proofs.Interface.Paged.Real.rebootMem
-  Commonware.Proofs.Interface.PagedSpec (17), in Commonware.Proofs.Interface.Paged:
+  Commonware.Proofs.Interface.PagedSpec (23), in Commonware.Proofs.Interface.Paged:
     Call, Fresh, Keeps, Ops, ReplayView, ScriptOk, SealedView, ShowsAtMost, Spec,
-    Spec.openThenScript, Spec.recoverRun, Spec.recovered, Spec.runScript, View, View.step, okWith,
-    resultPost
+    Spec.openThenScript, Spec.readUpToNew, Spec.recoverRun, Spec.recovered, Spec.runScript,
+    Spec.sealAwait, Spec.sealedReadUpToNew, Spec.startAwait, UpTo, View, View.step, awaitPost,
+    okWith, resultPost
   Commonware.Proofs.Interface.PagedWitness (1): Commonware.Proofs.Interface.Paged.Real.Witnessed
   Commonware.Proofs.MetadataRealInitCrash (1): Commonware.Proofs.Metadata.Real.bytesAt
   Commonware.Proofs.PagedRealClauses (4), in Commonware.Proofs.Interface.Paged.Real:
@@ -16367,7 +15669,7 @@ cone of the statement:
     Commonware.Std.VecClone (3):
       Commonware.Std.VecFromElem.cloneN, alloc.vec.from_elem_global, core.ops.range.instCloneRange
     Commonware.Std.WriteBack (18):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -16382,7 +15684,7 @@ cone of the statement:
     Commonware.Core.Run 4, Commonware.Core.Scalars 25, Commonware.Core.Unwind 3,
     Commonware.Core.Val 14, Commonware.Core.Weak 37, Commonware.Core.WeakSync 9,
     Commonware.Core.WeakWorld 7, Commonware.Core.World 9, Commonware.Core.Wp 3
-  generated: functions 455, instances 84, types 73
+  generated: functions 462, instances 84, types 73
 
 PROOF ONLY
   no body: 3 axioms and opaque constants
@@ -16489,7 +15791,7 @@ WEAK ATOMIC ORDERINGS IN THE CONE: 11
 
 AXIOMS: propext, Classical.choice, Quot.sound
 DIFFERENTIAL (differential/COVERAGE.md; an arm is a branch of the function's own body)
-generated functions of the statement: 451, ran on every arm: 221 (32 of them branch)
+generated functions of the statement: 458, ran on every arm: 222 (32 of them branch)
 ran on some arms only: 104 (arms that ran/arms)
   commonware_codec.codec.EncodeFixed.encode_fixed 2/4
   commonware_codec.codec.Read.read_array.default 4/6
@@ -16595,7 +15897,7 @@ ran on some arms only: 104 (arms that ran/arms)
   commonware_utils.cache.InsertionPlan.victim 1/7
   commonware_utils.cache.MainRing.push 7/12
   commonware_utils.cache.SmallQueue.push 3/10
-never ran: 126
+never ran: 132
   commonware_codec.codec.Read.read_array.closure_0
   commonware_codec.codec.Write.write_bufs.default
   commonware_codec.codec.Write.write_slice_bufs.default
@@ -16689,9 +15991,15 @@ never ran: 126
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to_range
   commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.copy_to_bytes
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay.closure_0
   commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0.closure_0
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_1
   commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page
@@ -16729,12 +16037,18 @@ never ran: 126
 Target: paged interface, the crash seal_spec allows that no storage request causes. A writer that stands for a view, whose blob's Arc count is isize::MAX + 1 (the writer and isize::MAX other handles of the blob), crashes in seal, at the clone in sealed_handle, in a run the kernel computed. It is not a writer with no failed sync: from one, seal returns Ok.
 
 ```text
-theorem, Commonware/Proofs/Interface/PagedWitness.lean:643
+theorem, Commonware/Proofs/Interface/PagedWitness.lean:653
 
 STATEMENT
-generated definitions in the statement: functions 36, instances 4
+generated definitions in the statement: functions 41, instances 6
   commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref
     Rust: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.Drop.drop
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::Drop::drop
+  commonware_runtime.iobuf.buf.IoBufMut.with_capacity
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::with_capacity
   commonware_runtime.iobuf.bufs.IoBufs.coalesce
     Rust: commonware_runtime::iobuf::bufs::IoBufs::coalesce
   commonware_runtime.iobuf.owner.BytesOwner.Drop.drop
@@ -16761,6 +16075,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_at
   commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_into
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_up_to
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
     Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.size
@@ -16775,6 +16091,8 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_at
   commonware_runtime.utils.buffer.paged.writer.Writer.read_into
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_into
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_up_to
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer::recoverable_prefix_len
   commonware_runtime.utils.buffer.paged.writer.Writer.size
@@ -16805,12 +16123,16 @@ generated definitions in the statement: functions 36, instances 4
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open
   commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate
     Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::truncate
+  commonware_runtime.iobuf.buf.IoBufMut.instDestruct
+    instance core.marker.Destruct commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.iobuf.owner.BytesOwner.instDestruct
     instance core.marker.Destruct commonware_runtime.iobuf.owner.BytesOwner
   commonware_runtime.ownerDrops
     instance Commonware.RawBytes.OwnerDrops
   commonware_runtime.ownerDropsOver
     instance Commonware.RawBytes.OwnerDrops
+  commonware_runtime.«commonware_runtime::iobuf::buf::{impl#31}»
+    instance core.ops.drop.Drop commonware_runtime.iobuf.buf.IoBufMut
   commonware_runtime.«commonware_runtime::iobuf::owner::{impl#5}»
     instance core.ops.drop.Drop commonware_runtime.iobuf.owner.BytesOwner
 hypothesis bundles: 0
@@ -16821,6 +16143,8 @@ bundles in the result: 1
       Commonware.Std.Opaque.pick.«Blob::read_at_buf is not modelled»,
       Commonware.Std.Opaque.pick.«Blob::read_many»,
       commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.with_capacity,
       commonware_runtime.iobuf.bufs.IoBufs.coalesce,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.new,
       commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size',
@@ -16833,6 +16157,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.read.Replay.seek_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into,
+      commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.replay,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.size,
       commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_sync_into,
@@ -16840,6 +16165,7 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer.needs_sync,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_at,
       commonware_runtime.utils.buffer.paged.writer.Writer.read_into,
+      commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to,
       commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len,
       commonware_runtime.utils.buffer.paged.writer.Writer.size,
       commonware_runtime.utils.buffer.paged.writer.Writer.start_sync,
@@ -16855,16 +16181,18 @@ bundles in the result: 1
       commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open,
       commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate,
-      core.convert.Into.into [method]
-proof code that the statement unfolds: 31 definitions and types
-  Commonware.Proofs.Interface.BufSpec (1): Commonware.Proofs.Interface.Buf.Holds
+      commonware_runtime.utils.handle.Handle.await,
+      core.convert.From.from at core.convert.instFromSelf, core.convert.Into.into [method]
+proof code that the statement unfolds: 38 definitions and types
+  Commonware.Proofs.Interface.BufSpec (2), in Commonware.Proofs.Interface.Buf: Holds, HoldsMut
   Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
   Commonware.Proofs.Interface.PagedMutants (1): Commonware.Proofs.Interface.Paged.Real.cutDisk
   Commonware.Proofs.Interface.PagedReal (1): Commonware.Proofs.Interface.Paged.Real.rebootMem
-  Commonware.Proofs.Interface.PagedSpec (17), in Commonware.Proofs.Interface.Paged:
+  Commonware.Proofs.Interface.PagedSpec (23), in Commonware.Proofs.Interface.Paged:
     Call, Fresh, Keeps, Ops, ReplayView, ScriptOk, SealedView, ShowsAtMost, Spec,
-    Spec.openThenScript, Spec.recoverRun, Spec.recovered, Spec.runScript, View, View.step, okWith,
-    resultPost
+    Spec.openThenScript, Spec.readUpToNew, Spec.recoverRun, Spec.recovered, Spec.runScript,
+    Spec.sealAwait, Spec.sealedReadUpToNew, Spec.startAwait, UpTo, View, View.step, awaitPost,
+    okWith, resultPost
   Commonware.Proofs.Interface.PagedWitness (1): Commonware.Proofs.Interface.Paged.Real.Witnessed
   Commonware.Proofs.MetadataRealInitCrash (1): Commonware.Proofs.Metadata.Real.bytesAt
   Commonware.Proofs.PagedRealClauses (4), in Commonware.Proofs.Interface.Paged.Real:
@@ -17216,7 +16544,7 @@ cone of the statement:
     Commonware.Std.VecClone (3):
       Commonware.Std.VecFromElem.cloneN, alloc.vec.from_elem_global, core.ops.range.instCloneRange
     Commonware.Std.WriteBack (18):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -17231,7 +16559,7 @@ cone of the statement:
     Commonware.Core.Run 4, Commonware.Core.Scalars 25, Commonware.Core.Unwind 3,
     Commonware.Core.Val 14, Commonware.Core.Weak 37, Commonware.Core.WeakSync 9,
     Commonware.Core.WeakWorld 7, Commonware.Core.World 9, Commonware.Core.Wp 3
-  generated: functions 455, instances 84, types 73
+  generated: functions 462, instances 84, types 73
 
 PROOF ONLY
   no body: 3 axioms and opaque constants
@@ -17338,7 +16666,7 @@ WEAK ATOMIC ORDERINGS IN THE CONE: 11
 
 AXIOMS: propext, Classical.choice, Quot.sound
 DIFFERENTIAL (differential/COVERAGE.md; an arm is a branch of the function's own body)
-generated functions of the statement: 451, ran on every arm: 221 (32 of them branch)
+generated functions of the statement: 458, ran on every arm: 222 (32 of them branch)
 ran on some arms only: 104 (arms that ran/arms)
   commonware_codec.codec.EncodeFixed.encode_fixed 2/4
   commonware_codec.codec.Read.read_array.default 4/6
@@ -17444,7 +16772,7 @@ ran on some arms only: 104 (arms that ran/arms)
   commonware_utils.cache.InsertionPlan.victim 1/7
   commonware_utils.cache.MainRing.push 7/12
   commonware_utils.cache.SmallQueue.push 3/10
-never ran: 126
+never ran: 132
   commonware_codec.codec.Read.read_array.closure_0
   commonware_codec.codec.Write.write_bufs.default
   commonware_codec.codec.Write.write_slice_bufs.default
@@ -17538,9 +16866,891 @@ never ran: 126
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to
   commonware_runtime.utils.buffer.paged.read.Replay.seek_to_range
   commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.copy_to_bytes
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
   commonware_runtime.utils.buffer.paged.sealed.Sealed.replay.closure_0
   commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0.closure_0
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_1
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0.closure_1
+  commonware_utils.cache.Cache.find_slot
+  commonware_utils.cache.Cache.get
+  commonware_utils.cache.Cache.index_slot.closure_0
+  commonware_utils.cache.Cache.insert.closure_0
+  commonware_utils.cache.Cache.insert.closure_1
+  commonware_utils.cache.Cache.unlink_resident
+  commonware_utils.cache.GhostQueue.discard.closure_0
+  commonware_utils.cache.GhostQueue.push
+  commonware_utils.cache.GhostQueue.push.closure_0
+  commonware_utils.cache.GhostQueue.push.closure_1
+  commonware_utils.cache.GhostQueue.unlink
+  commonware_utils.cache.Location.PartialEq_commonware_utils_cache_Location.eq
+  commonware_utils.cache.MainRing.select
+  commonware_utils.cache.MainRing.unlink
+  commonware_utils.cache.ResidentSlot.location
+  commonware_utils.cache.SlotState.earned_promotion
+  commonware_utils.cache.SlotState.reset
+  commonware_utils.cache.SlotState.take_reference
+  commonware_utils.cache.SmallQueue.unlink
+  commonware_utils.cache.linked
+```
+
+## Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence
+
+Target: paged interface, recovered bytes that no call appended. Under the witnessed instance, from an empty blob: the recovery calls, an append of seven bytes and start_sync return Ok, and a crash state of the world they return in recovers seven zero bytes. The crash kept, as the Blob contract allows for a write no sync covers, the CRC record of the page write and none of the bytes it covers, and the CRC-32C of the appended bytes is that of seven zero bytes. An upper bound on the recovered bytes needs the premise that no crash state holds a page whose CRC slot verifies over bytes the write did not put there. Run computed by the kernel.
+
+```text
+theorem, Commonware/Proofs/Interface/PagedWitness.lean:698
+
+STATEMENT
+generated definitions in the statement: functions 41, instances 6
+  commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref
+    Rust: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref
+  commonware_runtime.iobuf.buf.IoBufMut.Drop.drop
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::Drop::drop
+  commonware_runtime.iobuf.buf.IoBufMut.with_capacity
+    Rust: commonware_runtime::iobuf::buf::IoBufMut::with_capacity
+  commonware_runtime.iobuf.bufs.IoBufs.coalesce
+    Rust: commonware_runtime::iobuf::bufs::IoBufs::coalesce
+  commonware_runtime.iobuf.owner.BytesOwner.Drop.drop
+    Rust: commonware_runtime::iobuf::owner::BytesOwner::Drop::drop
+  commonware_runtime.utils.buffer.paged.cache.CacheRef.new
+    Rust: commonware_runtime::utils::buffer::paged::cache::CacheRef::new
+  commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size'
+    Rust: commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size
+  commonware_runtime.utils.buffer.paged.read.Replay.Buf.advance
+    Rust: commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance
+  commonware_runtime.utils.buffer.paged.read.Replay.Buf.chunk
+    Rust: commonware_runtime::utils::buffer::paged::read::Replay::Buf::chunk
+  commonware_runtime.utils.buffer.paged.read.Replay.Buf.remaining
+    Rust: commonware_runtime::utils::buffer::paged::read::Replay::Buf::remaining
+  commonware_runtime.utils.buffer.paged.read.Replay.blob_size
+    Rust: commonware_runtime::utils::buffer::paged::read::Replay::blob_size
+  commonware_runtime.utils.buffer.paged.read.Replay.ensure
+    Rust: commonware_runtime::utils::buffer::paged::read::Replay::ensure
+  commonware_runtime.utils.buffer.paged.read.Replay.is_exhausted
+    Rust: commonware_runtime::utils::buffer::paged::read::Replay::is_exhausted
+  commonware_runtime.utils.buffer.paged.read.Replay.seek_to
+    Rust: commonware_runtime::utils::buffer::paged::read::Replay::seek_to
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at
+    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_at
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into
+    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_into
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::read_up_to
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
+    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::replay
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.size
+    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::size
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_sync_into
+    Rust: commonware_runtime::utils::buffer::paged::sealed::Sealed::try_read_sync_into
+  commonware_runtime.utils.buffer.paged.writer.Writer.append
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::append
+  commonware_runtime.utils.buffer.paged.writer.Writer.needs_sync
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::needs_sync
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_at
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_at
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_into
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_into
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::read_up_to
+  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::recoverable_prefix_len
+  commonware_runtime.utils.buffer.paged.writer.Writer.size
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::size
+  commonware_runtime.utils.buffer.paged.writer.Writer.start_sync
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::start_sync
+  commonware_runtime.utils.buffer.paged.writer.Writer.sync
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::sync
+  commonware_runtime.utils.buffer.paged.writer.Writer.try_append
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::try_append
+  commonware_runtime.utils.buffer.paged.writer.Writer.try_read_sync_into
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::try_read_sync_into
+  commonware_runtime.utils.buffer.paged.writer.Writer.wait_for_sync
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer::wait_for_sync
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.From_commonware_runtime_utils_buffer_paged_writer_Writer.from
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Append::From_commonware_runtime_utils_buffer_paged_writer_Writer::from
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Append::read_range
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Append::read_tail
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.seal
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Append::seal
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.snapshot
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Append::snapshot
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Append::try_snapshot
+  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open
+  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate
+    Rust: commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::truncate
+  commonware_runtime.iobuf.buf.IoBufMut.instDestruct
+    instance core.marker.Destruct commonware_runtime.iobuf.buf.IoBufMut
+  commonware_runtime.iobuf.owner.BytesOwner.instDestruct
+    instance core.marker.Destruct commonware_runtime.iobuf.owner.BytesOwner
+  commonware_runtime.ownerDrops
+    instance Commonware.RawBytes.OwnerDrops
+  commonware_runtime.ownerDropsOver
+    instance Commonware.RawBytes.OwnerDrops
+  commonware_runtime.«commonware_runtime::iobuf::buf::{impl#31}»
+    instance core.ops.drop.Drop commonware_runtime.iobuf.buf.IoBufMut
+  commonware_runtime.«commonware_runtime::iobuf::owner::{impl#5}»
+    instance core.ops.drop.Drop commonware_runtime.iobuf.owner.BytesOwner
+hypothesis bundles: 0
+bundles in the result: 1
+  Commonware.Proofs.Interface.Paged.Spec
+    mentions:
+      Commonware.Buf.ioBytes, Commonware.Buf.readOut,
+      Commonware.Std.Opaque.pick.«Blob::read_at_buf is not modelled»,
+      Commonware.Std.Opaque.pick.«Blob::read_many»,
+      commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref,
+      commonware_runtime.iobuf.buf.IoBufMut.with_capacity,
+      commonware_runtime.iobuf.bufs.IoBufs.coalesce,
+      commonware_runtime.utils.buffer.paged.cache.CacheRef.new,
+      commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size',
+      commonware_runtime.utils.buffer.paged.read.Replay.Buf.advance,
+      commonware_runtime.utils.buffer.paged.read.Replay.Buf.chunk,
+      commonware_runtime.utils.buffer.paged.read.Replay.Buf.remaining,
+      commonware_runtime.utils.buffer.paged.read.Replay.blob_size,
+      commonware_runtime.utils.buffer.paged.read.Replay.ensure,
+      commonware_runtime.utils.buffer.paged.read.Replay.is_exhausted,
+      commonware_runtime.utils.buffer.paged.read.Replay.seek_to,
+      commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at,
+      commonware_runtime.utils.buffer.paged.sealed.Sealed.read_into,
+      commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to,
+      commonware_runtime.utils.buffer.paged.sealed.Sealed.replay,
+      commonware_runtime.utils.buffer.paged.sealed.Sealed.size,
+      commonware_runtime.utils.buffer.paged.sealed.Sealed.try_read_sync_into,
+      commonware_runtime.utils.buffer.paged.writer.Writer.append,
+      commonware_runtime.utils.buffer.paged.writer.Writer.needs_sync,
+      commonware_runtime.utils.buffer.paged.writer.Writer.read_at,
+      commonware_runtime.utils.buffer.paged.writer.Writer.read_into,
+      commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to,
+      commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len,
+      commonware_runtime.utils.buffer.paged.writer.Writer.size,
+      commonware_runtime.utils.buffer.paged.writer.Writer.start_sync,
+      commonware_runtime.utils.buffer.paged.writer.Writer.sync,
+      commonware_runtime.utils.buffer.paged.writer.Writer.try_append,
+      commonware_runtime.utils.buffer.paged.writer.Writer.try_read_sync_into,
+      commonware_runtime.utils.buffer.paged.writer.Writer.wait_for_sync,
+      commonware_runtime.utils.buffer.paged.writer.Writer_Append.From_commonware_runtime_utils_buffer_paged_writer_Writer.from,
+      commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range,
+      commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail,
+      commonware_runtime.utils.buffer.paged.writer.Writer_Append.seal,
+      commonware_runtime.utils.buffer.paged.writer.Writer_Append.snapshot,
+      commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot,
+      commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open,
+      commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate,
+      commonware_runtime.utils.handle.Handle.await,
+      core.convert.From.from at core.convert.instFromSelf, core.convert.Into.into [method]
+proof code that the statement unfolds: 40 definitions and types
+  Commonware.Proofs.Interface.BufSpec (2), in Commonware.Proofs.Interface.Buf: Holds, HoldsMut
+  Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
+  Commonware.Proofs.Interface.PagedMutants (3), in Commonware.Proofs.Interface.Paged.Real:
+    cutDisk, eColl, zeros7
+  Commonware.Proofs.Interface.PagedReal (1): Commonware.Proofs.Interface.Paged.Real.rebootMem
+  Commonware.Proofs.Interface.PagedSpec (23), in Commonware.Proofs.Interface.Paged:
+    Call, Fresh, Keeps, Ops, ReplayView, ScriptOk, SealedView, ShowsAtMost, Spec,
+    Spec.openThenScript, Spec.readUpToNew, Spec.recoverRun, Spec.recovered, Spec.runScript,
+    Spec.sealAwait, Spec.sealedReadUpToNew, Spec.startAwait, UpTo, View, View.step, awaitPost,
+    okWith, resultPost
+  Commonware.Proofs.Interface.PagedWitness (1): Commonware.Proofs.Interface.Paged.Real.Witnessed
+  Commonware.Proofs.MetadataRealInitCrash (1): Commonware.Proofs.Metadata.Real.bytesAt
+  Commonware.Proofs.PagedRealClauses (4), in Commonware.Proofs.Interface.Paged.Real:
+    exBuf, exName, ps8, realOps
+  Commonware.Proofs.PagedWitnessRuns (4), in Commonware.Proofs.Interface.Paged.Real:
+    exReplay, exSnap, exStarted, exTrim
+cone of the statement:
+  no body: 22 axioms and opaque constants
+    Commonware.Extracted.commonware_codec.Stubs (1): core.error.Error.Dyn
+    Commonware.Extracted.commonware_runtime.Decls (1):
+      commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_page_fault
+    Commonware.Extracted.commonware_runtime.Stubs (1): parking_lot.raw_rwlock.RawRwLock
+    Commonware.Extracted.commonware_utils.Stubs (2):
+      commonware_utils.futures.shared.State, parking_lot.raw_mutex.RawMutex
+    Commonware.Glue.ErrorConv (4), in Commonware.Glue:
+      expectedVersions, foundVersion, ioPayload, payloadText
+    Commonware.Glue.Model (1): Commonware.Glue.readCapacity
+    Commonware.Std.CoreData (1): Commonware.Std.unknown_drop
+    Commonware.Std.CrcFast (1): Commonware.Std.crcOther
+    Commonware.Std.Flatten (1): Commonware.Std.Iter.Fused
+    Commonware.Std.Formatter (3), in Commonware.Std.Fmt:
+      debugFmt, escapesUnicode, writeUninterpreted
+    Commonware.Std.HashTableOps (1): Commonware.Std.HashTable.target
+    Commonware.Std.Opaque (2), in Commonware.Std.Opaque: Ty, pick
+    Commonware.Std.Sets (1): Commonware.Std.ahashOf
+    Init.Data.String.Bootstrap (1): String.Internal.append
+    Init.Prelude (1): Classical.choice
+  uninterpreted values of generated instances, by tag: 2
+    "Blob::read_at_buf is not modelled", "Blob::read_many"
+  written directly: 836 definitions and types
+    Commonware.Core.Sync (33), in Commonware.Sync:
+      Atomic, Atomic.fetch_add, Atomic.fetch_sub, Atomic.get_mut, Atomic.load, Atomic.load_ord,
+      Atomic.new, AtomicOrdering, AtomicOrdering.validLoad, Mutex, Mutex.new, ReadGuard,
+      ReadGuard.drop, RwLock, RwLock.new, RwLock.read, RwLock.unlock_read, RwLock.unlock_write,
+      RwLock.write, WriteGuard, WriteGuard.drop, WriteGuard.set, decode, instCellAtomic,
+      instCellMutex, instDecidableEqAtomicOrdering, lockCell, newCell, readCell, rlockCell,
+      runlockCell, swapCell, unlockCell
+    Commonware.Glue.Destructors (1): Commonware.Glue.instDestructBlob_1
+    Commonware.Glue.ErrorConv (3), in Commonware.Glue: errorOfTag, ofModel, tagOfCode
+    Commonware.Glue.Fresh (1): World.Fresh
+    Commonware.Glue.Instances (5), in Commonware.Glue:
+      instBlobBlob, instStorageStorage, startSyncFut, syncBit, writeAtFut
+    Commonware.Glue.Model (13), in Commonware.Glue:
+      RRes, openFut, openVersionedFut, openedOf, readAtFut, readRes, removeFut, resOf, resizeFut,
+      scanFut, syncFut, syncHandleFut, writeFut
+    Commonware.Glue.ReadMany (4), in Commonware.Glue:
+      rangesOf, readsHandleFut, readsRes, startReadManyAtFut
+    Commonware.Runtime.Blob (16), in Commonware.Runtime:
+      Blob.close, Blob.read_at, Blob.resize, Blob.startSyncTicket, Blob.start_sync, Blob.sync,
+      Blob.write_at, Storage.open, Storage.open_versioned, Storage.remove, Storage.scan, awaitBytes,
+      awaitNames, awaitOpened, awaitReply, awaitUnit
+    Commonware.Runtime.ClosureDefs (4), in Commonware.Runtime:
+      Disk.WellFormed, Disk.namesDistinct, Disk.unfinishedEmpty, Request.logs?
+    Commonware.Runtime.Complete (7), in Commonware.Runtime.Disk:
+      complete, crashStates, drains, interrupt, interruptAll, mark, reboot
+    Commonware.Runtime.CompleteBlob (8), in Commonware.Runtime:
+      Disk.completeClose, Disk.completeRead, Disk.completeResize, Disk.completeSync,
+      Disk.completeWrite, Request.blob?, Request.mutationOn, readView
+    Commonware.Runtime.CompleteStorage (9), in Commonware.Runtime:
+      Disk.claim, Disk.completeOpen, Disk.completeRemove, Disk.completeScan, Disk.failOpen,
+      Disk.ghostFiles, File.fresh, nameError, removeTarget
+    Commonware.Runtime.Crash (6), in Commonware.Runtime:
+      Cut, Cut.none, Cut.ofNat, Mutation.crash, crashLog, resizeReach
+    Commonware.Runtime.CrashRun (1): Commonware.Runtime.SafeAt
+    Commonware.Runtime.Disk (21), in Commonware.Runtime:
+      BlobName, Bytes, Disk, File, File.visible, Lease, Link, Mutation, Mutation.apply, applyLog,
+      applyResize, applyWrite, instDecidableEqBlobName, instDecidableEqBlobName.decEq,
+      instDecidableEqLease, instDecidableEqLink, instDecidableEqLink.decEq, keptEnd, writeEnd,
+      writeMasked, writeMaskedSize
+    Commonware.Runtime.DiskCrash (9), in Commonware.Runtime:
+      Disk.claimed, Disk.crash, Disk.hasPartition, Disk.lookup, Disk.names, File.bare, File.crash,
+      File.resolve, File.tombstone
+    Commonware.Runtime.ErrorProjection (3), in Commonware.Runtime:
+      Error.ofRust, RustError, RustError.code
+    Commonware.Runtime.FileOps (22), in Commonware.Runtime:
+      Disk.addFile, Disk.addPart, Disk.dropPart, Disk.find, Disk.handle?, Disk.logMuts,
+      Disk.mapFiles, Disk.setFile, File.ghost, File.remove, File.reopen, File.settle, bufMax,
+      choiceCuts, dataOffset, failedWrite, fileMax, namesFit, permute, tornWrites, u64Max,
+      validPartition
+    Commonware.Runtime.Healthy (8):
+      Commonware.Prog.StepsOk, Commonware.Prog.misses, Commonware.wph, M.Healthy, World.BgOk,
+      World.ExecOk, World.TicketOk, World.missOf
+    Commonware.Runtime.ReadMany (12), in Commonware.Runtime:
+      Blob.issueReads, Blob.startReadTickets, Blob.startReads, Blob.start_read_many, awaitReads,
+      batchFits, finishReads, pickStart, readsFut, readsRest, startAt, unstart
+    Commonware.Runtime.Request (12), in Commonware.Runtime:
+      Blob, Error, Reply, Reply.error?, Reply.isOk, Request, Request.instant, Res, Storage,
+      instDecidableEqError, instDecidableEqError.decEq, instInhabitedStorage
+    Commonware.Runtime.Storage (4), in Commonware.Runtime: CrashSafe, crashStates, inflight, reboot
+    Commonware.Runtime.StorageCrashLaws (1): Commonware.Runtime.Disk.linksAgree
+    Commonware.Runtime.TapeLocal (1): World.withTape
+    Commonware.Runtime.Visited (2), in M: Always, Visits
+    Commonware.Runtime.VisitedWp (1): Commonware.wpv
+    Commonware.Runtime.WorldCrashLaws (1): Commonware.Runtime.Tame
+    Commonware.Runtime.WorldRunLaws (1): Commonware.Prog.Visits
+    Commonware.Std.Adapters (55):
+      Commonware.Std.ArrayIter, Commonware.Std.IntoItems, Commonware.Std.Iter.allStep,
+      Commonware.Std.Iter.filterCheck, Commonware.Std.Iter.filterStep,
+      Commonware.Std.Iter.forEachStep, Commonware.Std.TypeEq, Commonware.Std.chunksExactOf,
+      Commonware.Std.chunksOf, Commonware.Std.instIntoItemsOfTypeEqItemOfDestruct,
+      Commonware.Std.instIteratorArrayIter, Commonware.Std.instTypeEq,
+      core.iter.adapters.chain.Chain, core.iter.adapters.enumerate.Enumerate,
+      core.iter.adapters.enumerate.instDestructEnumerate,
+      core.iter.adapters.enumerate.instIteratorEnumerate, core.iter.adapters.filter.Filter,
+      core.iter.adapters.map.Map, core.iter.sources.once.Once, core.iter.sources.once.once,
+      core.iter.traits.collect.Extend, core.iter.traits.collect.Extend.extend,
+      core.iter.traits.iterator.Iterator.Item__Array_U8_, core.iter.traits.iterator.Iterator.all,
+      core.iter.traits.iterator.Iterator.chain, core.iter.traits.iterator.Iterator.enumerate,
+      core.iter.traits.iterator.Iterator.filter, core.iter.traits.iterator.Iterator.map,
+      core.slice.Slice.chunks, core.slice.Slice.chunks_exact, core.slice.Slice.iter,
+      core.slice.iter.Chunks, core.slice.iter.ChunksExact, core.slice.iter.Iter, instCloneMap,
+      instCloneOnce, instDestructArrayIter, instDestructChunksExact, instDestructFilter,
+      instDestructMap, instItemDropFilter, instItemDropMapForallMOfDestruct,
+      instItemDropRangeOfDestruct, instItem__Array_U8_OfTypeEqItemArrayU8,
+      instIteratorChainOfTypeEqItemOfDestruct, instIteratorChunks, instIteratorChunksExact,
+      instIteratorFilter, instIteratorMapForallMOfTypeEqItem, instIteratorOfItem__Array_U8_,
+      instIteratorOnce, instIteratorRangeOfOrdOfStep, instIteratorSliceIter, instRefArrayIter,
+      instStepUsize
+    Commonware.Std.Alloc (3), in alloc: alloc.Global, boxed.Box_Global.new, string.String
+    Commonware.Std.Arc (9), in Commonware.Std:
+      Arc, Arc.Weak, Arc.clone, Arc.drop, Arc.instClone, Arc.new, instCellArc, instCellWeak,
+      instDestructArc
+    Commonware.Std.BufferIO (4), in Commonware.Buf: chunksOf, ioBytes, readCap, readOut
+    Commonware.Std.Bytes (25):
+      Commonware.Std.beBytes, Commonware.Std.beValue, Commonware.Std.bufChunksVectored,
+      Commonware.Std.bufCopy, Commonware.Std.bufCopyToBytes, Commonware.Std.bufFill,
+      Commonware.Std.bufGet, Commonware.Std.bufTryCopy, Commonware.Std.bufTryGet,
+      Commonware.Std.mutSlicePut, Commonware.Std.mutSlicePutSlice, bytes.TryGetError,
+      bytes.buf.buf_impl.Buf, bytes.buf.buf_impl.Buf.get_u16, bytes.buf.buf_impl.Buf.get_u32,
+      bytes.buf.buf_impl.Buf.try_get_u16, bytes.buf.buf_impl.Buf.try_get_u32,
+      bytes.buf.buf_mut.BufMut, bytes.buf.buf_mut.BufMut.put_u16, bytes.buf.buf_mut.BufMut.put_u32,
+      bytes.bytes.Bytes, core.io.io_slice.IoSlice, core.io.io_slice.IoSlice.new, instBufArrayU8,
+      instBufMutMutSliceU8
+    Commonware.Std.BytesAdapters (6):
+      Commonware.Std.takeChunksVectored, Commonware.Std.takeChunksVectored.go,
+      bytes.buf.buf_impl.Buf.take, bytes.buf.buf_impl.instBufRefMut, bytes.buf.take.Take,
+      bytes.buf.take.Take.instBuf
+    Commonware.Std.BytesMutRaw (9), in Commonware.RawBytes:
+      Bytes.tryIntoMut, BytesMut, BytesMut.extendFromSlice, BytesMut.freeze, BytesMut.put'lend,
+      BytesMut.reserve, BytesMut.reserved, BytesMut.withCapacity, maxVecPos
+    Commonware.Std.BytesRaw (18), in Commonware.RawBytes:
+      Bytes.asPtr, Bytes.asRef, Bytes.clone, Bytes.copyFromSlice, Bytes.drop, Bytes.emptyAt,
+      Bytes.fromOwner, Bytes.fromStatic, Bytes.length, Bytes.slice, Kind.count?, Kind.ofSum,
+      Kind.toSum, OwnerDrops, callerOwners, instCellBytes, instCellKind,
+      instDestructBytesOfOwnerDrops
+    Commonware.Std.BytesRep (4), in Commonware.RawBytes: Bytes, Bytes.fromVecCap, Bytes.new, Kind
+    Commonware.Std.Collections (6), in alloc.vec:
+      Vec.is_empty, Vec.len, Vec.pop, Vec.push, Vec_Global.new, instDefaultVec
+    Commonware.Std.CoreArray (2): Commonware.Std.ArrayFromFn.callsFrom, core.array.from_fn'lend
+    Commonware.Std.CoreData (45):
+      Commonware.Std.dropAll, Commonware.Std.dropSlice, core.cmp.Ordering, core.io.error.Error,
+      core.marker.Destruct, core.marker.Destruct.none, core.mem.drop_glue, core.mem.drop_glue_if,
+      core.num.error.IntErrorKind, core.num.error.TryFromIntError, core.num.nonzero.NonZero,
+      core.num.nonzero.NonZero.get, core.num.nonzero.NonZero_Usize.MIN,
+      core.ops.control_flow.ControlFlow, core.ops.range.Range, core.ops.range.RangeFrom,
+      core.ops.range.RangeFull, core.ops.range.RangeInclusive, core.ops.range.RangeTo,
+      core.option.Option.as_ref, core.option.Option.expect, core.option.Option.is_none,
+      core.option.Option.is_none_or, core.option.Option.is_some, core.option.Option.is_some_and,
+      core.option.Option.map, core.option.Option.map_or, core.option.Option.ok_or,
+      core.result.Result.map_err, instCellNonZero, instDestructArray, instDestructBool,
+      instDestructOption, instDestructProd, instDestructRange, instDestructRangeFrom,
+      instDestructRangeTo, instDestructResult, instDestructTryFromIntError, instDestructU16,
+      instDestructU32, instDestructU64, instDestructU8, instDestructUnit, instDestructUsize
+    Commonware.Std.CoreInst (20):
+      Commonware.Std.eqOf, Commonware.Std.ordOf, core.cmp.min, instCloneNonZero, instCloneOption,
+      instDefaultProd, instDefaultU64, instDefaultU8, instFromU64Bool, instFromU64U16,
+      instFromU64U32, instFromUsizeU16, instOrdU64, instOrdUsize_1, instPartialEqOption,
+      instPartialEqProd, instPartialEqU16, instPartialEqU32, instPartialEqU64, instPartialEqUsize
+    Commonware.Std.CoreNum (29), in core:
+      num.U64.checked_add, num.U64.checked_mul, num.U64.checked_sub, num.U64.div_ceil,
+      num.U64.is_multiple_of, num.U64.saturating_mul, num.U64.saturating_sub, num.U64.wrapping_add,
+      num.U64.wrapping_mul, num.Usize.checked_add, num.Usize.checked_next_multiple_of,
+      num.Usize.div_ceil, num.Usize.is_multiple_of, num.Usize.next_multiple_of,
+      num.Usize.next_power_of_two, num.Usize.saturating_add, num.Usize.saturating_mul,
+      num.Usize.saturating_sub, slice.MutSlice, slice.MutSlice.new, slice.MutSlice.view,
+      slice.Slice.copy_from_slice, slice.Slice.is_empty, slice.Slice.len, slice.Slice.reverse,
+      slice.Slice.split_at, slice.index_usize, slice.raw_len, slice.set_usize
+    Commonware.Std.CoreOps (21):
+      Commonware.Std.trailingZeros64, core.bool.Bool.then_some, core.num.Usize.checked_mul,
+      core.num.Usize.checked_sub, core.num.Usize.trailing_zeros, core.num.Usize.wrapping_add,
+      core.num.Usize.wrapping_sub, core.ops.range.Bound, core.ops.range.RangeBounds,
+      core.option.Option.and_then, core.option.Option.get_or_insert, core.option.Option.map_or_else,
+      core.option.Option.take, core.option.Option.unwrap_or, core.option.Option.unwrap_or_default,
+      core.option.Option.unwrap_or_else, core.result.Result.ok, core.result.Result.unwrap_or,
+      core.result.Result.unwrap_or_else, instTryFromU16Usize, instTryFromU32Usize
+    Commonware.Std.CoreTraits (30):
+      core.array.try_from_vec, core.clone.Clone, core.clone.Clone.ofRef, core.cmp.Ord,
+      core.cmp.PartialEq, core.convert.AsMut, core.convert.AsRef, core.convert.From,
+      core.convert.Into, core.convert.TryFrom, core.convert.instFromSelf, core.default.Default,
+      core.mem.replace, core.mem.take, core.ops.bit.BitOr, core.ops.deref.Deref, core.ops.drop.Drop,
+      core.ops.index.Index, core.ops.try_trait.FromResidual, core.ops.try_trait.Try,
+      core.slice.instIndexRange, core.slice.instIndexRangeFrom, core.slice.instIndexRangeFull,
+      core.slice.instIndexRangeTo, instFromResidualOptionEmpty, instFromResidualResultEmptyOfFrom,
+      instIntoOfFrom, instTryFromUsizeU64, instTryOption, instTryResult
+    Commonware.Std.Count (2), in Commonware.Std.Count: release, retain
+    Commonware.Std.CrcFast (1): crc_fast.checksum
+    Commonware.Std.Deque (23):
+      Commonware.Std.dequeAt, alloc.collections.vec_deque.VecDeque,
+      alloc.collections.vec_deque.VecDeque.back, alloc.collections.vec_deque.VecDeque.clear,
+      alloc.collections.vec_deque.VecDeque.front, alloc.collections.vec_deque.VecDeque.front_mut,
+      alloc.collections.vec_deque.VecDeque.is_empty, alloc.collections.vec_deque.VecDeque.iter,
+      alloc.collections.vec_deque.VecDeque.len, alloc.collections.vec_deque.VecDeque.pop_front,
+      alloc.collections.vec_deque.VecDeque.pop_front_if,
+      alloc.collections.vec_deque.VecDeque.push_back,
+      alloc.collections.vec_deque.VecDeque_Global.new,
+      alloc.collections.vec_deque.VecDeque_Global.with_capacity,
+      alloc.collections.vec_deque.into_iter.IntoIter, alloc.collections.vec_deque.iter.Iter,
+      instDestructVecDeque, instDestructVecDequeIntoIter, instExtendVecDeque,
+      instIndexVecDequeUsize, instIteratorVecDequeIntoIter, instIteratorVecDequeIter,
+      instRefVecDequeIter
+    Commonware.Std.ExactSize (2):
+      Commonware.Std.Iter.lenOfHint, core.iter.traits.exact_size.ExactSizeIterator
+    Commonware.Std.Flatten (9):
+      Commonware.Std.Iter.checkedAdd, Commonware.Std.Iter.flatHint, Commonware.Std.Iter.flatStep,
+      Commonware.Std.Iter.fuseNext, Commonware.Std.Iter.saturatingAdd,
+      core.iter.adapters.flatten.FlatMap, core.iter.adapters.flatten.FlatMap.instDestruct,
+      core.iter.adapters.flatten.instIteratorFlatMap, core.iter.traits.iterator.Iterator.flat_map
+    Commonware.Std.FnState (12):
+      Commonware.Std.Callable, Commonware.Std.Callable.plain, Commonware.Std.FnSt,
+      Commonware.Std.FnSt.dropNow, Commonware.Std.FnSt.mkPlain1, Commonware.Std.FnSt.ofFn1,
+      Commonware.Std.FnSt.run, Commonware.Std.FnSt.run', core.option.Option.map'lend,
+      instDestructCallable, instDestructFnSt, instLendsFnSt
+    Commonware.Std.Format (10), in Commonware.Std.Fmt:
+      Display, Step, decimal, instDisplayU64, instDisplayU8, instDisplayUsize, steps, stepsGo, utf8,
+      utf8Go
+    Commonware.Std.Formatter (68):
+      Commonware.Std.Fmt.DebugStruct, Commonware.Std.Fmt.DebugTuple, Commonware.Std.Fmt.callFmt,
+      Commonware.Std.Fmt.debugStr, Commonware.Std.Fmt.debugStrGo, Commonware.Std.Fmt.escapeDebug,
+      Commonware.Std.Fmt.fmtWrite, Commonware.Std.Fmt.hasSpace, Commonware.Std.Fmt.hexLower,
+      Commonware.Std.Fmt.hookTree, Commonware.Std.Fmt.inHook, Commonware.Std.Fmt.kindName,
+      Commonware.Std.Fmt.lines, Commonware.Std.Fmt.linesGo, Commonware.Std.Fmt.literalGo,
+      Commonware.Std.Fmt.padIntegral, Commonware.Std.Fmt.padPieces, Commonware.Std.Fmt.padWrite,
+      Commonware.Std.Fmt.padded, Commonware.Std.Fmt.prettyField, Commonware.Std.Fmt.runSteps,
+      Commonware.Std.Fmt.spaces, Commonware.Std.Fmt.spacesGo, Commonware.Std.Fmt.structField,
+      Commonware.Std.Fmt.structFields, Commonware.Std.Fmt.structFinish,
+      Commonware.Std.Fmt.structNew, Commonware.Std.Fmt.thenOk, Commonware.Std.Fmt.tupleField,
+      Commonware.Std.Fmt.tupleFinish, Commonware.Std.Fmt.tupleNew, Commonware.Std.Fmt.unpad,
+      Commonware.Std.Fmt.unwrapFailed, Commonware.Std.Fmt.writeFmt, core.fmt.Arguments,
+      core.fmt.Arguments.from_str, core.fmt.Arguments.new, core.fmt.Debug, core.fmt.Debug.Dyn,
+      core.fmt.Debug.Dyn.ofRef, core.fmt.Display, core.fmt.Error, core.fmt.Formatter,
+      core.fmt.Formatter.debug_struct_field1_finish, core.fmt.Formatter.debug_struct_field2_finish,
+      core.fmt.Formatter.debug_struct_fields_finish, core.fmt.Formatter.ofString,
+      core.fmt.Formatter.ofWriter, core.fmt.Formatter.withDefaults, core.fmt.Formatter.write_char,
+      core.fmt.Formatter.write_str, core.fmt.Write, core.fmt.instDebugDyn,
+      core.fmt.instDebugIntErrorKind, core.fmt.instDebugOption, core.fmt.instDebugStr,
+      core.fmt.instDebugTryFromIntError, core.fmt.instDebugU64, core.fmt.instDebugU8,
+      core.fmt.instDebugUsize, core.fmt.instDisplayString, core.fmt.instDisplayU64,
+      core.fmt.instDisplayU8, core.fmt.instDisplayUsize, core.fmt.instWriteString,
+      core.fmt.rt.Argument, core.fmt.rt.Argument.new_display, core.result.Result.expect
+    Commonware.Std.Futures (7):
+      Commonware.Std.Awaitable, Commonware.Std.instAwaitableFuture,
+      futures_util.future.future.FutureExt.boxed, futures_util.future.future.FutureExt.shared,
+      futures_util.future.future.shared.Shared, futures_util.future.future.shared.Shared.await,
+      instCloneShared
+    Commonware.Std.Handle (7):
+      commonware_runtime.utils.handle.Handle, commonware_runtime.utils.handle.Handle.await,
+      commonware_runtime.utils.handle.Handle.coopYield,
+      commonware_runtime.utils.handle.Handle.from_future,
+      commonware_runtime.utils.handle.Handle.ready, commonware_runtime.utils.handle.Handle.readyFut,
+      instAwaitableHandle
+    Commonware.Std.HandleDrop (2): commonware_runtime.utils.handle.Handle.drop, instDestructHandle
+    Commonware.Std.HashTable (15):
+      Commonware.Std.HashTable.Bucket, Commonware.Std.HashTable.Bucket.values,
+      Commonware.Std.HashTable.instCellBucket, core.fmt.instDebugAbsentEntry,
+      hashbrown.alloc.inner.Global, hashbrown.table.AbsentEntry, hashbrown.table.HashTable,
+      hashbrown.table.OccupiedEntry, hashbrown.table.VacantEntry, instCellHashTable,
+      instDestructAbsentEntry, instDestructHashTable, instLendsAbsentEntry, instLendsOccupiedEntry,
+      instLendsVacantEntry
+    Commonware.Std.HashTableOps (42):
+      Commonware.Std.HashTable.Bucket.ctrl, Commonware.Std.HashTable.Group,
+      Commonware.Std.HashTable.Group.matchTag, Commonware.Std.HashTable.Group.width,
+      Commonware.Std.HashTable.Work, Commonware.Std.HashTable.Work.buckets,
+      Commonware.Std.HashTable.Work.pending, Commonware.Std.HashTable.bucketsFor,
+      Commonware.Std.HashTable.bytes8, Commonware.Std.HashTable.capacityOf,
+      Commonware.Std.HashTable.ctrlAt, Commonware.Std.HashTable.eqFirst,
+      Commonware.Std.HashTable.findIndex, Commonware.Std.HashTable.genericMatch,
+      Commonware.Std.HashTable.groupAt, Commonware.Std.HashTable.insertSlot,
+      Commonware.Std.HashTable.insertSlotGo, Commonware.Std.HashTable.insertWith,
+      Commonware.Std.HashTable.layoutFits, Commonware.Std.HashTable.layoutFitsAt,
+      Commonware.Std.HashTable.leadingZeros, Commonware.Std.HashTable.lookup,
+      Commonware.Std.HashTable.matchEmpty, Commonware.Std.HashTable.matchSpecial,
+      Commonware.Std.HashTable.minCapFor, Commonware.Std.HashTable.newTable,
+      Commonware.Std.HashTable.nextProbe, Commonware.Std.HashTable.placeGo,
+      Commonware.Std.HashTable.rehashGo, Commonware.Std.HashTable.removeWith,
+      Commonware.Std.HashTable.reserveOne, Commonware.Std.HashTable.resizeGo,
+      Commonware.Std.HashTable.shaped, Commonware.Std.HashTable.tagOf,
+      Commonware.Std.HashTable.trailingZeros, Commonware.Std.HashTable.withCapacity,
+      Commonware.Std.HashTable.wordLE, hashbrown.table.HashTable.find,
+      hashbrown.table.HashTable.find_entry, hashbrown.table.HashTable.insert_unique,
+      hashbrown.table.HashTable_Global.with_capacity, hashbrown.table.OccupiedEntry.remove
+    Commonware.Std.Iter (24):
+      Commonware.Std.ItemDrop, Commonware.Std.Iter.exactHint, Commonware.Std.Iter.foldStep,
+      Commonware.Std.Iter.unwindingAt, Commonware.Std.Iter.usz, Commonware.Std.instItemDropOwned,
+      core.iter.adapters.take.Take, core.iter.instIntoIteratorIter, core.iter.range.Step,
+      core.iter.traits.collect.IntoIterator, core.iter.traits.collect.IntoIterator.Ref,
+      core.iter.traits.collect.IntoIterator.ofRef, core.iter.traits.iterator.Iterator,
+      core.iter.traits.iterator.Iterator.fold, core.iter.traits.iterator.Iterator.take,
+      core.ops.range.RangeInclusive.new, core.option.IntoIter, core.option.Option_RefT.copied,
+      instDestructTake, instIntoIteratorOption, instIteratorOptionIntoIter,
+      instIteratorRangeInclusiveOfOrdOfStep, instIteratorTake, instStepU64
+    Commonware.Std.IterMore (10):
+      Commonware.Std.Iter.nthBy, Commonware.Std.Iter.skipOne, Commonware.Std.Iter.stepCount,
+      Commonware.Std.Iter.sumStep, Commonware.Std.SumFold, Commonware.Std.instSumFoldUsize,
+      core.iter.adapters.step_by.StepBy, core.iter.traits.iterator.Iterator.step_by,
+      core.iter.traits.iterator.Iterator.sum, instIteratorStepBy
+    Commonware.Std.IterMut (15):
+      Commonware.Std.LendsItem, alloc.collections.vec_deque.VecDeque.iter_mut,
+      alloc.collections.vec_deque.iter_mut.IterMut,
+      alloc.collections.vec_deque.iter_mut.IterMut.put,
+      alloc.collections.vec_deque.iter_mut.IterMut.step, core.slice.Slice.iter_mut,
+      core.slice.iter.IterMut, core.slice.iter.IterMut.put, core.slice.iter.IterMut.step,
+      instIteratorIterMut, instIteratorIterMut_1, instLendsItemIterMut, instLendsItemIterMut_1,
+      instLendsIterMutArray, instLendsIterMutVecDequeGlobal
+    Commonware.Std.IterPinned (10):
+      core.iter.traits.collect.IntoIterator.Pinned, core.iter.traits.iterator.Iterator.Pinned,
+      instDestructIntoIterPinned, instIntoIteratorOfPinned, instIntoIteratorPinnedArray,
+      instIntoIteratorPinnedIter, instIntoIteratorPinnedVecDeque, instIteratorIntoIterPinned,
+      instIteratorOfPinned, instPinnedItem
+    Commonware.Std.Lends (2), in Commonware.Std: Lends, instLendsResult
+    Commonware.Std.Panicking (9):
+      Commonware.Std.Fmt.assertFailedInner, Commonware.Std.Fmt.assertOp,
+      Commonware.Std.Fmt.panicSteps, Commonware.Std.Fmt.panicWith, bytes.instDisplayTryGetError,
+      core.fmt.instDisplayArguments, core.panicking.AssertKind, core.panicking.assert_failed,
+      core.panicking.panic_fmt
+    Commonware.Std.RangeBounds (3), in core.ops.range:
+      instRangeBoundsRange, instRangeBoundsRangeFrom, instRangeBoundsRangeTo
+    Commonware.Std.RawDrops (2): core.fmt.instDebugLayoutError, instDestructLayoutError
+    Commonware.Std.RuntimeItems (3), in Commonware.Std: crc32, crc32cImpl, crc32cTable
+    Commonware.Std.Sets (11):
+      ahash.hash_map.AHashMap, ahash.hash_map.AHashMap.default,
+      ahash.hash_map.AHashMap_RandomState.new, ahash.random_state.RandomState,
+      ahash.random_state.RandomState.hash_one, instCellAHashMap, instCellAhashRandomState,
+      instCellHashMap, instDefaultAHashMapRandomState, instDefaultAhashRandomState,
+      std.collections.hash.map.HashMap
+    Commonware.Std.SliceIndex (5):
+      Commonware.Std.Slice.atMut, core.slice.Slice.get, core.slice.Slice.get_mut,
+      core.slice.index.SliceIndex, instSliceIndexUsize
+    Commonware.Std.Sync (26):
+      Commonware.Std.AtomicOps.fetch_add, Commonware.Std.AtomicOps.fetch_sub,
+      Commonware.Std.AtomicOps.load, Commonware.Std.AtomicOps.new, core.sync.atomic.Atomic,
+      core.sync.atomic.Atomic_Usize.fetch_add, core.sync.atomic.Atomic_Usize.fetch_sub,
+      core.sync.atomic.Atomic_Usize.load, core.sync.atomic.Atomic_Usize.new,
+      core.sync.atomic.Ordering, core.sync.atomic.Ordering.toSync, instDefaultMutexOfCell,
+      instDerefMutRwLockWriteGuard, instDerefRwLockReadGuard, instDerefRwLockWriteGuard,
+      instDestructReadGuard, instDestructWriteGuard, lock_api.mutex.Mutex,
+      lock_api.mutex.Mutex.default, lock_api.mutex.Mutex.new, lock_api.rwlock.RwLock,
+      lock_api.rwlock.RwLock.new, lock_api.rwlock.RwLock.read, lock_api.rwlock.RwLock.write,
+      lock_api.rwlock.RwLockReadGuard, lock_api.rwlock.RwLockWriteGuard
+    Commonware.Std.VecClone (3):
+      Commonware.Std.VecFromElem.cloneN, alloc.vec.from_elem_global, core.ops.range.instCloneRange
+    Commonware.Std.WriteBack (18):
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
+      alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
+      alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
+      core.ops.index.IndexMut, core.slice.instIndexMutRangeFrom, core.slice.instIndexMutRangeFull,
+      core.slice.instIndexMutRangeTo, instDerefMutVec, instDerefVec
+  rest of Commonware.Core: 334 definitions and types
+    Commonware.Core.BuiltinImpls 1, Commonware.Core.Cells 22, Commonware.Core.Conc 6,
+    Commonware.Core.Drops 2, Commonware.Core.Exec 8, Commonware.Core.Fix 4, Commonware.Core.Int 21,
+    Commonware.Core.Loop 2, Commonware.Core.Monad 19, Commonware.Core.Ops 47,
+    Commonware.Core.PollCell 2, Commonware.Core.Prog 17, Commonware.Core.RawMem 33,
+    Commonware.Core.RawPtr 25, Commonware.Core.RawUninit 13, Commonware.Core.Result 1,
+    Commonware.Core.Run 4, Commonware.Core.Scalars 25, Commonware.Core.Unwind 3,
+    Commonware.Core.Val 14, Commonware.Core.Weak 37, Commonware.Core.WeakSync 9,
+    Commonware.Core.WeakWorld 7, Commonware.Core.World 9, Commonware.Core.Wp 3
+  generated: functions 462, instances 84, types 73
+
+PROOF ONLY
+  no body: 3 axioms and opaque constants
+    Init.Core (2): Lean.opaqueId, propext
+    Init.Prelude (1): Quot.sound
+  written directly: 113 definitions and types
+    Commonware.Core.Sync (5):
+      Commonware.Sync.Atomic.wrapAdd, Commonware.Sync.Atomic.wrapSub,
+      Commonware.Sync.instDecidableEqAtomic, Commonware.Sync.instDecidableEqAtomic.decEq,
+      World.Holds
+    Commonware.Glue.Closure (1): Commonware.Glue.CompletionWithin
+    Commonware.Glue.Fresh (3), in Commonware.Glue: Exec.Keeps, Stable, keeps
+    Commonware.Glue.OpLaws (1): Commonware.Glue.openResult
+    Commonware.Glue.Perform (5), in World: after, closed, completion, cutAt, fateOf
+    Commonware.Glue.Reach (1): Commonware.Glue.DiskStable
+    Commonware.Glue.ReadMany (3), in Commonware.Glue: oneReply, readHandle, readsHandle
+    Commonware.Glue.ReadManyLaws (4), in Commonware.Glue: NoCell, ReadBufs, ReadsOut, readOne
+    Commonware.Glue.SyncHandle (2), in Commonware.Glue: Handle, syncHandle
+    Commonware.Runtime.ClosureDefs (4), in Commonware.Runtime:
+      Disk.StaysWithin, Disk.openIndex, Disk.settledDistinct, crashWithin
+    Commonware.Runtime.ClosureLaws (1): Commonware.Runtime.Request.closes
+    Commonware.Runtime.ClosureRemoveLaws (2), in Commonware.Runtime:
+      Disk.setVersion, File.setVersion
+    Commonware.Runtime.ClosureSim (12), in Commonware.Runtime:
+      Disk.Calm, Disk.CalmRun, Disk.crashFile, Disk.crashName, Disk.holder, DiskSim, FileLive,
+      FileSim, NameSim, Request.interruptMuts, simBare, simPick
+    Commonware.Runtime.Crash (3), in Commonware.Runtime: Cut.all, Mutation.pinned, crashContents
+    Commonware.Runtime.CrashContentLaws (1): Commonware.Runtime.ReachClosed
+    Commonware.Runtime.CrashStateLaws (1): Commonware.Runtime.Request.leavesNothing
+    Commonware.Runtime.DeathPoints (5), in Commonware:
+      Disk.Closes, IdleAfter, Prog.Reaches, setAt, zeroFrom
+    Commonware.Runtime.Disk (4), in Commonware.Runtime:
+      Disk.empty, instInhabitedFile, instInhabitedLease, instInhabitedLink
+    Commonware.Runtime.DiskCrash (1): Commonware.Runtime.Disk.crashed
+    Commonware.Runtime.FrameSteps (7), in Commonware.Runtime:
+      Disk.Evolves, Disk.FileStep, Disk.NewFile, Disk.Pointwise, File.DataStep, Request.target,
+      Request.touches
+    Commonware.Runtime.Healthy (3): Commonware.Post.bindH, Commonware.Post.both, World.Zeros
+    Commonware.Runtime.NamesLaws (7), in Commonware.Runtime:
+      Evolves, File.linkOk, File.unfinishedOk, Fresh, Pointwise, Step, reqTarget
+    Commonware.Runtime.NoIssue (4):
+      Commonware.Cleanup.NoIssue, Commonware.Mark.NoIssue, Commonware.Prog.NoIssue, M.NoIssue
+    Commonware.Runtime.ReadTicketLaws (4), in Commonware.Runtime:
+      ReadError, ReadResult, ReadState, ReadTicket
+    Commonware.Runtime.Request (3), in Commonware.Runtime:
+      instDecidableEqRequest, instDecidableEqRequest.decEq, instInhabitedError
+    Commonware.Runtime.SteadyLaws (4), in Commonware:
+      Eff.Spares, Runtime.Request.Spares, Runtime.Steady, Runtime.Kept
+    Commonware.Runtime.VisitedWp (1): Commonware.Post.bindV
+    Commonware.Runtime.WorldCrashLaws (3), in Commonware.Runtime: Issuable, beforeIssue, Within
+    Commonware.Std.ArcLaws (1): Commonware.Std.Arc.Alive
+    Commonware.Std.BufferLawsAlways (2), in Commonware.Buf: CellBlind, StaysStable
+    Commonware.Std.BufferLawsBytes (1): Commonware.Buf.bytesIn
+    Commonware.Std.BytesRep (4), in Commonware.RawBytes:
+      instDecidableEqBytes, instDecidableEqBytes.decEq, instDecidableEqKind,
+      instDecidableEqKind.decEq
+    Commonware.Std.CoreData (1): Commonware.Std.QuietDrop
+    Commonware.Std.Count (2), in Commonware.Std.Count: down, up
+    Commonware.Std.DropSliceLaws (1): Commonware.Std.DropsEach
+    Commonware.Std.FnState (1): Commonware.Std.FnSt.call
+    Commonware.Std.HashTableOps (1): Commonware.Std.HashTable.instInhabitedGroup
+    Commonware.Std.IterLaws (1): Commonware.Std.IterLaws.rangeStep
+    Commonware.Std.UninitView (2), in Commonware.Raw.UninitSlice: endBorrow, lentAlloc
+    Commonware.Std.WriteBack (1): instMemSizeU8
+  rest of Commonware.Core: 141 definitions and types
+    Commonware.Core.CellLaws 2, Commonware.Core.Cells 1, Commonware.Core.Conc 2,
+    Commonware.Core.ConcLaws 1, Commonware.Core.Exec 1, Commonware.Core.Footprint 6,
+    Commonware.Core.Prog 4, Commonware.Core.RawConc 1, Commonware.Core.RawConcRep 27,
+    Commonware.Core.RawPtr 2, Commonware.Core.RawRep 68, Commonware.Core.Result 2,
+    Commonware.Core.TicketLaws 3, Commonware.Core.TicketsOk 1, Commonware.Core.Until 2,
+    Commonware.Core.UnwindLaws 1, Commonware.Core.Val 4, Commonware.Core.WeakCounter 2,
+    Commonware.Core.WeakRobust 4, Commonware.Core.World 4, Commonware.Core.Wp 2,
+    Commonware.Core.WpLoop 1
+  generated: functions 0, instances 0, types 0
+
+PENDING IN THE CONE, BUNDLE NOT TAKEN: 16
+  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most,
+  commonware_runtime.utils.buffer.paged.writer.Writer.size,
+  commonware_runtime.utils.buffer.paged.writer.Writer.sync,
+  commonware_runtime.utils.buffer.paged.writer.Writer.sync.closure_0,
+  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open,
+  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open.closure_0,
+  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate,
+  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate.closure_0,
+  core.bool.Bool.then_some,
+  core.clone.Clone.clone at commonware_runtime.«commonware_runtime::utils::buffer::paged::cache::{impl#13}»,
+  core.iter.traits.collect.IntoIterator.into_iter at core.iter.instIntoIteratorIter,
+  core.iter.traits.iterator.Iterator.next at instIteratorRangeInclusiveOfOrdOfStep,
+  core.marker.Destruct.drop_glue at Commonware.Std.instDestructArc,
+  core.ops.range.RangeInclusive.new, core.option.Option.unwrap_or, core.option.Option_RefT.copied
+
+WEAK ATOMIC ORDERINGS IN THE CONE: 11
+  commonware_runtime::iobuf::owner::Owner::clone_shared: Atomic_Usize.fetch_add Relaxed; one SeqCst step on a cell
+  commonware_runtime::iobuf::owner::Owner::drop_shared_race_final: Ordering.toSync Acquire; one SeqCst step on a cell
+  commonware_runtime::iobuf::owner::Owner::drop_unless_unique: Atomic_Usize.load Acquire, Atomic_Usize.fetch_sub Release; one SeqCst step on a cell
+  commonware_runtime::iobuf::owner::Owner::release_record: Atomic_Usize.load Relaxed; one SeqCst step on a cell
+  commonware_runtime::iobuf::owner::OwnerCell::load: Ordering.toSync Acquire; one SeqCst step on a cell
+  commonware_runtime::iobuf::owner::OwnerCell::promote: Ordering.toSync Release, Ordering.toSync Acquire; one SeqCst step on a cell
+  commonware_runtime::utils::buffer::paged::cache::CacheRef::next_id: Weak.fetch_add rlx; on the weak memory, covered by Commonware.Proofs.PagedOpen.from_next_id, Commonware.Proofs.PagedOpen.next_id_spec, _private.Commonware.Proofs.FixedJournalR3PubRecoverCheck.0.Commonware.Proofs.FixedJournal.R3Pub.NoCounter.next_id_ub
+  commonware_utils::cache::SlotState::earned_promotion: Weak.load rlx; on the weak memory, covered by no theorem
+  commonware_utils::cache::SlotState::record_hit: Weak.load rlx, Weak.store rlx; on the weak memory, covered by no theorem
+  commonware_utils::cache::SlotState::reset: Weak.store rlx; on the weak memory, covered by no theorem
+  commonware_utils::cache::SlotState::take_reference: Weak.load rlx, Weak.store rlx; on the weak memory, covered by no theorem
+
+AXIOMS: propext, Classical.choice, Quot.sound
+DIFFERENTIAL (differential/COVERAGE.md; an arm is a branch of the function's own body)
+generated functions of the statement: 458, ran on every arm: 222 (32 of them branch)
+ran on some arms only: 104 (arms that ran/arms)
+  commonware_codec.codec.EncodeFixed.encode_fixed 2/4
+  commonware_codec.codec.Read.read_array.default 4/6
+  commonware_codec.codec.Read.read_vec.default 6/8
+  commonware_codec.codec.Write.write_slice.default 3/4
+  commonware_codec.error.Error.Debug.fmt 14/25
+  commonware_runtime.iobuf.buf.Bytes.From_commonware_runtime_iobuf_buf_IoBuf.from 7/16
+  commonware_runtime.iobuf.buf.IoBuf.Buf.advance 1/2
+  commonware_runtime.iobuf.buf.IoBuf.Buf.copy_to_bytes 7/18
+  commonware_runtime.iobuf.buf.IoBuf.retain 3/4
+  commonware_runtime.iobuf.buf.IoBuf.slice 1/2
+  commonware_runtime.iobuf.buf.IoBuf.split_to 5/6
+  commonware_runtime.iobuf.buf.IoBufMut.BufMut.advance_mut 1/2
+  commonware_runtime.iobuf.buf.IoBufMut.BufMut.put_bytes 1/2
+  commonware_runtime.iobuf.buf.IoBufMut.BufMut.put_slice 1/2
+  commonware_runtime.iobuf.buf.IoBufMut.From_alloc_vec_Vec.from 1/2
+  commonware_runtime.iobuf.buf.IoBufMut.set_len 1/2
+  commonware_runtime.iobuf.buf.IoBufMut.try_with_alignment 3/6
+  commonware_runtime.iobuf.buf.IoBufMut.zeroed_with_alignment 1/2
+  commonware_runtime.iobuf.buf.resolve_range 8/18
+  commonware_runtime.iobuf.bufs.IoBufs.Buf.advance 8/24
+  commonware_runtime.iobuf.bufs.IoBufs.Buf.copy_to_bytes 11/22
+  commonware_runtime.iobuf.bufs.IoBufs.Buf.remaining 9/18
+  commonware_runtime.iobuf.bufs.IoBufs.append 35/84
+  commonware_runtime.iobuf.bufs.IoBufs.canonicalize 9/24
+  commonware_runtime.iobuf.bufs.IoBufs.chunk_count 5/10
+  commonware_runtime.iobuf.bufs.IoBufs.coalesce 6/8
+  commonware_runtime.iobuf.bufs.IoBufs.from_chunks_iter 3/16
+  commonware_runtime.iobuf.bufs.IoBufs.is_empty 5/6
+  commonware_runtime.iobuf.bufs.IoBufs.iter.closure_0 5/14
+  commonware_runtime.iobuf.bufs.IoBufsMut.coalesce 4/8
+  commonware_runtime.iobuf.bufs.advance_small_chunks 5/6
+  commonware_runtime.iobuf.bufs.copy_to_bytes_small_chunks 2/10
+  commonware_runtime.iobuf.owner.Descriptor.new 2/4
+  commonware_runtime.iobuf.owner.Descriptor.with_tail 2/4
+  commonware_runtime.iobuf.owner.Format.pack 5/10
+  commonware_runtime.iobuf.owner.Format.tail_field 1/2
+  commonware_runtime.iobuf.owner.Format.with_tail 2/4
+  commonware_runtime.iobuf.owner.Owner.adopt_vec 1/2
+  commonware_runtime.iobuf.owner.Owner.allocate 3/4
+  commonware_runtime.iobuf.owner.Owner.clone_shared 3/4
+  commonware_runtime.iobuf.owner.Owner.drop_unless_unique 5/6
+  commonware_runtime.iobuf.owner.Owner.frozen 2/4
+  commonware_runtime.iobuf.owner.Owner.release_record 8/12
+  commonware_runtime.iobuf.owner.Owner.release_unique 3/4
+  commonware_runtime.iobuf.owner.Owner.storage 1/2
+  commonware_runtime.iobuf.owner.OwnerCell.promote 1/6
+  commonware_runtime.iobuf.owner.OwnerCell.retain_mut 3/4
+  commonware_runtime.utils.buffer.SyncState.resize.closure_0 4/8
+  commonware_runtime.utils.buffer.SyncState.start_sync.closure_0 2/5
+  commonware_runtime.utils.buffer.SyncState.sync.closure_0 8/12
+  commonware_runtime.utils.buffer.SyncState.wait_for_pending.closure_0 4/8
+  commonware_runtime.utils.buffer.SyncState.write_at.closure_0 14/21
+  commonware_runtime.utils.buffer.paged.Checksum.Read.read_cfg 16/24
+  commonware_runtime.utils.buffer.paged.Checksum.validate_page 7/8
+  commonware_runtime.utils.buffer.paged.cache.Cache.cache' 1/2
+  commonware_runtime.utils.buffer.paged.cache.Cache.get_page 2/4
+  commonware_runtime.utils.buffer.paged.cache.Cache.read_at 2/4
+  commonware_runtime.utils.buffer.paged.cache.CacheRef.cache_pages 6/10
+  commonware_runtime.utils.buffer.paged.cache.CacheRef.new 3/4
+  commonware_runtime.utils.buffer.paged.cache.CacheRef.read_cached 3/4
+  commonware_runtime.utils.buffer.paged.get_page_with_checksum_from_blob.closure_0 6/12
+  commonware_runtime.utils.buffer.paged.physical_page 10/18
+  commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.advance 11/14
+  commonware_runtime.utils.buffer.paged.read.ReplayBuf.chunk_range 5/8
+  commonware_runtime.utils.buffer.paged.tip.Buffer.drain_full_pages 10/12
+  commonware_runtime.utils.buffer.paged.tip.Buffer.try_append 4/8
+  commonware_runtime.utils.buffer.paged.validate_physical_page 3/4
+  commonware_runtime.utils.buffer.paged.view.Tail.copy_into 6/8
+  commonware_runtime.utils.buffer.paged.view.Tail.cursor 2/6
+  commonware_runtime.utils.buffer.paged.view.View.checked_end 6/10
+  commonware_runtime.utils.buffer.paged.view.View.fill.closure_0 11/14
+  commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0 5/12
+  commonware_runtime.utils.buffer.paged.view.View.try_read_sync_into 9/10
+  commonware_runtime.utils.buffer.paged.writer.Writer.append.closure_0 3/8
+  commonware_runtime.utils.buffer.paged.writer.Writer.append_full_pages 13/18
+  commonware_runtime.utils.buffer.paged.writer.Writer.append_full_pages.closure_0 1/2
+  commonware_runtime.utils.buffer.paged.writer.Writer.append_owned.closure_0 18/38
+  commonware_runtime.utils.buffer.paged.writer.Writer.build_crc_record 5/6
+  commonware_runtime.utils.buffer.paged.writer.Writer.flush_internal.closure_0 20/28
+  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0 30/66
+  commonware_runtime.utils.buffer.paged.writer.Writer.start_sync.closure_0 3/4
+  commonware_runtime.utils.buffer.paged.writer.Writer.sync.closure_0 9/12
+  commonware_runtime.utils.buffer.paged.writer.Writer.to_physical_pages 9/10
+  commonware_runtime.utils.buffer.paged.writer.Writer.wait_for_sync.closure_0 1/4
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_last_valid_page.closure_0 11/14
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.seal.closure_0 4/8
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.sealed_handle 3/4
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.snapshot.closure_0 1/4
+  commonware_runtime.utils.buffer.paged.writer.Writer_Append.try_snapshot 1/2
+  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.open.closure_0 27/38
+  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.shrink.closure_0 28/56
+  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.shrink_to_partial.closure_0 9/14
+  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.sync_shrunk_page.closure_0 17/36
+  commonware_runtime.utils.buffer.paged.writer.Writer_Recovering.truncate.closure_0 6/8
+  commonware_utils.cache.Cache.admission 5/8
+  commonware_utils.cache.Cache.get_at 4/10
+  commonware_utils.cache.Cache.get_or_insert_mut 3/4
+  commonware_utils.cache.Cache.insert 7/18
+  commonware_utils.cache.Cache.new 1/2
+  commonware_utils.cache.Cache.plan 5/12
+  commonware_utils.cache.GhostQueue.discard 1/4
+  commonware_utils.cache.InsertionPlan.victim 1/7
+  commonware_utils.cache.MainRing.push 7/12
+  commonware_utils.cache.SmallQueue.push 3/10
+never ran: 132
+  commonware_codec.codec.Read.read_array.closure_0
+  commonware_codec.codec.Write.write_bufs.default
+  commonware_codec.codec.Write.write_slice_bufs.default
+  commonware_codec.types.primitives.U16.Read.read_array
+  commonware_codec.types.primitives.U16.Read.read_array.closure_0
+  commonware_codec.types.primitives.U16.Read.read_vec
+  commonware_codec.types.primitives.U32.Read.read_array
+  commonware_codec.types.primitives.U32.Read.read_array.closure_0
+  commonware_codec.types.primitives.U32.Read.read_vec
+  commonware_codec.util.at_least
+  commonware_codec.util.at_least_items
+  commonware_runtime.Arc_Global.Blob.read_at_buf
+  commonware_runtime.Arc_Global.Blob.read_many
+  commonware_runtime.Arc_Global.Blob.start_read_many
+  commonware_runtime.iobuf.buf.IoBuf.Buf.chunk
+  commonware_runtime.iobuf.buf.IoBuf.Buf.copy_to_slice
+  commonware_runtime.iobuf.buf.IoBuf.Buf.try_copy_to_slice
+  commonware_runtime.iobuf.buf.IoBufMut.Buf.advance
+  commonware_runtime.iobuf.buf.IoBufMut.Buf.chunk
+  commonware_runtime.iobuf.buf.IoBufMut.Buf.copy_to_bytes
+  commonware_runtime.iobuf.buf.IoBufMut.Buf.copy_to_slice
+  commonware_runtime.iobuf.buf.IoBufMut.Buf.remaining
+  commonware_runtime.iobuf.buf.IoBufMut.Buf.try_copy_to_slice
+  commonware_runtime.iobuf.buf.IoBufMut.BufMut.put
+  commonware_runtime.iobuf.buf.IoBufMut.is_empty
+  commonware_runtime.iobuf.buf.panic_try_get
+  commonware_runtime.iobuf.bufs.IoBufs.Buf.chunk
+  commonware_runtime.iobuf.bufs.IoBufs.Buf.chunks_vectored
+  commonware_runtime.iobuf.bufs.IoBufs.Buf.chunks_vectored.closure_0
+  commonware_runtime.iobuf.bufs.IoBufs.Buf.has_remaining
+  commonware_runtime.iobuf.bufs.IoBufs.Buf.remaining.closure_0
+  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.advance
+  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunk
+  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunks_vectored
+  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunks_vectored.closure_0
+  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.copy_to_bytes
+  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.has_remaining
+  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.remaining
+  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.remaining.closure_0
+  commonware_runtime.iobuf.bufs.IoBufsMut.Default.default
+  commonware_runtime.iobuf.bufs.IoBufsMut.canonicalize
+  commonware_runtime.iobuf.bufs.IoBufsMut.coalesce.closure_0
+  commonware_runtime.iobuf.bufs.IoBufsMut.from_chunks_iter
+  commonware_runtime.iobuf.bufs.IoBufsMut.from_writable_chunks_iter
+  commonware_runtime.iobuf.bufs.IoBufsMut.from_writable_chunks_iter.closure_0
+  commonware_runtime.iobuf.bufs.IoBufsMut.is_empty
+  commonware_runtime.iobuf.bufs.IoBufsMut.len
+  commonware_runtime.iobuf.bufs.advance_chunked_front
+  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked
+  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_0
+  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_1
+  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_2
+  commonware_runtime.iobuf.bufs.fill_vectored_from_chunks
+  commonware_runtime.iobuf.bufs.fill_vectored_from_chunks.closure_0
+  commonware_runtime.iobuf.owner.Owner.allocate.closure_0
+  commonware_runtime.iobuf.owner.Owner.discard
+  commonware_runtime.iobuf.owner.Owner.drop_shared_race_final
+  commonware_runtime.iobuf.owner.Owner.frozen.closure_0
+  commonware_runtime.iobuf.owner.Owner.native.closure_0
+  commonware_runtime.iobuf.owner.native_record
+  commonware_runtime.iobuf.panic_advance
+  commonware_runtime.utils.buffer.paged.cache.Cache.cache.closure_0
+  commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_miss
+  commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_miss.closure_0
+  commonware_runtime.utils.buffer.paged.physical_page.closure_0
+  commonware_runtime.utils.buffer.paged.read.Inflight.end
+  commonware_runtime.utils.buffer.paged.read.Inflight.wait
+  commonware_runtime.utils.buffer.paged.read.Inflight.wait.closure_0
+  commonware_runtime.utils.buffer.paged.read.PageReader.blob_size
+  commonware_runtime.utils.buffer.paged.read.PageReader.fill
+  commonware_runtime.utils.buffer.paged.read.PageReader.fill.closure_0
+  commonware_runtime.utils.buffer.paged.read.PageReader.new
+  commonware_runtime.utils.buffer.paged.read.PageReader.page_size'
+  commonware_runtime.utils.buffer.paged.read.PageReader.physical_page_size'
+  commonware_runtime.utils.buffer.paged.read.PageReader.read_batch
+  commonware_runtime.utils.buffer.paged.read.PageReader.read_batch.closure_0
+  commonware_runtime.utils.buffer.paged.read.PageReader.read_batch.closure_0.closure_0
+  commonware_runtime.utils.buffer.paged.read.PageReader.seek_to_page
+  commonware_runtime.utils.buffer.paged.read.PageReader.start_batch
+  commonware_runtime.utils.buffer.paged.read.PageReader.start_batch.closure_0
+  commonware_runtime.utils.buffer.paged.read.PageReader.top_up
+  commonware_runtime.utils.buffer.paged.read.PageReader.top_up.closure_0
+  commonware_runtime.utils.buffer.paged.read.Replay.Buf.advance
+  commonware_runtime.utils.buffer.paged.read.Replay.Buf.chunk
+  commonware_runtime.utils.buffer.paged.read.Replay.Buf.remaining
+  commonware_runtime.utils.buffer.paged.read.Replay.blob_size
+  commonware_runtime.utils.buffer.paged.read.Replay.ensure
+  commonware_runtime.utils.buffer.paged.read.Replay.ensure.closure_0
+  commonware_runtime.utils.buffer.paged.read.Replay.is_exhausted
+  commonware_runtime.utils.buffer.paged.read.Replay.new
+  commonware_runtime.utils.buffer.paged.read.Replay.seek_to
+  commonware_runtime.utils.buffer.paged.read.Replay.seek_to_range
+  commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.copy_to_bytes
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to.closure_0
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
+  commonware_runtime.utils.buffer.paged.sealed.Sealed.replay.closure_0
+  commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0.closure_0
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to
+  commonware_runtime.utils.buffer.paged.view.View.read_up_to.closure_0
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_0
   commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_1
   commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page
@@ -19392,7 +19602,7 @@ never ran: 54
 Target: Metadata interface, blob versions. No run of the store makes a blob of another version than the default one: every disk that runs of the store leave on a storage that no other code writes, from a storage with no blob, through crashes and new runs (`Written`: init, then a script of get, put, remove, sync, clear, get_mut, put_sync, keys and retain in scope), holds blobs of version 0 or without a version only. So the version premise of init_ok restricts only disks that other code wrote. Proved for every instance of `Spec` at `Metadata<E, u64, Vec<u64>>` (realSpecFull is one) with at most 240 keys at each sync. Not among the calls of a run: destroy, upsert, upsert_sync, start_sync.
 
 ```text
-theorem, Commonware/Proofs/Interface/MetadataReal.lean:520
+theorem, Commonware/Proofs/Interface/MetadataReal.lean:521
 
 STATEMENT
 generated definitions in the statement: functions 33, instances 13
@@ -20072,7 +20282,7 @@ never ran: 54
 
 ## Commonware.Proofs.Interface.Metadata.Real.realPinned
 
-Target: Metadata interface, bounded exceptions. The statement is the type `Pinned`: `Created`, and in every world that sync, put_sync, upsert_sync or start_sync passes through, also on a run that never returns, every cut of every crash state (the crash state among them, and every disk an open of it leaves when a crash stops its reset of a copy) reopens to the synced entries or to the entries of the commit, or holds a copy that passes the check of a reopen and is a prefix of a copy that the crash state holds torn in that world (PinV): a write the crash tore, or what a reset left of it, whose bytes pass the check by coincidence. No field reads the instance's `Torn` or `TornCut`. Proved for `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page). Not covered: the worlds after start_sync returns while its commit is in flight.
+Target: Metadata interface, bounded exceptions. The statement is the type `Pinned`: `Created`, and in every world that sync, put_sync, upsert_sync or start_sync passes through, also on a run that never returns, every cut of every crash state (the crash state among them, and every disk an open of it leaves when a crash stops its reset of a copy) reopens to the synced entries or to the entries of the commit, or holds a copy that passes the check of a reopen and is a prefix of a copy that the crash state holds torn in that world (PinV): a write the crash tore, or what a reset left of it, that passes the check. TornAt counts some whole outcomes as torn, so such a copy may need no coincidence (Proofs/JournalTornScope.lean). No field reads the instance's `Torn` or `TornCut`. Proved for `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page). Not covered: the worlds after start_sync returns while its commit is in flight.
 
 ```text
 definition, Commonware/Proofs/Interface/MetadataReal.lean:223
@@ -20754,10 +20964,10 @@ never ran: 54
 
 ## Commonware.Proofs.Interface.Metadata.Real.script_then_open_real
 
-Target: Metadata interface. A script of public calls, a crash at any point, `Metadata::init` in the next runs, each of which may crash again. Proved for an instance of `Pinned` at `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page): its handles stand for views, among them the handle init returns on a storage with no blob. Covered: get, put, remove, sync, clear, get_mut, put_sync, keys, retain. Not covered: start_sync, destroy, upsert, upsert_sync, other key and value types. Scope: a crash state may also hold a torn image of a commit, or a prefix of one where an open's reset stopped, whose CRC-32C verifies by coincidence; a checksum coincidence is out of scope by the owner's rule. In every world the run passes through, the statement bounds both by the storage model, the same for every instance (PinV): a crash state, or a disk an open of it leaves, that reopens to neither the synced entries nor the entries of a point of the script holds a copy that passes the check and is a prefix of a copy that the crash state holds torn in that world. Without that bound the formula also held with every disk that passes the check, and every disk for a cut, as the exceptions (script_then_open_real_lax), a world the bound refuses (lax_pin_refused). A point of the script can be its start: after a sync that returned Ok this statement alone does not exclude a crash state that reopens to the entries before it; prefix_then_open_real does. Safety only: an error of init of a disk that reopens or of sync on a healthy machine is not excluded.
+Target: Metadata interface. A script of public calls, a crash at any point, `Metadata::init` in the next runs, each of which may crash again. Proved for an instance of `Pinned` at `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page): its handles stand for views, among them the handle init returns on a storage with no blob. Covered: get, put, remove, sync, clear, get_mut, put_sync, keys, retain. Not covered: start_sync, destroy, upsert, upsert_sync, other key and value types. Scope: a crash state may also hold a torn image of a commit, or a prefix of one where an open's reset stopped, whose CRC-32C verifies by coincidence; a checksum coincidence is out of scope by the owner's rule. In every world the run passes through, the statement bounds both by the storage model, the same for every instance (PinV): a crash state, or a disk an open of it leaves, that reopens to neither the synced entries nor the entries of a point of the script holds a copy that passes the check and is a prefix of a copy that the crash state holds torn in that world. That bound also admits crash states that need no coincidence (Proofs/JournalTornScope.lean). Without that bound the formula also held with every disk that passes the check, and every disk for a cut, as the exceptions (script_then_open_real_lax), a world the bound refuses (lax_pin_refused). A point of the script can be its start: after a sync that returned Ok this statement alone does not exclude a crash state that reopens to the entries before it; prefix_then_open_real does. Safety only: an error of init of a disk that reopens or of sync on a healthy machine is not excluded.
 
 ```text
-theorem, Commonware/Proofs/Interface/MetadataReal.lean:287
+theorem, Commonware/Proofs/Interface/MetadataReal.lean:288
 
 STATEMENT
 generated definitions in the statement: functions 33, instances 13
@@ -21439,10 +21649,10 @@ never ran: 54
 
 ## Commonware.Proofs.Interface.Metadata.Real.prefix_then_open_real
 
-Target: Metadata interface. A script of public calls at the point it speaks of: once the calls of a prefix returned Ok, the handle stands for the view at its end, every cut of every crash state there reopens to the synced entries of that view with no exception, and in every world the next call passes through every cut of every crash state reopens to the synced entries or the entries of that view or of the next call, or holds a copy that passes the check and is a prefix of a copy the crash state holds torn in that world (PinV). So no crash rolls back past a sync that returned Ok, but for a checksum coincidence (out of scope by the owner's rule). Proved for an instance of `Pinned` at `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page). Covered: get, put, remove, sync, clear, get_mut, put_sync, keys, retain.
+Target: Metadata interface. A script of public calls at the point it speaks of: once the calls of a prefix returned Ok, the handle stands for the view at its end, every cut of every crash state there reopens to the synced entries of that view with no exception, and in every world the next call passes through every cut of every crash state reopens to the synced entries or the entries of that view or of the next call, or holds a copy that passes the check and is a prefix of a copy the crash state holds torn in that world (PinV). So no crash rolls back past a sync that returned Ok, but for such a copy: a checksum coincidence, or a crash state that needs none (Proofs/JournalTornScope.lean). Proved for an instance of `Pinned` at `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page). Covered: get, put, remove, sync, clear, get_mut, put_sync, keys, retain.
 
 ```text
-theorem, Commonware/Proofs/Interface/MetadataReal.lean:314
+theorem, Commonware/Proofs/Interface/MetadataReal.lean:315
 
 STATEMENT
 generated definitions in the statement: functions 33, instances 13
@@ -22126,7 +22336,7 @@ never ran: 54
 Target: Metadata interface. No leftover of an interrupted commit survives an open: in every crash state of the world of a handle of the generated store, each blob is empty or passes its checksum. So a commit that the store rolled back never comes back without a checksum coincidence. Proved for an instance of `Created` at `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page).
 
 ```text
-theorem, Commonware/Proofs/Interface/MetadataReal.lean:344
+theorem, Commonware/Proofs/Interface/MetadataReal.lean:345
 
 STATEMENT
 generated definitions in the statement: functions 33, instances 13
@@ -33882,7 +34092,7 @@ never ran: 50
 Target: fixed journal interface. The statement is the type `Live`: an abstract view (size, pruning boundary, synced position, syncs left), an opaque relation `Rep` and one clause per covered public function. Proved for `Journal<Storage, A>`. Covered: size, pruning_boundary, sync, commit. `Rep` holds only for a journal whose items lie in one blob of `{partition}-blobs` from a blob-aligned pruning boundary, with less than one page buffered and a checkpoint that holds the watermark only (no `init_at_size`, no clear). Not covered by `Live`: init, append (`realAppends`), start_sync, prune, destroy, snapshot, append_many, prepare_append, append_prepared, init_at_most, init_at_size, every read, the values of the items (`Rep` holds for every value of them: no read is generated, so `Reads` has no instance). Alone the type says nothing: every set of operations meets it, with a `Rep` that no handle meets (`Live.vacuous`). `realFresh` ties `Rep` to a run of `Journal::init`.
 
 ```text
-definition, Commonware/Proofs/Interface/JournalReal.lean:147
+definition, Commonware/Proofs/Interface/JournalReal.lean:156
 
 STATEMENT
 generated definitions in the statement: functions 7, instances 0
@@ -33912,11 +34122,11 @@ bundles in the result: 1
       commonware_storage.journal.contiguous.fixed.Journal.pruning_boundary,
       commonware_storage.journal.contiguous.fixed.Journal.size,
       commonware_storage.journal.contiguous.fixed.Journal.sync, core.convert.Into.into [method]
-proof code that the statement unfolds: 26 definitions and types
+proof code that the statement unfolds: 28 definitions and types
   Commonware.Proofs.FixedJournalR3Pub (1): Commonware.Proofs.FixedJournal.R3Pub.JCfg
-  Commonware.Proofs.Interface.JournalSpec (16), in Commonware.Proofs.Interface.Journal:
-    CrcOf, CrcPasses, JError, KeptBy, Live, Ops, PageCrc, SlotCrc, SyncCrash, View, View.committed,
-    View.persisted, commitPost, slotLen, slotSum, syncPost
+  Commonware.Proofs.Interface.JournalSpec (18), in Commonware.Proofs.Interface.Journal:
+    JError, KeptBy, Live, Ops, PageTorn, SlotCrc, SyncCrash, TornPasses, TornPinV, View,
+    View.committed, View.keys, View.persisted, commitPost, slotLen, slotSum, slotUnit, syncPost
   Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
   Commonware.Proofs.JournalRealClauses (1): Commonware.Proofs.Interface.Journal.Real.realOps
   Commonware.Proofs.MetadataContract (3), in Commonware.Proofs.Interface.Metadata:
@@ -33947,7 +34157,7 @@ cone of the statement:
   uninterpreted values of generated instances, by tag: 4
     "Blob::read_at_buf is not modelled", "Blob::read_many", "Supervisor::name is not modelled",
     "Supervisor::with_attribute is not modelled"
-  written directly: 971 definitions and types
+  written directly: 986 definitions and types
     Commonware.Core.Sync (25), in Commonware.Sync:
       Atomic, Atomic.fetch_add, Atomic.fetch_sub, Atomic.get_mut, Atomic.load, Atomic.load_ord,
       Atomic.new, AtomicOrdering, AtomicOrdering.validLoad, Mutex, RwLock, RwLock.unlock_write,
@@ -33978,8 +34188,8 @@ cone of the statement:
     Commonware.Runtime.CompleteStorage (9), in Commonware.Runtime:
       Disk.claim, Disk.completeOpen, Disk.completeRemove, Disk.completeScan, Disk.failOpen,
       Disk.ghostFiles, File.fresh, nameError, removeTarget
-    Commonware.Runtime.Crash (5), in Commonware.Runtime:
-      Cut, Cut.ofNat, Mutation.crash, crashLog, resizeReach
+    Commonware.Runtime.Crash (7), in Commonware.Runtime:
+      Cut, Cut.all, Cut.none, Cut.ofNat, Mutation.crash, crashLog, resizeReach
     Commonware.Runtime.CrashRun (1): Commonware.Runtime.SafeAt
     Commonware.Runtime.Disk (21), in Commonware.Runtime:
       BlobName, Bytes, Disk, File, File.visible, Lease, Link, Mutation, Mutation.apply, applyLog,
@@ -34007,6 +34217,10 @@ cone of the statement:
     Commonware.Runtime.StorageCrashLaws (1): Commonware.Runtime.Disk.linksAgree
     Commonware.Runtime.Supervisor (4), in Commonware.Runtime:
       Storage.child, labelOk, metricsPrefix, reserved
+    Commonware.Runtime.TornUnit (13), in Commonware.Runtime:
+      CheckedUnit, CheckedUnit.bytes, CheckedUnit.spans, Covers, Cut.Whole, Disk.bytesOf,
+      Disk.interruptAllWhole, Disk.interruptWhole, Disk.logAt, Overlaps, Reaches, TornAt,
+      wholeCrashes
     Commonware.Runtime.Visited (2), in M: Always, Visits
     Commonware.Runtime.VisitedWp (1): Commonware.wpv
     Commonware.Runtime.WorldCrashLaws (1): Commonware.Runtime.Tame
@@ -34342,7 +34556,7 @@ cone of the statement:
       alloc.vec.instBufMutVecU8
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (19):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -34366,7 +34580,7 @@ PROOF ONLY
     Init.Prelude (1): Quot.sound
   uninterpreted values of generated instances, by tag: 2
     "Blob::read_at_buf is not modelled", "Blob::read_many"
-  written directly: 139 definitions and types
+  written directly: 124 definitions and types
     Commonware.Core.Sync (5):
       Commonware.Sync.Atomic.wrapAdd, Commonware.Sync.Atomic.wrapSub,
       Commonware.Sync.instDecidableEqAtomic, Commonware.Sync.instDecidableEqAtomic.decEq,
@@ -34391,8 +34605,7 @@ PROOF ONLY
       Disk.Calm, Disk.CalmRun, Disk.crashFile, Disk.crashName, Disk.holder, DiskSim, FileLive,
       FileSim, NameSim, Request.interruptMuts, simBare, simPick
     Commonware.Runtime.Complete (1): Commonware.Runtime.Disk.reboot
-    Commonware.Runtime.Crash (4), in Commonware.Runtime:
-      Cut.all, Cut.none, Mutation.pinned, crashContents
+    Commonware.Runtime.Crash (2), in Commonware.Runtime: Mutation.pinned, crashContents
     Commonware.Runtime.CrashContentLaws (1): Commonware.Runtime.ReachClosed
     Commonware.Runtime.CrashStateLaws (1): Commonware.Runtime.Request.leavesNothing
     Commonware.Runtime.Disk (4), in Commonware.Runtime:
@@ -34410,10 +34623,6 @@ PROOF ONLY
       Commonware.Cleanup.NoIssue, Commonware.Mark.NoIssue, Commonware.Prog.NoIssue, M.NoIssue
     Commonware.Runtime.Request (1): Commonware.Runtime.instInhabitedError
     Commonware.Runtime.Storage (1): Commonware.Runtime.reboot
-    Commonware.Runtime.TornUnit (13), in Commonware.Runtime:
-      CheckedUnit, CheckedUnit.bytes, CheckedUnit.spans, Covers, Cut.Whole, Disk.bytesOf,
-      Disk.interruptAllWhole, Disk.interruptWhole, Disk.logAt, Overlaps, Reaches, TornAt,
-      wholeCrashes
     Commonware.Runtime.VisitedWp (1): Commonware.Post.bindV
     Commonware.Runtime.WorldCrashLaws (3), in Commonware.Runtime: Issuable, beforeIssue, Within
     Commonware.Runtime.WorldFrameLaws (2), in Commonware.Runtime: Framed, Outside
@@ -34743,10 +34952,10 @@ never ran: 99
 
 ## Commonware.Proofs.Interface.Journal.Real.live_script_real
 
-Target: fixed journal interface. The generated journal of `u64` items has an instance of `Fresh` at its public functions (`realFresh`). A script of sync, commit, size and pruning_boundary from a handle that meets its `Rep`, with a crash at any point: Ok gives a handle of the view at the end of the script, no panic, no divergence. The crash states meet `Keeps` of the instance, which `Fresh` does not pin, or meet its exception `Torn`, which `Fresh` bounds by the bytes alone (`TornOf`, `torn_crc`: a checkpoint copy ends in the CRC-32C of the bytes before it, or a page holds a CRC slot that verifies, as a copy a commit wrote whole does). An instance may take `Keeps` true of every disk and `Torn` false, so this says nothing of the bytes a crash leaves: a journal whose sync and commit write nothing meets it (`JournalTornScope.noop_fresh`). `Spec.torn_pin` pins `Torn` to a unit torn at the world of the crash (no instance yet). Not proved: `init_spec` (what a reopen of a crash state returns).
+Target: fixed journal interface. The generated journal of `u64` items has an instance of `Fresh` at its public functions (`realFresh`). A script of sync, commit, size and pruning_boundary from a handle that meets its `Rep`, with a crash at any point: Ok gives a handle of the view at the end of the script, no panic, no divergence. The crash states meet `Keeps` of the instance, which `Fresh` does not pin, or meet its exception `Torn`, which `Live` pins to a unit torn at the world of the crash (`TornOf`, `torn_pin`: a checkpoint copy that ends in the CRC-32C of the bytes before it, or a CRC slot of a page of the blob of a section of the view that verifies, with bytes that no crash of that world leaves when each pending write and resize lands entirely or not at all). An instance may take `Keeps` true of every disk and `Torn` false, so this says nothing of the bytes a crash leaves: a journal whose sync and commit write nothing meets it (`JournalTornScope.noop_fresh`). Not proved: `init_spec` (what a reopen of a crash state returns).
 
 ```text
-theorem, Commonware/Proofs/Interface/JournalReal.lean:234
+theorem, Commonware/Proofs/Interface/JournalReal.lean:245
 
 STATEMENT
 generated definitions in the statement: functions 15, instances 3
@@ -34824,14 +35033,14 @@ bundles in the result: 3
       commonware_storage.journal.contiguous.fixed.Journal.pruning_boundary,
       commonware_storage.journal.contiguous.fixed.Journal.size,
       commonware_storage.journal.contiguous.fixed.Journal.sync, core.convert.Into.into [method]
-proof code that the statement unfolds: 43 definitions and types
+proof code that the statement unfolds: 45 definitions and types
   Commonware.LawProof.WithinCalc (3), in Commonware.LawProof: BufEff, BufRunEff, OwnerDropsRun
   Commonware.Proofs.FixedJournalR3Pub (1): Commonware.Proofs.FixedJournal.R3Pub.JCfg
-  Commonware.Proofs.Interface.JournalSpec (31), in Commonware.Proofs.Interface.Journal:
-    Appends, Call, CrcOf, CrcPasses, Fresh, JError, KeptBy, Live, Live.ScriptCrash, Live.TornOf,
-    Live.runScript, Live.scriptPost, LiveOk, Ops, PageCrc, ScriptOk, SlotCrc, SyncCrash, View,
-    View.committed, View.final, View.persisted, View.step, View.trace, appendPost, commitPost,
-    initEmptyPost, okPost, slotLen, slotSum, syncPost
+  Commonware.Proofs.Interface.JournalSpec (33), in Commonware.Proofs.Interface.Journal:
+    Appends, Call, Fresh, JError, KeptBy, Live, Live.ScriptCrash, Live.TornOf, Live.runScript,
+    Live.scriptPost, LiveOk, Ops, PageTorn, ScriptOk, SlotCrc, SyncCrash, TornPasses, TornPinV,
+    View, View.committed, View.final, View.keys, View.persisted, View.step, View.trace, appendPost,
+    commitPost, initEmptyPost, okPost, slotLen, slotSum, slotUnit, syncPost
   Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
   Commonware.Proofs.JournalRealClauses (1): Commonware.Proofs.Interface.Journal.Real.realOps
   Commonware.Proofs.MetadataContract (3), in Commonware.Proofs.Interface.Metadata:
@@ -34861,7 +35070,7 @@ cone of the statement:
   uninterpreted values of generated instances, by tag: 4
     "Blob::read_at_buf is not modelled", "Blob::read_many", "Supervisor::name is not modelled",
     "Supervisor::with_attribute is not modelled"
-  written directly: 980 definitions and types
+  written directly: 995 definitions and types
     Commonware.Core.Sync (25), in Commonware.Sync:
       Atomic, Atomic.fetch_add, Atomic.fetch_sub, Atomic.get_mut, Atomic.load, Atomic.load_ord,
       Atomic.new, AtomicOrdering, AtomicOrdering.validLoad, Mutex, RwLock, RwLock.unlock_write,
@@ -34892,8 +35101,8 @@ cone of the statement:
     Commonware.Runtime.CompleteStorage (9), in Commonware.Runtime:
       Disk.claim, Disk.completeOpen, Disk.completeRemove, Disk.completeScan, Disk.failOpen,
       Disk.ghostFiles, File.fresh, nameError, removeTarget
-    Commonware.Runtime.Crash (5), in Commonware.Runtime:
-      Cut, Cut.ofNat, Mutation.crash, crashLog, resizeReach
+    Commonware.Runtime.Crash (7), in Commonware.Runtime:
+      Cut, Cut.all, Cut.none, Cut.ofNat, Mutation.crash, crashLog, resizeReach
     Commonware.Runtime.CrashRun (1): Commonware.Runtime.SafeAt
     Commonware.Runtime.Disk (22), in Commonware.Runtime:
       BlobName, Bytes, Disk, Disk.empty, File, File.visible, Lease, Link, Mutation, Mutation.apply,
@@ -34925,6 +35134,10 @@ cone of the statement:
     Commonware.Runtime.Supervisor (4), in Commonware.Runtime:
       Storage.child, labelOk, metricsPrefix, reserved
     Commonware.Runtime.TapeLocal (1): World.withTape
+    Commonware.Runtime.TornUnit (13), in Commonware.Runtime:
+      CheckedUnit, CheckedUnit.bytes, CheckedUnit.spans, Covers, Cut.Whole, Disk.bytesOf,
+      Disk.interruptAllWhole, Disk.interruptWhole, Disk.logAt, Overlaps, Reaches, TornAt,
+      wholeCrashes
     Commonware.Runtime.Visited (2), in M: Always, Visits
     Commonware.Runtime.VisitedWp (1): Commonware.wpv
     Commonware.Runtime.WorldCrashLaws (1): Commonware.Runtime.Tame
@@ -35260,7 +35473,7 @@ cone of the statement:
       alloc.vec.instBufMutVecU8
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (19):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -35285,7 +35498,7 @@ PROOF ONLY
     Init.Prelude (1): Quot.sound
   uninterpreted values of generated instances, by tag: 2
     "Blob::read_at_buf is not modelled", "Blob::read_many"
-  written directly: 175 definitions and types
+  written directly: 160 definitions and types
     Commonware.Core.Sync (5):
       Commonware.Sync.Atomic.wrapAdd, Commonware.Sync.Atomic.wrapSub,
       Commonware.Sync.instDecidableEqAtomic, Commonware.Sync.instDecidableEqAtomic.decEq,
@@ -35311,8 +35524,7 @@ PROOF ONLY
       Disk.Calm, Disk.CalmRun, Disk.crashFile, Disk.crashName, Disk.holder, DiskSim, FileLive,
       FileSim, NameSim, Request.interruptMuts, simBare, simPick
     Commonware.Runtime.Complete (1): Commonware.Runtime.Disk.reboot
-    Commonware.Runtime.Crash (4), in Commonware.Runtime:
-      Cut.all, Cut.none, Mutation.pinned, crashContents
+    Commonware.Runtime.Crash (2), in Commonware.Runtime: Mutation.pinned, crashContents
     Commonware.Runtime.CrashContentLaws (1): Commonware.Runtime.ReachClosed
     Commonware.Runtime.CrashStateLaws (1): Commonware.Runtime.Request.leavesNothing
     Commonware.Runtime.DeathPoints (5), in Commonware:
@@ -35336,10 +35548,6 @@ PROOF ONLY
     Commonware.Runtime.Storage (1): Commonware.Runtime.reboot
     Commonware.Runtime.SyncFileLaws (3), in Commonware.Runtime.File: After, Before, count
     Commonware.Runtime.SyncHandleLaws (2), in Commonware.Runtime: SyncState, SyncTicket
-    Commonware.Runtime.TornUnit (13), in Commonware.Runtime:
-      CheckedUnit, CheckedUnit.bytes, CheckedUnit.spans, Covers, Cut.Whole, Disk.bytesOf,
-      Disk.interruptAllWhole, Disk.interruptWhole, Disk.logAt, Overlaps, Reaches, TornAt,
-      wholeCrashes
     Commonware.Runtime.VisitedWp (1): Commonware.Post.bindV
     Commonware.Runtime.WorldCrashLaws (3), in Commonware.Runtime: Issuable, beforeIssue, Within
     Commonware.Runtime.WorldFrameLaws (2), in Commonware.Runtime: Framed, Outside
@@ -35677,10 +35885,10 @@ never ran: 99
 
 ## Commonware.Proofs.Interface.Journal.Real.realAppends
 
-Target: fixed journal interface. The statement is the type `Appends`: `Live` and the clause of append. Proved for `Journal<Storage, u64>` on the fast path of append: the item lands in the blob that holds the pruning boundary without filling it, its eight bytes fit the page the items of that blob end in, and the size after it fits `u64` (`AppendFits`). `Rep` as for `realLive`, and every crash state is in the scope of a reopen: no blob in `{p}`, at most the tail blob in `{p}-blobs`, a watermark in the store, room for a page and for four commits (`RealRepS`). `Keeps` also bounds the items from above: a crash state backs no position at or above the size, but for a torn tail page whose CRC slot verifies by coincidence, and it is in the scope of the recovery theorems (`KeepsS`, `ScopeJ`, `RealTornU`). Not covered: an append that fills a page or a blob (the slow path, the rollover to a new blob), item types other than `u64`. Alone the type says nothing (`Appends.vacuous`), as for `realLive`.
+Target: fixed journal interface. The statement is the type `Appends`: `Live` and the clause of append. Proved for `Journal<Storage, u64>` on the fast path of append: the item lands in the blob that holds the pruning boundary without filling it, its eight bytes fit the page the items of that blob end in, and the size after it fits `u64` (`AppendFits`). `Rep` as for `realLive`, and every crash state is in the scope of a reopen: no blob in `{p}`, at most the tail blob in `{p}-blobs`, a watermark in the store, room for a page and for four commits (`RealRepS`). `Keeps` also bounds the items from above: a crash state backs no position at or above the size, but for a torn tail page whose CRC slot verifies by coincidence, torn at the world of the crash, and it is in the scope of the recovery theorems (`KeepsS`, `ScopeJ`, `RealTornS`). Not covered: an append that fills a page or a blob (the slow path, the rollover to a new blob), item types other than `u64`. Alone the type says nothing (`Appends.vacuous`), as for `realLive`.
 
 ```text
-definition, Commonware/Proofs/Interface/JournalReal.lean:180
+definition, Commonware/Proofs/Interface/JournalReal.lean:190
 
 STATEMENT
 generated definitions in the statement: functions 15, instances 3
@@ -35747,12 +35955,13 @@ bundles in the result: 2
       commonware_storage.journal.contiguous.fixed.Journal.pruning_boundary,
       commonware_storage.journal.contiguous.fixed.Journal.size,
       commonware_storage.journal.contiguous.fixed.Journal.sync, core.convert.Into.into [method]
-proof code that the statement unfolds: 32 definitions and types
+proof code that the statement unfolds: 34 definitions and types
   Commonware.LawProof.WithinCalc (3), in Commonware.LawProof: BufEff, BufRunEff, OwnerDropsRun
   Commonware.Proofs.FixedJournalR3Pub (1): Commonware.Proofs.FixedJournal.R3Pub.JCfg
-  Commonware.Proofs.Interface.JournalSpec (20), in Commonware.Proofs.Interface.Journal:
-    Appends, Call, CrcOf, CrcPasses, JError, KeptBy, Live, Ops, PageCrc, SlotCrc, SyncCrash, View,
-    View.committed, View.persisted, View.step, appendPost, commitPost, slotLen, slotSum, syncPost
+  Commonware.Proofs.Interface.JournalSpec (22), in Commonware.Proofs.Interface.Journal:
+    Appends, Call, JError, KeptBy, Live, Ops, PageTorn, SlotCrc, SyncCrash, TornPasses, TornPinV,
+    View, View.committed, View.keys, View.persisted, View.step, appendPost, commitPost, slotLen,
+    slotSum, slotUnit, syncPost
   Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
   Commonware.Proofs.JournalRealClauses (1): Commonware.Proofs.Interface.Journal.Real.realOps
   Commonware.Proofs.MetadataContract (3), in Commonware.Proofs.Interface.Metadata:
@@ -35782,7 +35991,7 @@ cone of the statement:
   uninterpreted values of generated instances, by tag: 4
     "Blob::read_at_buf is not modelled", "Blob::read_many", "Supervisor::name is not modelled",
     "Supervisor::with_attribute is not modelled"
-  written directly: 971 definitions and types
+  written directly: 986 definitions and types
     Commonware.Core.Sync (25), in Commonware.Sync:
       Atomic, Atomic.fetch_add, Atomic.fetch_sub, Atomic.get_mut, Atomic.load, Atomic.load_ord,
       Atomic.new, AtomicOrdering, AtomicOrdering.validLoad, Mutex, RwLock, RwLock.unlock_write,
@@ -35813,8 +36022,8 @@ cone of the statement:
     Commonware.Runtime.CompleteStorage (9), in Commonware.Runtime:
       Disk.claim, Disk.completeOpen, Disk.completeRemove, Disk.completeScan, Disk.failOpen,
       Disk.ghostFiles, File.fresh, nameError, removeTarget
-    Commonware.Runtime.Crash (5), in Commonware.Runtime:
-      Cut, Cut.ofNat, Mutation.crash, crashLog, resizeReach
+    Commonware.Runtime.Crash (7), in Commonware.Runtime:
+      Cut, Cut.all, Cut.none, Cut.ofNat, Mutation.crash, crashLog, resizeReach
     Commonware.Runtime.CrashRun (1): Commonware.Runtime.SafeAt
     Commonware.Runtime.Disk (21), in Commonware.Runtime:
       BlobName, Bytes, Disk, File, File.visible, Lease, Link, Mutation, Mutation.apply, applyLog,
@@ -35842,6 +36051,10 @@ cone of the statement:
     Commonware.Runtime.StorageCrashLaws (1): Commonware.Runtime.Disk.linksAgree
     Commonware.Runtime.Supervisor (4), in Commonware.Runtime:
       Storage.child, labelOk, metricsPrefix, reserved
+    Commonware.Runtime.TornUnit (13), in Commonware.Runtime:
+      CheckedUnit, CheckedUnit.bytes, CheckedUnit.spans, Covers, Cut.Whole, Disk.bytesOf,
+      Disk.interruptAllWhole, Disk.interruptWhole, Disk.logAt, Overlaps, Reaches, TornAt,
+      wholeCrashes
     Commonware.Runtime.Visited (2), in M: Always, Visits
     Commonware.Runtime.VisitedWp (1): Commonware.wpv
     Commonware.Runtime.WorldCrashLaws (1): Commonware.Runtime.Tame
@@ -36177,7 +36390,7 @@ cone of the statement:
       alloc.vec.instBufMutVecU8
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (19):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -36202,7 +36415,7 @@ PROOF ONLY
     Init.Prelude (1): Quot.sound
   uninterpreted values of generated instances, by tag: 2
     "Blob::read_at_buf is not modelled", "Blob::read_many"
-  written directly: 142 definitions and types
+  written directly: 127 definitions and types
     Commonware.Core.Sync (5):
       Commonware.Sync.Atomic.wrapAdd, Commonware.Sync.Atomic.wrapSub,
       Commonware.Sync.instDecidableEqAtomic, Commonware.Sync.instDecidableEqAtomic.decEq,
@@ -36227,8 +36440,7 @@ PROOF ONLY
       Disk.Calm, Disk.CalmRun, Disk.crashFile, Disk.crashName, Disk.holder, DiskSim, FileLive,
       FileSim, NameSim, Request.interruptMuts, simBare, simPick
     Commonware.Runtime.Complete (1): Commonware.Runtime.Disk.reboot
-    Commonware.Runtime.Crash (4), in Commonware.Runtime:
-      Cut.all, Cut.none, Mutation.pinned, crashContents
+    Commonware.Runtime.Crash (2), in Commonware.Runtime: Mutation.pinned, crashContents
     Commonware.Runtime.CrashContentLaws (1): Commonware.Runtime.ReachClosed
     Commonware.Runtime.CrashStateLaws (1): Commonware.Runtime.Request.leavesNothing
     Commonware.Runtime.Disk (5), in Commonware.Runtime:
@@ -36246,10 +36458,6 @@ PROOF ONLY
       Commonware.Cleanup.NoIssue, Commonware.Mark.NoIssue, Commonware.Prog.NoIssue, M.NoIssue
     Commonware.Runtime.Request (1): Commonware.Runtime.instInhabitedError
     Commonware.Runtime.Storage (1): Commonware.Runtime.reboot
-    Commonware.Runtime.TornUnit (13), in Commonware.Runtime:
-      CheckedUnit, CheckedUnit.bytes, CheckedUnit.spans, Covers, Cut.Whole, Disk.bytesOf,
-      Disk.interruptAllWhole, Disk.interruptWhole, Disk.logAt, Overlaps, Reaches, TornAt,
-      wholeCrashes
     Commonware.Runtime.VisitedWp (1): Commonware.Post.bindV
     Commonware.Runtime.WorldCrashLaws (3), in Commonware.Runtime: Issuable, beforeIssue, Within
     Commonware.Runtime.WorldFrameLaws (2), in Commonware.Runtime: Framed, Outside
@@ -36579,10 +36787,10 @@ never ran: 99
 
 ## Commonware.Proofs.Interface.Journal.Real.realFresh
 
-Target: fixed journal interface. The statement is the type `Fresh`: `Appends`, `Journal::init` in a new run on a storage with no blob returns on every healthy run a handle that meets `Rep` for the view of no item with a sync left (on every run an Ok result does), and on a healthy run sync, commit and append return Ok. Proved for `Journal<Storage, u64>` (`realFresh`). The new run: the caller built the page cache, the partition name is valid and has at most 246 bytes (init opens `{partition}-metadata`, nine bytes longer: with 247 bytes it returns an error on every healthy run, init_letters246_refused), the write buffer fits once rounded to whole pages (`NextRunR`, `CfgOk`), and a whole blob and two pages fit the file limit (`NextRunS`, `CfgFits`: not checked by init). `Torn` is bounded by disks whose bytes pass the check of a reopen (`torn_crc`), not pinned to a torn unit (`Spec.torn_pin`). Not pinned: `Keeps`, which only `init_spec` of `Spec` pins (no instance yet): a journal whose sync and commit write nothing also meets `Fresh` (`JournalTornScope.noop_fresh`).
+Target: fixed journal interface. The statement is the type `Fresh`: `Appends`, `Journal::init` in a new run on a storage with no blob returns on every healthy run a handle that meets `Rep` for the view of no item with a sync left (on every run an Ok result does), and on a healthy run sync, commit and append return Ok. Proved for `Journal<Storage, u64>` (`realFresh`). The new run: the caller built the page cache, the partition name is valid and has at most 246 bytes (init opens `{partition}-metadata`, nine bytes longer: with 247 bytes it returns an error on every healthy run, init_letters246_refused), the write buffer fits once rounded to whole pages (`NextRunR`, `CfgOk`), and a whole blob and two pages fit the file limit (`NextRunS`, `CfgFits`: not checked by init). `Torn` is pinned to a unit torn at the world of the crash (`torn_pin`). Not pinned: `Keeps`, which only `init_spec` of `Spec` pins (no instance yet): a journal whose sync and commit write nothing also meets `Fresh` (`JournalTornScope.noop_fresh`).
 
 ```text
-definition, Commonware/Proofs/Interface/JournalReal.lean:202
+definition, Commonware/Proofs/Interface/JournalReal.lean:212
 
 STATEMENT
 generated definitions in the statement: functions 15, instances 3
@@ -36660,13 +36868,13 @@ bundles in the result: 3
       commonware_storage.journal.contiguous.fixed.Journal.pruning_boundary,
       commonware_storage.journal.contiguous.fixed.Journal.size,
       commonware_storage.journal.contiguous.fixed.Journal.sync, core.convert.Into.into [method]
-proof code that the statement unfolds: 35 definitions and types
+proof code that the statement unfolds: 37 definitions and types
   Commonware.LawProof.WithinCalc (3), in Commonware.LawProof: BufEff, BufRunEff, OwnerDropsRun
   Commonware.Proofs.FixedJournalR3Pub (1): Commonware.Proofs.FixedJournal.R3Pub.JCfg
-  Commonware.Proofs.Interface.JournalSpec (23), in Commonware.Proofs.Interface.Journal:
-    Appends, Call, CrcOf, CrcPasses, Fresh, JError, KeptBy, Live, Ops, PageCrc, SlotCrc, SyncCrash,
-    View, View.committed, View.persisted, View.step, appendPost, commitPost, initEmptyPost, okPost,
-    slotLen, slotSum, syncPost
+  Commonware.Proofs.Interface.JournalSpec (25), in Commonware.Proofs.Interface.Journal:
+    Appends, Call, Fresh, JError, KeptBy, Live, Ops, PageTorn, SlotCrc, SyncCrash, TornPasses,
+    TornPinV, View, View.committed, View.keys, View.persisted, View.step, appendPost, commitPost,
+    initEmptyPost, okPost, slotLen, slotSum, slotUnit, syncPost
   Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
   Commonware.Proofs.JournalRealClauses (1): Commonware.Proofs.Interface.Journal.Real.realOps
   Commonware.Proofs.MetadataContract (3), in Commonware.Proofs.Interface.Metadata:
@@ -36696,7 +36904,7 @@ cone of the statement:
   uninterpreted values of generated instances, by tag: 4
     "Blob::read_at_buf is not modelled", "Blob::read_many", "Supervisor::name is not modelled",
     "Supervisor::with_attribute is not modelled"
-  written directly: 980 definitions and types
+  written directly: 995 definitions and types
     Commonware.Core.Sync (25), in Commonware.Sync:
       Atomic, Atomic.fetch_add, Atomic.fetch_sub, Atomic.get_mut, Atomic.load, Atomic.load_ord,
       Atomic.new, AtomicOrdering, AtomicOrdering.validLoad, Mutex, RwLock, RwLock.unlock_write,
@@ -36727,8 +36935,8 @@ cone of the statement:
     Commonware.Runtime.CompleteStorage (9), in Commonware.Runtime:
       Disk.claim, Disk.completeOpen, Disk.completeRemove, Disk.completeScan, Disk.failOpen,
       Disk.ghostFiles, File.fresh, nameError, removeTarget
-    Commonware.Runtime.Crash (5), in Commonware.Runtime:
-      Cut, Cut.ofNat, Mutation.crash, crashLog, resizeReach
+    Commonware.Runtime.Crash (7), in Commonware.Runtime:
+      Cut, Cut.all, Cut.none, Cut.ofNat, Mutation.crash, crashLog, resizeReach
     Commonware.Runtime.CrashRun (1): Commonware.Runtime.SafeAt
     Commonware.Runtime.Disk (22), in Commonware.Runtime:
       BlobName, Bytes, Disk, Disk.empty, File, File.visible, Lease, Link, Mutation, Mutation.apply,
@@ -36760,6 +36968,10 @@ cone of the statement:
     Commonware.Runtime.Supervisor (4), in Commonware.Runtime:
       Storage.child, labelOk, metricsPrefix, reserved
     Commonware.Runtime.TapeLocal (1): World.withTape
+    Commonware.Runtime.TornUnit (13), in Commonware.Runtime:
+      CheckedUnit, CheckedUnit.bytes, CheckedUnit.spans, Covers, Cut.Whole, Disk.bytesOf,
+      Disk.interruptAllWhole, Disk.interruptWhole, Disk.logAt, Overlaps, Reaches, TornAt,
+      wholeCrashes
     Commonware.Runtime.Visited (2), in M: Always, Visits
     Commonware.Runtime.VisitedWp (1): Commonware.wpv
     Commonware.Runtime.WorldCrashLaws (1): Commonware.Runtime.Tame
@@ -37095,7 +37307,7 @@ cone of the statement:
       alloc.vec.instBufMutVecU8
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (19):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -37120,7 +37332,7 @@ PROOF ONLY
     Init.Prelude (1): Quot.sound
   uninterpreted values of generated instances, by tag: 2
     "Blob::read_at_buf is not modelled", "Blob::read_many"
-  written directly: 175 definitions and types
+  written directly: 160 definitions and types
     Commonware.Core.Sync (5):
       Commonware.Sync.Atomic.wrapAdd, Commonware.Sync.Atomic.wrapSub,
       Commonware.Sync.instDecidableEqAtomic, Commonware.Sync.instDecidableEqAtomic.decEq,
@@ -37146,8 +37358,7 @@ PROOF ONLY
       Disk.Calm, Disk.CalmRun, Disk.crashFile, Disk.crashName, Disk.holder, DiskSim, FileLive,
       FileSim, NameSim, Request.interruptMuts, simBare, simPick
     Commonware.Runtime.Complete (1): Commonware.Runtime.Disk.reboot
-    Commonware.Runtime.Crash (4), in Commonware.Runtime:
-      Cut.all, Cut.none, Mutation.pinned, crashContents
+    Commonware.Runtime.Crash (2), in Commonware.Runtime: Mutation.pinned, crashContents
     Commonware.Runtime.CrashContentLaws (1): Commonware.Runtime.ReachClosed
     Commonware.Runtime.CrashStateLaws (1): Commonware.Runtime.Request.leavesNothing
     Commonware.Runtime.DeathPoints (5), in Commonware:
@@ -37171,10 +37382,6 @@ PROOF ONLY
     Commonware.Runtime.Storage (1): Commonware.Runtime.reboot
     Commonware.Runtime.SyncFileLaws (3), in Commonware.Runtime.File: After, Before, count
     Commonware.Runtime.SyncHandleLaws (2), in Commonware.Runtime: SyncState, SyncTicket
-    Commonware.Runtime.TornUnit (13), in Commonware.Runtime:
-      CheckedUnit, CheckedUnit.bytes, CheckedUnit.spans, Covers, Cut.Whole, Disk.bytesOf,
-      Disk.interruptAllWhole, Disk.interruptWhole, Disk.logAt, Overlaps, Reaches, TornAt,
-      wholeCrashes
     Commonware.Runtime.VisitedWp (1): Commonware.Post.bindV
     Commonware.Runtime.WorldCrashLaws (3), in Commonware.Runtime: Issuable, beforeIssue, Within
     Commonware.Runtime.WorldFrameLaws (2), in Commonware.Runtime: Framed, Outside
@@ -37512,10 +37719,10 @@ never ran: 99
 
 ## Commonware.Proofs.Interface.Journal.Real.append_script_real
 
-Target: fixed journal interface. As `live_script_real`, and append on the fast path (`sp.Fits`, at least every view of at most one item from position 0): append returns the positions size, size + 1, ... The crash states meet `Keeps` of the instance, which `Fresh` does not pin, or meet its exception, bounded by the bytes alone (`TornOf`, `torn_crc`): as for `live_script_real`, this says nothing of the bytes a crash leaves.
+Target: fixed journal interface. As `live_script_real`, and append on the fast path (`sp.Fits`, at least every view of at most one item from position 0): append returns the positions size, size + 1, ... The crash states meet `Keeps` of the instance, which `Fresh` does not pin, or meet its exception, pinned to a unit torn at the world of the crash (`TornOf`, `torn_pin`): as for `live_script_real`, this says nothing of the bytes a crash leaves.
 
 ```text
-theorem, Commonware/Proofs/Interface/JournalReal.lean:256
+theorem, Commonware/Proofs/Interface/JournalReal.lean:267
 
 STATEMENT
 generated definitions in the statement: functions 15, instances 3
@@ -37593,14 +37800,14 @@ bundles in the result: 3
       commonware_storage.journal.contiguous.fixed.Journal.pruning_boundary,
       commonware_storage.journal.contiguous.fixed.Journal.size,
       commonware_storage.journal.contiguous.fixed.Journal.sync, core.convert.Into.into [method]
-proof code that the statement unfolds: 43 definitions and types
+proof code that the statement unfolds: 45 definitions and types
   Commonware.LawProof.WithinCalc (3), in Commonware.LawProof: BufEff, BufRunEff, OwnerDropsRun
   Commonware.Proofs.FixedJournalR3Pub (1): Commonware.Proofs.FixedJournal.R3Pub.JCfg
-  Commonware.Proofs.Interface.JournalSpec (31), in Commonware.Proofs.Interface.Journal:
-    Appends, Call, CrcOf, CrcPasses, Fresh, JError, KeptBy, Live, Live.ScriptCrash, Live.TornOf,
-    Live.runScript, Live.scriptPost, Ops, PageCrc, ScriptOk, SlotCrc, SpecOk, SyncCrash, View,
-    View.committed, View.final, View.persisted, View.step, View.trace, appendPost, commitPost,
-    initEmptyPost, okPost, slotLen, slotSum, syncPost
+  Commonware.Proofs.Interface.JournalSpec (33), in Commonware.Proofs.Interface.Journal:
+    Appends, Call, Fresh, JError, KeptBy, Live, Live.ScriptCrash, Live.TornOf, Live.runScript,
+    Live.scriptPost, Ops, PageTorn, ScriptOk, SlotCrc, SpecOk, SyncCrash, TornPasses, TornPinV,
+    View, View.committed, View.final, View.keys, View.persisted, View.step, View.trace, appendPost,
+    commitPost, initEmptyPost, okPost, slotLen, slotSum, slotUnit, syncPost
   Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
   Commonware.Proofs.JournalRealClauses (1): Commonware.Proofs.Interface.Journal.Real.realOps
   Commonware.Proofs.MetadataContract (3), in Commonware.Proofs.Interface.Metadata:
@@ -37630,7 +37837,7 @@ cone of the statement:
   uninterpreted values of generated instances, by tag: 4
     "Blob::read_at_buf is not modelled", "Blob::read_many", "Supervisor::name is not modelled",
     "Supervisor::with_attribute is not modelled"
-  written directly: 980 definitions and types
+  written directly: 995 definitions and types
     Commonware.Core.Sync (25), in Commonware.Sync:
       Atomic, Atomic.fetch_add, Atomic.fetch_sub, Atomic.get_mut, Atomic.load, Atomic.load_ord,
       Atomic.new, AtomicOrdering, AtomicOrdering.validLoad, Mutex, RwLock, RwLock.unlock_write,
@@ -37661,8 +37868,8 @@ cone of the statement:
     Commonware.Runtime.CompleteStorage (9), in Commonware.Runtime:
       Disk.claim, Disk.completeOpen, Disk.completeRemove, Disk.completeScan, Disk.failOpen,
       Disk.ghostFiles, File.fresh, nameError, removeTarget
-    Commonware.Runtime.Crash (5), in Commonware.Runtime:
-      Cut, Cut.ofNat, Mutation.crash, crashLog, resizeReach
+    Commonware.Runtime.Crash (7), in Commonware.Runtime:
+      Cut, Cut.all, Cut.none, Cut.ofNat, Mutation.crash, crashLog, resizeReach
     Commonware.Runtime.CrashRun (1): Commonware.Runtime.SafeAt
     Commonware.Runtime.Disk (22), in Commonware.Runtime:
       BlobName, Bytes, Disk, Disk.empty, File, File.visible, Lease, Link, Mutation, Mutation.apply,
@@ -37694,6 +37901,10 @@ cone of the statement:
     Commonware.Runtime.Supervisor (4), in Commonware.Runtime:
       Storage.child, labelOk, metricsPrefix, reserved
     Commonware.Runtime.TapeLocal (1): World.withTape
+    Commonware.Runtime.TornUnit (13), in Commonware.Runtime:
+      CheckedUnit, CheckedUnit.bytes, CheckedUnit.spans, Covers, Cut.Whole, Disk.bytesOf,
+      Disk.interruptAllWhole, Disk.interruptWhole, Disk.logAt, Overlaps, Reaches, TornAt,
+      wholeCrashes
     Commonware.Runtime.Visited (2), in M: Always, Visits
     Commonware.Runtime.VisitedWp (1): Commonware.wpv
     Commonware.Runtime.WorldCrashLaws (1): Commonware.Runtime.Tame
@@ -38029,7 +38240,7 @@ cone of the statement:
       alloc.vec.instBufMutVecU8
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (19):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -38054,7 +38265,7 @@ PROOF ONLY
     Init.Prelude (1): Quot.sound
   uninterpreted values of generated instances, by tag: 2
     "Blob::read_at_buf is not modelled", "Blob::read_many"
-  written directly: 175 definitions and types
+  written directly: 160 definitions and types
     Commonware.Core.Sync (5):
       Commonware.Sync.Atomic.wrapAdd, Commonware.Sync.Atomic.wrapSub,
       Commonware.Sync.instDecidableEqAtomic, Commonware.Sync.instDecidableEqAtomic.decEq,
@@ -38080,8 +38291,7 @@ PROOF ONLY
       Disk.Calm, Disk.CalmRun, Disk.crashFile, Disk.crashName, Disk.holder, DiskSim, FileLive,
       FileSim, NameSim, Request.interruptMuts, simBare, simPick
     Commonware.Runtime.Complete (1): Commonware.Runtime.Disk.reboot
-    Commonware.Runtime.Crash (4), in Commonware.Runtime:
-      Cut.all, Cut.none, Mutation.pinned, crashContents
+    Commonware.Runtime.Crash (2), in Commonware.Runtime: Mutation.pinned, crashContents
     Commonware.Runtime.CrashContentLaws (1): Commonware.Runtime.ReachClosed
     Commonware.Runtime.CrashStateLaws (1): Commonware.Runtime.Request.leavesNothing
     Commonware.Runtime.DeathPoints (5), in Commonware:
@@ -38105,10 +38315,6 @@ PROOF ONLY
     Commonware.Runtime.Storage (1): Commonware.Runtime.reboot
     Commonware.Runtime.SyncFileLaws (3), in Commonware.Runtime.File: After, Before, count
     Commonware.Runtime.SyncHandleLaws (2), in Commonware.Runtime: SyncState, SyncTicket
-    Commonware.Runtime.TornUnit (13), in Commonware.Runtime:
-      CheckedUnit, CheckedUnit.bytes, CheckedUnit.spans, Covers, Cut.Whole, Disk.bytesOf,
-      Disk.interruptAllWhole, Disk.interruptWhole, Disk.logAt, Overlaps, Reaches, TornAt,
-      wholeCrashes
     Commonware.Runtime.VisitedWp (1): Commonware.Post.bindV
     Commonware.Runtime.WorldCrashLaws (3), in Commonware.Runtime: Issuable, beforeIssue, Within
     Commonware.Runtime.WorldFrameLaws (2), in Commonware.Runtime: Framed, Outside
@@ -38449,7 +38655,7 @@ never ran: 99
 Target: fixed journal interface. The same script on a healthy machine: every call returns Ok and the handle stands for the view at the end of the script. Never an error, a panic, a crash or divergence.
 
 ```text
-theorem, Commonware/Proofs/Interface/JournalReal.lean:272
+theorem, Commonware/Proofs/Interface/JournalReal.lean:283
 
 STATEMENT
 generated definitions in the statement: functions 15, instances 3
@@ -38527,13 +38733,14 @@ bundles in the result: 3
       commonware_storage.journal.contiguous.fixed.Journal.pruning_boundary,
       commonware_storage.journal.contiguous.fixed.Journal.size,
       commonware_storage.journal.contiguous.fixed.Journal.sync, core.convert.Into.into [method]
-proof code that the statement unfolds: 40 definitions and types
+proof code that the statement unfolds: 42 definitions and types
   Commonware.LawProof.WithinCalc (3), in Commonware.LawProof: BufEff, BufRunEff, OwnerDropsRun
   Commonware.Proofs.FixedJournalR3Pub (1): Commonware.Proofs.FixedJournal.R3Pub.JCfg
-  Commonware.Proofs.Interface.JournalSpec (28), in Commonware.Proofs.Interface.Journal:
-    Appends, Call, CrcOf, CrcPasses, Fresh, JError, KeptBy, Live, Live.runScript, Ops, PageCrc,
-    ScriptOk, SlotCrc, SpecOk, SyncCrash, View, View.committed, View.final, View.persisted,
-    View.step, appendPost, commitPost, initEmptyPost, okPost, okWith, slotLen, slotSum, syncPost
+  Commonware.Proofs.Interface.JournalSpec (30), in Commonware.Proofs.Interface.Journal:
+    Appends, Call, Fresh, JError, KeptBy, Live, Live.runScript, Ops, PageTorn, ScriptOk, SlotCrc,
+    SpecOk, SyncCrash, TornPasses, TornPinV, View, View.committed, View.final, View.keys,
+    View.persisted, View.step, appendPost, commitPost, initEmptyPost, okPost, okWith, slotLen,
+    slotSum, slotUnit, syncPost
   Commonware.Proofs.Interface.MetadataSpec (1): Commonware.Proofs.Interface.call
   Commonware.Proofs.JournalRealClauses (1): Commonware.Proofs.Interface.Journal.Real.realOps
   Commonware.Proofs.MetadataContract (3), in Commonware.Proofs.Interface.Metadata:
@@ -38563,7 +38770,7 @@ cone of the statement:
   uninterpreted values of generated instances, by tag: 4
     "Blob::read_at_buf is not modelled", "Blob::read_many", "Supervisor::name is not modelled",
     "Supervisor::with_attribute is not modelled"
-  written directly: 981 definitions and types
+  written directly: 996 definitions and types
     Commonware.Core.Sync (25), in Commonware.Sync:
       Atomic, Atomic.fetch_add, Atomic.fetch_sub, Atomic.get_mut, Atomic.load, Atomic.load_ord,
       Atomic.new, AtomicOrdering, AtomicOrdering.validLoad, Mutex, RwLock, RwLock.unlock_write,
@@ -38594,8 +38801,8 @@ cone of the statement:
     Commonware.Runtime.CompleteStorage (9), in Commonware.Runtime:
       Disk.claim, Disk.completeOpen, Disk.completeRemove, Disk.completeScan, Disk.failOpen,
       Disk.ghostFiles, File.fresh, nameError, removeTarget
-    Commonware.Runtime.Crash (5), in Commonware.Runtime:
-      Cut, Cut.ofNat, Mutation.crash, crashLog, resizeReach
+    Commonware.Runtime.Crash (7), in Commonware.Runtime:
+      Cut, Cut.all, Cut.none, Cut.ofNat, Mutation.crash, crashLog, resizeReach
     Commonware.Runtime.CrashRun (1): Commonware.Runtime.SafeAt
     Commonware.Runtime.Disk (22), in Commonware.Runtime:
       BlobName, Bytes, Disk, Disk.empty, File, File.visible, Lease, Link, Mutation, Mutation.apply,
@@ -38627,6 +38834,10 @@ cone of the statement:
     Commonware.Runtime.Supervisor (4), in Commonware.Runtime:
       Storage.child, labelOk, metricsPrefix, reserved
     Commonware.Runtime.TapeLocal (1): World.withTape
+    Commonware.Runtime.TornUnit (13), in Commonware.Runtime:
+      CheckedUnit, CheckedUnit.bytes, CheckedUnit.spans, Covers, Cut.Whole, Disk.bytesOf,
+      Disk.interruptAllWhole, Disk.interruptWhole, Disk.logAt, Overlaps, Reaches, TornAt,
+      wholeCrashes
     Commonware.Runtime.Visited (2), in M: Always, Visits
     Commonware.Runtime.VisitedWp (1): Commonware.wpv
     Commonware.Runtime.WorldCrashLaws (1): Commonware.Runtime.Tame
@@ -38962,7 +39173,7 @@ cone of the statement:
       alloc.vec.instBufMutVecU8
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (19):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -38987,7 +39198,7 @@ PROOF ONLY
     Init.Prelude (1): Quot.sound
   uninterpreted values of generated instances, by tag: 2
     "Blob::read_at_buf is not modelled", "Blob::read_many"
-  written directly: 174 definitions and types
+  written directly: 159 definitions and types
     Commonware.Core.Sync (5):
       Commonware.Sync.Atomic.wrapAdd, Commonware.Sync.Atomic.wrapSub,
       Commonware.Sync.instDecidableEqAtomic, Commonware.Sync.instDecidableEqAtomic.decEq,
@@ -39013,8 +39224,7 @@ PROOF ONLY
       Disk.Calm, Disk.CalmRun, Disk.crashFile, Disk.crashName, Disk.holder, DiskSim, FileLive,
       FileSim, NameSim, Request.interruptMuts, simBare, simPick
     Commonware.Runtime.Complete (1): Commonware.Runtime.Disk.reboot
-    Commonware.Runtime.Crash (4), in Commonware.Runtime:
-      Cut.all, Cut.none, Mutation.pinned, crashContents
+    Commonware.Runtime.Crash (2), in Commonware.Runtime: Mutation.pinned, crashContents
     Commonware.Runtime.CrashContentLaws (1): Commonware.Runtime.ReachClosed
     Commonware.Runtime.CrashStateLaws (1): Commonware.Runtime.Request.leavesNothing
     Commonware.Runtime.DeathPoints (5), in Commonware:
@@ -39038,10 +39248,6 @@ PROOF ONLY
     Commonware.Runtime.Storage (1): Commonware.Runtime.reboot
     Commonware.Runtime.SyncFileLaws (3), in Commonware.Runtime.File: After, Before, count
     Commonware.Runtime.SyncHandleLaws (2), in Commonware.Runtime: SyncState, SyncTicket
-    Commonware.Runtime.TornUnit (13), in Commonware.Runtime:
-      CheckedUnit, CheckedUnit.bytes, CheckedUnit.spans, Covers, Cut.Whole, Disk.bytesOf,
-      Disk.interruptAllWhole, Disk.interruptWhole, Disk.logAt, Overlaps, Reaches, TornAt,
-      wholeCrashes
     Commonware.Runtime.VisitedWp (1): Commonware.Post.bindV
     Commonware.Runtime.WorldCrashLaws (3), in Commonware.Runtime: Issuable, beforeIssue, Within
     Commonware.Runtime.WorldFrameLaws (2), in Commonware.Runtime: Framed, Outside
@@ -39673,7 +39879,7 @@ never ran: 0
 Target: fixed journal clear and repair. The claims hold unless a torn write of the commit of `repair_to` passes its CRC and is chosen at reopen (it wins the version race or does not decode), its other checkpoint copy as the store kept it. There only the backing of the blobs is claimed: every crash state, exempt or not, backs the retained size. At the return and at each wait or yield where the run can die (`wp`) one bound holds for every crash state of that world (`SafeOr`). At a death at any point (`M.Always`, every visited world) each crash state meets the same claims with a bound of its own and the same retained size. The writers the caller holds keep their counts, and their tips are valid and reach no count cell and no common cell (`WApart`), the buffers of the checkpoint store are valid, and no count cell of a writer and no cell its handles reach is a cell of those buffers.
 
 ```text
-theorem, Commonware/Proofs/FixedJournalR3RepairAlways.lean:215
+theorem, Commonware/Proofs/FixedJournalR3RepairAlways.lean:197
 
 STATEMENT
 generated definitions in the statement: functions 42, instances 13
@@ -40315,7 +40521,7 @@ cone of the statement:
       futures_util.future.try_join_all.pollElems, futures_util.future.try_join_all.try_join_all
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (18):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.slice.Slice.to_vec, alloc.vec.Vec, alloc.vec.Vec.capacity,
       alloc.vec.Vec_Global.with_capacity, alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize,
       core.ops.deref.DerefMut, core.ops.index.IndexMut, core.slice.instIndexMutRange,
@@ -41321,7 +41527,7 @@ cone of the statement:
       futures_util.future.try_join_all.pollElems, futures_util.future.try_join_all.try_join_all
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (19):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -42611,7 +42817,7 @@ PROOF ONLY
     Commonware.Std.HashTableOps (1): Commonware.Std.HashTable.instInhabitedGroup
     Commonware.Std.RangeBounds (1): core.ops.range.instRangeBoundsRangeTo
     Commonware.Std.WriteBack (4):
-      Commonware.Std.cloneAll, Commonware.Std.vecCapacity, alloc.slice.Slice.to_vec,
+      Commonware.Std.VecClone.cloneAll, Commonware.Std.vecCapacity, alloc.slice.Slice.to_vec,
       alloc.vec.Vec.capacity
   rest of Commonware.Core: 40 definitions and types
     Commonware.Core.CellLaws 2, Commonware.Core.Cells 1, Commonware.Core.Conc 1,
@@ -44951,7 +45157,7 @@ cone of the statement:
       futures_util.future.try_join_all.pollElems, futures_util.future.try_join_all.try_join_all
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (18):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.slice.Slice.to_vec, alloc.vec.Vec, alloc.vec.Vec.capacity,
       alloc.vec.Vec_Global.with_capacity, alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize,
       core.ops.deref.DerefMut, core.ops.index.IndexMut, core.slice.instIndexMutRange,
@@ -46597,7 +46803,7 @@ cone of the statement:
       futures_util.future.try_join_all.pollElems, futures_util.future.try_join_all.try_join_all
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (19):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new, alloc.slice.Slice.to_vec,
       alloc.vec.Vec, alloc.vec.Vec.capacity, alloc.vec.Vec_Global.with_capacity,
       alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize, core.ops.deref.DerefMut,
@@ -49002,7 +49208,7 @@ cone of the statement:
       futures_util.future.try_join_all.pollElems, futures_util.future.try_join_all.try_join_all
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (18):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.slice.Slice.to_vec, alloc.vec.Vec, alloc.vec.Vec.capacity,
       alloc.vec.Vec_Global.with_capacity, alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize,
       core.ops.deref.DerefMut, core.ops.index.IndexMut, core.slice.instIndexMutRange,
@@ -49958,7 +50164,7 @@ cone of the statement:
       futures_util.future.try_join_all.pollElems, futures_util.future.try_join_all.try_join_all
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (18):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.slice.Slice.to_vec, alloc.vec.Vec, alloc.vec.Vec.capacity,
       alloc.vec.Vec_Global.with_capacity, alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize,
       core.ops.deref.DerefMut, core.ops.index.IndexMut, core.slice.instIndexMutRange,
@@ -51683,7 +51889,7 @@ cone of the statement:
       futures_util.future.try_join_all.pollElems, futures_util.future.try_join_all.try_join_all
     Commonware.Std.VecClone (1): core.ops.range.instCloneRange
     Commonware.Std.WriteBack (18):
-      Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+      Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
       Commonware.Std.vecCapacity, alloc.slice.Slice.to_vec, alloc.vec.Vec, alloc.vec.Vec.capacity,
       alloc.vec.Vec_Global.with_capacity, alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize,
       core.ops.deref.DerefMut, core.ops.index.IndexMut, core.slice.instIndexMutRange,
@@ -52249,7 +52455,7 @@ PROOF ONLY
     Init.Core (2): Lean.opaqueId, propext
     Init.Data.String.Bootstrap (1): String.Internal.append
     Init.Prelude (2): Classical.choice, Quot.sound
-  written directly: 133 definitions and types
+  written directly: 137 definitions and types
     Commonware.Core.Sync (8):
       Commonware.Sync.Atomic.new, Commonware.Sync.Atomic.wrapSub,
       Commonware.Sync.instDecidableEqAtomic, Commonware.Sync.instDecidableEqAtomic.decEq,
@@ -52283,9 +52489,10 @@ PROOF ONLY
     Commonware.Std.BytesRep (4), in Commonware.RawBytes:
       instDecidableEqBytes, instDecidableEqBytes.decEq, instDecidableEqKind,
       instDecidableEqKind.decEq
-    Commonware.Std.CoreData (5), in core:
-      mem.drop_glue_if, num.nonzero.NonZero.get, num.nonzero.NonZero_Usize.MIN,
-      ops.control_flow.ControlFlow, option.Option.expect
+    Commonware.Std.CoreData (7):
+      Commonware.Std.dropAll, core.mem.drop_glue_if, core.num.nonzero.NonZero.get,
+      core.num.nonzero.NonZero_Usize.MIN, core.ops.control_flow.ControlFlow,
+      core.option.Option.expect, instDestructProd
     Commonware.Std.CoreNum (3), in core: num.Usize.is_multiple_of, slice.Slice.len, slice.raw_len
     Commonware.Std.CoreOps (5):
       Commonware.Std.trailingZeros64, core.num.Usize.trailing_zeros, core.option.Option.map_or_else,
@@ -52301,8 +52508,9 @@ PROOF ONLY
       core.fmt.Formatter.ofWriter, core.fmt.Formatter.write_str, core.fmt.Write,
       core.fmt.instWriteString, core.result.Result.expect
     Commonware.Std.RawDrops (2): core.fmt.instDebugLayoutError, instDestructLayoutError
-    Commonware.Std.Sets (4):
+    Commonware.Std.Sets (6):
       alloc.collections.btree.set.BTreeSet, alloc.collections.btree.set.BTreeSet_Global.new,
+      instDestructBTreeSet, instDestructHashMap,
       std.collections.hash.map.HashMap_RandomState_Global.new, std.hash.random.RandomState
     Commonware.Std.Sync (2): Commonware.Std.AtomicOps.new, core.sync.atomic.Atomic_Usize.new
   rest of Commonware.Core: 205 definitions and types
@@ -52313,7 +52521,7 @@ PROOF ONLY
     Commonware.Core.RawRep 67, Commonware.Core.RawUninit 2, Commonware.Core.Run 4,
     Commonware.Core.Val 8, Commonware.Core.Weak 36, Commonware.Core.WeakWorld 4,
     Commonware.Core.World 9, Commonware.Core.Wp 4
-  generated: functions 30, instances 5, types 4
+  generated: functions 30, instances 6, types 4
 
 PENDING IN THE CONE, BUNDLE NOT TAKEN: 2
   core.bool.Bool.then_some, core.marker.Destruct.drop_glue at Commonware.Std.instDestructArc
@@ -53078,7 +53286,7 @@ generated definitions in the statement: functions 4, instances 12
   commonware_runtime.«commonware_runtime::iobuf::owner::{impl#5}»
     instance core.ops.drop.Drop commonware_runtime.iobuf.owner.BytesOwner
 hypothesis bundles: 0
-proof code that the statement unfolds: 39 definitions and types
+proof code that the statement unfolds: 40 definitions and types
   Commonware.LawProof.Vocab (20), in Commonware.LawProof:
     Bufs, BufsAt, Canons, D, Handle, Handle.Canon, Handle.h, Handle.parts, Stays, Unmoved, blen,
     chunkBufs, chunkMuts, entries, foot, footOf, ownerTag, recordTag, storageV, view
@@ -53087,8 +53295,8 @@ proof code that the statement unfolds: 39 definitions and types
   Commonware.Proofs.FixedRecoveryFill (2), in Commonware.Proofs.FixedRecovery: Pending, Wr
   Commonware.Proofs.MetadataRealExamples (7), in Commonware.Proofs.Metadata.Real:
     empty0, empty1, file0, liveWorld, part0, world0, wrapOf
-  Commonware.Proofs.MetadataRealInv (4), in Commonware.Proofs.Metadata.Real:
-    SBlob, Wrap, instDestructSBlob, nameOf
+  Commonware.Proofs.MetadataRealInv (5), in Commonware.Proofs.Metadata.Real:
+    SBlob, Wrap, instDestructBlob, instDestructSBlob, nameOf
   Commonware.Proofs.PagedWriterInv (1): Commonware.Proofs.PagedInv.handles
 cone of the statement:
   no body: 10 axioms and opaque constants
@@ -53100,7 +53308,7 @@ cone of the statement:
     Commonware.Std.CoreData (1): Commonware.Std.unknown_drop
     Init.Data.String.Bootstrap (1): String.Internal.append
     Init.Prelude (1): Classical.choice
-  written directly: 186 definitions and types
+  written directly: 189 definitions and types
     Commonware.Core.Sync (17):
       Commonware.Sync.Atomic, Commonware.Sync.Atomic.fetch_sub, Commonware.Sync.Atomic.get_mut,
       Commonware.Sync.Atomic.load, Commonware.Sync.Atomic.load_ord, Commonware.Sync.AtomicOrdering,
@@ -53152,10 +53360,10 @@ cone of the statement:
     Commonware.Std.BytesRep (6), in Commonware.RawBytes:
       Bytes, Kind, instDecidableEqBytes, instDecidableEqBytes.decEq, instDecidableEqKind,
       instDecidableEqKind.decEq
-    Commonware.Std.CoreData (10):
-      Commonware.Std.dropSlice, core.io.error.Error, core.marker.Destruct, core.mem.drop_glue,
-      core.num.nonzero.NonZero, core.ops.range.RangeInclusive, core.option.Option.is_some,
-      instDestructArray, instDestructProd, instDestructU64
+    Commonware.Std.CoreData (11):
+      Commonware.Std.dropAll, Commonware.Std.dropSlice, core.io.error.Error, core.marker.Destruct,
+      core.mem.drop_glue, core.num.nonzero.NonZero, core.ops.range.RangeInclusive,
+      core.option.Option.is_some, instDestructArray, instDestructProd, instDestructU64
     Commonware.Std.CoreOps (2), in core: bool.Bool.then_some, num.Usize.wrapping_sub
     Commonware.Std.CoreTraits (2), in core: default.Default, ops.drop.Drop
     Commonware.Std.Count (1): Commonware.Std.Count.release
@@ -53163,10 +53371,11 @@ cone of the statement:
     Commonware.Std.Futures (1): futures_util.future.future.shared.Shared
     Commonware.Std.HashTable (3):
       Commonware.Std.HashTable.Bucket, hashbrown.alloc.inner.Global, hashbrown.table.HashTable
-    Commonware.Std.Sets (7):
+    Commonware.Std.Sets (9):
       ahash.hash_map.AHashMap, ahash.random_state.RandomState, alloc.collections.btree.set.BTreeSet,
-      alloc.collections.btree.set.BTreeSet_Global.new, std.collections.hash.map.HashMap,
-      std.collections.hash.map.HashMap_RandomState_Global.new, std.hash.random.RandomState
+      alloc.collections.btree.set.BTreeSet_Global.new, instDestructBTreeSet, instDestructHashMap,
+      std.collections.hash.map.HashMap, std.collections.hash.map.HashMap_RandomState_Global.new,
+      std.hash.random.RandomState
     Commonware.Std.Sync (9):
       Commonware.Std.AtomicOps.fetch_sub, Commonware.Std.AtomicOps.load, core.sync.atomic.Atomic,
       core.sync.atomic.Atomic_Usize.fetch_sub, core.sync.atomic.Atomic_Usize.load,
@@ -53182,19 +53391,19 @@ cone of the statement:
     Commonware.Core.Scalars 15, Commonware.Core.Unwind 3, Commonware.Core.Val 14,
     Commonware.Core.Weak 37, Commonware.Core.WeakWorld 7, Commonware.Core.World 10,
     Commonware.Core.Wp 3
-  generated: functions 27, instances 16, types 45
+  generated: functions 27, instances 17, types 45
 
 PROOF ONLY
   no body: 3 axioms and opaque constants
     Init.Core (2): Lean.opaqueId, propext
     Init.Prelude (1): Quot.sound
-  written directly: 10 definitions and types
+  written directly: 9 definitions and types
     Commonware.Core.Sync (1): Commonware.Sync.Atomic.wrapSub
     Commonware.Glue.Perform (1): World.closed
     Commonware.Runtime.Visited (2), in M: Always, Visits
     Commonware.Runtime.WorldCrashLaws (1): Commonware.Runtime.beforeIssue
     Commonware.Runtime.WorldRunLaws (1): Commonware.Prog.Visits
-    Commonware.Std.CoreData (2), in Commonware.Std: QuietDrop, dropAll
+    Commonware.Std.CoreData (1): Commonware.Std.QuietDrop
     Commonware.Std.Count (1): Commonware.Std.Count.down
     Commonware.Std.DropSliceLaws (1): Commonware.Std.DropsEach
   rest of Commonware.Core: 13 definitions and types

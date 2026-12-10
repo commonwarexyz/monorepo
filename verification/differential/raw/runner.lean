@@ -47,6 +47,8 @@ def evalCase (name : String) (args : List String) : Except String (List String) 
     pure (num (run (raw_programs.ub_misaligned_read (← nat a).toUInt64)))
   | "alias_read_write", [h, v] => do
     pure (num (run (raw_programs.alias_read_write (← bytes h) (← nat v).toUInt8)))
+  | "slice_read_write", [h, v] => do
+    pure (num (run (raw_programs.slice_read_write (← bytes h) (← nat v).toUInt8)))
   | _, _ => .error s!"unknown case {name} with {args.length} arguments"
 
 end Commonware.Differential.Raw

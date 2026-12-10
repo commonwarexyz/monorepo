@@ -813,6 +813,7 @@ pub fn generated_callee<'tcx>(
         match crate::types::peel(t).kind() {
             ty::Closure(d, _) | ty::Coroutine(d, _) => Ok(d.is_local()),
             ty::FnDef(d, _) => cx.is_generated(*d),
+            ty::FnPtr(..) => crate::fnptr::all_generated(cx, crate::types::peel(t)),
             _ => Ok(false),
         }
     };

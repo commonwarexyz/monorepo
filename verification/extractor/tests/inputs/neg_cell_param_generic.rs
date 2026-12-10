@@ -1,18 +1,18 @@
-// A generic definition has no Cell instance for a type parameter whose value the cell stores.
+// A generic function takes the Cell instance of a type parameter whose value a cell stores as a
+// binder, which its callers give.
 pub mod ext {
-    use std::cell::UnsafeCell;
-
     pub struct Mutex<T> {
-        value: UnsafeCell<T>,
+        value: Option<T>,
     }
 
     impl<T> Mutex<T> {
         pub fn new(value: T) -> Self {
-            Self { value: UnsafeCell::new(value) }
+            Self { value: Some(value) }
         }
 
         pub fn replace(&self, value: T) -> T {
-            unsafe { std::ptr::replace(self.value.get(), value) }
+            let _ = &self.value;
+            value
         }
     }
 }

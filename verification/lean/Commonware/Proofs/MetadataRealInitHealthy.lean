@@ -253,8 +253,9 @@ theorem wph_normalize_ok {part : String} {i : Nat} {b : Blob} {bytes : Bytes} (h
   intro w3 _ _ _ _
   simp only [Post.bindH, pure_bind, alloc.collections.btree.map.BTreeMap_Global.new,
     Wrapper.empty, std.collections.hash.map.HashMap_RandomState_Global.new,
-    alloc.collections.btree.set.BTreeSet_Global.new, bind_assoc]
-  exact wph_bind (wph_of_wp (wp_mono (Buf.default_mut (Buf.bufs_nil w3))
+    alloc.collections.btree.set.BTreeSet_Global.new, bind_assoc, M.unwinding_pure]
+  exact wph_bind (wph_of_wp (wp_mono (M.wp_unwinding _ _ _ _ (by exact fun h => False.elim h)
+    (Buf.default_mut (Buf.bufs_nil w3)))
     (fun _ _ _ => wph_pure ⟨_, rfl⟩) (fun h => h.elim) (fun _ h => h.elim) (fun h => h.elim)))
 
 /-! ## The end of `init` -/

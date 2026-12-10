@@ -30,6 +30,10 @@ cell, a world at rest), and no premise on the destructors of the owner types of 
                       the blob set, the checkpoint     blob set drops, Apart.out when both
                                                        drop, valid copies when the store drops
 ```
+
+Each law has a form `_gen` for every world predicate that code issuing nothing, changes of
+buffer cells and the close of a blob keep: the exits of a sync keep the pin of its exception at
+the world (`JournalRealPin.exit_blobs_held`).
 -/
 
 namespace Commonware.Proofs.Journal.Model
@@ -43,29 +47,45 @@ open commonware_storage.metadata (Config)
 open commonware_storage.journal.contiguous.blobs (Writable)
 
 /-- The drop of the partial page of a sealed blob, when the page is valid: a buffer release,
-which keeps every crash invariant in every world it passes through. -/
-theorem page_always (x : Sealed (SBlob Storage)) {I : Disk → Prop} {w : World}
-    (hb : Buf.Bufs w (pageOf x)) (hs : SafeAt I w) :
-    (core.mem.drop_glue x.inner.val.partial_page).Always (SafeAt I) w := by
+which keeps in every world it passes through every world predicate that changes of buffer cells
+keep (`hkst`). -/
+theorem page_always_gen {V : World → Prop} (hkst : ∀ fp, Buf.StaysStable fp V)
+    (x : Sealed (SBlob Storage)) {w : World} (hb : Buf.Bufs w (pageOf x)) (hs : V w) :
+    (core.mem.drop_glue x.inner.val.partial_page).Always V w := by
   unfold pageOf at hb
   generalize x.inner.val.partial_page = pp at hb ⊢
   cases pp with
   | none => exact M.always_pure.mpr hs
   | some p =>
-    show (core.mem.drop_glue p).Always (SafeAt I) w
-    exact (Buf.drop_buf_always p hb).mono fun v hst => Buf.safeAt_staysStable _ I w v hst hs
+    show (core.mem.drop_glue p).Always V w
+    exact (Buf.drop_buf_always p hb).mono fun v hst => hkst _ w v hst hs
+
+/-- `page_always_gen` for crash safety. -/
+theorem page_always (x : Sealed (SBlob Storage)) {I : Disk → Prop} {w : World}
+    (hb : Buf.Bufs w (pageOf x)) (hs : SafeAt I w) :
+    (core.mem.drop_glue x.inner.val.partial_page).Always (SafeAt I) w :=
+  page_always_gen (fun fp => Buf.safeAt_staysStable fp I) x hb hs
 
 /-- The drop of a checkpoint whose store has two copies with valid buffers: two closes and two
 buffer releases, which keep every crash invariant in every world they pass through. -/
-theorem checkpoint_always (cp : Checkpoint Storage) (h2 : cp.metadata._0.state.blobs.size = 2)
-    {I : Disk → Prop} {w : World} (hb : Buf.Bufs w (bufsOf cp.metadata._0 ++ []))
-    (hs : SafeAt I w) : (core.mem.drop_glue cp).Always (SafeAt I) w := by
-  show (core.mem.drop_glue cp.metadata).Always (SafeAt I) w
+theorem checkpoint_always_gen {V : World → Prop} (hkst : ∀ fp, Buf.StaysStable fp V)
+    (hcl : ∀ (b : Blob) (w' : World), V w' → b.close.Always V w') (cp : Checkpoint Storage)
+    (h2 : cp.metadata._0.state.blobs.size = 2) {w : World}
+    (hb : Buf.Bufs w (bufsOf cp.metadata._0 ++ [])) (hs : V w) :
+    (core.mem.drop_glue cp).Always V w := by
+  show (core.mem.drop_glue cp.metadata).Always V w
   rw [drop_glue_store_wraps]
-  refine M.always_erase.mpr (dropWraps_keeps (fun _ _ => Buf.safeAt_staysStable _ I) _
-    (fun wr _ _ hv => Blob.always_close wr.blob hv) ?_ hs)
+  refine M.always_erase.mpr (dropWraps_keeps (fun _ _ => hkst _) _
+    (fun wr _ _ hv => hcl wr.blob _ hv) ?_ hs)
   rw [dataOf_blobs h2]
   simpa only [List.append_nil] using hb
+
+/-- `checkpoint_always_gen` for crash safety. -/
+theorem checkpoint_always (cp : Checkpoint Storage) (h2 : cp.metadata._0.state.blobs.size = 2)
+    {I : Disk → Prop} {w : World} (hb : Buf.Bufs w (bufsOf cp.metadata._0 ++ []))
+    (hs : SafeAt I w) : (core.mem.drop_glue cp).Always (SafeAt I) w :=
+  checkpoint_always_gen (fun fp => Buf.safeAt_staysStable fp I)
+    (fun b _ hv => Blob.always_close b hv) cp h2 hb hs
 
 /-- The release of a count changes its cell only. -/
 theorem release_stays (c : Sync.Atomic Usize) (w : World) :
@@ -78,26 +98,30 @@ theorem release_stays (c : Sync.Atomic Usize) (w : World) :
 /--
 The drop of a sealed blob gives back one reference of its `Arc`. At the release of the last
 reference its content drops: one reference of the `Arc` of the blob handle, whose last release
-closes the blob, then the partial page. Every world it passes through keeps every crash
-invariant.
+closes the blob, then the partial page. Every world it passes through keeps every world
+predicate that code issuing nothing (`hq`), changes of buffer cells (`hkst`) and the close
+of a blob (`hcl`) keep.
 
-Premises: an idle fresh world, the count of the blob handle holds a reference, the two count
-cells are two cells, and the partial page is valid and reaches neither of them. Outcomes: the
-claim covers every visited world of every outcome (ok, panic, crash, divergence).
+Premises: an idle fresh well formed world, the count of the blob handle holds a reference, the
+two count cells are two cells, and the partial page is valid and reaches neither of them.
+Outcomes: the claim covers every visited world of every outcome (ok, panic, crash, divergence).
 -/
-theorem sealed_always (x : Sealed (SBlob Storage))
-    (hne : x.inner.strong.id ≠ x.inner.val.blob.strong.id) {I : Disk → Prop} {w : World}
-    (hi : w.pending = []) (hf : w.Fresh) (hb : x.inner.val.blob.Alive w)
+theorem sealed_always_gen {V : World → Prop}
+    (hq : ∀ {β : Type} (m : M β) (w' : World), m.NoIssue → V w' → m.Always V w')
+    (hkst : ∀ fp, Buf.StaysStable fp V)
+    (hcl : ∀ (b : Blob) (w' : World), V w' → b.close.Always V w')
+    (x : Sealed (SBlob Storage)) (hne : x.inner.strong.id ≠ x.inner.val.blob.strong.id)
+    {w : World} (hi : w.pending = []) (hf : w.Fresh) (hwf : w.disk.WellFormed)
+    (hb : x.inner.val.blob.Alive w)
     (hpb : Buf.Bufs w (pageOf x)) (hpi : x.inner.strong.id ∉ Buf.foot w (pageOf x))
-    (hpo : x.inner.val.blob.strong.id ∉ Buf.foot w (pageOf x)) (hs : SafeAt I w) :
-    (core.mem.drop_glue x).Always (SafeAt I) w := by
-  show (core.mem.drop_glue x.inner).Always (SafeAt I) w
+    (hpo : x.inner.val.blob.strong.id ∉ Buf.foot w (pageOf x)) (hs : V w) :
+    (core.mem.drop_glue x).Always V w := by
+  show (core.mem.drop_glue x.inner).Always V w
   rw [Std.Arc.drop_glue_eq]
   have hR := release_stays x.inner.strong w
-  refine M.always_bind.mpr ⟨hR.mono fun v hst => Buf.safeAt_staysStable _ I w v hst hs,
-    fun b w₁ hr => ?_⟩
+  refine M.always_bind.mpr ⟨hR.mono fun v hst => hkst _ w v hst hs, fun b w₁ hr => ?_⟩
   have hst₁ := hR.result_ok hr
-  have hs₁ : SafeAt I w₁ := Buf.safeAt_staysStable _ I w w₁ hst₁ hs
+  have hs₁ : V w₁ := hkst _ w w₁ hst₁ hs
   cases b
   · exact M.always_pure.mpr hs₁
   -- The content: the count of the blob handle, then the page, which the release kept valid.
@@ -112,8 +136,9 @@ theorem sealed_always (x : Sealed (SBlob Storage))
     rw [List.mem_singleton]; exact fun h => hne h.symm)
   have hi₁ : w₁.pending = [] := by rw [hst₁.2.1]; exact hi
   have hf₁ : w₁.Fresh := Real.fresh_stays hf hst₁
+  have hwf₁ : w₁.disk.WellFormed := by rw [hst₁.1]; exact hwf
   show (M.dropParts [core.mem.drop_glue x.inner.val.blob,
-    core.mem.drop_glue x.inner.val.partial_page]).Always (SafeAt I) w₁
+    core.mem.drop_glue x.inner.val.partial_page]).Always V w₁
   have hset : ∀ s : CellSlot, Buf.CellsOut [x.inner.val.blob.strong.id] w₁
       (w₁.setCell x.inner.val.blob.strong.id s) :=
     fun s => ⟨by simp [World.setCell], fun _ _ hj =>
@@ -124,12 +149,13 @@ theorem sealed_always (x : Sealed (SBlob Storage))
     rw [Std.Arc.drop_glue_eq]
     refine Std.Arc.wp_drop_alive x.inner.val.blob hb₁ _ (fun n l _ _ => ?_)
       (fun n l _ _ => hset _)
-    exact wp_mono (PagedInv.blobDropSafe_close x.inner.val.blob.val _ I (by simpa using hi₁)
-      (ArcBlob.fresh_setCell hf₁ _ _) (by simpa using hs₁.tame.disk)
-      (ArcBlob.crashSafe_setCell hs₁.crashSafe _ _))
+    exact wp_mono (PagedInv.blobDropSafe_close x.inner.val.blob.val _ (fun _ => True)
+      (by simpa using hi₁) (ArcBlob.fresh_setCell hf₁ _ _) (by simpa using hwf₁)
+      (fun _ _ => trivial))
       (fun _ w' h => (hset _).trans (Buf.CellsOut.of_cells (fp := []) h.2) fun _ _ hm => by
         cases hm) False.elim (fun _ _ => trivial) False.elim
-  have hA := PagedAlways.arc_drop_always PagedAlways.blobDropAlways_close x.inner.val.blob hs₁
+  have hA := PagedAlways.arc_drop_always_gen hq x.inner.val.blob
+    (fun w' h => hcl x.inner.val.blob.val w' h) hs₁
   have hnp : (core.mem.drop_glue x.inner.val.blob).result w₁ ≠ .panic := fun he => by
     have h := hwA
     unfold wp at h
@@ -143,7 +169,17 @@ theorem sealed_always (x : Sealed (SBlob Storage))
       rw [hfe₁] at hm
       exact hpo (h ▸ hm)⟩
   rw [M.dropParts_single, M.always_erase]
-  exact page_always x (Buf.frame hpb₁ hk₂).1 (hA.result_ok hr₂)
+  exact page_always_gen hkst x (Buf.frame hpb₁ hk₂).1 (hA.result_ok hr₂)
+
+/-- `sealed_always_gen` for crash safety. -/
+theorem sealed_always (x : Sealed (SBlob Storage))
+    (hne : x.inner.strong.id ≠ x.inner.val.blob.strong.id) {I : Disk → Prop} {w : World}
+    (hi : w.pending = []) (hf : w.Fresh) (hb : x.inner.val.blob.Alive w)
+    (hpb : Buf.Bufs w (pageOf x)) (hpi : x.inner.strong.id ∉ Buf.foot w (pageOf x))
+    (hpo : x.inner.val.blob.strong.id ∉ Buf.foot w (pageOf x)) (hs : SafeAt I w) :
+    (core.mem.drop_glue x).Always (SafeAt I) w :=
+  sealed_always_gen (fun _ _ h hs => h.always hs) (fun fp => Buf.safeAt_staysStable fp I)
+    (fun b _ hv => Blob.always_close b hv) x hne hi hf hs.tame.disk hb hpb hpi hpo hs
 
 /-- The loop of drops of sealed blobs that can drop one after another does not panic
 (`wp_drop_sealedAll`). -/
@@ -156,25 +192,30 @@ theorem sealedAll_ne_panic {home : Config Unit} (ss : List (Sealed (SBlob Storag
   exact h
 
 /--
-The drops of the sealed blobs `ss`, first to last, each as `sealed_always`: every world they pass
-through keeps every crash invariant. Premises: a world at rest where the sealed blobs can drop
-one after another (`SealedHeld`). The facts of each world between two drops come from
-`wp_drop_sealed`: a world at rest that changed only the cells of the blob dropped.
+The drops of the sealed blobs `ss`, first to last, each as `sealed_always_gen`: every world
+they pass through keeps every world predicate that `sealed_always_gen` keeps. Premises: a world
+at rest where the sealed blobs can drop one after another (`SealedHeld`). The facts of each
+world between two drops come from `wp_drop_sealed`: a world at rest that changed only the
+cells of the blob dropped.
 -/
-theorem sealedAll_always {home : Config Unit} (ss : List (Sealed (SBlob Storage)))
-    {I : Disk → Prop} {w : World} (hr : FixedJournal.RealOps.RestJ (fun _ => False) home w)
-    (hh : SealedHeld ss w) (hs : SafeAt I w) : (Std.dropAll ss).Always (SafeAt I) w := by
+theorem sealedAll_always_gen {V : World → Prop}
+    (hq : ∀ {β : Type} (m : M β) (w' : World), m.NoIssue → V w' → m.Always V w')
+    (hkst : ∀ fp, Buf.StaysStable fp V)
+    (hcl : ∀ (b : Blob) (w' : World), V w' → b.close.Always V w')
+    {home : Config Unit} (ss : List (Sealed (SBlob Storage))) {w : World}
+    (hr : FixedJournal.RealOps.RestJ (fun _ => False) home w) (hh : SealedHeld ss w) (hs : V w) :
+    (Std.dropAll ss).Always V w := by
   induction ss generalizing w with
   | nil => exact M.always_pure.mpr hs
   | cons x rest ih =>
-    show (core.mem.drop_glue x >>= fun _ => Std.dropAll rest).Always (SafeAt I) w
+    show (core.mem.drop_glue x >>= fun _ => Std.dropAll rest).Always V w
     have hnd := hh.nodup
     rw [sealedCells_cons, List.nodup_cons, List.mem_cons, not_or, List.nodup_cons] at hnd
     have hx : x ∈ x :: rest := List.mem_cons_self
     have hm : ∀ y ∈ rest, y ∈ x :: rest := fun y hy => List.mem_cons_of_mem _ hy
     have hxc := mem_sealedCells hx
-    have hA := sealed_always x hnd.1.1 hr.rest.idle hr.rest.fresh (hh.alive x hx).2
-      (hh.pages x hx) (hh.out x hx _ hxc.1) (hh.out x hx _ hxc.2) hs
+    have hA := sealed_always_gen hq hkst hcl x hnd.1.1 hr.rest.idle hr.rest.fresh hr.wf
+      (hh.alive x hx).2 (hh.pages x hx) (hh.out x hx _ hxc.1) (hh.out x hx _ hxc.2) hs
     have hW := wp_drop_sealed (home := home) (Backed := fun _ _ => True) x hnd.1.1 hr
       (hh.alive x hx).1 (hh.alive x hx).2 (hh.pages x hx) (hh.out x hx _ hxc.1)
       (hh.out x hx _ hxc.2)
@@ -214,26 +255,37 @@ theorem sealedAll_always {home : Config Unit} (ss : List (Sealed (SBlob Storage)
         PagedInv.alive_of_cellsOut (hh.alive y (hm y hy)).2 hc₁ (hcx _ (mem_sealedCells hy).2)⟩
     exact ih hrest₁ hh₁ (hA.result_ok hr₁)
 
+/-- `sealedAll_always_gen` for crash safety. -/
+theorem sealedAll_always {home : Config Unit} (ss : List (Sealed (SBlob Storage)))
+    {I : Disk → Prop} {w : World} (hr : FixedJournal.RealOps.RestJ (fun _ => False) home w)
+    (hh : SealedHeld ss w) (hs : SafeAt I w) : (Std.dropAll ss).Always (SafeAt I) w :=
+  sealedAll_always_gen (fun _ _ h hs => h.always hs) (fun fp => Buf.safeAt_staysStable fp I)
+    (fun b _ hv => Blob.always_close b hv) ss hr hh hs
+
 /--
 The drops of the history of a `Writable`, as its generated glue runs them: the sealed blobs, then
 their snapshot. With a snapshot each sealed blob first gives back one of the two references of
 its `Arc` (`sealedAll_more`), and the contents drop only at the release of the last reference
-of the snapshot. Every world they pass through keeps every crash invariant. Premises: a world at
-rest where the history holds its counts and can drop (`HistoryHeld`).
+of the snapshot. Every world they pass through keeps every world predicate that
+`sealed_always_gen` keeps. Premises: a world at rest where the history holds its counts and can
+drop (`HistoryHeld`).
 -/
-theorem history_always {home : Config Unit} (b : Writable Storage) {I : Disk → Prop}
-    {w : World} (hr : FixedJournal.RealOps.RestJ (fun _ => False) home w) (hh : HistoryHeld b w)
-    (hs : SafeAt I w) :
-    (core.mem.drop_glue b.sealed >>= fun _ => core.mem.drop_glue b.sealed_snapshot).Always
-      (SafeAt I) w := by
+theorem history_always_gen {V : World → Prop}
+    (hq : ∀ {β : Type} (m : M β) (w' : World), m.NoIssue → V w' → m.Always V w')
+    (hkst : ∀ fp, Buf.StaysStable fp V)
+    (hcl : ∀ (b : Blob) (w' : World), V w' → b.close.Always V w')
+    {home : Config Unit} (b : Writable Storage) {w : World}
+    (hr : FixedJournal.RealOps.RestJ (fun _ => False) home w) (hh : HistoryHeld b w) (hs : V w) :
+    (core.mem.drop_glue b.sealed >>= fun _ => core.mem.drop_glue b.sealed_snapshot).Always V w := by
   have hnd := hh.nodup
   rw [historyCells, List.nodup_append] at hnd
   obtain ⟨-, hcn, hdis⟩ := hnd
   have hsub : ∀ c ∈ sealedCells b.sealed.toList, c ∈ historyCells b :=
     fun c hc => List.mem_append_right _ hc
   have hnp := sealedAll_ne_panic b.sealed.toList hr hh.toSealed
-  have hA : (core.mem.drop_glue b.sealed).Always (SafeAt I) w :=
-    Std.always_dropSlice_of_noPanic (sealedAll_always b.sealed.toList hr hh.toSealed hs) hnp
+  have hA : (core.mem.drop_glue b.sealed).Always V w :=
+    Std.always_dropSlice_of_noPanic
+      (sealedAll_always_gen hq hkst hcl b.sealed.toList hr hh.toSealed hs) hnp
   refine M.always_bind.mpr ⟨hA, fun _ w₂ hr₂ => ?_⟩
   have hs₂ := hA.result_ok hr₂
   cases hsn : b.sealed_snapshot with
@@ -254,16 +306,16 @@ theorem history_always {home : Config Unit} (b : Writable Storage) {I : Disk →
       fun w' hr' _ hc hal => ⟨hr', hc, hal⟩
     obtain ⟨hrest₂, hc₂, hal₂⟩ :=
       wp_ok_of_result hW ((Std.result_dropSlice_of_dropAll hnp).symm.trans hr₂)
-    show (core.mem.drop_glue a).Always (SafeAt I) w₂
+    show (core.mem.drop_glue a).Always V w₂
     rw [Std.Arc.drop_glue_eq]
     have hR := release_stays a.strong w₂
-    refine M.always_bind.mpr ⟨hR.mono fun v hst => Buf.safeAt_staysStable _ I w₂ v hst hs₂,
+    refine M.always_bind.mpr ⟨hR.mono fun v hst => hkst _ w₂ v hst hs₂,
       fun c w₃ hr₃ => ?_⟩
     have hst₃ := hR.result_ok hr₃
-    have hs₃ := Buf.safeAt_staysStable _ I w₂ w₃ hst₃ hs₂
+    have hs₃ := hkst _ w₂ w₃ hst₃ hs₂
     cases c
     · exact M.always_pure.mpr hs₃
-    show (Std.dropSlice a.val.toList).Always (SafeAt I) w₃
+    show (Std.dropSlice a.val.toList).Always V w₃
     rw [hval]
     have hc₃ : Buf.CellsOut [a.strong.id] w₂ w₃ := Buf.CellsOut.of_stays hst₃
     have hc₂₃ := cellsOut_append hc₂ hc₃
@@ -288,25 +340,39 @@ theorem history_always {home : Config Unit} (b : Writable Storage) {I : Disk →
           exact fun hm => hsn' (List.mem_singleton.mp hm ▸ hbc)
     obtain ⟨hheld, -⟩ := hh.toSealed.keep hc₂₃ hpg hal₃
     exact Std.always_dropSlice_of_noPanic
-      (sealedAll_always b.sealed.toList (hrest₂.stays hst₃) hheld hs₃)
+      (sealedAll_always_gen hq hkst hcl b.sealed.toList (hrest₂.stays hst₃) hheld hs₃)
       (sealedAll_ne_panic b.sealed.toList (hrest₂.stays hst₃) hheld)
+
+/-- `history_always_gen` for crash safety. -/
+theorem history_always {home : Config Unit} (b : Writable Storage) {I : Disk → Prop}
+    {w : World} (hr : FixedJournal.RealOps.RestJ (fun _ => False) home w) (hh : HistoryHeld b w)
+    (hs : SafeAt I w) :
+    (core.mem.drop_glue b.sealed >>= fun _ => core.mem.drop_glue b.sealed_snapshot).Always
+      (SafeAt I) w :=
+  history_always_gen (fun _ _ h hs => h.always hs) (fun fp => Buf.safeAt_staysStable fp I)
+    (fun b _ hv => Blob.always_close b hv) b hr hh hs
 
 /--
 The generated destructor of a `Writable`: the partition drops without effect, the tail writer
 gives back one reference of the `Arc` of its blob handle and releases its tip
 (`PagedAlways.drop_writer_always_bufs`), then the sealed blobs and their snapshot drop
-(`history_always`). Every world it passes through keeps every crash invariant. Premises: a
-world at rest where the `Writable` holds its counts and can drop (`WritableHeld`).
+(`history_always_gen`). Every world it passes through keeps every world predicate that
+`sealed_always_gen` keeps. Premises: a world at rest where the `Writable` holds its counts
+and can drop (`WritableHeld`).
 -/
-theorem writable_always {home : Config Unit} (b : Writable Storage) {I : Disk → Prop}
-    {w : World} (hr : FixedJournal.RealOps.RestJ (fun _ => False) home w) (hh : WritableHeld b w)
-    (hs : SafeAt I w) : (core.mem.drop_glue b).Always (SafeAt I) w := by
+theorem writable_always_gen {V : World → Prop}
+    (hq : ∀ {β : Type} (m : M β) (w' : World), m.NoIssue → V w' → m.Always V w')
+    (hkst : ∀ fp, Buf.StaysStable fp V)
+    (hcl : ∀ (b : Blob) (w' : World), V w' → b.close.Always V w')
+    {home : Config Unit} (b : Writable Storage) {w : World}
+    (hr : FixedJournal.RealOps.RestJ (fun _ => False) home w) (hh : WritableHeld b w) (hs : V w) :
+    (core.mem.drop_glue b).Always V w := by
   show (M.dropParts [core.mem.drop_glue b.partition, core.mem.drop_glue b.tail,
-    core.mem.drop_glue b.sealed, core.mem.drop_glue b.sealed_snapshot]).Always (SafeAt I) w
+    core.mem.drop_glue b.sealed, core.mem.drop_glue b.sealed_snapshot]).Always V w
   rw [partition_glue, M.dropParts_pure_cons]
-  have hA : (core.mem.drop_glue b.tail).Always (SafeAt I) w :=
-    PagedAlways.drop_writer_always_bufs PagedAlways.blobDropAlways_close
-      PagedInv.blobDropSafe_close b.tail hr.rest.idle hr.rest.fresh hh.tail (hs := [])
+  have hA : (core.mem.drop_glue b.tail).Always V w :=
+    PagedAlways.drop_writer_always_gen hq hkst PagedInv.blobDropSafe_close b.tail
+      (fun w' h => hcl _ w' h) hr.rest.idle hr.rest.fresh hr.wf hh.tail (hs := [])
       (by simpa only [List.append_nil] using hh.tip)
       (by simpa only [List.append_nil] using hh.tipOut) hs
   have hW := wp_drop_wr (home := home) (Backed := fun _ _ => True) quiet_blob
@@ -331,7 +397,7 @@ theorem writable_always {home : Config Unit} (b : Writable Storage) {I : Disk �
     · exact (hh.apart.pages x hx).1 (he ▸ hcx)
     · exact (hh.apart.pages x hx).2 c hm hcx
   obtain ⟨hh₁, -⟩ := hh.history.keep hc₁ hout hpg
-  have hH := history_always b hrest₁ hh₁ (hA.result_ok hr₁)
+  have hH := history_always_gen hq hkst hcl b hrest₁ hh₁ (hA.result_ok hr₁)
   have hnp₂ : (core.mem.drop_glue b.sealed).result w₁ ≠ .panic := by
     have hnpA := sealedAll_ne_panic b.sealed.toList hrest₁ hh₁.toSealed
     change (Std.dropSlice b.sealed.toList).result w₁ ≠ .panic
@@ -341,29 +407,41 @@ theorem writable_always {home : Config Unit} (b : Writable Storage) {I : Disk �
   rw [M.dropParts_single, M.always_erase]
   exact (M.always_bind.mp hH).2 () w₂ hr₂
 
+/-- `writable_always_gen` for crash safety. -/
+theorem writable_always {home : Config Unit} (b : Writable Storage) {I : Disk → Prop}
+    {w : World} (hr : FixedJournal.RealOps.RestJ (fun _ => False) home w) (hh : WritableHeld b w)
+    (hs : SafeAt I w) : (core.mem.drop_glue b).Always (SafeAt I) w :=
+  writable_always_gen (fun _ _ h hs => h.always hs) (fun fp => Buf.safeAt_staysStable fp I)
+    (fun b _ hv => Blob.always_close b hv) b hr hh hs
+
 /--
 The exits of a journal method: the blob set drops when `f1`, the checkpoint when `f2`, then the
-value returns. Every world they pass through keeps every crash invariant. Premises: a world at
+value returns. Every world they pass through keeps every world predicate that
+`sealed_always_gen` keeps. Premises: a world at
 rest; when the blob set drops it holds its counts and can drop (`WritableHeld`) and, when the
 checkpoint drops after it, its drop changes no cell the buffers of the store reach
 (`Apart.out`); when the checkpoint drops, the store has two copies whose buffers are valid.
 -/
-theorem exit_always {α : Type} {home : Config Unit} (blobs : Writable Storage)
-    (cp : Checkpoint Storage) (ret : α) (f1 f2 : Bool) {I : Disk → Prop} {w : World}
+theorem exit_always_gen {V : World → Prop}
+    (hq : ∀ {β : Type} (m : M β) (w' : World), m.NoIssue → V w' → m.Always V w')
+    (hkst : ∀ fp, Buf.StaysStable fp V)
+    (hcl : ∀ (b : Blob) (w' : World), V w' → b.close.Always V w')
+    {α : Type} {home : Config Unit} (blobs : Writable Storage)
+    (cp : Checkpoint Storage) (ret : α) (f1 f2 : Bool) {w : World}
     (hr : FixedJournal.RealOps.RestJ (fun _ => False) home w)
     (hb : f1 = true → WritableHeld blobs w ∧ (f2 = true →
       ∀ c ∈ writableCells blobs ++ dropFoot blobs w, c ∉ Buf.foot w (bufsOf cp.metadata._0)))
     (h2 : f2 = true → cp.metadata._0.state.blobs.size = 2)
-    (hcp : f2 = true → Buf.Bufs w (bufsOf cp.metadata._0 ++ [])) (hs : SafeAt I w) :
+    (hcp : f2 = true → Buf.Bufs w (bufsOf cp.metadata._0 ++ [])) (hs : V w) :
     (do
       let _ ← core.mem.drop_glue_if f1 blobs
       let _ ← core.mem.drop_glue_if f2 cp
-      pure ret).Always (SafeAt I) w := by
+      pure ret).Always V w := by
   -- The checkpoint, then the return.
-  have hcpA : ∀ v, SafeAt I v → (f2 = true → Buf.Bufs v (bufsOf cp.metadata._0 ++ [])) →
+  have hcpA : ∀ v, V v → (f2 = true → Buf.Bufs v (bufsOf cp.metadata._0 ++ [])) →
       (do
         let _ ← core.mem.drop_glue_if f2 cp
-        pure ret).Always (SafeAt I) v := by
+        pure ret).Always V v := by
     intro v hv hb2
     cases f2 with
     | false => exact M.always_bind.mpr ⟨M.always_pure.mpr hv, fun _ _ hr₁ => by
@@ -371,7 +449,7 @@ theorem exit_always {α : Type} {home : Config Unit} (blobs : Writable Storage)
         cases hr₁
         exact M.always_pure.mpr hv⟩
     | true =>
-      have hc := checkpoint_always cp (h2 rfl) (hb2 rfl) hv
+      have hc := checkpoint_always_gen hkst hcl cp (h2 rfl) (hb2 rfl) hv
       exact M.always_bind.mpr ⟨hc, fun _ _ hr₁ => M.always_pure.mpr (hc.result_ok hr₁)⟩
   cases f1 with
   | false =>
@@ -381,7 +459,7 @@ theorem exit_always {α : Type} {home : Config Unit} (blobs : Writable Storage)
     exact hcpA w hs hcp
   | true =>
     obtain ⟨hh, hout⟩ := hb rfl
-    have hA := writable_always blobs hr hh hs
+    have hA := writable_always_gen hq hkst hcl blobs hr hh hs
     have hW := drop_writable (home := home) (Backed := fun _ _ => True) blobs (dropFoot blobs w)
       w hr ⟨hh, fun _ h => h⟩
     refine M.always_bind.mpr
@@ -392,5 +470,20 @@ theorem exit_always {α : Type} {home : Config Unit} (blobs : Writable Storage)
       ⟨hc₁.1, fun c hm => hc₁.2 c (Buf.foot_lt hcpb c hm) fun h' => hout h c h' (by
         simpa only [List.append_nil] using hm)⟩
     exact (Buf.frame hcpb hk).1
+
+/-- `exit_always_gen` for crash safety. -/
+theorem exit_always {α : Type} {home : Config Unit} (blobs : Writable Storage)
+    (cp : Checkpoint Storage) (ret : α) (f1 f2 : Bool) {I : Disk → Prop} {w : World}
+    (hr : FixedJournal.RealOps.RestJ (fun _ => False) home w)
+    (hb : f1 = true → WritableHeld blobs w ∧ (f2 = true →
+      ∀ c ∈ writableCells blobs ++ dropFoot blobs w, c ∉ Buf.foot w (bufsOf cp.metadata._0)))
+    (h2 : f2 = true → cp.metadata._0.state.blobs.size = 2)
+    (hcp : f2 = true → Buf.Bufs w (bufsOf cp.metadata._0 ++ [])) (hs : SafeAt I w) :
+    (do
+      let _ ← core.mem.drop_glue_if f1 blobs
+      let _ ← core.mem.drop_glue_if f2 cp
+      pure ret).Always (SafeAt I) w :=
+  exit_always_gen (fun _ _ h hs => h.always hs) (fun fp => Buf.safeAt_staysStable fp I)
+    (fun b _ hv => Blob.always_close b hv) blobs cp ret f1 f2 hr hb h2 hcp hs
 
 end Commonware.Proofs.Journal.Model

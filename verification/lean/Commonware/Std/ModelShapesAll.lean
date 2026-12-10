@@ -118,6 +118,9 @@ a rule fails the build, so the list only shrinks.
  HashTable.reserveOne, HashTable.rehashGo      take the table by &mut and own nothing; the
                                                rehash guard of a hasher's panic is placeGo's
                                                (M.unwinding of the pending elements)
+ AHashMap.insert, AHashMap.remove              take the map by &mut and own nothing once the
+                                               key and value move into the call of HashMap's
+                                               (ahash src/hash_map.rs 185-187, 269-275)
  Join.await, try_join_all.pollElems,           awaits and polls: a panic of a poll unwinds
  TryJoinAll.poll                               through the poll model of Core (Future.join,
                                                PollOut)
@@ -138,6 +141,8 @@ a rule fails the build, so the list only shrinks.
   alloc.vec.Vec.retain
   Commonware.Std.HashTable.reserveOne
   Commonware.Std.HashTable.rehashGo
+  ahash.hash_map.AHashMap.insert
+  ahash.hash_map.AHashMap.remove
   futures_util.future.join.Join.await
   futures_util.future.try_join_all.pollElems
   futures_util.future.try_join_all.TryJoinAll.poll

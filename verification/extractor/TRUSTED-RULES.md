@@ -18,7 +18,7 @@ Each rule with the one sentence a reviewer must trust. The rest of each rule is 
 | unknown drops | drops.rs opaque_destruct | Generated files erase the fallback destructor, so every drop names an instance of its type. An external type without a model drops with pure () when drop_code finds no code in its drop, which the std drops and quiet_drop rules above decide. Its other drops, those of a trait object, of the hidden result of a declared function, of a type an unknown_drops entry names, of a Lean function (a closure) and of a futures Shared stay uninterpreted: Commonware.Std.unknown_drop, which no proof can unfold. |
 | modelled destructors | drops.rs guards_end_in_a_drop | A callee whose body is generated runs or passes on the drop of every value it takes, and so does a call of GIVE_BACK. A std model drops a value it does not keep through core.marker.Destruct, so it may take a type with a drop model whose hand instance of Destruct, at default priority, is that model (the generated file states the equation and Lean checks it). The destructors that a std model runs at types its caller chooses are those its binders take ([core.marker.Destruct T], or a class of no Rust trait whose instances take one): the extractor reads them from the model (stubs.rs open_destructs) and binds each by name at every call, and #check_model_drops (Core/ExtractedGuard.lean) refuses a model that takes one from Lean's fallback instead. The futures of the tickets that hand models make own no cleanup, so the drop of a ticket runs nothing: any code may lose one, and a future owes no drop for it. Any other callee given a value that holds a type with a drop model is refused. |
 | drops from rustc | drops_gen.rs | Every body runs, at each drop, at each suspension and on each unwind edge, what rustc's own drop elaboration runs there, one stack entry per destructor (Core/Drops.lean M.withDrops, M.onDrops; Core/Conc.lean M.cancel). Session 1 takes the elaboration from a clone of mir_promoted with its yield type cleared, run through rustc's analysis-to-runtime pass list. It checks every drop and flag of a body that is not a coroutine against the compiler's own query, and the drop path of every yield of a coroutine against the compiler's coroutine drop shim. The other drops of a coroutine rest on the clone: clearing the yield type is trusted to switch off only the coroutine transform, which runs after drop elaboration. A body whose elaborated MIR constant evaluation consumed is not checked (line U of the table). A value lent by &mut reaches the lender's drops through lent, one function per destructor, which replays the write-backs between the lender and the future: the value-passing translation of &mut is trusted there as everywhere. A function whose body is not generated takes lent like a generated one and promises nothing about it. A future not made by a coroutine of the crate (a hand-written future, a model of a dependency, a coroutine of another crate) takes no lent, and an await that needs one is a hard error. What the future of a dependency model runs when it is dropped is that model's. |
-| drop glue | emit_types.rs drop_chain, fields_kept | The destructor generated for a struct or an enum of this crate drops its fields in declaration order with one drop call each, one stack entry each (Core/Conc.lean M.dropParts), after the drop method of its Drop impl when it has one, as rustc's drop glue does: when a part panics the later parts still drop, and a panic that leaves one of them aborts. The parts drop the fields of the value the destructor was given, so a drop method that may change a field dropped after it is refused: its MIR writes, borrows mutably or raw a field through self, or hands self on. Trusted: a field that a drop method reaches through a shared borrow changes only through interior mutability, which the model keeps in the world (cells.rs) or refuses. |
+| drop glue | emit_types.rs drop_chain, fields_kept, lent_destructor | The destructor generated for a struct or an enum of this crate drops its fields in declaration order with one drop call each, one stack entry each (Core/Conc.lean M.dropParts), after the drop method of its Drop impl when it has one, as rustc's drop glue does: when a part panics the later parts still drop, and a panic that leaves one of them aborts. The parts drop the fields of the value the destructor was given, so a drop method that may change a field dropped after it (its MIR writes, borrows mutably or raw a field through self, or hands self on) is refused, unless it is the drop method of a struct that takes the drops of the fields as lent (sync_lent names it and unwind_edges selects it): then the parts drop the fields of the value the method returns, and where it panics the method runs their drops on self as it left it. Trusted: a field that a drop method reaches through a shared borrow changes only through interior mutability, which the model keeps in the world (cells.rs) or refuses. |
 | panic messages | lower.rs message_runs_code, never_unwinds, exact.rs fmt_model | A function of core::panicking that rustc marks as never unwinding (rustc_nounwind) is refused: Rust aborts there. Every other one unwinds after the panic hook. A call of core::panicking whose message formats a value of a type other than an integer, bool, char, str or String, behind references, is the call of its hand model, which formats the message as std's panic handler does before the unwind, then panics. A call whose model the hand models lack is a hard error. The types are read from the constructors of fmt::rt::Argument that the message is built from, back through the assignments and calls of the body: a message that comes from anywhere else counts as formatting code. Trusted: std's Display and Debug of those types write the message only, end and never panic. An impl of a core::fmt trait of another crate that rustc selects for generated code and that no hand model has an instance of is refused where it is selected. |
 | error payloads | drops.rs error_payloads | An io::Error or a dyn Error made outside the extraction (an OS error, std, a runtime backend) holds a payload whose drop releases memory only. Every value of a type argument of a call that generated code makes one with is checked as a payload. |
 | sizes | exact.rs sized_args | A hand model that declares [Commonware.Std.MemSize X] reads the size of X's argument and nothing else of its layout, but for the models of a hashbrown table, which take the control bytes of the table to align to its group width. Every call binds X to the size rustc lays its argument out with, or, where a type parameter of a function decides that size, to a binder of the function that each of its callers binds the same way. A call is refused at an argument whose Lean type stands for Rust types of other sizes, and at the element of a hashbrown table aligned to more than 8 bytes. |
@@ -44,12 +44,12 @@ the count of those whose goal holds a type Lean writes as its content (erased).
 | --- | --- | --- | --- |
 | byname | 245 | 2 | (self := N), N the instance generated for the impl rustc chose |
 | generated | 310 | 0 | letI with the instance generated for the impl rustc chose |
-| named | 1854 | 205 | letI with the hand model of a row of NAMED, the clone or the iterator of a reference, or the instance of a Lean future |
+| named | 1872 | 205 | letI with the hand model of a row of NAMED, the clone or the iterator of a reference, or the instance of a Lean future |
 | stub | 405 | 10 | letI with the stub generated for the impl rustc chose, which has no hand model: its methods are uninterpreted, and its binders are the impl's where clauses |
-| destructor | 4391 | 71 | letI with the destructor of the dropped type, by its Rust type (destructs.rs) |
+| destructor | 4597 | 71 | letI with the destructor of the dropped type, by its Rust type (destructs.rs) |
 | builtin | 34 | 4 | letI with the term of a row of BUILTIN for the builtin impl rustc chose, or the instance of a Lean future |
 | silent | 137 | 135 | letI with core.marker.Destruct.none: rustc gives the type no drop glue while a part it holds by reference has some |
-| binder | 65228 | 0 | the binder of the definition: rustc resolved the goal from a where clause |
+| binder | 65787 | 0 | the binder of the definition: rustc resolved the goal from a where clause |
 | forward | 34 | 34 | an impl of FORWARD: the clause below it, whose Lean goal is the same, is named in its place |
 | bridge | 3 | 1 | a bridge of guard.rs: the class of a bound, from the instance of the impl rustc chose, which is named |
 | unasked | 31 | 0 | no Lean instance above it takes it (cx.rs asks) |
@@ -103,7 +103,7 @@ Left to Lean's search: 0 instance arguments of Rust classes, by the guard. Each 
 | --- | --- | --- | --- | --- |
 | core::convert::From | alloc::string::String, &str | alloc.string.String.instFromStr | 3 | the hand model of impl From<&str> for String. Both are Lean strings, so its goal is From String String, where the instance of impl<T> From<T> for T also applies |
 | core::iter::traits::collect::IntoIterator | core::option::Option<T> | instIntoIteratorOption | 1 | the hand model of impl IntoIterator for Option<T>. Its goal IntoIterator (Option X) also meets the hand model of impl<I: Iterator> IntoIterator for I |
-| core::convert::From | T, T | core.convert.instFromSelf | 246 | the hand model of impl<T> From<T> for T, whose from(t) is t. Its head From X X is also the head of impl<T> From<T> for Box<T>, Box<T> being T in Lean |
+| core::convert::From | T, T | core.convert.instFromSelf | 247 | the hand model of impl<T> From<T> for T, whose from(t) is t. Its head From X X is also the head of impl<T> From<T> for Box<T>, Box<T> being T in Lean |
 | core::iter::traits::collect::IntoIterator | I | core.iter.instIntoIteratorIter instIntoIteratorPinnedIter | 37 8 | the hand models of impl<I: Iterator> IntoIterator for I, whose into_iter(self) is self, at the class and at the class of the bound (IntoIterator.Pinned). Its head IntoIterator X is an instance of the head of every impl of IntoIterator |
 | core::iter::traits::collect::IntoIterator | alloc::vec::Vec<T, A> | alloc.vec.instIntoIteratorVec instIntoIteratorPinnedArray | 5 2 | the hand models of impl IntoIterator for Vec<T, A>, at the class and at the class of the bound (IntoIterator.Pinned). Vec<T>, [T; N] and Box<[T]> are all Array T in Lean, and the model of impl<I: Iterator> IntoIterator for I meets every goal of the class |
 | core::iter::traits::collect::IntoIterator | [T; N] | core.array.instIntoIteratorArray instIntoIteratorPinnedArray | 2 10 | the hand models of impl IntoIterator for [T; N], at the class (of low priority) and at the class of the bound (IntoIterator.Pinned). Vec<T> is Array T in Lean too, and the models of impl IntoIterator for Vec<T, A> and of impl<I: Iterator> IntoIterator for I meet the goal |
@@ -250,22 +250,24 @@ Left to Lean's search: 0 instance arguments of Rust classes, by the guard. Each 
 | core::ops::bit::BitOrAssign | u32, u32 | instBitOrAssignU32 | 4 | the hand model of impl BitOrAssign for u32, u32 |
 | core::ops::bit::Shl | u32, usize | instShlU32Usize instOutput_SelfU32Usize | 4 4 | the hand model of impl Shl for u32, usize, as the class Shl and as the class of the bound Shl<usize, Output = u32> |
 | core::ops::bit::ShrAssign | u32, usize | instShrAssignU32Usize | 4 | the hand model of impl ShrAssign for u32, usize |
+| core::ops::deref::Deref | ahash::hash_map::AHashMap<K, V, S> | instDerefAHashMap | 0 | the hand model of impl Deref for ahash::hash_map::AHashMap<K, V, S> (Std/Sets.lean): the std HashMap it wraps |
 | core::ops::deref::Deref | alloc::string::String | instDerefString | 17 | the hand model of impl Deref for alloc::string::String |
 | core::ops::deref::Deref | core::cell::Ref<T> | instDerefRef | 0 | the hand model of impl Deref for core::cell::Ref<T> |
-| core::ops::deref::Deref | core::cell::RefMut<T> | instDerefRefMut | 0 | the hand model of impl Deref for core::cell::RefMut<T> |
+| core::ops::deref::Deref | core::cell::RefMut<T> | instDerefRefMut | 9 | the hand model of impl Deref for core::cell::RefMut<T> |
 | core::ops::deref::Deref | alloc::vec::Vec<T, A> | instDerefVec | 15 | the hand model of impl Deref for alloc::vec::Vec<T, A> |
 | core::ops::deref::Deref | lock_api::mutex::MutexGuard<R, T> | instDerefMutexGuard | 5 | the hand model of impl Deref for lock_api::mutex::MutexGuard<R, T> |
 | core::ops::deref::Deref | lock_api::rwlock::RwLockReadGuard<R, T> | instDerefRwLockReadGuard | 1 | the hand model of impl Deref for lock_api::rwlock::RwLockReadGuard<R, T> |
 | core::ops::deref::Deref | lock_api::rwlock::RwLockWriteGuard<R, T> | instDerefRwLockWriteGuard | 1 | the hand model of impl Deref for lock_api::rwlock::RwLockWriteGuard<R, T> |
+| core::ops::deref::DerefMut | ahash::hash_map::AHashMap<K, V, S> | instDerefMutAHashMap | 0 | the hand model of impl DerefMut for ahash::hash_map::AHashMap<K, V, S> (Std/Sets.lean): the std HashMap it wraps, and the wrapper of a new one |
 | core::ops::deref::DerefMut | alloc::vec::Vec<T, A> | instDerefMutVec | 7 | the hand model of impl DerefMut for alloc::vec::Vec<T, A> |
-| core::ops::deref::DerefMut | core::cell::RefMut<T> | instDerefMutRefMut | 0 | the hand model of impl DerefMut for core::cell::RefMut<T> |
+| core::ops::deref::DerefMut | core::cell::RefMut<T> | instDerefMutRefMut | 6 | the hand model of impl DerefMut for core::cell::RefMut<T> |
 | core::ops::deref::DerefMut | lock_api::mutex::MutexGuard<R, T> | instDerefMutMutexGuard | 4 | the hand model of impl DerefMut for lock_api::mutex::MutexGuard<R, T> |
 | core::ops::deref::DerefMut | lock_api::rwlock::RwLockWriteGuard<R, T> | instDerefMutRwLockWriteGuard | 1 | the hand model of impl DerefMut for lock_api::rwlock::RwLockWriteGuard<R, T> |
 | core::ops::range::RangeBounds | core::ops::range::RangeFull, T | instRangeBoundsRangeFull | 3 | the hand model of impl RangeBounds for core::ops::range::RangeFull, T |
 | core::ops::try_trait::FromResidual | core::option::Option<T>, core::option::Option<!> | instFromResidualOptionEmpty | 7 | the hand model of impl FromResidual for core::option::Option<T>, core::option::Option<!> |
-| core::ops::try_trait::FromResidual | core::result::Result<T, F>, core::result::Result<!, E> | instFromResidualResultEmptyOfFrom | 283 | the hand model of impl FromResidual for core::result::Result<T, F>, core::result::Result<!, E> |
+| core::ops::try_trait::FromResidual | core::result::Result<T, F>, core::result::Result<!, E> | instFromResidualResultEmptyOfFrom | 284 | the hand model of impl FromResidual for core::result::Result<T, F>, core::result::Result<!, E> |
 | core::ops::try_trait::Try | core::option::Option<T> | instTryOption | 7 | the hand model of impl Try for core::option::Option<T> |
-| core::ops::try_trait::Try | core::result::Result<T, E> | instTryResult | 283 | the hand model of impl Try for core::result::Result<T, E> |
+| core::ops::try_trait::Try | core::result::Result<T, E> | instTryResult | 284 | the hand model of impl Try for core::result::Result<T, E> |
 | core::slice::index::SliceIndex | core::ops::range::Range<usize>, [T] | instSliceIndexRange | 12 | the hand model of impl SliceIndex for core::ops::range::Range<usize>, [T] |
 | core::slice::index::SliceIndex | core::ops::range::RangeFrom<usize>, [T] | instSliceIndexRangeFrom | 13 | the hand model of impl SliceIndex for core::ops::range::RangeFrom<usize>, [T] |
 | core::slice::index::SliceIndex | core::ops::range::RangeFull, [T] | instSliceIndexRangeFull | 4 | the hand model of impl SliceIndex for core::ops::range::RangeFull, [T] |
@@ -434,6 +436,26 @@ Hand models of functions that own a value of a type parameter and take no destru
 | core.task.poll.Poll.map | T | moves the value of Ready into the closure |
 | lock_api.rwlock.RwLock.new | T | moves the value into the lock |
 
+## BUILT_UNDROPPED (discards.rs)
+
+Hand models of functions whose result holds values of a type parameter that they make by code of their caller, and that take no destructor of it: built_drops accepts their calls, because no value they made is left to drop when that code panics.
+
+| model | parameter | why |
+| --- | --- | --- |
+| core.bool.Bool.«then» | T | calls f once, when self is true, and returns its value at once |
+| core.iter.traits.iterator.Iterator.chain | U::IntoIter | calls other.into_iter() once, then Chain::new, which runs no code |
+| core.iter.traits.iterator.Iterator.collect | B | a wrong model: Rust's FromIterator pulls the items as it builds, so when next panics it drops the collection made so far and the iterator, and the model drains the iterator first and drops neither (the trust page, Iterator::collect into a Vec) |
+| core.mem.take | T | calls T::default once, then moves the old value out, which runs no code |
+| core.option.Option.map | U | calls f once, on the value of Some, and returns its value at once |
+| core.option.Option.unwrap_or_default | T | returns the value of Some, or calls T::default once at None and returns its value at once |
+| core.option.Option.unwrap_or_else | T | returns the value of Some, or calls f once at None and returns its value at once |
+| core.result.Result.map | U | calls op once, on the value of Ok, and returns its value at once |
+| core.result.Result.map_err | F | calls op once, on the value of Err, and returns its value at once |
+| core.result.Result.unwrap_or_else | T | returns the value of Ok, or calls op once at Err and returns its value at once |
+| core.task.poll.Poll.map | U | calls f once, on the value of Ready, and returns its value at once |
+| futures_util.stream.stream.StreamExt.poll_next_unpin | Self::Item | polls the stream once and returns its item at once |
+| std.thread.«local».LocalKey.«with» | R | calls f once and returns its value at once (try_with, then expect of an Ok) |
+
 ## CALLS_ONCE (discards.rs)
 
 Hand models that call their callable exactly once on every path, so they never drop it uncalled: check_closures accepts any callable at them.
@@ -510,18 +532,18 @@ An entry of a list that matches no item in the extraction is an error.
 
 | class | entries |
 | --- | --- |
-| WIRING | 315 |
+| WIRING | 327 |
 | CHECKED | 23 |
 | CHECKABLE | 7 |
-| HUMAN | 48 |
-| all | 393 |
+| HUMAN | 51 |
+| all | 408 |
 
 | list | WIRING | CHECKED | CHECKABLE | HUMAN |
 | --- | --- | --- | --- | --- |
 | atomic_cells | 0 | 0 | 0 | 1 |
 | base | 1 | 0 | 0 | 0 |
-| cells | 0 | 0 | 0 | 12 |
-| drop_models | 0 | 0 | 0 | 3 |
+| cells | 0 | 0 | 0 | 14 |
+| drop_models | 0 | 0 | 0 | 4 |
 | erase | 0 | 0 | 2 | 8 |
 | erase_params | 0 | 0 | 2 | 0 |
 | erased_objects | 0 | 0 | 0 | 4 |
@@ -532,13 +554,13 @@ An entry of a list that matches no item in the extraction is an error.
 | opaque | 11 | 20 | 0 | 8 |
 | quiet_drop | 0 | 1 | 0 | 2 |
 | quiet_events | 0 | 2 | 0 | 3 |
-| roots | 173 | 0 | 0 | 0 |
+| roots | 178 | 0 | 0 | 0 |
 | shared_reads | 0 | 0 | 1 | 0 |
-| sync_lent | 15 | 0 | 0 | 0 |
+| sync_lent | 19 | 0 | 0 | 0 |
 | tickets | 0 | 0 | 0 | 4 |
 | type_imports | 2 | 0 | 0 | 0 |
 | unknown_drops | 2 | 0 | 0 | 0 |
-| unwind_edges | 84 | 0 | 0 | 0 |
+| unwind_edges | 87 | 0 | 0 | 0 |
 | value_cells | 0 | 0 | 0 | 1 |
 | weak | 2 | 0 | 0 | 0 |
 
@@ -566,7 +588,7 @@ Observability code (events, spans, logs, metrics) changes no state the model has
 | commonware_storage | erased_objects | tracing_core::field::Value | a field value of an event or span: an impl records the value into the visitor of a subscriber, through the Debug or Display impl of the value at most (tracing::field::debug, display), assumed to change no modelled state |  |
 | commonware_storage | erased_objects | log::Log | the logger that tracing hands events to when no subscriber is set: it is asked whether a level is enabled and handed records, assumed to change no modelled state |  |
 
-#### hand model (15)
+#### hand model (16)
 
 A Lean model written by hand means what the Rust item does, for every caller.
 
@@ -587,6 +609,7 @@ A Lean model written by hand means what the Rust item does, for every caller.
 | commonware_storage | tickets | futures_util::future::future::shared::Shared | shares the reply of the ticket it was made from | peephole.rs checks that ticket blocks only read tickets |
 | commonware_storage | drop_models | commonware_runtime::utils::handle::Handle | Handle has no Drop impl: its drop is the drop glue of its state. tokio Receiver::drop closes the channel and drops a sent unread result (tokio-1.52.3 oneshot.rs:1245-1266), Inner::drop releases the wakers of the channel (:1444-1470), a boxed completion future runs its own drop where it stands, and the abort handle and the metric only release Arcs: nothing aborts the task or finishes its metric. The model (Std/HandleDrop.lean) drops the completion future where it stands: a ready handle drops its result, the future of from_future runs what it owes, the ticket of a started request runs nothing (Rust frees its reply at the drop or at the send). A spawned task has no handle in Lean: init has no model | drops.rs checks that the Destruct instance is the model. config_check.rs: the drop glue of each type it names, as rustc builds it, reaches the destructors dyn core::future::future::Future, tokio::sync::oneshot::Inner, tokio::sync::oneshot::Receiver and no others. Left to believe: the model does what they do |
 | commonware_utils | opaque | commonware_utils::futures::shared::State | the state every clone of a Shared refers to: the inner future, its output and the wakers of the waiting clones. Wakers are not modelled (DESIGN.md 6.2), so this type and every function that reads it stay opaque | the differential suite tests some models |
+| commonware_utils | drop_models | core::cell::RefMut | the guard model of Std/ThreadLocal.lean: its drop (BorrowRefMut::drop, core/src/cell.rs 2055-2061) frees the cell, and Rust wrote through the guard at once. The model (RefMut.drop) stores the value of the guard in the cell and frees it. Its field BorrowRefMut resets the borrow flag of the cell (BorrowRefMut::drop), which is that release | drops.rs checks that the Destruct instance is the model. config_check.rs: the drop glue of each type it names, as rustc builds it, reaches the destructors core::cell::BorrowRefMut and no others. Left to believe: the model does what they do |
 
 #### destructor (4)
 
@@ -599,7 +622,7 @@ The destructor of the type releases memory and runs no code the model could obse
 | commonware_storage | quiet_drop | commonware_codec::error::Error | its Wrapped variant frees a Box<dyn Error + Send + Sync>. A payload that generated code boxes is checked to run no code at its drop (drops.rs error_payloads). Assumed: a payload made outside the extraction releases memory only | config_check.rs: the drop glue of each type it names, as rustc builds it, reaches the destructors dyn core::error::Error and no others. Left to believe: what the reason says of them |
 | commonware_storage | no_drop | futures_util::future::future::shared::Shared | releases one reference to a ticket and its stored reply. Shared::drop removes the waker slot of the reference from the notifier under its mutex (futures-util-0.3.34 shared.rs:383-403). The last reference drops the ticket future or its output, which drops.rs follows through the output type | config_check.rs: the drop glue of each type it names, as rustc builds it, reaches the destructors futures_util::future::future::shared::Shared and no others. Left to believe: what the reason says of them |
 
-#### cell (13)
+#### cell (15)
 
 A copy of the Lean value of a type that holds state behind a shared reference is still right.
 
@@ -618,6 +641,8 @@ A copy of the Lean value of a type that holds state behind a shared reference is
 | commonware_utils | cells | core::sync::atomic::* | an atomic is a handle to a cell in the world (Core/Sync.lean) |  |
 | commonware_utils | cells | lock_api::* | a lock is a handle to a cell in the world (Core/Sync.lean) |  |
 | commonware_utils | cells | parking_lot::* | as lock_api |  |
+| commonware_utils | cells | core::cell::RefCell | a RefCell is a handle to a cell in the world (Std/ThreadLocal.lean) |  |
+| commonware_utils | cells | core::cell::RefMut | a guard holds the exclusive hold of the cell and the value behind it, which only the guard changes (Std/ThreadLocal.lean) |  |
 
 #### invariant (1)
 
@@ -685,9 +710,9 @@ The operations of skipped event code at the lines the entry lists cannot panic.
 | imports | 16 | a Lean module the generated files import (lake build) |
 | memory | 9 | a switch that makes the translation of raw memory, Arcs or atomics more exact |
 | opaque | 11 | the trait is a class generated from its declaration |
-| roots | 173 | selects what to extract. A pattern that matches nothing is an error (extract.rs) |
-| sync_lent | 15 | the function takes the drops of a caller whose unwind edge drops a value it borrows by &mut, and runs them at each of its unwind edges on the value as it left it (drops_gen.rs takes_sync_lent). A call of a function that no entry names is refused at such an edge, and a body that takes them is refused where it cannot run them exactly |
+| roots | 178 | selects what to extract. A pattern that matches nothing is an error (extract.rs) |
+| sync_lent | 19 | the function takes the drops of a caller whose unwind edge drops a value it borrows by &mut, and runs them at each of its unwind edges on the value as it left it (drops_gen.rs takes_sync_lent). A call of a function that no entry names is refused at such an edge, and a body that takes them is refused where it cannot run them exactly |
 | type_imports | 2 | a hand-model module that Types.lean imports (lake build) |
 | unknown_drops | 2 | the destructor stays uninterpreted, so no proof can use it |
-| unwind_edges | 84 | a panic in the function runs the drops of the unwind edge of the call, assert or drop that panicked, as rustc's cleanup blocks say (Core/Unwind.lean). Every other body ends at the panic without them |
+| unwind_edges | 87 | a panic in the function runs the drops of the unwind edge of the call, assert or drop that panicked, as rustc's cleanup blocks say (Core/Unwind.lean). Every other body ends at the panic without them |
 | weak | 2 | the atomics of the function are weak operations, the more general model. An access in a function that no entry lists is refused (weak.rs) |

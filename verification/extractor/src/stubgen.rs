@@ -501,12 +501,7 @@ fn fn_stub_sig<'tcx>(
             format!("(Future {})", product(parts))
         }
         (None, 1, 1) => {
-            let referent = out
-                .walk()
-                .find_map(|a| match a.as_type().map(|t| t.kind()) {
-                    Some(ty::Ref(_, inner, m)) if m.is_mut() => Some(*inner),
-                    _ => None,
-                });
+            let referent = crate::types::mut_referent(cx.tcx, out);
             let referent = cx.ty_in(referent.expect("counted"), span)?;
             format!("({plain} \u{d7} ({referent} \u{2192} M {}))", kept_tys[0])
         }

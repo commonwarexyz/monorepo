@@ -1,0 +1,2 @@
+cells = ["core::sync::atomic::* | test", "lock_api::* | test", "parking_lot::* | test"]
+drop_models = ["lock_api::mutex::MutexGuard | test | destructors: lock_api::mutex::MutexGuard"]

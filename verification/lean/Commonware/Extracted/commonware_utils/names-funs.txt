@@ -1,4 +1,9 @@
-# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b
+commonware_utils.thread_local.TakeCleanup.Drop.drop.closure_0
+commonware_utils.thread_local.TakeCleanup.Drop.drop
+commonware_utils.thread_local.TakeCleanup.disarm
+commonware_utils.thread_local.Cached.take.closure_0
+commonware_utils.thread_local.Cached.take
 commonware_utils.cache.SlotState.Default.default
 commonware_utils.cache.Cache.prefill
 commonware_utils.cache.Cache.find_slot_hashed.closure_0
@@ -45,6 +50,10 @@ commonware_utils.cache.SmallQueue.new
 commonware_utils.cache.MainRing.new
 commonware_utils.cache.GhostQueue.new
 commonware_utils.cache.Cache.new
+commonware_utils.thread_local.Cached.Drop.drop.closure_0
+commonware_utils.thread_local.Cached.Drop.drop
+commonware_utils.thread_local.Cached.Deref.deref
+commonware_utils.thread_local.Cached.DerefMut.deref_mut
 commonware_utils.futures.try_join_all.Indexed.Future.poll.closure_0.closure_0
 commonware_utils.futures.try_join_all.Indexed.Future.poll.closure_0
 commonware_utils.futures.try_join_all.Indexed.Future.poll

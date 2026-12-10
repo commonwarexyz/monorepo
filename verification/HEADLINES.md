@@ -20,11 +20,11 @@ something exists, or none) and the flags. A post that accepts divergence is part
 "every visited world" is a prefix-closed statement: it holds in every world a run passes
 through, also when the run stops early.
 
-A run of the model ends at a panic in a body that the targets key unwind_edges does not select. Rust
-goes on there to run the destructors of the live locals while it unwinds. So a post that allows a
-panic, and a fact of every visited world, say nothing of the worlds those destructors pass through.
-A post whose panic is never shows that no panic happens, and so no unwind. README.md, State of the
-claims, lists the bodies the key selects. It selects no body of commonware_storage.
+A body that the targets key unwind_edges does not select passes a panic on to its caller without the
+destructors that Rust runs for the live locals of its frame while it unwinds. So a post that allows
+a panic, and a fact of every visited world, say nothing of the worlds those destructors pass
+through. A post whose panic is never shows that no panic happens, and so no unwind. README.md, State
+of the claims, lists the bodies the key selects.
 
 Under "rests on" each entry lists what its statement reaches besides generated code, the
 models of dependencies and the Lean kernel (Commonware/Core/RestsOn.lean): code without a
@@ -39,17 +39,17 @@ run wrote differential/COVERAGE.md: on every arm, on some arms only, or never. A
 the function's own body, and a function without one ran on every arm once a case ran it. A function
 ran when a case called it, directly or through other code. HEADLINES-CONES.md names, per entry, the
 functions that ran on some arms only and those that never ran. The last section of this page lists
-the functions that no case ran by the number of headlines whose statement reaches them. Of the 19
+the functions that no case ran by the number of headlines whose statement reaches them. Of the 18
 headlines, 4 reach no generated function that a case ran (4 reach no generated function at all), and
 0 are about generated functions none of which a case ran.
 
-## Headlines over the public interface: 15
+## Headlines over the public interface: 14
 
 ### Commonware.Proofs.Interface.Paged.Real.realSpec
 
-About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, commonware_runtime::utils::buffer::paged::cache::CacheRef::new, commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size, commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more.
+About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::Drop::drop, commonware_runtime::iobuf::buf::IoBufMut::with_capacity, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more.
 
-Target: paged interface. The statement is the type `Spec`: an abstract view (blob name, page size, bytes, synced bytes), opaque relations `Rep`, `Opened`, `Trimmed` and one clause per public function. Proved for the generated writer on the model storage. Covered: Recovery::open, recoverable_prefix_len from 0, Recovery::truncate to its result, From<Recovery>, append and try_append of data that completes no page (try_append then answers Some), size, needs_sync, read_into, try_read_sync_into and read_at of a byte or more inside the page that holds the end, sync (needs_sync then answers no), start_sync (an opaque `Started`: the started sync covers every byte), wait_for_sync (after start_sync: every byte durable), try_snapshot, snapshot, and of the Sealed handle they return (an opaque `SRep` of the captured bytes): size, and read_into, try_read_sync_into and read_at inside its last page, with no I/O, and seal (a sealed handle of the bytes, every crash state keeps the synced bytes). On a blob as Storage::open returns it: Writer::read_range of a range inside the bytes recovery keeps (exactly those bytes) or ending past them (an error), and Writer::read_tail of at most those bytes (their length and the last bytes) or of more (an error), each leaving the disk as it was and Ok on a healthy run. Snapshot's promise that later appends preserve its view: an append that completes no page keeps a sealed handle held apart from the writer (`Both`) standing for its bytes. The bytes of a buffer list read_at returns are stated through its public functions: what IoBufs::coalesce and AsRef<[u8]> return (`Buf.Holds`). Not covered: the flush of full pages, reads below that page, Writer::new, the bounded scan, try_append_value, append_owned, read_at of no byte, the other reads, read_range and read_tail of a blob with pages past those recovery keeps, replay, the other methods of Sealed, Replay, what awaiting the handle of start_sync or seal makes durable, and that sync, start_sync and wait_for_sync keep a sealed handle. On a healthy run (no storage request fails, the process is not killed): Recovery::open from a fresh handle returns Ok, and so do recoverable_prefix_len on what it left and Recovery::truncate to its result, so the recovery calls return a writer. From a writer with no failed sync (`Unfailed`, which recovery returns): every call of a script returns Ok with its effect, seal returns Ok, and try_snapshot and snapshot return. A writer whose started sync failed on an unhealthy run reports that error from the next wait_for_sync or sync, as start_sync's doc says. Wrong writers that do less than the docs say, or fail on a healthy run, have no instance (PagedMutants), nor does an open, a scan or a truncate that returns an error, aborts, panics or never returns on a healthy run (PagedWitnessRuns), nor a truncate that does so, or returns the handle unchanged, only when it shrinks (PagedWitnessShrink), nor readers that return other bytes, an error on a healthy run, Ok past the bytes, or leave a request in flight, or die or never return on a healthy run (PagedReadWitness, PagedReadLoneWitness, PagedReadInflight, PagedReadTailWitness, PagedReadTailAbort). The cache is a premise (`CacheOk`), which the cache CacheRef::new returns meets (`newCache_spec`), with no I/O and the page size it was given; wrong constructors have no instance (PagedNewCacheWitness). No clause states what awaiting the handle that start_sync or seal returns does: a handle whose await panics meets the clauses. At the generated writer startAwait_real states the await of the handle of start_sync. Nothing states the handle of seal. The generated paged writer on the model storage meets the interface of `Interface/PagedSpec.lean`, for every world and every oracle.
+Target: paged interface. The statement is the type `Spec`: an abstract view (blob name, page size, bytes, synced bytes), opaque relations `Rep`, `Opened`, `Trimmed` and one clause per public function. Proved for the generated writer on the model storage. Covered: Recovery::open, recoverable_prefix_len from 0, Recovery::truncate to its result, From<Recovery>, append and try_append of data that completes no page (try_append then answers Some), size, needs_sync, read_into, try_read_sync_into and read_at inside the page that holds the end or of no byte at any offset, read_up_to into a new buffer from an offset in or past that page or of no byte (Ok with the bytes available and their count, an error when a byte is asked and none is left, a panic when the buffer has less room), sync (needs_sync then answers no), start_sync (an opaque `Started`: the started sync covers every byte), wait_for_sync (after start_sync: every byte durable), try_snapshot, snapshot, and of the Sealed handle they return (an opaque `SRep` of the captured bytes): size, and read_into, try_read_sync_into, read_at and read_up_to inside its last page or of no byte at any offset, with no I/O, and seal (a sealed handle of the bytes, every crash state keeps the synced bytes). On a blob as Storage::open returns it: Writer::read_range of a range inside the bytes recovery keeps (exactly those bytes) or ending past them (an error), and Writer::read_tail of at most those bytes (their length and the last bytes) or of more (an error), each leaving the disk as it was and Ok on a healthy run. Snapshot's promise that later appends preserve its view: an append that completes no page keeps a sealed handle held apart from the writer (`Both`) standing for its bytes. The bytes of a buffer list read_at returns are stated through its public functions: what IoBufs::coalesce and AsRef<[u8]> return (`Buf.Holds`). Sealed::replay of the handle (a replay of its bytes at position 0 when its pages fit u64) and the methods of Replay (seek_to, ensure, blob_size, is_exhausted, remaining, chunk, advance). Not covered: the flush of full pages, reads below that page, Writer::new, the bounded scan, try_append_value, append_owned, the other reads, read_range and read_tail of a blob with pages past those recovery keeps, Writer::replay, Replay::seek_to_range, an ensure that returns Ok on a healthy run, a nonempty chunk whenever a byte is buffered, and that sync, start_sync and wait_for_sync keep a sealed handle. On a healthy run (no storage request fails, the process is not killed): Recovery::open from a fresh handle returns Ok, and so do recoverable_prefix_len on what it left and Recovery::truncate to its result, so the recovery calls return a writer. From a writer with no failed sync (`Unfailed`, which recovery returns): every call of a script returns Ok with its effect, seal returns Ok, start_sync or seal and the await of the handle it returns return Ok, and try_snapshot and snapshot return. A writer whose started sync failed on an unhealthy run reports that error from the next wait_for_sync or sync, as start_sync's doc says. Wrong writers that do less than the docs say, or fail on a healthy run, have no instance (PagedMutants), nor does an open, a scan or a truncate that returns an error, aborts, panics or never returns on a healthy run (PagedWitnessRuns), nor a truncate that does so, or returns the handle unchanged, only when it shrinks (PagedWitnessShrink), nor readers that return other bytes, an error on a healthy run, Ok past the bytes, or leave a request in flight, or die or never return on a healthy run (PagedReadWitness, PagedReadLoneWitness, PagedReadInflight, PagedReadTailWitness, PagedReadTailAbort). Readers that fail a read of no byte past the end break their clauses (readFailsPast and its siblings, PagedMutants). The cache is a premise (`CacheOk`), which the cache CacheRef::new returns meets (`newCache_spec`), with no I/O and the page size it was given; wrong constructors have no instance (PagedNewCacheWitness). start_sync or seal, then an await of the completion handle it returns: Ok makes every byte durable, an error or a crash keeps the synced bytes, never a panic. Handles that panic when awaited have no instance (startSyncSpent_no_spec, sealSpent_no_spec), nor handles that fail on a healthy run (startSyncErrH_no_spec, sealErrH_no_spec). The await of a handle after later calls is not stated. The generated paged writer on the model storage meets the interface of `Interface/PagedSpec.lean`, for every world and every oracle.
 
 ```lean
 Commonware.Proofs.Interface.Paged.Real.realSpec : Spec realOps
@@ -147,17 +147,17 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
       commonware_runtime::utils::buffer::paged::read::PageReader::fill* (runtime)
   entries of targets.toml whose check does not run yet (CHECKABLE): 2
     bytes::buf::buf_impl::Buf (runtime), core::convert::AsRef (runtime)
-definitions of the proofs the statement uses: 19
-  Commonware.Proofs.Interface.BufSpec (1), Commonware.Proofs.Interface.MetadataSpec (1),
-  Commonware.Proofs.Interface.PagedSpec (15), Commonware.Proofs.MetadataRealInitCrash (1),
+definitions of the proofs the statement uses: 26
+  Commonware.Proofs.Interface.BufSpec (2), Commonware.Proofs.Interface.MetadataSpec (1),
+  Commonware.Proofs.Interface.PagedSpec (21), Commonware.Proofs.MetadataRealInitCrash (1),
   Commonware.Proofs.PagedRealClauses (1)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 5 written
 directly, group (a), 18 written directly, group (b), 70 written directly, group (e), 19 written
 directly, group (f)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
-  generated iobuf functions the statement reaches: 157
+  generated iobuf functions the statement reaches: 158
   buffer laws in the cone of the proof (theorems of LawProof/, the laws it names and those they rest
-  on): 1771
+  on): 1777
   model of bytes over raw memory (Std/BytesRaw.lean, BytesRep.lean, BytesMutRaw.lean): 31
   definitions and types
   meaning of raw memory (Core/RawPtr.lean, RawMem.lean, RawUninit.lean): 71 definitions and types
@@ -174,9 +174,12 @@ code that a proof covers is one (wp_read_at_alone, ReadTicket.quiet: #check_read
 instances: the 25 generated modules close Lean's search to the instances of Rust classes
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
-differential: of the 451 generated functions the statement reaches, 221 ran on every arm (32 of them
-branch), 104 on some arms only and 126 never ran. Of the 36 that the conclusion is about, 23 ran on
-every arm (1 of them branch), 3 on some arms only and 10 never ran
+differential: of the 458 generated functions the statement reaches, 222 ran on every arm (32 of them
+branch), 104 on some arms only and 132 never ran. Of the 41 that the conclusion is about, 26 ran on
+every arm (1 of them branch), 3 on some arms only and 12 never ran
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Paged.Real.recover_runs
 flags: 3
@@ -198,7 +201,7 @@ flags: 3
 
 ### Commonware.Proofs.Interface.Paged.Real.open_script_healthy_real
 
-About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, commonware_runtime::utils::buffer::paged::cache::CacheRef::new, commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size, commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more.
+About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::Drop::drop, commonware_runtime::iobuf::buf::IoBufMut::with_capacity, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more.
 
 Target: paged interface. Some instance of the interface at the generated functions is witnessed (each of its relations holds of a real run, and that run is healthy), and under it, from an openable disk, on a run of the recovery calls and a script on which every storage request succeeds: the recovery calls return a writer (Recovery::open, the scan and Recovery::truncate each return Ok: open_healthy, scan_healthy, truncate_healthy), every append, sync, start_sync, wait_for_sync and read of the script returns Ok, and the writer at its end stands for the view at the end of the script. Never an error, a panic, a crash or divergence on such a run. The generated writer returns Ok on a healthy run: some instance of the interface at the generated functions is witnessed (`recover_runs`: its example run is healthy and its recovery calls return Ok), and under it, from an openable disk, on a run of the recovery calls and a script on which every storage request succeeds (`M.Healthy`): the recovery calls return a writer, every call of the script returns Ok, and the writer at its end stands for the view at the end of the script with no failed sync (`Spec.open_script_healthy`, whose premises it takes: a fresh handle, a cache the instance accepts, a capacity that fits `u64` with a page, a page of room, a script in scope). Err, panic, crash, divergence: never on a healthy run.
 
@@ -316,19 +319,19 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
       commonware_runtime::utils::buffer::paged::read::PageReader::fill* (runtime)
   entries of targets.toml whose check does not run yet (CHECKABLE): 2
     bytes::buf::buf_impl::Buf (runtime), core::convert::AsRef (runtime)
-definitions of the proofs the statement uses: 32
-  Commonware.Proofs.Interface.BufSpec (1), Commonware.Proofs.Interface.MetadataSpec (1),
+definitions of the proofs the statement uses: 39
+  Commonware.Proofs.Interface.BufSpec (2), Commonware.Proofs.Interface.MetadataSpec (1),
   Commonware.Proofs.Interface.PagedMutants (1), Commonware.Proofs.Interface.PagedReal (1),
-  Commonware.Proofs.Interface.PagedSpec (18), Commonware.Proofs.Interface.PagedWitness (1),
+  Commonware.Proofs.Interface.PagedSpec (24), Commonware.Proofs.Interface.PagedWitness (1),
   Commonware.Proofs.MetadataRealInitCrash (1), Commonware.Proofs.PagedRealClauses (4),
   Commonware.Proofs.PagedWitnessRuns (4)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 5 written
 directly, group (a), 18 written directly, group (b), 70 written directly, group (e), 20 written
 directly, group (f)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
-  generated iobuf functions the statement reaches: 157
+  generated iobuf functions the statement reaches: 158
   buffer laws in the cone of the proof (theorems of LawProof/, the laws it names and those they rest
-  on): 1771
+  on): 1777
   model of bytes over raw memory (Std/BytesRaw.lean, BytesRep.lean, BytesMutRaw.lean): 31
   definitions and types
   meaning of raw memory (Core/RawPtr.lean, RawMem.lean, RawUninit.lean): 71 definitions and types
@@ -345,9 +348,12 @@ code that a proof covers is one (wp_read_at_alone, ReadTicket.quiet: #check_read
 instances: the 25 generated modules close Lean's search to the instances of Rust classes
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
-differential: of the 451 generated functions the statement reaches, 221 ran on every arm (32 of them
-branch), 104 on some arms only and 126 never ran. Of the 36 that the conclusion is about, 23 ran on
-every arm (1 of them branch), 3 on some arms only and 10 never ran
+differential: of the 458 generated functions the statement reaches, 222 ran on every arm (32 of them
+branch), 104 on some arms only and 132 never ran. Of the 41 that the conclusion is about, 26 ran on
+every arm (1 of them branch), 3 on some arms only and 12 never ran
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Paged.Real.open_script_healthy_premises_real
 flags: 3
@@ -369,7 +375,7 @@ flags: 3
 
 ### Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real
 
-About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, commonware_runtime::utils::buffer::paged::cache::CacheRef::new, commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size, commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more.
+About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::Drop::drop, commonware_runtime::iobuf::buf::IoBufMut::with_capacity, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more.
 
 Target: paged interface. Some instance of the interface at the generated functions is witnessed (each of its relations holds of a real run), and under it, from an openable disk (the handle `Storage::open` returns): the recovery calls, a script of writer calls, a crash at any point, then a new run whose caller builds its memory (the page cache among it), `Storage::open` of the name and the recovery calls. No append completes a page and reads lie in the page that holds the end. A crash state recovers bytes that start with the synced bytes of a point of the script: a lower bound with no premise on the checksum, stated at every visited world. It says no more than the bytes synced before the script (Spec.View.synced_trace_iff): the bytes of each sync that returned Ok are kept by prefix_then_reboot_real. The caches of both runs are premises (`CacheOk`, met by the cache CacheRef::new returns: `newCache_spec`), and the cache of a new run is met when its caller holds the memory of the first run. The first run needs room for two pages past its blob below the file limit. Every crash state of every visited world is at most one page longer than that blob, so the new run's room is derived, not assumed. Some instance of the interface at the generated functions is witnessed (`recover_runs`), and under it, from an openable disk: the recovery calls from the handle `Storage::open` returned, a script of writer calls, a crash at any point, then a new run on the crash state, whose caller builds its memory (the page cache among it) and then runs `Storage::open` and the recovery calls again (`open_script_then_reboot`, whose premises and outcomes it takes: a fresh handle on durable bytes `c`, a cache the instance accepts, a capacity that fits `u64` with a page, two pages of room past `c`, a script in scope from the recovered view. Ok: the writer stands for the view at the end of the script. Err: every crash state is one of a point of the script or of the recovery. Panic, divergence: never. In every visited world: every crash state recovers bytes that start with the synced bytes of a point of the script, and a new run on it recovers them). That says no more than the bytes synced before the script (`Spec.View.synced_trace_iff`): the bytes of each prefix that returned Ok are kept by `prefix_then_reboot_real`.
 
@@ -489,19 +495,19 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
       commonware_runtime::utils::buffer::paged::read::PageReader::fill* (runtime)
   entries of targets.toml whose check does not run yet (CHECKABLE): 2
     bytes::buf::buf_impl::Buf (runtime), core::convert::AsRef (runtime)
-definitions of the proofs the statement uses: 37
-  Commonware.Proofs.Interface.BufSpec (1), Commonware.Proofs.Interface.MetadataSpec (1),
+definitions of the proofs the statement uses: 44
+  Commonware.Proofs.Interface.BufSpec (2), Commonware.Proofs.Interface.MetadataSpec (1),
   Commonware.Proofs.Interface.PagedMutants (1), Commonware.Proofs.Interface.PagedReal (2),
-  Commonware.Proofs.Interface.PagedSpec (22), Commonware.Proofs.Interface.PagedWitness (1),
+  Commonware.Proofs.Interface.PagedSpec (28), Commonware.Proofs.Interface.PagedWitness (1),
   Commonware.Proofs.MetadataRealInitCrash (1), Commonware.Proofs.PagedRealClauses (4),
   Commonware.Proofs.PagedWitnessRuns (4)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 5 written
 directly, group (a), 18 written directly, group (b), 70 written directly, group (e), 20 written
 directly, group (f)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
-  generated iobuf functions the statement reaches: 157
+  generated iobuf functions the statement reaches: 158
   buffer laws in the cone of the proof (theorems of LawProof/, the laws it names and those they rest
-  on): 1771
+  on): 1777
   model of bytes over raw memory (Std/BytesRaw.lean, BytesRep.lean, BytesMutRaw.lean): 31
   definitions and types
   meaning of raw memory (Core/RawPtr.lean, RawMem.lean, RawUninit.lean): 71 definitions and types
@@ -518,9 +524,12 @@ code that a proof covers is one (wp_read_at_alone, ReadTicket.quiet: #check_read
 instances: the 25 generated modules close Lean's search to the instances of Rust classes
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
-differential: of the 451 generated functions the statement reaches, 221 ran on every arm (32 of them
-branch), 104 on some arms only and 126 never ran. Of the 36 that the conclusion is about, 23 ran on
-every arm (1 of them branch), 3 on some arms only and 10 never ran
+differential: of the 458 generated functions the statement reaches, 222 ran on every arm (32 of them
+branch), 104 on some arms only and 132 never ran. Of the 41 that the conclusion is about, 26 ran on
+every arm (1 of them branch), 3 on some arms only and 12 never ran
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Paged.Real.script_reboot_premises_real
 flags: 3
@@ -542,9 +551,9 @@ flags: 3
 
 ### Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
 
-About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, commonware_runtime::utils::buffer::paged::cache::CacheRef::new, commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size, commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more.
+About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::Drop::drop, commonware_runtime::iobuf::buf::IoBufMut::with_capacity, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more.
 
-Target: paged interface, at every prefix of a script. Some instance of the interface at the generated functions is witnessed, and under it, from an openable disk: the recovery calls and a script q1 ++ q2 of writer calls. Once the recovery calls and q1 returned Ok, a crash anywhere in q2 (in every world it passes through, the world of a failed call among them), then a new run on the crash state, recovers bytes that start with the bytes synced at the end of q1: every sync that returned Ok is kept through every later call, including one that fails. A lower bound with no premise on the checksum. The premises hold at a run whose synced bytes are [1, 2, 3]. A wait_for_sync that loses them and fails has no instance (waitForSyncForget_no_spec). The end-to-end statement at every prefix of a script, at the generated writer: some instance of the interface at the generated functions is witnessed (`recover_runs`), and under it, from an openable disk: the recovery calls from the handle `Storage::open` returned and a script `q1 ++ q2` of writer calls. Once the recovery calls and `q1` returned Ok, a crash anywhere in `q2`, then a new run on the crash state whose caller builds its memory and runs `Storage::open` and the recovery calls again, gives back bytes that start with the bytes synced at the end of `q1`. So every sync of `q1` that returned Ok is kept through every later call, including one that fails (`open_prefix_then_reboot`, whose premises and outcomes it takes: those of `script_then_reboot_real` for the script `q1 ++ q2`, and the run of `q1` returned Ok with the writer `s1` in world `w1`, from which the run of `q1 ++ q2` goes on with `q2`: `Spec.openThenScript_append`. The writer `s1` stands for the view at the end of `q1`. Ok, Err, panic, divergence of `q2`: as in `script_then_reboot_real`. In every world the run of `q2` passes through, `w1` and the world of an Err among them: every crash state recovers bytes that start with the synced bytes at the end of `q1`, and a new run on it recovers them). The premises hold at a run whose synced bytes are not empty (`prefix_reboot_premises_real`). A lower bound: no premise on the checksum.
+Target: paged interface, at every prefix of a script. Some instance of the interface at the generated functions is witnessed, and under it, from an openable disk: the recovery calls and a script q1 ++ q2 of writer calls. Once the recovery calls and q1 returned Ok, a crash anywhere in q2 (in every world it passes through, the world of a failed call among them), then a new run on the crash state, recovers bytes that start with the bytes synced at the end of q1, counting a start_sync that wait_for_sync then awaited with only reads between (View.finalS): every sync that returned Ok is kept through every later call, including one that fails. A lower bound with no premise on the checksum. The premises hold at a run whose synced bytes are [1, 2, 3], made durable by sync or by start_sync and wait_for_sync (pipelined_reboot_premises_real). A wait_for_sync that loses them and fails has no instance (waitForSyncForget_no_spec), nor one that returns before the started sync completes (waitNoWait_no_spec). The end-to-end statement at every prefix of a script, at the generated writer: some instance of the interface at the generated functions is witnessed (`recover_runs`), and under it, from an openable disk: the recovery calls from the handle `Storage::open` returned and a script `q1 ++ q2` of writer calls. Once the recovery calls and `q1` returned Ok, a crash anywhere in `q2`, then a new run on the crash state whose caller builds its memory and runs `Storage::open` and the recovery calls again, gives back bytes that start with the bytes synced at the end of `q1`, counting a sync that `start_sync` started and `wait_for_sync` then awaited (`View.finalS`). So every sync of `q1` that returned Ok is kept through every later call, including one that fails (`open_prefix_then_reboot`, whose premises and outcomes it takes: those of `script_then_reboot_real` for the script `q1 ++ q2`, and the run of `q1` returned Ok with the writer `s1` in world `w1`, from which the run of `q1 ++ q2` goes on with `q2`: `Spec.openThenScript_append`. The writer `s1` stands for the view at the end of `q1`. Ok, Err, panic, divergence of `q2`: as in `script_then_reboot_real`. In every world the run of `q2` passes through, `w1` and the world of an Err among them: every crash state recovers bytes that start with the synced bytes at the end of `q1`, and a new run on it recovers them). The premises hold at a run whose synced bytes are not empty (`prefix_reboot_premises_real`). A lower bound: no premise on the checksum.
 
 ```lean
 Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real :
@@ -568,12 +577,13 @@ Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real :
                         {w1 : World},
                         (Spec.openThenScript realOps b size cap cr buf o q1).result w =
                             Outcome.ok (core.result.Result.Ok s1) w1 →
-                          sp.Rep ((sp.recovered nm (UInt16.toNat p.val) c).final q1) s1 w1 ∧
+                          sp.Rep ((sp.recovered nm (UInt16.toNat p.val) c).finalS q1) s1 w1 ∧
                             wpv
                               (CrashThenReboot sp nm (UInt16.toNat p.val)
-                                [(sp.recovered nm (UInt16.toNat p.val) c).final q1])
+                                [(sp.recovered nm (UInt16.toNat p.val) c).finalS q1])
                               (Spec.runScript realOps q2 s1)
-                              (sp.scriptPost ((sp.recovered nm (UInt16.toNat p.val) c).final q1) q2)
+                              (sp.scriptPost ((sp.recovered nm (UInt16.toNat p.val) c).finalS q1)
+                                q2)
                               w1
 ```
 
@@ -671,19 +681,19 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
       commonware_runtime::utils::buffer::paged::read::PageReader::fill* (runtime)
   entries of targets.toml whose check does not run yet (CHECKABLE): 2
     bytes::buf::buf_impl::Buf (runtime), core::convert::AsRef (runtime)
-definitions of the proofs the statement uses: 37
-  Commonware.Proofs.Interface.BufSpec (1), Commonware.Proofs.Interface.MetadataSpec (1),
+definitions of the proofs the statement uses: 47
+  Commonware.Proofs.Interface.BufSpec (2), Commonware.Proofs.Interface.MetadataSpec (1),
   Commonware.Proofs.Interface.PagedMutants (1), Commonware.Proofs.Interface.PagedReal (2),
-  Commonware.Proofs.Interface.PagedSpec (22), Commonware.Proofs.Interface.PagedWitness (1),
+  Commonware.Proofs.Interface.PagedSpec (31), Commonware.Proofs.Interface.PagedWitness (1),
   Commonware.Proofs.MetadataRealInitCrash (1), Commonware.Proofs.PagedRealClauses (4),
   Commonware.Proofs.PagedWitnessRuns (4)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 5 written
 directly, group (a), 18 written directly, group (b), 70 written directly, group (e), 20 written
 directly, group (f)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
-  generated iobuf functions the statement reaches: 157
+  generated iobuf functions the statement reaches: 158
   buffer laws in the cone of the proof (theorems of LawProof/, the laws it names and those they rest
-  on): 1771
+  on): 1777
   model of bytes over raw memory (Std/BytesRaw.lean, BytesRep.lean, BytesMutRaw.lean): 31
   definitions and types
   meaning of raw memory (Core/RawPtr.lean, RawMem.lean, RawUninit.lean): 71 definitions and types
@@ -700,9 +710,12 @@ code that a proof covers is one (wp_read_at_alone, ReadTicket.quiet: #check_read
 instances: the 25 generated modules close Lean's search to the instances of Rust classes
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
-differential: of the 451 generated functions the statement reaches, 221 ran on every arm (32 of them
-branch), 104 on some arms only and 126 never ran. Of the 36 that the conclusion is about, 23 ran on
-every arm (1 of them branch), 3 on some arms only and 10 never ran
+differential: of the 458 generated functions the statement reaches, 222 ran on every arm (32 of them
+branch), 104 on some arms only and 132 never ran. Of the 41 that the conclusion is about, 26 ran on
+every arm (1 of them branch), 3 on some arms only and 12 never ran
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Paged.Real.prefix_reboot_premises_real
 flags: 3
@@ -722,170 +735,9 @@ flags: 3
     commonware_utils::cache::SlotState::take_reference
 ```
 
-### Commonware.Proofs.Interface.Paged.Real.startAwait_real
-
-About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, commonware_runtime::utils::buffer::paged::cache::CacheRef::new, commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size, commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more.
-
-Target: paged interface, the completion handle of start_sync. Some instance of the interface at the generated functions is witnessed, and under it, from a writer that stands for a view: start_sync, then an await of the handle it returns. Ok of the await: every crash state recovers bytes that start with every byte of the view. An error or a crash: they start with the synced bytes. Never a panic or divergence. Not a clause of the interface: an instance whose handles panic when awaited meets every clause (startSyncSpent_breaks). The handle of seal is not stated. `Writer::start_sync`, then an await of the handle it returns, at the generated writer: "Awaiting the returned [Handle] waits for the same durability guarantee as [Self::sync] for the state flushed by this call". Some instance of the interface at the generated functions is witnessed (`recover_runs`), and under it, from a writer that stands for a view (`Rep`, which the example's writer meets: `Witnessed`): - Ok of the await: every crash state recovers bytes that start with every byte of the view, in a world whose disk is well formed. - Err of start_sync or of the await, and a crash: they start with the synced bytes. - panic, divergence: never. Not a clause of `Spec`: an instance whose handles panic when awaited meets every clause (`startSyncSpent_breaks` refutes this statement for one). What awaiting the handle of `seal` makes durable is not stated.
-
-```lean
-Commonware.Proofs.Interface.Paged.Real.startAwait_real :
-  ∃ sp,
-    Witnessed sp ∧
-      ∀ (a : View)
-        (s :
-          commonware_runtime.utils.buffer.paged.writer.Writer Blob
-            commonware_runtime.utils.buffer.paged.writer.Append)
-        (w : World), sp.Rep a s w → wp (Spec.startAwait realOps s) (awaitPost sp.load a) w
-```
-
-```text
-outcomes:
-  terminal: Ok stated, Err stated, panic never, crash stated, divergence never (total)
-premises about code (an operation with a body, or a method of a variable instance):
-  none
-premises about constants written directly without a body:
-  none
-rests on, besides generated code, the meaning of Rust, the models of dependencies and the kernel:
-  uninterpreted Commonware code: 2. The claim holds whatever it does
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::read_after_page_fault
-      takes the write lock of the page cache (its Cell instance is generated) and then: the entry
-      API of a HashMap has no Lends model (Entry::Occupied::into_mut, VacantEntry::insert),
-      BatchRegistry::unregister_retired, Subscription::select and PageSource::wait are blocked
-      (targets.toml), and the functions of Shared stay opaque (wakers)
-    commonware_utils::futures::shared::State
-      modelled with the runtime this phase: utils/src/futures/shared.rs: the state every clone of a
-      Shared refers to, which holds the inner future, its output and the wakers of the waiting
-      clones. Wakers are not modelled (DESIGN.md 6.2), so it and every function that reads it stay
-      opaque. Shared, WeakShared and Inner are generated over it. It was inside the opaque Shared
-      before they were
-  uninterpreted code or types of dependencies, no model: 3
-    core::error::Error::Dyn, parking_lot::raw_mutex::RawMutex, parking_lot::raw_rwlock::RawRwLock
-  uninterpreted in hand models: 16
-    "Blob::read_at_buf is not modelled" (Opaque.pick in Commonware.Glue.instBlobBlob)
-    "Blob::read_many" (Opaque.pick in Commonware.Glue.instBlobBlob)
-    Commonware.Glue.expectedVersions (in Commonware.Glue.ErrorConv)
-    Commonware.Glue.foundVersion (in Commonware.Glue.ErrorConv)
-    Commonware.Glue.ioPayload (in Commonware.Glue.ErrorConv)
-    Commonware.Glue.payloadText (in Commonware.Glue.ErrorConv)
-    Commonware.Glue.readCapacity (in Commonware.Glue.Model)
-    Commonware.Std.Fmt.debugFmt (in Commonware.Std.Formatter)
-    Commonware.Std.Fmt.escapesUnicode (in Commonware.Std.Formatter)
-    Commonware.Std.Fmt.writeUninterpreted (in Commonware.Std.Formatter)
-    Commonware.Std.HashTable.target (in Commonware.Std.HashTableOps)
-    Commonware.Std.Iter.Fused (in Commonware.Std.Flatten)
-    Commonware.Std.Opaque.Ty (in Commonware.Std.Opaque)
-    Commonware.Std.ahashOf (in Commonware.Std.Sets)
-    Commonware.Std.crcOther (in Commonware.Std.CrcFast)
-    Commonware.Std.unknown_drop (in Commonware.Std.CoreData)
-  models that say less or other than what they model for some caller (TRUST.md): 7
-    Iterator::sum, RandomState::hash_one, Fuse in FlatMap, Arguments::from_str, VecDeque::extend,
-    Blob::write_at keeps its buffers, Drop of the Handle of a started read
-  hand models of Commonware code, declarations used:
-    Commonware.Glue.Destructors (1, glue), Commonware.Glue.ErrorConv (7, glue),
-    Commonware.Glue.Fresh (1, glue), Commonware.Glue.Instances (5, glue),
-    Commonware.Glue.Model (14, glue), Commonware.Glue.ReadMany (4, glue),
-    Commonware.Runtime.Blob (16, storage and crash model),
-    Commonware.Runtime.ClosureDefs (4, storage and crash model),
-    Commonware.Runtime.Complete (7, storage and crash model),
-    Commonware.Runtime.CompleteBlob (8, storage and crash model),
-    Commonware.Runtime.CompleteStorage (9, storage and crash model),
-    Commonware.Runtime.Crash (6, storage and crash model),
-    Commonware.Runtime.CrashRun (1, storage and crash model),
-    Commonware.Runtime.Disk (21, storage and crash model),
-    Commonware.Runtime.DiskCrash (9, storage and crash model),
-    Commonware.Runtime.ErrorProjection (3, storage and crash model),
-    Commonware.Runtime.FileOps (22, storage and crash model),
-    Commonware.Runtime.Healthy (8, storage and crash model),
-    Commonware.Runtime.ReadMany (12, storage and crash model),
-    Commonware.Runtime.Request (12, storage and crash model),
-    Commonware.Runtime.Storage (4, storage and crash model),
-    Commonware.Runtime.StorageCrashLaws (1, storage and crash model),
-    Commonware.Runtime.TapeLocal (1, storage and crash model),
-    Commonware.Runtime.Visited (2, storage and crash model),
-    Commonware.Runtime.VisitedWp (1, storage and crash model),
-    Commonware.Runtime.WorldCrashLaws (1, storage and crash model),
-    Commonware.Runtime.WorldRunLaws (1, storage and crash model),
-    Commonware.Std.Handle (7, runtime plumbing), Commonware.Std.HandleDrop (2, runtime plumbing)
-  trusted entries of targets.toml (HUMAN, reasons in TRUST.md): 28
-    observability:
-      tracing::* (runtime, crate-wide), tracing_core::* (runtime, crate-wide),
-      log::* (runtime, crate-wide), prometheus_client::* (runtime, crate-wide),
-      tracing_core::field::Value (runtime, crate-wide), log::Log (runtime, crate-wide)
-    hand model:
-      commonware_runtime::Blob (runtime), commonware_runtime::Blob::* (runtime),
-      commonware_runtime::Storage (runtime), commonware_runtime::Storage::* (runtime),
-      commonware_runtime::utils::handle::* (runtime),
-      commonware_runtime::utils::handle::Handle (runtime),
-      futures_util::future::future::shared::Shared (runtime),
-      commonware_utils::futures::shared::State (utils)
-    destructor:
-      futures_util::future::future::shared::Shared (runtime),
-      commonware_runtime::utils::buffer::paged::cache::Cache (runtime)
-    cell:
-      commonware_runtime::utils::handle::* (runtime), core::sync::atomic::* (runtime, utils),
-      lock_api::* (runtime, utils), parking_lot::* (runtime, utils),
-      futures_util::future::future::shared::Shared (runtime)
-    invariant: commonware_runtime::iobuf::* (runtime)
-    event panic:
-      commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open* (runtime),
-      commonware_runtime::utils::buffer::paged::read::PageReader::fill* (runtime)
-  entries of targets.toml whose check does not run yet (CHECKABLE): 2
-    bytes::buf::buf_impl::Buf (runtime), core::convert::AsRef (runtime)
-definitions of the proofs the statement uses: 33
-  Commonware.Proofs.Interface.BufSpec (1), Commonware.Proofs.Interface.MetadataSpec (1),
-  Commonware.Proofs.Interface.PagedMutants (1), Commonware.Proofs.Interface.PagedReal (1),
-  Commonware.Proofs.Interface.PagedSpec (19), Commonware.Proofs.Interface.PagedWitness (1),
-  Commonware.Proofs.MetadataRealInitCrash (1), Commonware.Proofs.PagedRealClauses (4),
-  Commonware.Proofs.PagedWitnessRuns (4)
-the proof reaches beyond the statement, with no assumption (the kernel checks it): 5 written
-directly, group (a), 18 written directly, group (b), 70 written directly, group (e), 20 written
-directly, group (f)
-buffers: the buffer code of runtime/src/iobuf is generated over raw memory
-  generated iobuf functions the statement reaches: 157
-  buffer laws in the cone of the proof (theorems of LawProof/, the laws it names and those they rest
-  on): 1771
-  model of bytes over raw memory (Std/BytesRaw.lean, BytesRep.lean, BytesMutRaw.lean): 31
-  definitions and types
-  meaning of raw memory (Core/RawPtr.lean, RawMem.lean, RawUninit.lean): 71 definitions and types
-  counting layer of the handles (Core/RawRep.lean, RawConcRep.lean, RawConc.lean): 0 definitions and
-  types
-  atomics of runtime/src/iobuf: each runs as one SeqCst step on a cell (atomic_cells of
-  targets.toml). Of the iobuf functions the statement reaches, 6 pass a weaker ordering, each with
-  its note in TRUST.md (Atomic accesses weaker than SeqCst in generated code)
-reads (TRUST.md, Reads that overlap a mutation): the model reads a blob at one instant, where the
-Blob contract lets a read that overlaps a write or resize see stages of it. The two agree on a read
-with no write or resize of its blob pending from issue to reply, and every read of the generated
-code that a proof covers is one (wp_read_at_alone, ReadTicket.quiet: #check_read_sites and
-#check_read_cones fail the build otherwise)
-instances: the 25 generated modules close Lean's search to the instances of Rust classes
-(Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
-search picks their instances
-differential: of the 451 generated functions the statement reaches, 221 ran on every arm (32 of them
-branch), 104 on some arms only and 126 never ran. Of the 36 that the conclusion is about, 23 ran on
-every arm (1 of them branch), 3 on some arms only and 10 never ran
-world premises: 0, listed in TRUST.md
-witness of the premises: Commonware.Proofs.Interface.Paged.Real.recover_runs
-flags: 3
-  bundle in the result
-    Commonware.Proofs.Interface.Paged.Spec
-  pending, in the cone
-    items: 16, see the report
-  weak atomic ordering
-    commonware_runtime::iobuf::owner::Owner::clone_shared,
-    commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
-    commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
-    commonware_runtime::iobuf::owner::Owner::release_record,
-    commonware_runtime::iobuf::owner::OwnerCell::load,
-    commonware_runtime::iobuf::owner::OwnerCell::promote,
-    commonware_utils::cache::SlotState::earned_promotion,
-    commonware_utils::cache::SlotState::record_hit, commonware_utils::cache::SlotState::reset,
-    commonware_utils::cache::SlotState::take_reference
-```
-
 ### Commonware.Proofs.Interface.Paged.Real.recover_runs
 
-About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, commonware_runtime::utils::buffer::paged::cache::CacheRef::new, commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size, commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more.
+About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::Drop::drop, commonware_runtime::iobuf::buf::IoBufMut::with_capacity, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more.
 
 Target: paged interface. Some instance of the interface at the generated functions is witnessed: each of its relations holds of a value the generated code returns. Runs computed by the kernel on a disk with one empty blob and an oracle that injects no failure: the recovery calls, append and sync return Ok and the writer stands for the appended bytes, all synced (Rep), and open, truncate, the recovery calls, start_sync and try_snapshot return values that are Opened, Trimmed, Unfailed, Started and Both. That run is healthy. A new run on a crash state whose caller holds the first run's memory accepts the cache and opens the blob. The cache is built from its fields: the kernel cannot run the generated CacheRef::new, whose page table depends on the uninterpreted hash group of the target. The clauses are not met vacuously: some instance of the interface at the generated functions has each of its relations hold of a value a real run of the generated code returns (`Witnessed`). On a disk that holds one empty blob, with the handle `Storage::open` returns on it (`Fresh`), a page cache of page size 8 that the instance accepts and some read options: the recovery calls, then `append [1, 2, 3]` and `sync`, return Ok, and the writer they return stands for the view whose bytes and synced bytes are `[1, 2, 3]`. `Recovery::open`, the recovery calls up to truncate, the recovery calls, `start_sync` and `try_snapshot` after them return values that are `Opened`, `Trimmed`, `Unfailed`, `Started` and `Both`. The run is healthy. A new run on a crash state whose caller holds the memory of the first run accepts the cache, and its `Storage::open` returns Ok.
 
@@ -986,19 +838,19 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
       commonware_runtime::utils::buffer::paged::read::PageReader::fill* (runtime)
   entries of targets.toml whose check does not run yet (CHECKABLE): 2
     bytes::buf::buf_impl::Buf (runtime), core::convert::AsRef (runtime)
-definitions of the proofs the statement uses: 31
-  Commonware.Proofs.Interface.BufSpec (1), Commonware.Proofs.Interface.MetadataSpec (1),
+definitions of the proofs the statement uses: 38
+  Commonware.Proofs.Interface.BufSpec (2), Commonware.Proofs.Interface.MetadataSpec (1),
   Commonware.Proofs.Interface.PagedMutants (1), Commonware.Proofs.Interface.PagedReal (1),
-  Commonware.Proofs.Interface.PagedSpec (17), Commonware.Proofs.Interface.PagedWitness (1),
+  Commonware.Proofs.Interface.PagedSpec (23), Commonware.Proofs.Interface.PagedWitness (1),
   Commonware.Proofs.MetadataRealInitCrash (1), Commonware.Proofs.PagedRealClauses (4),
   Commonware.Proofs.PagedWitnessRuns (4)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 5 written
 directly, group (a), 18 written directly, group (b), 70 written directly, group (e), 20 written
 directly, group (f)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
-  generated iobuf functions the statement reaches: 157
+  generated iobuf functions the statement reaches: 158
   buffer laws in the cone of the proof (theorems of LawProof/, the laws it names and those they rest
-  on): 1771
+  on): 1777
   model of bytes over raw memory (Std/BytesRaw.lean, BytesRep.lean, BytesMutRaw.lean): 31
   definitions and types
   meaning of raw memory (Core/RawPtr.lean, RawMem.lean, RawUninit.lean): 71 definitions and types
@@ -1015,9 +867,12 @@ code that a proof covers is one (wp_read_at_alone, ReadTicket.quiet: #check_read
 instances: the 25 generated modules close Lean's search to the instances of Rust classes
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
-differential: of the 451 generated functions the statement reaches, 221 ran on every arm (32 of them
-branch), 104 on some arms only and 126 never ran. Of the 36 that the conclusion is about, 23 ran on
-every arm (1 of them branch), 3 on some arms only and 10 never ran
+differential: of the 458 generated functions the statement reaches, 222 ran on every arm (32 of them
+branch), 104 on some arms only and 132 never ran. Of the 41 that the conclusion is about, 26 ran on
+every arm (1 of them branch), 3 on some arms only and 12 never ran
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 world premises: 0, listed in TRUST.md
 witness of the premises: none needed, the statement binds nothing and states that something exists
 flags: 3
@@ -1101,6 +956,9 @@ search picks their instances
 differential: of the 112 generated functions the statement reaches, 53 ran on every arm (4 of them
 branch), 35 on some arms only and 24 never ran. Of the 11 that the conclusion is about, 8 ran on
 every arm (1 of them branch), 3 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 97 of the 114 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 97
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Buf.Real.own_witness
 flags: 3
@@ -1235,6 +1093,9 @@ search picks their instances
 differential: of the 242 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 54 never ran. Of the 33 that the conclusion is about, 20 ran on
 every arm (0 of them branch), 4 on some arms only and 9 never ran
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Metadata.Real.resurrect_premises_real
 flags: 3
@@ -1370,6 +1231,9 @@ search picks their instances
 differential: of the 242 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 54 never ran. Of the 33 that the conclusion is about, 20 ran on
 every arm (0 of them branch), 4 on some arms only and 9 never ran
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Metadata.Real.reopen_put_real
 flags: 3
@@ -1509,6 +1373,9 @@ search picks their instances
 differential: of the 242 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 54 never ran. Of the 33 that the conclusion is about, 20 ran on
 every arm (0 of them branch), 4 on some arms only and 9 never ran
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Metadata.Real.written_put_real
 flags: 3
@@ -1531,7 +1398,7 @@ flags: 3
 
 About generated code: commonware_codec::codec::EncodeSize::encode_inline_size::default, commonware_codec::codec::EncodeSize::encode_inline_size_slice::default, commonware_codec::codec::EncodeSize::encode_size_slice::default, commonware_codec::codec::Read::read_array::default, commonware_codec::codec::Read::read_vec::default, commonware_codec::codec::T::EncodeSize::encode_inline_size_slice, and 27 more.
 
-Target: Metadata interface, bounded exceptions. The statement is the type `Pinned`: `Created`, and in every world that sync, put_sync, upsert_sync or start_sync passes through, also on a run that never returns, every cut of every crash state (the crash state among them, and every disk an open of it leaves when a crash stops its reset of a copy) reopens to the synced entries or to the entries of the commit, or holds a copy that passes the check of a reopen and is a prefix of a copy that the crash state holds torn in that world (PinV): a write the crash tore, or what a reset left of it, whose bytes pass the check by coincidence. No field reads the instance's `Torn` or `TornCut`. Proved for `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page). Not covered: the worlds after start_sync returns while its commit is in flight. The generated `Metadata<E, u64, VecU64>` on the model storage meets `Pinned`: `realCreated`, and in every world that `sync`, `put_sync`, `upsert_sync` or `start_sync` passes through, every cut of every crash state reopens to the synced entries or to the entries of the commit, or holds a copy that passes the check of a reopen and is a prefix of a copy that the crash state holds torn in that world (`sync_pinV_clauseD` and its siblings, `MetadataRealPinV.lean`).
+Target: Metadata interface, bounded exceptions. The statement is the type `Pinned`: `Created`, and in every world that sync, put_sync, upsert_sync or start_sync passes through, also on a run that never returns, every cut of every crash state (the crash state among them, and every disk an open of it leaves when a crash stops its reset of a copy) reopens to the synced entries or to the entries of the commit, or holds a copy that passes the check of a reopen and is a prefix of a copy that the crash state holds torn in that world (PinV): a write the crash tore, or what a reset left of it, that passes the check. TornAt counts some whole outcomes as torn, so such a copy may need no coincidence (Proofs/JournalTornScope.lean). No field reads the instance's `Torn` or `TornCut`. Proved for `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page). Not covered: the worlds after start_sync returns while its commit is in flight. The generated `Metadata<E, u64, VecU64>` on the model storage meets `Pinned`: `realCreated`, and in every world that `sync`, `put_sync`, `upsert_sync` or `start_sync` passes through, every cut of every crash state reopens to the synced entries or to the entries of the commit, or holds a copy that passes the check of a reopen and is a prefix of a copy that the crash state holds torn in that world (`sync_pinV_clauseD` and its siblings, `MetadataRealPinV.lean`).
 
 ```lean
 Commonware.Proofs.Interface.Metadata.Real.realPinned :
@@ -1646,6 +1513,9 @@ search picks their instances
 differential: of the 242 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 54 never ran. Of the 33 that the conclusion is about, 20 ran on
 every arm (0 of them branch), 4 on some arms only and 9 never ran
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Metadata.Real.script_premises_real
 flags: 3
@@ -1668,7 +1538,7 @@ flags: 3
 
 About generated code: commonware_codec::codec::EncodeSize::encode_inline_size::default, commonware_codec::codec::EncodeSize::encode_inline_size_slice::default, commonware_codec::codec::EncodeSize::encode_size_slice::default, commonware_codec::codec::Read::read_array::default, commonware_codec::codec::Read::read_vec::default, commonware_codec::codec::T::EncodeSize::encode_inline_size_slice, and 27 more.
 
-Target: Metadata interface. A script of public calls, a crash at any point, `Metadata::init` in the next runs, each of which may crash again. Proved for an instance of `Pinned` at `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page): its handles stand for views, among them the handle init returns on a storage with no blob. Covered: get, put, remove, sync, clear, get_mut, put_sync, keys, retain. Not covered: start_sync, destroy, upsert, upsert_sync, other key and value types. Scope: a crash state may also hold a torn image of a commit, or a prefix of one where an open's reset stopped, whose CRC-32C verifies by coincidence; a checksum coincidence is out of scope by the owner's rule. In every world the run passes through, the statement bounds both by the storage model, the same for every instance (PinV): a crash state, or a disk an open of it leaves, that reopens to neither the synced entries nor the entries of a point of the script holds a copy that passes the check and is a prefix of a copy that the crash state holds torn in that world. Without that bound the formula also held with every disk that passes the check, and every disk for a cut, as the exceptions (script_then_open_real_lax), a world the bound refuses (lax_pin_refused). A point of the script can be its start: after a sync that returned Ok this statement alone does not exclude a crash state that reopens to the entries before it; prefix_then_open_real does. Safety only: an error of init of a disk that reopens or of sync on a healthy machine is not excluded. A script on the generated store, a crash at any point, and `Metadata::init` in the next run.
+Target: Metadata interface. A script of public calls, a crash at any point, `Metadata::init` in the next runs, each of which may crash again. Proved for an instance of `Pinned` at `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page): its handles stand for views, among them the handle init returns on a storage with no blob. Covered: get, put, remove, sync, clear, get_mut, put_sync, keys, retain. Not covered: start_sync, destroy, upsert, upsert_sync, other key and value types. Scope: a crash state may also hold a torn image of a commit, or a prefix of one where an open's reset stopped, whose CRC-32C verifies by coincidence; a checksum coincidence is out of scope by the owner's rule. In every world the run passes through, the statement bounds both by the storage model, the same for every instance (PinV): a crash state, or a disk an open of it leaves, that reopens to neither the synced entries nor the entries of a point of the script holds a copy that passes the check and is a prefix of a copy that the crash state holds torn in that world. That bound also admits crash states that need no coincidence (Proofs/JournalTornScope.lean). Without that bound the formula also held with every disk that passes the check, and every disk for a cut, as the exceptions (script_then_open_real_lax), a world the bound refuses (lax_pin_refused). A point of the script can be its start: after a sync that returned Ok this statement alone does not exclude a crash state that reopens to the entries before it; prefix_then_open_real does. Safety only: an error of init of a disk that reopens or of sync on a healthy machine is not excluded. A script on the generated store, a crash at any point, and `Metadata::init` in the next run.
 
 ```lean
 Commonware.Proofs.Interface.Metadata.Real.script_then_open_real (ctx : Storage) :
@@ -1795,6 +1665,9 @@ search picks their instances
 differential: of the 242 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 54 never ran. Of the 33 that the conclusion is about, 20 ran on
 every arm (0 of them branch), 4 on some arms only and 9 never ran
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Metadata.Real.script_premises_real
 flags: 3
@@ -1817,7 +1690,7 @@ flags: 3
 
 About generated code: commonware_codec::codec::EncodeSize::encode_inline_size::default, commonware_codec::codec::EncodeSize::encode_inline_size_slice::default, commonware_codec::codec::EncodeSize::encode_size_slice::default, commonware_codec::codec::Read::read_array::default, commonware_codec::codec::Read::read_vec::default, commonware_codec::codec::T::EncodeSize::encode_inline_size_slice, and 27 more.
 
-Target: Metadata interface. A script of public calls at the point it speaks of: once the calls of a prefix returned Ok, the handle stands for the view at its end, every cut of every crash state there reopens to the synced entries of that view with no exception, and in every world the next call passes through every cut of every crash state reopens to the synced entries or the entries of that view or of the next call, or holds a copy that passes the check and is a prefix of a copy the crash state holds torn in that world (PinV). So no crash rolls back past a sync that returned Ok, but for a checksum coincidence (out of scope by the owner's rule). Proved for an instance of `Pinned` at `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page). Covered: get, put, remove, sync, clear, get_mut, put_sync, keys, retain. A script on the generated store at the point it speaks of: once a prefix returned Ok, no crash rolls back past it.
+Target: Metadata interface. A script of public calls at the point it speaks of: once the calls of a prefix returned Ok, the handle stands for the view at its end, every cut of every crash state there reopens to the synced entries of that view with no exception, and in every world the next call passes through every cut of every crash state reopens to the synced entries or the entries of that view or of the next call, or holds a copy that passes the check and is a prefix of a copy the crash state holds torn in that world (PinV). So no crash rolls back past a sync that returned Ok, but for such a copy: a checksum coincidence, or a crash state that needs none (Proofs/JournalTornScope.lean). Proved for an instance of `Pinned` at `Metadata<E, u64, Vec<u64>>` with at most 240 keys at each sync (one page). Covered: get, put, remove, sync, clear, get_mut, put_sync, keys, retain. A script on the generated store at the point it speaks of: once a prefix returned Ok, no crash rolls back past it.
 
 ```lean
 Commonware.Proofs.Interface.Metadata.Real.prefix_then_open_real (ctx : Storage) :
@@ -1953,6 +1826,9 @@ search picks their instances
 differential: of the 242 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 54 never ran. Of the 33 that the conclusion is about, 20 ran on
 every arm (0 of them branch), 4 on some arms only and 9 never ran
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Metadata.Real.prefix_premises_real
 flags: 3
@@ -2097,6 +1973,9 @@ search picks their instances
 differential: of the 242 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 54 never ran. Of the 33 that the conclusion is about, 20 ran on
 every arm (0 of them branch), 4 on some arms only and 9 never ran
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Metadata.Real.resurrect_premises_real
 flags: 3
@@ -2175,7 +2054,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     Commonware.Runtime.Complete (6, storage and crash model),
     Commonware.Runtime.CompleteBlob (8, storage and crash model),
     Commonware.Runtime.CompleteStorage (9, storage and crash model),
-    Commonware.Runtime.Crash (5, storage and crash model),
+    Commonware.Runtime.Crash (7, storage and crash model),
     Commonware.Runtime.CrashRun (1, storage and crash model),
     Commonware.Runtime.Disk (21, storage and crash model),
     Commonware.Runtime.DiskCrash (9, storage and crash model),
@@ -2186,6 +2065,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     Commonware.Runtime.Storage (3, storage and crash model),
     Commonware.Runtime.StorageCrashLaws (1, storage and crash model),
     Commonware.Runtime.Supervisor (4, storage and crash model),
+    Commonware.Runtime.TornUnit (13, storage and crash model),
     Commonware.Runtime.Visited (2, storage and crash model),
     Commonware.Runtime.VisitedWp (1, storage and crash model),
     Commonware.Runtime.WorldCrashLaws (1, storage and crash model),
@@ -2225,13 +2105,13 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     commonware_runtime::telemetry::metrics::MetricsExt::* (storage, crate-wide),
     commonware_storage::journal::contiguous::metrics::Metrics::new (storage, crate-wide),
     futures_util::stream::futures_unordered::FuturesUnordered::len (utils)
-definitions of the proofs the statement uses: 26
-  Commonware.Proofs.FixedJournalR3Pub (1), Commonware.Proofs.Interface.JournalSpec (16),
+definitions of the proofs the statement uses: 28
+  Commonware.Proofs.FixedJournalR3Pub (1), Commonware.Proofs.Interface.JournalSpec (18),
   Commonware.Proofs.Interface.MetadataSpec (1), Commonware.Proofs.JournalRealClauses (1),
   Commonware.Proofs.MetadataContract (3), Commonware.Proofs.MetadataRealInv (3),
   Commonware.Proofs.PagedWriterInv (1)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 1 without a body,
-5 written directly, group (a), 36 written directly, group (b), 78 written directly, group (e), 18
+5 written directly, group (a), 36 written directly, group (b), 63 written directly, group (e), 18
 written directly, group (f), 2 written directly, group (p)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
   generated iobuf functions the statement reaches: 159
@@ -2256,6 +2136,9 @@ search picks their instances
 differential: of the 532 generated functions the statement reaches, 288 ran on every arm (29 of them
 branch), 145 on some arms only and 99 never ran. Of the 7 that the conclusion is about, 7 ran on
 every arm (0 of them branch), 0 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 343 of the 534 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 214, commonware_storage 129
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Journal.Real.init_runs_real
 flags: 3
@@ -2321,6 +2204,7 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
 differential: the statement reaches no generated function
+unwind: the statement cone holds no generated function
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 1
@@ -2365,6 +2249,7 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
 differential: the statement reaches no generated function
+unwind: the statement cone holds no generated function
 world premises: 0, listed in TRUST.md
 witness of the premises: none needed, the statement binds nothing and states that something exists
 flags: 1
@@ -2415,6 +2300,7 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
 differential: the statement reaches no generated function
+unwind: the statement cone holds no generated function
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 1
@@ -2477,6 +2363,7 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
 differential: the statement reaches no generated function
+unwind: the statement cone holds no generated function
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 1
@@ -2622,6 +2509,9 @@ search picks their instances
 differential: of the 154 generated functions the statement reaches, 66 ran on every arm (9 of them
 branch), 25 on some arms only and 63 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 0 on some arms only and 1 never ran
+unwind: the targets key unwind_edges does not select 116 of the 156 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 116
 world premises: 3, listed in TRUST.md
 witness of the premises: none
 flags: 3
@@ -2763,6 +2653,9 @@ search picks their instances
 differential: of the 154 generated functions the statement reaches, 66 ran on every arm (9 of them
 branch), 25 on some arms only and 63 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 0 on some arms only and 1 never ran
+unwind: the targets key unwind_edges does not select 116 of the 156 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 116
 world premises: 7, listed in TRUST.md
 witness of the premises: none
 flags: 3
@@ -2909,6 +2802,9 @@ search picks their instances
 differential: of the 154 generated functions the statement reaches, 66 ran on every arm (9 of them
 branch), 25 on some arms only and 63 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 0 on some arms only and 1 never ran
+unwind: the targets key unwind_edges does not select 116 of the 156 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 116
 world premises: 7, listed in TRUST.md
 witness of the premises: none
 flags: 3
@@ -3062,6 +2958,9 @@ search picks their instances
 differential: of the 211 generated functions the statement reaches, 105 ran on every arm (13 of them
 branch), 59 on some arms only and 47 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 134 of the 212 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 134
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 3
@@ -3090,7 +2989,7 @@ premise on the owner destructors comes from a footprint lemma of its proof and i
 
 About generated code: commonware_codec::codec::EncodeSize::encode_inline_size::default, commonware_codec::codec::T::EncodeSize::encode_inline_size_slice, commonware_codec::codec::T::EncodeSize::encode_size, commonware_codec::codec::T::EncodeSize::encode_size_slice, commonware_codec::codec::Write::write_bufs::default, commonware_codec::codec::Write::write_slice::default, and 9 more.
 
-Target: fixed journal interface. The generated journal of `u64` items has an instance of `Fresh` at its public functions (`realFresh`). A script of sync, commit, size and pruning_boundary from a handle that meets its `Rep`, with a crash at any point: Ok gives a handle of the view at the end of the script, no panic, no divergence. The crash states meet `Keeps` of the instance, which `Fresh` does not pin, or meet its exception `Torn`, which `Fresh` bounds by the bytes alone (`TornOf`, `torn_crc`: a checkpoint copy ends in the CRC-32C of the bytes before it, or a page holds a CRC slot that verifies, as a copy a commit wrote whole does). An instance may take `Keeps` true of every disk and `Torn` false, so this says nothing of the bytes a crash leaves: a journal whose sync and commit write nothing meets it (`JournalTornScope.noop_fresh`). `Spec.torn_pin` pins `Torn` to a unit torn at the world of the crash (no instance yet). Not proved: `init_spec` (what a reopen of a crash state returns). A script of `sync`, `commit`, `size` and `pruning_boundary` on the generated journal of `u64` items, run from a handle.
+Target: fixed journal interface. The generated journal of `u64` items has an instance of `Fresh` at its public functions (`realFresh`). A script of sync, commit, size and pruning_boundary from a handle that meets its `Rep`, with a crash at any point: Ok gives a handle of the view at the end of the script, no panic, no divergence. The crash states meet `Keeps` of the instance, which `Fresh` does not pin, or meet its exception `Torn`, which `Live` pins to a unit torn at the world of the crash (`TornOf`, `torn_pin`: a checkpoint copy that ends in the CRC-32C of the bytes before it, or a CRC slot of a page of the blob of a section of the view that verifies, with bytes that no crash of that world leaves when each pending write and resize lands entirely or not at all). An instance may take `Keeps` true of every disk and `Torn` false, so this says nothing of the bytes a crash leaves: a journal whose sync and commit write nothing meets it (`JournalTornScope.noop_fresh`). Not proved: `init_spec` (what a reopen of a crash state returns). A script of `sync`, `commit`, `size` and `pruning_boundary` on the generated journal of `u64` items, run from a handle.
 
 ```lean
 Commonware.Proofs.Interface.Journal.Real.live_script_real
@@ -3157,7 +3056,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     Commonware.Runtime.Complete (6, storage and crash model),
     Commonware.Runtime.CompleteBlob (8, storage and crash model),
     Commonware.Runtime.CompleteStorage (9, storage and crash model),
-    Commonware.Runtime.Crash (5, storage and crash model),
+    Commonware.Runtime.Crash (7, storage and crash model),
     Commonware.Runtime.CrashRun (1, storage and crash model),
     Commonware.Runtime.Disk (22, storage and crash model),
     Commonware.Runtime.DiskCrash (9, storage and crash model),
@@ -3170,6 +3069,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     Commonware.Runtime.StorageCrashLaws (1, storage and crash model),
     Commonware.Runtime.Supervisor (4, storage and crash model),
     Commonware.Runtime.TapeLocal (1, storage and crash model),
+    Commonware.Runtime.TornUnit (13, storage and crash model),
     Commonware.Runtime.Visited (2, storage and crash model),
     Commonware.Runtime.VisitedWp (1, storage and crash model),
     Commonware.Runtime.WorldCrashLaws (1, storage and crash model),
@@ -3209,13 +3109,13 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     commonware_runtime::telemetry::metrics::MetricsExt::* (storage, crate-wide),
     commonware_storage::journal::contiguous::metrics::Metrics::new (storage, crate-wide),
     futures_util::stream::futures_unordered::FuturesUnordered::len (utils)
-definitions of the proofs the statement uses: 43
+definitions of the proofs the statement uses: 45
   Commonware.LawProof.WithinCalc (3), Commonware.Proofs.FixedJournalR3Pub (1),
-  Commonware.Proofs.Interface.JournalSpec (31), Commonware.Proofs.Interface.MetadataSpec (1),
+  Commonware.Proofs.Interface.JournalSpec (33), Commonware.Proofs.Interface.MetadataSpec (1),
   Commonware.Proofs.JournalRealClauses (1), Commonware.Proofs.MetadataContract (3),
   Commonware.Proofs.MetadataRealInv (3)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 2 without a body,
-5 written directly, group (a), 52 written directly, group (b), 97 written directly, group (e), 19
+5 written directly, group (a), 52 written directly, group (b), 82 written directly, group (e), 19
 written directly, group (f), 2 written directly, group (p)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
   generated iobuf functions the statement reaches: 159
@@ -3240,6 +3140,9 @@ search picks their instances
 differential: of the 532 generated functions the statement reaches, 288 ran on every arm (29 of them
 branch), 145 on some arms only and 99 never ran. Of the 15 that the conclusion is about, 9 ran on
 every arm (0 of them branch), 1 on some arms only and 5 never ran
+unwind: the targets key unwind_edges does not select 343 of the 534 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 214, commonware_storage 129
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Journal.Real.init_runs_real
 flags: 4
@@ -3272,7 +3175,7 @@ premise on the owner destructors comes from a footprint lemma of its proof and i
 
 About generated code: commonware_codec::codec::EncodeSize::encode_inline_size::default, commonware_codec::codec::T::EncodeSize::encode_inline_size_slice, commonware_codec::codec::T::EncodeSize::encode_size, commonware_codec::codec::T::EncodeSize::encode_size_slice, commonware_codec::codec::Write::write_bufs::default, commonware_codec::codec::Write::write_slice::default, and 9 more.
 
-Target: fixed journal interface. The statement is the type `Appends`: `Live` and the clause of append. Proved for `Journal<Storage, u64>` on the fast path of append: the item lands in the blob that holds the pruning boundary without filling it, its eight bytes fit the page the items of that blob end in, and the size after it fits `u64` (`AppendFits`). `Rep` as for `realLive`, and every crash state is in the scope of a reopen: no blob in `{p}`, at most the tail blob in `{p}-blobs`, a watermark in the store, room for a page and for four commits (`RealRepS`). `Keeps` also bounds the items from above: a crash state backs no position at or above the size, but for a torn tail page whose CRC slot verifies by coincidence, and it is in the scope of the recovery theorems (`KeepsS`, `ScopeJ`, `RealTornU`). Not covered: an append that fills a page or a blob (the slow path, the rollover to a new blob), item types other than `u64`. Alone the type says nothing (`Appends.vacuous`), as for `realLive`. The generated `Journal<Storage, u64>` on the model storage meets the clauses of `Appends` (`Interface/JournalSpec.lean`): the clauses of `Live` and the clause of `append`, for every world and every oracle, with crash states bounded from above and in the scope of a reopen.
+Target: fixed journal interface. The statement is the type `Appends`: `Live` and the clause of append. Proved for `Journal<Storage, u64>` on the fast path of append: the item lands in the blob that holds the pruning boundary without filling it, its eight bytes fit the page the items of that blob end in, and the size after it fits `u64` (`AppendFits`). `Rep` as for `realLive`, and every crash state is in the scope of a reopen: no blob in `{p}`, at most the tail blob in `{p}-blobs`, a watermark in the store, room for a page and for four commits (`RealRepS`). `Keeps` also bounds the items from above: a crash state backs no position at or above the size, but for a torn tail page whose CRC slot verifies by coincidence, torn at the world of the crash, and it is in the scope of the recovery theorems (`KeepsS`, `ScopeJ`, `RealTornS`). Not covered: an append that fills a page or a blob (the slow path, the rollover to a new blob), item types other than `u64`. Alone the type says nothing (`Appends.vacuous`), as for `realLive`. The generated `Journal<Storage, u64>` on the model storage meets the clauses of `Appends` (`Interface/JournalSpec.lean`): the clauses of `Live` and the clause of `append`, for every world and every oracle, with crash states bounded from above and in the scope of a reopen.
 
 ```lean
 Commonware.Proofs.Interface.Journal.Real.realAppends
@@ -3331,7 +3234,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     Commonware.Runtime.Complete (6, storage and crash model),
     Commonware.Runtime.CompleteBlob (8, storage and crash model),
     Commonware.Runtime.CompleteStorage (9, storage and crash model),
-    Commonware.Runtime.Crash (5, storage and crash model),
+    Commonware.Runtime.Crash (7, storage and crash model),
     Commonware.Runtime.CrashRun (1, storage and crash model),
     Commonware.Runtime.Disk (21, storage and crash model),
     Commonware.Runtime.DiskCrash (9, storage and crash model),
@@ -3342,6 +3245,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     Commonware.Runtime.Storage (3, storage and crash model),
     Commonware.Runtime.StorageCrashLaws (1, storage and crash model),
     Commonware.Runtime.Supervisor (4, storage and crash model),
+    Commonware.Runtime.TornUnit (13, storage and crash model),
     Commonware.Runtime.Visited (2, storage and crash model),
     Commonware.Runtime.VisitedWp (1, storage and crash model),
     Commonware.Runtime.WorldCrashLaws (1, storage and crash model),
@@ -3381,13 +3285,13 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     commonware_runtime::telemetry::metrics::MetricsExt::* (storage, crate-wide),
     commonware_storage::journal::contiguous::metrics::Metrics::new (storage, crate-wide),
     futures_util::stream::futures_unordered::FuturesUnordered::len (utils)
-definitions of the proofs the statement uses: 32
+definitions of the proofs the statement uses: 34
   Commonware.LawProof.WithinCalc (3), Commonware.Proofs.FixedJournalR3Pub (1),
-  Commonware.Proofs.Interface.JournalSpec (20), Commonware.Proofs.Interface.MetadataSpec (1),
+  Commonware.Proofs.Interface.JournalSpec (22), Commonware.Proofs.Interface.MetadataSpec (1),
   Commonware.Proofs.JournalRealClauses (1), Commonware.Proofs.MetadataContract (3),
   Commonware.Proofs.MetadataRealInv (3)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 1 without a body,
-5 written directly, group (a), 36 written directly, group (b), 80 written directly, group (e), 19
+5 written directly, group (a), 36 written directly, group (b), 65 written directly, group (e), 19
 written directly, group (f), 2 written directly, group (p)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
   generated iobuf functions the statement reaches: 159
@@ -3412,6 +3316,9 @@ search picks their instances
 differential: of the 532 generated functions the statement reaches, 288 ran on every arm (29 of them
 branch), 145 on some arms only and 99 never ran. Of the 15 that the conclusion is about, 9 ran on
 every arm (0 of them branch), 1 on some arms only and 5 never ran
+unwind: the targets key unwind_edges does not select 343 of the 534 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 214, commonware_storage 129
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Journal.Real.init_runs_real
 flags: 4
@@ -3443,7 +3350,7 @@ premise on the owner destructors comes from a footprint lemma of its proof and i
 
 About generated code: commonware_codec::codec::EncodeSize::encode_inline_size::default, commonware_codec::codec::T::EncodeSize::encode_inline_size_slice, commonware_codec::codec::T::EncodeSize::encode_size, commonware_codec::codec::T::EncodeSize::encode_size_slice, commonware_codec::codec::Write::write_bufs::default, commonware_codec::codec::Write::write_slice::default, and 9 more.
 
-Target: fixed journal interface. The statement is the type `Fresh`: `Appends`, `Journal::init` in a new run on a storage with no blob returns on every healthy run a handle that meets `Rep` for the view of no item with a sync left (on every run an Ok result does), and on a healthy run sync, commit and append return Ok. Proved for `Journal<Storage, u64>` (`realFresh`). The new run: the caller built the page cache, the partition name is valid and has at most 246 bytes (init opens `{partition}-metadata`, nine bytes longer: with 247 bytes it returns an error on every healthy run, init_letters246_refused), the write buffer fits once rounded to whole pages (`NextRunR`, `CfgOk`), and a whole blob and two pages fit the file limit (`NextRunS`, `CfgFits`: not checked by init). `Torn` is bounded by disks whose bytes pass the check of a reopen (`torn_crc`), not pinned to a torn unit (`Spec.torn_pin`). Not pinned: `Keeps`, which only `init_spec` of `Spec` pins (no instance yet): a journal whose sync and commit write nothing also meets `Fresh` (`JournalTornScope.noop_fresh`). The generated `Journal<Storage, u64>` started from an empty storage meets `Fresh`: `realAppends`, `Journal::init` in a new run on a storage with no blob returns on a healthy run a handle of a journal of no item in the scope of a reopen (`init_empty_clauseS`), and on a healthy run `sync`, `commit` and `append` return Ok (`sync_ok_clause`, `commit_ok_clause`, `append_ok_real`). Its new run is `NextRunS`: `NextRunR` for a configuration whose blobs fit the file limit (`CfgFits`).
+Target: fixed journal interface. The statement is the type `Fresh`: `Appends`, `Journal::init` in a new run on a storage with no blob returns on every healthy run a handle that meets `Rep` for the view of no item with a sync left (on every run an Ok result does), and on a healthy run sync, commit and append return Ok. Proved for `Journal<Storage, u64>` (`realFresh`). The new run: the caller built the page cache, the partition name is valid and has at most 246 bytes (init opens `{partition}-metadata`, nine bytes longer: with 247 bytes it returns an error on every healthy run, init_letters246_refused), the write buffer fits once rounded to whole pages (`NextRunR`, `CfgOk`), and a whole blob and two pages fit the file limit (`NextRunS`, `CfgFits`: not checked by init). `Torn` is pinned to a unit torn at the world of the crash (`torn_pin`). Not pinned: `Keeps`, which only `init_spec` of `Spec` pins (no instance yet): a journal whose sync and commit write nothing also meets `Fresh` (`JournalTornScope.noop_fresh`). The generated `Journal<Storage, u64>` started from an empty storage meets `Fresh`: `realAppends`, `Journal::init` in a new run on a storage with no blob returns on a healthy run a handle of a journal of no item in the scope of a reopen (`init_empty_clauseS`), and on a healthy run `sync`, `commit` and `append` return Ok (`sync_ok_clause`, `commit_ok_clause`, `append_ok_real`). Its new run is `NextRunS`: `NextRunR` for a configuration whose blobs fit the file limit (`CfgFits`).
 
 ```lean
 Commonware.Proofs.Interface.Journal.Real.realFresh [LawProof.OwnerDropsRun RawBytes.callerOwners] :
@@ -3502,7 +3409,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     Commonware.Runtime.Complete (6, storage and crash model),
     Commonware.Runtime.CompleteBlob (8, storage and crash model),
     Commonware.Runtime.CompleteStorage (9, storage and crash model),
-    Commonware.Runtime.Crash (5, storage and crash model),
+    Commonware.Runtime.Crash (7, storage and crash model),
     Commonware.Runtime.CrashRun (1, storage and crash model),
     Commonware.Runtime.Disk (22, storage and crash model),
     Commonware.Runtime.DiskCrash (9, storage and crash model),
@@ -3515,6 +3422,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     Commonware.Runtime.StorageCrashLaws (1, storage and crash model),
     Commonware.Runtime.Supervisor (4, storage and crash model),
     Commonware.Runtime.TapeLocal (1, storage and crash model),
+    Commonware.Runtime.TornUnit (13, storage and crash model),
     Commonware.Runtime.Visited (2, storage and crash model),
     Commonware.Runtime.VisitedWp (1, storage and crash model),
     Commonware.Runtime.WorldCrashLaws (1, storage and crash model),
@@ -3554,13 +3462,13 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     commonware_runtime::telemetry::metrics::MetricsExt::* (storage, crate-wide),
     commonware_storage::journal::contiguous::metrics::Metrics::new (storage, crate-wide),
     futures_util::stream::futures_unordered::FuturesUnordered::len (utils)
-definitions of the proofs the statement uses: 35
+definitions of the proofs the statement uses: 37
   Commonware.LawProof.WithinCalc (3), Commonware.Proofs.FixedJournalR3Pub (1),
-  Commonware.Proofs.Interface.JournalSpec (23), Commonware.Proofs.Interface.MetadataSpec (1),
+  Commonware.Proofs.Interface.JournalSpec (25), Commonware.Proofs.Interface.MetadataSpec (1),
   Commonware.Proofs.JournalRealClauses (1), Commonware.Proofs.MetadataContract (3),
   Commonware.Proofs.MetadataRealInv (3)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 2 without a body,
-5 written directly, group (a), 52 written directly, group (b), 97 written directly, group (e), 19
+5 written directly, group (a), 52 written directly, group (b), 82 written directly, group (e), 19
 written directly, group (f), 2 written directly, group (p)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
   generated iobuf functions the statement reaches: 159
@@ -3585,6 +3493,9 @@ search picks their instances
 differential: of the 532 generated functions the statement reaches, 288 ran on every arm (29 of them
 branch), 145 on some arms only and 99 never ran. Of the 15 that the conclusion is about, 9 ran on
 every arm (0 of them branch), 1 on some arms only and 5 never ran
+unwind: the targets key unwind_edges does not select 343 of the 534 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 214, commonware_storage 129
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Journal.Real.init_runs_real
 flags: 4
@@ -3617,7 +3528,7 @@ premise on the owner destructors comes from a footprint lemma of its proof and i
 
 About generated code: commonware_codec::codec::EncodeSize::encode_inline_size::default, commonware_codec::codec::T::EncodeSize::encode_inline_size_slice, commonware_codec::codec::T::EncodeSize::encode_size, commonware_codec::codec::T::EncodeSize::encode_size_slice, commonware_codec::codec::Write::write_bufs::default, commonware_codec::codec::Write::write_slice::default, and 9 more.
 
-Target: fixed journal interface. As `live_script_real`, and append on the fast path (`sp.Fits`, at least every view of at most one item from position 0): append returns the positions size, size + 1, ... The crash states meet `Keeps` of the instance, which `Fresh` does not pin, or meet its exception, bounded by the bytes alone (`TornOf`, `torn_crc`): as for `live_script_real`, this says nothing of the bytes a crash leaves. A script of `append`, `sync`, `commit`, `size` and `pruning_boundary` on the generated journal of `u64` items, run from a handle.
+Target: fixed journal interface. As `live_script_real`, and append on the fast path (`sp.Fits`, at least every view of at most one item from position 0): append returns the positions size, size + 1, ... The crash states meet `Keeps` of the instance, which `Fresh` does not pin, or meet its exception, pinned to a unit torn at the world of the crash (`TornOf`, `torn_pin`): as for `live_script_real`, this says nothing of the bytes a crash leaves. A script of `append`, `sync`, `commit`, `size` and `pruning_boundary` on the generated journal of `u64` items, run from a handle.
 
 ```lean
 Commonware.Proofs.Interface.Journal.Real.append_script_real
@@ -3684,7 +3595,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     Commonware.Runtime.Complete (6, storage and crash model),
     Commonware.Runtime.CompleteBlob (8, storage and crash model),
     Commonware.Runtime.CompleteStorage (9, storage and crash model),
-    Commonware.Runtime.Crash (5, storage and crash model),
+    Commonware.Runtime.Crash (7, storage and crash model),
     Commonware.Runtime.CrashRun (1, storage and crash model),
     Commonware.Runtime.Disk (22, storage and crash model),
     Commonware.Runtime.DiskCrash (9, storage and crash model),
@@ -3697,6 +3608,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     Commonware.Runtime.StorageCrashLaws (1, storage and crash model),
     Commonware.Runtime.Supervisor (4, storage and crash model),
     Commonware.Runtime.TapeLocal (1, storage and crash model),
+    Commonware.Runtime.TornUnit (13, storage and crash model),
     Commonware.Runtime.Visited (2, storage and crash model),
     Commonware.Runtime.VisitedWp (1, storage and crash model),
     Commonware.Runtime.WorldCrashLaws (1, storage and crash model),
@@ -3736,13 +3648,13 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     commonware_runtime::telemetry::metrics::MetricsExt::* (storage, crate-wide),
     commonware_storage::journal::contiguous::metrics::Metrics::new (storage, crate-wide),
     futures_util::stream::futures_unordered::FuturesUnordered::len (utils)
-definitions of the proofs the statement uses: 43
+definitions of the proofs the statement uses: 45
   Commonware.LawProof.WithinCalc (3), Commonware.Proofs.FixedJournalR3Pub (1),
-  Commonware.Proofs.Interface.JournalSpec (31), Commonware.Proofs.Interface.MetadataSpec (1),
+  Commonware.Proofs.Interface.JournalSpec (33), Commonware.Proofs.Interface.MetadataSpec (1),
   Commonware.Proofs.JournalRealClauses (1), Commonware.Proofs.MetadataContract (3),
   Commonware.Proofs.MetadataRealInv (3)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 2 without a body,
-5 written directly, group (a), 52 written directly, group (b), 97 written directly, group (e), 19
+5 written directly, group (a), 52 written directly, group (b), 82 written directly, group (e), 19
 written directly, group (f), 2 written directly, group (p)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
   generated iobuf functions the statement reaches: 159
@@ -3767,6 +3679,9 @@ search picks their instances
 differential: of the 532 generated functions the statement reaches, 288 ran on every arm (29 of them
 branch), 145 on some arms only and 99 never ran. Of the 15 that the conclusion is about, 9 ran on
 every arm (0 of them branch), 1 on some arms only and 5 never ran
+unwind: the targets key unwind_edges does not select 343 of the 534 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 214, commonware_storage 129
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Journal.Real.init_runs_real
 flags: 4
@@ -3865,7 +3780,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     Commonware.Runtime.Complete (6, storage and crash model),
     Commonware.Runtime.CompleteBlob (8, storage and crash model),
     Commonware.Runtime.CompleteStorage (9, storage and crash model),
-    Commonware.Runtime.Crash (5, storage and crash model),
+    Commonware.Runtime.Crash (7, storage and crash model),
     Commonware.Runtime.CrashRun (1, storage and crash model),
     Commonware.Runtime.Disk (22, storage and crash model),
     Commonware.Runtime.DiskCrash (9, storage and crash model),
@@ -3878,6 +3793,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     Commonware.Runtime.StorageCrashLaws (1, storage and crash model),
     Commonware.Runtime.Supervisor (4, storage and crash model),
     Commonware.Runtime.TapeLocal (1, storage and crash model),
+    Commonware.Runtime.TornUnit (13, storage and crash model),
     Commonware.Runtime.Visited (2, storage and crash model),
     Commonware.Runtime.VisitedWp (1, storage and crash model),
     Commonware.Runtime.WorldCrashLaws (1, storage and crash model),
@@ -3917,13 +3833,13 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     commonware_runtime::telemetry::metrics::MetricsExt::* (storage, crate-wide),
     commonware_storage::journal::contiguous::metrics::Metrics::new (storage, crate-wide),
     futures_util::stream::futures_unordered::FuturesUnordered::len (utils)
-definitions of the proofs the statement uses: 40
+definitions of the proofs the statement uses: 42
   Commonware.LawProof.WithinCalc (3), Commonware.Proofs.FixedJournalR3Pub (1),
-  Commonware.Proofs.Interface.JournalSpec (28), Commonware.Proofs.Interface.MetadataSpec (1),
+  Commonware.Proofs.Interface.JournalSpec (30), Commonware.Proofs.Interface.MetadataSpec (1),
   Commonware.Proofs.JournalRealClauses (1), Commonware.Proofs.MetadataContract (3),
   Commonware.Proofs.MetadataRealInv (3)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 2 without a body,
-5 written directly, group (a), 52 written directly, group (b), 96 written directly, group (e), 19
+5 written directly, group (a), 52 written directly, group (b), 81 written directly, group (e), 19
 written directly, group (f), 2 written directly, group (p)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
   generated iobuf functions the statement reaches: 159
@@ -3948,6 +3864,9 @@ search picks their instances
 differential: of the 532 generated functions the statement reaches, 288 ran on every arm (29 of them
 branch), 145 on some arms only and 99 never ran. Of the 15 that the conclusion is about, 9 ran on
 every arm (0 of them branch), 1 on some arms only and 5 never ran
+unwind: the targets key unwind_edges does not select 343 of the 534 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 214, commonware_storage 129
 world premises: 0, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Journal.Real.init_runs_real
 flags: 4
@@ -4061,6 +3980,9 @@ search picks their instances
 differential: of the 11 generated functions the statement reaches, 6 ran on every arm (0 of them
 branch), 5 on some arms only and 0 never ran. Of the 1 that the conclusion is about, 0 ran on every
 arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 11 of the 11 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 2, commonware_storage 9
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 3
@@ -4157,6 +4079,9 @@ search picks their instances
 differential: of the 8 generated functions the statement reaches, 5 ran on every arm (0 of them
 branch), 3 on some arms only and 0 never ran. Of the 1 that the conclusion is about, 0 ran on every
 arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 8 of the 8 generated functions of the statement
+cone: a panic that passes through one of them skips the drops Rust runs in its frame. By crate:
+commonware_runtime 2, commonware_storage 6
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 3
@@ -4377,6 +4302,9 @@ search picks their instances
 differential: of the 442 generated functions the statement reaches, 237 ran on every arm (24 of them
 branch), 111 on some arms only and 94 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 272 of the 447 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 198, commonware_storage 74
 world premises: 2, listed in TRUST.md
 witness of the premises: none
 flags: 3
@@ -4592,6 +4520,9 @@ search picks their instances
 differential: of the 497 generated functions the statement reaches, 268 ran on every arm (25 of them
 branch), 131 on some arms only and 98 never ran. Of the 1 that the conclusion is about, 0 ran on
 every arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 317 of the 502 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 206, commonware_storage 111
 world premises: 1, listed in TRUST.md
 witness of the premises: Commonware.Proofs.Interface.Journal.Real.recovery_premises_witness
 flags: 3
@@ -4787,6 +4718,9 @@ search picks their instances
 differential: of the 463 generated functions the statement reaches, 247 ran on every arm (24 of them
 branch), 120 on some arms only and 96 never ran. Of the 41 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 9 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 288 of the 468 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 198, commonware_storage 90
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 4
@@ -4877,6 +4811,9 @@ search picks their instances
 differential: of the 30 generated functions the statement reaches, 23 ran on every arm (3 of them
 branch), 5 on some arms only and 2 never ran. Of the 1 that the conclusion is about, 0 ran on every
 arm (0 of them branch), 0 on some arms only and 1 never ran
+unwind: the targets key unwind_edges does not select 27 of the 31 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 27
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -4890,7 +4827,7 @@ flags: 2
 
 ### Commonware.Proofs.Interface.Paged.Real.reboot_no_cache
 
-About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, commonware_runtime::utils::buffer::paged::cache::CacheRef::new, commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size, commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more.
+About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::Drop::drop, commonware_runtime::iobuf::buf::IoBufMut::with_capacity, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more.
 
 Target: paged interface. A new run whose caller built nothing accepts no cache: its weak memory is empty and the id counter of a cache is an atomic of the weak memory, so the new run of a statement carries the memory its caller built first. FINDING: a new run whose caller built nothing accepts no cache. Under the witnessed instance (`recover_runs`), no cache meets `CacheOk` in a reboot of any disk, nor in any world that `Storage::open` returns there: the id counter of a cache is an atomic of the weak memory, which a reboot starts empty and `Storage::open` keeps. A statement that asks for the cache of a new run in the world `Storage::open` returns on `reboot d tape` asks a premise no run meets, so the new run of `CrashThenReboot` is `rebootMem`: the caller's memory, built before `Storage::open`.
 
@@ -4998,19 +4935,19 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
       commonware_runtime::utils::buffer::paged::read::PageReader::fill* (runtime)
   entries of targets.toml whose check does not run yet (CHECKABLE): 2
     bytes::buf::buf_impl::Buf (runtime), core::convert::AsRef (runtime)
-definitions of the proofs the statement uses: 31
-  Commonware.Proofs.Interface.BufSpec (1), Commonware.Proofs.Interface.MetadataSpec (1),
+definitions of the proofs the statement uses: 38
+  Commonware.Proofs.Interface.BufSpec (2), Commonware.Proofs.Interface.MetadataSpec (1),
   Commonware.Proofs.Interface.PagedMutants (1), Commonware.Proofs.Interface.PagedReal (1),
-  Commonware.Proofs.Interface.PagedSpec (17), Commonware.Proofs.Interface.PagedWitness (1),
+  Commonware.Proofs.Interface.PagedSpec (23), Commonware.Proofs.Interface.PagedWitness (1),
   Commonware.Proofs.MetadataRealInitCrash (1), Commonware.Proofs.PagedRealClauses (4),
   Commonware.Proofs.PagedWitnessRuns (4)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 5 written
 directly, group (a), 18 written directly, group (b), 70 written directly, group (e), 20 written
 directly, group (f)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
-  generated iobuf functions the statement reaches: 157
+  generated iobuf functions the statement reaches: 158
   buffer laws in the cone of the proof (theorems of LawProof/, the laws it names and those they rest
-  on): 1771
+  on): 1777
   model of bytes over raw memory (Std/BytesRaw.lean, BytesRep.lean, BytesMutRaw.lean): 31
   definitions and types
   meaning of raw memory (Core/RawPtr.lean, RawMem.lean, RawUninit.lean): 71 definitions and types
@@ -5027,9 +4964,12 @@ code that a proof covers is one (wp_read_at_alone, ReadTicket.quiet: #check_read
 instances: the 25 generated modules close Lean's search to the instances of Rust classes
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
-differential: of the 451 generated functions the statement reaches, 221 ran on every arm (32 of them
-branch), 104 on some arms only and 126 never ran. Of the 36 that the conclusion is about, 23 ran on
-every arm (1 of them branch), 3 on some arms only and 10 never ran
+differential: of the 458 generated functions the statement reaches, 222 ran on every arm (32 of them
+branch), 104 on some arms only and 132 never ran. Of the 41 that the conclusion is about, 26 ran on
+every arm (1 of them branch), 3 on some arms only and 12 never ran
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 world premises: 0, listed in TRUST.md
 witness of the premises: none needed, the statement binds nothing and states that something exists
 flags: 3
@@ -5051,7 +4991,7 @@ flags: 3
 
 ### Commonware.Proofs.Interface.Paged.Real.seal_aborts
 
-About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, commonware_runtime::utils::buffer::paged::cache::CacheRef::new, commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size, commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more.
+About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::Drop::drop, commonware_runtime::iobuf::buf::IoBufMut::with_capacity, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more.
 
 Target: paged interface, the crash seal_spec allows that no storage request causes. A writer that stands for a view, whose blob's Arc count is isize::MAX + 1 (the writer and isize::MAX other handles of the blob), crashes in seal, at the clone in sealed_handle, in a run the kernel computed. It is not a writer with no failed sync: from one, seal returns Ok. FINDING, the least crash of `seal_spec` that no storage request causes: some instance of the interface at the generated functions is witnessed (`recover_runs`), and under it a writer that stands for a view (`Rep`), and has no failed sync, whose `Writer::seal` crashes. The writer is the one the example's recovery returns, in the world where the count of its blob's `Arc` is `isize::MAX + 1`: the writer and `isize::MAX` other references (sealed handles of `snapshot` or `try_snapshot`, replays) share the blob, for example leaked by `mem::forget`. `sealed_handle` clones the `Arc` and `Arc::clone` aborts above `isize::MAX`. Such a writer is not `Unfailed`: the writer recovery returns and the calls of a script keep shares its blob with no other handle, and from it `seal_healthy` says Ok. The run of seal is computed by the kernel.
 
@@ -5156,19 +5096,19 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
       commonware_runtime::utils::buffer::paged::read::PageReader::fill* (runtime)
   entries of targets.toml whose check does not run yet (CHECKABLE): 2
     bytes::buf::buf_impl::Buf (runtime), core::convert::AsRef (runtime)
-definitions of the proofs the statement uses: 31
-  Commonware.Proofs.Interface.BufSpec (1), Commonware.Proofs.Interface.MetadataSpec (1),
+definitions of the proofs the statement uses: 38
+  Commonware.Proofs.Interface.BufSpec (2), Commonware.Proofs.Interface.MetadataSpec (1),
   Commonware.Proofs.Interface.PagedMutants (1), Commonware.Proofs.Interface.PagedReal (1),
-  Commonware.Proofs.Interface.PagedSpec (17), Commonware.Proofs.Interface.PagedWitness (1),
+  Commonware.Proofs.Interface.PagedSpec (23), Commonware.Proofs.Interface.PagedWitness (1),
   Commonware.Proofs.MetadataRealInitCrash (1), Commonware.Proofs.PagedRealClauses (4),
   Commonware.Proofs.PagedWitnessRuns (4)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 5 written
 directly, group (a), 18 written directly, group (b), 70 written directly, group (e), 20 written
 directly, group (f)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
-  generated iobuf functions the statement reaches: 157
+  generated iobuf functions the statement reaches: 158
   buffer laws in the cone of the proof (theorems of LawProof/, the laws it names and those they rest
-  on): 1771
+  on): 1777
   model of bytes over raw memory (Std/BytesRaw.lean, BytesRep.lean, BytesMutRaw.lean): 31
   definitions and types
   meaning of raw memory (Core/RawPtr.lean, RawMem.lean, RawUninit.lean): 71 definitions and types
@@ -5185,9 +5125,183 @@ code that a proof covers is one (wp_read_at_alone, ReadTicket.quiet: #check_read
 instances: the 25 generated modules close Lean's search to the instances of Rust classes
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
-differential: of the 451 generated functions the statement reaches, 221 ran on every arm (32 of them
-branch), 104 on some arms only and 126 never ran. Of the 36 that the conclusion is about, 23 ran on
-every arm (1 of them branch), 3 on some arms only and 10 never ran
+differential: of the 458 generated functions the statement reaches, 222 ran on every arm (32 of them
+branch), 104 on some arms only and 132 never ran. Of the 41 that the conclusion is about, 26 ran on
+every arm (1 of them branch), 3 on some arms only and 12 never ran
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
+world premises: 0, listed in TRUST.md
+witness of the premises: none needed, the statement binds nothing and states that something exists
+flags: 3
+  bundle in the result
+    Commonware.Proofs.Interface.Paged.Spec
+  pending, in the cone
+    items: 16, see the report
+  weak atomic ordering
+    commonware_runtime::iobuf::owner::Owner::clone_shared,
+    commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
+    commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
+    commonware_runtime::iobuf::owner::Owner::release_record,
+    commonware_runtime::iobuf::owner::OwnerCell::load,
+    commonware_runtime::iobuf::owner::OwnerCell::promote,
+    commonware_utils::cache::SlotState::earned_promotion,
+    commonware_utils::cache::SlotState::record_hit, commonware_utils::cache::SlotState::reset,
+    commonware_utils::cache::SlotState::take_reference
+```
+
+### Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence
+
+About generated code: commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref, commonware_runtime::iobuf::buf::IoBufMut::Drop::drop, commonware_runtime::iobuf::buf::IoBufMut::with_capacity, commonware_runtime::iobuf::bufs::IoBufs::coalesce, commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more.
+
+Target: paged interface, recovered bytes that no call appended. Under the witnessed instance, from an empty blob: the recovery calls, an append of seven bytes and start_sync return Ok, and a crash state of the world they return in recovers seven zero bytes. The crash kept, as the Blob contract allows for a write no sync covers, the CRC record of the page write and none of the bytes it covers, and the CRC-32C of the appended bytes is that of seven zero bytes. An upper bound on the recovered bytes needs the premise that no crash state holds a page whose CRC slot verifies over bytes the write did not put there. Run computed by the kernel. FINDING: recovery can return bytes that no call appended. Some instance of the interface at the generated functions is witnessed (`recover_runs`), and under it, on a disk with one empty blob and the handle `Storage::open` returns on it (`Fresh`): the recovery calls, `append eColl` and `start_sync` return Ok, and a crash state of the world they return in recovers (`load`) seven zero bytes, which do not start `eColl`. `start_sync` wrote the page without the SYNC option, and `Blob::write_at` says: "After a crash, a write without either guarantee may be torn: any subset of its bytes may be durable". The crash kept the CRC record of that write and none of the bytes it covers, and the CRC-32C of the seven bytes `eColl` is that of seven zero bytes (`eColl_crc`).
+
+```lean
+Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence :
+  ∃ sp,
+    Witnessed sp ∧
+      ∃ w0 cr o,
+        Fresh exName #[] { id := 0 } 0 w0 ∧
+          sp.CacheOk cr w0 ∧
+            realOps.pageSize cr = pure ps8 ∧
+              ∃ s w d,
+                (Spec.openThenScript realOps { id := 0 } 0 0 cr exBuf o
+                          [Call.append eColl, Call.startSync]).result
+                      w0 =
+                    Outcome.ok (core.result.Result.Ok s) w ∧
+                  crashStates w d ∧
+                    sp.load (UInt16.toNat ps8.val) (Metadata.Real.bytesAt d exName) = zeros7 ∧
+                      ¬zeros7.toList <+: eColl.toList
+```
+
+```text
+outcomes:
+  no wp, wpv or Always judgment that the page reads: an equation, a fact about values, or judgments inside the fields of a structure
+premises about code (an operation with a body, or a method of a variable instance):
+  none
+premises about constants written directly without a body:
+  none
+rests on, besides generated code, the meaning of Rust, the models of dependencies and the kernel:
+  uninterpreted Commonware code: 2. The claim holds whatever it does
+    commonware_runtime::utils::buffer::paged::cache::CacheRef::read_after_page_fault
+      takes the write lock of the page cache (its Cell instance is generated) and then: the entry
+      API of a HashMap has no Lends model (Entry::Occupied::into_mut, VacantEntry::insert),
+      BatchRegistry::unregister_retired, Subscription::select and PageSource::wait are blocked
+      (targets.toml), and the functions of Shared stay opaque (wakers)
+    commonware_utils::futures::shared::State
+      modelled with the runtime this phase: utils/src/futures/shared.rs: the state every clone of a
+      Shared refers to, which holds the inner future, its output and the wakers of the waiting
+      clones. Wakers are not modelled (DESIGN.md 6.2), so it and every function that reads it stay
+      opaque. Shared, WeakShared and Inner are generated over it. It was inside the opaque Shared
+      before they were
+  uninterpreted code or types of dependencies, no model: 3
+    core::error::Error::Dyn, parking_lot::raw_mutex::RawMutex, parking_lot::raw_rwlock::RawRwLock
+  uninterpreted in hand models: 16
+    "Blob::read_at_buf is not modelled" (Opaque.pick in Commonware.Glue.instBlobBlob)
+    "Blob::read_many" (Opaque.pick in Commonware.Glue.instBlobBlob)
+    Commonware.Glue.expectedVersions (in Commonware.Glue.ErrorConv)
+    Commonware.Glue.foundVersion (in Commonware.Glue.ErrorConv)
+    Commonware.Glue.ioPayload (in Commonware.Glue.ErrorConv)
+    Commonware.Glue.payloadText (in Commonware.Glue.ErrorConv)
+    Commonware.Glue.readCapacity (in Commonware.Glue.Model)
+    Commonware.Std.Fmt.debugFmt (in Commonware.Std.Formatter)
+    Commonware.Std.Fmt.escapesUnicode (in Commonware.Std.Formatter)
+    Commonware.Std.Fmt.writeUninterpreted (in Commonware.Std.Formatter)
+    Commonware.Std.HashTable.target (in Commonware.Std.HashTableOps)
+    Commonware.Std.Iter.Fused (in Commonware.Std.Flatten)
+    Commonware.Std.Opaque.Ty (in Commonware.Std.Opaque)
+    Commonware.Std.ahashOf (in Commonware.Std.Sets)
+    Commonware.Std.crcOther (in Commonware.Std.CrcFast)
+    Commonware.Std.unknown_drop (in Commonware.Std.CoreData)
+  models that say less or other than what they model for some caller (TRUST.md): 7
+    Iterator::sum, RandomState::hash_one, Fuse in FlatMap, Arguments::from_str, VecDeque::extend,
+    Blob::write_at keeps its buffers, Drop of the Handle of a started read
+  hand models of Commonware code, declarations used:
+    Commonware.Glue.Destructors (1, glue), Commonware.Glue.ErrorConv (7, glue),
+    Commonware.Glue.Fresh (1, glue), Commonware.Glue.Instances (5, glue),
+    Commonware.Glue.Model (14, glue), Commonware.Glue.ReadMany (4, glue),
+    Commonware.Runtime.Blob (16, storage and crash model),
+    Commonware.Runtime.ClosureDefs (4, storage and crash model),
+    Commonware.Runtime.Complete (7, storage and crash model),
+    Commonware.Runtime.CompleteBlob (8, storage and crash model),
+    Commonware.Runtime.CompleteStorage (9, storage and crash model),
+    Commonware.Runtime.Crash (6, storage and crash model),
+    Commonware.Runtime.CrashRun (1, storage and crash model),
+    Commonware.Runtime.Disk (21, storage and crash model),
+    Commonware.Runtime.DiskCrash (9, storage and crash model),
+    Commonware.Runtime.ErrorProjection (3, storage and crash model),
+    Commonware.Runtime.FileOps (22, storage and crash model),
+    Commonware.Runtime.Healthy (8, storage and crash model),
+    Commonware.Runtime.ReadMany (12, storage and crash model),
+    Commonware.Runtime.Request (12, storage and crash model),
+    Commonware.Runtime.Storage (4, storage and crash model),
+    Commonware.Runtime.StorageCrashLaws (1, storage and crash model),
+    Commonware.Runtime.TapeLocal (1, storage and crash model),
+    Commonware.Runtime.Visited (2, storage and crash model),
+    Commonware.Runtime.VisitedWp (1, storage and crash model),
+    Commonware.Runtime.WorldCrashLaws (1, storage and crash model),
+    Commonware.Runtime.WorldRunLaws (1, storage and crash model),
+    Commonware.Std.Handle (7, runtime plumbing), Commonware.Std.HandleDrop (2, runtime plumbing)
+  trusted entries of targets.toml (HUMAN, reasons in TRUST.md): 28
+    observability:
+      tracing::* (runtime, crate-wide), tracing_core::* (runtime, crate-wide),
+      log::* (runtime, crate-wide), prometheus_client::* (runtime, crate-wide),
+      tracing_core::field::Value (runtime, crate-wide), log::Log (runtime, crate-wide)
+    hand model:
+      commonware_runtime::Blob (runtime), commonware_runtime::Blob::* (runtime),
+      commonware_runtime::Storage (runtime), commonware_runtime::Storage::* (runtime),
+      commonware_runtime::utils::handle::* (runtime),
+      commonware_runtime::utils::handle::Handle (runtime),
+      futures_util::future::future::shared::Shared (runtime),
+      commonware_utils::futures::shared::State (utils)
+    destructor:
+      futures_util::future::future::shared::Shared (runtime),
+      commonware_runtime::utils::buffer::paged::cache::Cache (runtime)
+    cell:
+      commonware_runtime::utils::handle::* (runtime), core::sync::atomic::* (runtime, utils),
+      lock_api::* (runtime, utils), parking_lot::* (runtime, utils),
+      futures_util::future::future::shared::Shared (runtime)
+    invariant: commonware_runtime::iobuf::* (runtime)
+    event panic:
+      commonware_runtime::utils::buffer::paged::writer::Writer_Recovering::open* (runtime),
+      commonware_runtime::utils::buffer::paged::read::PageReader::fill* (runtime)
+  entries of targets.toml whose check does not run yet (CHECKABLE): 2
+    bytes::buf::buf_impl::Buf (runtime), core::convert::AsRef (runtime)
+definitions of the proofs the statement uses: 40
+  Commonware.Proofs.Interface.BufSpec (2), Commonware.Proofs.Interface.MetadataSpec (1),
+  Commonware.Proofs.Interface.PagedMutants (3), Commonware.Proofs.Interface.PagedReal (1),
+  Commonware.Proofs.Interface.PagedSpec (23), Commonware.Proofs.Interface.PagedWitness (1),
+  Commonware.Proofs.MetadataRealInitCrash (1), Commonware.Proofs.PagedRealClauses (4),
+  Commonware.Proofs.PagedWitnessRuns (4)
+the proof reaches beyond the statement, with no assumption (the kernel checks it): 5 written
+directly, group (a), 18 written directly, group (b), 70 written directly, group (e), 20 written
+directly, group (f)
+buffers: the buffer code of runtime/src/iobuf is generated over raw memory
+  generated iobuf functions the statement reaches: 158
+  buffer laws in the cone of the proof (theorems of LawProof/, the laws it names and those they rest
+  on): 1777
+  model of bytes over raw memory (Std/BytesRaw.lean, BytesRep.lean, BytesMutRaw.lean): 31
+  definitions and types
+  meaning of raw memory (Core/RawPtr.lean, RawMem.lean, RawUninit.lean): 71 definitions and types
+  counting layer of the handles (Core/RawRep.lean, RawConcRep.lean, RawConc.lean): 0 definitions and
+  types
+  atomics of runtime/src/iobuf: each runs as one SeqCst step on a cell (atomic_cells of
+  targets.toml). Of the iobuf functions the statement reaches, 6 pass a weaker ordering, each with
+  its note in TRUST.md (Atomic accesses weaker than SeqCst in generated code)
+reads (TRUST.md, Reads that overlap a mutation): the model reads a blob at one instant, where the
+Blob contract lets a read that overlaps a write or resize see stages of it. The two agree on a read
+with no write or resize of its blob pending from issue to reply, and every read of the generated
+code that a proof covers is one (wp_read_at_alone, ReadTicket.quiet: #check_read_sites and
+#check_read_cones fail the build otherwise)
+instances: the 25 generated modules close Lean's search to the instances of Rust classes
+(Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
+search picks their instances
+differential: of the 458 generated functions the statement reaches, 222 ran on every arm (32 of them
+branch), 104 on some arms only and 132 never ran. Of the 41 that the conclusion is about, 26 ran on
+every arm (1 of them branch), 3 on some arms only and 12 never ran
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 world premises: 0, listed in TRUST.md
 witness of the premises: none needed, the statement binds nothing and states that something exists
 flags: 3
@@ -5315,6 +5429,9 @@ search picks their instances
 differential: of the 44 generated functions the statement reaches, 30 ran on every arm (2 of them
 branch), 10 on some arms only and 4 never ran. Of the 1 that the conclusion is about, 0 ran on every
 arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 42 of the 44 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 40, commonware_storage 2
 world premises: 5, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -5358,6 +5475,8 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
 differential: the statement reaches no generated function
+unwind: the targets key unwind_edges selects each of the 1 generated functions of the statement
+cone: a panic runs the drops Rust runs in each of their frames
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 0
@@ -5402,6 +5521,7 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
 differential: the statement reaches no generated function
+unwind: the statement cone holds no generated function
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 1
@@ -5470,6 +5590,9 @@ search picks their instances
 differential: of the 1 generated functions the statement reaches, 0 ran on every arm (0 of them
 branch), 1 on some arms only and 0 never ran. Of the 1 that the conclusion is about, 0 ran on every
 arm (0 of them branch), 1 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 1 of the 1 generated functions of the statement
+cone: a panic that passes through one of them skips the drops Rust runs in its frame. By crate:
+commonware_storage 1
 world premises: 1, listed in TRUST.md
 witness of the premises: none
 flags: 0
@@ -5535,6 +5658,7 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
 differential: the statement reaches no generated function
+unwind: the statement cone holds no generated function
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 1
@@ -5581,6 +5705,7 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
 differential: the statement reaches no generated function
+unwind: the statement cone holds no generated function
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 1
@@ -5715,6 +5840,9 @@ search picks their instances
 differential: of the 244 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 56 never ran. Of the 40 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 8 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 164 of the 248 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -5785,6 +5913,7 @@ instances: the 25 generated modules close Lean's search to the instances of Rust
 (Core/ExtractedGuard.lean). Lean's own classes and some classes of the hand models stay open: Lean's
 search picks their instances
 differential: the statement reaches no generated function
+unwind: the statement cone holds no generated function
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 1
@@ -5851,7 +5980,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
 definitions of the proofs the statement uses: 4
   Commonware.Proofs.FixedRecoveryFill (2), Commonware.Proofs.MetadataRealInv (2)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 8 written
-directly, group (a), 48 written directly, group (b), 4 written directly, group (c), 73 written
+directly, group (a), 52 written directly, group (b), 4 written directly, group (c), 73 written
 directly, group (e)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
   generated iobuf functions the statement reaches: 24
@@ -5871,6 +6000,9 @@ search picks their instances
 differential: of the 24 generated functions the statement reaches, 20 ran on every arm (3 of them
 branch), 3 on some arms only and 1 never ran. Of the 3 that the conclusion is about, 3 ran on every
 arm (1 of them branch), 0 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 23 of the 24 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 23
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -6021,6 +6153,9 @@ search picks their instances
 differential: of the 244 generated functions the statement reaches, 133 ran on every arm (6 of them
 branch), 55 on some arms only and 56 never ran. Of the 40 that the conclusion is about, 21 ran on
 every arm (0 of them branch), 8 on some arms only and 11 never ran
+unwind: the targets key unwind_edges does not select 164 of the 249 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 world premises: 0, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -6078,6 +6213,7 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     Commonware.Glue.ioPayload (in Commonware.Glue.ErrorConv)
     Commonware.Glue.payloadText (in Commonware.Glue.ErrorConv)
     Commonware.Std.unknown_drop (in Commonware.Std.CoreData)
+  models that say less or other than what they model for some caller (TRUST.md): 1 drop of a HashMap
   hand models of Commonware code, declarations used:
     Commonware.Glue.ErrorConv (7, glue), Commonware.Glue.Fresh (1, glue),
     Commonware.Glue.Instances (1, glue), Commonware.Glue.Model (7, glue),
@@ -6113,12 +6249,12 @@ rests on, besides generated code, the meaning of Rust, the models of dependencie
     commonware_runtime::telemetry::metrics::MetricsExt::* (storage, crate-wide),
     commonware_storage::journal::contiguous::metrics::Metrics::new (storage, crate-wide)
   premises about code written inline: 3, listed above
-definitions of the proofs the statement uses: 39
+definitions of the proofs the statement uses: 40
   Commonware.LawProof.Vocab (20), Commonware.Proofs.FixedJournalR3PubFalse (5),
   Commonware.Proofs.FixedRecoveryFill (2), Commonware.Proofs.MetadataRealExamples (7),
-  Commonware.Proofs.MetadataRealInv (4), Commonware.Proofs.PagedWriterInv (1)
+  Commonware.Proofs.MetadataRealInv (5), Commonware.Proofs.PagedWriterInv (1)
 the proof reaches beyond the statement, with no assumption (the kernel checks it): 1 written
-directly, group (a), 4 written directly, group (b), 4 written directly, group (e), 1 written
+directly, group (a), 3 written directly, group (b), 4 written directly, group (e), 1 written
 directly, group (f)
 buffers: the buffer code of runtime/src/iobuf is generated over raw memory
   generated iobuf functions the statement reaches: 26
@@ -6138,6 +6274,9 @@ search picks their instances
 differential: of the 27 generated functions the statement reaches, 23 ran on every arm (3 of them
 branch), 3 on some arms only and 1 never ran. Of the 3 that the conclusion is about, 3 ran on every
 arm (1 of them branch), 0 on some arms only and 0 never ran
+unwind: the targets key unwind_edges does not select 25 of the 27 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 25
 world premises: 6, listed in TRUST.md
 witness of the premises: none
 flags: 2
@@ -6154,57 +6293,57 @@ flags: 2
 Each theorem below takes a premise that a theorem shows to be false at the generated
 store. It says nothing about the real code.
 
-## Generated functions that no case ran: 142
+## Generated functions that no case ran: 148
 
 Each line gives a generated function that the statement of some headline reaches and that no case of
 the differential suite ran, with the number of headlines whose statement reaches it, most first.
 
 ```text
 headlines  function
-       15  commonware_runtime.iobuf.buf.IoBufMut.BufMut.put
-       15  commonware_runtime.iobuf.buf.panic_try_get
-       15  commonware_runtime.iobuf.bufs.advance_chunked_front
-       15  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked
-       15  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_0
-       15  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_1
-       15  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_2
-       15  commonware_runtime.iobuf.bufs.fill_vectored_from_chunks
-       15  commonware_runtime.iobuf.bufs.fill_vectored_from_chunks.closure_0
-       15  commonware_runtime.iobuf.owner.Owner.allocate.closure_0
-       15  commonware_runtime.iobuf.owner.Owner.discard
-       15  commonware_runtime.iobuf.owner.Owner.drop_shared_race_final
-       15  commonware_runtime.iobuf.owner.Owner.frozen.closure_0
-       15  commonware_runtime.iobuf.owner.Owner.native.closure_0
-       15  commonware_runtime.iobuf.owner.native_record
-       15  commonware_runtime.iobuf.panic_advance
-       14  commonware_codec.codec.Read.read_array.closure_0
-       14  commonware_codec.codec.Write.write_bufs.default
-       14  commonware_codec.codec.Write.write_slice_bufs.default
-       14  commonware_codec.util.at_least
-       14  commonware_codec.util.at_least_items
-       14  commonware_runtime.iobuf.buf.IoBufMut.Buf.advance
-       14  commonware_runtime.iobuf.buf.IoBufMut.Buf.chunk
-       14  commonware_runtime.iobuf.buf.IoBufMut.Buf.copy_to_bytes
-       14  commonware_runtime.iobuf.buf.IoBufMut.Buf.copy_to_slice
-       14  commonware_runtime.iobuf.buf.IoBufMut.Buf.remaining
-       14  commonware_runtime.iobuf.buf.IoBufMut.Buf.try_copy_to_slice
-       14  commonware_runtime.iobuf.buf.IoBufMut.is_empty
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.advance
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunk
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunks_vectored
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunks_vectored.closure_0
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.copy_to_bytes
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.has_remaining
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.remaining
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.remaining.closure_0
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.Default.default
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.canonicalize
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.coalesce.closure_0
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.from_chunks_iter
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.from_writable_chunks_iter
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.from_writable_chunks_iter.closure_0
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.is_empty
-       14  commonware_runtime.iobuf.bufs.IoBufsMut.len
+       14  commonware_runtime.iobuf.buf.IoBufMut.BufMut.put
+       14  commonware_runtime.iobuf.buf.panic_try_get
+       14  commonware_runtime.iobuf.bufs.advance_chunked_front
+       14  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked
+       14  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_0
+       14  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_1
+       14  commonware_runtime.iobuf.bufs.copy_to_bytes_chunked.closure_2
+       14  commonware_runtime.iobuf.bufs.fill_vectored_from_chunks
+       14  commonware_runtime.iobuf.bufs.fill_vectored_from_chunks.closure_0
+       14  commonware_runtime.iobuf.owner.Owner.allocate.closure_0
+       14  commonware_runtime.iobuf.owner.Owner.discard
+       14  commonware_runtime.iobuf.owner.Owner.drop_shared_race_final
+       14  commonware_runtime.iobuf.owner.Owner.frozen.closure_0
+       14  commonware_runtime.iobuf.owner.Owner.native.closure_0
+       14  commonware_runtime.iobuf.owner.native_record
+       14  commonware_runtime.iobuf.panic_advance
+       13  commonware_codec.codec.Read.read_array.closure_0
+       13  commonware_codec.codec.Write.write_bufs.default
+       13  commonware_codec.codec.Write.write_slice_bufs.default
+       13  commonware_codec.util.at_least
+       13  commonware_codec.util.at_least_items
+       13  commonware_runtime.iobuf.buf.IoBufMut.Buf.advance
+       13  commonware_runtime.iobuf.buf.IoBufMut.Buf.chunk
+       13  commonware_runtime.iobuf.buf.IoBufMut.Buf.copy_to_bytes
+       13  commonware_runtime.iobuf.buf.IoBufMut.Buf.copy_to_slice
+       13  commonware_runtime.iobuf.buf.IoBufMut.Buf.remaining
+       13  commonware_runtime.iobuf.buf.IoBufMut.Buf.try_copy_to_slice
+       13  commonware_runtime.iobuf.buf.IoBufMut.is_empty
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.advance
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunk
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunks_vectored
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.chunks_vectored.closure_0
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.copy_to_bytes
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.has_remaining
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.remaining
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.Buf.remaining.closure_0
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.Default.default
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.canonicalize
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.coalesce.closure_0
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.from_chunks_iter
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.from_writable_chunks_iter
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.from_writable_chunks_iter.closure_0
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.is_empty
+       13  commonware_runtime.iobuf.bufs.IoBufsMut.len
         8  commonware_codec.codec.EncodeSize.encode_inline_size.default
         8  commonware_codec.codec.EncodeSize.encode_inline_size_slice.default
         8  commonware_codec.codec.EncodeSize.encode_size_slice.default
@@ -6214,89 +6353,95 @@ headlines  function
         8  commonware_codec.types.primitives.U64.Read.read_array.closure_0
         8  commonware_codec.types.primitives.U64.Read.read_vec
         8  commonware_codec.types.primitives.Usize.Read.read_cfg.closure_0
-        8  commonware_runtime.iobuf.buf.IoBuf.Buf.chunk
-        8  commonware_runtime.iobuf.buf.IoBuf.Buf.copy_to_slice
-        8  commonware_runtime.iobuf.buf.IoBuf.Buf.try_copy_to_slice
-        8  commonware_runtime.iobuf.bufs.IoBufs.Buf.chunk
-        8  commonware_runtime.iobuf.bufs.IoBufs.Buf.chunks_vectored
-        8  commonware_runtime.iobuf.bufs.IoBufs.Buf.chunks_vectored.closure_0
-        8  commonware_runtime.iobuf.bufs.IoBufs.Buf.has_remaining
-        8  commonware_runtime.iobuf.bufs.IoBufs.Buf.remaining.closure_0
         8  commonware_storage.metadata.storage.Inner.write_next_version.closure_0.closure_0
-        7  commonware_codec.types.primitives.U16.Read.read_array
-        7  commonware_codec.types.primitives.U16.Read.read_array.closure_0
-        7  commonware_codec.types.primitives.U16.Read.read_vec
-        7  commonware_codec.types.primitives.U32.Read.read_array
-        7  commonware_codec.types.primitives.U32.Read.read_array.closure_0
-        7  commonware_codec.types.primitives.U32.Read.read_vec
-        7  commonware_runtime.Arc_Global.Blob.read_at_buf
-        7  commonware_runtime.Arc_Global.Blob.read_many
-        7  commonware_runtime.Arc_Global.Blob.start_read_many
-        7  commonware_runtime.utils.buffer.paged.cache.Cache.cache.closure_0
-        7  commonware_runtime.utils.buffer.paged.physical_page.closure_0
-        7  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_0
-        7  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_1
-        7  commonware_utils.cache.Cache.index_slot.closure_0
-        7  commonware_utils.cache.Cache.insert.closure_0
-        7  commonware_utils.cache.Cache.insert.closure_1
-        7  commonware_utils.cache.Cache.unlink_resident
-        7  commonware_utils.cache.GhostQueue.discard.closure_0
-        7  commonware_utils.cache.GhostQueue.push
-        7  commonware_utils.cache.GhostQueue.push.closure_0
-        7  commonware_utils.cache.GhostQueue.push.closure_1
-        7  commonware_utils.cache.GhostQueue.unlink
-        7  commonware_utils.cache.Location.PartialEq_commonware_utils_cache_Location.eq
-        7  commonware_utils.cache.MainRing.select
-        7  commonware_utils.cache.MainRing.unlink
-        7  commonware_utils.cache.ResidentSlot.location
-        7  commonware_utils.cache.SlotState.earned_promotion
-        7  commonware_utils.cache.SlotState.reset
-        7  commonware_utils.cache.SlotState.take_reference
-        7  commonware_utils.cache.SmallQueue.unlink
-        7  commonware_utils.cache.linked
-        6  commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_miss
-        6  commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_miss.closure_0
-        6  commonware_runtime.utils.buffer.paged.read.Inflight.end
-        6  commonware_runtime.utils.buffer.paged.read.Inflight.wait
-        6  commonware_runtime.utils.buffer.paged.read.Inflight.wait.closure_0
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.blob_size
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.fill
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.fill.closure_0
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.new
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.page_size'
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.physical_page_size'
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.read_batch
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.read_batch.closure_0
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.read_batch.closure_0.closure_0
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.seek_to_page
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.start_batch
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.start_batch.closure_0
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.top_up
-        6  commonware_runtime.utils.buffer.paged.read.PageReader.top_up.closure_0
-        6  commonware_runtime.utils.buffer.paged.read.Replay.Buf.advance
-        6  commonware_runtime.utils.buffer.paged.read.Replay.Buf.chunk
-        6  commonware_runtime.utils.buffer.paged.read.Replay.Buf.remaining
-        6  commonware_runtime.utils.buffer.paged.read.Replay.blob_size
-        6  commonware_runtime.utils.buffer.paged.read.Replay.ensure
-        6  commonware_runtime.utils.buffer.paged.read.Replay.ensure.closure_0
-        6  commonware_runtime.utils.buffer.paged.read.Replay.is_exhausted
-        6  commonware_runtime.utils.buffer.paged.read.Replay.new
-        6  commonware_runtime.utils.buffer.paged.read.Replay.seek_to
-        6  commonware_runtime.utils.buffer.paged.read.Replay.seek_to_range
-        6  commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.copy_to_bytes
-        6  commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
-        6  commonware_runtime.utils.buffer.paged.sealed.Sealed.replay.closure_0
-        6  commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0.closure_0
-        6  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page
-        6  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page.closure_0
-        6  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range
-        6  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range.closure_0
-        6  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail
-        6  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0
-        6  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0.closure_0
-        6  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0.closure_1
-        6  commonware_utils.cache.Cache.find_slot
-        6  commonware_utils.cache.Cache.get
+        7  commonware_runtime.iobuf.buf.IoBuf.Buf.chunk
+        7  commonware_runtime.iobuf.buf.IoBuf.Buf.copy_to_slice
+        7  commonware_runtime.iobuf.buf.IoBuf.Buf.try_copy_to_slice
+        7  commonware_runtime.iobuf.bufs.IoBufs.Buf.chunk
+        7  commonware_runtime.iobuf.bufs.IoBufs.Buf.chunks_vectored
+        7  commonware_runtime.iobuf.bufs.IoBufs.Buf.chunks_vectored.closure_0
+        7  commonware_runtime.iobuf.bufs.IoBufs.Buf.has_remaining
+        7  commonware_runtime.iobuf.bufs.IoBufs.Buf.remaining.closure_0
+        6  commonware_codec.types.primitives.U16.Read.read_array
+        6  commonware_codec.types.primitives.U16.Read.read_array.closure_0
+        6  commonware_codec.types.primitives.U16.Read.read_vec
+        6  commonware_codec.types.primitives.U32.Read.read_array
+        6  commonware_codec.types.primitives.U32.Read.read_array.closure_0
+        6  commonware_codec.types.primitives.U32.Read.read_vec
+        6  commonware_runtime.Arc_Global.Blob.read_at_buf
+        6  commonware_runtime.Arc_Global.Blob.read_many
+        6  commonware_runtime.Arc_Global.Blob.start_read_many
+        6  commonware_runtime.utils.buffer.paged.cache.Cache.cache.closure_0
+        6  commonware_runtime.utils.buffer.paged.physical_page.closure_0
+        6  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_0
+        6  commonware_runtime.utils.buffer.paged.writer.Writer.recoverable_prefix_len_at_most.closure_0.closure_1
+        6  commonware_utils.cache.Cache.index_slot.closure_0
+        6  commonware_utils.cache.Cache.insert.closure_0
+        6  commonware_utils.cache.Cache.insert.closure_1
+        6  commonware_utils.cache.Cache.unlink_resident
+        6  commonware_utils.cache.GhostQueue.discard.closure_0
+        6  commonware_utils.cache.GhostQueue.push
+        6  commonware_utils.cache.GhostQueue.push.closure_0
+        6  commonware_utils.cache.GhostQueue.push.closure_1
+        6  commonware_utils.cache.GhostQueue.unlink
+        6  commonware_utils.cache.Location.PartialEq_commonware_utils_cache_Location.eq
+        6  commonware_utils.cache.MainRing.select
+        6  commonware_utils.cache.MainRing.unlink
+        6  commonware_utils.cache.ResidentSlot.location
+        6  commonware_utils.cache.SlotState.earned_promotion
+        6  commonware_utils.cache.SlotState.reset
+        6  commonware_utils.cache.SlotState.take_reference
+        6  commonware_utils.cache.SmallQueue.unlink
+        6  commonware_utils.cache.linked
+        5  commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_miss
+        5  commonware_runtime.utils.buffer.paged.cache.CacheRef.read_after_miss.closure_0
+        5  commonware_runtime.utils.buffer.paged.read.Inflight.end
+        5  commonware_runtime.utils.buffer.paged.read.Inflight.wait
+        5  commonware_runtime.utils.buffer.paged.read.Inflight.wait.closure_0
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.blob_size
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.fill
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.fill.closure_0
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.new
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.page_size'
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.physical_page_size'
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.read_batch
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.read_batch.closure_0
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.read_batch.closure_0.closure_0
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.seek_to_page
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.start_batch
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.start_batch.closure_0
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.top_up
+        5  commonware_runtime.utils.buffer.paged.read.PageReader.top_up.closure_0
+        5  commonware_runtime.utils.buffer.paged.read.Replay.Buf.advance
+        5  commonware_runtime.utils.buffer.paged.read.Replay.Buf.chunk
+        5  commonware_runtime.utils.buffer.paged.read.Replay.Buf.remaining
+        5  commonware_runtime.utils.buffer.paged.read.Replay.blob_size
+        5  commonware_runtime.utils.buffer.paged.read.Replay.ensure
+        5  commonware_runtime.utils.buffer.paged.read.Replay.ensure.closure_0
+        5  commonware_runtime.utils.buffer.paged.read.Replay.is_exhausted
+        5  commonware_runtime.utils.buffer.paged.read.Replay.new
+        5  commonware_runtime.utils.buffer.paged.read.Replay.seek_to
+        5  commonware_runtime.utils.buffer.paged.read.Replay.seek_to_range
+        5  commonware_runtime.utils.buffer.paged.read.ReplayBuf.Buf.copy_to_bytes
+        5  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to
+        5  commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to.closure_0
+        5  commonware_runtime.utils.buffer.paged.sealed.Sealed.replay
+        5  commonware_runtime.utils.buffer.paged.sealed.Sealed.replay.closure_0
+        5  commonware_runtime.utils.buffer.paged.view.View.read_at.closure_0.closure_0
+        5  commonware_runtime.utils.buffer.paged.view.View.read_up_to
+        5  commonware_runtime.utils.buffer.paged.view.View.read_up_to.closure_0
+        5  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to
+        5  commonware_runtime.utils.buffer.paged.writer.Writer.read_up_to.closure_0
+        5  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page
+        5  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_page.closure_0
+        5  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range
+        5  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_range.closure_0
+        5  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail
+        5  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0
+        5  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0.closure_0
+        5  commonware_runtime.utils.buffer.paged.writer.Writer_Append.read_tail.closure_0.closure_1
+        5  commonware_utils.cache.Cache.find_slot
+        5  commonware_utils.cache.Cache.get
         1  commonware_storage.journal.contiguous.Many.len.closure_0
         1  commonware_storage.journal.contiguous.blobs.Partition.indices.closure_0
         1  commonware_storage.journal.contiguous.blobs.Writable.append_owned

@@ -127,6 +127,17 @@ pub fn value_ref(inner: Ty<'_>) -> bool {
 /// The Rust path of bytes::buf::UninitSlice.
 pub const UNINIT_SLICE: &str = "bytes::buf::uninit_slice::UninitSlice";
 
+/// The structs whose Lean definitions the extraction generates (carried_fields): of this crate,
+/// those that no opaque or erase pattern names, and of another crate, the data types that it
+/// generated, by Lean name. Set once per crate by extract.rs.
+pub struct CarrierScope {
+    pub opaque: Vec<String>,
+    pub erase: Vec<String>,
+    pub imported: std::collections::BTreeSet<String>,
+}
+
+pub static CARRIER_SCOPE: std::sync::OnceLock<CarrierScope> = std::sync::OnceLock::new();
+
 /// Number of mutable reference types inside a type. Each occurrence counts, so this walks
 /// the structure itself: the type walker of rustc visits equal types once.
 pub fn mut_refs(t: Ty<'_>) -> usize {
@@ -134,9 +145,72 @@ pub fn mut_refs(t: Ty<'_>) -> usize {
         ty::Ref(_, inner, m) => usize::from(m.is_mut() && !value_ref(*inner)) + mut_refs(*inner),
         ty::Slice(inner) | ty::Array(inner, _) => mut_refs(*inner),
         ty::Tuple(parts) => parts.iter().map(mut_refs).sum(),
-        ty::Adt(_, args) => args.iter().filter_map(|a| a.as_type()).map(mut_refs).sum(),
+        ty::Adt(adt, args) => {
+            let own: usize = args.iter().filter_map(|a| a.as_type()).map(mut_refs).sum();
+            own + carried_fields(*adt)
+        }
         _ => 0,
     }
+}
+
+/// The referent of the mutable reference that a carrier of one holds (mut_refs): in the
+/// structure of the type, in rustc's walk order, or in a field of a struct that carries it.
+pub fn mut_referent<'tcx>(tcx: ty::TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    match ty.kind() {
+        ty::Ref(_, inner, m) if m.is_mut() && !value_ref(*inner) => Some(*inner),
+        ty::Ref(_, inner, _) | ty::Slice(inner) | ty::Array(inner, _) => mut_referent(tcx, *inner),
+        ty::Tuple(parts) => parts.iter().find_map(|p| mut_referent(tcx, p)),
+        ty::Adt(adt, args) => args.types().find_map(|t| mut_referent(tcx, t)).or_else(|| {
+            if carried_fields(*adt) == 0 {
+                return None;
+            }
+            adt.all_fields().find_map(|f| {
+                mut_pointee(
+                    tcx.type_of(f.did)
+                        .instantiate(tcx, args)
+                        .skip_normalization(),
+                )
+            })
+        }),
+        _ => None,
+    }
+}
+
+/// The mutable references that the fields of a generated struct hold: one per field declared as
+/// a mutable reference, which the Lean structure writes as its referent (emit_types.rs). A field
+/// of a type parameter counts through the type arguments. A struct that a hand model or a
+/// declaration stands for keeps the borrow as a handle (borrows.rs).
+fn carried_fields(adt: ty::AdtDef<'_>) -> usize {
+    if !adt.is_struct() || adt.is_phantom_data() {
+        return 0;
+    }
+    let Some(scope) = CARRIER_SCOPE.get() else {
+        return 0;
+    };
+    ty::tls::with(|tcx| {
+        let Ok(parts) = crate::names::path(tcx, adt.did()) else {
+            return 0;
+        };
+        let generated = if adt.did().is_local() {
+            let path = crate::names::rust_path(&parts);
+            !crate::config::any_glob(&scope.opaque, &path)
+                && !crate::config::any_glob(&scope.erase, &path)
+        } else {
+            scope.imported.contains(&crate::names::lean_path(&parts))
+        };
+        if !generated {
+            return 0;
+        }
+        adt.all_fields()
+            .map(|f| {
+                let t = tcx
+                    .type_of(f.did)
+                    .instantiate_identity()
+                    .skip_normalization();
+                usize::from(mut_pointee(t).is_some())
+            })
+            .sum()
+    })
 }
 
 /// A right-nested product type, or the single part.
@@ -457,6 +531,12 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
                         self.ext_adts.borrow_mut().push(adt.did());
                     }
                 }
+                // PhantomData holds no value. Its argument only sets variance and the auto
+                // traits, which the model does not track, so a raw pointer there, the marker of
+                // a type that is not Send, is named as a type without content.
+                if adt.is_phantom_data() && args.type_at(0).is_raw_ptr() {
+                    return Ok(self.app(name, vec!["Commonware.Erased".to_string()]));
+                }
                 Ok(self.app(name, self.args(*args, span)?))
             }
             ty::Closure(def, args) => {
@@ -472,6 +552,8 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
                 }
                 Ok(f)
             }
+            // A fn pointer is the code of the function it points to (fnptr.rs).
+            ty::FnPtr(..) => crate::fnptr::code_type(self, ty, span),
             ty::FnDef(def_id, args) => {
                 let sig = tcx.fn_sig(*def_id).instantiate(tcx, args.skip_binder());
                 let sig = tcx.instantiate_bound_regions_with_erased(sig.skip_normalization());
@@ -563,7 +645,7 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
     }
 
     /// The Lean type of a function value: arguments, then the result in M.
-    fn fn_ty(&self, inputs: Vec<Ty<'tcx>>, output: Ty<'tcx>, span: Span) -> Res<String> {
+    pub(crate) fn fn_ty(&self, inputs: Vec<Ty<'tcx>>, output: Ty<'tcx>, span: Span) -> Res<String> {
         // Like a definition, a function value returns the new value of each &mut argument
         // after its result.
         let mut parts = Vec::new();

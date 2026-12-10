@@ -77,20 +77,27 @@ pub fn emit_adt<'tcx>(cx: &Cx<'_, 'tcx>, def: DefId) -> Res<TypeOut> {
             .type_of(f.did)
             .instantiate_identity()
             .skip_normalization();
-        for arg in fty.walk() {
+        let mut walk = fty.walk();
+        while let Some(arg) = walk.next() {
             // Types of other crates count too: a copied definition also needs its field
-            // types declared first.
-            if let Some(ty::Adt(a, _)) = arg.as_type().map(|t| t.kind()) {
-                if a.did() != def {
-                    deps.push(a.did());
-                }
+            // types declared first. A fn pointer is a code type, which names no other type
+            // (fnptr.rs).
+            match arg.as_type().map(|t| t.kind()) {
+                Some(ty::FnPtr(..)) => walk.skip_current_subtree(),
+                Some(ty::Adt(a, _)) if a.did() != def => deps.push(a.did()),
+                _ => {}
             }
         }
-        Ok(format!(
-            "({} : {})",
-            crate::fields::name(tcx, f)?,
-            cx.ty_in(fty, span)?
-        ))
+        // A struct whose field is a mutable reference carries it out of the call that makes it,
+        // as a tuple does: the field holds the referent (DESIGN.md 4.4, types.rs mut_refs).
+        let carried = adt.is_struct()
+            && crate::types::mut_pointee(fty)
+                .is_some_and(|p| !matches!(p.kind(), ty::Slice(_) | ty::Str));
+        let was = cx.carrier.get();
+        cx.carrier.set(was || carried);
+        let lean = cx.ty_in(fty, span);
+        cx.carrier.set(was);
+        Ok(format!("({} : {})", crate::fields::name(tcx, f)?, lean?))
     };
     let mut text = String::new();
     if adt.is_struct() {
@@ -238,7 +245,19 @@ struct Plan<'tcx> {
 /// one: a type with a Drop impl (wired_destructor), a drop model, a type without variants. A
 /// type whose drop reaches its own destructor is refused. The bounds of the type must be the
 /// ones in scope (Cx::enter).
+///
+/// It takes no Cell instance as a binder (cells.rs): a field whose destructor keeps a value of
+/// a type parameter in a cell is refused. A Drop impl of this crate is a binder here, so only a
+/// destructor that an imported crate wires to its Drop impl can keep one.
 fn destructor_plan<'tcx>(cx: &Cx<'_, 'tcx>, def: DefId) -> Res<Option<Plan<'tcx>>> {
+    let (plan, needs) = crate::cells::collect(cx, || destructor_plan_in(cx, def))?;
+    if let Some(n) = needs.first() {
+        return cx.err(n.span, format!("{} lives in a cell of the world, and {} is a type parameter: the destructor of {}, which has no Drop impl, takes no Cell instance as a binder", n.what, n.param, cx.tcx.def_path_str(def)));
+    }
+    Ok(plan)
+}
+
+fn destructor_plan_in<'tcx>(cx: &Cx<'_, 'tcx>, def: DefId) -> Res<Option<Plan<'tcx>>> {
     let tcx = cx.tcx;
     let adt = tcx.adt_def(def);
     let span = tcx.def_span(def);
@@ -463,7 +482,7 @@ fn wired_reqs<'tcx>(cx: &Cx<'_, 'tcx>, imp: DefId) -> Res<Vec<ty::TraitRef<'tcx>
 }
 
 /// The Drop impls, other than imp, that the destructor of the self type of the Drop impl imp
-/// reaches through its fields (drops::drop_impls). The wired destructor of imp resolves the
+/// reaches through its fields (reached_drop_impls). The wired destructor of imp resolves the
 /// destructors of its fields where it is declared, so their instances come first
 /// (assemble.rs functions).
 pub fn field_drop_impls<'tcx>(cx: &Cx<'_, 'tcx>, imp: DefId) -> Res<Vec<DefId>> {
@@ -473,17 +492,35 @@ pub fn field_drop_impls<'tcx>(cx: &Cx<'_, 'tcx>, imp: DefId) -> Res<Vec<DefId>> 
         return Ok(Vec::new());
     };
     let tenv = ty::TypingEnv::non_body_analysis(tcx, imp);
+    let fields: Vec<ty::Ty<'tcx>> = adt
+        .all_fields()
+        .map(|f| {
+            tcx.type_of(f.did)
+                .instantiate(tcx, args)
+                .skip_normalization()
+        })
+        .collect();
+    let mut out = reached_drop_impls(cx, tenv, fields)?;
+    out.retain(|i| *i != imp);
+    Ok(out)
+}
+
+/// The Drop impls of this crate that a drop of a value of one of tys reaches
+/// (drops::drop_impls), each once, but those whose destructor a hand model gives
+/// (hand_dropped). A destructor that resolves the destructors of these types where it is
+/// declared follows their instances (assemble.rs functions).
+pub fn reached_drop_impls<'tcx>(
+    cx: &Cx<'_, 'tcx>,
+    tenv: ty::TypingEnv<'tcx>,
+    tys: impl IntoIterator<Item = ty::Ty<'tcx>>,
+) -> Res<Vec<DefId>> {
     let mut found = Vec::new();
-    for f in adt.all_fields() {
-        let fty = tcx
-            .type_of(f.did)
-            .instantiate(tcx, args)
-            .skip_normalization();
-        crate::drops::drop_impls(cx, tenv, fty, 0, &mut found)?;
+    for t in tys {
+        crate::drops::drop_impls(cx, tenv, t, 0, &mut found)?;
     }
     let mut out: Vec<DefId> = Vec::new();
     for (i, _) in found {
-        if i != imp && !out.contains(&i) && !hand_dropped(cx, i)? {
+        if !out.contains(&i) && !hand_dropped(cx, i)? {
             out.push(i);
         }
     }
@@ -512,8 +549,9 @@ fn hand_dropped(cx: &Cx<'_, '_>, drop_impl: DefId) -> Res<bool> {
 /// impl's Drop::drop, then the destructors of the fields in declaration order, each its own
 /// stack entry (drop_chain), as rustc's drop glue runs them. When the method panics, the fields
 /// still drop. The parts drop the fields of the value the destructor was given, which the method
-/// leaves as they are (fields_kept). It follows the instance of the impl and the instances of
-/// the Drop impls its fields reach (field_drop_impls).
+/// leaves as they are (fields_kept), or, for a struct whose drop method takes them as lent, the
+/// fields of the value the method returns (lent_destructor). It follows the instance of the impl
+/// and the instances of the Drop impls its fields reach (field_drop_impls).
 ///
 /// ```text
 ///  struct Guard { n: u64, inner: Loud }     impl Drop for Guard, and Loud has a destructor
@@ -523,6 +561,22 @@ fn hand_dropped(cx: &Cx<'_, '_>, drop_impl: DefId) -> Res<bool> {
 ///      core.mem.drop_glue x.inner]
 /// ```
 pub fn wired_destructor<'tcx>(cx: &Cx<'_, 'tcx>, imp: DefId, binders: &[String]) -> Res<String> {
+    let tcx = cx.tcx;
+    // Its Cell binders are those of the instance of the impl (cells.rs destructor_keeps). A
+    // field whose destructor keeps a value of another type parameter in a cell is refused.
+    let (text, needs) = crate::cells::collect(cx, || wired_destructor_in(cx, imp, binders))?;
+    let own = tcx.type_of(imp).instantiate_identity().skip_normalization();
+    if let ty::Adt(adt, args) = own.kind() {
+        let keeps = crate::cells::destructor_keeps(cx, adt.did())?;
+        let given: Vec<ty::Ty<'tcx>> = keeps.iter().map(|k| args.type_at(*k as usize)).collect();
+        if let Some(n) = needs.iter().find(|n| !given.contains(&n.param)) {
+            return cx.err(n.span, format!("{} lives in a cell of the world, and {} is a type parameter whose Cell instance the Drop impl of {own} does not take: its destructor takes only those of its Drop impl as binders", n.what, n.param));
+        }
+    }
+    Ok(text)
+}
+
+fn wired_destructor_in<'tcx>(cx: &Cx<'_, 'tcx>, imp: DefId, binders: &[String]) -> Res<String> {
     let tcx = cx.tcx;
     let span = tcx.def_span(imp);
     let Some(destruct) = tcx.lang_items().destruct_trait() else {
@@ -584,8 +638,10 @@ pub fn wired_destructor<'tcx>(cx: &Cx<'_, 'tcx>, imp: DefId, binders: &[String])
         }
         if dropped.is_empty() {
             alone
+        } else if let Err(kept) = fields_kept(cx, imp, Some(&dropped)) {
+            let hint = "A drop method that the targets key sync_lent names and unwind_edges selects takes the drops of the fields as lent instead";
+            lent_destructor(cx, adt.did(), &steps[1..]).ok_or_else(|| format!("{kept}. {hint}"))?
         } else {
-            fields_kept(cx, imp, Some(&dropped))?;
             format!("  drop_glue x := {}\n", drop_chain(&steps))
         }
     } else {
@@ -632,6 +688,34 @@ pub fn wired_destructor<'tcx>(cx: &Cx<'_, 'tcx>, imp: DefId, binders: &[String])
     Ok(format!(
         "\ninstance {name}{generics}{texts} : {class} {} where\n{body}",
         cx.ty_in(own, span)?
+    ))
+}
+
+/// The destructor of a struct whose drop method may change the fields it drops after it, when
+/// that method takes the drops of its caller's unwind edge as lent (drops_gen.rs
+/// takes_sync_lent): the method gets the drops of the fields, which it runs at each of its
+/// panics on self as it left it, and the fields of the value it returns drop after it. steps
+/// are the drops of the fields, in their order. None when the method takes no lent.
+///
+/// ```text
+///  fn drop(&mut self) { self.cached.take() .. }     cached drops after it
+///
+///  drop_glue x := do
+///    let (_, x) <- S.Drop.drop x (lent := [fun x => core.mem.drop_glue x.cached])
+///    do core.mem.drop_glue x.cached
+/// ```
+fn lent_destructor(cx: &Cx<'_, '_>, def: DefId, steps: &[String]) -> Option<String> {
+    let tcx = cx.tcx;
+    let method = tcx.adt_def(def).destructor(tcx)?.did;
+    if !crate::drops_gen::takes_sync_lent(cx, method).ok()? {
+        return None;
+    }
+    let name = cx.lean_name(method).ok()?;
+    let lent: Vec<String> = steps.iter().map(|s| format!("fun x => {s}")).collect();
+    Some(format!(
+        "  drop_glue x := do\n    let (_, x) ← {name} x (lent := [{}])\n    {}\n",
+        lent.join(", "),
+        drop_chain(steps)
     ))
 }
 

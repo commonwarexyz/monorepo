@@ -55,8 +55,18 @@ mod rdx_uw_sync;
 mod rdx_uw_paged;
 #[path = "../../inputs/rdx_uw_paged_drop.rs"]
 mod rdx_uw_paged_drop;
+#[path = "../../inputs/rdx_uw_dropwrite.rs"]
+mod rdx_uw_dropwrite;
+#[path = "../../inputs/rdx_uw_dropwrite_enum.rs"]
+mod rdx_uw_dropwrite_enum;
+#[path = "../../inputs/rdx_rr_two_guards_field2.rs"]
+mod rdx_rr_two_guards_field2;
+#[path = "../../inputs/rdx_order_destruct.rs"]
+mod rdx_order_destruct;
 #[path = "../../inputs/rdx_uw_writer.rs"]
 mod rdx_uw_writer;
+#[path = "../../inputs/rdx_uw_meta.rs"]
+mod rdx_uw_meta;
 #[path = "../../inputs/rdx_uw_rpit.rs"]
 mod rdx_uw_rpit;
 #[path = "../../inputs/rdx_uw_args.rs"]
@@ -125,6 +135,8 @@ mod rdx_fix_drops;
 mod rdx_glue;
 #[path = "../../inputs/rdx_slice_drop.rs"]
 mod rdx_slice_drop;
+#[path = "../../inputs/rdx_built.rs"]
+mod rdx_built;
 #[path = "../../inputs/rdx_uw_fnst.rs"]
 mod rdx_uw_fnst;
 #[path = "../../inputs/rdx_uw_offn.rs"]
@@ -163,6 +175,26 @@ mod neg_cl_held_bound;
 mod rdx_uw_refill_part;
 #[path = "../../inputs/rdx_argl_fnptr.rs"]
 mod rdx_argl_fnptr;
+#[path = "../../inputs/lean_fnptr_field.rs"]
+mod lean_fnptr_field;
+#[path = "../../inputs/lean_fnptr_table.rs"]
+mod lean_fnptr_table;
+#[path = "../../inputs/lean_fnptr_closure.rs"]
+mod lean_fnptr_closure;
+#[path = "../../inputs/lean_fnptr_core.rs"]
+mod lean_fnptr_core;
+#[path = "../../inputs/lean_fnptr_unseen.rs"]
+mod lean_fnptr_unseen;
+#[path = "../../inputs/lean_fnptr_cycle.rs"]
+mod lean_fnptr_cycle;
+#[path = "../../inputs/neg_fnptr_generic.rs"]
+mod neg_fnptr_generic;
+#[path = "../../inputs/neg_fnptr_recurse.rs"]
+mod neg_fnptr_recurse;
+#[path = "../../inputs/lean_carrier_struct.rs"]
+mod lean_carrier_struct;
+#[path = "../../inputs/lean_hashmap_entry.rs"]
+mod lean_hashmap_entry;
 #[path = "../../inputs/rdx_argl_field.rs"]
 mod rdx_argl_field;
 #[path = "../../inputs/rdx_argl_ret.rs"]
@@ -211,6 +243,8 @@ mod rdx_rr_closure;
 mod rdx_rr_closure_in;
 #[path = "../../inputs/rdx_rr_lent.rs"]
 mod rdx_rr_lent;
+#[path = "../../inputs/rdx_cl_take.rs"]
+mod rdx_cl_take;
 #[path = "../../inputs/rdx_rr_writes_first.rs"]
 mod rdx_rr_writes_first;
 #[path = "../../inputs/rdx_rr_loop.rs"]
@@ -235,6 +269,13 @@ mod rdx_rr_param;
 mod rdx_rr_lent_branch;
 #[path = "../../inputs/rdx_uw_refill_moved.rs"]
 mod rdx_uw_refill_moved;
+// The production utils thread_local.rs and the Rust side of the kernel tests of its generated
+// Lean (cached.rs). Its doc example names the utils crate, so it stays out of doctests.
+#[cfg(not(doctest))]
+#[path = "../../../../../utils/src/thread_local.rs"]
+mod utils_thread_local;
+#[cfg(test)]
+mod cached;
 
 /// Pending at its first poll, ready at the second: M.yield of the Lean side.
 #[derive(Clone, Copy)]
@@ -386,6 +427,14 @@ fn rows() -> Vec<(String, String)> {
     }
     add("uw_paged e", sync(rdx_uw_paged::e));
     add("uw_paged_drop f", sync(rdx_uw_paged_drop::f));
+    add("uw_dropwrite f", sync(rdx_uw_dropwrite::f));
+    add("uw_dropwrite g", sync(rdx_uw_dropwrite::g));
+    add("uw_dropwrite h", sync(rdx_uw_dropwrite::h));
+    add("uw_dropwrite k", sync(rdx_uw_dropwrite::k));
+    add("uw_dropwrite m", sync(rdx_uw_dropwrite::m));
+    add("uw_dropwrite n", sync(rdx_uw_dropwrite::n));
+    add("uw_dropwrite p", sync(rdx_uw_dropwrite::p));
+    add("order_destruct f", sync(rdx_order_destruct::f));
     for fail in [true, false] {
         add(&format!("uw_rpit f fail={fail}"), run(|l| rdx_uw_rpit::f(l, fail), End));
         add(&format!("uw_rpit block fail={fail}"), run(|l| rdx_uw_rpit::f_block(l, fail), End));
@@ -583,6 +632,7 @@ fn rows() -> Vec<(String, String)> {
     add("uw_refill_part quiet", sync(rdx_uw_refill_part::p_quiet));
     add("uw_refill_moved f", sync(rdx_uw_refill_moved::f));
     add("uw_refill_moved quiet", sync(rdx_uw_refill_moved::p_quiet));
+    add("cl_take f", format!("{}", rdx_cl_take::f()));
     // A drop and replace through a reference whose old value panics: the new value stays behind
     // the reference, and a row of a cell adds what the cell holds after the run.
     for (name, log) in rr_rows() {
@@ -645,6 +695,15 @@ fn rows() -> Vec<(String, String)> {
     for (n, m) in [(0, 0), (u64::MAX, 0), (0, u64::MAX)] {
         add(&format!("uw_writer t n={n} m={m}"), run(|l| rdx_uw_writer::t(l, y(), n, m), End));
     }
+    // The shapes of Metadata (rdx_uw_meta): a put whose clone or cursor step fails, a remove and
+    // a constructor that fail at a checked step.
+    for (n, c) in [(0, 0), (u64::MAX, 0), (0, 2)] {
+        add(&format!("uw_meta put n={n} c={c}"), sync(|l| rdx_uw_meta::f(l, n, c)));
+    }
+    for n in [0, u64::MAX] {
+        add(&format!("uw_meta remove n={n}"), sync(|l| rdx_uw_meta::remove_at(l, n)));
+        add(&format!("uw_meta empty n={n}"), sync(|l| rdx_uw_meta::empty_at(l, n)));
+    }
     for (a, b) in [(1, 2), (9, 5), (5, 9)] {
         add(&format!("slice vec {a}{b}"), sync(|l| rdx_slice_drop::vec_two(l, a, b)));
     }
@@ -659,6 +718,10 @@ fn rows() -> Vec<(String, String)> {
         let s = sync(|l| rdx_slice_drop::vec_in_struct(l, a, b, c));
         add(&format!("slice struct {a}{b}{c}"), s);
     }
+    for (a, b, c) in [(1, 2, 3), (1, 9, 5), (1, 2, 9), (9, 1, 2)] {
+        add(&format!("built to_vec {a}{b}{c}"), sync(|l| rdx_built::to_vec_three(l, a, b, c)));
+    }
+    add("built from_fn flag", sync(rdx_built::from_fn_flag));
     v
 }
 
@@ -758,6 +821,14 @@ const EXPECTED: &[(&str, &str)] = &[
     ("uw_paged c keep=true", "1352"),
     ("uw_paged e", "P 156"),
     ("uw_paged_drop f", "P 172"),
+    ("uw_dropwrite f", "172"),
+    ("uw_dropwrite g", "P 12"),
+    ("uw_dropwrite h", "P 217"),
+    ("uw_dropwrite k", "P 172"),
+    ("uw_dropwrite m", "P 972"),
+    ("uw_dropwrite n", "P 2173"),
+    ("uw_dropwrite p", "P 12"),
+    ("order_destruct f", "1111110"),
     ("uw_rpit f fail=true", "P 31"),
     ("uw_rpit block fail=true", "P 41"),
     ("uw_rpit wrap fail=true", "P 31"),
@@ -928,6 +999,7 @@ const EXPECTED: &[(&str, &str)] = &[
     ("uw_refill_part quiet", "152"),
     ("uw_refill_moved f", "P 912"),
     ("uw_refill_moved quiet", "312"),
+    ("cl_take f", "3"),
     ("rr_refmut old=9", "P 9 (false, Some(2))"),
     ("rr_refmut old=1", "1 (false, Some(2))"),
     ("rr_local", "P 92"),
@@ -969,6 +1041,8 @@ const EXPECTED: &[(&str, &str)] = &[
     ("rr_lent_branch old=9 b=false", "P 9 (false, Some(2))"),
     ("rr_lent_branch old=1 b=true", "1 (false, Some(2))"),
     ("rr_lent_branch old=1 b=false", "1 (false, Some(2))"),
+    ("rr_two_guards_field2 old=9", "P 9 (true, 5, Some(2), 8) (4, Some(6))"),
+    ("rr_two_guards_field2 old=1", "1 (true, 5, Some(2), 8) (4, Some(6))"),
     ("cl_shim f", "1"),
     ("cl_shim unwind", "P 13"),
     ("cl_shim forward", "1"),
@@ -1003,6 +1077,13 @@ const EXPECTED: &[(&str, &str)] = &[
     ("uw_writer t n=0 m=0", "312"),
     ("uw_writer t n=18446744073709551615 m=0", "P 12"),
     ("uw_writer t n=0 m=18446744073709551615", "P 312"),
+    ("uw_meta put n=0 c=0", "312749"),
+    ("uw_meta put n=18446744073709551615 c=0", "P 43129"),
+    ("uw_meta put n=0 c=2", "P 123749"),
+    ("uw_meta remove n=0", "129"),
+    ("uw_meta empty n=0", "59"),
+    ("uw_meta remove n=18446744073709551615", "P 129"),
+    ("uw_meta empty n=18446744073709551615", "P 59"),
     ("slice vec 12", "12"),
     ("slice vec 95", "P 95"),
     ("slice vec 59", "P 59"),
@@ -1015,7 +1096,35 @@ const EXPECTED: &[(&str, &str)] = &[
     ("slice struct 123", "123"),
     ("slice nested 956", "P 956"),
     ("slice struct 956", "P 956"),
+    ("built to_vec 123", "123123"),
+    ("built to_vec 195", "P 1195"),
+    ("built to_vec 129", "P 12129"),
+    ("built to_vec 912", "P 912"),
+    ("built from_fn flag", "P 12"),
 ];
+
+/// The values that tests/lean/lean_fnptr_*.lean and lean_carrier_struct.lean state of the
+/// generated code, and those of two refused programs: make::<u8> and make::<u64> are two
+/// functions of one pointer type, and down calls itself through a pointer.
+#[test]
+fn fn_pointer_values() {
+    assert_eq!(lean_fnptr_field::f(), 210);
+    assert_eq!(lean_fnptr_table::f(), 16);
+    assert_eq!((lean_fnptr_closure::f(true), lean_fnptr_closure::f(false)), (13, 8));
+    assert_eq!(lean_fnptr_core::f(), 2);
+    assert_eq!((lean_fnptr_unseen::f(), lean_fnptr_unseen::g()), (3, 6));
+    assert_eq!(lean_fnptr_cycle::f(), 11);
+    assert_eq!(neg_fnptr_generic::f(), 11);
+    assert_eq!(neg_fnptr_recurse::f(), 3);
+    assert_eq!(lean_carrier_struct::f(), 9121);
+}
+
+/// The value that tests/lean/lean_hashmap_entry.lean states of the generated code: a std
+/// HashMap through its entries, remove and get.
+#[test]
+fn hashmap_entry_value() {
+    assert_eq!(lean_hashmap_entry::f(), 177074);
+}
 
 /// The row VecDeque::push_back of drops_gen.rs UNWIND_UNCHANGED: at its only panic, the
 /// capacity overflow of a full deque, the deque is as before the call and push_back dropped the
@@ -1279,7 +1388,8 @@ fn logs() {
 /// The closures of neg_cl_held_* own a value whose drop runs code, where a generic callee holds
 /// the callable as a plain function: each log is the drop Rust runs. A drop and replace through
 /// a reference whose old value panics leaves the new value behind the reference (rdx_rr_*): a
-/// row of a cell adds what the cell holds after the run.
+/// row of a cell adds what the cell holds after the run. The drop method of an enum that
+/// replaces the part of a variant leaves the new part for the drop glue (rdx_uw_dropwrite_enum).
 const REFUSED: &[(&str, &str)] = &[
     ("hb_neg", "1"),
     ("hb_neg_clear", "P 1279"),
@@ -1316,6 +1426,7 @@ const REFUSED: &[(&str, &str)] = &[
     ("rr_closure", "P 9 (false, Some(2))"),
     ("rr_owners b=true", "P 952"),
     ("rr_owners b=false", "P 529"),
+    ("uw_dropwrite_enum", "17"),
 ];
 
 #[test]
@@ -1373,6 +1484,9 @@ fn refused_logs() {
         let name = if b { "rr_owners b=true" } else { "rr_owners b=false" };
         rows.push((name, sync(|l| rdx_rr_owners::f(l, b))));
     }
+    // A Drop impl of an enum whose drop method replaces the part of a variant: the part drops as
+    // the method left it.
+    rows.push(("uw_dropwrite_enum", sync(rdx_uw_dropwrite_enum::f)));
     for (name, log) in &rows {
         println!("{name}: {log}");
     }
@@ -1523,6 +1637,28 @@ fn rr_rows() -> Vec<(&'static str, String)> {
             let f = |c: &RefCell<_>, l| lent_branch::f(c, b, l);
             rows.push((name, pair_cell(|log| lent_branch::D { log, id: old }, false, f, |d| d.id)));
         }
+    }
+    // A guard through the DerefMut impl of a local type whose Target holds the part, while a
+    // second guard is held: what each cell holds after the run.
+    use rdx_rr_two_guards_field2 as field2;
+    for (old, name) in [(9, "rr_two_guards_field2 old=9"), (1, "rr_two_guards_field2 old=1")] {
+        let row = leaked(
+            |log| {
+                let leaf = field2::Leaf { tag: 0, slot: Some(field2::D { log, id: old }) };
+                let inner = field2::Inner { flag: false, leaf };
+                let pane = field2::Pane { inner, mark: field2::D { log, id: 8 } };
+                (RefCell::new(pane), RefCell::new((0, Some(field2::D { log, id: 6 }))))
+            },
+            |cd, log| field2::f(&cd.0, &cd.1, log),
+            |cd| {
+                let (p, q) = (cd.0.borrow(), cd.1.borrow());
+                let leaf = &p.inner.leaf;
+                let slot = leaf.slot.as_ref().map(|d| d.id);
+                let pair = (q.0, q.1.as_ref().map(|d| d.id));
+                format!("({}, {}, {slot:?}, {}) {pair:?}", p.inner.flag, leaf.tag, p.mark.id)
+            },
+        );
+        rows.push((name, row));
     }
     rows
 }

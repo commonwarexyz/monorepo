@@ -30,6 +30,8 @@ TRUST.md the trust base and the lists named below.
  unwinding            a panic in a body that the targets key unwind_edges selects runs the
                       drops of its unwind (README.md, State of the claims, lists those
                       bodies). Any other body ends the run at the panic, without them
+ unwind               the generated functions of the statement cone that the key does not
+                      select, by crate: a panic skips the drops of their frames
  atomics              accesses weaker than SeqCst, and whether each runs as one SeqCst
                       step on a cell or on the weak memory (TRUST.md, Atomic accesses)
  interface            what the conclusion is about: PUB an exported function, BODY the
@@ -50,9 +52,10 @@ declarations reaches it, directly or through other code.
 Headlines of each component, its internal lemmas (lemmas), and how many headlines have
 each mark. ub: undefined behaviour not excluded by a judgment the page reads (Always only,
 or judgments inside a structure, which the page does not open: HEADLINES.md prints them).
-panic: a panic allowed, or not judged by a judgment the page reads. A panic in a body that
-the targets key unwind_edges does not select ends the run without the drops of its unwind
-(README.md, Destructors). partial: a diverging run meets the claim. uninterp: reach
+panic: a panic allowed, or not judged by a judgment the page reads. unwind: reach a
+generated function that the targets key unwind_edges does not select: a panic that passes
+through it skips the drops Rust runs in its frame (README.md, Destructors). Each entry
+below counts them by crate. partial: a diverging run meets the claim. uninterp: reach
 uninterpreted Commonware code. less: reach a model that says less or other than what it
 models. premise: take a premise about code. weak: reach an access weaker than SeqCst. none:
 about no
@@ -68,12 +71,12 @@ headline below names its witness, none needed, or none. Out of scope by the owne
 a torn image that passes its checksum (HEADLINES.md, Findings).
 
 ```text
- component         heads   lemmas       ub    panic  partial uninterp     less  premise     weak     none     body    field    iface  witness
- Buffers               1        0        1        1        0        0        1        0        1        0        0        0        1        1
- Paged buffer          6       27        3        3        0        6        6        0        6        0        0        0        6        6
- Fixed journal         1       14        1        1        0        1        1        0        1        0        0        0        1        1
- Metadata              7       18        6        6        0        0        7        0        7        0        0        0        7        7
- storage model         4        0        4        4        0        0        0        0        0        4        0        0        4        1
+ component         heads   lemmas       ub    panic   unwind  partial uninterp     less  premise     weak     none     body    field    iface  witness
+ Buffers               1        0        1        1        1        0        0        1        0        1        0        0        0        1        1
+ Paged buffer          5       27        3        3        5        0        5        5        0        5        0        0        0        5        5
+ Fixed journal         1       14        1        1        1        0        1        1        0        1        0        0        0        1        1
+ Metadata              7       18        6        6        7        0        0        7        0        7        0        0        0        7        7
+ storage model         4        0        4        4        0        0        0        0        0        0        4        0        0        4        1
 ```
 
 ## Buffers (runtime/src/iobuf)
@@ -84,6 +87,8 @@ headlines: 1. Internal lemmas (LEMMAS.md): 0. Listed apart because they rest on 
     Interface.Buf.Real.realSpec
   no judgment of a run that the page reads: 1: Interface.Buf.Real.realSpec
   a panic allowed, or not judged by a judgment the page reads: 1: Interface.Buf.Real.realSpec
+  reach a generated function that the targets key unwind_edges does not select: a panic skips the drops of its frame: 1:
+    Interface.Buf.Real.realSpec
   partial: a run that diverges meets the claim: 0
   reach uninterpreted Commonware code: 0
   reach a model that says less or other than what it models: 1: Interface.Buf.Real.realSpec
@@ -156,7 +161,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Blob and Storage: the storage and crash model 80
 uninterpreted Commonware code, the claim holds whatever it does: 0
 uninterpreted code or types of dependencies: 0, in hand models: 2 (HEADLINES.md names them)
@@ -167,10 +173,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 97 of the 114 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 97
 atomics: 6 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -183,7 +192,7 @@ atomics: 6 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step o
 ## Paged buffer (runtime/src/utils/buffer/paged)
 
 ```text
-headlines: 6. Internal lemmas (LEMMAS.md): 27. Listed apart because they rest on an assumed law: 4. Findings: 3. Of the headlines:
+headlines: 5. Internal lemmas (LEMMAS.md): 27. Listed apart because they rest on an assumed law: 4. Findings: 4. Of the headlines:
   undefined behaviour not excluded by a judgment the page reads (M.Always only, or none): 3:
     Interface.Paged.Real.realSpec, Interface.Paged.Real.open_script_healthy_real,
     Interface.Paged.Real.recover_runs
@@ -193,32 +202,36 @@ headlines: 6. Internal lemmas (LEMMAS.md): 27. Listed apart because they rest on
   a panic allowed, or not judged by a judgment the page reads: 3:
     Interface.Paged.Real.realSpec, Interface.Paged.Real.open_script_healthy_real,
     Interface.Paged.Real.recover_runs
+  reach a generated function that the targets key unwind_edges does not select: a panic skips the drops of its frame: 5:
+    Interface.Paged.Real.realSpec, Interface.Paged.Real.open_script_healthy_real,
+    Interface.Paged.Real.script_then_reboot_real, Interface.Paged.Real.prefix_then_reboot_real,
+    Interface.Paged.Real.recover_runs
   partial: a run that diverges meets the claim: 0
-  reach uninterpreted Commonware code: 6:
+  reach uninterpreted Commonware code: 5:
     Interface.Paged.Real.realSpec, Interface.Paged.Real.open_script_healthy_real,
     Interface.Paged.Real.script_then_reboot_real, Interface.Paged.Real.prefix_then_reboot_real,
-    Interface.Paged.Real.startAwait_real, Interface.Paged.Real.recover_runs
-  reach a model that says less or other than what it models: 6:
+    Interface.Paged.Real.recover_runs
+  reach a model that says less or other than what it models: 5:
     Interface.Paged.Real.realSpec, Interface.Paged.Real.open_script_healthy_real,
     Interface.Paged.Real.script_then_reboot_real, Interface.Paged.Real.prefix_then_reboot_real,
-    Interface.Paged.Real.startAwait_real, Interface.Paged.Real.recover_runs
+    Interface.Paged.Real.recover_runs
   take a premise about code: 0
-  reach an access weaker than SeqCst: 6:
+  reach an access weaker than SeqCst: 5:
     Interface.Paged.Real.realSpec, Interface.Paged.Real.open_script_healthy_real,
     Interface.Paged.Real.script_then_reboot_real, Interface.Paged.Real.prefix_then_reboot_real,
-    Interface.Paged.Real.startAwait_real, Interface.Paged.Real.recover_runs
+    Interface.Paged.Real.recover_runs
   name a field of a Rust value that is not exported, or any when not recorded: 0
-  over the interface: the interface guard accepts the statement: 6:
+  over the interface: the interface guard accepts the statement: 5:
     Interface.Paged.Real.realSpec, Interface.Paged.Real.open_script_healthy_real,
     Interface.Paged.Real.script_then_reboot_real, Interface.Paged.Real.prefix_then_reboot_real,
-    Interface.Paged.Real.startAwait_real, Interface.Paged.Real.recover_runs
-  a theorem exhibits a case where every premise holds, or none is needed (witness): 6:
+    Interface.Paged.Real.recover_runs
+  a theorem exhibits a case where every premise holds, or none is needed (witness): 5:
     Interface.Paged.Real.realSpec, Interface.Paged.Real.open_script_healthy_real,
     Interface.Paged.Real.script_then_reboot_real, Interface.Paged.Real.prefix_then_reboot_real,
-    Interface.Paged.Real.startAwait_real, Interface.Paged.Real.recover_runs
+    Interface.Paged.Real.recover_runs
 ```
 
-### Headlines: 6
+### Headlines: 5
 
 #### Interface.Paged.Real.realSpec
 
@@ -227,18 +240,18 @@ for every world and every oracle.
 
 ```text
 outcomes:
-generated: the statement reaches 455 generated functions. A case of the differential suite ran 325
-of the 451 that COVERAGE.md lists
-  the conclusion is about 36, a case ran 26 of the 36 listed:
+generated: the statement reaches 462 generated functions. A case of the differential suite ran 326
+of the 458 that COVERAGE.md lists
+  the conclusion is about 41, a case ran 29 of the 41 listed:
     commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::Drop::drop,
+    commonware_runtime::iobuf::buf::IoBufMut::with_capacity,
     commonware_runtime::iobuf::bufs::IoBufs::coalesce,
-    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::new,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size,
-    commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more
+    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more
 interface: about PUB INT
 private fields of Rust values the statement names: 0
-buffer laws: 1771 theorems of LawProof/ in the cone of the proof. The statement reaches 157
+buffer laws: 1777 theorems of LawProof/ in the cone of the proof. The statement reaches 158
 generated iobuf functions
 dependency models: 621 declarations in 41 modules, 397 of them reached by the replay of the
 differential std suite
@@ -256,6 +269,8 @@ differential std suite
   Std/Collections: 6, 6 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 46, 28 in the std suite
   Std/CoreInst: 20, 1 in the std suite
   Std/CoreNum: 29, 12 in the std suite
@@ -301,8 +316,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 3, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 18, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 9, Shared 3, Blob and Storage: the storage and crash model 138,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 26
@@ -318,10 +336,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 atomics: 11 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -349,18 +370,18 @@ crash, divergence: never on a healthy run.
 
 ```text
 outcomes:
-generated: the statement reaches 455 generated functions. A case of the differential suite ran 325
-of the 451 that COVERAGE.md lists
-  the conclusion is about 36, a case ran 26 of the 36 listed:
+generated: the statement reaches 462 generated functions. A case of the differential suite ran 326
+of the 458 that COVERAGE.md lists
+  the conclusion is about 41, a case ran 29 of the 41 listed:
     commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::Drop::drop,
+    commonware_runtime::iobuf::buf::IoBufMut::with_capacity,
     commonware_runtime::iobuf::bufs::IoBufs::coalesce,
-    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::new,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size,
-    commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more
+    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more
 interface: about PUB INT
 private fields of Rust values the statement names: 0
-buffer laws: 1771 theorems of LawProof/ in the cone of the proof. The statement reaches 157
+buffer laws: 1777 theorems of LawProof/ in the cone of the proof. The statement reaches 158
 generated iobuf functions
 dependency models: 621 declarations in 41 modules, 397 of them reached by the replay of the
 differential std suite
@@ -378,6 +399,8 @@ differential std suite
   Std/Collections: 6, 6 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 46, 28 in the std suite
   Std/CoreInst: 20, 1 in the std suite
   Std/CoreNum: 29, 12 in the std suite
@@ -423,8 +446,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 3, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 18, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 9, Shared 3, Blob and Storage: the storage and crash model 149,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
@@ -440,10 +466,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 atomics: 11 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -477,18 +506,18 @@ returned Ok are kept by `prefix_then_reboot_real`.
 outcomes:
   every visited world: stated
   terminal: Ok stated, Err stated, panic never, crash stated, divergence never (total)
-generated: the statement reaches 455 generated functions. A case of the differential suite ran 325
-of the 451 that COVERAGE.md lists
-  the conclusion is about 36, a case ran 26 of the 36 listed:
+generated: the statement reaches 462 generated functions. A case of the differential suite ran 326
+of the 458 that COVERAGE.md lists
+  the conclusion is about 41, a case ran 29 of the 41 listed:
     commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::Drop::drop,
+    commonware_runtime::iobuf::buf::IoBufMut::with_capacity,
     commonware_runtime::iobuf::bufs::IoBufs::coalesce,
-    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::new,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size,
-    commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more
+    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more
 interface: about PUB INT
 private fields of Rust values the statement names: 0
-buffer laws: 1771 theorems of LawProof/ in the cone of the proof. The statement reaches 157
+buffer laws: 1777 theorems of LawProof/ in the cone of the proof. The statement reaches 158
 generated iobuf functions
 dependency models: 621 declarations in 41 modules, 397 of them reached by the replay of the
 differential std suite
@@ -506,6 +535,8 @@ differential std suite
   Std/Collections: 6, 6 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 46, 28 in the std suite
   Std/CoreInst: 20, 1 in the std suite
   Std/CoreNum: 29, 12 in the std suite
@@ -551,8 +582,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 3, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 18, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 9, Shared 3, Blob and Storage: the storage and crash model 149,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
@@ -568,6 +602,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 atomics: 11 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -589,7 +626,8 @@ interface at the generated functions is witnessed (`recover_runs`), and under it
 disk: the recovery calls from the handle `Storage::open` returned and a script `q1 ++ q2` of writer
 calls. Once the recovery calls and `q1` returned Ok, a crash anywhere in `q2`, then a new run on the
 crash state whose caller builds its memory and runs `Storage::open` and the recovery calls again,
-gives back bytes that start with the bytes synced at the end of `q1`. So every sync of `q1` that
+gives back bytes that start with the bytes synced at the end of `q1`, counting a sync that
+`start_sync` started and `wait_for_sync` then awaited (`View.finalS`). So every sync of `q1` that
 returned Ok is kept through every later call, including one that fails (`open_prefix_then_reboot`,
 whose premises and outcomes it takes: those of `script_then_reboot_real` for the script `q1 ++ q2`,
 and the run of `q1` returned Ok with the writer `s1` in world `w1`, from which the run of `q1 ++ q2`
@@ -604,18 +642,18 @@ premise on the checksum.
 outcomes:
   every visited world: stated
   terminal: Ok stated, Err stated, panic never, crash stated, divergence never (total)
-generated: the statement reaches 455 generated functions. A case of the differential suite ran 325
-of the 451 that COVERAGE.md lists
-  the conclusion is about 36, a case ran 26 of the 36 listed:
+generated: the statement reaches 462 generated functions. A case of the differential suite ran 326
+of the 458 that COVERAGE.md lists
+  the conclusion is about 41, a case ran 29 of the 41 listed:
     commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::Drop::drop,
+    commonware_runtime::iobuf::buf::IoBufMut::with_capacity,
     commonware_runtime::iobuf::bufs::IoBufs::coalesce,
-    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::new,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size,
-    commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more
+    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more
 interface: about PUB INT
 private fields of Rust values the statement names: 0
-buffer laws: 1771 theorems of LawProof/ in the cone of the proof. The statement reaches 157
+buffer laws: 1777 theorems of LawProof/ in the cone of the proof. The statement reaches 158
 generated iobuf functions
 dependency models: 621 declarations in 41 modules, 397 of them reached by the replay of the
 differential std suite
@@ -633,6 +671,8 @@ differential std suite
   Std/Collections: 6, 6 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 46, 28 in the std suite
   Std/CoreInst: 20, 1 in the std suite
   Std/CoreNum: 29, 12 in the std suite
@@ -678,8 +718,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 3, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 18, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 9, Shared 3, Blob and Storage: the storage and crash model 149,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
@@ -695,126 +738,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
-atomics: 11 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
-  commonware_runtime::iobuf::owner::Owner::clone_shared,
-  commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
-  commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
-  commonware_runtime::iobuf::owner::Owner::release_record,
-  commonware_runtime::iobuf::owner::OwnerCell::load,
-  commonware_runtime::iobuf::owner::OwnerCell::promote,
-  commonware_runtime::utils::buffer::paged::cache::CacheRef::next_id (weak memory),
-  commonware_utils::cache::SlotState::earned_promotion (weak memory),
-  commonware_utils::cache::SlotState::record_hit (weak memory),
-  commonware_utils::cache::SlotState::reset (weak memory),
-  commonware_utils::cache::SlotState::take_reference (weak memory)
-```
-
-#### Interface.Paged.Real.startAwait_real
-
-`Writer::start_sync`, then an await of the handle it returns, at the generated writer: "Awaiting the
-returned [Handle] waits for the same durability guarantee as [Self::sync] for the state flushed by
-this call". Some instance of the interface at the generated functions is witnessed (`recover_runs`),
-and under it, from a writer that stands for a view (`Rep`, which the example's writer meets:
-`Witnessed`): - Ok of the await: every crash state recovers bytes that start with every byte of the
-view, in a world whose disk is well formed. - Err of start_sync or of the await, and a crash: they
-start with the synced bytes. - panic, divergence: never. Not a clause of `Spec`: an instance whose
-handles panic when awaited meets every clause (`startSyncSpent_breaks` refutes this statement for
-one). What awaiting the handle of `seal` makes durable is not stated.
-
-```text
-outcomes:
-  terminal: Ok stated, Err stated, panic never, crash stated, divergence never (total)
-generated: the statement reaches 455 generated functions. A case of the differential suite ran 325
-of the 451 that COVERAGE.md lists
-  the conclusion is about 36, a case ran 26 of the 36 listed:
-    commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref,
-    commonware_runtime::iobuf::bufs::IoBufs::coalesce,
-    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::new,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size,
-    commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more
-interface: about PUB INT
-private fields of Rust values the statement names: 0
-buffer laws: 1771 theorems of LawProof/ in the cone of the proof. The statement reaches 157
-generated iobuf functions
-dependency models: 621 declarations in 41 modules, 397 of them reached by the replay of the
-differential std suite
-  Std/Adapters: 55, 48 in the std suite
-  Std/Alloc: 3, 2 in the std suite
-  Std/Arc: 9, 7 in the std suite
-  Std/Bytes: 25, 15 in the std suite
-    refused uses of the module: BufMut::chunk_mut at a &mut [u8], and chunk_mut and advance_mut at a
-    Vec or a BytesMut
-  Std/BytesAdapters: 6, 0 in the std suite
-  Std/BytesMutRaw: 9, 6 in the std suite
-    refused uses of the module: BytesMut over raw memory
-  Std/BytesRaw: 18, 8 in the std suite
-  Std/BytesRep: 4, 4 in the std suite
-  Std/Collections: 6, 6 in the std suite
-    refused uses of the module: BTreeMap and BTreeSet
-  Std/CoreArray: 2, 2 in the std suite
-  Std/CoreData: 46, 28 in the std suite
-  Std/CoreInst: 20, 1 in the std suite
-  Std/CoreNum: 29, 12 in the std suite
-    refused uses of the module: <[T]>::sort_unstable
-  Std/CoreOps: 21, 5 in the std suite
-  Std/CoreTraits: 30, 16 in the std suite
-  Std/Count: 2, 2 in the std suite
-  Std/CrcFast: 2, 2 in the std suite
-  Std/Deque: 23, 17 in the std suite
-    refused uses of the module: VecDeque::push_back; Vec::with_capacity, Vec::reserve and
-    VecDeque::with_capacity; VecDeque::pop_front_if
-    says less or other, reached: VecDeque::extend
-  Std/ExactSize: 2, 0 in the std suite
-  Std/Flatten: 10, 0 in the std suite
-    refused uses of the module: Iterator::flat_map
-    says less or other, reached: Fuse in FlatMap
-  Std/FnState: 12, 3 in the std suite
-  Std/Format: 10, 10 in the std suite
-    refused uses of the module: Format templates
-  Std/Formatter: 71, 67 in the std suite
-    refused uses of the module: Formatter over a writer; Format templates
-    says less or other, reached: Arguments::from_str
-  Std/Futures: 5, 0 in the std suite
-  Std/HashTable: 15, 8 in the std suite
-  Std/HashTableOps: 43, 43 in the std suite
-  Std/Iter: 24, 23 in the std suite
-    refused uses of the module: A RangeInclusive
-  Std/IterMore: 10, 0 in the std suite
-    says less or other, reached: Iterator::sum
-  Std/IterMut: 15, 8 in the std suite
-  Std/IterPinned: 10, 9 in the std suite
-  Std/Lends: 2, 1 in the std suite
-  Std/Opaque: 1, 0 in the std suite
-  Std/Panicking: 9, 0 in the std suite
-  Std/RangeBounds: 3, 3 in the std suite
-  Std/RawDrops: 2, 1 in the std suite
-  Std/RuntimeItems: 3, 3 in the std suite
-  Std/Sets: 12, 1 in the std suite
-    refused uses of the module: BTreeMap and BTreeSet
-    says less or other, reached: RandomState::hash_one
-  Std/SliceIndex: 5, 5 in the std suite
-  Std/Sync: 26, 18 in the std suite
-    refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
-    its drop
-  Std/VecClone: 3, 2 in the std suite
-  Std/WriteBack: 18, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
-runtime boundary:
-  Handle 9, Shared 3, Blob and Storage: the storage and crash model 149,
-  Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
-uninterpreted Commonware code, the claim holds whatever it does: 2
-  commonware_runtime::utils::buffer::paged::cache::CacheRef::read_after_page_fault,
-  commonware_utils::futures::shared::State
-uninterpreted code or types of dependencies: 3, in hand models: 16 (HEADLINES.md names them)
-trusted entries of targets.toml (TRUST.md): 28, by kind:
-  observability 6, hand model 9, destructor 2, cell 8, invariant 1, event panic 2
-premises about code: 0
-witness of the premises: Commonware.Proofs.Interface.Paged.Real.recover_runs
-assumed laws: 0
-undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
-not meet
-unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 atomics: 11 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -843,18 +769,18 @@ the memory of the first run accepts the cache, and its `Storage::open` returns O
 
 ```text
 outcomes:
-generated: the statement reaches 455 generated functions. A case of the differential suite ran 325
-of the 451 that COVERAGE.md lists
-  the conclusion is about 36, a case ran 26 of the 36 listed:
+generated: the statement reaches 462 generated functions. A case of the differential suite ran 326
+of the 458 that COVERAGE.md lists
+  the conclusion is about 41, a case ran 29 of the 41 listed:
     commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::Drop::drop,
+    commonware_runtime::iobuf::buf::IoBufMut::with_capacity,
     commonware_runtime::iobuf::bufs::IoBufs::coalesce,
-    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::new,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size,
-    commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more
+    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more
 interface: about PUB INT
 private fields of Rust values the statement names: 0
-buffer laws: 1771 theorems of LawProof/ in the cone of the proof. The statement reaches 157
+buffer laws: 1777 theorems of LawProof/ in the cone of the proof. The statement reaches 158
 generated iobuf functions
 dependency models: 621 declarations in 41 modules, 397 of them reached by the replay of the
 differential std suite
@@ -872,6 +798,8 @@ differential std suite
   Std/Collections: 6, 6 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 46, 28 in the std suite
   Std/CoreInst: 20, 1 in the std suite
   Std/CoreNum: 29, 12 in the std suite
@@ -917,8 +845,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 3, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 18, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 9, Shared 3, Blob and Storage: the storage and crash model 149,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
@@ -934,10 +865,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 atomics: 11 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -986,6 +920,8 @@ differential std suite
   Std/Collections: 1, 1 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 15, 9 in the std suite
   Std/CoreInst: 2, 0 in the std suite
   Std/CoreNum: 2, 2 in the std suite
@@ -1003,7 +939,8 @@ differential std suite
   Std/Lends: 1, 1 in the std suite
   Std/RuntimeItems: 3, 3 in the std suite
   Std/WriteBack: 3, 3 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Blob and Storage: the storage and crash model 80
 uninterpreted Commonware code, the claim holds whatever it does: 0
 uninterpreted code or types of dependencies: 1, in hand models: 4 (HEADLINES.md names them)
@@ -1014,6 +951,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 7 of the 31 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 7
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -1043,6 +983,8 @@ differential std suite
   Std/Collections: 1, 1 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 10, 6 in the std suite
   Std/CoreNum: 5, 3 in the std suite
     refused uses of the module: <[T]>::sort_unstable
@@ -1053,7 +995,8 @@ differential std suite
     refused uses of the module: A RangeInclusive
   Std/Lends: 1, 1 in the std suite
   Std/WriteBack: 6, 5 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Blob and Storage: the storage and crash model 6
 uninterpreted Commonware code, the claim holds whatever it does: 0
 uninterpreted code or types of dependencies: 1, in hand models: 1 (HEADLINES.md names them)
@@ -1064,10 +1007,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 3 of the 27 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 3
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -1105,6 +1051,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 2 of the 2 generated functions of the statement
+cone: a panic that passes through one of them skips the drops Rust runs in its frame. By crate:
+commonware_runtime 2
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -1139,6 +1088,8 @@ differential std suite
   Std/Collections: 1, 1 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 15, 9 in the std suite
   Std/CoreInst: 2, 0 in the std suite
   Std/CoreNum: 2, 2 in the std suite
@@ -1156,7 +1107,8 @@ differential std suite
   Std/Lends: 1, 1 in the std suite
   Std/RuntimeItems: 3, 3 in the std suite
   Std/WriteBack: 3, 3 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Blob and Storage: the storage and crash model 80
 uninterpreted Commonware code, the claim holds whatever it does: 0
 uninterpreted code or types of dependencies: 1, in hand models: 4 (HEADLINES.md names them)
@@ -1167,6 +1119,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 7 of the 31 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 7
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -1200,6 +1155,8 @@ differential std suite
   Std/Collections: 1, 1 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 23, 14 in the std suite
   Std/CoreInst: 2, 0 in the std suite
   Std/CoreNum: 2, 2 in the std suite
@@ -1226,7 +1183,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 3, 3 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 1, Blob and Storage: the storage and crash model 122,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 25
@@ -1240,6 +1198,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 46 of the 71 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 46
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -1287,7 +1248,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 1, Blob and Storage: the storage and crash model 122,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 25
@@ -1301,6 +1263,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 39 of the 40 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 39
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -1335,6 +1300,8 @@ differential std suite
   Std/Collections: 1, 1 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 23, 14 in the std suite
   Std/CoreInst: 2, 0 in the std suite
   Std/CoreNum: 2, 2 in the std suite
@@ -1361,7 +1328,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 3, 3 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 1, Blob and Storage: the storage and crash model 127,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 25
@@ -1375,6 +1343,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 46 of the 71 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 46
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -1423,7 +1394,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 1, Blob and Storage: the storage and crash model 127,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 25
@@ -1437,6 +1409,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 39 of the 40 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 39
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -1483,7 +1458,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Blob and Storage: the storage and crash model 81
 uninterpreted Commonware code, the claim holds whatever it does: 0
 uninterpreted code or types of dependencies: 0, in hand models: 1 (HEADLINES.md names them)
@@ -1493,10 +1469,13 @@ witness of the premises: none
 assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
-unwinding: a panic is an outcome the conclusion allows or does not judge. a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+unwinding: a panic is an outcome the conclusion allows or does not judge. a body that the targets
+key unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and
+nothing is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 54 of the 61 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 54
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -1557,7 +1536,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Blob and Storage: the storage and crash model 81
 uninterpreted Commonware code, the claim holds whatever it does: 0
 uninterpreted code or types of dependencies: 0, in hand models: 2 (HEADLINES.md names them)
@@ -1567,10 +1547,13 @@ witness of the premises: none
 assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
-unwinding: a panic is an outcome the conclusion allows or does not judge. a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+unwinding: a panic is an outcome the conclusion allows or does not judge. a body that the targets
+key unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and
+nothing is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 89 of the 106 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 89
 atomics: 4 sites with an ordering weaker than SeqCst, 4 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -1624,7 +1607,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Handle 3, Shared 1, Blob and Storage: the storage and crash model 81
 uninterpreted Commonware code, the claim holds whatever it does: 1
   commonware_utils::futures::shared::State
@@ -1637,6 +1621,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 42 of the 51 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 42
 atomics: 6 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -1688,7 +1675,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Handle 3, Shared 1, Blob and Storage: the storage and crash model 101
 uninterpreted Commonware code, the claim holds whatever it does: 1
   commonware_utils::futures::shared::State
@@ -1701,6 +1689,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 42 of the 51 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 42
 atomics: 6 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -1769,7 +1760,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 4, 3 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Handle 1, Shared 2, Blob and Storage: the storage and crash model 81
 uninterpreted Commonware code, the claim holds whatever it does: 2
   commonware_runtime::utils::buffer::paged::cache::CacheRef::read_after_page_fault,
@@ -1783,6 +1775,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 83 of the 101 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 83
 atomics: 4 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -1865,8 +1860,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 10, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 3, Blob and Storage: the storage and crash model 124,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 27
@@ -1881,6 +1879,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 134 of the 212 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 134
 atomics: 9 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -1970,8 +1971,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 10, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 3, Blob and Storage: the storage and crash model 131,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 27
@@ -1986,6 +1990,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 134 of the 212 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 134
 atomics: 9 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -2030,6 +2037,8 @@ differential std suite
   Std/Collections: 2, 2 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 31, 19 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 11, 7 in the std suite
@@ -2066,7 +2075,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 7, 6 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 3, Blob and Storage: the storage and crash model 124,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 27
@@ -2081,6 +2091,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 138 of the 187 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 138
 atomics: 7 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -2125,6 +2138,8 @@ differential std suite
   Std/Collections: 2, 2 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 31, 19 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 11, 7 in the std suite
@@ -2161,7 +2176,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 7, 6 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 3, Blob and Storage: the storage and crash model 132,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 27
@@ -2176,6 +2192,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 138 of the 187 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 138
 atomics: 7 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -2219,6 +2238,8 @@ differential std suite
   Std/Collections: 4, 4 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 39, 24 in the std suite
   Std/CoreInst: 10, 0 in the std suite
   Std/CoreNum: 16, 8 in the std suite
@@ -2262,8 +2283,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 15, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 3, Blob and Storage: the storage and crash model 124,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 27
@@ -2278,6 +2302,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 185 of the 297 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 185
 atomics: 9 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -2324,6 +2351,8 @@ differential std suite
   Std/Collections: 4, 4 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 39, 24 in the std suite
   Std/CoreInst: 10, 0 in the std suite
   Std/CoreNum: 16, 8 in the std suite
@@ -2367,8 +2396,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 15, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 3, Blob and Storage: the storage and crash model 132,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 27
@@ -2383,6 +2415,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 185 of the 297 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 185
 atomics: 9 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -2471,8 +2506,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 10, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 3, Blob and Storage: the storage and crash model 132,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 28
@@ -2487,6 +2525,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 142 of the 223 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 142
 atomics: 9 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -2562,7 +2603,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 3, 2 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 2, Blob and Storage: the storage and crash model 112,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 27
@@ -2578,6 +2620,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 67 of the 79 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 67
 atomics: 4 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -2648,7 +2693,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 3, 2 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 2, Blob and Storage: the storage and crash model 128,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 27
@@ -2664,6 +2710,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 67 of the 79 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 67
 atomics: 4 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -2747,8 +2796,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 10, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 7, Shared 3, Blob and Storage: the storage and crash model 132,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 28
@@ -2763,6 +2815,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 136 of the 214 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 136
 atomics: 9 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -2821,7 +2876,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 3, Blob and Storage: the storage and crash model 113,
   Blob and Storage: the glue instances 14
@@ -2836,6 +2892,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 25 of the 29 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 25
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -2875,6 +2934,8 @@ differential std suite
   Std/Collections: 2, 2 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 31, 19 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 11, 7 in the std suite
@@ -2911,7 +2972,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 7, 6 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 3, Blob and Storage: the storage and crash model 132,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 28
@@ -2926,6 +2988,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 138 of the 187 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 138
 atomics: 7 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -2970,6 +3035,8 @@ differential std suite
   Std/Collections: 1, 1 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 28, 17 in the std suite
   Std/CoreInst: 5, 0 in the std suite
   Std/CoreNum: 9, 6 in the std suite
@@ -3004,7 +3071,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 3, 3 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 2, Blob and Storage: the storage and crash model 131,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 27
@@ -3019,6 +3087,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 109 of the 149 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 109
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -3059,6 +3130,8 @@ differential std suite
   Std/Collections: 4, 4 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 39, 24 in the std suite
   Std/CoreInst: 10, 0 in the std suite
   Std/CoreNum: 16, 8 in the std suite
@@ -3102,8 +3175,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 15, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 3, Blob and Storage: the storage and crash model 132,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 28
@@ -3118,6 +3194,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 185 of the 297 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 185
 atomics: 9 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -3166,6 +3245,8 @@ differential std suite
   Std/Collections: 2, 2 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 29, 18 in the std suite
   Std/CoreInst: 3, 0 in the std suite
   Std/CoreNum: 10, 7 in the std suite
@@ -3198,7 +3279,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 3, 3 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 4, Blob and Storage: the storage and crash model 114,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 26
@@ -3212,6 +3294,9 @@ assumed laws: 1 Commonware.LawProof.OwnerDropsRun (no real instance at this use)
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 116 of the 156 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 116
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -3252,6 +3337,8 @@ differential std suite
   Std/Collections: 2, 2 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 29, 18 in the std suite
   Std/CoreInst: 3, 0 in the std suite
   Std/CoreNum: 10, 7 in the std suite
@@ -3284,7 +3371,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 3, 3 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 4, Blob and Storage: the storage and crash model 130,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 26
@@ -3298,6 +3386,9 @@ assumed laws: 1 Commonware.LawProof.OwnerDropsRun (no real instance at this use)
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 116 of the 156 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 116
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -3339,6 +3430,8 @@ differential std suite
   Std/Collections: 2, 2 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 29, 18 in the std suite
   Std/CoreInst: 3, 0 in the std suite
   Std/CoreNum: 10, 7 in the std suite
@@ -3371,7 +3464,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 3, 3 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 4, Blob and Storage: the storage and crash model 135,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 26
@@ -3385,6 +3479,9 @@ assumed laws: 1 Commonware.LawProof.OwnerDropsRun (no real instance at this use)
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 116 of the 156 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 116
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -3467,8 +3564,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 10, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 2, Shared 3, Blob and Storage: the storage and crash model 132,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 28
@@ -3483,6 +3583,9 @@ assumed laws: 1 Commonware.LawProof.OwnerDropsRun (no real instance at this use)
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 134 of the 212 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 134
 atomics: 9 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -3495,7 +3598,7 @@ atomics: 9 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step o
   commonware_utils::cache::SlotState::take_reference (weak memory)
 ```
 
-### Findings: counterexamples and limits, no guarantee: 3
+### Findings: counterexamples and limits, no guarantee: 4
 
 #### PagedRead.reader_new_not_panic
 
@@ -3533,7 +3636,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Handle 1, Blob and Storage: the storage and crash model 6
 uninterpreted Commonware code, the claim holds whatever it does: 0
 uninterpreted code or types of dependencies: 0, in hand models: 1 (HEADLINES.md names them)
@@ -3545,10 +3649,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 27 of the 31 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 27
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -3567,18 +3674,18 @@ the world `Storage::open` returns on `reboot d tape` asks a premise no run meets
 ```text
 outcomes:
   terminal: Ok stated, Err stated, panic never, crash any, divergence never (total)
-generated: the statement reaches 455 generated functions. A case of the differential suite ran 325
-of the 451 that COVERAGE.md lists
-  the conclusion is about 36, a case ran 26 of the 36 listed:
+generated: the statement reaches 462 generated functions. A case of the differential suite ran 326
+of the 458 that COVERAGE.md lists
+  the conclusion is about 41, a case ran 29 of the 41 listed:
     commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::Drop::drop,
+    commonware_runtime::iobuf::buf::IoBufMut::with_capacity,
     commonware_runtime::iobuf::bufs::IoBufs::coalesce,
-    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::new,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size,
-    commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more
+    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more
 interface: about PUB INT
 private fields of Rust values the statement names: 2 Storage.Blob, Storage.open
-buffer laws: 1771 theorems of LawProof/ in the cone of the proof. The statement reaches 157
+buffer laws: 1777 theorems of LawProof/ in the cone of the proof. The statement reaches 158
 generated iobuf functions
 dependency models: 621 declarations in 41 modules, 397 of them reached by the replay of the
 differential std suite
@@ -3596,6 +3703,8 @@ differential std suite
   Std/Collections: 6, 6 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 46, 28 in the std suite
   Std/CoreInst: 20, 1 in the std suite
   Std/CoreNum: 29, 12 in the std suite
@@ -3641,8 +3750,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 3, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 18, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 9, Shared 3, Blob and Storage: the storage and crash model 149,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
@@ -3658,6 +3770,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 atomics: 11 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -3686,18 +3801,18 @@ Ok. The run of seal is computed by the kernel.
 
 ```text
 outcomes:
-generated: the statement reaches 455 generated functions. A case of the differential suite ran 325
-of the 451 that COVERAGE.md lists
-  the conclusion is about 36, a case ran 26 of the 36 listed:
+generated: the statement reaches 462 generated functions. A case of the differential suite ran 326
+of the 458 that COVERAGE.md lists
+  the conclusion is about 41, a case ran 29 of the 41 listed:
     commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::Drop::drop,
+    commonware_runtime::iobuf::buf::IoBufMut::with_capacity,
     commonware_runtime::iobuf::bufs::IoBufs::coalesce,
-    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::new,
-    commonware_runtime::utils::buffer::paged::cache::CacheRef::page_size,
-    commonware_runtime::utils::buffer::paged::read::Replay::Buf::advance, and 30 more
+    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more
 interface: about PUB INT
 private fields of Rust values the statement names: 0
-buffer laws: 1771 theorems of LawProof/ in the cone of the proof. The statement reaches 157
+buffer laws: 1777 theorems of LawProof/ in the cone of the proof. The statement reaches 158
 generated iobuf functions
 dependency models: 621 declarations in 41 modules, 397 of them reached by the replay of the
 differential std suite
@@ -3715,6 +3830,8 @@ differential std suite
   Std/Collections: 6, 6 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 46, 28 in the std suite
   Std/CoreInst: 20, 1 in the std suite
   Std/CoreNum: 29, 12 in the std suite
@@ -3760,8 +3877,11 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/VecClone: 3, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 18, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 9, Shared 3, Blob and Storage: the storage and crash model 149,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
@@ -3777,10 +3897,143 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
+atomics: 11 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
+  commonware_runtime::iobuf::owner::Owner::clone_shared,
+  commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
+  commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
+  commonware_runtime::iobuf::owner::Owner::release_record,
+  commonware_runtime::iobuf::owner::OwnerCell::load,
+  commonware_runtime::iobuf::owner::OwnerCell::promote,
+  commonware_runtime::utils::buffer::paged::cache::CacheRef::next_id (weak memory),
+  commonware_utils::cache::SlotState::earned_promotion (weak memory),
+  commonware_utils::cache::SlotState::record_hit (weak memory),
+  commonware_utils::cache::SlotState::reset (weak memory),
+  commonware_utils::cache::SlotState::take_reference (weak memory)
+```
+
+#### Interface.Paged.Real.torn_page_coincidence
+
+FINDING: recovery can return bytes that no call appended. Some instance of the interface at the
+generated functions is witnessed (`recover_runs`), and under it, on a disk with one empty blob and
+the handle `Storage::open` returns on it (`Fresh`): the recovery calls, `append eColl` and
+`start_sync` return Ok, and a crash state of the world they return in recovers (`load`) seven zero
+bytes, which do not start `eColl`. `start_sync` wrote the page without the SYNC option, and
+`Blob::write_at` says: "After a crash, a write without either guarantee may be torn: any subset of
+its bytes may be durable". The crash kept the CRC record of that write and none of the bytes it
+covers, and the CRC-32C of the seven bytes `eColl` is that of seven zero bytes (`eColl_crc`).
+
+```text
+outcomes:
+generated: the statement reaches 462 generated functions. A case of the differential suite ran 326
+of the 458 that COVERAGE.md lists
+  the conclusion is about 41, a case ran 29 of the 41 listed:
+    commonware_runtime::iobuf::buf::IoBuf::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::AsRef_Slice::as_ref,
+    commonware_runtime::iobuf::buf::IoBufMut::Drop::drop,
+    commonware_runtime::iobuf::buf::IoBufMut::with_capacity,
+    commonware_runtime::iobuf::bufs::IoBufs::coalesce,
+    commonware_runtime::iobuf::owner::BytesOwner::Drop::drop, and 35 more
+interface: about PUB INT
+private fields of Rust values the statement names: 0
+buffer laws: 1777 theorems of LawProof/ in the cone of the proof. The statement reaches 158
+generated iobuf functions
+dependency models: 621 declarations in 41 modules, 397 of them reached by the replay of the
+differential std suite
+  Std/Adapters: 55, 48 in the std suite
+  Std/Alloc: 3, 2 in the std suite
+  Std/Arc: 9, 7 in the std suite
+  Std/Bytes: 25, 15 in the std suite
+    refused uses of the module: BufMut::chunk_mut at a &mut [u8], and chunk_mut and advance_mut at a
+    Vec or a BytesMut
+  Std/BytesAdapters: 6, 0 in the std suite
+  Std/BytesMutRaw: 9, 6 in the std suite
+    refused uses of the module: BytesMut over raw memory
+  Std/BytesRaw: 18, 8 in the std suite
+  Std/BytesRep: 4, 4 in the std suite
+  Std/Collections: 6, 6 in the std suite
+    refused uses of the module: BTreeMap and BTreeSet
+  Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
+  Std/CoreData: 46, 28 in the std suite
+  Std/CoreInst: 20, 1 in the std suite
+  Std/CoreNum: 29, 12 in the std suite
+    refused uses of the module: <[T]>::sort_unstable
+  Std/CoreOps: 21, 5 in the std suite
+  Std/CoreTraits: 30, 16 in the std suite
+  Std/Count: 2, 2 in the std suite
+  Std/CrcFast: 2, 2 in the std suite
+  Std/Deque: 23, 17 in the std suite
+    refused uses of the module: VecDeque::push_back; Vec::with_capacity, Vec::reserve and
+    VecDeque::with_capacity; VecDeque::pop_front_if
+    says less or other, reached: VecDeque::extend
+  Std/ExactSize: 2, 0 in the std suite
+  Std/Flatten: 10, 0 in the std suite
+    refused uses of the module: Iterator::flat_map
+    says less or other, reached: Fuse in FlatMap
+  Std/FnState: 12, 3 in the std suite
+  Std/Format: 10, 10 in the std suite
+    refused uses of the module: Format templates
+  Std/Formatter: 71, 67 in the std suite
+    refused uses of the module: Formatter over a writer; Format templates
+    says less or other, reached: Arguments::from_str
+  Std/Futures: 5, 0 in the std suite
+  Std/HashTable: 15, 8 in the std suite
+  Std/HashTableOps: 43, 43 in the std suite
+  Std/Iter: 24, 23 in the std suite
+    refused uses of the module: A RangeInclusive
+  Std/IterMore: 10, 0 in the std suite
+    says less or other, reached: Iterator::sum
+  Std/IterMut: 15, 8 in the std suite
+  Std/IterPinned: 10, 9 in the std suite
+  Std/Lends: 2, 1 in the std suite
+  Std/Opaque: 1, 0 in the std suite
+  Std/Panicking: 9, 0 in the std suite
+  Std/RangeBounds: 3, 3 in the std suite
+  Std/RawDrops: 2, 1 in the std suite
+  Std/RuntimeItems: 3, 3 in the std suite
+  Std/Sets: 12, 1 in the std suite
+    refused uses of the module: BTreeMap and BTreeSet
+    says less or other, reached: RandomState::hash_one
+  Std/SliceIndex: 5, 5 in the std suite
+  Std/Sync: 26, 18 in the std suite
+    refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
+    its drop
+  Std/VecClone: 3, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
+  Std/WriteBack: 18, 11 in the std suite
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
+runtime boundary:
+  Handle 9, Shared 3, Blob and Storage: the storage and crash model 149,
+  Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
+uninterpreted Commonware code, the claim holds whatever it does: 2
+  commonware_runtime::utils::buffer::paged::cache::CacheRef::read_after_page_fault,
+  commonware_utils::futures::shared::State
+uninterpreted code or types of dependencies: 3, in hand models: 16 (HEADLINES.md names them)
+trusted entries of targets.toml (TRUST.md): 28, by kind:
+  observability 6, hand model 9, destructor 2, cell 8, invariant 1, event panic 2
+premises about code: 0
+witness of the premises: none needed, the statement binds nothing and states that something exists
+assumed laws: 0
+undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
+judgments inside a structure: HEADLINES.md prints the statement)
+unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 291 of the 462 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 291
 atomics: 11 sites with an ordering weaker than SeqCst, 6 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -3803,6 +4056,8 @@ headlines: 1. Internal lemmas (LEMMAS.md): 14. Listed apart because they rest on
     Interface.Journal.Real.realLive
   no judgment of a run that the page reads: 1: Interface.Journal.Real.realLive
   a panic allowed, or not judged by a judgment the page reads: 1: Interface.Journal.Real.realLive
+  reach a generated function that the targets key unwind_edges does not select: a panic skips the drops of its frame: 1:
+    Interface.Journal.Real.realLive
   partial: a run that diverges meets the claim: 0
   reach uninterpreted Commonware code: 1: Interface.Journal.Real.realLive
   reach a model that says less or other than what it models: 1: Interface.Journal.Real.realLive
@@ -3855,6 +4110,8 @@ differential std suite
     refused uses of the module: BTreeMap and BTreeSet
     says less or other, reached: retain on a panicking predicate
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 50, 31 in the std suite
   Std/CoreInst: 18, 1 in the std suite
   Std/CoreNum: 28, 11 in the std suite
@@ -3903,10 +4160,13 @@ differential std suite
   Std/TryJoinAll: 16, 13 in the std suite
   Std/VecBufMut: 5, 0 in the std suite
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 20, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
-  Handle 11, Shared 3, Blob and Storage: the storage and crash model 142,
+  Handle 11, Shared 3, Blob and Storage: the storage and crash model 157,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 31
 uninterpreted Commonware code, the claim holds whatever it does: 1
   commonware_utils::futures::shared::State
@@ -3919,10 +4179,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 343 of the 534 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 214, commonware_storage 129
 atomics: 11 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -3968,10 +4231,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 1 of the 1 generated functions of the statement
+cone: a panic that passes through one of them skips the drops Rust runs in its frame. By crate:
+commonware_storage 1
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -4005,10 +4271,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 1 of the 1 generated functions of the statement
+cone: a panic that passes through one of them skips the drops Rust runs in its frame. By crate:
+commonware_storage 1
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -4051,7 +4320,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Shared 1, Blob and Storage: the storage and crash model 99
 uninterpreted Commonware code, the claim holds whatever it does: 1
   commonware_utils::futures::shared::State
@@ -4063,10 +4333,12 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges selects each of the 1 generated functions of the statement
+cone: a panic runs the drops Rust runs in each of their frames
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -4105,6 +4377,8 @@ differential std suite
   Std/Collections: 24, 21 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 43, 27 in the std suite
   Std/CoreInst: 14, 1 in the std suite
   Std/CoreNum: 17, 9 in the std suite
@@ -4151,8 +4425,11 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 15, 8 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 3, Blob and Storage: the storage and crash model 157,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 35
@@ -4167,6 +4444,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 228 of the 379 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 169, commonware_storage 59
 atomics: 10 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -4214,6 +4494,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -4255,7 +4537,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 159,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -4269,6 +4552,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 166 of the 251 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 54
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -4323,6 +4609,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -4364,7 +4652,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 159,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -4378,10 +4667,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 164 of the 249 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -4440,6 +4732,8 @@ differential std suite
   Std/Collections: 37, 31 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 50, 31 in the std suite
   Std/CoreInst: 18, 0 in the std suite
   Std/CoreNum: 25, 10 in the std suite
@@ -4487,8 +4781,11 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 19, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 3, Blob and Storage: the storage and crash model 163,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 36
@@ -4503,10 +4800,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 294 of the 474 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 198, commonware_storage 96
 atomics: 11 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -4565,6 +4865,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -4606,7 +4908,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 159,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -4620,10 +4923,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 164 of the 249 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -4661,10 +4967,11 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the statement cone holds no generated function
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -4711,6 +5018,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -4752,7 +5061,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 159,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -4766,10 +5076,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 164 of the 249 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -4824,6 +5137,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -4865,7 +5180,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 159,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -4879,10 +5195,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 164 of the 249 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -4941,6 +5260,8 @@ differential std suite
   Std/Collections: 27, 23 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 50, 31 in the std suite
   Std/CoreInst: 18, 0 in the std suite
   Std/CoreNum: 25, 10 in the std suite
@@ -4988,8 +5309,11 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 19, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 3, Blob and Storage: the storage and crash model 161,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 36
@@ -5004,10 +5328,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 289 of the 469 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 198, commonware_storage 91
 atomics: 11 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -5070,6 +5397,8 @@ differential std suite
   Std/Collections: 35, 30 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 49, 30 in the std suite
   Std/CoreInst: 17, 0 in the std suite
   Std/CoreNum: 20, 9 in the std suite
@@ -5116,8 +5445,11 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 19, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 3, Blob and Storage: the storage and crash model 159,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 35
@@ -5132,10 +5464,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 272 of the 447 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 198, commonware_storage 74
 atomics: 11 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -5176,10 +5511,11 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the statement cone holds no generated function
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -5226,6 +5562,8 @@ differential std suite
     refused uses of the module: BTreeMap and BTreeSet
     says less or other, reached: retain on a panicking predicate
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 50, 31 in the std suite
   Std/CoreInst: 18, 1 in the std suite
   Std/CoreNum: 28, 11 in the std suite
@@ -5274,10 +5612,13 @@ differential std suite
   Std/TryJoinAll: 16, 13 in the std suite
   Std/VecBufMut: 5, 0 in the std suite
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 20, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
-  Handle 11, Shared 3, Blob and Storage: the storage and crash model 151,
+  Handle 11, Shared 3, Blob and Storage: the storage and crash model 166,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 31
 uninterpreted Commonware code, the claim holds whatever it does: 1
   commonware_utils::futures::shared::State
@@ -5290,6 +5631,9 @@ assumed laws: 1 Commonware.LawProof.OwnerDropsRun (no real instance at this use)
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 343 of the 534 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 214, commonware_storage 129
 atomics: 11 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -5344,6 +5688,8 @@ differential std suite
     refused uses of the module: BTreeMap and BTreeSet
     says less or other, reached: retain on a panicking predicate
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 50, 31 in the std suite
   Std/CoreInst: 18, 1 in the std suite
   Std/CoreNum: 28, 11 in the std suite
@@ -5392,10 +5738,13 @@ differential std suite
   Std/TryJoinAll: 16, 13 in the std suite
   Std/VecBufMut: 5, 0 in the std suite
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 20, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
-  Handle 11, Shared 3, Blob and Storage: the storage and crash model 142,
+  Handle 11, Shared 3, Blob and Storage: the storage and crash model 157,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 31
 uninterpreted Commonware code, the claim holds whatever it does: 1
   commonware_utils::futures::shared::State
@@ -5408,10 +5757,13 @@ assumed laws: 1 Commonware.LawProof.OwnerDropsRun (no real instance at this use)
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 343 of the 534 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 214, commonware_storage 129
 atomics: 11 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -5468,6 +5820,8 @@ differential std suite
     refused uses of the module: BTreeMap and BTreeSet
     says less or other, reached: retain on a panicking predicate
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 50, 31 in the std suite
   Std/CoreInst: 18, 1 in the std suite
   Std/CoreNum: 28, 11 in the std suite
@@ -5516,10 +5870,13 @@ differential std suite
   Std/TryJoinAll: 16, 13 in the std suite
   Std/VecBufMut: 5, 0 in the std suite
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 20, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
-  Handle 11, Shared 3, Blob and Storage: the storage and crash model 151,
+  Handle 11, Shared 3, Blob and Storage: the storage and crash model 166,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 31
 uninterpreted Commonware code, the claim holds whatever it does: 1
   commonware_utils::futures::shared::State
@@ -5532,10 +5889,13 @@ assumed laws: 1 Commonware.LawProof.OwnerDropsRun (no real instance at this use)
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 343 of the 534 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 214, commonware_storage 129
 atomics: 11 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -5591,6 +5951,8 @@ differential std suite
     refused uses of the module: BTreeMap and BTreeSet
     says less or other, reached: retain on a panicking predicate
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 50, 31 in the std suite
   Std/CoreInst: 18, 1 in the std suite
   Std/CoreNum: 28, 11 in the std suite
@@ -5639,10 +6001,13 @@ differential std suite
   Std/TryJoinAll: 16, 13 in the std suite
   Std/VecBufMut: 5, 0 in the std suite
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 20, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
-  Handle 11, Shared 3, Blob and Storage: the storage and crash model 151,
+  Handle 11, Shared 3, Blob and Storage: the storage and crash model 166,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 31
 uninterpreted Commonware code, the claim holds whatever it does: 1
   commonware_utils::futures::shared::State
@@ -5655,6 +6020,9 @@ assumed laws: 1 Commonware.LawProof.OwnerDropsRun (no real instance at this use)
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 343 of the 534 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 214, commonware_storage 129
 atomics: 11 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -5707,6 +6075,8 @@ differential std suite
     refused uses of the module: BTreeMap and BTreeSet
     says less or other, reached: retain on a panicking predicate
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 50, 31 in the std suite
   Std/CoreInst: 18, 1 in the std suite
   Std/CoreNum: 28, 11 in the std suite
@@ -5755,10 +6125,13 @@ differential std suite
   Std/TryJoinAll: 16, 13 in the std suite
   Std/VecBufMut: 5, 0 in the std suite
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 20, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
-  Handle 11, Shared 3, Blob and Storage: the storage and crash model 152,
+  Handle 11, Shared 3, Blob and Storage: the storage and crash model 167,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 31
 uninterpreted Commonware code, the claim holds whatever it does: 1
   commonware_utils::futures::shared::State
@@ -5771,10 +6144,13 @@ assumed laws: 1 Commonware.LawProof.OwnerDropsRun (no real instance at this use)
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 343 of the 534 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 214, commonware_storage 129
 atomics: 11 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -5834,7 +6210,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Shared 2, Blob and Storage: the storage and crash model 80
 uninterpreted Commonware code, the claim holds whatever it does: 1
   commonware_utils::futures::shared::State
@@ -5847,6 +6224,9 @@ assumed laws: 1 Commonware.Proofs.FixedRecovery.SizedIn (no real instance at thi
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 11 of the 11 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 2, commonware_storage 9
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -5894,7 +6274,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Shared 2, Blob and Storage: the storage and crash model 80
 uninterpreted Commonware code, the claim holds whatever it does: 1
   commonware_utils::futures::shared::State
@@ -5907,6 +6288,9 @@ assumed laws: 1 Commonware.Proofs.FixedRecovery.SizedIn (no real instance at thi
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 8 of the 8 generated functions of the statement
+cone: a panic that passes through one of them skips the drops Rust runs in its frame. By crate:
+commonware_runtime 2, commonware_storage 6
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -5949,6 +6333,8 @@ differential std suite
   Std/Collections: 35, 30 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 49, 30 in the std suite
   Std/CoreInst: 17, 0 in the std suite
   Std/CoreNum: 20, 9 in the std suite
@@ -5995,8 +6381,11 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 19, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 3, Blob and Storage: the storage and crash model 157,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 35
@@ -6011,6 +6400,9 @@ assumed laws: 1 Commonware.LawProof.OwnerDropsRun (no real instance at this use)
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 272 of the 447 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 198, commonware_storage 74
 atomics: 11 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -6062,6 +6454,8 @@ differential std suite
   Std/Collections: 41, 35 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 50, 31 in the std suite
   Std/CoreInst: 18, 0 in the std suite
   Std/CoreNum: 26, 10 in the std suite
@@ -6110,8 +6504,11 @@ differential std suite
     its drop
   Std/TryJoinAll: 16, 13 in the std suite
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 20, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 11, Shared 3, Blob and Storage: the storage and crash model 164,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 36
@@ -6126,6 +6523,9 @@ assumed laws: 1 Commonware.LawProof.OwnerDropsRun (no real instance at this use)
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 317 of the 502 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 206, commonware_storage 111
 atomics: 11 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -6187,6 +6587,8 @@ differential std suite
   Std/Collections: 27, 23 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 50, 31 in the std suite
   Std/CoreInst: 18, 0 in the std suite
   Std/CoreNum: 25, 10 in the std suite
@@ -6234,8 +6636,11 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/VecClone: 1, 0 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/WriteBack: 19, 11 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 3, Blob and Storage: the storage and crash model 161,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 36
@@ -6250,6 +6655,9 @@ assumed laws: 1 Commonware.LawProof.OwnerDropsRun (no real instance at this use)
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 288 of the 468 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 198, commonware_storage 90
 atomics: 11 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -6299,7 +6707,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Shared 1, Blob and Storage: the storage and crash model 29
 uninterpreted Commonware code, the claim holds whatever it does: 1
   commonware_utils::futures::shared::State
@@ -6310,10 +6719,11 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the statement cone holds no generated function
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -6346,10 +6756,11 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the statement cone holds no generated function
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -6396,6 +6807,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -6437,7 +6850,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 157,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -6451,10 +6865,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 164 of the 248 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -6498,7 +6915,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary: Shared 1, Blob and Storage: the storage and crash model 29
 uninterpreted Commonware code, the claim holds whatever it does: 1
   commonware_utils::futures::shared::State
@@ -6509,10 +6927,11 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the statement cone holds no generated function
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -6558,7 +6977,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Shared 2, Blob and Storage: the storage and crash model 22,
   Blob and Storage: the glue instances 15
@@ -6573,10 +6993,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 23 of the 24 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 23
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -6627,6 +7050,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -6668,7 +7093,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 157,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -6682,10 +7108,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 164 of the 249 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -6718,14 +7147,14 @@ interface: about PUB INT
 private fields of Rust values the statement names: 2 Storage.Blob, Writer.blob
 buffer laws: 827 theorems of LawProof/ in the cone of the proof. The statement reaches 26 generated
 iobuf functions
-dependency models: 62 declarations in 14 modules, 41 of them reached by the replay of the
+dependency models: 65 declarations in 14 modules, 44 of them reached by the replay of the
 differential std suite
   Std/Alloc: 4, 4 in the std suite
   Std/Arc: 4, 4 in the std suite
   Std/ArcLaws: 1, 0 in the std suite
   Std/BytesRaw: 9, 3 in the std suite
   Std/BytesRep: 6, 2 in the std suite
-  Std/CoreData: 11, 9 in the std suite
+  Std/CoreData: 12, 10 in the std suite
   Std/CoreOps: 2, 0 in the std suite
   Std/CoreTraits: 2, 1 in the std suite
   Std/Count: 1, 1 in the std suite
@@ -6733,13 +7162,15 @@ differential std suite
     refused uses of the module: VecDeque::push_back; Vec::with_capacity, Vec::reserve and
     VecDeque::with_capacity; VecDeque::pop_front_if
   Std/HashTable: 3, 3 in the std suite
-  Std/Sets: 7, 4 in the std suite
+  Std/Sets: 9, 6 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
+    says less or other, reached: drop of a HashMap
   Std/Sync: 9, 7 in the std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Shared 2, Blob and Storage: the storage and crash model 95,
   Blob and Storage: the glue instances 16
@@ -6754,10 +7185,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 25 of the 27 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 25
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -6780,6 +7214,11 @@ headlines: 7. Internal lemmas (LEMMAS.md): 18. Listed apart because they rest on
     Interface.Metadata.Real.realCreated, Interface.Metadata.Real.realSpecFull,
     Interface.Metadata.Real.versions_default_of_run, Interface.Metadata.Real.realPinned,
     Interface.Metadata.Real.prefix_then_open_real, Interface.Metadata.Real.no_resurrect_real
+  reach a generated function that the targets key unwind_edges does not select: a panic skips the drops of its frame: 7:
+    Interface.Metadata.Real.realCreated, Interface.Metadata.Real.realSpecFull,
+    Interface.Metadata.Real.versions_default_of_run, Interface.Metadata.Real.realPinned,
+    Interface.Metadata.Real.script_then_open_real, Interface.Metadata.Real.prefix_then_open_real,
+    Interface.Metadata.Real.no_resurrect_real
   partial: a run that diverges meets the claim: 0
   reach uninterpreted Commonware code: 0
   reach a model that says less or other than what it models: 7:
@@ -6846,6 +7285,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -6887,7 +7328,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 149,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 31
@@ -6901,10 +7343,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -6956,6 +7401,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -6997,7 +7444,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 149,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 31
@@ -7011,10 +7459,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -7065,6 +7516,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -7106,7 +7559,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 149,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 31
@@ -7120,10 +7574,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -7173,6 +7630,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -7214,7 +7673,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 164,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 31
@@ -7228,10 +7688,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -7279,6 +7742,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -7320,7 +7785,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 164,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 31
@@ -7334,6 +7800,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -7382,6 +7851,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -7423,7 +7894,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 164,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 31
@@ -7436,10 +7908,13 @@ witness of the premises: Commonware.Proofs.Interface.Metadata.Real.prefix_premis
 assumed laws: 0
 undefined behaviour: not excluded: every judgment is M.Always, which a run that reaches it meets in
 the worlds before it
-unwinding: a panic is an outcome the conclusion allows or does not judge. a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+unwinding: a panic is an outcome the conclusion allows or does not judge. a body that the targets
+key unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and
+nothing is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -7487,6 +7962,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -7528,7 +8005,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 149,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 31
@@ -7542,10 +8020,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 162 of the 246 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 50
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -7597,6 +8078,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -7638,7 +8121,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 155,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 29
@@ -7652,10 +8136,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 164 of the 248 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -7708,6 +8195,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -7749,7 +8238,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 157,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
@@ -7763,10 +8253,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 164 of the 248 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -7812,6 +8305,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 39, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -7853,7 +8348,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 159,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
@@ -7867,6 +8363,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 172 of the 258 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 60
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -7913,6 +8412,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 39, 26 in the std suite
   Std/CoreInst: 10, 0 in the std suite
   Std/CoreNum: 13, 8 in the std suite
@@ -7954,7 +8455,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 159,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
@@ -7968,6 +8470,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 171 of the 257 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 59
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -8052,7 +8557,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 7, 5 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 141,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
@@ -8066,6 +8572,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 87 of the 133 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 76, commonware_storage 11
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -8143,7 +8652,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 7, 5 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 7, Shared 2, Blob and Storage: the storage and crash model 141,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
@@ -8157,6 +8667,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 87 of the 132 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 76, commonware_storage 11
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -8209,6 +8722,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -8250,7 +8765,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 157,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -8264,6 +8780,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 164 of the 248 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -8316,6 +8835,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -8357,7 +8878,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 157,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -8371,6 +8893,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 164 of the 248 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -8413,6 +8938,8 @@ differential std suite
   Std/Collections: 9, 8 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 34, 22 in the std suite
   Std/CoreInst: 6, 0 in the std suite
   Std/CoreNum: 8, 6 in the std suite
@@ -8449,7 +8976,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 5, 3 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 1, Shared 1, Blob and Storage: the storage and crash model 138,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 30
@@ -8463,6 +8991,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 106 of the 163 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 94, commonware_storage 12
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -8500,6 +9031,8 @@ differential std suite
   Std/Collections: 9, 8 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 34, 22 in the std suite
   Std/CoreInst: 6, 0 in the std suite
   Std/CoreNum: 8, 6 in the std suite
@@ -8536,7 +9069,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 5, 3 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 1, Shared 1, Blob and Storage: the storage and crash model 140,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 30
@@ -8550,6 +9084,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 106 of the 163 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 94, commonware_storage 12
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -8601,6 +9138,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -8642,7 +9181,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 162,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -8656,6 +9196,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 164 of the 248 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 52
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -8702,7 +9245,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Shared 1, Blob and Storage: the storage and crash model 95,
   Blob and Storage: the glue instances 15
@@ -8716,10 +9260,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 22 of the 22 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 22
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -8773,7 +9320,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 2, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 1, Shared 2, Blob and Storage: the storage and crash model 96,
   Blob and Storage: the glue instances 19
@@ -8786,10 +9334,13 @@ witness of the premises: none
 assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
-unwinding: a panic is an outcome the conclusion allows or does not judge. a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+unwinding: a panic is an outcome the conclusion allows or does not judge. a body that the targets
+key unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and
+nothing is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 29 of the 29 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 22, commonware_storage 7
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -8861,7 +9412,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 7, 5 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 141,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 32
@@ -8875,6 +9427,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 87 of the 133 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 76, commonware_storage 11
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -8919,6 +9474,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -8960,7 +9517,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 157,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -8974,6 +9532,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 166 of the 251 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 54
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -9020,6 +9581,8 @@ differential std suite
   Std/Collections: 21, 18 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 38, 26 in the std suite
   Std/CoreInst: 8, 0 in the std suite
   Std/CoreNum: 12, 8 in the std suite
@@ -9061,7 +9624,8 @@ differential std suite
     its drop
   Std/TryJoinAll: 13, 13 in the std suite
   Std/WriteBack: 11, 7 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 8, Shared 2, Blob and Storage: the storage and crash model 159,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -9075,6 +9639,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 166 of the 251 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 112, commonware_storage 54
 atomics: 7 sites with an ordering weaker than SeqCst, 7 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::clone_shared,
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
@@ -9116,6 +9683,8 @@ differential std suite
   Std/Collections: 9, 8 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 34, 22 in the std suite
   Std/CoreInst: 6, 0 in the std suite
   Std/CoreNum: 8, 6 in the std suite
@@ -9152,7 +9721,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 5, 3 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 1, Shared 1, Blob and Storage: the storage and crash model 129,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -9166,6 +9736,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 109 of the 166 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 94, commonware_storage 15
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -9206,6 +9779,8 @@ differential std suite
   Std/Collections: 9, 8 in the std suite
     refused uses of the module: BTreeMap and BTreeSet
   Std/CoreArray: 2, 2 in the std suite
+    refused uses of the module: Std functions whose result holds values that they make by code of
+    their caller
   Std/CoreData: 34, 22 in the std suite
   Std/CoreInst: 6, 0 in the std suite
   Std/CoreNum: 8, 6 in the std suite
@@ -9242,7 +9817,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 5, 3 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 1, Shared 1, Blob and Storage: the storage and crash model 136,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 34
@@ -9256,6 +9832,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 109 of the 166 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 94, commonware_storage 15
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -9310,7 +9889,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 1, Shared 1, Blob and Storage: the storage and crash model 128,
   Blob and Storage: the buffers of storage I/O 4, Blob and Storage: the glue instances 30
@@ -9324,6 +9904,9 @@ assumed laws: 0
 undefined behaviour: excluded: the conclusion judges the run by wp, which a run that reaches it does
 not meet
 unwinding: no panic outcome: the drops of an unwind do not arise
+unwind: the targets key unwind_edges does not select 42 of the 44 generated functions of the
+statement cone: a panic that passes through one of them skips the drops Rust runs in its frame. By
+crate: commonware_runtime 40, commonware_storage 2
 atomics: 3 sites with an ordering weaker than SeqCst, 3 run as one SeqCst step on a cell:
   commonware_runtime::iobuf::owner::Owner::drop_shared_race_final,
   commonware_runtime::iobuf::owner::Owner::drop_unless_unique,
@@ -9361,10 +9944,12 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges selects each of the 1 generated functions of the statement
+cone: a panic runs the drops Rust runs in each of their frames
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -9397,10 +9982,11 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the statement cone holds no generated function
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -9444,7 +10030,8 @@ differential std suite
     refused uses of the module: lock_api Mutex and RwLock; Drop of a lock whose value runs code at
     its drop
   Std/WriteBack: 1, 1 in the std suite
-    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity
+    refused uses of the module: Vec::with_capacity, Vec::reserve and VecDeque::with_capacity; Std
+    functions whose result holds values that they make by code of their caller
 runtime boundary:
   Handle 1, Shared 2, Blob and Storage: the storage and crash model 38,
   Blob and Storage: the glue instances 19
@@ -9458,10 +10045,13 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the targets key unwind_edges does not select 1 of the 1 generated functions of the statement
+cone: a panic that passes through one of them skips the drops Rust runs in its frame. By crate:
+commonware_storage 1
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -9478,6 +10068,7 @@ headlines: 4. Internal lemmas (LEMMAS.md): 0. Listed apart because they rest on 
   a panic allowed, or not judged by a judgment the page reads: 4:
     Runtime.Disk.complete_crashStates_subset, Runtime.Disk.closure_fails_open_before_write,
     Prog.run_crashSafe, Runtime.dropped_write_lands_after_sync
+  reach a generated function that the targets key unwind_edges does not select: a panic skips the drops of its frame: 0
   partial: a run that diverges meets the claim: 0
   reach uninterpreted Commonware code: 0
   reach a model that says less or other than what it models: 0
@@ -9516,10 +10107,11 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the statement cone holds no generated function
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -9545,10 +10137,11 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the statement cone holds no generated function
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -9574,10 +10167,11 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the statement cone holds no generated function
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 
@@ -9604,10 +10198,11 @@ assumed laws: 0
 undefined behaviour: no judgment of a run that the page reads (an equation, a fact about values, or
 judgments inside a structure: HEADLINES.md prints the statement)
 unwinding: the page reads no judgment of a run here (HEADLINES.md prints the statement). Where a
-clause of it allows a panic or states a fact of every visited world: a panic in a body that the
-targets key unwind_edges does not select ends the run there. The drops Rust runs while that body
-unwinds are not modelled, and nothing is claimed of the worlds they pass through. The bodies it
-selects run them (TRUST.md, Unwinding)
+clause of it allows a panic or states a fact of every visited world: a body that the targets key
+unwind_edges does not select passes a panic on without the drops Rust runs in its frame, and nothing
+is claimed of the worlds those drops pass through. The bodies it selects run them (TRUST.md,
+Unwinding)
+unwind: the statement cone holds no generated function
 atomics: no access with an ordering weaker than SeqCst in the statement cone
 ```
 

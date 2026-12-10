@@ -172,6 +172,7 @@ pub fn key<'tcx>(cx: &Cx<'_, 'tcx>, def: DefId) -> Res<Option<FnOut<'tcx>>> {
         pin_binders: Vec::new(),
         pin_reqs: Vec::new(),
         sizes: Vec::new(),
+        cells: Vec::new(),
     }))
 }
 

@@ -102,7 +102,7 @@ theorem InitSteps.framed (part : String) (w0 : World) : InitSteps (InitFramed pa
     (within_read_at b off len (initFoot_blob hv ho rfl) fun _ => initFoot_wait _) hv
   close b w _ ho hv := M.Within.always (initFramed_stable part w0)
     ((M.within_issue (initFoot_blob hv ho rfl)).bind fun _ => M.within_pure ()) hv
-  sync b w _ ho hv := M.Within.always (initFramed_stable part w0)
+  sync b w _ ho _ hv := M.Within.always (initFramed_stable part w0)
     (within_sync b (initFoot_blob hv ho rfl) fun _ => initFoot_wait _) hv
   reset _ _ b _ _ _ w _ _ hi _ _ _ _ _ hv := M.Within.always (initFramed_stable part w0)
     (within_resize b 0 (initFoot_blob hv hi.own rfl) fun _ => initFoot_wait _) hv

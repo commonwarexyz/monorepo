@@ -1,4 +1,4 @@
-# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b
 # Items referenced by the extracted code that are not extracted.
 # Each needs a hand-written model with this Lean name.
 Commonware.Std.FnSt.run	helper: a call of a callable with state (DESIGN.md 4.4)
@@ -25,6 +25,10 @@ commonware_utils.Widen	trait Widen
 commonware_utils.futures.shared.State	type futures::shared::State
 core.alloc.Allocator	trait std::alloc::Allocator
 core.bool.Bool.then_some	fn core::bool::<impl bool>::then_some: fn(bool, T) -> std::option::Option<T>
+core.cell.RefCell	type std::cell::RefCell
+core.cell.RefCell.borrow_mut	fn std::cell::RefCell::<T>::borrow_mut: for<'a> fn(&'a std::cell::RefCell<T>) -> std::cell::RefMut<'a, T>
+core.cell.RefMut	type std::cell::RefMut
+core.cell.RefMut.drop	helper: the drop of a value whose type has a drop model
 core.clone.Clone	trait std::clone::Clone
 core.cmp.Ord	trait std::cmp::Ord
 core.cmp.PartialEq	trait std::cmp::PartialEq
@@ -49,6 +53,7 @@ core.iter.traits.collect.IntoIterator	trait std::iter::IntoIterator
 core.iter.traits.iterator.Iterator	trait std::iter::Iterator
 core.marker.Destruct	trait std::marker::Destruct
 core.marker.Destruct.none	helper: the destructor of a type whose drop runs no code
+core.marker.PhantomData	type std::marker::PhantomData
 core.mem.drop_glue	helper: the destructor of a value whose drop is not modelled
 core.mem.drop_glue_if	helper: a destructor that runs when its flag is set
 core.mem.replace	fn std::mem::replace: for<'a> fn(&'a mut T, T) -> T
@@ -65,6 +70,7 @@ core.num.nonzero.NonZero.get	fn std::num::NonZero::<T>::get: fn(std::num::NonZer
 core.ops.control_flow.ControlFlow	type std::ops::ControlFlow
 core.ops.deref.Deref	trait std::ops::Deref
 core.ops.deref.DerefMut	trait std::ops::DerefMut
+core.ops.drop.Drop	trait std::ops::Drop
 core.ops.index.Index	trait std::ops::Index
 core.ops.index.IndexMut	trait std::ops::IndexMut
 core.ops.range.Range	type std::ops::Range
@@ -73,6 +79,7 @@ core.ops.range.RangeInclusive	type std::ops::RangeInclusive
 core.ops.range.RangeInclusive.new	fn std::ops::RangeInclusive::<Idx>::new: fn(Idx, Idx) -> std::ops::RangeInclusive<Idx>
 core.ops.try_trait.FromResidual	trait std::ops::FromResidual
 core.ops.try_trait.Try	trait std::ops::Try
+core.option.Option.as_mut	fn std::option::Option::<T>::as_mut: for<'a> fn(&'a mut std::option::Option<T>) -> std::option::Option<&'a mut T>
 core.option.Option.as_ref	fn std::option::Option::<T>::as_ref: for<'a> fn(&'a std::option::Option<T>) -> std::option::Option<&'a T>
 core.option.Option.expect	fn std::option::Option::<T>::expect: for<'a> fn(std::option::Option<T>, &'a str) -> T
 core.option.Option.filter	fn std::option::Option::<T>::filter: fn(std::option::Option<T>, P) -> std::option::Option<T>
@@ -122,6 +129,7 @@ hashbrown.table.OccupiedEntry.remove	fn hashbrown::hash_table::OccupiedEntry::<'
 hashbrown.table.VacantEntry	type hashbrown::hash_table::VacantEntry
 instance <&K as std::cmp::PartialEq>	impl std::cmp::impls::<impl std::cmp::PartialEq<&B> for &A>
 instance <&K as std::hash::Hash>	impl core::hash::impls::<impl std::hash::Hash for &T>
+instance <E as std::convert::From<E>>	impl <T as std::convert::From<T>>
 instance <F as futures::TryFuture>	impl <F as futures::TryFuture>
 instance <ahash::RandomState as std::default::Default>	impl <ahash::RandomState as std::default::Default>
 instance <commonware_codec::Error as std::convert::From<commonware_codec::Error>>	impl <T as std::convert::From<T>>
@@ -133,6 +141,8 @@ instance <futures::try_join_all::Bounded<<impl IntoIterator<Item = F> as std::it
 instance <hashbrown::alloc::inner::Global as hashbrown::alloc::inner::Allocator>	impl <hashbrown::alloc::inner::Global as hashbrown::alloc::inner::Allocator>
 instance <hashbrown::hash_table::AbsentEntry<'_, usize> as std::fmt::Debug>	impl <hashbrown::hash_table::AbsentEntry<'_, T, A> as std::fmt::Debug>
 instance <std::alloc::Global as std::alloc::Allocator>	impl <std::alloc::Global as std::alloc::Allocator>
+instance <std::cell::RefMut<'_, (bool, std::option::Option<T>)> as std::ops::Deref>	impl <std::cell::RefMut<'_, T> as std::ops::Deref>
+instance <std::cell::RefMut<'_, (bool, std::option::Option<T>)> as std::ops::DerefMut>	impl <std::cell::RefMut<'_, T> as std::ops::DerefMut>
 instance <std::iter::Enumerate<<impl IntoIterator<Item = F> as std::iter::IntoIterator>::IntoIter> as std::iter::Iterator>	impl <std::iter::Enumerate<I> as std::iter::Iterator>
 instance <std::iter::Map<std::iter::Enumerate<<impl IntoIterator<Item = F> as std::iter::IntoIterator>::IntoIter>, {closure@utils/src/futures/try_join_all.rs:157:14: 157:31}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
 instance <std::iter::Map<std::ops::Range<usize>, {closure@utils/src/futures/try_join_all.rs:159:41: 159:44}> as std::iter::Iterator>	impl <std::iter::Map<I, F> as std::iter::Iterator>
@@ -147,7 +157,10 @@ instance <std::option::Option<usize> as std::cmp::PartialEq>	impl <std::option::
 instance <std::option::Option<usize> as std::fmt::Debug>	impl <std::option::Option<T> as std::fmt::Debug>
 instance <std::option::Option<usize> as std::ops::FromResidual<std::option::Option<!>>>	impl <std::option::Option<T> as std::ops::FromResidual<std::option::Option<!>>>
 instance <std::option::Option<usize> as std::ops::Try>	impl <std::option::Option<T> as std::ops::Try>
+instance <std::result::Result<T, E> as std::ops::FromResidual<std::result::Result<!, E>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<T, E> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
 instance <std::result::Result<sequence::vec_u64::VecU64, commonware_codec::Error> as std::ops::FromResidual<std::result::Result<!, commonware_codec::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
+instance <std::result::Result<thread_local::Cached<T>, E> as std::ops::FromResidual<std::result::Result<!, E>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
 instance <std::result::Result<usize, commonware_codec::Error> as std::ops::FromResidual<std::result::Result<!, commonware_codec::Error>>>	impl <std::result::Result<T, F> as std::ops::FromResidual<std::result::Result<!, E>>>
 instance <std::result::Result<usize, commonware_codec::Error> as std::ops::Try>	impl <std::result::Result<T, E> as std::ops::Try>
 instance <std::vec::IntoIter<std::option::Option<T>> as std::iter::Iterator>	impl <std::vec::IntoIter<T, A> as std::iter::Iterator>
@@ -188,3 +201,6 @@ instance <usize as std::slice::SliceIndex<[cache::ResidentSlot]>>	impl <usize as
 instance <usize as std::slice::SliceIndex<[std::option::Option<T>]>>	impl <usize as std::slice::SliceIndex<[T]>>
 lock_api.mutex.Mutex	type parking_lot::lock_api::Mutex
 parking_lot.raw_mutex.RawMutex	type parking_lot::RawMutex
+std.thread.«local».LocalKey	type std::thread::LocalKey
+std.thread.«local».LocalKey.«with'lend»	fn std::thread::LocalKey::<T>::with that uses up a handle and returns its final state
+std.thread.«local».LocalKey.«with»	fn std::thread::LocalKey::<T>::with: fn(&'static std::thread::LocalKey<T>, F) -> R

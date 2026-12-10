@@ -261,6 +261,14 @@ def replaceEntry [DecidableEq Q] [Borrows K Q] (q : Q) (v : V) : List (K × V) �
   | (k', v') :: t =>
     if Borrows.view k' = q then (k', v) :: t else (k', v') :: replaceEntry q v t
 
+/-- The entries before the one whose key equals `q`, that entry, and the entries after it. -/
+def splitKey [DecidableEq Q] [Borrows K Q] (q : Q) :
+    List (K × V) → Option (List (K × V) × (K × V) × List (K × V))
+  | [] => none
+  | e :: t =>
+    if Borrows.view e.1 = q then some ([], e, t)
+    else (splitKey q t).map fun r => (e :: r.1, r.2.1, r.2.2)
+
 end Commonware.Std.Collections
 
 /-- `HashMap::new`: "Creates an empty `HashMap`." -/
@@ -313,6 +321,28 @@ theorem std.collections.hash.map.HashMap.insert_eq {K V S A : Type} [DecidableEq
   simp only [std.collections.hash.map.HashMap.insert]
   split <;> simp
 
+/-- `HashMap::remove`: "Removes a key from the map, returning the value at the key if the key
+was previously in the map." The other entries keep their order. The stored key is dropped once
+the entry is out of the map (hashbrown-0.17.1 src/map.rs 1956-1965: `remove_entry`, then the
+key of the pair it returns). -/
+def std.collections.hash.map.HashMap.remove {K : Type} {V : Type} {S : Type} {A : Type}
+    {Q : Type} [DecidableEq Q] [Borrows K Q] [core.marker.Destruct K]
+    (self : std.collections.hash.map.HashMap K V S A) (key : Q) :
+    M (Option V × std.collections.hash.map.HashMap K V S A) :=
+  match splitKey key self.entries with
+  | some (b, (k, v), a) => do core.mem.drop_glue k; pure (some v, ⟨b ++ a⟩)
+  | none => pure (none, self)
+
+theorem std.collections.hash.map.HashMap.remove_eq {K V S A Q : Type} [DecidableEq Q]
+    [Borrows K Q] [core.marker.Destruct K] [Commonware.Std.QuietDrop K]
+    (self : std.collections.hash.map.HashMap K V S A) (key : Q) :
+    std.collections.hash.map.HashMap.remove self key =
+      pure (match splitKey key self.entries with
+        | some (b, (_, v), a) => (some v, ⟨b ++ a⟩)
+        | none => (none, self)) := by
+  simp only [std.collections.hash.map.HashMap.remove]
+  split <;> simp
+
 /-- A `BTreeSet` drops its elements in order. -/
 instance _root_.instDestructBTreeSet {T : Type} {A : Type} [core.marker.Destruct T] :
     core.marker.Destruct (alloc.collections.btree.set.BTreeSet T A) where
@@ -332,6 +362,125 @@ instance {K V S A : Type} [core.marker.Destruct K] [core.marker.Destruct V]
     [Commonware.Std.QuietDrop K] [Commonware.Std.QuietDrop V] :
     Commonware.Std.QuietDrop (std.collections.hash.map.HashMap K V S A) :=
   ⟨fun m => Commonware.Std.dropAll_quiet m.entries⟩
+
+/-! ## Entries of a `HashMap` -/
+
+/-- `hash_map::OccupiedEntry<'a, K, V, A>`: "A view into an occupied entry in a `HashMap`." The
+entries of the map it borrows, split around its own: those before it, its key as the map stores
+it with its value, and those after it. `present` is false once `remove` took it out. -/
+structure std.collections.hash.map.OccupiedEntry (K : Type) (V : Type) (A : Type) where
+  before : List (K × V)
+  entry : K × V
+  after : List (K × V)
+  present : Bool
+
+/-- `hash_map::VacantEntry<'a, K, V, A>`: "A view into a vacant entry in a `HashMap`." The
+entries of the map it borrows and the key, which the map does not hold. -/
+structure std.collections.hash.map.VacantEntry (K : Type) (V : Type) (A : Type) where
+  entries : List (K × V)
+  key : K
+
+/-- `hash_map::Entry<'a, K, V, A>`: "A view into a single entry in a map, which may either be
+vacant or occupied." -/
+inductive std.collections.hash.map.Entry (K : Type) (V : Type) (A : Type) where
+  | Occupied (_0 : std.collections.hash.map.OccupiedEntry K V A)
+  | Vacant (_0 : std.collections.hash.map.VacantEntry K V A)
+
+/-- The entries of the map that an occupied entry borrows, in their order. -/
+def Commonware.Std.Collections.occupiedEntries {K V A : Type}
+    (e : std.collections.hash.map.OccupiedEntry K V A) : List (K × V) :=
+  e.before ++ (if e.present then [e.entry] else []) ++ e.after
+
+/-- `HashMap::entry`: "Gets the given key's corresponding entry in the map for in-place
+manipulation." Making the entry does not change the map. An occupied entry keeps the key the map
+stores, and the given key is dropped before `entry` returns (hashbrown-0.17.1
+src/rustc_entry.rs 35-54). A vacant entry holds the given key. It first reserves room for one
+more entry, which can fail only as an allocation does (TRUST.md, Allocation). -/
+def std.collections.hash.map.HashMap.entry {K : Type} {V : Type} {S : Type} {A : Type}
+    [DecidableEq K] [core.marker.Destruct K]
+    (self : std.collections.hash.map.HashMap K V S A) (key : K) :
+    M (std.collections.hash.map.Entry K V A) :=
+  match splitKey key self.entries with
+  | some (b, e, a) => do core.mem.drop_glue key; pure (.Occupied ⟨b, e, a, true⟩)
+  | none => pure (.Vacant ⟨self.entries, key⟩)
+
+theorem std.collections.hash.map.HashMap.entry_eq {K V S A : Type} [DecidableEq K]
+    [core.marker.Destruct K] [Commonware.Std.QuietDrop K]
+    (self : std.collections.hash.map.HashMap K V S A) (key : K) :
+    std.collections.hash.map.HashMap.entry self key =
+      pure (match splitKey key self.entries with
+        | some (b, e, a) => .Occupied ⟨b, e, a, true⟩
+        | none => .Vacant ⟨self.entries, key⟩) := by
+  simp only [std.collections.hash.map.HashMap.entry]
+  split <;> simp
+
+/-- `OccupiedEntry::get`: "Gets a reference to the value in the entry." -/
+def std.collections.hash.map.OccupiedEntry.get {K : Type} {V : Type} {A : Type}
+    (self : std.collections.hash.map.OccupiedEntry K V A) : M V :=
+  pure self.entry.2
+
+/-- `OccupiedEntry::insert`: "Sets the value of the entry, and returns the entry's old value."
+The stored key stays (hashbrown-0.17.1 src/rustc_entry.rs 494-496). -/
+def std.collections.hash.map.OccupiedEntry.insert {K : Type} {V : Type} {A : Type}
+    (self : std.collections.hash.map.OccupiedEntry K V A) (value : V) :
+    M (V × std.collections.hash.map.OccupiedEntry K V A) :=
+  pure (self.entry.2, { self with entry := (self.entry.1, value) })
+
+/-- `OccupiedEntry::remove`: "Takes the value out of the entry, and returns it." The entry leaves
+the map, then its stored key is dropped (hashbrown-0.17.1 src/rustc_entry.rs 392-394, 516-518).
+The value, and the entry as `remove` leaves it, from which the caller reads the map back
+(DESIGN.md 4.4). -/
+def std.collections.hash.map.OccupiedEntry.remove'lend {K : Type} {V : Type} {A : Type}
+    [core.marker.Destruct K] (self : std.collections.hash.map.OccupiedEntry K V A) :
+    M (V × std.collections.hash.map.OccupiedEntry K V A) := do
+  core.mem.drop_glue self.entry.1
+  pure (self.entry.2, { self with present := false })
+
+/-- `OccupiedEntry::remove` where nothing reads the map back: the value of `remove'lend`. Its
+binders are those the extractor binds at a call of either form. -/
+def std.collections.hash.map.OccupiedEntry.remove {K : Type} {V : Type} {A : Type}
+    [core.marker.Destruct K] (self : std.collections.hash.map.OccupiedEntry K V A) : M V := do
+  let (v, _) ← std.collections.hash.map.OccupiedEntry.remove'lend self
+  pure v
+
+/-- An occupied entry owns nothing: the entries it holds are the map's. -/
+instance _root_.instDestructHashMapOccupiedEntry {K V A : Type} :
+    core.marker.Destruct (std.collections.hash.map.OccupiedEntry K V A) := ⟨fun _ => pure ()⟩
+
+/-- A vacant entry owns the key it was made with and drops it. -/
+instance _root_.instDestructHashMapVacantEntry {K V A : Type} [core.marker.Destruct K] :
+    core.marker.Destruct (std.collections.hash.map.VacantEntry K V A) where
+  drop_glue e := core.mem.drop_glue e.key
+
+/-- An entry drops what its variant owns. -/
+instance _root_.instDestructHashMapEntry {K V A : Type} [core.marker.Destruct K] :
+    core.marker.Destruct (std.collections.hash.map.Entry K V A) where
+  drop_glue
+    | .Occupied e => core.mem.drop_glue e
+    | .Vacant e => core.mem.drop_glue e
+
+/-- What an occupied entry leaves in the map it borrows (Std/Lends.lean): its entries, where
+`insert` changed its value and `remove` took it out. The entry's type does not name the map's
+hasher `S`, which the model does not hold, so this is a function at every `S`, not an instance
+of `Lends`. -/
+def std.collections.hash.map.OccupiedEntry.lends {K V S A : Type}
+    (e : std.collections.hash.map.OccupiedEntry K V A) :
+    M (std.collections.hash.map.HashMap K V S A) :=
+  pure ⟨occupiedEntries e⟩
+
+/-- What a vacant entry leaves in the map it borrows: the map as it was, since dropping the entry
+inserts nothing. -/
+def std.collections.hash.map.VacantEntry.lends {K V S A : Type}
+    (e : std.collections.hash.map.VacantEntry K V A) :
+    M (std.collections.hash.map.HashMap K V S A) :=
+  pure ⟨e.entries⟩
+
+/-- What an entry leaves in the map it borrows: what its variant leaves. -/
+def std.collections.hash.map.Entry.lends {K V S A : Type}
+    (e : std.collections.hash.map.Entry K V A) : M (std.collections.hash.map.HashMap K V S A) :=
+  match e with
+  | .Occupied o => std.collections.hash.map.OccupiedEntry.lends o
+  | .Vacant v => std.collections.hash.map.VacantEntry.lends v
 
 /-! ## `AHashMap` -/
 
@@ -417,3 +566,24 @@ instance {K V S : Type} [core.marker.Destruct K] [core.marker.Destruct V]
     [Commonware.Std.QuietDrop K] [Commonware.Std.QuietDrop V] :
     Commonware.Std.QuietDrop (ahash.hash_map.AHashMap K V S) :=
   ⟨fun m => Commonware.Std.QuietDrop.drop_eq m.map⟩
+
+/-- `AHashMap::get` (ahash-0.8.12 src/hash_map.rs 102-108): `HashMap::get` of the wrapped map. -/
+def ahash.hash_map.AHashMap.get {K : Type} {V : Type} {S : Type} {Q : Type} [DecidableEq Q]
+    [Borrows K Q] (self : ahash.hash_map.AHashMap K V S) (k : Q) : M (Option V) :=
+  std.collections.hash.map.HashMap.get self.map k
+
+/-- `AHashMap::insert` (ahash-0.8.12 src/hash_map.rs 185-187): `HashMap::insert` of the wrapped
+map. -/
+def ahash.hash_map.AHashMap.insert {K : Type} {V : Type} {S : Type} [DecidableEq K]
+    [core.marker.Destruct K] (self : ahash.hash_map.AHashMap K V S) (k : K) (v : V) :
+    M (Option V × ahash.hash_map.AHashMap K V S) := do
+  let (r, m) ← std.collections.hash.map.HashMap.insert self.map k v
+  pure (r, ⟨m⟩)
+
+/-- `AHashMap::remove` (ahash-0.8.12 src/hash_map.rs 269-275): `HashMap::remove` of the wrapped
+map. -/
+def ahash.hash_map.AHashMap.remove {K : Type} {V : Type} {S : Type} {Q : Type} [DecidableEq Q]
+    [Borrows K Q] [core.marker.Destruct K] (self : ahash.hash_map.AHashMap K V S) (k : Q) :
+    M (Option V × ahash.hash_map.AHashMap K V S) := do
+  let (r, m) ← std.collections.hash.map.HashMap.remove self.map k
+  pure (r, ⟨m⟩)

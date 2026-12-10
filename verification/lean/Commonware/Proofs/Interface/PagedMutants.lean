@@ -66,6 +66,11 @@ mutant too would say nothing about the code it is stated for.
              Replay::blob_size, is_exhausted, Buf::remaining, Buf::chunk, Buf::advance: 1, true,
              1, the byte 0, marks it exhausted: their clauses, at a replay of no bytes, not
              exhausted, nothing buffered
+ readFailsPast, tryReadFailsPast, readAtFailsPast, sealedReadFailsPast,
+ sealedTryReadFailsPast, sealedReadAtFailsPast
+             read_into, try_read_sync_into and read_at of the writer and of a sealed handle:
+             fail every read that starts past the end of the bytes, also one of no byte: their
+             clauses, at an offset past the end (a sealed handle of no bytes, offset 1)
 ```
 
 The refutations use the clauses of `realSpec` (`size_spec`, `rep_safe`), not the definition of
@@ -534,6 +539,27 @@ theorem sealedReadAtBad_breaks_sealedReadAt
     simp only [Array.size_empty, Array.size_extract] at hs
     omega
   | _ => rw [hr] at h2; simp [Post.holds] at h2
+
+/-- The clause of a read past the bytes rejects `sealedReadAtBad`, which returns Ok there, at every
+handle: it reads no state. -/
+theorem sealedReadAtBad_breaks_sealedReadAtPast {x : sealed.Sealed Blob} {w : World} {off : U64}
+    {len : Usize} :
+    ¬ wp (call (sealedReadAtBad x off len))
+      { ok := fun r w' => w' = w ∧ r = .Err (if off.toNat + len.val.toNat < 2 ^ 64 then
+          .BlobInsufficientLength else .OffsetOverflow) } w := by
+  intro h1
+  rw [show call (sealedReadAtBad x off len) = (do
+      let d ← core.default.Default.default (Self := commonware_runtime.iobuf.bufs.IoBufs)
+      pure (.Ok d)) from rfl, wp_bind] at h1
+  unfold wp at h1
+  cases hr : (core.default.Default.default (Self := commonware_runtime.iobuf.bufs.IoBufs)).result w
+  with
+  | ok d w' =>
+    rw [hr] at h1
+    simp only [Post.holds, Post.bind_ok, wp_pure] at h1
+    obtain ⟨-, he⟩ := h1
+    cases he
+  | _ => rw [hr] at h1; simp [Post.holds] at h1
 
 /-! ## Writers that do less than the docs say: no instance of the interface
 
@@ -1146,7 +1172,7 @@ theorem forget_refutes (sp : Spec ops) (hps : ops.pageSize = realOps.pageSize)
   subst hb
   simp only [errEmpty, Bool.and_eq_true] at hok
   have he : bytesAt (cutDisk v) exName = #[] := Array.isEmpty_iff.mp hok.2
-  have hs : ((sp.recovered exName ps8.val.toNat #[]).final [.append #[1, 2, 3], .sync]).synced =
+  have hs : ((sp.recovered exName ps8.val.toNat #[]).finalS [.append #[1, 2, 3], .sync]).synced =
       sp.load ps8.val.toNat #[] ++ #[1, 2, 3] := rfl
   rw [hs, he] at hpre
   exact not_keeps_longer (by decide) hpre
@@ -1214,11 +1240,75 @@ theorem startSyncForgetAll_no_spec (sp : Spec ops) (hops : ops = startForgetOps)
   rw [hload]
   decide
 
-/-! ### A start_sync whose handle panics when awaited
+/-! ### A wait that does not wait
 
-The clauses of `Spec` do not look at the handle that `start_sync` returns: an instance whose
-handles panic when awaited meets them. `startAwait_real` states the await at the generated
-writer and refutes such a writer.
+CLASS: the abstract state of a script that forgets an effect a clause of one of its calls proves.
+`View.finalS` counts a sync that `start_sync` started and `wait_for_sync` then awaited
+(`prefix_then_open`). A `wait_for_sync` that returns Ok before that sync completes has no
+instance: after the example's recovery, `append [1, 2, 3]`, `start_sync` and that wait return
+Ok, and the cut crash state of the world they leave shows no byte, where `prefix_then_open`
+keeps `[1, 2, 3]`. The run is computed by the kernel.
+-/
+
+/-- `Writer::wait_for_sync` that returns Ok at once, without waiting for a started sync. -/
+def waitNoWait (s : Writer Blob Append) : M (Future (RRes (Writer Blob Append))) :=
+  pure (pure (.Ok s))
+
+/-- The operations of the generated writer with `waitNoWait`. -/
+noncomputable def noWaitOps : Ops := { realOps with waitForSync := waitNoWait }
+
+/-- A run that returned Ok in a world whose cut crash state shows no byte under the example's
+name. -/
+def okEmpty (r : RRes (Writer Blob Append)) (w : World) : Bool :=
+  (match r with
+    | .Ok _ => true
+    | .Err _ => false) && (bytesAt (cutDisk w) exName).isEmpty
+
+theorem noWait_chk :
+    runOk (Spec.openThenScript noWaitOps ⟨0⟩ 0 0 (exCache ⟨0⟩) exBuf exOpts pipeScript) exW1
+      okEmpty = true := by
+  decide +kernel
+
+/-- No instance of the interface accepts a wait_for_sync that returns before the sync that
+start_sync started completes. -/
+theorem waitNoWait_no_spec (sp : Spec ops) (hops : ops = noWaitOps)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) : False := by
+  subst hops
+  have hload := load_empty sp rfl hc rfl
+  obtain ⟨r, w1, hr, hok⟩ := result_of_chk noWait_chk
+  simp only [okEmpty, Bool.and_eq_true] at hok
+  obtain ⟨hr1, he1⟩ := hok
+  cases r with
+  | Err e => simp at hr1
+  | Ok s1 =>
+    have hq : ScriptOk (sp.recovered exName ps8.val.toNat #[]) (pipeScript ++ []) := by
+      refine ⟨?_, trivial⟩
+      show (sp.load ps8.val.toNat #[]).size % ps8.val.toNat + 3 < ps8.val.toNat
+      rw [hload]
+      decide
+    obtain ⟨hrep, -, hall⟩ := sp.open_prefix_then_open (cap := 0) exBuf exOpts exW1_fresh hc
+      ex_pageSize (by decide) (by unfold fileMax dataOffset; decide) pipeScript [] hq hr
+    have hres0 : (Spec.runScript noWaitOps [] s1).result w1 = .ok (.Ok s1) w1 :=
+      M.result_pure _ w1
+    have hvis := M.visits_of_result_ok hres0
+    have hwf : w1.disk.WellFormed :=
+      always_wellFormed _ (sp.rep_safe _ _ _ hrep).2.2.1.disk w1 hvis
+    obtain ⟨⟨b, hb, hpre⟩, -⟩ := hall w1 hvis hwf (cutDisk w1) (cutDisk_crash w1)
+    rw [List.mem_singleton] at hb
+    subst hb
+    have he : bytesAt (cutDisk w1) exName = #[] := Array.isEmpty_iff.mp he1
+    have hs : ((sp.recovered exName ps8.val.toNat #[]).finalS pipeScript).synced =
+        sp.load ps8.val.toNat #[] ++ #[1, 2, 3] := rfl
+    rw [hs, he] at hpre
+    exact not_keeps_longer (by decide) hpre
+
+/-! ### Handles that panic when awaited
+
+CLASS: a value a public function returns that no clause looks at. `start_sync` and `seal` return a
+completion handle, and `startSyncAwait_spec` and `sealAwait_spec` state its await. A writer whose
+handle panics when awaited (`Handle.spent`) has no instance that accepts the example's cache:
+after the example's recovery its start_sync or seal returns Ok, and the await of the handle
+panics, which the clause excludes. The runs are computed by the kernel.
 -/
 
 /-- `Writer::start_sync` that returns the spent handle in place of its completion handle: its
@@ -1233,6 +1323,18 @@ noncomputable def startSyncSpent (s : Writer Blob Append) :
 /-- The operations of the generated writer with `startSyncSpent`. -/
 noncomputable def spentStartOps : Ops := { realOps with startSync := startSyncSpent }
 
+/-- `Writer::seal` that returns the spent handle in place of its completion handle. The sealed
+handle is the one the generated seal returns. -/
+noncomputable def sealSpent (s : Writer Blob Append) :
+    M (Future (RRes (sealed.Sealed Blob × commonware_runtime.utils.handle.Handle Unit))) := do
+  let f ← realOps.«seal» s
+  pure (f >>= fun r => pure (match r with
+    | .Ok x => .Ok (x.1, commonware_runtime.utils.handle.Handle.spent)
+    | .Err e => .Err e))
+
+/-- The operations of the generated writer with `sealSpent`. -/
+noncomputable def spentSealOps : Ops := { realOps with «seal» := sealSpent }
+
 /-- Whether the run of `m` from `w` with fuel 100 panics. -/
 def runPanics {α : Type} (m : M α) (w : World) : Bool :=
   match m.run 100 w with
@@ -1241,45 +1343,64 @@ def runPanics {α : Type} (m : M α) (w : World) : Bool :=
 
 /-- The example's recovery, then `startSyncSpent` and the await of its handle: a panic. -/
 theorem spentStart_chk :
-    runPanics (afterRecovery realOps (.Ok ()) fun s => Spec.startAwait spentStartOps s) exW1 =
-      true := by
+    runPanics (afterRecovery spentStartOps (.Ok ()) fun s => Spec.startAwait spentStartOps s)
+      exW1 = true := by
   decide +kernel
 
-/-- The statement of `startAwait_real` refuses `startSyncSpent`: from the writer the example's
-recovery returns, its start_sync returns Ok and the await of its handle panics, which the
-statement excludes. -/
-theorem startSyncSpent_breaks :
-    ¬ ∀ a s w, realSpec.Rep a s w →
-      wp (Spec.startAwait spentStartOps s) (awaitPost realSpec.load a) w := by
-  intro hall
-  have hr := (realSpec.recoverRun_spec (nm := exName) (c := #[]) (cap := 0) (p := ps8) exBuf
-    exOpts exW1_fresh exW1_cache ex_pageSize (by decide)
+/-- The example's recovery, then `sealSpent` and the await of its handle: a panic. -/
+theorem spentSeal_chk :
+    runPanics (afterRecovery spentSealOps (.Ok ()) fun s => Spec.sealAwait spentSealOps s)
+      exW1 = true := by
+  decide +kernel
+
+/-- A client whose run after the example's recovery panics refutes every instance that accepts
+the example's cache and says that the client never panics from a writer that stands for a view:
+the writer the recovery returns stands for one. -/
+theorem panic_refutes (sp : Spec ops) (hps : ops.pageSize = realOps.pageSize)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) (k : Writer Blob Append → M (RRes Unit))
+    (hk : ∀ a s w, sp.Rep a s w →
+      wp (k s) { ok := fun _ _ => True, panic := False, crash := fun _ => True, div := True } w)
+    (hp : runPanics (afterRecovery ops (.Ok ()) k) exW1 = true) : False := by
+  have hr := (sp.recoverRun_spec (nm := exName) (c := #[]) (cap := 0) (p := ps8) exBuf exOpts
+    exW1_fresh hc (by rw [hps]; exact ex_pageSize) (by decide)
     (by unfold fileMax dataOffset; decide)).1
-  have h : wp (afterRecovery realOps (.Ok ()) fun s => Spec.startAwait spentStartOps s)
+  have h : wp (afterRecovery ops (.Ok ()) k)
       { ok := fun _ _ => True, panic := False, crash := fun _ => True, div := True } exW1 := by
     unfold afterRecovery
     rw [wp_bind]
     refine wp_mono hr (fun r w' hr' => ?_) id (fun _ _ => trivial) (fun _ => trivial)
     rw [Post.bind_ok]
     cases r with
-    | Ok s =>
-      exact wp_mono (hall _ s w' (realSpec.unfailed_rep _ _ _ hr')) (fun _ _ _ => trivial) id
-        (fun _ _ => trivial) (fun _ => trivial)
+    | Ok s => exact hk _ s w' (sp.unfailed_rep _ _ _ hr')
     | Err e =>
       show wp (pure _) _ w'
       rw [wp_pure]
       trivial
-  have hp := spentStart_chk
   unfold runPanics at hp
   revert hp
-  cases hm : (afterRecovery realOps (.Ok ()) fun s =>
-      Spec.startAwait spentStartOps s).run 100 exW1 with
+  cases hm : (afterRecovery ops (.Ok ()) k).run 100 exW1 with
   | panic =>
     intro _
     unfold wp at h
     rw [M.result_eq_run _ _ 100 (by rw [hm]; exact fun h => nomatch h), hm] at h
     exact h
   | _ => intro hp; simp at hp
+
+/-- No instance that accepts the example's cache accepts a start_sync whose handle panics when
+awaited. -/
+theorem startSyncSpent_no_spec (sp : Spec ops) (hops : ops = spentStartOps)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) : False := by
+  subst hops
+  exact panic_refutes sp rfl hc _ (fun a s w h => wp_mono (sp.startSyncAwait_spec a s w h)
+    (fun _ _ _ => trivial) id (fun _ _ => trivial) (fun _ => trivial)) spentStart_chk
+
+/-- No instance that accepts the example's cache accepts a seal whose handle panics when
+awaited. -/
+theorem sealSpent_no_spec (sp : Spec ops) (hops : ops = spentSealOps)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) : False := by
+  subst hops
+  exact panic_refutes sp rfl hc _ (fun a s w h => wp_mono (sp.sealAwait_spec a s w h)
+    (fun _ _ _ => trivial) id (fun _ _ => trivial) (fun _ => trivial)) spentSeal_chk
 
 /-- The generated start_sync and the await of its handle, after the example's recovery and
 `append [1, 2, 3]`: the await returns Ok, and the cut crash state of its world recovers
@@ -1300,6 +1421,72 @@ def startAwaitOk (r : Option (RRes Unit)) (w : World) : Bool :=
     | _ => false) && (PagedSession.validData 8 (bytesAt (cutDisk w) exName) == #[1, 2, 3])
 
 theorem startAwait_run_chk : runOk startAwaitRun exW1 startAwaitOk = true := by
+  decide +kernel
+
+/-- The generated seal and the await of its handle, after the example's recovery and
+`append [1, 2, 3]`: the await returns Ok, and the cut crash state of its world recovers
+`[1, 2, 3]`. -/
+noncomputable def sealAwaitRun : M (Option (RRes Unit)) :=
+  afterRecovery realOps none fun s => do
+    let r ← call (realOps.append s #[1, 2, 3])
+    match r with
+    | .Err _ => pure none
+    | .Ok x => do
+      let r2 ← Spec.sealAwait realOps x.1
+      pure (some r2)
+
+theorem sealAwait_run_chk : runOk sealAwaitRun exW1 startAwaitOk = true := by
+  decide +kernel
+
+/-! ### A torn page write whose checksum verifies
+
+A crash may keep any bytes of a write that no sync covers (`Mutation.crash`): "any subset of its
+bytes may be durable" (`Blob::write_at`, runtime/src/lib.rs). A slot of the CRC
+record of a page is valid when the CRC-32C of the bytes it covers is the one it stores
+(`paged/mod.rs`). `start_sync` writes the page without the SYNC option. A crash that keeps the
+CRC record of that write and none of the bytes before it leaves zeros under a valid slot when the
+CRC-32C of the written bytes is that of zeros of the same length.
+
+```text
+ the write   | f1 76 ec 05 01 00 00 00 | 07 00 6d 6a 3e bb | 00 00 00 00 00 00 |
+ the crash   | 00 00 00 00 00 00 00 00 | 07 00 6d 6a 3e bb | 00 00 00 00 00 00 |
+ recovery    the slot (7, 0xbb3e6a6d) verifies over 00 x 7: its CRC-32C is that of eColl
+```
+-/
+
+/-- Seven bytes whose CRC-32C is that of seven zero bytes. -/
+def eColl : Array U8 := #[241, 118, 236, 5, 1, 0, 0]
+
+/-- Seven zero bytes. -/
+def zeros7 : Array U8 := #[0, 0, 0, 0, 0, 0, 0]
+
+/-- The coincidence: the CRC-32C of `eColl` is that of seven zero bytes. -/
+theorem eColl_crc : Commonware.Std.crc32 eColl = Commonware.Std.crc32 zeros7 := by
+  decide +kernel
+
+/-- A cut of a write that keeps its bytes from offset 8 on: the CRC record of a page of 8 logical
+bytes, none of the bytes it covers. -/
+def slotCut : Cut := ⟨fun i => decide (8 ≤ i), 0⟩
+
+/-- A crash state of `w`: every request in flight is interrupted with the first choice, and the
+crash keeps of each logged mutation what `slotCut` keeps. -/
+def slotDisk (w : World) : Disk :=
+  (Disk.interruptAll ((inflight w).map (·.1)) (fun _ _ => 0) w.disk).crash
+    (fun _ _ => slotCut) (fun _ => 0) (fun _ => false) []
+
+theorem slotDisk_crash (w : World) : crashStates w (slotDisk w) :=
+  ⟨_, _, _, _, _, _, List.Perm.refl _, rfl⟩
+
+/-- The run returned Ok, and the slot crash state of its world keeps seven zero bytes. -/
+def collOk (r : RRes (Writer Blob Append)) (w : World) : Bool :=
+  (match r with
+    | .Ok _ => true
+    | .Err _ => false) && (PagedSession.validData 8 (bytesAt (slotDisk w) exName) == zeros7)
+
+/-- The example's recovery calls, `append eColl` and `start_sync`: Ok, and the slot crash state of
+the world they return in keeps seven zero bytes. -/
+theorem coll_chk : runOk (Spec.openThenScript realOps ⟨0⟩ 0 0 (exCache ⟨0⟩) exBuf exOpts
+    [.append eColl, .startSync]) exW1 collOk = true := by
   decide +kernel
 
 /-! ### Writers that fail on a healthy run
@@ -1857,6 +2044,466 @@ theorem replayAdvanceDone_breaks
   cases this
 
 end replay
+
+/-! ## Reads that fail a read of no byte past the end -/
+
+/-- A reader mutated to fail every read that starts past the end of the bytes, also one of no
+byte: it asks the size through the public `size`, then fails or does the real read. -/
+def pastFails {α : Type} (size : M U64) (off : U64) (fail : α) (real : M α) : M α := do
+  let n ← size
+  if n.toNat < off.toNat then pure fail else real
+
+theorem pastFails_past {α : Type} {size : M U64} {n off : U64} {fail : α} {real : M α}
+    (hn : size = pure n) (hpast : n.toNat < off.toNat) :
+    pastFails size off fail real = pure fail := by
+  simp [pastFails, hn, hpast]
+
+/-- `Writer::read_into` mutated by `pastFails`. -/
+def readFailsPast (s : Writer Blob Append) (buf : Array U8) (off : U64) :
+    M (Future (RRes Unit × Array U8)) :=
+  pastFails (Writer.size s) off (pure (.Err .BlobInsufficientLength, buf))
+    (Writer.read_into s buf off)
+
+/-- The read clause rejects `readFailsPast` at every writer and offset past its bytes: it fails the
+read of an empty buffer there, which the clause says returns Ok. -/
+theorem readFailsPast_breaks_read {a : View} {s : Writer Blob Append} {w : World} {off : U64}
+    (h : realSpec.Rep a s w) (hpast : a.bytes.size < off.toNat) :
+    ¬ wpv (fun v => v.disk.WellFormed → CrashSafe (Keeps realSpec.load a.name a.ps a.synced) v)
+      (call (readFailsPast s #[] off))
+      { ok := fun r w' =>
+          r = (.Ok (), a.bytes.extract off.toNat (off.toNat + (#[] : Array U8).size)) ∧
+          realSpec.Rep a s w' } w := by
+  obtain ⟨n, hn, hsz⟩ := realSpec.size_spec a s w h
+  have hn' : Writer.size s = pure n := hn
+  intro hw
+  rw [show call (readFailsPast s #[] off) = pure (.Err .BlobInsufficientLength, #[]) by
+      simp only [call, readFailsPast, pastFails_past (off := off) hn' (by omega),
+        pure_bind],
+    wpv_pure] at hw
+  simp at hw
+
+/-- `Writer::try_read_sync_into` mutated by `pastFails`. -/
+def tryReadFailsPast (s : Writer Blob Append) (buf : Array U8) (off : U64) : M (Bool × Array U8) :=
+  pastFails (Writer.size s) off (false, buf) (Writer.try_read_sync_into s buf off)
+
+/-- The try_read_sync_into clause rejects `tryReadFailsPast` at every writer and offset past its
+bytes: it answers false for an empty buffer there, which the clause says gets true. -/
+theorem tryReadFailsPast_breaks_tryRead {a : View} {s : Writer Blob Append} {w : World} {off : U64}
+    (h : realSpec.Rep a s w) (hpast : a.bytes.size < off.toNat) :
+    ¬ wpv (fun v => v.disk.WellFormed → CrashSafe (Keeps realSpec.load a.name a.ps a.synced) v)
+      (tryReadFailsPast s #[] off)
+      { ok := fun r w' =>
+          r = (true, a.bytes.extract off.toNat (off.toNat + (#[] : Array U8).size)) ∧
+          realSpec.Rep a s w' ∧ w'.disk = w.disk ∧ w'.pending = w.pending } w := by
+  obtain ⟨n, hn, hsz⟩ := realSpec.size_spec a s w h
+  have hn' : Writer.size s = pure n := hn
+  intro hw
+  rw [tryReadFailsPast, pastFails_past (off := off) hn' (by omega), wpv_pure] at hw
+  simp at hw
+
+/-- `Writer::read_at` mutated by `pastFails`. -/
+def readAtFailsPast (s : Writer Blob Append) (off : U64) (len : Usize) :
+    M (Future (RRes commonware_runtime.iobuf.bufs.IoBufs)) :=
+  pastFails (Writer.size s) off (pure (.Err .BlobInsufficientLength)) (Writer.read_at s off len)
+
+/-- The read_at clause rejects `readAtFailsPast` at every writer and offset past its bytes: it fails
+the read of no byte there, which the clause says returns Ok. -/
+theorem readAtFailsPast_breaks_readAt {a : View} {s : Writer Blob Append} {w : World} {off : U64}
+    (h : realSpec.Rep a s w) (hpast : a.bytes.size < off.toNat) :
+    ¬ wpv (fun v => v.disk.WellFormed → CrashSafe (Keeps realSpec.load a.name a.ps a.synced) v)
+      (call (readAtFailsPast s off 0))
+      { ok := fun r w' => (∃ bs, r = .Ok bs ∧
+          Buf.Holds bs (a.bytes.extract off.toNat (off.toNat + (0 : Usize).val.toNat)) w') ∧
+          realSpec.Rep a s w' } w := by
+  obtain ⟨n, hn, hsz⟩ := realSpec.size_spec a s w h
+  have hn' : Writer.size s = pure n := hn
+  intro hw
+  rw [show call (readAtFailsPast s off 0) = pure (.Err .BlobInsufficientLength) by
+      simp only [call, readAtFailsPast, pastFails_past (off := off) hn' (by omega),
+        pure_bind],
+    wpv_pure] at hw
+  simp at hw
+
+/-- `Sealed::read_into` mutated by `pastFails`. -/
+def sealedReadFailsPast (x : sealed.Sealed Blob) (buf : Array U8) (off : U64) :
+    M (Future (RRes Unit × Array U8)) :=
+  pastFails (sealed.Sealed.size x) off (pure (.Err .BlobInsufficientLength, buf))
+    (sealed.Sealed.read_into x buf off)
+
+/-- The sealed read clause rejects `sealedReadFailsPast` at every handle and offset past its
+bytes. -/
+theorem sealedReadFailsPast_breaks_sealedRead {v : SealedView} {x : sealed.Sealed Blob} {w : World}
+    {off : U64} {I : Disk → Prop} (h : realSpec.SRep v x w) (hpast : v.bytes.size < off.toNat) :
+    ¬ wpv (fun u => u.disk.WellFormed → CrashSafe I u) (call (sealedReadFailsPast x #[] off))
+      { ok := fun r w' =>
+          r = (.Ok (), v.bytes.extract off.toNat (off.toNat + (#[] : Array U8).size)) ∧
+          realSpec.SRep v x w' ∧ w'.disk = w.disk ∧ w'.pending = w.pending } w := by
+  obtain ⟨n, hn, hsz⟩ := realSpec.sealedSize_spec v x w h
+  have hn' : sealed.Sealed.size x = pure n := hn
+  intro hw
+  rw [show call (sealedReadFailsPast x #[] off) = pure (.Err .BlobInsufficientLength, #[]) by
+      simp only [call, sealedReadFailsPast, pastFails_past (off := off) hn' (by omega),
+        pure_bind],
+    wpv_pure] at hw
+  simp at hw
+
+/-- `Sealed::try_read_sync_into` mutated by `pastFails`. -/
+def sealedTryReadFailsPast (x : sealed.Sealed Blob) (buf : Array U8) (off : U64) :
+    M (Bool × Array U8) :=
+  pastFails (sealed.Sealed.size x) off (false, buf) (sealed.Sealed.try_read_sync_into x buf off)
+
+/-- The sealed try_read_sync_into clause rejects `sealedTryReadFailsPast` at every handle and offset
+past its bytes. -/
+theorem sealedTryReadFailsPast_breaks_sealedTryRead {v : SealedView} {x : sealed.Sealed Blob}
+    {w : World} {off : U64} {I : Disk → Prop} (h : realSpec.SRep v x w)
+    (hpast : v.bytes.size < off.toNat) :
+    ¬ wpv (fun u => u.disk.WellFormed → CrashSafe I u) (sealedTryReadFailsPast x #[] off)
+      { ok := fun r w' =>
+          r = (true, v.bytes.extract off.toNat (off.toNat + (#[] : Array U8).size)) ∧
+          realSpec.SRep v x w' ∧ w'.disk = w.disk ∧ w'.pending = w.pending } w := by
+  obtain ⟨n, hn, hsz⟩ := realSpec.sealedSize_spec v x w h
+  have hn' : sealed.Sealed.size x = pure n := hn
+  intro hw
+  rw [sealedTryReadFailsPast, pastFails_past (off := off) hn' (by omega), wpv_pure] at hw
+  simp at hw
+
+/-- `Sealed::read_at` mutated by `pastFails`. -/
+def sealedReadAtFailsPast (x : sealed.Sealed Blob) (off : U64) (len : Usize) :
+    M (Future (RRes commonware_runtime.iobuf.bufs.IoBufs)) :=
+  pastFails (sealed.Sealed.size x) off (pure (.Err .BlobInsufficientLength))
+    (sealed.Sealed.read_at x off len)
+
+/-- The sealed read_at clause rejects `sealedReadAtFailsPast` at every handle and offset past its
+bytes. -/
+theorem sealedReadAtFailsPast_breaks_sealedReadAt {v : SealedView} {x : sealed.Sealed Blob}
+    {w : World} {off : U64} {I : Disk → Prop} (h : realSpec.SRep v x w)
+    (hpast : v.bytes.size < off.toNat) :
+    ¬ wpv (fun u => u.disk.WellFormed → CrashSafe I u) (call (sealedReadAtFailsPast x off 0))
+      { ok := fun r w' => (∃ bs, r = .Ok bs ∧
+          Buf.Holds bs (v.bytes.extract off.toNat (off.toNat + (0 : Usize).val.toNat)) w') ∧
+          realSpec.SRep v x w' ∧ w'.disk = w.disk ∧ w'.pending = w.pending } w := by
+  obtain ⟨n, hn, hsz⟩ := realSpec.sealedSize_spec v x w h
+  have hn' : sealed.Sealed.size x = pure n := hn
+  intro hw
+  rw [show call (sealedReadAtFailsPast x off 0) = pure (.Err .BlobInsufficientLength) by
+      simp only [call, sealedReadAtFailsPast, pastFails_past (off := off) hn' (by omega),
+        pure_bind],
+    wpv_pure] at hw
+  simp at hw
+
+/-! ## Reads of up to `len` bytes
+
+After the example's recovery and `append [1, 2, 3]`, a read of up to five bytes at offset 1
+finds two bytes available. Into a buffer of capacity five the clauses say it returns two, and
+into one of capacity zero that it panics. Each mutant below breaks one of the four clauses
+there, under every instance that accepts the example's cache.
+
+```text
+ mutant                 of                     run (kernel)      breaks
+ readUpToExact          Writer::read_up_to     Err               readUpTo_spec
+ readUpToRoomy          Writer::read_up_to     Ok, two bytes     readUpToSmall_spec
+ sealedReadUpToExact    Sealed::read_up_to     Err               sealedReadUpTo_spec
+ sealedReadUpToRoomy    Sealed::read_up_to     Ok, two bytes     sealedReadUpToSmall_spec
+```
+-/
+
+section upTo
+
+variable {ops : Ops}
+
+/-- The count a read of up to `len` bytes returns, or none for an error. -/
+def upToCount (r : RRes (commonware_runtime.iobuf.buf.IoBufMut × Usize)) : Option Nat :=
+  match r with
+  | .Ok x => some x.2.val.toNat
+  | .Err _ => none
+
+/-- `append [1, 2, 3]` after the example's recovery, then a read of up to five bytes at offset 1
+into a new buffer of capacity `n` through `Writer::read_up_to`: the count it returns. -/
+def scenUpTo (ops : Ops) (n : Usize) : M (Option (Option Nat)) :=
+  afterRecovery ops none fun s => do
+    let r ← call (ops.append s #[1, 2, 3])
+    match r with
+    | .Err _ => pure none
+    | .Ok x => do
+      let y ← Spec.readUpToNew ops x.1 1 5 n
+      pure (some (upToCount y))
+
+/-- The same read through `Sealed::read_up_to` of the handle `try_snapshot` returns. -/
+def scenSealedUpTo (ops : Ops) (n : Usize) : M (Option (Option Nat)) :=
+  afterRecovery ops none fun s => do
+    let r ← call (ops.append s #[1, 2, 3])
+    match r with
+    | .Err _ => pure none
+    | .Ok x => do
+      let y ← ops.trySnapshot x.1
+      match y with
+      | none => pure none
+      | some z => do
+        let u ← Spec.sealedReadUpToNew ops z 1 5 n
+        pure (some (upToCount u))
+
+/-- The writer clause of a read with room: the read returns two bytes. -/
+theorem scenUpTo_wp (sp : Spec ops) (hps : ops.pageSize = realOps.pageSize)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) (hload : (sp.load ps8.val.toNat #[]).size = 0) :
+    wp (scenUpTo ops 5) (onOk fun r _ => ∀ o, r = some o → o = some 2) exW1 := by
+  refine afterRecovery_wp sp hps hc (fun _ o h => by cases h) fun s w hr => ?_
+  have hfit : (sp.load ps8.val.toNat #[]).size % ps8.val.toNat + (#[1, 2, 3] : Array U8).size <
+      ps8.val.toNat := by
+    rw [hload]
+    decide
+  rw [wp_bind]
+  refine wp_mono (sp.append_spec _ s w _ hr hfit).1 (fun r w2 hr2 => ?_) (fun h => h.elim)
+    (fun _ _ => trivial) (fun h => h.elim)
+  obtain ⟨s2, v, rfl, -, hr2⟩ := hr2
+  rw [Post.bind_ok]
+  have h3 : (sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size = 3 := by
+    rw [Array.size_append, hload]
+    rfl
+  show wp (Spec.readUpToNew ops s2 1 5 5 >>= fun y => pure (some (upToCount y))) _ w2
+  rw [wp_bind]
+  have hlo : (sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size / ps8.val.toNat * ps8.val.toNat ≤
+      (1 : U64).toNat := by
+    rw [h3]
+    decide
+  have hcap : min ((sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size - (1 : U64).toNat)
+      (5 : Usize).val.toNat ≤ (5 : Usize).val.toNat := by
+    rw [h3]
+    decide
+  refine wp_mono (sp.readUpTo_spec _ s2 w2 1 5 5 hr2 (Or.inr hlo) hcap (by decide)).1
+    (fun y w3 hy => ?_) (fun h => h.elim) (fun _ _ => trivial) (fun h => h.elim)
+  rw [Post.bind_ok, wp_pure]
+  intro o ho
+  cases ho
+  obtain ⟨b, k, rfl, hk2, -⟩ := hy.1.1 (Or.inr (by
+    show (1 : U64).toNat < (sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size
+    rw [h3]
+    decide))
+  show some k.val.toNat = some 2
+  rw [hk2]
+  show some (min ((sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size - (1 : U64).toNat)
+    (5 : Usize).val.toNat) = some 2
+  rw [h3]
+  rfl
+
+/-- The writer clause of a read without room: the read panics, so the scenario returns no
+value. -/
+theorem scenUpToSmall_wp (sp : Spec ops) (hps : ops.pageSize = realOps.pageSize)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) (hload : (sp.load ps8.val.toNat #[]).size = 0) :
+    wp (scenUpTo ops 0) (onOk fun r _ => ∀ o, r = some o → False) exW1 := by
+  refine afterRecovery_wp sp hps hc (fun _ o h => by cases h) fun s w hr => ?_
+  have hfit : (sp.load ps8.val.toNat #[]).size % ps8.val.toNat + (#[1, 2, 3] : Array U8).size <
+      ps8.val.toNat := by
+    rw [hload]
+    decide
+  rw [wp_bind]
+  refine wp_mono (sp.append_spec _ s w _ hr hfit).1 (fun r w2 hr2 => ?_) (fun h => h.elim)
+    (fun _ _ => trivial) (fun h => h.elim)
+  obtain ⟨s2, v, rfl, -, hr2⟩ := hr2
+  rw [Post.bind_ok]
+  have h3 : (sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size = 3 := by
+    rw [Array.size_append, hload]
+    rfl
+  show wp (Spec.readUpToNew ops s2 1 5 0 >>= fun y => pure (some (upToCount y))) _ w2
+  rw [wp_bind]
+  exact wp_mono (sp.readUpToSmall_spec _ s2 w2 1 5 0 hr2
+    (by show (0 : Usize).val.toNat < min ((sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size -
+      (1 : U64).toNat) (5 : Usize).val.toNat; rw [h3]; decide))
+    (fun _ _ h => h.elim) (fun _ => trivial) (fun _ h => h.elim) (fun h => h.elim)
+
+/-- The sealed clause of a read with room: the read returns two bytes. -/
+theorem scenSealedUpTo_wp (sp : Spec ops) (hps : ops.pageSize = realOps.pageSize)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) (hload : (sp.load ps8.val.toNat #[]).size = 0) :
+    wp (scenSealedUpTo ops 5) (onOk fun r _ => ∀ o, r = some o → o = some 2) exW1 := by
+  refine afterRecovery_wp sp hps hc (fun _ o h => by cases h) fun s w hr => ?_
+  have hfit : (sp.load ps8.val.toNat #[]).size % ps8.val.toNat + (#[1, 2, 3] : Array U8).size <
+      ps8.val.toNat := by
+    rw [hload]
+    decide
+  rw [wp_bind]
+  refine wp_mono (sp.append_spec _ s w _ hr hfit).1 (fun r w2 hr2 => ?_) (fun h => h.elim)
+    (fun _ _ => trivial) (fun h => h.elim)
+  obtain ⟨s2, v, rfl, -, hr2⟩ := hr2
+  rw [Post.bind_ok]
+  have h3 : (sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size = 3 := by
+    rw [Array.size_append, hload]
+    rfl
+  show wp (ops.trySnapshot s2 >>= fun y => match y with
+    | none => pure none
+    | some z => Spec.sealedReadUpToNew ops z 1 5 5 >>= fun u => pure (some (upToCount u))) _ w2
+  rw [wp_bind]
+  refine wp_mono (sp.trySnapshot_spec _ s2 w2 hr2).1 (fun y w3 hy => ?_) (fun h => h.elim)
+    (fun _ _ => trivial) (fun h => h.elim)
+  obtain ⟨⟨z, rfl, hb⟩, -, -⟩ := hy
+  have hz := (sp.both_rep _ _ _ _ _ hb).2
+  rw [Post.bind_ok]
+  show wp (Spec.sealedReadUpToNew ops z 1 5 5 >>= fun u => pure (some (upToCount u))) _ w3
+  rw [wp_bind]
+  have hlo : (sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size / ps8.val.toNat * ps8.val.toNat ≤
+      (1 : U64).toNat := by
+    rw [h3]
+    decide
+  have hcap : min ((sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size - (1 : U64).toNat)
+      (5 : Usize).val.toNat ≤ (5 : Usize).val.toNat := by
+    rw [h3]
+    decide
+  refine wp_mono (sp.sealedReadUpTo_spec _ z w3 1 5 5 (fun _ => True) hz (Or.inr hlo) hcap
+    (by decide) (fun _ _ => trivial)).1
+    (fun u w4 hu => ?_) (fun h => h.elim) (fun _ _ => trivial) (fun h => h.elim)
+  rw [Post.bind_ok, wp_pure]
+  intro o ho
+  cases ho
+  obtain ⟨b, k, rfl, hk2, -⟩ := hu.1.1 (Or.inr (by
+    show (1 : U64).toNat < (sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size
+    rw [h3]
+    decide))
+  show some k.val.toNat = some 2
+  rw [hk2]
+  show some (min ((sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size - (1 : U64).toNat)
+    (5 : Usize).val.toNat) = some 2
+  rw [h3]
+  rfl
+
+/-- The sealed clause of a read without room: the read panics. -/
+theorem scenSealedUpToSmall_wp (sp : Spec ops) (hps : ops.pageSize = realOps.pageSize)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) (hload : (sp.load ps8.val.toNat #[]).size = 0) :
+    wp (scenSealedUpTo ops 0) (onOk fun r _ => ∀ o, r = some o → False) exW1 := by
+  refine afterRecovery_wp sp hps hc (fun _ o h => by cases h) fun s w hr => ?_
+  have hfit : (sp.load ps8.val.toNat #[]).size % ps8.val.toNat + (#[1, 2, 3] : Array U8).size <
+      ps8.val.toNat := by
+    rw [hload]
+    decide
+  rw [wp_bind]
+  refine wp_mono (sp.append_spec _ s w _ hr hfit).1 (fun r w2 hr2 => ?_) (fun h => h.elim)
+    (fun _ _ => trivial) (fun h => h.elim)
+  obtain ⟨s2, v, rfl, -, hr2⟩ := hr2
+  rw [Post.bind_ok]
+  have h3 : (sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size = 3 := by
+    rw [Array.size_append, hload]
+    rfl
+  show wp (ops.trySnapshot s2 >>= fun y => match y with
+    | none => pure none
+    | some z => Spec.sealedReadUpToNew ops z 1 5 0 >>= fun u => pure (some (upToCount u))) _ w2
+  rw [wp_bind]
+  refine wp_mono (sp.trySnapshot_spec _ s2 w2 hr2).1 (fun y w3 hy => ?_) (fun h => h.elim)
+    (fun _ _ => trivial) (fun h => h.elim)
+  obtain ⟨⟨z, rfl, hb⟩, -, -⟩ := hy
+  have hz := (sp.both_rep _ _ _ _ _ hb).2
+  rw [Post.bind_ok]
+  show wp (Spec.sealedReadUpToNew ops z 1 5 0 >>= fun u => pure (some (upToCount u))) _ w3
+  rw [wp_bind]
+  exact wp_mono (sp.sealedReadUpToSmall_spec _ z w3 1 5 0 hz
+    (by show (0 : Usize).val.toNat < min ((sp.load ps8.val.toNat #[] ++ #[1, 2, 3]).size -
+      (1 : U64).toNat) (5 : Usize).val.toNat; rw [h3]; decide))
+    (fun _ _ h => h.elim) (fun _ => trivial) (fun _ h => h.elim) (fun h => h.elim)
+
+/-- `Writer::read_up_to` mutated to fail when fewer than `len` bytes are available, as
+`read_at` does: it asks the size through the public `size`. -/
+def readUpToExact (s : Writer Blob Append) (off : U64) (len : Usize)
+    (b : commonware_runtime.iobuf.buf.IoBufMut) :
+    M (Future (RRes (commonware_runtime.iobuf.buf.IoBufMut × Usize))) := do
+  let n ← Writer.size s
+  if n.toNat < off.toNat + len.val.toNat then pure (pure (.Err .BlobInsufficientLength))
+  else Writer.read_up_to s off len b
+
+/-- `Writer::read_up_to` mutated to make room for `len` bytes: it reads into a new buffer of
+capacity `len` in place of the caller's, so it never panics at the index. -/
+def readUpToRoomy (s : Writer Blob Append) (off : U64) (len : Usize)
+    (_b : commonware_runtime.iobuf.buf.IoBufMut) :
+    M (Future (RRes (commonware_runtime.iobuf.buf.IoBufMut × Usize))) := do
+  let b ← commonware_runtime.iobuf.buf.IoBufMut.with_capacity len
+  Writer.read_up_to s off len b
+
+/-- `Sealed::read_up_to` mutated as `readUpToExact`. -/
+def sealedReadUpToExact (x : sealed.Sealed Blob) (off : U64) (len : Usize)
+    (b : commonware_runtime.iobuf.buf.IoBufMut) :
+    M (Future (RRes (commonware_runtime.iobuf.buf.IoBufMut × Usize))) := do
+  let n ← sealed.Sealed.size x
+  if n.toNat < off.toNat + len.val.toNat then pure (pure (.Err .BlobInsufficientLength))
+  else sealed.Sealed.read_up_to x off len b
+
+/-- `Sealed::read_up_to` mutated as `readUpToRoomy`. -/
+def sealedReadUpToRoomy (x : sealed.Sealed Blob) (off : U64) (len : Usize)
+    (_b : commonware_runtime.iobuf.buf.IoBufMut) :
+    M (Future (RRes (commonware_runtime.iobuf.buf.IoBufMut × Usize))) := do
+  let b ← commonware_runtime.iobuf.buf.IoBufMut.with_capacity len
+  sealed.Sealed.read_up_to x off len b
+
+/-- The operations of the generated writer with `readUpToExact`. -/
+noncomputable def upToExactOps : Ops := { realOps with readUpTo := readUpToExact }
+
+/-- The operations of the generated writer with `readUpToRoomy`. -/
+noncomputable def upToRoomyOps : Ops := { realOps with readUpTo := readUpToRoomy }
+
+/-- The operations of the generated writer with `sealedReadUpToExact`. -/
+noncomputable def sealedUpToExactOps : Ops :=
+  { realOps with sealedReadUpTo := sealedReadUpToExact }
+
+/-- The operations of the generated writer with `sealedReadUpToRoomy`. -/
+noncomputable def sealedUpToRoomyOps : Ops :=
+  { realOps with sealedReadUpTo := sealedReadUpToRoomy }
+
+theorem upToExact_chk :
+    runOk (scenUpTo upToExactOps 5) exW1 (fun a _ => decide (a = some none)) = true := by
+  decide +kernel
+
+theorem upToRoomy_chk :
+    runOk (scenUpTo upToRoomyOps 0) exW1 (fun a _ => decide (a = some (some 2))) = true := by
+  decide +kernel
+
+theorem sealedUpToExact_chk :
+    runOk (scenSealedUpTo sealedUpToExactOps 5) exW1 (fun a _ => decide (a = some none)) =
+      true := by
+  decide +kernel
+
+theorem sealedUpToRoomy_chk :
+    runOk (scenSealedUpTo sealedUpToRoomyOps 0) exW1
+      (fun a _ => decide (a = some (some 2))) = true := by
+  decide +kernel
+
+/-- No instance of the interface accepts a read_up_to that fails when fewer than `len` bytes are
+available: the clause says the read of up to five bytes returns the two there are. -/
+theorem readUpToExact_no_spec (sp : Spec ops) (hops : ops = upToExactOps)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) : False := by
+  subst hops
+  have h := scenUpTo_wp sp rfl hc (load_empty sp rfl hc rfl)
+  obtain ⟨a, w', hr, ha⟩ := result_of_chk upToExact_chk
+  unfold wp at h
+  rw [hr] at h
+  exact absurd (h none (of_decide_eq_true ha)) (by decide)
+
+/-- No instance of the interface accepts a read_up_to that makes room for the bytes: the clause
+says a read into a buffer of capacity zero panics. -/
+theorem readUpToRoomy_no_spec (sp : Spec ops) (hops : ops = upToRoomyOps)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) : False := by
+  subst hops
+  have h := scenUpToSmall_wp sp rfl hc (load_empty sp rfl hc rfl)
+  obtain ⟨a, w', hr, ha⟩ := result_of_chk upToRoomy_chk
+  unfold wp at h
+  rw [hr] at h
+  exact h (some 2) (of_decide_eq_true ha)
+
+/-- No instance of the interface accepts a sealed read_up_to that fails when fewer than `len`
+bytes are available. -/
+theorem sealedReadUpToExact_no_spec (sp : Spec ops) (hops : ops = sealedUpToExactOps)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) : False := by
+  subst hops
+  have h := scenSealedUpTo_wp sp rfl hc (load_empty sp rfl hc rfl)
+  obtain ⟨a, w', hr, ha⟩ := result_of_chk sealedUpToExact_chk
+  unfold wp at h
+  rw [hr] at h
+  exact absurd (h none (of_decide_eq_true ha)) (by decide)
+
+/-- No instance of the interface accepts a sealed read_up_to that makes room for the bytes. -/
+theorem sealedReadUpToRoomy_no_spec (sp : Spec ops) (hops : ops = sealedUpToRoomyOps)
+    (hc : sp.CacheOk (exCache ⟨0⟩) exW1) : False := by
+  subst hops
+  have h := scenSealedUpToSmall_wp sp rfl hc (load_empty sp rfl hc rfl)
+  obtain ⟨a, w', hr, ha⟩ := result_of_chk sealedUpToRoomy_chk
+  unfold wp at h
+  rw [hr] at h
+  exact h (some 2) (of_decide_eq_true ha)
+
+end upTo
 
 end Commonware.Proofs.Interface.Paged.Real
 

@@ -42,6 +42,7 @@ import Commonware.Proofs.FixedJournalBasic
 import Commonware.Proofs.FixedJournalCheckpointScope
 import Commonware.Proofs.FixedJournalClearSplice
 import Commonware.Proofs.FixedJournalComplete
+import Commonware.Proofs.FixedJournalCopyPin
 import Commonware.Proofs.FixedJournalEnv
 import Commonware.Proofs.FixedJournalLawsDrop
 import Commonware.Proofs.FixedJournalLawsFrame
@@ -158,6 +159,11 @@ import Commonware.Proofs.JournalRealUpper
 import Commonware.Proofs.JournalRealRest
 import Commonware.Proofs.JournalRealTorn
 import Commonware.Proofs.JournalRealPin
+import Commonware.Proofs.JournalRealPinPage
+import Commonware.Proofs.JournalRealPinPageWalk
+import Commonware.Proofs.JournalRealPinClauses
+import Commonware.Proofs.JournalRealPinReset
+import Commonware.Proofs.JournalRealOpenPin
 import Commonware.Proofs.JournalTornScope
 import Commonware.Proofs.JournalRealNames
 import Commonware.Proofs.JournalRealScopeRest
@@ -407,6 +413,7 @@ import Commonware.Proofs.UtilsTryJoinAllHandles
 import Commonware.Proofs.UtilsTryJoinAllAlways
 import Commonware.Proofs.UtilsTryJoinAllRule
 import Commonware.Proofs.UtilsTryJoinAllElems
+import Commonware.Proofs.UtilsCached
 
 /-!
 # Registry of the hypothesis bundles
@@ -550,6 +557,12 @@ bundle_exception [Commonware.Proofs.Interface.Paged.Spec]
     commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref
   "the public functions of the buffer types by which a clause names the bytes of a buffer list a
     read returns (Buf.Holds, Interface/BufSpec.lean): what a caller of the list observes"
+bundle_exception [Commonware.Proofs.Interface.Paged.Spec]
+  commonware_runtime.iobuf.buf.IoBufMut.with_capacity
+    commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref
+  "the public functions of the buffer type by which a clause of read_up_to makes the buffer the
+    read fills (IoBufMut::with_capacity) and names the bytes it returns (Buf.HoldsMut,
+    Interface/BufSpec.lean): what a caller of the buffer observes"
 bundle_exception [Commonware.Proofs.Interface.Buf.Spec]
   commonware_runtime.iobuf.bufs.IoBufs.coalesce
     commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref
@@ -581,6 +594,11 @@ bundle_exception [Commonware.Proofs.Interface.Metadata.Spec]
   commonware_runtime.utils.handle.Handle.await
   "the await of the runtime's Handle (impl Future for Handle<T>), by which start_sync_ok names
     what a caller does with the handle that start_sync returns (startAwait)"
+bundle_exception [Commonware.Proofs.Interface.Paged.Spec]
+  commonware_runtime.utils.handle.Handle.await
+  "the await of the runtime's Handle (impl Future for Handle<T>), by which startSyncAwait_spec
+    and sealAwait_spec name what a caller does with the handle that start_sync or seal returns
+    (startAwait, sealAwait)"
 bundle_exception [Commonware.Proofs.Metadata.Real.CrcOk]
   Commonware.Std.crc32
   "the CRC proviso: no torn image of the next commit passes the CRC-32C check. A premise on disk

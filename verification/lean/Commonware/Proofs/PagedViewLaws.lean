@@ -444,25 +444,18 @@ theorem copyFromSlice_empty (r : Raw.UninitSlice) (h0 : r.len = 0) (hp : r.ptr.i
   simp_all [Raw.UninitSlice.copyFromSlice, massert, Raw.copyFromValue, Raw.writeRegion]
 
 /--
-`View::fill` of an empty region at an offset inside the view that starts in the last chunk
-of the tail: `Ok` and nothing changes.
+`View::fill` of an empty region, at any offset: `Ok` and nothing changes. `View::checked_end`
+passes a range of no byte at every offset ("A zero-length read lies in the view at every
+offset"), and `fill` returns before it touches the tail, the cache or the blob.
 
-Premises: `ViewInv` in `w`, the region is empty at a non-null pointer, the offset is within
-`[tail_offset, size]` and at or after the start of the last chunk.
+Premise: the region is empty.
 Outcomes: ok with `Ok(())` in `w`. No panic, crash or divergence.
 -/
 theorem fill_empty {Q : Post (core.result.Result Unit commonware_runtime.Error)} {B : Type}
-    [commonware_runtime.Blob B] {w : World} {hs : List Handle} (v : view.View B)
-    (hv : ViewInv w hs v) (r : Raw.UninitSlice) (offset : U64) (h0 : r.len = 0)
-    (hp : r.ptr.isNull = false) (hlo : v.tail_offset.toNat ≤ offset.toNat)
-    (hend : offset.toNat ≤ v.size.toNat)
-    (hchunk : lastChunkStart w v.tail ≤ offset.toNat - v.tail_offset.toNat)
-    (h : Q.ok (.Ok ()) w) :
+    [commonware_runtime.Blob B] {w : World} (v : view.View B) (r : Raw.UninitSlice)
+    (offset : U64) (h0 : r.len = 0) (h : Q.ok (.Ok ()) w) :
     wp (view.View.fill.closure_0 v r offset) Q w := by
-  have hs64 := v.size.toNat_lt
   have hr : r.len < 2 ^ 64 := by omega
-  have hend64 : offset.toNat + r.len < 2 ^ 64 := by omega
-  have hnp : ¬v.size.toNat < offset.toNat + r.len := by omega
   have hlt : offset.toNat < 2 ^ 64 := offset.toNat_lt
   unfold view.View.fill.closure_0
   simp only [M.onDrop_pure_bind, wp_onDrop, M.onDrops_pure_bind, wp_onDrops, pure_bind,
@@ -470,6 +463,24 @@ theorem fill_empty {Q : Post (core.result.Result Unit commonware_runtime.Error)}
     false_and, ite_false, core.ops.try_trait.Try.branch, length_beq_zero r hr, decide_true,
     wp_pure]
   exact h
+
+/--
+`View::read_into` of an empty buffer, at any offset ("An empty `buf` succeeds at any offset"):
+`Ok` and the empty buffer, the world as before.
+
+Premises: none. For every `lent`: the body reaches no await, so the cleanups of the caller are
+never pushed.
+Outcomes: ok as above. Panic, crash, divergence: none.
+-/
+theorem read_into_none {B : Type} [commonware_runtime.Blob B] {w : World} (v : view.View B)
+    (offset : U64) {lent : List (Array U8 → M Unit)} :
+    wp (view.View.read_into.closure_0 v #[] offset lent)
+      { ok := fun r w' => w' = w ∧ r = (.Ok (), #[]) } w := by
+  unfold view.View.read_into.closure_0
+  simp only [M.onDrops_pure_bind, wp_onDrops, pure_bind, wp_bind, Raw.UninitSlice.ofMutSlice,
+    Array.size_empty, ↓reduceIte, wp_pure, Post.bind_ok, view.View.fill, wp_withDrops, wp_await]
+  refine fill_empty v _ offset rfl ?_
+  simp [Post.bind_ok, wp_pure, Functor.map, pure_bind]
 
 /--
 A read that lies in the in-memory tail is served from memory. `read_into` returns `Ok` and the
@@ -501,12 +512,10 @@ theorem read_into_tail {B : Type} [commonware_runtime.Blob B] {w : World} {hs : 
   by_cases h0 : buf.size = 0
   · have hb : buf = #[] := Array.eq_empty_of_size_eq_zero h0
     subst hb
-    unfold view.View.read_into.closure_0
-    simp only [M.onDrops_pure_bind, wp_onDrops, pure_bind, wp_bind, Raw.UninitSlice.ofMutSlice,
-      Array.size_empty, ↓reduceIte, wp_pure, Post.bind_ok, view.View.fill, wp_withDrops, wp_await]
-    refine fill_empty v hv _ offset rfl rfl hlo (by simpa using hend) (by simpa using hchunk) ?_
-    simp only [Post.bind_ok, wp_pure, Functor.map, pure_bind]
-    refine ⟨stays_refl [] w, hv, ?_, ?_⟩ <;> simp [tailRange_zero]
+    refine wp_mono (read_into_none v offset) ?_ id (fun _ h => h) id
+    rintro r w' ⟨rfl, rfl⟩
+    refine ⟨stays_refl [] w', hv, rfl, ?_⟩
+    simp [tailRange_zero]
   · exact read_into_lent v hv buf offset hbuf h0 hlo hend hchunk
 
 /-- `View::fill` stops before any read when the end of the range overflows `u64` (with
@@ -808,6 +817,36 @@ theorem writer_try_read_sync_buffered {B Phase : Type} [commonware_runtime.Blob 
   obtain ⟨hi, hc, hu⟩ :=
     h.frame (PagedTip.Laws.keeps_of_stays_nil (stays_foot_nil.mpr hst) h.bufs)
   exact ⟨hst, hi, hc, hu, rfl⟩
+
+/--
+`Writer::read_into` of an empty buffer, at any offset: `Ok` and the empty buffer, the world as
+before.
+
+Premise: `hsz` (the buffer end fits `u64`, else `Writer::view` panics).
+Outcomes: ok as above. Panic, crash, divergence: none. For every `lent`: no await.
+-/
+theorem writer_read_into_none {B Phase : Type} [commonware_runtime.Blob B] {w : World}
+    (wr : writer.Writer B Phase) (hsz : wr.buffer.offset.toNat + un wr.buffer.len < 2 ^ 64)
+    (offset : U64) {lent : List (Array U8 → M Unit)} :
+    wp (writer.Writer.read_into.closure_0 wr #[] offset lent)
+      { ok := fun r w' => w' = w ∧ r = (.Ok (), #[]) } w := by
+  unfold writer.Writer.read_into.closure_0
+  simp only [M.onDrops_pure_bind, wp_onDrops, writer_view_eq, hsz, ite_true, pure_bind,
+    view.View.read_into, Future.await]
+  refine wp_seq' (read_into_none _ offset) ?_
+  rintro r w' ⟨rfl, rfl⟩
+  rw [wp_pure]
+  exact ⟨rfl, rfl⟩
+
+/-- `Writer::try_read_sync_into` of an empty buffer, at any offset, returns true and the empty
+buffer and does nothing else. Premise: `hsz`, as `writer_read_into_none`. -/
+theorem writer_try_read_none {B Phase : Type} [commonware_runtime.Blob B]
+    (wr : writer.Writer B Phase) (hsz : wr.buffer.offset.toNat + un wr.buffer.len < 2 ^ 64)
+    (offset : U64) :
+    writer.Writer.try_read_sync_into wr #[] offset = pure (true, #[]) := by
+  unfold writer.Writer.try_read_sync_into
+  simp only [writer_view_eq, hsz, ite_true, pure_bind]
+  rw [PagedView.try_read_sync_empty (B := B) _ #[] offset rfl, pure_bind]
 
 /-- Read your writes, on bytes: after an append the buffered bytes at the old end of the
 buffer are the appended data. -/

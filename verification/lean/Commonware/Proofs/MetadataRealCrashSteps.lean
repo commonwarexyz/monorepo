@@ -188,32 +188,38 @@ theorem Commit.resize (hl : LiveIdle s w) (hc : Commit s w v ms) (len : U64)
 /--
 World `v` is the world `w` after the target blob came to hold `bytes` in every crash state.
 Nothing is in flight and only the target file changed: it shows `bytes`, its log holds SYNC
-writes only, and it keeps its name, its directory entry and its lease.
+writes only, the last of all of `bytes` at offset 0, and it keeps its name, its directory entry
+and its lease.
 -/
 structure Landed (s : Store) (w v : World) (bytes : Bytes) : Prop where
   idle : v.pending = []
   fresh : v.Fresh
   file : ∃ f g, w.disk.files[tid s._0]? = some f ∧ v.disk = w.disk.setFile (tid s._0) g ∧
     g.name = f.name ∧ g.link = f.link ∧ g.tentative = f.tentative ∧ g.lease = f.lease ∧
-    g.visible = bytes ∧ AllPinned g.log
+    g.visible = bytes ∧ AllPinned g.log ∧
+    (g.log = [] ∨ ∃ pre, g.log = pre ++ [.write 0 bytes true])
 
 theorem logMuts_eq_setFile {d : Disk} {id : Nat} {f : File} (hf : d.files[id]? = some f)
     (l : List Mutation) : d.logMuts id l = d.setFile id { f with log := f.log ++ l } := by
   unfold Disk.logMuts
   rw [hf]
 
-/-- A commit whose log holds SYNC writes only has landed. -/
-theorem Commit.landed (hl : LiveIdle s w) (hc : Commit s w v ms) (hp : AllPinned ms) :
+/-- A commit whose log holds SYNC writes only, the last of all the bytes it leaves, has landed. -/
+theorem Commit.landed (hl : LiveIdle s w) (hc : Commit s w v ms) (hp : AllPinned ms)
+    (hz : ∃ pre, ms = pre ++ [.write 0 (applyLog (oldBytes w s._0) ms) true]) :
     Landed s w v (applyLog (oldBytes w s._0) ms) := by
   obtain ⟨f, hf⟩ := hl.copies (tgt s._0) (tgt_lt_two _)
+  obtain ⟨pre, hpre⟩ := hz
   refine ⟨hc.idle, hc.fresh, f, { f with log := f.log ++ ms }, hf.file, ?_, rfl, rfl, rfl, rfl,
-    ?_, ?_⟩
+    ?_, ?_, .inr ⟨f.log ++ pre, ?_⟩⟩
   · rw [hc.disk, logMuts_eq_setFile hf.file]
   · rw [visible_logged, hf.bytes, oldBytes]
   · intro m hm
     rcases List.mem_append.mp hm with h | h
     · exact hf.pinned m h
     · exact hp m h
+  · show f.log ++ ms = _
+    rw [List.append_assoc, ← hpre]
 
 /--
 A sync of the target blob during a commit.
@@ -249,7 +255,7 @@ theorem Commit.sync (hl : LiveIdle s w) (hc : Commit s w v ms) (Q : Post (RRes U
       refine hok _ ⟨by rw [World.after_pending, hc.idle], hc.fresh.after _, f,
         { f with durable := ({ f with log := f.log ++ ms } : File).visible, log := [],
                  base := f.base + (f.log ++ ms).length },
-        hf, ?_, rfl, rfl, rfl, rfl, ?_, fun m hm => absurd hm List.not_mem_nil⟩
+        hf, ?_, rfl, rfl, rfl, rfl, ?_, fun m hm => absurd hm List.not_mem_nil, .inl rfl⟩
       · rw [World.after_disk, h2, hc.disk, logMuts_eq_setFile hf]
         simp [Disk.setFile]
       · show applyLog ({ f with log := f.log ++ ms } : File).visible [] = _

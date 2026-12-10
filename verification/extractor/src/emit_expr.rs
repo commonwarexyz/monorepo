@@ -156,15 +156,7 @@ impl<'c, 'a, 'tcx> Emit<'c, 'a, 'tcx> {
             return Ok("()".into());
         }
         if let ty::FnDef(def, gargs) = ty.kind() {
-            // A function item as a value is the Lean function itself. It takes its arguments
-            // one by one, like the closures that models such as Option.map expect.
-            let sig = tcx.fn_sig(*def).skip_binder().skip_binder();
-            crate::exact::item_value(self.cx, self.body.def_id, *def, gargs.skip_binder(), span)?;
-            let head = self.callee_head(*def, gargs.skip_binder(), false, false, span)?;
-            if sig.inputs().is_empty() {
-                return Ok(format!("(fun (_ : Unit) => {head})"));
-            }
-            return self.item_callables(*def, gargs.skip_binder(), &head, span);
+            return self.fn_item_value(*def, gargs.skip_binder(), span);
         }
         // A const generic parameter used as a value is the Lean parameter of that name.
         if let mir::Const::Ty(_, ct) = c {
@@ -226,6 +218,39 @@ impl<'c, 'a, 'tcx> Emit<'c, 'a, 'tcx> {
 }
 
 impl<'c, 'a, 'tcx> Emit<'c, 'a, 'tcx> {
+    /// A function item as a value: the Lean function itself. It takes its arguments one by one,
+    /// like the closures that models such as Option.map expect.
+    pub fn fn_item_value(
+        &mut self,
+        def: DefId,
+        gargs: GenericArgs<'tcx>,
+        span: Span,
+    ) -> Res<String> {
+        let sig = self.cx.tcx.fn_sig(def).skip_binder().skip_binder();
+        crate::exact::item_value(self.cx, self.body.def_id, def, gargs, span)?;
+        let head = self.callee_head(def, gargs, false, false, span)?;
+        if sig.inputs().is_empty() {
+            return Ok(format!("(fun (_ : Unit) => {head})"));
+        }
+        self.item_callables(def, gargs, &head, span)
+    }
+
+    /// A closure that captures nothing as a value: its body at the generic arguments of the
+    /// function around it, as the closure value of an aggregate without captures.
+    pub fn closure_value(
+        &mut self,
+        def: DefId,
+        parent: GenericArgs<'tcx>,
+        span: Span,
+    ) -> Res<String> {
+        let root = self.cx.tcx.typeck_root_def_id(def);
+        let name = self.item_ref(def, parent, span)?;
+        self.name_synthetic = Some(Vec::new());
+        let targs = self.named_args(root, parent, false, span);
+        self.name_synthetic = None;
+        Ok(format!("{name}{}", targs?))
+    }
+
     /// The value of the function item def at gargs, whose Lean head is head: each argument that
     /// is a callable type parameter of def in the form def takes it. A generated function takes
     /// a callable without state there unless the parameter is plain (discards.rs
@@ -378,6 +403,7 @@ impl<'c, 'a, 'tcx> Emit<'c, 'a, 'tcx> {
                 self.callee_reqs(def, args, span)?;
             }
             Class::External => {
+                crate::fnptr::foreign_use(self.cx, def, span)?;
                 let sig = if tcx.def_kind(def).is_fn_like() {
                     format!(
                         "fn {}: {}",
@@ -440,6 +466,7 @@ impl<'c, 'a, 'tcx> Emit<'c, 'a, 'tcx> {
                 self.pinned_bound(def, own, tr, self.depth_base + 1, span)?;
             }
         }
+        crate::cells::callee(self.cx, def, args, span)?;
         self.callee_sizes(def, args, span)
     }
 
@@ -530,6 +557,7 @@ impl<'c, 'a, 'tcx> Emit<'c, 'a, 'tcx> {
     /// other item asks for what its where clauses state.
     pub fn external_reqs(&mut self, def: DefId, args: GenericArgs<'tcx>, span: Span) -> Res<()> {
         let tcx = self.cx.tcx;
+        crate::cells::callee(self.cx, def, args, span)?;
         let Some(reqs) = self.cx.imported_reqs(def, span)? else {
             return self.add_predicates(def, args, span);
         };
@@ -800,6 +828,57 @@ impl<'c, 'a, 'tcx> Emit<'c, 'a, 'tcx> {
         Ok(format!("(do match \u{2190} {select} with{arms})"))
     }
 
+    /// The place that handle h gives back, in M. The Lends instance of the handle type gives
+    /// it, at a type the handle type fixes, so Lean checks that it is the type of the place. A
+    /// handle type that does not fix it (std's hash map entries do not name the map's hasher)
+    /// has a model function H.lends instead, generic in the rest, which gives it at the type of
+    /// dest, the place the read-back writes (Std/Lends.lean).
+    pub fn finish(
+        &mut self,
+        h: &Operand<'tcx>,
+        dest: Option<Place<'tcx>>,
+        ind: usize,
+        span: Span,
+    ) -> Res<(String, bool)> {
+        let tcx = self.cx.tcx;
+        let what = "helper: what a handle leaves in the place it borrows (DESIGN.md 4.4)";
+        let hty = crate::types::peel(self.body.operand_ty(tcx, h));
+        if matches!(hty.kind(), ty::Closure(..)) {
+            // A closure that keeps a mutable borrow is a Commonware.Std.FnSt, whose state is the
+            // borrowed place (fnstate.rs).
+            let lends = "Commonware.Std.Lends.lends";
+            self.cx.external(lends, what.into());
+            return Ok((format!("{lends} {}", self.operand(h, ind, span)?), true));
+        }
+        let ty::Adt(adt, _) = hty.kind() else {
+            return self.cx.err(
+                span,
+                format!("a value of type {hty} keeps a mutable borrow"),
+            );
+        };
+        let name = self.cx.lean_name(adt.did())?;
+        if self.cx.has_lends(&name) {
+            let lends = "Commonware.Std.Lends.lends";
+            self.cx.external(lends, what.into());
+            return Ok((format!("{lends} {}", self.operand(h, ind, span)?), true));
+        }
+        let lends = format!("{name}.lends");
+        if self.cx.written.contains_key(&lends) {
+            let Some(dest) = dest else {
+                return self.cx.err(span, format!("a value of type {hty} gives back the place it borrows where the type of that place is not known"));
+            };
+            let pty = if dest.projection.is_empty() {
+                self.local_ty(dest.local, span)?
+            } else {
+                self.cx.ty(self.body.place_ty(tcx, dest).ty, span)?
+            };
+            self.cx.external(&lends, what.into());
+            let h = self.operand(h, ind, span)?;
+            return Ok((format!("({lends} {h} : M ({pty}))"), true));
+        }
+        self.cx.err(span, format!("a value of type {hty} keeps a mutable borrow, and no hand model says what it leaves in the borrowed place (an instance of Commonware.Std.Lends for {name})"))
+    }
+
     /// The Lean expression of an rvalue. The flag is true when the expression is in M.
     pub fn rvalue(&mut self, rv: &Rv<'tcx>, ind: usize, span: Span) -> Res<(String, bool)> {
         let tcx = self.cx.tcx;
@@ -832,39 +911,7 @@ impl<'c, 'a, 'tcx> Emit<'c, 'a, 'tcx> {
                     false,
                 )
             }
-            Rv::Finish(h) => {
-                // The Lends instance of the handle type gives back the place it borrows. Its
-                // result type is fixed by the handle type, so Lean checks that it is the type
-                // of the place.
-                let hty = crate::types::peel(self.body.operand_ty(tcx, h));
-                if matches!(hty.kind(), ty::Closure(..)) {
-                    // A closure that keeps a mutable borrow is a Commonware.Std.FnSt, whose
-                    // state is the borrowed place (fnstate.rs).
-                    let lends = "Commonware.Std.Lends.lends";
-                    self.cx.external(
-                        lends,
-                        "helper: what a handle leaves in the place it borrows (DESIGN.md 4.4)"
-                            .into(),
-                    );
-                    return Ok((format!("{lends} {}", self.operand(h, ind, span)?), true));
-                }
-                let ty::Adt(adt, _) = hty.kind() else {
-                    return self.cx.err(
-                        span,
-                        format!("a value of type {hty} keeps a mutable borrow"),
-                    );
-                };
-                let name = self.cx.lean_name(adt.did())?;
-                if !self.cx.has_lends(&name) {
-                    return self.cx.err(span, format!("a value of type {hty} keeps a mutable borrow, and no hand model says what it leaves in the borrowed place (an instance of Commonware.Std.Lends for {name})"));
-                }
-                let lends = "Commonware.Std.Lends.lends";
-                self.cx.external(
-                    lends,
-                    "helper: what a handle leaves in the place it borrows (DESIGN.md 4.4)".into(),
-                );
-                (format!("{lends} {}", self.operand(h, ind, span)?), true)
-            }
+            Rv::Finish(h) => self.finish(h, None, ind, span)?,
             Rv::DropGlueIf(flag, v) => {
                 let v_op = v;
                 let model = self.drop_model(v)?;
@@ -994,6 +1041,20 @@ impl<'c, 'a, 'tcx> Emit<'c, 'a, 'tcx> {
                         (format!("(core.slice.raw_len {e})"), false)
                     }
                 }
+            }
+            // A function item, or a closure that captures nothing, made into a fn pointer is the
+            // code of that function (fnptr.rs): the function is no value here.
+            Rv::Mir(Rvalue::Cast(
+                CastKind::PointerCoercion(
+                    rustc_middle::ty::adjustment::PointerCoercion::ReifyFnPointer(_)
+                    | rustc_middle::ty::adjustment::PointerCoercion::ClosureFnPointer(_),
+                    _,
+                ),
+                op,
+                to,
+            )) => {
+                let from = self.body.operand_ty(tcx, op);
+                (crate::fnptr::reify(self, from, *to, span)?, false)
             }
             Rv::Mir(Rvalue::Cast(kind, op, to)) => {
                 let from = self.body.operand_ty(tcx, op);

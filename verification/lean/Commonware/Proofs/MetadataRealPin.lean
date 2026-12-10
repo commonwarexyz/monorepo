@@ -18,6 +18,11 @@ on the target blob (`TornAt`, Runtime/TornUnit.lean).
  the bytes of a failed write                the old copy, or at most one byte
 ```
 
+A resize that lands may also come with a landed write logged before the commit. The last write
+in the log of a copy at rest is a SYNC write of the whole old copy (`HoldsCopy.last`), which
+hides every earlier one, so that write is the old copy, and the resize then keeps its length:
+the blob holds the old copy.
+
 A collision of the commit verifies, so it has at least twelve bytes, and it is neither copy
 (`Collides`): it is torn in every world of the shape of the commit (`CommitW.tornAt_tgt`). The
 walks of `MetadataRealCommitWorlds.lean` carry that to every world `sync` and `start_sync` pass
@@ -143,8 +148,10 @@ private theorem covers_zero {off n s : Nat} (h : Covers off n [(0, s)]) (hs : 0 
 What a whole crash leaves of a commit on its target blob: when each mutation of the log after
 the old copy lands entirely or not at all, every landed write without the SYNC option that shares
 a byte with the blob covers it, and every landed resize of a blob that keeps a byte comes with
-a landed write without the SYNC option before it that covers the blob, the blob holds the old
-copy, the new copy, or at most one byte.
+a landed write without the SYNC option before it that covers the blob, or with the old copy
+covering the blob and ending at or before the length of the resize when a write of the log
+before the resize shares a byte with the blob, the blob holds the old copy, the new copy, or at
+most one byte.
 -/
 theorem commitForm_whole {old new : Bytes} (hn : new.size ≠ 0) {L : List Mutation}
     (hL : CommitForm old new L) (κ : Nat → Cut) (hw : ∀ j, (κ j).Whole)
@@ -153,8 +160,11 @@ theorem commitForm_whole {old new : Bytes} (hn : new.size ≠ 0) {L : List Mutat
       Covers off b.size [(0, (crashLog κ old L).size)])
     (hres : ∀ j len, L[j]? = some (.resize len) → κ j = Cut.all →
       (crashLog κ old L).size ≠ 0 →
-      ∃ j' off b, j' < j ∧ L[j']? = some (.write off b false) ∧ κ j' = Cut.all ∧
-        Covers off b.size [(0, (crashLog κ old L).size)]) :
+      (∃ j' off b, j' < j ∧ L[j']? = some (.write off b false) ∧ κ j' = Cut.all ∧
+        Covers off b.size [(0, (crashLog κ old L).size)]) ∨
+      Covers 0 old.size [(0, (crashLog κ old L).size)] ∧
+        ∀ j' off b sy, j' < j → L[j']? = some (.write off b sy) →
+          Overlaps off b.size [(0, (crashLog κ old L).size)] → old.size ≤ len) :
     crashLog κ old L = old ∨ crashLog κ old L = new ∨ (crashLog κ old L).size ≤ 1 := by
   rcases hL with rfl | rfl | ⟨rfl, hle⟩ | ⟨q, rfl, hq⟩ | ⟨m, t, rfl⟩
   · exact .inl rfl
@@ -197,12 +207,19 @@ theorem commitForm_whole {old new : Bytes} (hn : new.size ≠ 0) {L : List Mutat
       exact .inr (.inl (by rw [hR]; exact applyWrite_whole (by omega)))
     · have hR : crashLog κ old [.write 0 new false, .resize q] = applyResize old q := by
         simp [crashLog, h0, h1, Mutation.crash_all, Mutation.apply]
-      obtain ⟨j', off, b, hj', hj, hk, -⟩ :=
-        hres 1 q rfl h1 (by rw [hR, size_applyResize]; exact hq0)
-      have : j' = 0 := by omega
-      subst this
-      rw [h0] at hk
-      exact absurd hk cut_none_ne_all
+      rcases hres 1 q rfl h1 (by rw [hR, size_applyResize]; exact hq0) with
+        ⟨j', off, b, hj', hj, hk, -⟩ | ⟨hcv, hle⟩
+      · have : j' = 0 := by omega
+        subst this
+        rw [h0] at hk
+        exact absurd hk cut_none_ne_all
+      · -- the old copy covers the blob, and the write of the new copy shares a byte with it, so
+        -- the old copy ends at the cut: the cut is its length
+        rw [hR, size_applyResize] at hcv hle
+        have hq1 := hle 0 0 new false (by omega) rfl (overlaps_zero (by omega) hn)
+        have hqo : q = old.size := by have := (covers_zero hcv (by omega)).2; omega
+        subst hqo
+        exact .inl (by rw [hR]; exact applyResize_self old)
     · exact .inl (by simp [crashLog, h0, h1, crash_none_write, crash_none_resize])
   · -- the bytes of a failed write: one-byte writes, then maybe a resize that grows the blob
     have hL : failedWrite old 0 new m t = tornWrites 0 new m new.size ++
@@ -271,8 +288,19 @@ theorem commitForm_whole {old new : Bytes} (hn : new.size ≠ 0) {L : List Mutat
               simp only [crashLog, Nat.zero_add, hr, Mutation.crash_all, Mutation.apply,
                 size_applyResize]
               exact ht0
-            obtain ⟨j', off, b, hj', -, hk, -⟩ := hres P.length target hLr hr hRs
-            exact absurd hk (hnone j' hj')
+            rcases hres P.length target hLr hr hRs with
+              ⟨j', off, b, hj', -, hk, -⟩ | ⟨hcv, -⟩
+            · exact absurd hk (hnone j' hj')
+            · -- the old copy ends below the length the resize grows the blob to
+              have hsz : (crashLog κ old (P ++ [Mutation.resize target])).size = target := by
+                rw [crashLog_append, hR0e]
+                simp only [crashLog, Nat.zero_add, hr, Mutation.crash_all, Mutation.apply,
+                  size_applyResize]
+              rw [hsz] at hcv
+              have h1 := (covers_zero hcv (by omega)).2
+              have h2 := (crashLog_writes_size (fun _ => Cut.all) old P hPw (fun _ => .inl rfl)).1
+              rw [crashLog_all] at h2
+              omega
         · refine .inl ?_
           rw [crashLog_append, hR0e]
           simp only [crashLog, Nat.zero_add, hr, crash_none_resize]
@@ -360,7 +388,10 @@ theorem CommitW.whole_copy (hl : LiveIdle s w) (hc : CommitW s w v) {e : Disk}
       (copyBytes e s._0.partition (tgt s._0)).size ≤ 1 := by
   obtain ⟨order, choices, cuts, pick, bare, parts, hperm, hwhole, rfl, hcov, hres⟩ := he
   obtain ⟨L, hD, hL⟩ := hc.interrupt hl hperm choices
-  obtain ⟨f, hN, hpin, hvis, -⟩ := hl.named (tgt s._0) (tgt_lt_two _)
+  obtain ⟨f, hH⟩ := hl.copies (tgt s._0) (tgt_lt_two _)
+  have hN := hH.named
+  have hpin := hH.pinned
+  have hvis := hH.bytes
   have hND := hN.logMuts L
   rw [← hD] at hND
   have hNe := hND.crash cuts pick bare parts
@@ -461,89 +492,34 @@ theorem CommitW.whole_copy (hl : LiveIdle s w) (hc : CommitW s w v) {e : Disk}
       simp only [Disk.logAt, hND.file, Option.bind_some]
       exact List.getElem?_append_left hk
     rcases Nat.lt_or_ge k' f.log.length with hkp | hkp
-    · -- a cover in the prefix: a write of the commit in between shares a byte with the blob
-      exfalso
-      rcases hL with rfl | rfl | ⟨rfl, -⟩ | ⟨q, rfl, -⟩ | ⟨m, t, rfl⟩
-      · simp at hj
-      · cases j with
-        | zero => simp at hj
-        | succ j => simp at hj
-      · cases j with
-        | zero => simp at hj
-        | succ j => simp at hj
-      · cases j with
-        | zero => simp at hj
-        | succ j =>
-          exact hpos (f.log.length + 0) 0 (newBytes s._0) false (by omega) (by omega)
-            (by rw [hlog]; rfl) (overlaps_zero (by omega) hn)
-      · have hL5 : failedWrite (oldBytes w s._0) 0 (newBytes s._0) m t =
-            tornWrites 0 (newBytes s._0) m (newBytes s._0).size ++
-              (if (applyLog (oldBytes w s._0) (tornWrites 0 (newBytes s._0) m
-                (newBytes s._0).size)).size < min (writeEnd 0 (newBytes s._0).size) t
-              then [Mutation.resize (min (writeEnd 0 (newBytes s._0).size) t)] else []) := rfl
-        have hpc : ∀ x ∈ tornWrites 0 (newBytes s._0) m (newBytes s._0).size,
-            ∃ i, x = .write (0 + i) #[(newBytes s._0).getD i 0] false :=
-          fun x hx => let ⟨i, _, h⟩ := mem_tornWrites hx; ⟨i, h⟩
-        rw [hL5] at hj hR hlog hck hpos
-        generalize tornWrites 0 (newBytes s._0) m (newBytes s._0).size = P
-          at hj hR hpc hlog hck hpos
-        generalize min (writeEnd 0 (newBytes s._0).size) t = target at hj hR hlog hck hpos
-        have hPw : ∀ x ∈ P, ∃ off b sy, x = .write off b sy := fun x hx => by
-          obtain ⟨i, rfl⟩ := hpc x hx; exact ⟨_, _, _, rfl⟩
-        have hAll := (crashLog_writes_size (fun _ => Cut.all) (oldBytes w s._0) P hPw
-          (fun _ => .inl rfl)).2
-        rw [crashLog_all] at hAll
-        -- the resize is the tail resize at the end of the pieces, and it grows the blob
-        have hjp : P.length ≤ j := Nat.le_of_not_lt fun hlt => by
-          rw [List.getElem?_append_left hlt] at hj
-          obtain ⟨i, hi⟩ := hpc _ (List.mem_of_getElem? hj)
-          cases hi
-        rw [List.getElem?_append_right hjp] at hj
-        split at hj
-        · rename_i hgrow
-          have hj0 : j - P.length = 0 := by
-            rcases Nat.eq_zero_or_pos (j - P.length) with h | h
-            · exact h
-            · rw [List.getElem?_eq_none (by simp; omega)] at hj
-              exact nomatch hj
-          have hjeq : j = P.length := by omega
-          subst hjeq
-          simp only [Nat.sub_self, List.getElem?_cons_zero, Option.some.injEq,
-            Mutation.resize.injEq] at hj
-          subst hj
-          have hRsz : (crashLog κ (oldBytes w s._0) (P ++ [Mutation.resize target])).size =
-              target := by
-            rw [crashLog_append]
-            simp only [crashLog, Nat.zero_add, hk, Mutation.crash_all, Mutation.apply,
-              size_applyResize]
-          rw [if_pos hgrow] at hck hpos hR
-          rw [hRsz] at hck hpos hR
-          cases hPe : P with
-          | nil =>
-            subst hPe
-            rw [hlogp k' hkp] at hk'l
-            have hb := hpend k' off b sy hk'l rfl (by
-              intro hb0
-              have := covers_zero hck (by omega)
-              rw [hb0] at this
-              omega)
-            have hc := covers_zero hck (by omega)
-            simp only [applyLog, List.foldl_nil] at hgrow
-            omega
-          | cons x rest =>
-            subst hPe
-            obtain ⟨i, hi⟩ := hpc x (List.mem_cons_self ..)
-            subst hi
-            have h0 : (Mutation.write (0 + i) #[(newBytes s._0).getD i 0] false :: rest)[0]? =
-                some (.write (0 + i) #[(newBytes s._0).getD i 0] false) := rfl
-            have hsz1 : (#[(newBytes s._0).getD i 0] : Bytes).size = 1 := rfl
-            have hA := hAll 0 _ _ _ h0 rfl (by rw [hsz1]; decide)
-            rw [hsz1] at hA
-            exact hpos (f.log.length + 0) (0 + i) #[(newBytes s._0).getD i 0] false
-              (by omega) (by simp)
-              (by rw [hlog]; rfl)
-              (overlaps_zero (by omega) (by rw [hsz1]; decide))
-        · simp at hj
+    · -- a cover before the commit: the last write before it, the SYNC write of the old copy
+      right
+      rw [hlogp k' hkp] at hk'l
+      obtain ⟨hoff, hcvr⟩ := covers_zero hck (by omega)
+      have hin := hpend k' off b sy hk'l rfl (by omega)
+      rcases hH.last with hnil | ⟨pre, hpre⟩
+      · rw [hnil] at hkp
+        simp at hkp
+      have hlen : f.log.length = pre.length + 1 := by rw [hpre]; simp
+      have hlw : f.log[pre.length]? = some (.write 0 (oldBytes w s._0) true) := by
+        rw [hpre]; simp [oldBytes]
+      rcases Nat.lt_or_ge k' pre.length with hk'p | hk'p
+      · -- an earlier write: the last one lies in between, shares a byte and has the SYNC option
+        exfalso
+        have h := hpos pre.length 0 _ true hk'p (by omega) (by rw [hlogp _ (by omega)]; exact hlw)
+          (overlaps_zero (by omega) (by omega))
+        simp at h
+      · -- the last write: the old copy, which a write of the commit in between leaves whole only
+        -- when it ends at the cut
+        have hk'eq : k' = pre.length := by omega
+        subst hk'eq
+        rw [hlw] at hk'l
+        simp only [Option.some.injEq, Mutation.write.injEq] at hk'l
+        obtain ⟨rfl, rfl, -⟩ := hk'l
+        refine ⟨hck, fun j' off' b' sy' hj' hL' hov => ?_⟩
+        have h := (hpos (f.log.length + j') off' b' sy' (by omega) (by omega)
+          (by rw [hlog]; exact hL') hov).2.2
+        omega
     · -- a cover in the commit form: an earlier write without the SYNC option, landed
       have hj' : k' - f.log.length < j := by omega
       rw [show k' = f.log.length + (k' - f.log.length) by omega, hlog] at hk'l
@@ -578,7 +554,7 @@ theorem CommitW.whole_copy (hl : LiveIdle s w) (hc : CommitW s w v) {e : Disk}
           cases hi
           rfl
       subst hsy0
-      refine ⟨k' - f.log.length, off, b, hj', hk'l, ?_, hck⟩
+      refine .inl ⟨k' - f.log.length, off, b, hj', hk'l, ?_, hck⟩
       rw [hκj, show f.log.length + (k' - f.log.length) = k' by omega]
       exact hsy.resolve_left (by simp)
 
@@ -718,7 +694,7 @@ theorem Live.not_collision (hl : Live s w) {d : Disk} (hd : crashStates w d) :
 blob. -/
 theorem Landed.copyBytes_tgt (hl : LiveIdle s w) (hd : Landed s w v (newBytes s._0)) {d : Disk}
     (hc : crashStates v d) : copyBytes d s._0.partition (tgt s._0) = newBytes s._0 := by
-  obtain ⟨f, g, hf, hdisk, hn, hlk, ht, -, hvis, hp⟩ := hd.file
+  obtain ⟨f, g, hf, hdisk, hn, hlk, ht, -, hvis, hp, -⟩ := hd.file
   obtain ⟨f', hN, -, -, -⟩ := hl.named (tgt s._0) (tgt_lt_two _)
   cases hf.symm.trans hN.file
   have hN' : Named v.disk s._0.partition (tgt s._0) (tid s._0) g := by

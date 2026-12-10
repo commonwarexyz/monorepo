@@ -1,5 +1,6 @@
 import Commonware.Proofs.FixedJournalR3RecoverLoop
 import Commonware.Proofs.FixedJournalR3RepairAnchor
+import Commonware.Proofs.FixedJournalCopyPin
 import Commonware.Proofs.FixedJournalR3LiveAlways
 
 /-!
@@ -597,39 +598,6 @@ theorem calm_sealHandles (v : alloc.vec.Vec SyncH alloc.alloc.Global)
     Calm (core.mem.drop_glue v) := by
   rw [drop_sealHandles v h]
   exact calm_pure ()
-
-/-- Every world a run passes through from a world with a well formed disk has a well formed
-disk: an effect changes the disk only through `Disk.complete` (`Glue.stable_wellFormed`). -/
-theorem always_wf {α : Type} (m : M α) {w : World} (h : w.disk.WellFormed) :
-    M.Always m (fun v => v.disk.WellFormed) w :=
-  M.Within.always (A := fun _ => True)
-    ⟨fun e _ w _ w' hw hx => by
-        have h' := Glue.stable_wellFormed e w hw
-        rw [hx] at h'
-        exact h',
-      fun e _ w w' hw hx => by
-        have h' := Glue.stable_wellFormed e w hw
-        rw [hx] at h'
-        exact h'⟩
-    (M.within_true m) h
-
-/--
-A `wp` fact at every oracle tape whose return and crash clauses keep a crash invariant gives the
-invariant in every world the run passes through. A death at a visited world leaves crash states
-that a run with some tape reaches at a return or a crash (`M.crashSafe_of_wp`).
-
-Premises: the fact at every tape, with no panic and no divergence, and a well formed disk at the
-start. Outcome: every crash state of every visited world meets `I`.
--/
-theorem always_of_tapes {α : Type} {m : M α} {I : Disk → Prop} {w : World}
-    {R : (Nat → Nat) → World → Prop}
-    (hwp : ∀ τ, wp m { ok := fun _ w' => R τ w', crash := R τ } (w.withTape τ))
-    (hR : ∀ τ w', R τ w' → CrashSafe I w') (hwf : w.disk.WellFormed) :
-    M.Always m (CrashSafe I) w := fun v hvis =>
-  let ⟨_, hv⟩ := hvis
-  M.crashSafe_of_wp (Q := { ok := fun _ w' => CrashSafe I w', crash := CrashSafe I })
-    (fun τ => wp_mono (hwp τ) (fun _ w' h => hR τ w' h) id (fun w' h => hR τ w' h) id)
-    (fun _ _ h => h) (fun _ h => h) id id hv (always_wf m hwf v hvis)
 
 /-- The join of the sync handles as the loop's end runs it, with the worlds it passes through
 (`wp_join_then`). -/

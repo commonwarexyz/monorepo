@@ -303,8 +303,10 @@ after free, double free, an offset past the end, a read past the end, a read of 
 a reference used after its record is freed, a free with the wrong layout, an unaligned
 reference) are undefined behaviour by the std docs: the Rust side does not run them, and their
 expected outcome is the documented rule, `ub`. A program named `alias_*` breaks only an aliasing
-rule of the std docs, which the model does not have, so it runs as a defined program. Each
-undefined program has a defined pair that does the same thing within the rules:
+rule of the std docs, which the model does not have. It is undefined behaviour too, so the Rust
+side does not run it either: its expected outcome is the native result of its defined pair on
+the same arguments (`PAIRS` of `src/pure/raw.rs`), the value the program has under the rules the
+model has. Each undefined program has a defined pair that does the same thing within the rules:
 
 ```text
  undefined                defined pair         the difference
@@ -317,6 +319,7 @@ undefined program has a defined pair that does the same thing within the rules:
  ub_double_free           write_read           one free
  ub_wrong_layout          write_read           the free names the allocation's layout
  ub_slice_mut_unwritten   slice_mut            the mutable slice covers written bytes
+ alias_read_write         slice_read_write     the reads go through the mutable slice
 ```
 
 `raw/check.sh` extracts the file with `memory = ["raw"]`, joins the generated modules and
@@ -328,8 +331,12 @@ slice whose writes are lost.
 
 The expected `ub` is the std docs read by hand. So `raw/miri.py` gives every program an
 independent judge in a stage of its own: Miri runs the first three cases of each program
-(`raw/miri`, a crate of std alone, on the nightly of `raw/miri/rust-toolchain.toml`). Each case
-runs in four configurations, and its verdict stands beside the expected result and the Lean's:
+(`raw/miri`, a crate of std alone, on the nightly of `raw/miri/rust-toolchain.toml`). The cases
+at the bounds come first, then one case of each program, so each program that `raw/eval.rs`
+runs has a judged case, and the stage fails when one has none. A program the Rust side runs is
+then judged defined: a report of undefined behaviour in any judged configuration fails the
+stage. Each case runs in four configurations, and its verdict stands beside the expected result
+and the Lean's:
 
 ```text
  configuration     MIRIFLAGS                                   role
@@ -343,8 +350,8 @@ runs in four configurations, and its verdict stands beside the expected result a
  verdict                       when
  agree                         every judged configuration gives the expected value, or reports
                                undefined behaviour where ub is expected, and the Lean agrees
- outside the model: aliasing   the value is right without a borrow model, and a borrow model
-                               reports undefined behaviour
+ outside the model: aliasing   an alias_* program only: the value is right without a borrow
+                               model, and a borrow model reports undefined behaviour
  disagree                      anything else, a refusal, a timeout or a failed run included:
                                the stage fails
 ```
@@ -360,10 +367,11 @@ reference) that must each be a disagreement, and right ones that must not. Miri 
 not the language contract. Its borrow models (Stacked Borrows and Tree Borrows) check aliasing
 rules, and the model has none (`Core/RawMem.lean`). The program `alias_read_write` breaks
 the documented safety contract of `slice::from_raw_parts_mut`: it reads the memory through
-another pointer while the mutable slice lives. So in Rust it is undefined behaviour. The model
-gives it a value, and only a borrow model reports it. `raw/miri.py` gives the verdict outside
-the model: aliasing to such an `alias_*` program only. A report of a borrow model on any other
-program is a disagreement, and the stage fails. `COVERAGE.md` ends with its table.
+another pointer while the mutable slice lives. So in Rust it is undefined behaviour, and the
+Rust side never runs it. The model gives it a value, the value of its defined pair, and only a
+borrow model reports it. `raw/miri.py` gives the verdict outside the model: aliasing to such an
+`alias_*` program only. A report of a borrow model on any other program is a disagreement, and
+the stage fails. `COVERAGE.md` ends with its table.
 
 ```text
  commonware-differential raw <dir> <seed> <count>   raw/check.sh <dir>: extract, join, lean --run
@@ -483,9 +491,8 @@ The functions are `Metadata::init` (`metadata_init`), `Metadata::init` followed 
 (`metadata_api`: `get`, `get_mut` with a write through the reference, `remove`, `clear`,
 `keys`, `put_sync`, `sync`, `upsert` and `upsert_sync` with a closure that adds to the value
 it finds, `retain` with a predicate on the parity of key and value, `start_sync` and the await
-of its handle, `destroy`). No case judges the four clauses of `start_sync` and its handle
-yet: no case awaits the handle of a started sync, nor syncs after it (`CLAUSES.md`). The
-functions go on with `Checkpoint::open` of the
+of its handle, `destroy`). The clauses of `start_sync` and its handle are not judged yet
+(`CLAUSES.md` says why). The functions go on with `Checkpoint::open` of the
 journal (`checkpoint_open`), `Checkpoint::open` followed by the checkpoint's other operations
 (`checkpoint_api`: its three entries, `persist`, `stage_clear`, `finish_clear`, `sync`,
 `lower_watermark`, `start_watermark_sync` and the await of its handle, `destroy`), with `u64`
@@ -731,15 +738,20 @@ resize, which needs the choice that `Replay.lean` reads off the visible bytes af
 
 ## Interface clauses
 
-`CLAUSES.md` is written by `run.sh` from the checks of the async cases and of the buffer programs
-(`iob` of the pure cases, which drive the rows of `Buf.Spec`: per program that returned, each
-public function it calls). One row per clause of the interface specifications
-(`lean/Commonware/Proofs/Interface/*Spec.lean`, `BufClauses.lean`) and per public function the
-cases call that no clause states: the steps that call its public function on both sides and
-how many matching cases reached each outcome the clause states (Ok, Err, crash). An outcome no
-case reaches shows why (a step that issues no request cannot crash before a request), and
-`run.sh` fails when an outcome has neither a case nor a reason, or keeps a reason for an outcome
-a case reaches. The last column names a mutant of `mutants.py` that violates the clause: the
+`CLAUSES.md` is a report. `lean/Commonware/Differential/ClausesPage.lean` writes it from the rows
+of `Clauses.lean` and `clauses-tally.txt`: per case function, step and outcome, how many cases of
+the last run of `run.sh` reached it, from the checks of the async cases and of the buffer
+programs (`iob` of the pure cases, which drive the rows of `Buf.Spec`: per program that returned,
+each public function it calls). `run.sh` replaces the tally and writes the page once those
+checks pass, `lean/reports.sh` writes the page with the other reports, and the build fails while
+the page differs from what the rows and the tally give. So the rows of the page change with
+`Clauses.lean` at once, and its counts with each run. One row per clause of the interface
+specifications (`lean/Commonware/Proofs/Interface/*Spec.lean`, `BufClauses.lean`) and per public
+function the cases call that no clause states: the steps that call its public function on both
+sides and how many matching cases reached each outcome the clause states (Ok, Err, crash). An
+outcome no case reaches shows why (a step that issues no request cannot crash before a request).
+The page fails, and `run.sh` with it, keeping the old tally, when an outcome has neither a case
+nor a reason, or keeps a reason for an outcome a case reaches. The last column names a mutant of `mutants.py` that violates the clause: the
 mutation check catches it, `mutants.py --check` fails when the name matches no mutant, and
 `none: <why>` lists a clause the suite cannot falsify by a mutant.
 `Commonware/Differential/Clauses.lean` holds the rows, and `ClausesCheck.lean` fails the build when

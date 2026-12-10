@@ -26,20 +26,6 @@ specialization of `ConvertVec`). The model calls it: the two agree for every typ
 rule of `Copy` that its clone is a copy. Every allocation succeeds (TRUST.md, Allocation).
 -/
 
-namespace Commonware.Std.VecClone
-
-/-- The clones of `rest` after those already `made`, in order (`<[T]>::to_vec`). A panic of a
-clone drops the clones made so far, first to last, each its own stack entry (the vector's drop
-glue, after `DropGuard` set its length), and goes on. -/
-def cloneAll {T : Type} [core.clone.Clone T] [core.marker.Destruct T] :
-    List T → List T → M (List T)
-  | made, [] => pure made
-  | made, x :: rest => do
-    let y ← M.unwinding [M.dropParts (made.map core.mem.drop_glue)] (core.clone.Clone.clone x)
-    cloneAll (made ++ [y]) rest
-
-end Commonware.Std.VecClone
-
 /-- `Clone for Vec<T, A>`: `<[T]>::to_vec_in(&**self, alloc)`, a new vector of the clones of
 the elements in order. -/
 instance alloc.vec.instCloneVec {T A : Type} [core.clone.Clone T] [core.marker.Destruct T] :

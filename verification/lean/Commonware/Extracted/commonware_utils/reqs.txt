@@ -1,4 +1,5 @@
-# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b
+arglent	commonware_utils.thread_local.Cached.take	2
 cell	commonware_utils.cache.Admission
 cell	commonware_utils.cache.Cache	0	1
 cell	commonware_utils.cache.Entry	0	1
@@ -34,6 +35,10 @@ drop	commonware_utils.futures.try_join_all.Bounded	(t core/t.marker/t.Destruct (
 drop	commonware_utils.futures.try_join_all.Indexed	(t core/t.marker/t.Destruct (P 0 F))
 drop	commonware_utils.futures.try_join_all.Unordered	(t core/t.marker/t.Destruct (P 1 T))	(t core/t.marker/t.Destruct (P 0 F))
 drop	commonware_utils.sequence.vec_u64.VecU64
+drop	commonware_utils.thread_local.Cached	(t core/t.marker/t.Destruct (P 0 T))
+drop	commonware_utils.thread_local.TakeCleanup	(t core/t.marker/t.Destruct (P 0 T))
+dropkeep	commonware_utils.thread_local.Cached	0
+dropkeep	commonware_utils.thread_local.TakeCleanup	0
 fn	commonware_utils.NonZero_U16.Widen_U64.widen
 fn	commonware_utils.NonZero_U16.Widen_Usize.widen
 fn	commonware_utils.U32.Widen_Usize.widen
@@ -100,6 +105,15 @@ fn	commonware_utils.sequence.vec_u64.VecU64.EncodeSize.encode_size
 fn	commonware_utils.sequence.vec_u64.VecU64.From_U64.«from»
 fn	commonware_utils.sequence.vec_u64.VecU64.Read.read_cfg	(t commonware_codec/t.buf/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))	(t bytes/t.buf/t.buf_impl/t.Buf (P 0 impl%20Buf))
 fn	commonware_utils.sequence.vec_u64.VecU64.Write.write	(t bytes/t.buf/t.buf_mut/t.BufMut (P 0 impl%20BufMut))	(t bytes/t.buf/t.buf_mut/t.BufMut (P 0 impl%20BufMut))
+fn	commonware_utils.thread_local.Cached.Deref.deref
+fn	commonware_utils.thread_local.Cached.DerefMut.deref_mut
+fn	commonware_utils.thread_local.Cached.Drop.drop	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))
+fn	commonware_utils.thread_local.Cached.Drop.drop.closure_0	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))
+fn	commonware_utils.thread_local.Cached.take	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 1 E))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))
+fn	commonware_utils.thread_local.Cached.take.closure_0
+fn	commonware_utils.thread_local.TakeCleanup.Drop.drop	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))
+fn	commonware_utils.thread_local.TakeCleanup.Drop.drop.closure_0	(t core/t.marker/t.Destruct (P 0 T))	(t core/t.marker/t.Destruct (P 0 T))
+fn	commonware_utils.thread_local.TakeCleanup.disarm
 impl	commonware_utils/impl
 impl	commonware_utils/impl#1
 impl	commonware_utils/impl#18
@@ -117,6 +131,16 @@ impl	commonware_utils/t.sequence/t.vec_u64/impl#2
 impl	commonware_utils/t.sequence/t.vec_u64/impl#4
 impl	commonware_utils/t.sequence/t.vec_u64/impl#5
 impl	commonware_utils/t.sequence/t.vec_u64/impl#6
+impl	commonware_utils/t.thread_local/impl#1	(t core/t.marker/t.Destruct (P 0 T))
+impl	commonware_utils/t.thread_local/impl#3
+impl	commonware_utils/t.thread_local/impl#4
+impl	commonware_utils/t.thread_local/impl#5	(t core/t.marker/t.Destruct (P 0 T))
+keep	commonware_utils.thread_local.Cached.Drop.drop	0
+keep	commonware_utils.thread_local.Cached.Drop.drop.closure_0	0
+keep	commonware_utils.thread_local.Cached.take	0
+keep	commonware_utils.thread_local.Cached.take.closure_0	0
+keep	commonware_utils.thread_local.TakeCleanup.Drop.drop	0
+keep	commonware_utils.thread_local.TakeCleanup.Drop.drop.closure_0	0
 lend	commonware_utils.cache.Cache.prefill	1
 size	commonware_utils.cache.Cache.new	(A commonware_utils/t.cache/t.Entry (P 0 K) (P 1 V))	(A commonware_utils/t.cache/t.GhostSlot (P 0 K))
 size	commonware_utils.cache.GhostQueue.new	(A commonware_utils/t.cache/t.GhostSlot (P 0 K))

@@ -254,6 +254,16 @@ theorem extract_append_right {α : Type} (a v : Array α) {i j : Nat} (hi : a.si
     (a ++ v).extract i j = v.extract (i - a.size) (j - a.size) := by
   rw [Array.extract_append, Array.extract_empty_of_size_le_start hi, Array.empty_append]
 
+/-- The tip buffer of a live writer ends where its bytes end. -/
+theorem Live.tip_sum (h : Live s w nm A S) :
+    s.buffer.offset.toNat + un s.buffer.len = A.size := by
+  obtain ⟨g, hi, -, -, hA, -⟩ := h.inv
+  have hsz := PagedJournal.dataOf_size hi
+  rw [hA] at hsz
+  have hoff := hi.shape.tip_off
+  rw [hsz, hoff]
+  rfl
+
 /-- A range at or above `current_page` that ends at or below `A.size` meets the premises of the
 reads of the tip buffer (`PagedView.Laws.writer_read_into_buffered`,
 `PagedView.Laws.writer_try_read_sync_buffered`), and the tip holds the bytes of `A` there. -/

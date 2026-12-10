@@ -346,7 +346,8 @@ theorem commit_ok_clause
       (Inner.commit.closure_0 s._0 >>= fun r => pure (rewrap s r)).erase := by
     rw [commit_body, M.erase_onDrop]
   rw [hc]
-  exact okPost_of_wph (commit_clause a s w h).1 ((wph_congr_erase he _ _).mpr hwph)
+  exact okPost_of_wph (commit_clause (T := fun _ _ => False) a s w h).1
+    ((wph_congr_erase he _ _).mpr hwph)
 
 end commit
 

@@ -2214,6 +2214,12 @@ pub const NAMED: &[(&str, &str, &[&str], &str)] = &[
     ),
     (
         "core::ops::deref::Deref",
+        "ahash::hash_map::AHashMap<K, V, S>",
+        &["instDerefAHashMap"],
+        "helper: the hand model of impl Deref for ahash::hash_map::AHashMap<K, V, S> (Std/Sets.lean): the std HashMap it wraps",
+    ),
+    (
+        "core::ops::deref::Deref",
         "alloc::string::String",
         &["instDerefString"],
         "helper: the hand model of impl Deref for alloc::string::String",
@@ -2253,6 +2259,12 @@ pub const NAMED: &[(&str, &str, &[&str], &str)] = &[
         "lock_api::rwlock::RwLockWriteGuard<R, T>",
         &["instDerefRwLockWriteGuard"],
         "helper: the hand model of impl Deref for lock_api::rwlock::RwLockWriteGuard<R, T>",
+    ),
+    (
+        "core::ops::deref::DerefMut",
+        "ahash::hash_map::AHashMap<K, V, S>",
+        &["instDerefMutAHashMap"],
+        "helper: the hand model of impl DerefMut for ahash::hash_map::AHashMap<K, V, S> (Std/Sets.lean): the std HashMap it wraps, and the wrapper of a new one",
     ),
     (
         "core::ops::deref::DerefMut",

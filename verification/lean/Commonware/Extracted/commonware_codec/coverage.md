@@ -1,4 +1,4 @@
-<!-- Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162 -->
+<!-- Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b -->
 ## commonware_codec
 
 ### codec/src/buf.rs
@@ -110,14 +110,14 @@ extracted 1, opaque 0, erased 0, not selected 4, blocked 0
 
 ### codec/src/types/primitives.rs
 
-extracted 3, opaque 0, erased 0, not selected 19, blocked 4
+extracted 3, opaque 0, erased 0, not selected 18, blocked 5
 
 | line | function | status | detail |
 | --- | --- | --- | --- |
 | 38 | Write::write | not selected |  |
 | 46 | Read::read_cfg | not selected |  |
 | 53 | Read::read_vec | blocked | codec/src/types/primitives.rs:57:21: 57:52: no destructor has a name for i128, which Lean writes as I128 |
-| 63 | Read::read_array | not selected |  |
+| 63 | Read::read_array | blocked | codec/src/types/primitives.rs:65:20: 65:64: no destructor has a name for i128, which Lean writes as I128 |
 | 89 | Write::write | not selected |  |
 | 94 | Write::write_slice | not selected |  |
 | 99 | Write::write_slice_bufs | not selected |  |

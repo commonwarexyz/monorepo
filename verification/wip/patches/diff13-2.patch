@@ -1,0 +1,398 @@
+diff --git a/verification/differential/src/storefn/paged.rs b/verification/differential/src/storefn/paged.rs
+index d95b4816a470afa9bfce523ad562ed13da308fba..aac045b87ee6647cbd481ac3dfd6c11d478503ff 100644
+--- a/verification/differential/src/storefn/paged.rs
++++ b/verification/differential/src/storefn/paged.rs
+@@ -38,6 +38,9 @@
+ //!  step sealed_read <k> <offset> <len> Sealed::read_into, of a range in the handle's last page
+ //!  step sealed_try_read <k> <off> <n>  Sealed::try_read_sync_into, the same
+ //!  step sealed_read_at <k> <off> <n>   Sealed::read_at, the same
++//!  step read_up_to <off> <len> <cap>   Writer::read_up_to into IoBufMut::with_capacity(cap)
++//!  step sealed_read_up_to <k> <off> <len> <cap>
++//!                                      Sealed::read_up_to, the same
+ //!  crash                               the run ended before the request above returned
+ //! ```
+ 
+@@ -48,7 +51,7 @@ use super::{
+ use crate::{driver::payload, hex};
+ use commonware_cryptography::Crc32;
+ use commonware_runtime::{
+-    Blob as _, Handle, IoBufs, ReadOptions, Storage as _, WriteOptions,
++    Blob as _, Handle, IoBufMut, IoBufs, ReadOptions, Storage as _, WriteOptions,
+     buffer::paged::{CacheRef, Recovery, Sealed, Writer},
+     deterministic,
+ };
+@@ -364,6 +367,35 @@ const TRIM_SCRIPT: [u32; 7] = [25, TRIM, 16, 14, 3, 8, 16];
+ /// The step of [TRIM_SCRIPT], from 0, that truncates.
+ pub(super) const TRIM_STEP: usize = 1;
+ 
++/// The selectors of the reads of up to some bytes, which only scripts name: `Writer::read_up_to`
++/// and `Sealed::read_up_to` into a new buffer with room for the bytes they return, and into one
++/// with less room, which panics ([up_to_args]).
++const UP_TO: u32 = 35;
++const UP_TO_SMALL: u32 = 36;
++const SEALED_UP_TO: u32 = 37;
++const SEALED_UP_TO_SMALL: u32 = 38;
++
++/// The selectors of the read_up_to cases. The first reads the recovery, appends, reads it again,
++/// turns it into a writer, reads, appends, syncs, reads, and reads into too little room. The
++/// second takes a snapshot, reads it, appends next to it, reads a handle, seals, reads a handle,
++/// awaits the seal's sync, reads a handle, and reads one into too little room.
++pub(super) const UP_TO_SCRIPTS: [&[u32]; 2] = [
++    &[UP_TO, 3, UP_TO, 14, UP_TO, 3, 8, UP_TO, UP_TO_SMALL],
++    &[
++        14,
++        3,
++        27,
++        SEALED_UP_TO,
++        3,
++        SEALED_UP_TO,
++        28,
++        SEALED_UP_TO,
++        13,
++        SEALED_UP_TO,
++        SEALED_UP_TO_SMALL,
++    ],
++];
++
+ /// The blobs of the truncate cases, pages of 8 bytes each followed by a record of two checksum
+ /// slots. Recovery keeps both pages of each: it validates only the last page, which is full. The
+ /// scan stops below them, so the truncate to its length shrinks:
+@@ -425,10 +457,40 @@ fn read_at_line(r: Result<IoBufs, commonware_runtime::Error>) -> String {
+     }
+ }
+ 
+-/// A step on one of the sealed handles, chosen by `sel` (29 to 32): `Sealed::size`,
+-/// `Sealed::read_into`, `Sealed::try_read_sync_into` or `Sealed::read_at` of a range that starts
+-/// in the page that holds the handle's last byte, or at `base` in a page-filling case, and ends up
+-/// to one byte past it.
++/// The result line of a `read_up_to`: the count it returned and the bytes of the buffer, or the
++/// error.
++fn read_up_to_line(r: Result<(IoBufMut, usize), commonware_runtime::Error>) -> String {
++    match r {
++        Ok((buf, n)) => format!("result read_up_to ok {n} {}", hex(buf.as_ref())),
++        Err(e) => format!("result err {}", errors::runtime(&e)),
++    }
++}
++
++/// The offset, length and buffer capacity of a read of up to some bytes of a handle that holds
++/// `size` bytes, from `lo` on. The offset is up to one byte past the size and the length up to
++/// two bytes past the bytes available there. The buffer has room for the bytes the read returns,
++/// the fewer of the length and the bytes available, and up to two more. For `small` the read
++/// returns a byte where `lo` lies below the size, and the buffer has less room than it returns.
++fn up_to_args(rng: &mut TestRng, lo: u64, size: u64, small: bool) -> (u64, usize, usize) {
++    let small = small && lo < size;
++    let (top, least) = if small { (size - 1, 1) } else { (size + 1, 0) };
++    let off = rng.random_range(lo..=top);
++    let available = size.saturating_sub(off) as usize;
++    let len = rng.random_range(least..=available + 2);
++    let read = len.min(available);
++    let cap = if small {
++        rng.random_range(0..read)
++    } else {
++        rng.random_range(read..=read + 2)
++    };
++    (off, len, cap)
++}
++
++/// A step on one of the sealed handles, chosen by `sel` (29 to 32, [SEALED_UP_TO] or
++/// [SEALED_UP_TO_SMALL]): `Sealed::size`, `Sealed::read_into`, `Sealed::try_read_sync_into`,
++/// `Sealed::read_at` or `Sealed::read_up_to` of a range that starts in the page that holds the
++/// handle's last byte, or at `base` in a page-filling case, and ends up to one byte past it, or
++/// for `read_up_to` as [up_to_args] draws it.
+ async fn sealed_step(
+     rng: &mut TestRng,
+     log: &Log,
+@@ -441,6 +503,13 @@ async fn sealed_step(
+     let x = &sealed[k];
+     let size = x.size();
+     let lo = base.map_or(size - size % ps, |b| b.min(size));
++    if let SEALED_UP_TO | SEALED_UP_TO_SMALL = sel {
++        let (off, len, cap) = up_to_args(rng, lo, size, sel == SEALED_UP_TO_SMALL);
++        log.push(format!("step sealed_read_up_to {k} {off} {len} {cap}"));
++        let r = x.read_up_to(off, len, IoBufMut::with_capacity(cap)).await;
++        log.push(read_up_to_line(r));
++        return;
++    }
+     let off = rng.random_range(lo..=size);
+     let len = rng.random_range(0..=(size - off) + 1) as usize;
+     match sel {
+@@ -509,7 +578,11 @@ async fn steps(rng: &mut TestRng, log: &Log, case: &PagedCase, mut w: Option<W<R
+                 log.push("step await".into());
+                 log.push(awaited(handle.take().expect("handle").await));
+             } else {
+-                sealed_step(rng, log, &sealed, ps, base, 29 + sel % 4).await;
++                let sel = match sel {
++                    SEALED_UP_TO | SEALED_UP_TO_SMALL => sel,
++                    _ => 29 + sel % 4,
++                };
++                sealed_step(rng, log, &sealed, ps, base, sel).await;
+             }
+             continue;
+         };
+@@ -684,10 +757,17 @@ async fn steps(rng: &mut TestRng, log: &Log, case: &PagedCase, mut w: Option<W<R
+                 }
+                 None
+             }
+-            29..33 if !sealed.is_empty() => {
++            29..33 | SEALED_UP_TO | SEALED_UP_TO_SMALL if !sealed.is_empty() => {
+                 sealed_step(rng, log, &sealed, ps, base, sel).await;
+                 Some(cur)
+             }
++            UP_TO | UP_TO_SMALL => {
++                let (off, len, cap) = up_to_args(rng, lo(size), size, sel == UP_TO_SMALL);
++                log.push(format!("step read_up_to {off} {len} {cap}"));
++                let r = both!(&cur, x => x.read_up_to(off, len, IoBufMut::with_capacity(cap)).await);
++                log.push(read_up_to_line(r));
++                Some(cur)
++            }
+             33 => {
+                 let off = rng.random_range(lo(size)..=size);
+                 let len = rng.random_range(0..=(size - off) + 1) as usize;
+diff --git a/verification/differential/src/storefn/mod.rs b/verification/differential/src/storefn/mod.rs
+index 603b8da6df7293e98cb4ae6d8ce36ed61c43860c..b1931f7b560600617f3d35bc7de8ef7e92cd0b79 100644
+--- a/verification/differential/src/storefn/mod.rs
++++ b/verification/differential/src/storefn/mod.rs
+@@ -1853,6 +1853,41 @@ pub fn write_async_cases(dir: &Path, seed: u64, count: usize) {
+         };
+         out.push_str(&run_case(first + i, 0, &case));
+     }
++    // Reads of up to some bytes (`Paged.Spec.readUpTo_spec` and its siblings), last with fixed
++    // run seeds: each script of [paged::UP_TO_SCRIPTS] with seeds 1 to 4, on a tip
++    // ([paged::scripted_case]) and through the page cache ([paged::fill_case], a write buffer of
++    // two pages). The last read of each script has too little room and panics.
++    let first = out.matches("\nend\n").count();
++    let mut n = 0;
++    for script in paged::UP_TO_SCRIPTS {
++        for seed in 1..=4 {
++            for fill in [false, true] {
++                let p = if fill {
++                    paged::fill_case(seed, script, 16)
++                } else {
++                    paged::scripted_case(seed, script)
++                };
++                let case = Case {
++                    func: Func::Paged,
++                    copies: [None, None],
++                    rounds: Vec::new(),
++                    ops: Vec::new(),
++                    cp_ops: Vec::new(),
++                    label: String::new(),
++                    root: false,
++                    paged: Some(p),
++                    journal: None,
++                    crashes: Vec::new(),
++                    fail: None,
++                    disk0: None,
++                    arm: None,
++                };
++                let text = run_case(first + n, 0, &case);
++                out.push_str(&if fill { tagged(text, "fill") } else { text });
++                n += 1;
++            }
++        }
++    }
+     std::panic::set_hook(hook);
+     fs::write(dir.join("async.txt"), out).expect("write async cases");
+ }
+diff --git a/verification/lean/Commonware/Differential/Async.lean b/verification/lean/Commonware/Differential/Async.lean
+index 7063a231cdece9ddabd95280648dedb3cddfa499..cfed6a797856697f3e20f56c8938c5da1bbf68af 100644
+--- a/verification/lean/Commonware/Differential/Async.lean
++++ b/verification/lean/Commonware/Differential/Async.lean
+@@ -484,6 +484,25 @@ def readAtToks : core.result.Result (Array U8) commonware_runtime.Error → List
+   | .Ok b => ["result", "read_at", "ok", hexOf b]
+   | .Err e => "result" :: "err" :: Pure.runtimeErr e
+ 
++/-- A read into a new buffer of capacity `cap` (`IoBufMut::with_capacity`), then the count it
++returned and the bytes of the buffer as the Rust side renders them: `AsRef<[u8]>` of the buffer,
++which is dropped after. -/
++def upToBytes (cap : Usize)
++    (m : commonware_runtime.iobuf.buf.IoBufMut → M (core.result.Result
++      (commonware_runtime.iobuf.buf.IoBufMut × Usize) commonware_runtime.Error)) :
++    M (core.result.Result (Usize × Array U8) commonware_runtime.Error) := do
++  match ← m (← commonware_runtime.iobuf.buf.IoBufMut.with_capacity cap) with
++  | .Ok (b, n) =>
++    let bytes ← commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref b
++    core.mem.drop_glue b
++    pure (.Ok (n, bytes))
++  | .Err e => pure (.Err e)
++
++/-- The result line of a `read_up_to`: the count and the bytes of the buffer, or the error. -/
++def upToToks : core.result.Result (Usize × Array U8) commonware_runtime.Error → List String
++  | .Ok (n, b) => ["result", "read_up_to", "ok", toString n, hexOf b]
++  | .Err e => "result" :: "err" :: Pure.runtimeErr e
++
+ open commonware_runtime.utils.buffer.paged.writer in
+ /-- Run one step line of a case. -/
+ def step (r : Run) : List String → Except String Stepped
+@@ -705,6 +724,13 @@ def step (r : Run) : List String → Except String Stepped
+       | .recovery x => do (← Writer.read_at x off len).await
+       | .writer x => do (← Writer.read_at x off len).await
+     pure <| runStep r (bufsBytes m) fun res w => .next { r with w } [readAtToks res]
++  | ["read_up_to", off, len, cap] => withWr r fun x => do
++    let off := (← Pure.nat off).toUInt64
++    let (len, cap) := (← Pure.usize len, ← Pure.usize cap)
++    let m := upToBytes cap fun b => match x with
++      | .recovery x => do (← Writer.read_up_to x off len b).await
++      | .writer x => do (← Writer.read_up_to x off len b).await
++    pure <| runStep r m fun res w => .next { r with w } [upToToks res]
+   | ["try_snapshot"] => withWr r fun
+     | .writer x => pure <| runStep r (Writer_Append.try_snapshot x) fun
+         | some s, w =>
+@@ -741,6 +767,12 @@ def step (r : Run) : List String → Except String Stepped
+     let len ← Pure.usize len
+     let m := do (← commonware_runtime.utils.buffer.paged.sealed.Sealed.read_at s off len).await
+     pure <| runStep r (bufsBytes m) fun res w => .next { r with w } [readAtToks res]
++  | ["sealed_read_up_to", k, off, len, cap] => withSealed r k fun s => do
++    let off := (← Pure.nat off).toUInt64
++    let (len, cap) := (← Pure.usize len, ← Pure.usize cap)
++    let m := upToBytes cap fun b => do
++      (← commonware_runtime.utils.buffer.paged.sealed.Sealed.read_up_to s off len b).await
++    pure <| runStep r m fun res w => .next { r with w } [upToToks res]
+   | ["jinit", ipb, ps, wb, rb] => do
+     let ipb := (← Pure.nat ipb).toUInt64
+     let ps := (← Pure.nat ps).toUInt16
+diff --git a/verification/lean/Commonware/Differential/Clauses.lean b/verification/lean/Commonware/Differential/Clauses.lean
+index f996dcb4bc39f303188a03f17b90c1f67b24ff5e..82b711032e92827f57c2c241888aad953f9e6f78 100644
+--- a/verification/lean/Commonware/Differential/Clauses.lean
++++ b/verification/lean/Commonware/Differential/Clauses.lean
+@@ -206,13 +206,9 @@ def table : List Row := [
+   { pagedRow "readAt_spec" ["ok", "crash"] ["read_at"] with
+     why := noRequest, mutant := "read_at.closure_0: Writer::read_at reads one byte later" },
+   { pagedRow "readUpTo_spec" ["ok", "err", "crash"] ["read_up_to"] with
+-    note := "not judged: no differential case calls Writer::read_up_to yet"
+-    mutant := "none: no case calls it; a read that fails when fewer than len bytes are " ++
+-      "available is refused in Lean (PagedMutants, readUpToExact_no_spec)" },
++    why := noRequest, mutant := "read_up_to.closure_0: Writer::read_up_to reads one byte later" },
+   { pagedRow "readUpToSmall_spec" ["panic"] ["read_up_to"] with
+-    note := "not judged: no differential case calls Writer::read_up_to yet"
+-    mutant := "none: no case calls it; a read that makes room for the bytes is refused in " ++
+-      "Lean (PagedMutants, readUpToRoomy_no_spec)" },
++    mutant := "read_up_to.closure_0: View::read_up_to reads only what the buffer has room for" },
+   { pagedRow "sync_spec" ["ok", "err", "crash"] ["sync"] with
+     mutant := "sync.closure_0: sync leaves the partial page unwritten" },
+   { pagedRow "startSync_spec" ["ok", "err", "crash"] ["start_sync"] with
+@@ -303,13 +299,9 @@ def table : List Row := [
+   { pagedRow "sealedReadAtPast_spec" ["err"] ["sealed_read_at"] with
+     mutant := "checked_end: checked_end accepts a range past the view" },
+   { pagedRow "sealedReadUpTo_spec" ["ok", "err", "crash"] ["sealed_read_up_to"] with
+-    note := "not judged: no differential case calls Sealed::read_up_to yet"
+-    mutant := "none: no case calls it; a read that fails when fewer than len bytes are " ++
+-      "available is refused in Lean (PagedMutants, sealedReadUpToExact_no_spec)" },
++    why := noRequest, mutant := "read_up_to.closure_0: Sealed::read_up_to reads one byte later" },
+   { pagedRow "sealedReadUpToSmall_spec" ["panic"] ["sealed_read_up_to"] with
+-    note := "not judged: no differential case calls Sealed::read_up_to yet"
+-    mutant := "none: no case calls it; a read that makes room for the bytes is refused in " ++
+-      "Lean (PagedMutants, sealedReadUpToRoomy_no_spec)" },
++    mutant := "read_up_to.closure_0: View::read_up_to reads only what the buffer has room for" },
+   { pagedRow "sealedReplay_spec" ["ok", "err", "crash"] ["sealed_replay"] with
+     note := "not judged: no differential case calls Sealed::replay yet"
+     mutant := "none: no mutant yet; wrong replays are refused in Lean (PagedMutants)" },
+@@ -413,13 +405,14 @@ def count (tally : List ((String × String × String) × Nat)) (r : Row) (o : St
+   tally.foldl (fun n ((fn, tok, out), k) =>
+     if out = o && r.steps.any (fun (f, t) => f = fn && (t = "*" || t = tok)) then n + k else n) 0
+ 
+-/-- The rows `rows` as lines of text: per row the steps that drive it, the count per outcome,
+-and the mutant. An outcome the row states that no matching case reached shows its reason, or
+-"none". -/
++/-- The rows `rows` as lines of text: per row the steps that drive it, the count per outcome
++(ok, err, crash, and panic for a row that states it), and the mutant. An outcome the row states
++that no matching case reached shows its reason, or "none". -/
+ def render (tally : List ((String × String × String) × Nat)) (rows : List Row) : List String :=
+   rows.map fun r =>
+     let steps := ", ".intercalate (r.steps.map fun (f, t) => s!"{f} {t}")
+-    let cells := ", ".intercalate (["ok", "err", "crash"].map fun o =>
++    let shown := ["ok", "err", "crash"] ++ (if r.outcomes.contains "panic" then ["panic"] else [])
++    let cells := ", ".intercalate (shown.map fun o =>
+       if r.outcomes.contains o then
+         match count tally r o, r.why.lookup o with
+         | 0, some y => s!"{o}: {y}"
+@@ -464,8 +457,9 @@ def pageHead : List String := [
+   "function no clause states: the steps that call its public function on both sides, the",
+   "matching cases per outcome, and a mutant of mutants.py that violates the clause. An",
+   "outcome the clause states that no matching case reached shows why. -: an outcome the",
+-  "clause does not state. healthy: the steps of a run with no injected failure and no crash",
+-  "before them, where the checker fails an error the clause excludes.",
++  "clause does not state. A clause that states a panic shows its count too. healthy: the steps",
++  "of a run with no injected failure and no crash before them, where the checker fails an",
++  "error the clause excludes.",
+   "",
+   "| specification | clause | case function and step | matching cases per outcome | mutant |",
+   "| --- | --- | --- | --- | --- |"]
+diff --git a/verification/lean/Commonware/Differential/ClausesPage.lean b/verification/lean/Commonware/Differential/ClausesPage.lean
+index c182fa44ea9f1f4517325f064ab3381d83ed8dd0..e7e3a98bcf87720fd9092ce1cb62fd099900962b 100644
+--- a/verification/lean/Commonware/Differential/ClausesPage.lean
++++ b/verification/lean/Commonware/Differential/ClausesPage.lean
+@@ -85,9 +85,6 @@ def unjudgedKinds : List Kind := [
+   { phrase := "of `read_range` and `read_tail` of the paged writer"
+     holds := fun r => r.spec == "Paged.Spec" && (toks r).all fun t =>
+       ["read_range", "read_tail", "healthy read_range", "healthy read_tail"].contains t },
+-  { phrase := "of `read_up_to` of the paged writer and its sealed handle"
+-    holds := fun r => r.spec == "Paged.Spec" &&
+-      (toks r).all fun t => t == "read_up_to" || t == "sealed_read_up_to" },
+   { phrase := "of `Sealed::replay` and `Replay`"
+     holds := fun r => r.spec == "Paged.Spec" && (toks r).all fun t =>
+       t == "sealed_replay" || t.startsWith "replay_" },
+diff --git a/verification/README.md b/verification/README.md
+index 3a7e3f007143706b531c4ba8630b2383755f2ba4..f56b345fbdc153f68bfba36726e495e70a03b472 100644
+--- a/verification/README.md
++++ b/verification/README.md
+@@ -1151,11 +1151,10 @@ The last complete mutation check judged 291 mutants over nine harnesses and caug
+ definition, so a mutant cannot edit an occurrence the cases may not reach.
+ 
+ Not every clause of the interface is judged. differential/CLAUSES.md lists, per clause, the
+-cases that drive it and the mutant that violates it. Twenty-six stated clauses have no case that
++cases that drive it and the mutant that violates it. Twenty-two stated clauses have no case that
+ judges them and no mutant: the five of `Metadata::start_sync` and the await of its handle, the
+-seven of `read_range` and `read_tail` of the paged writer, the four of `read_up_to` of the paged
+-writer and its sealed handle, the eight of `Sealed::replay` and `Replay`, and the two that pin
+-the torn exception of the journal (`torn_pin`, `open_torn_pin`).
++seven of `read_range` and `read_tail` of the paged writer, the eight of `Sealed::replay` and
++`Replay`, and the two that pin the torn exception of the journal (`torn_pin`, `open_torn_pin`).
+ The build checks this sentence against the rows (Differential/ClausesPage.lean). The clause of
+ `Journal::read` is not run, since that function is not generated.
+ 
+diff --git a/verification/differential/mutants.py b/verification/differential/mutants.py
+index 6a91a77f7a162317f23a0fde06e1ad6220bcedb9..f3301705b0577fef4a7e06de78d2a7c7597d1995 100644
+--- a/verification/differential/mutants.py
++++ b/verification/differential/mutants.py
+@@ -401,6 +401,14 @@ MUTANTS = [
+      [], "checked_end refuses a read of no byte"),
+     ("async", RT, PAGED + "writer.Writer.read_at.closure_0", "let t11 : U64 := offset_4_",
+      "let t11 : U64 := offset_4_ + 1", [], "Writer::read_at reads one byte later"),
++    ("async", RT, PAGED + "writer.Writer.read_up_to.closure_0", "let t12 : U64 := offset_4_",
++     "let t12 : U64 := offset_4_ + 1", [], "Writer::read_up_to reads one byte later"),
++    ("async", RT, PAGED + "sealed.Sealed.read_up_to.closure_0", "let t12 : U64 := offset_4_",
++     "let t12 : U64 := offset_4_ + 1", [], "Sealed::read_up_to reads one byte later"),
++    ("async", RT, PAGED + "view.View.read_up_to.closure_0",
++     "let available : Usize := (U64.toUsize t18)",
++     "let available : Usize := (if bufs_7_.cap < U64.toUsize t18 then bufs_7_.cap else "
++     "U64.toUsize t18)", [], "View::read_up_to reads only what the buffer has room for"),
+     # Clauses that no row above violates (the mutant column of Differential/Clauses.lean).
+     ("async", ST, META + "normalize.closure_0",
+      f"let t15 : {RES} ← commonware_runtime.Blob.resize (Self := (commonware_runtime.Storage.Blob E)) t16 (0 : U64)",
+diff --git a/verification/differential/README.md b/verification/differential/README.md
+index ca0db7eb1719afabdce27fcf4c37aa03124c6eb7..17d247c1aab3f91160eb8854f5e3ecb313bd918d 100644
+--- a/verification/differential/README.md
++++ b/verification/differential/README.md
+@@ -583,6 +583,10 @@ and recovers it, then takes steps drawn from the writer's state:
+  step sealed_read <k> <off> <len>    Sealed::read_into, from the page of the handle's last byte
+  step sealed_try_read <k> <off> <n>  Sealed::try_read_sync_into, the same
+  step sealed_read_at <k> <off> <n>   Sealed::read_at, the same
++ step read_up_to <off> <len> <cap>   Writer::read_up_to into IoBufMut::with_capacity(cap):
++                                     result read_up_to ok <count> <bytes>
++ step sealed_read_up_to <k> <off> <len> <cap>
++                                     Sealed::read_up_to, the same
+ ```
+ 
+ Once the writer is sealed, the steps read the handles. The writer and the handles are dropped at
+@@ -591,6 +595,10 @@ handles next to the writer, appends next to them, a seal of a synced tip, a seal
+ bytes no sync wrote, and a wait for a sync started over bytes no sync wrote. Four more crash or
+ fail at the write of the tip by the seal and by the start_sync. No case fails or crashes the
+ sync that start_sync starts: `record.rs` counts the requests the code awaits as it issues them.
++Sixteen more, last with fixed run seeds, read up to some bytes (`paged::UP_TO_SCRIPTS`):
++Writer::read_up_to of the recovery and of the writer, and Sealed::read_up_to of handles before
++and after a seal, on a tip and through the page cache. Each ends with a read into a buffer with
++less room than the bytes it returns, which panics.
+ 
+ The truncate cases (`paged::trim_case`) open one of two blobs with pages of 8 bytes whose scan
+ stops below the size of the recovery (`paged::trim_blobs`, the first is `exC2` of

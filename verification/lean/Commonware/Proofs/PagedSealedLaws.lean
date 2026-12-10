@@ -266,9 +266,10 @@ theorem read_into_rule {w : World} {hs : List Handle} (s : Sealed B)
   refine view_bind s hb h _ Q ?_
   simpa only [bind_pure, PagedSealed.pair_eta] using hv
 
-/-- `Sealed::read_up_to` guarantees what `View::read_up_to` on `viewOf w s` guarantees in `w`.
+/-- `Sealed::read_up_to` guarantees what `View::read_up_to` on `viewOf w s` guarantees in `w`,
+for every drop of the buffer argument.
 Premises: as for `view_spec`. -/
-theorem read_up_to_rule {Impl1 : Type}
+theorem read_up_to_rule {Impl1 : Type} [core.marker.Destruct Impl1]
     [core.convert.Into Impl1 commonware_runtime.iobuf.buf.IoBufMut] {w : World}
     {hs : List Handle} (s : Sealed B)
     (offset : U64) (len : Usize) (bufs : Impl1) (hb : Bufs w (partialHandles s ++ hs))

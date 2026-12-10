@@ -394,6 +394,11 @@ MUTANTS = [
      "let t8 : U64 := offset + 1", [], "Sealed::try_read_sync_into reads one byte later"),
     ("async", RT, PAGED + "sealed.Sealed.read_at.closure_0", "let t11 : U64 := offset_4_",
      "let t11 : U64 := offset_4_ + 1", [], "Sealed::read_at reads one byte later"),
+    ("async", RT, PAGED + "view.View.checked_end", "let t18 : Bool := (t19 != (0 : Usize))",
+     "let t18 : Bool := false", [], "checked_end accepts a range past the view"),
+    ("async", RT, PAGED + "view.View.checked_end", "    else\n      bb16 «end»",
+     "    else\n      bb20 (core.result.Result.Err commonware_runtime.Error.BlobInsufficientLength)",
+     [], "checked_end refuses a read of no byte"),
     ("async", RT, PAGED + "writer.Writer.read_at.closure_0", "let t11 : U64 := offset_4_",
      "let t11 : U64 := offset_4_ + 1", [], "Writer::read_at reads one byte later"),
     # Clauses that no row above violates (the mutant column of Differential/Clauses.lean).
@@ -482,6 +487,28 @@ MUTANTS = [
     ("async", RT, PAGED + "writer.Writer.start_sync.closure_0",
      "self_3_ true false (lent := lent_t8)", "self_3_ false false (lent := lent_t8)", [],
      "start_sync leaves the partial page unwritten"),
+    ("async", RT, PAGED + "writer.Writer.start_sync.closure_0",
+     "let t52 : (commonware_runtime.utils.handle.Handle Unit) := handle",
+     "let t52 : (commonware_runtime.utils.handle.Handle Unit) := "
+     "commonware_runtime.utils.handle.Handle.spent", [],
+     "start_sync returns a spent handle"),
+    ("async", RT, PAGED + "writer.Writer_Append.seal.closure_0",
+     "let t79 : (commonware_runtime.utils.handle.Handle Unit) := handle",
+     "let t79 : (commonware_runtime.utils.handle.Handle Unit) := "
+     "commonware_runtime.utils.handle.Handle.spent", [],
+     "seal returns a spent handle"),
+    ("async", RT, PAGED + "writer.Writer.start_sync.closure_0",
+     "let t52 : (commonware_runtime.utils.handle.Handle Unit) := handle",
+     "let t52 : (commonware_runtime.utils.handle.Handle Unit) := "
+     "⟨commonware_runtime.utils.handle.Handle.readyFut "
+     "(core.result.Result.Err commonware_runtime.Error.Closed)⟩", [],
+     "start_sync returns a handle that fails"),
+    ("async", RT, PAGED + "writer.Writer_Append.seal.closure_0",
+     "let t79 : (commonware_runtime.utils.handle.Handle Unit) := handle",
+     "let t79 : (commonware_runtime.utils.handle.Handle Unit) := "
+     "⟨commonware_runtime.utils.handle.Handle.readyFut "
+     "(core.result.Result.Err commonware_runtime.Error.Closed)⟩", [],
+     "seal returns a handle that fails"),
     ("async", ST, FIXED + "fixed.Inner.size", "let ret : U64 := self.bounds.«end»",
      "let ret : U64 := self.bounds.«end» + 1", [], "size reports one more item"),
     ("async", ST, JOURNAL + "sync.closure_0", "{ self_3_ with _0 := t4 }", "self_3_", [],
@@ -716,8 +743,9 @@ MUTANTS = [
      "    core.marker.Destruct (alloc.collections.btree.map.Iter K V) :=\n"
      "  ⟨fun it => Commonware.Std.dropAll it.rest⟩", [],
      "the iter of an &BTreeMap drops the entries it borrows"),
-    ("std", WRITEBACK, "cloneAll", "    let y ← core.clone.Clone.clone x\n", "    let y := x\n", [],
-     "to_vec does not clone the elements"),
+    ("std", WRITEBACK, "cloneAll",
+     "    let y ← M.unwinding [M.dropParts (made.map core.mem.drop_glue)] (core.clone.Clone.clone x)\n",
+     "    let y := x\n", [], "to_vec does not clone the elements"),
     ("std", ADAPTERS, "filterCheck",
      "    Commonware.Std.ItemDrop.drop_item (I := I) a\n    pure false", "    pure false", [],
      "filter does not drop a rejected item it owns"),

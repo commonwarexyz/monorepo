@@ -33,9 +33,11 @@ the instance, not the statements. The instance at the generated functions is
    commit    Ok: synced := size. In every world the call passes through, every crash state
              keeps the view, or holds a torn image of a write of this commit whose checksum
              verifies (Torn)
-   torn      a torn image passes the check of a reopen: the left or right blob of the
-             checkpoint in {p}-metadata ends in the CRC-32C of the bytes before it, or a page
-             of a blob in {p} or {p}-blobs holds a CRC slot that verifies (torn_crc, CrcOf)
+   torn      a torn image in a crash at world v holds a unit that a reopen checks, torn at v:
+             a copy of the checkpoint in {p}-metadata that ends in the CRC-32C of the bytes
+             before it, or a CRC slot of a page of a blob of {p} or {p}-blobs that verifies,
+             the blob of a section from that of start to that of size, with bytes no whole
+             crash of v leaves (torn_pin, TornPinV)
 
  Appends ops Live and the clause of append
    append x  Ok: returns the position size, then items size = x and size + 1. Every crash
@@ -68,7 +70,7 @@ the instance, not the statements. The instance at the generated functions is
              to the items of the view at the end of the prefix: start .. synced at least and
              nothing at or above size. In every world the next call passes through, every
              crash state reopens so (size + 1 with the item, for an append), or holds a torn
-             image of a write of that call whose bytes pass the check of a reopen
+             image of a write of that call with a unit torn in the world of the crash
              (Spec.prefix_then_open, TornOf)
 ```
 
@@ -233,8 +235,9 @@ theorem scriptOk_append (Ok : View A C → Call A → Prop) (a : View A C) (q r 
 /--
 The public functions of a fixed journal with handle type `S`, item type `A`, context `X` and
 configuration `C`. `init`, `append`, `sync` and `commit` return the future that the caller awaits.
-`partition` and `pageSize` read the two public parts of a configuration that say where its
-bytes lie on disk: the prefix of its partitions and the page size of its page cache.
+`partition`, `pageSize` and `itemsPerBlob` read the three public parts of a configuration that
+say where its bytes lie on disk: the prefix of its partitions, the page size of its page cache
+and the items each blob holds.
 -/
 structure Ops (S A X C : Type) where
   init : X → C → M (Future (core.result.Result S JError))
@@ -248,6 +251,9 @@ structure Ops (S A X C : Type) where
   /-- `CacheRef::page_size` of the field `page_cache` of a configuration: the logical page size
   of the pages of its blobs. -/
   pageSize : C → M (core.num.nonzero.NonZero U16)
+  /-- The field `items_per_blob` of a configuration: "The maximum number of journal items to
+  store in each blob". The blob of section `b` holds the positions from `b` times it on. -/
+  itemsPerBlob : C → core.num.nonzero.NonZero U64
 
 /-! ## What passes the check of a reopen
 
@@ -317,20 +323,19 @@ together with the bytes it covers. Such a unit is torn at a world `v` when no cr
 applies each pending write and resize entirely or not at all leaves its bytes (`TornAt`,
 `Runtime/TornUnit.lean`). An exception of a crash statement must hold such a unit that verifies,
 torn at the world of the crash: a copy of the checkpoint, or a page of a blob named by a section
-key (`TornPin`).
+key. For a sync or a commit that key is the key of a section of the view, from the section of
+its pruning boundary to that of its size (`TornPinV`, `View.keys`): no other blob holds an
+item of the view. For an open it is any section key (`TornPin`): the open reads every blob of
+its partitions (blobs.rs).
 
 ```text
  page i of a blob, ps logical bytes          slot j (len, crc) verifies:
  | 0 .. len | .. ps | len1 crc1 | len2 crc2 |   the unit is [0, len) and the six bytes of slot j
 ```
 
-The pin also excuses three kinds of crash state that need no coincidence (`JournalTornScope.lean`,
-which also shows a crash state it refuses):
+The pin also excuses crash states of four kinds that need no coincidence, the last for an open
+only (`JournalTornScope.lean`, which also shows crash states it refuses):
 
-- a resize that landed without the last write before it that shares a byte with the unit,
-  where an older write that landed covers the unit exactly: the blob then shows that older
-  write whole (`TornAt`). Least member: a SYNC write of a 12-byte copy over 20 bytes, an unsynced
-  write of the next copy dropped, a resize to 12 landed.
 - one write that landed over part of a unit: the in-place rewrite of the version byte and the
   CRC of a copy, which leaves a copy that verifies (`TornAt`).
 - a torn copy of the checkpoint that a reopen does not take, whatever the copy it takes holds.
@@ -338,6 +343,14 @@ which also shows a crash state it refuses):
   and does not decode fails it, and the pin does not model the decoder to tell the two apart.
   Least member: the stale copy rewritten in place as above, the other copy whole with a higher
   version.
+- a resize that landed with no write logged before it (`TornAt`). The model logs a failed
+  resize as a resize to the length it reached, so this log is also that of a reset stopped part
+  way, which the pin of the open needs torn. Least member: copy 1 and one more byte, a resize to
+  12 landed, nothing else logged.
+- for an open, a page of a blob named by any section key: the open reads every blob of its
+  partitions, so the scope is the name. Least member: one whole write over part of a page of
+  the blob of section 99, its slot verifies. The pin of a sync or a commit of a view whose items
+  lie in section 0 refuses that page (`JournalTornScope.state6_refused`).
 -/
 
 /-- The unit a reopen checks for slot `j` of physical page `i` of blob `n` in partition
@@ -350,47 +363,81 @@ def slotUnit (ps : Nat) (part : String) (n : Bytes) (i j : Nat) (d : Disk) : Che
           ((i + 1) * (ps + 12))) j),
       (i * (ps + 12) + ps + 6 * j, i * (ps + 12) + ps + 6 * j + 6)] }
 
+/-- The section keys of the blobs that view `a` holds items in, with `ipb` items per blob: those
+of the sections from that of its pruning boundary to that of its size, where the next append
+goes. A section key is the eight big-endian bytes of its section (blobs.rs). -/
+def View.keys (a : View A C) (ipb : Nat) (n : Bytes) : Prop :=
+  a.start / ipb ≤ Std.beValue n ∧ Std.beValue n ≤ a.size / ipb
+
 /-- Some physical page of a blob in partition `part` of disk `d` whose name is a section key
-(eight bytes, the names recovery reads: blobs.rs) holds a slot that verifies, and that slot with
-the bytes it covers is torn at world `v`. -/
-def PageTorn (ps : Nat) (part : String) (v : World) (d : Disk) : Prop :=
-  ∃ (n : Bytes) (i j : Nat), n.size = 8 ∧ j < 2 ∧
+(eight bytes, the names recovery reads: blobs.rs) that `K` takes holds a slot that verifies, and
+that slot with the bytes it covers is torn at world `v`. -/
+def PageTorn (ps : Nat) (part : String) (K : Bytes → Prop) (v : World) (d : Disk) : Prop :=
+  ∃ (n : Bytes) (i j : Nat), n.size = 8 ∧ K n ∧ j < 2 ∧
     (i + 1) * (ps + 12) ≤ (Metadata.blobBytes d part n).size ∧
     SlotCrc ((Metadata.blobBytes d part n).extract (i * (ps + 12)) ((i + 1) * (ps + 12))) j ∧
     TornAt v (slotUnit ps part n i j d) d
 
 /-- `CrcPasses` through a torn unit: the left or right blob of the checkpoint ends in the
 CRC-32C of the bytes before it and is torn at world `v`, or a page of a section blob of the items
-holds a slot that verifies and is torn at `v`. -/
-def TornPasses (p : String) (ps : Nat) (v : World) (d : Disk) : Prop :=
+whose key `K` takes holds a slot that verifies and is torn at `v`. -/
+def TornPasses (p : String) (ps : Nat) (K : Bytes → Prop) (v : World) (d : Disk) : Prop :=
   (∃ n ∈ Metadata.blobNames, Metadata.CrcEnds (Metadata.blobBytes d (p ++ "-metadata") n) ∧
     TornAt v ⟨⟨p ++ "-metadata", n⟩, none⟩ d) ∨
-    PageTorn ps p v d ∨ PageTorn ps (p ++ "-blobs") v d
+    PageTorn ps p K v d ∨ PageTorn ps (p ++ "-blobs") K v d
 
-/-- `CrcOf` through a unit torn at world `v`: the exception of a crash at `v`. -/
+/-- `CrcOf` through a unit torn at world `v`, a page of any section blob: the exception of an
+open in a crash at `v`. -/
 def TornPin (ops : Ops S A X C) (cfg : C) (v : World) (d : Disk) : Prop :=
   ∃ ps : core.num.nonzero.NonZero U16, ops.pageSize cfg = pure ps ∧
-    TornPasses (ops.partition cfg) ps.val.toNat v d
+    TornPasses (ops.partition cfg) ps.val.toNat (fun _ => True) v d
 
-theorem TornPasses.crcPasses {p : String} {ps : Nat} {v : World} {d : Disk}
-    (h : TornPasses p ps v d) : CrcPasses p ps d := by
-  rcases h with ⟨n, hn, hc, -⟩ | ⟨n, i, j, -, hj, hs, hc, -⟩ | ⟨n, i, j, -, hj, hs, hc, -⟩
+/-- `CrcOf` through a unit torn at world `v`, a page of the blob of a section of view `a`
+(`View.keys`): the exception of a sync or a commit from `a` in a crash at `v`. -/
+def TornPinV (ops : Ops S A X C) (a : View A C) (v : World) (d : Disk) : Prop :=
+  ∃ ps : core.num.nonzero.NonZero U16, ops.pageSize a.cfg = pure ps ∧
+    TornPasses (ops.partition a.cfg) ps.val.toNat
+      (a.keys (ops.itemsPerBlob a.cfg).val.toNat) v d
+
+/-- A scope that takes more keys takes every page that a smaller one takes. -/
+theorem PageTorn.mono {ps : Nat} {part : String} {K K' : Bytes → Prop} {v : World} {d : Disk}
+    (hK : ∀ n, K n → K' n) (h : PageTorn ps part K v d) : PageTorn ps part K' v d :=
+  let ⟨n, i, j, h8, hn, h⟩ := h
+  ⟨n, i, j, h8, hK n hn, h⟩
+
+/-- A scope that takes more keys takes every unit that a smaller one takes. -/
+theorem TornPasses.mono {p : String} {ps : Nat} {K K' : Bytes → Prop} {v : World} {d : Disk}
+    (hK : ∀ n, K n → K' n) (h : TornPasses p ps K v d) : TornPasses p ps K' v d :=
+  h.imp id fun h => h.imp (PageTorn.mono hK) (PageTorn.mono hK)
+
+/-- The pin of a view is the pin of its configuration with fewer section keys. -/
+theorem TornPinV.tornPin {ops : Ops S A X C} {a : View A C} {v : World} {d : Disk}
+    (h : TornPinV ops a v d) : TornPin ops a.cfg v d :=
+  let ⟨ps, hps, ht⟩ := h
+  ⟨ps, hps, ht.mono fun _ _ => trivial⟩
+
+theorem TornPasses.crcPasses {p : String} {ps : Nat} {K : Bytes → Prop} {v : World} {d : Disk}
+    (h : TornPasses p ps K v d) : CrcPasses p ps d := by
+  rcases h with ⟨n, hn, hc, -⟩ | ⟨n, i, j, -, -, hj, hs, hc, -⟩ |
+    ⟨n, i, j, -, -, hj, hs, hc, -⟩
   · exact .inl ⟨n, hn, hc⟩
   · exact .inr (.inl ⟨n, i, j, hj, hs, hc⟩)
   · exact .inr (.inr ⟨n, i, j, hj, hs, hc⟩)
 
-theorem TornPasses.crashStates {p : String} {ps : Nat} {v : World} {d : Disk}
-    (h : TornPasses p ps v d) : crashStates v d := by
-  rcases h with ⟨_, _, _, ht⟩ | ⟨_, _, _, _, _, _, _, ht⟩ | ⟨_, _, _, _, _, _, _, ht⟩
+theorem TornPasses.crashStates {p : String} {ps : Nat} {K : Bytes → Prop} {v : World} {d : Disk}
+    (h : TornPasses p ps K v d) : crashStates v d := by
+  rcases h with ⟨_, _, _, ht⟩ | ⟨_, _, _, _, _, _, _, _, ht⟩ |
+    ⟨_, _, _, _, _, _, _, _, ht⟩
   · exact ht.1
   · exact ht.1
   · exact ht.1
 
 /-- A world with no request in flight and only SYNC writes logged tears no unit
 (`not_tornAt_settled`). -/
-theorem TornPasses.not_settled {p : String} {ps : Nat} {v : World} {d : Disk}
-    (hp : inflight v = []) (hs : v.disk.Settled) : ¬ TornPasses p ps v d := by
-  rintro (⟨_, _, _, ht⟩ | ⟨_, _, _, _, _, _, _, ht⟩ | ⟨_, _, _, _, _, _, _, ht⟩) <;>
+theorem TornPasses.not_settled {p : String} {ps : Nat} {K : Bytes → Prop} {v : World}
+    {d : Disk} (hp : inflight v = []) (hs : v.disk.Settled) : ¬ TornPasses p ps K v d := by
+  rintro (⟨_, _, _, ht⟩ | ⟨_, _, _, _, _, _, _, _, ht⟩ |
+    ⟨_, _, _, _, _, _, _, _, ht⟩) <;>
     exact not_tornAt_settled hp hs _ _ ht
 
 theorem TornPin.not_settled {ops : Ops S A X C} {cfg : C} {v : World} {d : Disk}
@@ -561,18 +608,20 @@ returns an error meets it. `Spec` adds the clauses of a healthy machine.
 - `Torn s w v d`: in a crash at world `v` of a `sync` or `commit` that handle `s` starts in
   `w`, disk `d` holds a torn image of a write of the call whose checksum verifies: neither
   what the disk held nor what the call writes, but a mix of both that the CRC-32C check accepts
-  by coincidence. `torn_crc` bounds it by the bytes alone: disks that pass that check
-  (`CrcOf`). A disk whose checkpoint copy a commit wrote whole passes it too, so under `Live`,
-  `Appends` and `Fresh` an instance may take every such disk. `Spec.torn_pin` pins it at the
-  world `v` by the storage model (`TornPin`). SCOPE: a torn image is reached only through a
-  checksum coincidence, out of scope by the owner's rule. Its least member: a crash inside the
-  commit of the 29-byte checkpoint copy that `sync` makes (the watermark alone), with part of
-  the new bytes landed, where the last four bytes of the copy happen to be the CRC-32C of the
-  bytes before them: a reopen takes the torn copy. A `Keeps` that bounds the items from above
-  also needs the torn rewrite of the page the items end in, which `sync` and `commit` make:
-  part of the new CRC slot landed, so that the slot holds a length longer than the bytes
-  written and the CRC-32C of that many leading bytes of the page. The pin admits three more
-  kinds of crash state, which need no coincidence (section "What a crash can tear").
+  by coincidence. `torn_pin` pins it at the world `v` by the storage model: a unit that a
+  reopen checks (a copy of the checkpoint, a CRC slot of a page of a section blob) verifies in
+  `d` with bytes that no crash of `v` leaves when each pending write and resize lands entirely
+  or not at all (`TornPin`). So no instance takes a disk whose units are whole, nor every
+  disk that passes the check (`JournalMutants`, section exceptions). SCOPE: a torn image is
+  reached only through a checksum coincidence, out of scope by the owner's rule. Its least
+  member: a crash inside the commit of the 29-byte checkpoint copy that `sync` makes (the
+  watermark alone), with part of the new bytes landed, where the last four bytes of the copy
+  happen to be the CRC-32C of the bytes before them: a reopen takes the torn copy. A `Keeps`
+  that bounds the items from above also needs the torn rewrite of the page the items end in,
+  which `sync` and `commit` make: part of the new CRC slot landed, so that the slot holds a
+  length longer than the bytes written and the CRC-32C of that many leading bytes of the page.
+  The pin admits three more kinds of crash state, which need no coincidence (section "What a
+  crash can tear and the check still pass").
 -/
 structure Live (ops : Ops S A X C) where
   Rep : View A C → S → World → Prop
@@ -580,10 +629,10 @@ structure Live (ops : Ops S A X C) where
   Torn : S → World → World → Disk → Prop
   /-- A handle's world is tame and every crash state of it keeps the items of the view. -/
   rep_safe : ∀ a s w, Rep a s w → SafeAt (KeptBy Keeps a) w
-  /-- A torn image passes the check of a reopen: the left or right blob of the checkpoint ends
-  in the CRC-32C of the bytes before it, or a page of a blob of the items holds a slot that
-  verifies. -/
-  torn_crc : ∀ a s w v d, Rep a s w → Torn s w v d → CrcOf ops a.cfg d
+  /-- A torn image of a sync or commit in a crash at world `v` is torn at `v`: a unit that a
+  reopen checks, a copy of the checkpoint or a page of the blob of a section of the view,
+  verifies in it with bytes that no whole crash of `v` leaves. -/
+  torn_pin : ∀ a s w v d, Rep a s w → Torn s w v d → TornPinV ops a v d
   /-- `Journal::size`: "The next value appended to the journal will be at this position." -/
   size_spec : ∀ a s w, Rep a s w → ∃ x : U64, ops.size s = pure x ∧ x.toNat = a.size
   /-- `Journal::pruning_boundary`: "Return the location before which all items have been
@@ -623,7 +672,7 @@ def Live.vacuous (ops : Ops S A X C) : Live ops where
   Keeps _ _ _ _ _ _ := True
   Torn _ _ _ _ := False
   rep_safe _ _ _ h := h.elim
-  torn_crc _ _ _ _ _ h := h.elim
+  torn_pin _ _ _ _ _ h := h.elim
   size_spec _ _ _ h := h.elim
   pruning_spec _ _ _ h := h.elim
   sync_spec _ _ _ h := h.elim
@@ -695,10 +744,11 @@ and the clause of `init` on a disk that a crash left, which pins what a kept dis
   part of the new bytes landed and the last four bytes of the copy the CRC-32C of the bytes
   before them (`FixedJournalClearSplice.lean`, `init_clears`, is an example of such a copy).
 
-`torn_pin` pins `Torn` the same way, at the world of the crash inside the sync or the commit.
-So no instance takes a disk whose units are whole, nor every disk that passes the check
-(`JournalMutants`, section exceptions), nor a torn page of a blob that is no section
-(`JournalTornScope`). Its least member: a crash inside the
+`Live.torn_pin` pins `Torn` the same way, at the world of the crash inside the sync or the
+commit. So no instance takes a disk whose units are whole, nor every disk that passes the
+check (`JournalMutants`, section exceptions), nor a torn page of a blob that is no section, nor
+one of a section that the view does not reach (`JournalTornScope`). Its least member: a crash
+inside the
 SYNC write of the 29-byte watermark copy that `sync` makes, with part of the new bytes landed
 and the last four bytes of the copy the CRC-32C of the 25 before them. For a page: a crash
 inside the rewrite of the page the items end in, with part of the new slot landed so that it
@@ -708,9 +758,6 @@ page as they lie. The pin admits three more kinds of crash state, which need no 
 -/
 structure Spec (ops : Ops S A X C) extends Fresh ops where
   OpenTorn : C → World → World → Disk → Prop
-  /-- A torn image of a sync or commit in a crash at world `v` is torn at `v`: a unit that a
-  reopen checks verifies in it with bytes that no whole crash of `v` leaves. -/
-  torn_pin : ∀ a s w v d, Rep a s w → Torn s w v d → TornPin ops a.cfg v d
   /-- A torn image of the open in a crash at world `u` is torn at `u`, as `torn_pin`. -/
   open_torn_pin : ∀ cfg w u d, OpenTorn cfg w u d → TornPin ops cfg u d
   /-- Every disk has a new run with the configuration of a handle: the caller can always build
@@ -732,17 +779,24 @@ namespace Live
 variable {ops : Ops S A X C}
 
 /-- The exception of a sync or a commit from a point of view `b` in a crash at world `v`: a
-torn image of a write of a sync or commit of some handle that stands for `b`, whose bytes pass
-the check of a reopen (`CrcOf`, `torn_crc`). -/
+torn image of a write of a sync or commit of some handle that stands for `b`, with a unit that
+a reopen checks torn at `v` (`TornPinV`, `torn_pin`). -/
 def TornOf (sp : Live ops) (b : View A C) (v : World) (d : Disk) : Prop :=
-  (∃ s w, sp.Rep b s w ∧ sp.Torn s w v d) ∧ CrcOf ops b.cfg d
+  (∃ s w, sp.Rep b s w ∧ sp.Torn s w v d) ∧ TornPinV ops b v d
 
 /-- A handle has no torn image on the storage with no blob: no bytes there pass the check of a
-reopen (`torn_crc`). -/
+reopen (`torn_pin`, `TornPin.crcOf`). -/
 theorem torn_empty (sp : Live ops) {a : View A C} {s : S} {w v : World} (h : sp.Rep a s w) :
     ¬ sp.Torn s w v .empty := fun ht => by
-  obtain ⟨ps, -, hc⟩ := sp.torn_crc a s w v _ h ht
+  obtain ⟨ps, -, hc⟩ := (sp.torn_pin a s w v _ h ht).tornPin.crcOf
   exact crcPasses_empty _ _ hc
+
+/-- In a crash at a world with no request in flight and only SYNC writes logged, no crash state
+is an exception of a sync or commit: there every crash state keeps the items of the view
+(`torn_pin`, `TornPin.not_settled`). -/
+theorem torn_settled (sp : Live ops) {a : View A C} {s : S} {w v : World} {d : Disk}
+    (h : sp.Rep a s w) (hp : inflight v = []) (hs : v.disk.Settled) : ¬ sp.Torn s w v d :=
+  fun ht => TornPin.not_settled hp hs (sp.torn_pin a s w v d h ht).tornPin
 
 /-! ## Scripts of public calls -/
 
@@ -792,7 +846,7 @@ theorem scriptCrash_of_call (sp : Live ops) {a : View A C} {s : S} {w : World}
   refine ⟨a, View.mem_trace_self a p, hw.1, fun d hd => ?_⟩
   rcases hw.2 d hd with h1 | h1
   · exact .inl h1
-  · exact .inr ⟨⟨s, w, h, h1⟩, sp.torn_crc a s w w' d h h1⟩
+  · exact .inr ⟨⟨s, w, h, h1⟩, sp.torn_pin a s w w' d h h1⟩
 
 /-- What a script run from view `a` can leave. Ok: a handle of the view at the end of the
 script. Err and crash: a crash state of a point of the script. Never a panic, never
@@ -965,13 +1019,6 @@ theorem open_torn_crc (sp : Spec ops) (cfg : C) (w u : World) (d : Disk)
   (sp.open_torn_pin cfg w u d h).crcOf
 
 /-- In a crash at a world with no request in flight and only SYNC writes logged, no crash state
-is an exception of a sync or commit: there every crash state keeps the items of the view
-(`torn_pin`, `TornPin.not_settled`). -/
-theorem torn_settled (sp : Spec ops) {a : View A C} {s : S} {w v : World} {d : Disk}
-    (h : sp.Rep a s w) (hp : inflight v = []) (hs : v.disk.Settled) : ¬ sp.Torn s w v d :=
-  fun ht => TornPin.not_settled hp hs (sp.torn_pin a s w v d h ht)
-
-/-- In a crash at a world with no request in flight and only SYNC writes logged, no crash state
 is an exception of an open (`open_torn_pin`, `TornPin.not_settled`). -/
 theorem openTorn_settled (sp : Spec ops) {cfg : C} {w u : World} {d : Disk}
     (hp : inflight u = []) (hs : u.disk.Settled) : ¬ sp.OpenTorn cfg w u d :=
@@ -997,18 +1044,12 @@ theorem reopensTo_of_rep (sp : Spec ops) (ctx : X) {b : View A C} {s : S} {w : W
     (h : sp.Rep b s w) : CrashSafe (sp.ReopensTo ctx b.cfg b) w :=
   fun d hd => sp.reopensTo_of_keeps ctx hd ((sp.rep_safe _ _ _ h).2 d hd)
 
-/-- The exception of a sync or commit from view `b` in a crash at world `v`, pinned: a handle
-that stands for `b` in some world `w` has `d` as a torn image of its sync or commit, and `d`
-holds a unit that verifies and is torn at `v` (`torn_pin`). -/
-def PinnedOf (sp : Spec ops) (b : View A C) (v : World) (d : Disk) : Prop :=
-  ∃ s w, sp.Rep b s w ∧ sp.Torn s w v d ∧ TornPin ops b.cfg v d
-
 /-- A crash at world `w'`, then the open of a new run with configuration `cfg`: for every crash
 state `d` some view `b` of `bs` explains it. Either `d` holds a torn image of a write of a
-sync or commit from `b`, torn at `w'` (`PinnedOf`), or `d` reopens to `b` (`ReopensTo`). -/
+sync or commit from `b`, torn at `w'` (`TornOf`), or `d` reopens to `b` (`ReopensTo`). -/
 def CrashThenOpen (sp : Spec ops) (ctx : X) (cfg : C) (bs : List (View A C)) (w' : World) :
     Prop :=
-  ∀ d, crashStates w' d → ∃ b ∈ bs, sp.PinnedOf b w' d ∨ sp.ReopensTo ctx cfg b d
+  ∀ d, crashStates w' d → ∃ b ∈ bs, sp.TornOf b w' d ∨ sp.ReopensTo ctx cfg b d
 
 /-- A crash state of a point of a script reopens to the view of that point, or holds a torn
 image of a write of a sync or commit from it. -/
@@ -1023,8 +1064,7 @@ theorem crashThenOpen_of_scriptCrash (sp : Spec ops) (ctx : X) {a : View A C}
     have : sp.Keeps b.cfg b.items b.start b.synced b.size d := hk
     rw [View.cfg_of_mem_trace hb] at this
     exact this
-  · obtain ⟨⟨s, w, hr, ht⟩, -⟩ := ht
-    exact .inl ⟨s, w, hr, ht, sp.torn_pin b s w w' d hr ht⟩
+  · exact .inl ht
 
 /--
 The end-to-end statement over public calls: run a script of `append`, `sync`, `commit`,
@@ -1036,7 +1076,7 @@ Premises: `Rep a s w`, and the scope of the script (`SpecOk`).
 - panic, divergence: never.
 - In every world the run passes through, for every crash state `d` some view `b` of the
   script's trace explains `d`: `d` holds a torn image of a write of a sync or commit from `b`
-  with a unit torn in that world (`PinnedOf`, `TornPin`), or `Journal::init` in every new run
+  with a unit torn in that world (`TornOf`, `TornPinV`), or `Journal::init` in every new run
   on `d` returns, if Ok, a journal whose size = synced lies in `b.synced .. b.size`, whose
   start is at most `b.start` and whose items from `b.start` are those of `b`, and if it fails
   or dies, every crash state still keeps those items or shows an exception of the open. It
@@ -1067,7 +1107,7 @@ Premises: `Rep a s w`, the scope of the script `q ++ [c]` (`SpecOk`), and the ru
 - In every world the call `c` from `s1` passes through, every crash state reopens to `b` or to
   `b.step c` (for an append of `x`: at most `b.size + 1` items, with `x` at `b.size`), or holds
   a torn image of a write of a sync or commit from `b`, torn in the world of the crash
-  (`PinnedOf`, `torn_pin`): a unit a reopen checks (a blob of the checkpoint, or a CRC slot of
+  (`TornOf`, `torn_pin`): a unit a reopen checks (a blob of the checkpoint, or a CRC slot of
   a page with the bytes it covers) verifies with bytes that no crash of that world leaves when
   each pending write and resize lands entirely or not at all. That is the only exception: a
   checksum coincidence on a torn unit, out of scope by the owner's rule. An exception of the
@@ -1561,8 +1601,8 @@ The values of the items survive a crash: run a script of `append`, `sync`, `comm
 Premises: `Rep a s w`, and the scope of the script (`SpecOk`).
 - In every world the run passes through, for every crash state `d` some view `b` of the
   script's trace explains `d`: `d` holds a torn image of a write of a sync or commit from `b`
-  whose checksum verifies (`TornOf`), or every handle that `Journal::init` returns in a new run
-  on `d` reads back, on a healthy run, the item of `b` at every position of
+  with a unit torn in that world (`TornOf`), or every handle that `Journal::init` returns in a
+  new run on `d` reads back, on a healthy run, the item of `b` at every position of
   `b.start .. b.synced`: the item appended there.
 - Ok, Err, panic, divergence of the script: as in `Appends.script`.
 -/

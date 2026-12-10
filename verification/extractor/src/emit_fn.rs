@@ -31,6 +31,9 @@ pub struct FnOut<'tcx> {
     /// The types whose sizes the definition takes as binders (exact.rs size_need). Their
     /// binders are among pin_binders.
     pub sizes: Vec<ty::Ty<'tcx>>,
+    /// The type parameters whose Cell instances the definition takes as binders (cells.rs
+    /// settle). Their binders are among pin_binders.
+    pub cells: Vec<ty::Ty<'tcx>>,
 }
 
 /// The instances a definition builds itself because a bound fixes their associated types,
@@ -576,6 +579,24 @@ pub fn emit_fn<'tcx>(cx: &Cx<'_, 'tcx>, body: &Body<'tcx>, shape: &Shape) -> Res
         reqs.extend(found.binders);
         impl_deps.extend(found.impls);
     }
+    // A method of an impl of a hand class whose header takes the instances of the trait's
+    // supertraits follows the impls rustc chose for them, whose instances the head of its own
+    // instance names (assemble.rs dependent_head). The trait is looked up by its name without
+    // recording it (Cx::lean_name): a method is also emitted where its instance is not, and
+    // visibility.txt lists the recorded traits as classes the generated files declare.
+    if let Some(imp) = cx.tcx.trait_impl_of_assoc(body.def_id) {
+        let tr = cx
+            .tcx
+            .impl_trait_ref(imp)
+            .instantiate_identity()
+            .skip_normalization();
+        let class = crate::names::lean_path(&crate::names::path(cx.tcx, tr.def_id)?);
+        if cx.dependent_classes.contains(&class) {
+            for sup in cx.supertraits(tr) {
+                impl_deps.extend(cx.need_all(sup, em.tenv, body.span)?.impls);
+            }
+        }
+    }
     reqs.extend(em.reqs);
     let pins = pinned(cx, &reqs, body.span)?;
     let mut carried = Vec::new();
@@ -610,5 +631,6 @@ pub fn emit_fn<'tcx>(cx: &Cx<'_, 'tcx>, body: &Body<'tcx>, shape: &Shape) -> Res
         pin_binders: pins.iter().filter(|p| p.2).map(|p| p.1.clone()).collect(),
         pin_reqs: pins.iter().filter(|p| p.2).map(|p| p.0).collect(),
         sizes: Vec::new(),
+        cells: Vec::new(),
     })
 }

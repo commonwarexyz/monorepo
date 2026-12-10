@@ -224,32 +224,38 @@ def alloc.rcs.arc.Arc_Global.new {T : Type} (data : T) : M T :=
 theorem alloc.rcs.arc.Arc_Global.new_eq {T : Type} (data : T) :
     alloc.rcs.arc.Arc_Global.new data = pure data := rfl
 
-namespace Commonware.Std
+namespace Commonware.Std.VecClone
 
-/-- The clones of the elements of a list, first to last. -/
-def cloneAll {T : Type} [core.clone.Clone T] : List T → M (List T)
-  | [] => pure []
-  | x :: rest => do
-    let y ← core.clone.Clone.clone x
-    let ys ← cloneAll rest
-    pure (y :: ys)
+/-- The clones of `rest` after those already `made`, in order (`<[T]>::to_vec`). A panic of a
+clone drops the clones made so far, first to last, each its own stack entry (the vector's drop
+glue, after `DropGuard` set its length), and goes on. -/
+def cloneAll {T : Type} [core.clone.Clone T] [core.marker.Destruct T] :
+    List T → List T → M (List T)
+  | made, [] => pure made
+  | made, x :: rest => do
+    let y ← M.unwinding [M.dropParts (made.map core.mem.drop_glue)] (core.clone.Clone.clone x)
+    cloneAll (made ++ [y]) rest
 
-/-- A list of values whose clone is a copy clones to itself. -/
-theorem cloneAll_pure {T : Type} [core.clone.Clone T]
-    (h : ∀ x : T, core.clone.Clone.clone x = pure x) (l : List T) : cloneAll l = pure l := by
-  induction l with
-  | nil => rfl
+/-- Values whose clone is a copy clone to themselves, after those already made. -/
+theorem cloneAll_pure {T : Type} [core.clone.Clone T] [core.marker.Destruct T]
+    (h : ∀ x : T, core.clone.Clone.clone x = pure x) (made l : List T) :
+    cloneAll made l = pure (made ++ l) := by
+  induction l generalizing made with
+  | nil => simp [cloneAll]
   | cons x rest ih => simp [cloneAll, h, ih]
 
-end Commonware.Std
+end Commonware.Std.VecClone
 
-/-- `[T]::to_vec`: "Copies `self` into a new `Vec`." Each element is cloned, in order. -/
-def alloc.slice.Slice.to_vec {T : Type} [core.clone.Clone T] (self : Array T) :
-    M (alloc.vec.Vec T alloc.alloc.Global) := do
-  pure (← Commonware.Std.cloneAll self.toList).toArray
+/-- `<[T]>::to_vec` (alloc/src/slice.rs `to_vec_in`): "Copies `self` into a new `Vec`." Each
+element is cloned, in order. When a clone panics, `DropGuard` sets the length to the clones made
+so far, and the vector drops them first to last while the panic unwinds (`VecClone.cloneAll`).
+The capacity is the length of a slice that exists, so it never overflows. -/
+def alloc.slice.Slice.to_vec {T : Type} [core.clone.Clone T] [core.marker.Destruct T]
+    (self : Array T) : M (alloc.vec.Vec T alloc.alloc.Global) := do
+  pure (← Commonware.Std.VecClone.cloneAll [] self.toList).toArray
 
 /-- For a type whose clone is a copy the new vector holds the same elements. -/
-theorem alloc.slice.Slice.to_vec_eq {T : Type} [core.clone.Clone T]
+theorem alloc.slice.Slice.to_vec_eq {T : Type} [core.clone.Clone T] [core.marker.Destruct T]
     (h : ∀ x : T, core.clone.Clone.clone x = pure x) (self : Array T) :
     alloc.slice.Slice.to_vec self = pure self := by
-  simp [alloc.slice.Slice.to_vec, Commonware.Std.cloneAll_pure h]
+  simp [alloc.slice.Slice.to_vec, Commonware.Std.VecClone.cloneAll_pure h]

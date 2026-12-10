@@ -1,0 +1,63 @@
+diff --git a/verification/lean/Commonware/Proofs/BundleRegistry.lean b/verification/lean/Commonware/Proofs/BundleRegistry.lean
+index cd1bac3a09..2930a0aa84 100644
+--- a/verification/lean/Commonware/Proofs/BundleRegistry.lean
++++ b/verification/lean/Commonware/Proofs/BundleRegistry.lean
+@@ -262,6 +262,7 @@ import Commonware.Proofs.MetadataRealStartHealthy
+ import Commonware.Proofs.MetadataRealVarint
+ import Commonware.Proofs.MetadataRealWait
+ import Commonware.Proofs.MetadataRealWaitRun
++import Commonware.Proofs.MetadataRealWaitLent
+ import Commonware.Proofs.MetadataRealWrite
+ import Commonware.Proofs.MetadataRealWriteBytes
+ import Commonware.Proofs.MetadataRealWriteFirst
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealWaitLent.lean b/verification/lean/Commonware/Proofs/MetadataRealWaitLent.lean
+new file mode 100644
+index 0000000000..585276de36
+--- /dev/null
++++ b/verification/lean/Commonware/Proofs/MetadataRealWaitLent.lean
+@@ -0,0 +1,45 @@
++import Commonware.Proofs.MetadataRealWait
++
++/-!
++# The wait for a started sync sees the drops it is lent
++
++`wait_for_pending` runs the drops its callers lent it where the await of its completion panics
++(`wait_for_pending_some`). So a run of the wait depends on what it is lent: an equation of the
++wait without a lent does not extend to every lent (`wait_for_pending_lent_seen`). What holds
++instead: the wait with a lent is the wait without it under those drops on its unwind edge
++(`wait_for_pending_erase_unwinding`), and from a world where the wait without it does not
++panic the two have the same outcome (`wait_for_pending_unwLe`).
++-/
++
++namespace Commonware.Proofs.Metadata.Real
++
++open Commonware Commonware.Runtime
++open commonware_storage.metadata.storage (Inner State)
++
++/-- A store with no copy that keeps a completion whose await panics. -/
++def panicInner : InnerS :=
++  Inner.make (context := ⟨⟩) (map := ⟨[]⟩) (partition := "")
++    (state := State.make 0 0 0 #[] (some ⟨M.panic⟩))
++    (sync_overwrites := ⟨⟩) (sync_rewrites := ⟨⟩) (keys := ⟨⟩)
++
++/--
++The wait of a store whose completion panics, lent one drop that is undefined behaviour, has
++other runs than the wait lent nothing: the first ends in that drop, the second in the panic.
++So no equation of the wait without a lent holds for every lent. No hypotheses.
++-/
++theorem wait_for_pending_lent_seen :
++    (Inner.wait_for_pending.closure_0 panicInner [fun _ => M.ub]).erase ≠
++      (Inner.wait_for_pending.closure_0 panicInner).erase := by
++  intro h
++  have he := congrArg (fun m => M.result m (World.init [])) h
++  simp only [M.result_erase] at he
++  rw [wait_for_pending_some (c := ⟨M.panic⟩) rfl, wait_for_pending_some (c := ⟨M.panic⟩) rfl,
++    ← M.result_erase, M.erase_onDrops, M.result_erase, ← M.result_erase (M.onDrops _ _),
++    M.erase_onDrops, M.result_erase, M.result_bind, M.result_bind, ← M.result_erase,
++    erase_unwinding_withDrops, M.result_erase] at he
++  simp only [List.map_cons, List.map_nil, M.withDrops_nil, M.unwinding_nil] at he
++  rw [M.result_unwinding_panic_cons _ _ _ (by rw [M.result_ub]; intro h; cases h),
++    M.result_bind, M.result_ub] at he
++  simp [M.result_panic] at he
++
++end Commonware.Proofs.Metadata.Real

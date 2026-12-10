@@ -144,9 +144,11 @@ theorem load_spec_v {V : World → Prop} {w0 : World} {hs : List Buf.Handle}
       alloc.collections.btree.map.BTreeMap_Global.new,
       std.collections.hash.map.HashMap_RandomState_Global.new,
       alloc.collections.btree.set.BTreeSet_Global.new,
-      core.mem.drop_glue_if, beq_self_eq_true, ite_true, Bool.false_eq_true, ite_false, wpv_bind]
-    refine wpv_of_wp (wp_mono (Buf.wp_and (Buf.wp_and (Buf.default_mut hb)
-      (Buf.default_mut_stays w)) (Buf.default_mut_fresh w)) ?_ (fun h => h.1.1.elim)
+      core.mem.drop_glue_if, beq_self_eq_true, ite_true, Bool.false_eq_true, ite_false, wpv_bind,
+      M.unwinding_pure]
+    refine wpv_of_wp (wp_mono (M.wp_unwinding _ _ _ _ (by exact fun h => h.1.1.elim)
+      (Buf.wp_and (Buf.wp_and (Buf.default_mut hb)
+      (Buf.default_mut_stays w)) (Buf.default_mut_fresh w))) ?_ (fun h => h.1.1.elim)
       (fun _ h => h.1.1.elim) (fun h => h.1.1.elim))
       (hI.buf h0 (Buf.FootFrom.nil _ _ _) hv (Buf.default_mut_always hb))
     rintro d w' ⟨⟨⟨hb', hl0, -, -, -⟩, hst⟩, hfr⟩

@@ -55,7 +55,7 @@ theorem Held.holds (h : Held d part i b bytes) {wr : Wrap} (hb : wr.blob = b) :
     ∃ f, HoldsCopy d part i wr bytes f := by
   obtain ⟨f, hN, hl, hlog, hd⟩ := h
   subst hb
-  refine ⟨f, hN.file, hN.name, hN.link, hN.tentative, hl, hN.alone, ?_, ?_⟩
+  refine ⟨f, hN.file, hN.name, hN.link, hN.tentative, hl, hN.alone, ?_, ?_, .inl hlog⟩
   · simp [File.visible, hlog, hd, applyLog]
   · rw [hlog]; exact fun m hm => nomatch hm
 
@@ -226,7 +226,9 @@ cells `w0` did not have: the buffers `init` reads into are new memory.
 
 ```text
  open of copy i          every crash state shows bytes a crash state of w0 shows
- read, close, sync       the handle names an object of part
+ read, close             the handle names an object of part
+ sync                    the same, and the log of its blob holds resizes to zero only:
+                         init syncs a copy only right after it reset it
  reset of copy i         resize(0) of a held copy that fails validation, next to the held
                          copy j, crash states as above
  fresh                   a step that Stays fp, where every cell of fp is new since w0
@@ -239,7 +241,8 @@ structure InitSteps (V : World → Prop) (part : String) (w0 : World) : Prop whe
     (b.read_at off len).Always V w
   close : ∀ (b : Blob) (w : World), Ready w → OwnIdx part w.disk b.id → V w →
     b.close.Always V w
-  sync : ∀ (b : Blob) (w : World), Ready w → OwnIdx part w.disk b.id → V w →
+  sync : ∀ (b : Blob) (w : World), Ready w → OwnIdx part w.disk b.id →
+    (∀ f, w.disk.handle? b.id = some f → ∀ m ∈ f.log, m = .resize 0) → V w →
     b.sync.Always V w
   reset : ∀ (i j : Nat) (b bj : Blob) (bytes bytesj : Bytes) (w : World), Ready w →
     Old bytesAt w0 w → Held w.disk part i b bytes → Held w.disk part j bj bytesj → i < 2 →
@@ -268,7 +271,7 @@ theorem InitSteps.safeAt {part : String} {w0 : World}
         (hopen _ hr.wf (Old.trans hO (old_bytes_cut_open hr part (nameOf i) 0 0))))
   read b off len _ _ _ hs := b.always_read_at off len hs
   close b _ _ _ hs := b.always_close hs
-  sync b _ _ _ hs := b.always_sync hs
+  sync b _ _ _ _ hs := b.always_sync hs
   reset i j b bj bytes bytesj w hr hO hi hj hi2 hj2 hij himg hs := by
     obtain ⟨f, hf, -, -⟩ := hi.handle
     have hiss : Issuable w (.resize b.id 0) := Runtime.issuable_resize (by rw [hf]; rfl) _

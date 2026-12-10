@@ -15,7 +15,7 @@ impl Drop for D {
     }
 }
 
-pub fn via_ptr(log: &'static AtomicUsize, f: fn(&mut D)) {
+fn via_ptr(log: &'static AtomicUsize, f: fn(&mut D)) {
     let mut v = D { log, id: 2 };
     f(&mut v)
 }

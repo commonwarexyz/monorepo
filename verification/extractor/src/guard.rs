@@ -460,10 +460,15 @@ fn header(lines: &[&str]) -> Option<(Option<String>, String)> {
         name.push(c);
     }
     let name = (!name.is_empty()).then_some(name);
-    // The class follows the last colon outside brackets.
-    let (mut depth, mut cut) = (0i32, 0);
+    // The class follows the last colon outside brackets and French quotes. A head that passes
+    // the instances of the class's header by position starts with @ (assemble.rs
+    // dependent_head).
+    let (mut depth, mut cut, mut quoted) = (0i32, 0, false);
     for (i, c) in full.char_indices() {
         match c {
+            '\u{ab}' => quoted = true,
+            '\u{bb}' => quoted = false,
+            _ if quoted => {}
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
             ':' if depth == 0 => cut = i + 1,
@@ -473,6 +478,7 @@ fn header(lines: &[&str]) -> Option<(Option<String>, String)> {
     let class = full[cut..]
         .trim()
         .trim_start_matches('(')
+        .trim_start_matches('@')
         .split_whitespace()
         .next()
         .unwrap_or("")

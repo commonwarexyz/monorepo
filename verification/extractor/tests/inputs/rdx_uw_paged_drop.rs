@@ -1,6 +1,6 @@
 // A Drop impl whose body writes a field, then panics (the shape of a paged Subscription whose drop
-// resets a part): Rust drops the fields as the body left them. The destructor has no new value of
-// the fields after a panic of the body, so the extractor refuses it.
+// resets a part): Rust drops the fields as the body left them. A drop method that takes the drops
+// of the fields as lent runs them where it panics. Without that lent the extractor refuses it.
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// A value whose drop appends its number to the log, one decimal digit per drop: the log v

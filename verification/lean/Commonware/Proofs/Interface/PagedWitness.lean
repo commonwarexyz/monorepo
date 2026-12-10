@@ -1,5 +1,4 @@
 import Commonware.Proofs.PagedWitnessShrink
-import Commonware.Proofs.PagedHandleAwait
 
 /-!
 # The premises of the paged statements hold at real runs
@@ -47,7 +46,9 @@ The witness of each paged headline of `Proofs/Headlines.lean`:
  realSpec                         recover_runs
  open_script_healthy_real         open_script_healthy_premises_real
  script_then_reboot_real          script_reboot_premises_real
- prefix_then_reboot_real          prefix_reboot_premises_real (synced bytes [1, 2, 3])
+ prefix_then_reboot_real          prefix_reboot_premises_real (synced bytes [1, 2, 3]),
+                                  pipelined_reboot_premises_real (the same bytes, made
+                                  durable by start_sync and then wait_for_sync)
  recover_runs                     none needed: it has no premise
  reboot_no_cache (finding)        none needed: it has no premise, its instance is witnessed
  seal_aborts (finding)            none needed: it has no premise, it exhibits the run
@@ -510,7 +511,8 @@ openable disk: the recovery calls from the handle `Storage::open` returned and a
 `q1 ++ q2` of writer calls. Once the recovery calls and `q1` returned Ok, a crash anywhere in
 `q2`, then a new run on the crash state whose caller builds its memory and runs
 `Storage::open` and the recovery calls again, gives back bytes that start with the bytes synced
-at the end of `q1`. So every sync of `q1` that returned Ok is kept through every later call,
+at the end of `q1`, counting a sync that `start_sync` started and `wait_for_sync` then awaited
+(`View.finalS`). So every sync of `q1` that returned Ok is kept through every later call,
 including one that fails (`open_prefix_then_reboot`, whose premises and outcomes it takes: those
 of `script_then_reboot_real` for the script `q1 ++ q2`, and the run of `q1` returned Ok with the
 writer `s1` in world `w1`, from which the run of `q1 ++ q2` goes on with `q2`:
@@ -532,10 +534,10 @@ theorem prefix_then_reboot_real
       ScriptOk (sp.recovered nm p.val.toNat c) (q1 ++ q2) →
       ∀ {s1 : Writer Blob Append} {w1 : World},
       (Spec.openThenScript realOps b size cap cr buf o q1).result w = .ok (.Ok s1) w1 →
-      sp.Rep ((sp.recovered nm p.val.toNat c).final q1) s1 w1 ∧
-      wpv (CrashThenReboot sp nm p.val.toNat [(sp.recovered nm p.val.toNat c).final q1])
+      sp.Rep ((sp.recovered nm p.val.toNat c).finalS q1) s1 w1 ∧
+      wpv (CrashThenReboot sp nm p.val.toNat [(sp.recovered nm p.val.toNat c).finalS q1])
         (Spec.runScript realOps q2 s1)
-        (sp.scriptPost ((sp.recovered nm p.val.toNat c).final q1) q2) w1 :=
+        (sp.scriptPost ((sp.recovered nm p.val.toNat c).finalS q1) q2) w1 :=
   ⟨realSpec, realSpec_witnessed,
     fun {_ _ _ _ _ _ _ _} buf o hf hc hp hcap hroom q1 q2 hq {_ _} hr =>
       open_prefix_then_reboot realSpec buf o hf hc hp hcap hroom q1 q2 hq hr⟩
@@ -558,7 +560,7 @@ theorem prefix_reboot_premises_real
       (#[] : Bytes).size + 2 * (ps8.val.toNat + 12) + dataOffset ≤ fileMax ∧
       ScriptOk (sp.recovered exName ps8.val.toNat #[]) (q1 ++ q2) ∧
       (Spec.openThenScript realOps ⟨0⟩ 0 0 cr exBuf o q1).result w = .ok (.Ok s1) w1 ∧
-      ((sp.recovered exName ps8.val.toNat #[]).final q1).synced = #[1, 2, 3] := by
+      ((sp.recovered exName ps8.val.toNat #[]).finalS q1).synced = #[1, 2, 3] := by
   obtain ⟨s, w', hres, -⟩ := realSpec_runs
   refine ⟨realSpec, realSpec_witnessed, exW1, exCache ⟨0⟩, exOpts, [.append #[1, 2, 3], .sync],
     [.append #[4], .sync], s, w', exW1_fresh, exW1_cache, ex_pageSize, by decide,
@@ -574,23 +576,31 @@ theorem prefix_reboot_premises_real
     rfl
 
 /--
-`Writer::start_sync`, then an await of the handle it returns, at the generated writer:
-"Awaiting the returned [Handle] waits for the same durability guarantee as [Self::sync] for the
-state flushed by this call". Some instance of the interface at the generated functions is
-witnessed (`recover_runs`), and under it, from a writer that stands for a view (`Rep`, which the
-example's writer meets: `Witnessed`):
-- Ok of the await: every crash state recovers bytes that start with every byte of the view, in
-  a world whose disk is well formed.
-- Err of start_sync or of the await, and a crash: they start with the synced bytes.
-- panic, divergence: never.
-Not a clause of `Spec`: an instance whose handles panic when awaited meets every clause
-(`startSyncSpent_breaks` refutes this statement for one). What awaiting the handle of `seal`
-makes durable is not stated.
+The premises of `prefix_then_reboot_real` hold on a script that makes its bytes durable with
+`start_sync` and then `wait_for_sync` (`pipeScript`): under the witnessed instance
+(`recover_runs`), from the example's fresh handle, the recovery calls and `append [1, 2, 3]`,
+`start_sync`, `wait_for_sync` return Ok, as the kernel computes (`exPipe_run_ok`). The view at
+the end of that prefix counts the awaited sync: its synced bytes are `[1, 2, 3]`, where
+`View.final`, which counts `sync` only, has none.
 -/
-theorem startAwait_real
+theorem pipelined_reboot_premises_real
     : ∃ sp : Spec realOps, Witnessed sp ∧
-    ∀ a s w, sp.Rep a s w → wp (Spec.startAwait realOps s) (awaitPost sp.load a) w :=
-  ⟨realSpec, realSpec_witnessed, fun a s w h => startAwait_clause a s w h⟩
+    ∃ (w : World) (cr : cache.CacheRef) (o : commonware_runtime.ReadOptions)
+      (q1 : List Call) (s1 : Writer Blob Append) (w1 : World),
+      Fresh exName #[] ⟨0⟩ 0 w ∧ sp.CacheOk cr w ∧ realOps.pageSize cr = pure ps8 ∧
+      ScriptOk (sp.recovered exName ps8.val.toNat #[]) q1 ∧
+      (Spec.openThenScript realOps ⟨0⟩ 0 0 cr exBuf o q1).result w = .ok (.Ok s1) w1 ∧
+      ((sp.recovered exName ps8.val.toNat #[]).finalS q1).synced = #[1, 2, 3] ∧
+      ((sp.recovered exName ps8.val.toNat #[]).final q1).synced = #[] := by
+  obtain ⟨s, w', hres⟩ := result_of_okOf exPipe_run_ok
+  refine ⟨realSpec, realSpec_witnessed, exW1, exCache ⟨0⟩, exOpts, pipeScript, s, w',
+    exW1_fresh, exW1_cache, ex_pageSize, ⟨?_, trivial⟩, hres, ?_, ex_load⟩
+  · show (PagedSession.validData 8 #[]).size % 8 + 3 < 8
+    rw [ex_load]
+    decide
+  · show PagedSession.validData 8 #[] ++ #[1, 2, 3] = #[1, 2, 3]
+    rw [ex_load]
+    rfl
 
 /--
 The premises of `truncate_healthy` hold at the generated functions with a target below the size
@@ -669,6 +679,40 @@ theorem seal_aborts
       by rw [M.result_eq_run _ _ 100 (by rw [hr]; exact fun h => nomatch h), hr]⟩
   | _ => intro h; simp [crashOf] at h
 
+/--
+FINDING: recovery can return bytes that no call appended. Some instance of the interface at the
+generated functions is witnessed (`recover_runs`), and under it, on a disk with one empty blob and
+the handle `Storage::open` returns on it (`Fresh`): the recovery calls, `append eColl` and
+`start_sync` return Ok, and a crash state of the world they return in recovers (`load`) seven
+zero bytes, which do not start `eColl`. `start_sync` wrote the page without the SYNC option, and
+`Blob::write_at` says: "After a crash, a write without either guarantee may be torn: any subset
+of its bytes may be durable". The crash kept the CRC record of that write and none of the bytes
+it covers, and the CRC-32C of the seven bytes `eColl` is that of seven zero bytes (`eColl_crc`).
+
+So no statement bounds the recovered bytes by the appended ones without a premise on the
+checksum: no crash state holds a page whose CRC slot verifies over bytes that the write did not
+put there (a CRC-32C coincidence on a torn page write). The crash statements of the interface
+give a lower bound only. The script is in the scope of `ScriptOk` and the run is computed by the
+kernel.
+-/
+theorem torn_page_coincidence
+    : ∃ sp : Spec realOps, Witnessed sp ∧
+    ∃ (w0 : World) (cr : cache.CacheRef) (o : commonware_runtime.ReadOptions),
+      Fresh exName #[] ⟨0⟩ 0 w0 ∧ sp.CacheOk cr w0 ∧ realOps.pageSize cr = pure ps8 ∧
+      ∃ (s : Writer Blob Append) (w : World) (d : Disk),
+        (Spec.openThenScript realOps ⟨0⟩ 0 0 cr exBuf o [.append eColl, .startSync]).result w0 =
+          .ok (.Ok s) w ∧
+        crashStates w d ∧ sp.load ps8.val.toNat (bytesAt d exName) = zeros7 ∧
+        ¬ zeros7.toList <+: eColl.toList := by
+  refine ⟨realSpec, realSpec_witnessed, exW1, exCache ⟨0⟩, exOpts, exW1_fresh, exW1_cache,
+    ex_pageSize, ?_⟩
+  obtain ⟨r, w, hres, hok⟩ := result_of_chk coll_chk
+  cases r with
+  | Ok s =>
+    simp only [collOk, Bool.true_and, beq_iff_eq] at hok
+    exact ⟨s, w, slotDisk w, hres, slotDisk_crash w, hok, by decide⟩
+  | Err e => simp [collOk] at hok
+
 end Commonware.Proofs.Interface.Paged.Real
 
 /-! ## The statements of this file name no private code -/
@@ -682,10 +726,10 @@ end Commonware.Proofs.Interface.Paged.Real
   Commonware.Proofs.Interface.Paged.Real.script_reboot_premises_real
   Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real
   Commonware.Proofs.Interface.Paged.Real.prefix_reboot_premises_real
-  Commonware.Proofs.Interface.Paged.Real.startAwait_real
   Commonware.Proofs.Interface.Paged.Real.truncate_shrink_premises_real
   Commonware.Proofs.Interface.Paged.Real.reboot_no_cache
   Commonware.Proofs.Interface.Paged.Real.seal_aborts
+  Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence
   Commonware.Proofs.Interface.Paged.Real.exTrim_wp
   Commonware.Proofs.Interface.Paged.Real.exStarted_wp
   Commonware.Proofs.Interface.Paged.Real.exSnap_wp

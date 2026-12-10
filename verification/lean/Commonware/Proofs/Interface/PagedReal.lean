@@ -3,14 +3,15 @@ import Commonware.Proofs.PagedReadRangeReal
 import Commonware.Proofs.PagedReadTailReal
 import Commonware.Proofs.PagedNewCache
 import Commonware.Proofs.PagedReplayReal
+import Commonware.Proofs.PagedHandleAwait
 
 /-!
 # The generated paged writer meets its interface
 
 `realSpec` is the instance of `Spec` (`Interface/PagedSpec.lean`) at the generated public
 functions of `buffer::paged::Writer` and `Sealed` on the model storage. Its fields and clauses
-come from `PagedRealClauses.lean`, `PagedSnapshot.lean`, `PagedRealHealthy.lean`,
-`PagedReadRangeReal.lean` and `PagedReadTailReal.lean`. Every declaration of this file is a
+come from `PagedRealClauses.lean`, `PagedSnapshot.lean`, `PagedHandleAwait.lean`,
+`PagedRealHealthy.lean`, `PagedReadRangeReal.lean` and `PagedReadTailReal.lean`. Every declaration of this file is a
 statement: it names the public functions (through `realOps`), the instance and the vocabulary of
 the interface, never a field of the writer or a predicate of the proofs.
 
@@ -86,9 +87,13 @@ noncomputable def realSpec : Spec realOps where
   read_spec := read_clause
   tryRead_spec := tryRead_clause
   readAt_spec := readAt_clause
+  readUpTo_spec := readUpTo_clause
+  readUpToSmall_spec := readUpToSmall_clause
   sync_spec := sync_clause
   startSync_spec := startSync_clause
   started_rep := started_clause
+  started_keep _ _ _ _ h h' := ⟨h', h.2⟩
+  startSyncAwait_spec := startAwait_clause
   waitStarted_spec := waitStarted_clause
   waitForSync_spec := waitForSync_clause
   trySnapshot_spec := trySnapshot_clause
@@ -96,10 +101,14 @@ noncomputable def realSpec : Spec realOps where
   both_rep := both_clause
   appendSealed_spec := appendSealed_clause
   seal_spec := seal_clause
+  sealAwait_spec := sealAwait_clause
   sealedSize_spec := sealedSize_clause
   sealedRead_spec := sealedRead_clause
   sealedTryRead_spec := sealedTryRead_clause
   sealedReadAt_spec := sealedReadAt_clause
+  sealedReadAtPast_spec := sealedReadAtPast_clause
+  sealedReadUpTo_spec := sealedReadUpTo_clause
+  sealedReadUpToSmall_spec := sealedReadUpToSmall_clause
   rrep_safe := rrep_clause
   sealedReplay_spec := sealedReplay_clause
   replaySeek_spec := replaySeek_clause
@@ -119,6 +128,8 @@ noncomputable def realSpec : Spec realOps where
   unfailed_tape a s w τ h := unfailed_tape_clause a s w τ h
   call_healthy := call_healthy_clause
   seal_healthy := seal_healthy_clause
+  startSyncAwait_healthy := startAwait_healthy_clause
+  sealAwait_healthy := sealAwait_healthy_clause
   trySnapshot_unfailed := trySnapshot_unfailed_clause
   snapshot_unfailed := snapshot_unfailed_clause
   open_healthy := open_healthy_clause
@@ -361,10 +372,10 @@ theorem open_prefix_then_reboot {ops : Ops} (sp : Spec ops) {nm : BlobName} {c :
     (hq : ScriptOk (sp.recovered nm p.val.toNat c) (q1 ++ q2)) {s1 : Writer Blob Append}
     {w1 : World}
     (hr : (Spec.openThenScript ops b size cap cr buf o q1).result w = .ok (.Ok s1) w1) :
-    sp.Rep ((sp.recovered nm p.val.toNat c).final q1) s1 w1 ∧
-      wpv (CrashThenReboot sp nm p.val.toNat [(sp.recovered nm p.val.toNat c).final q1])
+    sp.Rep ((sp.recovered nm p.val.toNat c).finalS q1) s1 w1 ∧
+      wpv (CrashThenReboot sp nm p.val.toNat [(sp.recovered nm p.val.toNat c).finalS q1])
         (Spec.runScript ops q2 s1)
-        (sp.scriptPost ((sp.recovered nm p.val.toNat c).final q1) q2) w1 := by
+        (sp.scriptPost ((sp.recovered nm p.val.toNat c).finalS q1) q2) w1 := by
   have hroom1 : c.size + (p.val.toNat + 12) + dataOffset ≤ fileMax := by omega
   obtain ⟨hrep, hs⟩ := sp.open_prefix_then_open buf o hf hc hp hcap hroom1 q1 q2 hq hr
   have hwf := always_wellFormed (Spec.runScript ops q2 s1) (sp.rep_safe _ _ _ hrep).2.2.1.disk

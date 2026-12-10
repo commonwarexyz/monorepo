@@ -911,8 +911,9 @@ structure Seen where
 
 /-- The steps whose clauses promise Ok on a healthy run, by case function: `sync_ok`,
 `put_sync_ok`, `upsert_sync_ok`, `destroy_ok` of `Metadata.Spec`, `sync_ok`, `commit_ok`,
-`append_ok` of `Journal.Spec`, `call_healthy` and `seal_healthy` of `Paged.Spec`. The paged
-writer's steps are those whose arguments the cases draw in the scope of `call_healthy`
+`append_ok` of `Journal.Spec`, `call_healthy`, `seal_healthy`, `startSyncAwait_healthy` and
+`sealAwait_healthy` of `Paged.Spec`. The paged writer's steps are those whose arguments the cases
+draw in the scope of `call_healthy`, and the await of a handle that start_sync or seal returned
 (`read_at` may end past the size). A page-filling append is outside that scope, and Rust returns
 Ok for it all the same. The cases destroy a store of the partition `meta`, which the storage
 accepts. -/
@@ -922,7 +923,7 @@ def healthyOk (fn tok : String) : Bool :=
   (fn == "metadata_api" && tok == "destroy") ||
   (fn == "journal" && ["jsync", "jcommit", "jappend"].contains tok) ||
   (fn == "paged" && ["append", "append_sealed", "sync", "start_sync", "wait_for_sync",
-    "wait_started", "read_into", "seal"].contains tok)
+    "wait_started", "read_into", "seal", "await"].contains tok)
 
 /-- The opens whose clauses promise Ok on a healthy run of a disk that reopens:
 `Metadata.Spec.init_ok` and `Journal.Spec.init_spec`. A disk that does not reopen fails the open
@@ -1110,8 +1111,10 @@ def tally (xs : List String) : List (String × Nat) :=
 
 /--
 Check every case of a file. Prints the cases and mismatches per function, how often each
-result and request kind occurred, the cases outside scope, and the first mismatch of each
-function. Returns 1 on any mismatch or when the file holds no case.
+result and request kind occurred, the cases outside scope, per case function, step and outcome
+how many cases reached it (lines that start with `tally`, from which `ClausesPage.lean` counts
+the clauses), and the first mismatch of each function. Returns 1 on any mismatch or when the
+file holds no case.
 
 A case whose first line goes on with `scope` and a reason (`src/storefn` `scoped`) is one whose
 disks pass a checksum by coincidence: a class the crash search reports as outside scope. It is
@@ -1153,10 +1156,8 @@ def main (path : String) : IO UInt32 := do
     IO.println s!"    request {k}: {n}"
   for s in outside do
     IO.println s!"  scope {s}"
-  IO.println ("clauses: | specification | clause | case function and step | " ++
-    "matching cases per outcome | mutant |")
-  for l in Clauses.render outcomes (Clauses.table.filter (!·.onIob)) do
-    IO.println s!"clause {l}"
+  for l in (outcomes.map fun (k, n) => Clauses.tallyLine k n).toArray.qsort (· < ·) do
+    IO.println s!"tally {l}"
   for (fn, e) in firstBad.reverse do
     IO.println s!"MISMATCH {fn}: {e}"
   let total : Nat := perFn.foldl (fun a (_, n, _) => a + n) 0

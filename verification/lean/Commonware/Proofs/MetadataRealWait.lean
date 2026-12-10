@@ -190,16 +190,21 @@ theorem liveIdle (h : Started s w t f)
   by_cases hic : i = cur s._0
   · subst hic
     refine ⟨f.settle f.log.length, HoldsCopy.of_named
-      (h.mine.named.setFile rfl h.mine.link h.mine.tentative) h.mine.held ?_ ?_⟩
+      (h.mine.named.setFile rfl h.mine.link h.mine.tentative) h.mine.held ?_ ?_ ?_⟩
     · rw [File.visible_settle]
       exact h.mine.bytes.trans (he _ h.valid.cursor).symm
     · intro m hm
       simp [File.settle] at hm
+    · exact .inl (by simp [File.settle])
   · have hit : i = tgt s._0 := by
       rcases h.valid.cur_cases with ⟨h0, h1⟩ | ⟨h1, h0⟩ <;> omega
     subst hit
+    have hz : g.log = [] ∨
+        ∃ pre, g.log = pre ++ [.write 0 (copiesOf w' s._0 (tgt s._0)) true] := by
+      rw [he _ (tgt_lt_two _)]
+      exact hg.last
     exact ⟨g, HoldsCopy.of_named (hg.named.other_setFile h.blob_ne h.mine.file rfl rfl) hg.held
-      (hg.bytes.trans (he _ (tgt_lt_two _)).symm) hg.pinned⟩
+      (hg.bytes.trans (he _ (tgt_lt_two _)).symm) hg.pinned hz⟩
 
 end Started
 

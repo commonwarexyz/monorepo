@@ -59,6 +59,8 @@ pub fn write(cx: &Cx<'_, '_>, dir: &Path, fns: &[(String, DefId)], adts: &[DefId
             ));
         }
     }
+    // The code types of fn pointers name functions of the crate (fnptr.rs).
+    lines.extend(crate::fnptr::visibility_lines(cx));
     // The traits of the crate whose classes the generated files declare: those the extraction
     // named, less those a hand model declares.
     let named: Vec<(String, DefId)> = cx

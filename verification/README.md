@@ -20,26 +20,32 @@ four outcomes (Ok or Err, panic, crash, divergence) and everything it rests on.
  Paged writer (runtime/src/utils/buffer/paged)            Proofs/Interface/PagedReal.lean
    proved      the generated writer has an instance of the interface Spec, one clause per
                covered call: Recovery::open, the scan and truncate, append, size, needs_sync,
-               reads, read_range, read_tail, sync, start_sync, wait_for_sync, try_snapshot,
-               snapshot, seal, Sealed::replay and the methods of Replay (realSpec). On a
-               healthy run every call of a script returns Ok (open_script_healthy_real).
+               reads, read_up_to, read_range, read_tail, sync, start_sync, wait_for_sync,
+               try_snapshot,
+               snapshot, seal, the await of the handle start_sync or seal returns,
+               Sealed::replay and the methods of Replay (realSpec). On a
+               healthy run every call of a script returns Ok (open_script_healthy_real),
+               and so do start_sync or seal and the await of the handle each returns
+               (startSyncAwait_healthy, sealAwait_healthy).
                After a crash at any point of a script, recovery returns bytes that start
                with the bytes synced at the end of every prefix of the script that returned
-               Ok, a crash in a later failed call included (prefix_then_reboot_real). A
-               lower bound only. The older script_then_reboot_real gives only the bytes
-               synced before the script
+               Ok, by sync or by start_sync then wait_for_sync, a crash in a later failed
+               call included (prefix_then_reboot_real). A
+               lower bound only: without a premise on the checksum no upper bound holds,
+               a torn page write whose CRC slot verifies recovers bytes no call appended
+               (torn_page_coincidence). The older script_then_reboot_real gives only the
+               bytes synced before the script
    premises    the page cache meets CacheOk, as the one CacheRef::new returns does
                (newCache_spec). No append completes a page. Reads lie in the page that
-               holds the end. Room for two pages below the file limit. The open that
-               returned the blob handle is still alive, as it is for every Blob a caller
-               holds (no clause is false without it, and the replay clauses use it)
+               holds the end, or read no byte (at any offset). Room for two pages below
+               the file limit. The open that returned the blob handle is still alive,
+               as it is for every Blob a caller holds (no clause is false without it,
+               and the replay clauses use it)
    not proved  the flush of full pages, Sealed reads below the last page except through a
-               replay, Writer::new, seek_to_range, read_at of no byte, read_up_to, ensure on
-               a healthy run, a nonempty chunk. What awaiting the handle that seal returns
-               makes durable, which the Rust docs promise. The await of the handle that
-               start_sync returns is stated at the generated writer only (startAwait_real),
-               not as a clause of Spec. No case of the differential suite calls read_range
-               or read_tail (differential/CLAUSES.md)
+               replay, Writer::new, seek_to_range, ensure on a healthy run, a
+               nonempty chunk. The await of a handle of start_sync or seal after later
+               calls. No case of the differential suite calls read_range, read_tail,
+               Sealed::replay or a method of Replay (differential/CLAUSES.md)
  Buffers (runtime/src/iobuf)                              Proofs/Interface/BufReal.lean
    proved      IoBuf and IoBufs show their bytes through their public functions, and each
                call keeps the bytes of every other held buffer (realSpec)
@@ -52,9 +58,10 @@ four outcomes (Ok or Err, panic, crash, divergence) and everything it rests on.
                the script (script_then_open_real), and once a prefix of the script
                returned Ok, the synced entries at its end or later ones
                (prefix_then_open_real). Both but for a disk that holds a copy torn in the
-               world of the crash, or what a reset left of it, whose bytes pass the CRC-32C
-               check by coincidence (realPinned). A rolled back commit never comes back
-               (no_resurrect_real)
+               world of the crash (TornAt), or what a reset left of it, that passes the
+               CRC-32C check (realPinned). Not every such disk needs a checksum
+               coincidence: Checksums lists crash states that need none. A rolled back
+               commit never comes back (no_resurrect_real)
    premises    Metadata<E, u64, Vec<u64>> with at most 240 keys at each sync; a partition
                name the storage accepts (at most 255 bytes); blobs of the default version,
                which no run of the store breaks (versions_default_of_run)
@@ -90,12 +97,12 @@ whose proof still takes a premise no theorem proves is listed apart in HEADLINES
 
 Not proved for any component: what happens after a panic. Rust then runs the destructors of
 the live locals while it unwinds. The model runs them only in the bodies that the targets key
-`unwind_edges` selects (State of the claims lists them). It selects no body of the storage
-crate, so a panic inside a Metadata or journal call ends the run there. Of the paged writer it
-selects some bodies, and append, truncate and Recovery::open are not among them. A
-statement whose post excludes a panic shows that no panic happens, so it is not affected. A
-statement that allows a panic, or states a fact of every world a run passes through, says
-nothing of the worlds those destructors pass through (Destructors).
+`unwind_edges` selects (State of the claims lists them). A body that it does not select passes
+a panic on to its caller without the drops of its own frame. It selects some bodies of the
+paged writer and of Metadata, and none of the journal, so a panic inside a journal call runs no
+drop of the journal's own frames. A statement whose post excludes a panic shows that no panic
+happens, so it is not affected. A statement that allows a panic, or states a fact of every world
+a run passes through, says nothing of the worlds those destructors pass through (Destructors).
 
 A reader new to the tree has four questions. Each has a short answer here and a full one in a
 generated report.
@@ -187,7 +194,7 @@ command computes.
 
 <!-- Written by verification/lean/reports.sh up to the end marker. Do not edit. -->
 ```text
- proved      19 headline theorems: 15 over the public functions of the crates and their
+ proved      18 headline theorems: 14 over the public functions of the crates and their
              documented behaviour (Proofs/Interface, which the statement guard checks), 4
              about the storage and crash model. Each states its outcomes as HEADLINES.md
              prints them. The kernel checks every proof. No headline uses an axiom beyond
@@ -198,16 +205,16 @@ command computes.
              them and none uses 36
  rests on    besides generated code, the meaning of Rust, the models of dependencies and the
              kernel. Headlines whose statement reaches:
-               uninterpreted Commonware code (the claim holds whatever it does)     7
-               uninterpreted code or types of dependencies, no model               14
-               uninterpreted values of hand models                                 15
-               a model that says less or other than what it models                 15
-               a hand model of Commonware's own code                               14
-               the storage and crash model or a glue instance                      19
-               a trusted entry of targets.toml (HUMAN)                             15
-                 by kind of claim: observability 15, hand model 14, destructor 14, cell 15,
-                 invariant 15, event panic 7
-               an entry of targets.toml whose check does not run yet (CHECKABLE)   15
+               uninterpreted Commonware code (the claim holds whatever it does)     6
+               uninterpreted code or types of dependencies, no model               13
+               uninterpreted values of hand models                                 14
+               a model that says less or other than what it models                 14
+               a hand model of Commonware's own code                               13
+               the storage and crash model or a glue instance                      18
+               a trusted entry of targets.toml (HUMAN)                             14
+                 by kind of claim: observability 14, hand model 13, destructor 13, cell 14,
+                 invariant 14, event panic 6
+               an entry of targets.toml whose check does not run yet (CHECKABLE)   14
                premises about code written inline                                   0
                none of these                                                        0
  instances   the 25 generated modules close Lean's search to the instances of Rust classes
@@ -216,19 +223,22 @@ command computes.
  assumes     14 theorems take a law about code that is assumed, not proved. The build lists
              each such theorem apart, never as a headline (HEADLINES.md, Not headlines: they
              rest on an assumed law). No headline takes one. The laws are below
- findings    14 theorems: counterexamples and limits, listed apart
+ findings    15 theorems: counterexamples and limits, listed apart
  scope       out of scope by the owner's rule: a torn image that passes its checksum. The
              statements name it once, as a scope assumption (HEADLINES.md, Findings)
  vacuous     0 theorems: a theorem shows a premise false at the generated store. Listed
              apart, not as headlines
  wrong       12 models say less or other than what they model for some caller, and the
-             statements of 15 headlines reach one (TRUST.md, Models that say less or other
+             statements of 14 headlines reach one (TRUST.md, Models that say less or other
              than what they model). 2 defects of the translation are known and not fixed
              (TRUST.md, Known defects of the translation). No entry of targets.toml admits a
              known defect.
  unwinding   a panic runs the drops of its unwind in the bodies that the targets key
              unwind_edges selects: commonware_codec::*, commonware_formatting::*,
              commonware_cryptography::*, commonware_utils::*,
+             commonware_storage::metadata::storage::Inner::put,
+             commonware_storage::metadata::storage::Inner::remove,
+             commonware_storage::metadata::storage::Wrapper::empty,
              commonware_runtime::iobuf::owner::OwnerCell::get,
              commonware_runtime::iobuf::owner::OwnerCell::retain_mut,
              commonware_runtime::iobuf::owner::OwnerCell::set,
@@ -320,11 +330,13 @@ command computes.
              function's own body. In headline cones 671: every arm 22, no branch and run
              127, called, not run on every arm 83, reached 397, ran 527. Not reached: no
              case yet 23, generic 17, closure: runs inside its parent 55, needs the storage
-             model 44, async 1. Headlines whose statement reaches no generated function that
-             a case ran: 4 of 19.
+             model 44, async 1. These counts are older than this tree, which has 830
+             generated functions: 9 that the file does not list, and 0 that it lists are
+             gone. A run of verification/differential/run.sh rewrites the file. Headlines
+             whose statement reaches no generated function that a case ran: 4 of 18.
  ungenerated 12 Commonware items are not generated (extractor/not-generated.allow): 4 still
              to generate, 8 modelled with the runtime this phase. Headlines whose statement
-             reaches one: 7 of 19. TRUST.md lists each item with why and the headlines that
+             reaches one: 6 of 18. TRUST.md lists each item with why and the headlines that
              reach it.
 ```
 
@@ -648,13 +660,17 @@ more. How tightly the exception is bounded depends on the statement:
                                  pass through. The copy may be either blob of the partition
  Metadata clauses alone          a disk where a blob of the partition passes the check
  (Metadata.Safety.Torn)          (torn_crc). A whole copy passes it too
- journal interface (Live,        a disk that passes the check (torn_crc). Fresh does not
- Appends, Fresh)                 pin Keeps either, so these say nothing of the bytes a
-                                 crash leaves. Journal.Spec pins it to a unit torn (TornAt)
-                                 at the world of the crash (torn_pin, open_torn_pin), and
-                                 the generated journal has no instance of Spec yet
+ journal interface (Live,        a crash state with a unit a reopen checks (a checkpoint
+ Appends, Fresh)                 copy, a CRC slot of a page of the blob of a section of the
+                                 view, for the open of Spec of any section blob) that passes
+                                 the check and is torn (TornAt) at the world of the crash
+                                 (torn_pin; open_torn_pin of Spec for the open). Fresh does
+                                 not pin Keeps, so these say nothing of the bytes a crash
+                                 leaves, and the generated journal has no instance of Spec
+                                 yet
  paged writer                    no exception: its crash clauses give a lower bound that
-                                 needs no premise on the checksum
+                                 needs no premise on the checksum. An upper bound needs
+                                 one (torn_page_coincidence)
 ```
 
 These bounds are not tight yet. Each is met by some crash states that need no coincidence,
@@ -662,19 +678,29 @@ kernel-checked in Proofs/JournalTornScope.lean for the journal's pin:
 
 ```text
  crash state                                         why the bound takes it   example
- an older copy left whole, where a resize landed     TornAt counts a write    state1_excused
- and the write over the copy before it was dropped   as torn when a later
-                                                     write was dropped
  one write that landed whole over part of a copy     TornAt counts a write    state2_excused
                                                      over part of a copy as
                                                      a tear
  a torn stale copy beside a whole copy that a        either copy may carry    state3_excused
  reopen takes                                        the exception
+ a copy cut short by a resize that landed with no    TornAt counts such a     state5_excused
+ write logged                                        resize as a tear
+ one write that landed whole over part of a page of  the pin of an open      state6_open
+ a section blob, for an open                         takes any section key:
+                                                     the open reads every
+                                                     blob
 ```
 
-The first two come from `TornAt` (Runtime/TornUnit.lean), so the Metadata bound has them
-too, and the third from a bound that may pick either blob. So no bound here shows that the
-exception is a torn write that a reopen reads.
+The first and third come from `TornAt` (Runtime/TornUnit.lean), so the Metadata bound has them
+too, the second from a bound that may pick either blob, and the fourth from the scope of the
+page pin of an open. The pin of sync and commit takes only the blobs of the sections of the
+view, so it refuses that page for a view whose items lie in another section
+(`state6_refused`). The third stays: the runtime model logs a reset that failed part way as a resize to
+the length it reached, and the pin of the open needs that stopped reset torn (`state5_stop`,
+`checkpoint_open_stopPin`). So no bound here shows that the exception is a torn write that a
+reopen reads. An older copy that a resize leaves whole after a later write over it was dropped
+is no such state: a resize may come with an older landed write that ends at its length, so that
+crash is whole (`state1_refused`).
 
 Without the bound of `Pinned`, the Metadata formula held with every disk that passes the check
 as the exception (`script_then_open_real_lax`, Proofs/Interface/MetadataMutants.lean). No
@@ -913,11 +939,11 @@ fields.
 The limits, each stated in DESIGN.md and TRUST.md:
 
 - A panic in a body that the targets key `unwind_edges` selects (State of the claims lists
-  them) runs the drops that rustc's cleanup chain runs there, then goes on. In every other body
-  a panic ends the run at once: Rust goes on to run the destructors of live locals while it
-  unwinds, and the model does not. The key selects no body of `commonware_storage`, and of the
-  paged writer not `append`, `truncate` or `Recovery::open`. A post whose panic outcome
-  is never shows that no panic happens, so no unwind runs, and such a theorem is not affected.
+  them) runs the drops that rustc's cleanup chain runs there, then goes on. Every other body
+  passes a panic on at once, without the drops of its own frame: Rust runs the destructors of
+  its live locals while it unwinds, and the model does not. The key selects some bodies of the
+  paged writer and of Metadata, and no body of the journal. A post whose panic outcome is never
+  shows that no panic happens, so no unwind runs, and such a theorem is not affected.
   The panic outcome of a post carries no world. But a post that allows a panic, and a fact of
   every visited world (`M.Always`, `wpv`), cover the worlds up to the panic only. They say
   nothing of the worlds that the destructors of the unwind pass through in a body the key does
@@ -1125,10 +1151,12 @@ The last complete mutation check judged 291 mutants over nine harnesses and caug
 definition, so a mutant cannot edit an occurrence the cases may not reach.
 
 Not every clause of the interface is judged. differential/CLAUSES.md lists, per clause, the
-cases that drive it and the mutant that violates it. Fourteen stated clauses have no case that
-judges them and no mutant: the four of `Metadata::start_sync` and the await of its handle,
-the seven of `read_range` and `read_tail` of the paged writer, and the three that bound the
-torn exception of the journal (`torn_crc`, `torn_pin`, `open_torn_pin`). The clause of
+cases that drive it and the mutant that violates it. Twenty-six stated clauses have no case that
+judges them and no mutant: the five of `Metadata::start_sync` and the await of its handle, the
+seven of `read_range` and `read_tail` of the paged writer, the four of `read_up_to` of the paged
+writer and its sealed handle, the eight of `Sealed::replay` and `Replay`, and the two that pin
+the torn exception of the journal (`torn_pin`, `open_torn_pin`).
+The build checks this sentence against the rows (Differential/ClausesPage.lean). The clause of
 `Journal::read` is not run, since that function is not generated.
 
 differential/README.md lists the harnesses: what each runs on the Rust side and on the Lean
@@ -1257,8 +1285,9 @@ Stated here so nobody has to find them. Each is in DESIGN.md or TRUST.md with it
   Evidence for `owner.rs` there is its own test suite (loom models, Miri).
 - A panic in a body that the targets key `unwind_edges` does not select ends the run without
   the destructors Rust runs while it unwinds (Destructors). State of the claims lists the
-  bodies that run them. No body of the storage crate is among them, so nothing is claimed of
-  what the unwind of a panic in a Metadata or journal call does.
+  bodies that run them. Of the storage crate only some bodies of Metadata are among them, so
+  nothing is claimed of the drops of the frames of a journal call, or of a Metadata body the
+  key does not select, while a panic unwinds through them.
 - A storage read is taken at one instant. The `Blob` contract allows a read that overlaps a
   write to see different stages of it. No proof reasons about such a read (Proofs/ReadSites.lean
   fails the build otherwise), and each headline that reaches a read says so under what it
@@ -1273,8 +1302,8 @@ Stated here so nobody has to find them. Each is in DESIGN.md or TRUST.md with it
   values and a bounded number of entries. Each headline's sentence in HEADLINES.md states
   its own.
 - A statement that names the journal only as some instance of `Fresh` says nothing of the
-  bytes a crash leaves: `Fresh` pins neither `Keeps` nor `Torn`
-  (Proofs/Interface/JournalReal.lean). Such a statement holds as well of a journal whose sync
+  bytes a crash leaves: `Fresh` bounds the torn exception `Torn` (`torn_pin`) but does not pin
+  `Keeps`, which an instance may take true of every disk (Proofs/Interface/JournalReal.lean). Such a statement holds as well of a journal whose sync
   and commit write nothing and return Ok. The open of a disk that a crash left (`init_spec`) has no instance
   at the generated journal yet.
 - The paged crash statement over a whole script (`script_then_reboot_real`) shows only that
@@ -1282,15 +1311,25 @@ Stated here so nobody has to find them. Each is in DESIGN.md or TRUST.md with it
   the synced bytes of some point of the script, and the start is such a point. On an empty
   blob it does not exclude a recovery of no byte after a sync that returned Ok.
   `prefix_then_reboot_real` gives the bytes synced at the end of each prefix that returned
-  Ok. Neither gives an upper bound on the recovered bytes.
+  Ok. Neither gives an upper bound on the recovered bytes, and none holds without a premise
+  on the checksum: after recovery, an append of seven bytes and `start_sync`, a crash that
+  keeps the CRC record of the page write and none of the bytes it covers recovers seven zero
+  bytes that no call appended, as the CRC-32C of the appended bytes is that of seven zeros
+  (`torn_page_coincidence`).
 - The Metadata crash statement over a whole script (`script_then_open_real`) has the same
   form. Example: put an entry and sync (Ok), then crash inside a later sync. That statement
   alone does not exclude an open that returns the entries of before the script.
   `prefix_then_open_real` excludes it.
-- No clause of the paged Spec states the handle that `Writer::start_sync` or `Writer::seal`
-  returns: an instance whose handles panic when awaited meets Spec. At the generated writer,
-  the await of the handle of `start_sync` is stated (`startAwait_real`): Ok makes every byte
-  durable. Nothing states the handle of `seal`.
+- The Metadata crash statements (`script_real`, `script_then_open_real`,
+  `prefix_then_open_real`) name the store as some instance of `Pinned`, and their scripts are
+  calls of `Call`: `get`, `put`, `remove`, `sync`, `clear`, `get_mut`, `put_sync`, `keys` and
+  `retain`. `Pinned` states no clause of `destroy`, so a store whose `destroy` always returns
+  an error and removes no blob meets it as well. Only `destroy_ok` of `Spec`, which the
+  generated store meets (`realSpecFull`), refutes such a store (`destroyErr_no_spec` of
+  Proofs/Interface/MetadataMutants.lean).
+- The paged Spec states the await of the handle that `Writer::start_sync` or `Writer::seal`
+  returns right after the call (`startSyncAwait_spec`, `sealAwait_spec`): Ok makes every byte
+  durable. An await after later calls on the writer or the sealed handle is not stated.
 - The healthy-run clauses of the Metadata and journal interfaces (`init_ok`, `sync_ok` and
   the others built with `okPost`) allow a panic in their post. Where a clause of the same
   call that is not about a healthy run excludes a panic (`sync_spec` beside `sync_ok`),
@@ -1298,8 +1337,10 @@ Stated here so nobody has to find them. Each is in DESIGN.md or TRUST.md with it
 - Some premises are conveniences of the proofs, not limits of the Rust. The paged statements
   ask that the open of the blob be held, and a released one runs the same. The journal
   statements ask for a tail blob that is not full, where Rust's `Journal::init` rolls over to
-  the next blob, and for room for six more versions of the checkpoint where it has no
-  watermark (`ScopeJ` of Proofs/JournalRealScope.lean).
+  the next blob, for room for six more versions of the checkpoint where it has no watermark
+  (`ScopeJ` of Proofs/JournalRealScope.lean), and for a configuration whose blobs and two more
+  pages fit the file limit (`CfgFits` of Proofs/JournalRealScopeRest.lean), even of
+  `Journal::init` on a storage with no blob, where Rust checks no such bound.
 - A `Bytes` whose owner type the runtime's table does not decode drops through a destructor
   without a body. The theorems whose runs may drop one assume that it takes no lock
   (`LawProof.OwnerDropsRun`, Unsafe code and raw memory), and are listed apart from the
@@ -1314,8 +1355,8 @@ Stated here so nobody has to find them. Each is in DESIGN.md or TRUST.md with it
   it.
 - The differential tests sample. They run one task on the deterministic runtime, a minority of
   the generated functions, on the inputs their cases draw: State of the claims counts them by harness, and
-  differential/COVERAGE.md lists each function with the harnesses that ran it. Fourteen
-  stated clauses have no case that judges them (The differential suite).
+  differential/COVERAGE.md lists each function with the harnesses that ran it. Some
+  stated clauses have no case that judges them (The differential suite counts them by kind).
 - Known defects of the translation and models that differ from what they model are listed in
   TRUST.md and counted in State of the claims. A headline names the models its statement
   reaches, not the defects of the translation.

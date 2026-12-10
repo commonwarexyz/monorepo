@@ -1,6 +1,6 @@
-# Inputs for the select pass and for calls of bytes, parking_lot and tokio. They need the select
-# macro or one of those crates, so they are modules of a crate that cargo builds, instead of
-# single files.
+# Inputs for the select pass and for calls of ahash, bytes, parking_lot and tokio. They need the
+# select macro or one of those crates, so they are modules of a crate that cargo builds, instead
+# of single files.
 # tests/run.sh extracts one root per case.
 [package]
 name = "select_cases"
@@ -9,6 +9,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+ahash = { version = "=0.8.12", default-features = false, features = ["std"] }
 bytes = "=1.12.1"
 commonware-macros = { path = "../../../../macros" }
 hashbrown = { version = "0.17", default-features = false }

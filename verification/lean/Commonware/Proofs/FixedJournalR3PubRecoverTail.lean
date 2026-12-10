@@ -134,7 +134,8 @@ theorem holdsCopy_world (G : Geom) (q : String) (hne : G.part ≠ q) (i : Nat) (
     HoldsCopy (world G q).disk q i wr #[] (NoCounter.fileAt q i) := by
   match i, hi with
   | 0, _ =>
-    refine ⟨by rw [hid]; rfl, rfl, rfl, rfl, rfl, ?_, rfl, fun _ h => absurd h List.not_mem_nil⟩
+    refine ⟨by rw [hid]; rfl, rfl, rfl, rfl, rfl, ?_, rfl, fun _ h => absurd h List.not_mem_nil,
+      .inl rfl⟩
     intro j g hj hg
     rcases j with _ | _ | _ | j
     · exact absurd hid.symm hj
@@ -146,7 +147,8 @@ theorem holdsCopy_world (G : Geom) (q : String) (hne : G.part ≠ q) (i : Nat) (
       intro h; simp [blob0File] at h; exact hne h.1
     · simp [world] at hg
   | 1, _ =>
-    refine ⟨by rw [hid]; rfl, rfl, rfl, rfl, rfl, ?_, rfl, fun _ h => absurd h List.not_mem_nil⟩
+    refine ⟨by rw [hid]; rfl, rfl, rfl, rfl, rfl, ?_, rfl, fun _ h => absurd h List.not_mem_nil,
+      .inl rfl⟩
     intro j g hj hg
     rcases j with _ | _ | _ | j
     · simp only [world, List.getElem?_cons_zero, Option.some.injEq] at hg

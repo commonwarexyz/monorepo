@@ -550,6 +550,7 @@ def memOps (store : A' → A') (keep : List A' → List A') : Ops (List A') A' U
   pruningBoundary _ := pure 0
   partition _ := ""
   pageSize _ := pure ⟨1, by decide⟩
+  itemsPerBlob _ := ⟨1, by decide⟩
 
 /-- The read of the journal in memory: `get` of the list and the position, an error where it
 answers nothing. -/
@@ -822,9 +823,9 @@ end reopen
 `Torn` is the exception of the clauses of sync and commit, and `OpenTorn` that of init: a
 crash state may hold a torn image of their writes instead of keeping the items. An exception
 that holds of every disk empties its clause: with `Torn := True` the clauses of sync and commit
-say nothing of a crash. `torn_crc` and `Spec.open_torn_crc` bound both by disks whose bytes
-pass the check of a reopen (`CrcOf`), and `Spec.torn_pin` and `Spec.open_torn_pin` pin both by
-the storage model at the world of the crash (section exceptions). The class closed here: an
+say nothing of a crash. `Live.torn_pin` and `Spec.open_torn_pin` pin both by the storage model
+at the world of the crash (section exceptions), so both are disks whose bytes pass the check of a
+reopen (`CrcOf`, `TornPin.crcOf`, `Spec.open_torn_crc`). The class closed here: an
 instance whose exception holds of a disk on which no check of a reopen passes. Each theorem
 below takes any instance of `Fresh` (of `Spec` for `OpenTorn`) whose exception holds of such a
 disk at every handle, in a crash at some world, and derives `False`.
@@ -891,14 +892,14 @@ theorem not_crcEnds_of_empty {part : String} {d : Disk}
   exact absurd hc.1 (by simp)
 
 /-- An exception that holds, at every handle, of a disk on which no check of a reopen passes at
-any page size contradicts `torn_crc`: every instance of `Fresh` has a handle
+any page size contradicts `torn_pin`: every instance of `Fresh` has a handle
 (`Fresh.fresh_handle`). -/
 theorem no_fresh_of_torn {ops : Ops S' A' X C} (sp : Fresh ops) (D : C → Disk)
     (hD : ∀ cfg ps, ¬ CrcPasses (ops.partition cfg) ps (D cfg))
     (ht : ∀ a s w, sp.Rep a s w → ∃ v, sp.Torn s w v (D a.cfg)) : False := by
   obtain ⟨a, s, w, h, -⟩ := sp.fresh_handle
   obtain ⟨v, hv⟩ := ht a s w h
-  obtain ⟨ps, -, hc⟩ := sp.torn_crc a s w v _ h hv
+  obtain ⟨ps, -, hc⟩ := (sp.torn_pin a s w v _ h hv).tornPin.crcOf
   exact hD a.cfg _ hc
 
 /-- No instance of `Fresh` takes every disk as a torn image of sync and commit. -/
@@ -976,11 +977,11 @@ theorem openTornAll_no_spec {ops : Ops S' A' X C} (sp : Spec ops)
 
 /-! ### The exceptions are pinned by the storage model
 
-`Spec.torn_pin` and `Spec.open_torn_pin` pin an exception in a crash at world `v` to a crash
-state of `v` with a unit that a reopen checks torn at `v` (`TornPin`). Bytes alone cannot pin
-it: a checkpoint copy that a commit wrote whole passes the check of a reopen with no
-coincidence. So the lax twin, whose exceptions are every disk that passes the check, is no
-instance: `junkDisk` passes the check and no crash leaves it (`lax_open_refused`,
+`Live.torn_pin` and `Spec.open_torn_pin` pin an exception in a crash at world `v` to a crash
+state of `v` with a unit that a reopen checks torn at `v` (`TornPinV`, `TornPin`). Bytes
+alone cannot pin it: a checkpoint copy that a commit wrote whole passes the check of a reopen
+with no coincidence. So the lax twin, whose exceptions are every disk that passes the check, is
+no instance: `junkDisk` passes the check and no crash leaves it (`lax_open_refused`,
 `lax_torn_refused`). Nor is a crash state of a world with nothing in flight and only SYNC writes
 logged an exception: such a world tears no unit (`not_tornAt_settled`).
 -/
@@ -1025,15 +1026,15 @@ theorem lax_open_refused {ops : Ops S' A' X C} (sp : Spec ops) (cfg : C) (w u : 
     ⟨ps, hps, .inl ⟨_, by simp [Metadata.blobNames], junkDisk_crc _⟩⟩
   exact not_tornPin_junk _ (sp.open_torn_pin cfg w u _ (hlax _ hc))
 
-/-- No instance of `Spec` takes every disk that passes the check of a reopen as an exception of
+/-- No instance of `Live` takes every disk that passes the check of a reopen as an exception of
 a sync or commit of a handle, in a crash at any world `v`. -/
-theorem lax_torn_refused {ops : Ops S' A' X C} (sp : Spec ops) {a : View A' C} {s : S'}
+theorem lax_torn_refused {ops : Ops S' A' X C} (sp : Live ops) {a : View A' C} {s : S'}
     {w : World} (v : World) (h : sp.Rep a s w) {ps : core.num.nonzero.NonZero U16}
     (hps : ops.pageSize a.cfg = pure ps) : ¬ ∀ d, CrcOf ops a.cfg d → sp.Torn s w v d :=
   fun hlax => by
     have hc : CrcOf ops a.cfg (junkDisk (ops.partition a.cfg)) :=
       ⟨ps, hps, .inl ⟨_, by simp [Metadata.blobNames], junkDisk_crc _⟩⟩
-    exact not_tornPin_junk _ (sp.torn_pin a s w v _ h (hlax _ hc))
+    exact not_tornPin_junk _ (sp.torn_pin a s w v _ h (hlax _ hc)).tornPin
 
 end exceptions
 

@@ -1,0 +1,1341 @@
+diff --git a/verification/extractor/tests/droplogs/src/lib.rs b/verification/extractor/tests/droplogs/src/lib.rs
+index 06d86042bd..8b4c4696a5 100644
+--- a/verification/extractor/tests/droplogs/src/lib.rs
++++ b/verification/extractor/tests/droplogs/src/lib.rs
+@@ -67,6 +67,8 @@ mod rdx_order_destruct;
+ mod rdx_uw_writer;
+ #[path = "../../inputs/rdx_uw_meta.rs"]
+ mod rdx_uw_meta;
++#[path = "../../inputs/rdx_uw_wait.rs"]
++mod rdx_uw_wait;
+ #[path = "../../inputs/rdx_uw_rpit.rs"]
+ mod rdx_uw_rpit;
+ #[path = "../../inputs/rdx_uw_args.rs"]
+@@ -702,6 +704,20 @@ fn rows() -> Vec<(String, String)> {
+         add(&format!("uw_meta remove n={n}"), sync(|l| rdx_uw_meta::remove_at(l, n)));
+         add(&format!("uw_meta empty n={n}"), sync(|l| rdx_uw_meta::empty_at(l, n)));
+     }
++    // The shapes of Metadata's wait (rdx_uw_wait): a wait through the handle whose completion
++    // yields or panics, a wait without a completion, and a destroy whose wait or removal panics.
++    for m in [Cancel, End] {
++        let k = if matches!(m, Cancel) { "cancel" } else { "end" };
++        add(&format!("uw_wait f y {k}"), run(|l| rdx_uw_wait::f(l, y(), true), m));
++        add(&format!("uw_wait f boom {k}"), run(|l| rdx_uw_wait::f(l, Boom, true), m));
++    }
++    add("uw_wait idle", run(|l| rdx_uw_wait::f(l, Boom, false), End));
++    for m in [Cancel, End] {
++        let k = if matches!(m, Cancel) { "cancel" } else { "end" };
++        add(&format!("uw_wait d {k}"), run(|l| rdx_uw_wait::d(l, y(), y()), m));
++    }
++    add("uw_wait d boom y", run(|l| rdx_uw_wait::d(l, Boom, y()), End));
++    add("uw_wait d y boom", run(|l| rdx_uw_wait::d(l, y(), Boom), End));
+     for (a, b) in [(1, 2), (9, 5), (5, 9)] {
+         add(&format!("slice vec {a}{b}"), sync(|l| rdx_slice_drop::vec_two(l, a, b)));
+     }
+@@ -1078,6 +1094,15 @@ const EXPECTED: &[(&str, &str)] = &[
+     ("uw_meta empty n=0", "59"),
+     ("uw_meta remove n=18446744073709551615", "P 129"),
+     ("uw_meta empty n=18446744073709551615", "P 59"),
++    ("uw_wait f y cancel", "53129"),
++    ("uw_wait f boom cancel", "P 53129"),
++    ("uw_wait f y end", "51329"),
++    ("uw_wait f boom end", "P 53129"),
++    ("uw_wait idle", "329"),
++    ("uw_wait d cancel", "53129"),
++    ("uw_wait d end", "51239"),
++    ("uw_wait d boom y", "P 53129"),
++    ("uw_wait d y boom", "P 51239"),
+     ("slice vec 12", "12"),
+     ("slice vec 95", "P 95"),
+     ("slice vec 59", "P 59"),
+diff --git a/verification/extractor/tests/inputs/rdx_uw_wait.roots b/verification/extractor/tests/inputs/rdx_uw_wait.roots
+new file mode 100644
+index 0000000000..b30471215d
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_uw_wait.roots
+@@ -0,0 +1 @@
++"rdx_uw_wait::d", "rdx_uw_wait::D::Drop", "rdx_uw_wait::Tk::Clone"
+diff --git a/verification/extractor/tests/inputs/rdx_uw_wait.rs b/verification/extractor/tests/inputs/rdx_uw_wait.rs
+new file mode 100644
+index 0000000000..d0d6cf77dd
+--- /dev/null
++++ b/verification/extractor/tests/inputs/rdx_uw_wait.rs
+@@ -0,0 +1,121 @@
++// The shapes of Metadata's wait for a started sync under unwind edges
++// (storage/src/metadata/storage.rs). A method that borrows the store by &mut awaits a clone of
++// the completion the store keeps and clears it once the completion returns
++// (Inner::wait_for_pending). A method that borrows the handle by &mut lends it the store inside
++// its box (Metadata::wait_for_sync). An owner of the store awaits that wait, moves the copies out
++// of its state and drops them, then awaits a removal while it holds the rest (Inner::destroy).
++// When the awaited completion panics, its own frame drops the clone, then the lenders drop the
++// store as the wait left it, then the frames above.
++use core::future::Future;
++use core::sync::atomic::{AtomicUsize, Ordering};
++
++/// A value whose drop appends its number to the log, one decimal digit per drop: the log v
++/// becomes 10 v + id.
++pub struct D {
++    pub log: &'static AtomicUsize,
++    pub id: usize,
++}
++
++impl Drop for D {
++    fn drop(&mut self) {
++        let v = self.log.load(Ordering::Relaxed);
++        self.log.fetch_add(v * 9 + self.id, Ordering::Relaxed);
++    }
++}
++
++/// A completion. A clone of completion i is completion i + 4.
++pub struct Tk {
++    pub d: D,
++}
++
++impl Clone for Tk {
++    fn clone(&self) -> Self {
++        Tk {
++            d: D {
++                log: self.d.log,
++                id: self.d.id + 4,
++            },
++        }
++    }
++}
++
++impl Tk {
++    /// The await of a completion: it waits for w, which may panic.
++    async fn wait<W: Future<Output = ()>>(self, w: W) {
++        w.await;
++    }
++}
++
++/// The state of a store: the completion of a started sync, if any, and its copies.
++pub struct St {
++    pub pending: Option<Tk>,
++    pub blobs: D,
++}
++
++/// A store: its context and its state.
++pub struct In {
++    pub ctx: D,
++    pub state: St,
++}
++
++impl In {
++    /// The shape of Inner::wait_for_pending: the await of a clone of the kept completion, then
++    /// the drop and replace of the kept one.
++    async fn wait_for_pending<W: Future<Output = ()>>(&mut self, w: W) -> u64 {
++        let Some(completion) = &self.state.pending else {
++            return 0;
++        };
++        completion.clone().wait(w).await;
++        self.state.pending = None;
++        1
++    }
++
++    /// The shape of Inner::destroy: the owner waits, drops the copies of its state, then awaits
++    /// a removal while it holds the rest.
++    async fn destroy<W: Future<Output = ()>, R: Future<Output = ()>>(mut self, w: W, r: R) -> u64 {
++        let n = self.wait_for_pending(w).await;
++        let St { blobs, .. } = self.state;
++        drop(blobs);
++        r.await;
++        n
++    }
++}
++
++/// The handle: the store in a box.
++pub struct Md(pub Box<In>);
++
++impl Md {
++    /// The shape of Metadata::wait_for_sync.
++    async fn wait_for_sync<W: Future<Output = ()>>(&mut self, w: W) -> u64 {
++        self.0.wait_for_pending(w).await
++    }
++}
++
++/// A store with context 3, completion 1 and copies 2.
++fn store(log: &'static AtomicUsize, pending: bool) -> In {
++    In {
++        ctx: D { log, id: 3 },
++        state: St {
++            pending: if pending { Some(Tk { d: D { log, id: 1 } }) } else { None },
++            blobs: D { log, id: 2 },
++        },
++    }
++}
++
++/// A wait through the handle, then the drop of the handle, under a guard 9.
++pub async fn f<W: Future<Output = ()>>(log: &'static AtomicUsize, w: W, pending: bool) {
++    let _g = D { log, id: 9 };
++    let mut m = Md(Box::new(store(log, pending)));
++    let _n = m.wait_for_sync(w).await;
++    drop(m);
++}
++
++/// A destroy of a store, under a guard 9.
++pub async fn d<W: Future<Output = ()>, R: Future<Output = ()>>(
++    log: &'static AtomicUsize,
++    w: W,
++    r: R,
++) {
++    let _g = D { log, id: 9 };
++    let _n = store(log, true).destroy(w, r).await;
++}
+diff --git a/verification/extractor/tests/lean/rdx_uw_wait.lean b/verification/extractor/tests/lean/rdx_uw_wait.lean
+new file mode 100644
+index 0000000000..daf8d20b3c
+--- /dev/null
++++ b/verification/extractor/tests/lean/rdx_uw_wait.lean
+@@ -0,0 +1,71 @@
++
++/-! ## The logs of the Rust program
++
++Each destructor of the program appends its digit to one atomic counter (the log v becomes
++10 v + d). The checks below state the log of the Rust program (tests/droplogs runs it) after
++its future is polled once and dropped (cancel), or awaited to its end, and whether a panic ended
++the run. An awaited future yields once (M.yield) or panics at its first poll (M.panic). -/
++
++/-- The world a program ends in, and whether a panic ended it. -/
++def logRun {α : Type} : Commonware.Prog α → World → Option (Bool × World)
++  | .ret _, w => some (false, w)
++  | .panic, w => some (true, w)
++  | .op e k, w =>
++    match w.exec e with
++    | .next r w' => logRun (k r) w'
++    | _ => none
++  | .mark _ p, w => logRun p w
++  | _, _ => none
++
++/-- Whether a panic ended body, and the log it leaves. -/
++def logOf (body : core.sync.atomic.Atomic Usize → M Unit) : Option (Bool × Nat) :=
++  match (core.sync.atomic.Atomic_Usize.new (0 : Usize)).run 40 (World.init []) with
++  | .ok c w0 =>
++    match logRun ((body c).tree 80) w0 with
++    | some (p, w1) =>
++      match (core.sync.atomic.Atomic_Usize.load c core.sync.atomic.Ordering.Relaxed).run 10 w1 with
++      | .ok v _ => some (p, v.val.toNat)
++      | _ => none
++    | none => none
++  | _ => none
++
++/-- The future polled once, then dropped. -/
++def cancelled {α : Type} (mk : core.sync.atomic.Atomic Usize → M (Future α)) :
++    Option (Bool × Nat) :=
++  logOf fun c => do
++    let fut ← mk c
++    let (_, rest) ← M.pollOnce fut
++    M.cancel rest
++
++/-- The future awaited to its end. -/
++def finished {α : Type} (mk : core.sync.atomic.Atomic Usize → M (Future α)) :
++    Option (Bool × Nat) :=
++  logOf fun c => do
++    let fut ← mk c
++    let _ ← Future.await fut
++    pure ()
++
++-- Rust: the wait through the handle awaits clone 5 of completion 1. The clone drops at the end
++-- of its await (5) and the wait clears completion 1 (1). Then the handle drops its store (3, 2),
++-- then the guard (9). Dropped at the wait, the clone drops first, then the store (3, 1, 2).
++example : finished (fun c => rdx_uw_wait.f c M.yield true) = some (false, 51329) := by rfl
++example : cancelled (fun c => rdx_uw_wait.f c M.yield true) = some (false, 53129) := by rfl
++
++-- The completion panics: the frame of its await drops the clone (5), then the wait runs what
++-- its lenders lent it, the store as the wait left it (3, 1, 2), then the guard. A wait that did
++-- not run its lent would log 59.
++example : finished (fun c => rdx_uw_wait.f c M.panic true) = some (true, 53129) := by rfl
++example : cancelled (fun c => rdx_uw_wait.f c M.panic true) = some (true, 53129) := by rfl
++
++-- Without a completion the wait returns at once: the store drops (3, 2), then the guard.
++example : finished (fun c => rdx_uw_wait.f c M.panic false) = some (false, 329) := by rfl
++
++-- destroy owns the store and lends it to the wait: the clone (5), the completion (1), the
++-- copies it moves out (2), then the rest at its end (3), then the guard.
++example : finished (fun c => rdx_uw_wait.d c M.yield M.yield) = some (false, 51239) := by rfl
++example : cancelled (fun c => rdx_uw_wait.d c M.yield M.yield) = some (false, 53129) := by rfl
++
++-- The completion panics: the clone (5), then the store as the wait left it (3, 1, 2), then the
++-- guard. The removal panics after the copies dropped: the rest of the store (3), then the guard.
++example : finished (fun c => rdx_uw_wait.d c M.panic M.yield) = some (true, 53129) := by rfl
++example : finished (fun c => rdx_uw_wait.d c M.yield M.panic) = some (true, 51239) := by rfl
+diff --git a/verification/extractor/tests/run.sh b/verification/extractor/tests/run.sh
+index 099aaaa3d7..7f24f82a9b 100755
+--- a/verification/extractor/tests/run.sh
++++ b/verification/extractor/tests/run.sh
+@@ -1961,6 +1961,10 @@ gen_cases+=(rdx_uw_writer)
+ # step fails while it owns its key, its value or the previous entry, and a remove and a
+ # constructor that fail at a checked step while they own the removed entry or the blob handle.
+ gen_cases+=(rdx_uw_meta)
++# The shapes of Metadata's wait for a started sync (rdx_uw_wait): a wait that borrows the store
++# and awaits a clone of its completion, through the handle that lends it the store in a box, and
++# from the owner that destroys the store, with the completion or the removal panicking.
++gen_cases+=(rdx_uw_wait)
+ # The future of a trait method declared with impl Future, awaited at a type parameter, owes what
+ # the future of every impl of the method owes once its poll panicked (drops_gen.rs
+ # rpitit_owes_nothing). rdx_uw_rpit: an async fn, an async block, two forwards, a provided method,
+@@ -2129,6 +2133,23 @@ for name in "${gen_cases[@]}"; do
+             echo "ok   gen_${name}_stale (a cursor step that loses the previous entry fails)"
+         fi
+     fi
++    if [ "$name" = rdx_uw_wait ]; then
++        # The completion panics while the wait borrows the store, and the unwind edge of its await
++        # runs what the lenders lent it. Without that lent the store is lost: f logs P 59 where
++        # Rust logs P 53129.
++        f="$tmp/out/$name/Funs.lean"
++        aw='(Future.await __awaitee))$'
++        sed -i "/^def rdx_uw_wait.In.wait_for_pending.closure_0 /,/^def /{/$aw/s/\] ++ lent.map fun lent_e => lent_e self) (M.withDrops/]) (M.withDrops/}" "$f"
++        if grep -q "++ lent.map fun lent_e => lent_e self) (M.withDrops .*$aw" "$f" || ! grep -q "$aw" "$f"; then
++            echo "FAIL gen_${name}_stale: the edit changes nothing"; failed=1
++        elif gen_lean "$name"; then
++            echo "FAIL gen_${name}_stale: an await that loses the lent store gives the logs of the Rust program"; failed=1
++        elif ! grep -q 'some (true, 53129)' "$tmp/$name.lean.log"; then
++            echo "FAIL gen_${name}_stale: the edit breaks the file elsewhere than the check of f"; failed=1
++        else
++            echo "ok   gen_${name}_stale (an await that loses the lent store fails)"
++        fi
++    fi
+     if [ "$name" = rdx_uw_fnst ]; then
+         # fill's drops run around the call of its callable, on the callable as it was before
+         # the call: the logs are no longer those of the Rust program.
+diff --git a/verification/lean/Commonware/Proofs/FixedJournalLawsRealOpsRest.lean b/verification/lean/Commonware/Proofs/FixedJournalLawsRealOpsRest.lean
+index 978d4c91c3..c9503a35b8 100644
+--- a/verification/lean/Commonware/Proofs/FixedJournalLawsRealOpsRest.lean
++++ b/verification/lean/Commonware/Proofs/FixedJournalLawsRealOpsRest.lean
+@@ -224,7 +224,7 @@ theorem sync_calm (hw : WriteRule) {s : Store} {w : World} (hl : Live s w)
+   | none =>
+     exact sync_calm_idle keptByBlobOps_true hw (hl.idle_of_none hp) hroom hfit trivial
+   | some c =>
+-    rw [sync_some hp]
++    rw [sync_some hp (hl.fut_ne_panic hp)]
+     refine hl.wp_completion hp _ _ (fun w' hi _ _ _ => ?_) (fun e w' hx _ _ => ?_)
+       (fun _ _ => trivial)
+     · exact sync_calm_idle keptByBlobOps_true hw hi hroom hfit trivial
+@@ -247,7 +247,7 @@ theorem sync_calm_rest (hI : KeptByBlobOps I) (hw : WriteRule) {s : Store}
+   · exact sync_calm_idle hI hw hi hroom hfit hd
+   · have := hb.inflight
+     simp [hidle] at this
+-  · rw [sync_some hx.started.stored, hx.wp_completion]
++  · rw [sync_some hx.started.stored hx.fut_ne_panic, hx.wp_completion]
+     split
+     · trivial
+     · show wp (core.mem.drop_glue s >>= fun _ => pure (core.result.Result.Err
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealCommitWorlds.lean b/verification/lean/Commonware/Proofs/MetadataRealCommitWorlds.lean
+index ca2edb4e70..b8b03fb950 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealCommitWorlds.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealCommitWorlds.lean
+@@ -740,7 +740,7 @@ theorem sync_live_alwaysW
+     obtain ⟨hW1, hL1⟩ := hW s w (.inl rfl) hi (Shrinks.refl w) (fun _ => Iff.rfl) fun _ _ => rfl
+     exact (sync_idle_vW s w hi hroom hs (syncEnds_u hi) hV hC hW1 hL1).2
+   | some c =>
+-    rw [always_sync_some hp]
++    rw [always_sync_some hp (hl.fut_ne_panic hp)]
+     refine live_wait_alwaysW s w hl hp _ ht hPre (fun w1 hi hsh hk hcp => ?_)
+       (fun e w1 hf h1 => failed_drop_alwaysW s _ hV hC (.inr (.inr hf)) hf h1)
+     obtain ⟨hW1, hL1⟩ := hW _ w1 (.inr rfl) hi hsh hk hcp
+@@ -762,7 +762,7 @@ theorem start_live_alwaysW
+     obtain ⟨hW1, hL1⟩ := hW s w (.inl rfl) hi (Shrinks.refl w) (fun _ => Iff.rfl) fun _ _ => rfl
+     exact start_idle_alwaysW s w hi hroom hs hV hC hW1 hL1
+   | some c =>
+-    rw [always_start_sync_some hp]
++    rw [always_start_sync_some hp (hl.fut_ne_panic hp)]
+     refine live_wait_alwaysW s w hl hp _ ht hPre (fun w1 hi hsh hk hcp => ?_)
+       (fun e w1 hf h1 => failed_drop_alwaysW s _ hV hC (.inr (.inr hf)) hf h1)
+     obtain ⟨hW1, hL1⟩ := hW _ w1 (.inr rfl) hi hsh hk hcp
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealDestroy.lean b/verification/lean/Commonware/Proofs/MetadataRealDestroy.lean
+index 30cdbd5e40..597e2c5f53 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealDestroy.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealDestroy.lean
+@@ -83,6 +83,7 @@ theorem destroy_idle (s : Store) (w : World) (hl : LiveIdle s w) :
+   have htl : tgt s._0 < 2 := by unfold tgt; omega
+   obtain ⟨b0, b1, hb⟩ := blobs_two s._0 hv
+   obtain ⟨hcur, hsub⟩ := cursor_facts hv
++  have hmt : massert true = pure () := rfl
+ 
+   -- No started sync: `wait_for_pending` returns Ok. Then the two closes.
+   simp only [commonware_storage.metadata.storage.Metadata.destroy.closure_0,
+@@ -90,19 +91,25 @@ theorem destroy_idle (s : Store) (w : World) (hl : LiveIdle s w) :
+     commonware_storage.metadata.storage.Inner.destroy.closure_0,
+     commonware_storage.metadata.storage.Inner.wait_for_pending,
+     commonware_storage.metadata.storage.Inner.wait_for_pending.closure_0, hl.quiet,
+-    M.onDrops_pure_bind]
++    M.onDrops_pure_bind, M.unwinding_pure]
+   wp_step
+-  simp only [branch_ok, wp_pure, wp_bind, Post.bind_ok, drop_glue_blobs_wraps]
+-  refine wp_dropWraps_live hl hb (fun w2 hw2 => ?_)
++  simp only [branch_ok, wp_pure, wp_bind, Post.bind_ok, drop_glue_blobs_wraps, M.unwinding_pure]
++
++  -- Every step below runs under the drops of its unwind edge. The post allows no panic, so
++  -- those drops never run (`M.wp_unwinding`).
++  refine M.wp_unwinding _ _ _ _ (by simp [destroyPostReal])
++    (wp_dropWraps_live hl hb (fun w2 hw2 => ?_))
+ 
+   -- First iteration: remove the older copy.
+-  simp only [hcur, hsub, array_into_iter, pure_bind]
++  simp only [hcur, hsub, array_into_iter, pure_bind, M.unwinding_pure]
+   rw [wp_rustLoop_unfold]
+   simp only [array_iter_next, List.head?_cons, List.tail_cons, wp_bind, pure_bind, bind_assoc,
+     string_deref, commonware_storage.metadata.storage.BLOB_NAMES, wp_massert, index_lt_two htl,
+     blob_name htl, wp_await, true_implies, Bool.true_eq_false, false_implies, and_true,
+-    Post.bind_ok, wp_withDrops]
++    hmt, Post.bind_ok, wp_withDrops, M.unwinding_pure]
+   obtain ⟨rc, ra, rk⟩ := remove_tgt hv hw2
++  refine M.wp_unwinding _ _ _ _ (by simp [destroyPostReal]) ?_
++  try simp only [wp_withDrops, wp_await]
+   refine wp_removeFut_of hw2.idle hw2.fresh _ _ _ ?_ ?_
+   · exact oldOrNew_of hl fun d' hd' => .inl (rc d' hd')
+   intro r hr
+@@ -110,18 +117,20 @@ theorem destroy_idle (s : Store) (w : World) (hl : LiveIdle s w) :
+   | Err e =>
+     simp only [Post.bind_ok, resOf_err, branch_err, wp_bind, wp_pure, from_residual_err,
+       core.mem.drop_glue_if, Bool.false_eq_true, ite_false, drop_glue_context,
+-      drop_glue_map, wp_map, Post.withOk_ok, pure_bind]
++      drop_glue_map, wp_map, Post.withOk_ok, pure_bind, M.unwinding_pure]
+     exact oldOrNew_of hl fun d' hd' => .inl (ra d' hd')
+   | Ok v =>
+ 
+   -- Second iteration: remove the copy at the cursor.
+-  simp only [Post.bind_ok, resOf_ok, branch_ok, wp_bind, wp_pure]
++  simp only [Post.bind_ok, resOf_ok, branch_ok, wp_bind, wp_pure, M.unwinding_pure]
+   have hw3 := rk v hr
+   rw [wp_rustLoop_unfold]
+   simp only [List.head?_cons, List.tail_cons, wp_bind, Post.bind_ok, pure_bind, bind_assoc,
+     wp_massert, index_lt_two hcl, blob_name hcl, wp_await, true_implies, Bool.true_eq_false,
+-    false_implies, and_true, wp_withDrops]
++    hmt, false_implies, and_true, wp_withDrops, M.unwinding_pure]
+   obtain ⟨rc2, ra2, rk2⟩ := remove_cur hv hw3
++  refine M.wp_unwinding _ _ _ _ (by simp [destroyPostReal]) ?_
++  try simp only [wp_withDrops, wp_await]
+   refine wp_removeFut_of hw3.idle hw3.fresh _ _ _ ?_ ?_
+   · exact oldOrNew_of hl rc2
+   intro r2 hr2
+@@ -129,31 +138,34 @@ theorem destroy_idle (s : Store) (w : World) (hl : LiveIdle s w) :
+   | Err e =>
+     simp only [Post.bind_ok, resOf_err, branch_err, wp_bind, wp_pure, from_residual_err,
+       core.mem.drop_glue_if, Bool.false_eq_true, ite_false, drop_glue_context,
+-      drop_glue_map, wp_map, Post.withOk_ok, pure_bind]
++      drop_glue_map, wp_map, Post.withOk_ok, pure_bind, M.unwinding_pure]
+     exact oldOrNew_of hl ra2
+   | Ok v2 =>
+ 
+   -- The loop ends: remove the partition. PartitionMissing counts as Ok.
+-  simp only [Post.bind_ok, resOf_ok, branch_ok, wp_bind, wp_pure]
++  simp only [Post.bind_ok, resOf_ok, branch_ok, wp_bind, wp_pure, M.unwinding_pure]
+   have hw4 := rk2 v2 hr2
+   rw [wp_rustLoop_unfold]
+-  simp only [List.head?_nil, wp_bind, bind_assoc, wp_await, wp_withDrops]
++  simp only [List.head?_nil, wp_bind, bind_assoc, wp_await, wp_withDrops, M.unwinding_pure]
+   obtain ⟨pc, pa⟩ := remove_part hw4
++  refine M.wp_unwinding _ _ _ _ (by simp [destroyPostReal]) ?_
++  try simp only [wp_withDrops, wp_await]
+   refine wp_removeFut_of hw4.idle hw4.fresh _ _ _ ?_ ?_
+   · exact oldOrNew_of hl fun d' hd' => .inr (pc d' hd')
+   intro r3 _
+   cases r3 with
+   | Ok v3 =>
+     simp only [Post.bind_ok, resOf_ok, wp_bind, wp_map, drop_glue_context, drop_glue_map,
+-      pure_bind, wp_pure, Post.withOk_ok]
++      pure_bind, wp_pure, Post.withOk_ok, M.unwinding_pure]
+     exact pa
+   | Err e3 =>
+     simp only [Post.bind_ok, resOf_err, wp_bind]
+     split
+-    · simp only [drop_glue_context, drop_glue_map, pure_bind, wp_pure, Post.bind_ok, map_pure]
++    · simp only [drop_glue_context, drop_glue_map, pure_bind, wp_pure, Post.bind_ok, map_pure,
++        M.unwinding_pure]
+       exact pa
+     · simp only [drop_glue_context, drop_glue_map, pure_bind, wp_pure, core.mem.drop_glue_if,
+-        Bool.false_eq_true, ite_false, Post.bind_ok, map_pure]
++        Bool.false_eq_true, ite_false, Post.bind_ok, map_pure, M.unwinding_pure]
+       exact oldOrNew_of hl fun d' hd' => .inr (pa d' hd')
+ 
+ end Commonware.Proofs.Metadata.Real
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealDestroyHealthy.lean b/verification/lean/Commonware/Proofs/MetadataRealDestroyHealthy.lean
+index 072fca7ea2..cd76158193 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealDestroyHealthy.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealDestroyHealthy.lean
+@@ -1,5 +1,6 @@
+ import Commonware.Proofs.MetadataRealDestroyClause
+ import Commonware.Proofs.MetadataRealSyncHealthy
++import Commonware.Proofs.PagedWriterHealthy
+ 
+ /-!
+ # `destroy` on a healthy run
+@@ -104,6 +105,28 @@ theorem wph_dropWraps {α : Type} {s : Store} {w : World} (hl : LiveIdle s w) {b
+   · simp only [Post.bind_ok, wp_pure] at h
+     exact h
+ 
++/-- A first step that does not panic from `w`: on a healthy run the drops of its unwind edge
++never run. Premise: the step does not panic from `w`. -/
++theorem wph_unwinding_bind_of {α β : Type} {cs : List (M Unit)} {m : M α} {k : α → M β}
++    {Q : Post β} {w : World} (hp : m.result w ≠ .panic) (h : wph (m >>= k) Q w) :
++    wph (M.unwinding cs m >>= k) Q w := fun hH => by
++  rw [wp_unwinding_bind hp]
++  exact h ((M.UnwLe.bind (.unwinding cs m) fun _ => .refl _).healthy hH)
++
++/-- A remove issued in an idle world does not panic, whatever scope marks it runs under. -/
++theorem removeFut_ne_panic {w : World} (hi : w.pending = []) (hf : w.Fresh) (st : Storage)
++    (p : String) (nm : Option (Array U8)) (ds : List (M Unit)) :
++    (M.withDrops ds (removeFut st p nm)).result w ≠ .panic := by
++  rw [← M.result_erase, M.erase_withDrops, M.result_erase]
++  exact M.result_ne_panic (wp_removeFut_of hi hf st p nm trivial (fun _ _ => trivial))
++
++/-- The drop of the two copies of a live idle handle does not panic. -/
++theorem dropWraps_ne_panic {s : Store} {w : World} (hl : LiveIdle s w) {b0 b1 : Wrap}
++    (hb : s._0.state.blobs = #[b0, b1]) :
++    (dropWraps s._0.state.blobs.toList).result w ≠ .panic :=
++  M.result_ne_panic_of_wp (wp_dropWraps_live hl hb (Q := M.noPanicPost Unit) (k := pure)
++    fun _ _ => by simp [M.noPanicPost]) (by simp [M.noPanicPost])
++
+ /--
+ `Metadata::destroy` on a live handle without a started sync returns Ok on every healthy run.
+ 
+@@ -128,15 +151,22 @@ theorem destroy_wph (s : Store) (w : World) (hl : LiveIdle s w)
+     commonware_storage.metadata.storage.Inner.wait_for_pending,
+     commonware_storage.metadata.storage.Inner.wait_for_pending.closure_0, hl.quiet,
+     M.onDrops_bind, wph_onDrops_iff, Future.await, bind_assoc, pure_bind, branch_ok,
+-    drop_glue_blobs_wraps]
+-  refine wph_dropWraps hl hb fun w2 hw2 => ?_
++    drop_glue_blobs_wraps, M.unwinding_pure]
++
++  -- Every step below runs under the drops of its unwind edge. None of these steps panics from
++  -- its world, so those drops never run (`wph_unwinding_bind_of`).
++  refine wph_unwinding_bind_of (dropWraps_ne_panic hl hb) (wph_dropWraps hl hb fun w2 hw2 => ?_)
+ 
+   -- First iteration: remove the older copy.
+-  simp only [hcur, hsub, array_into_iter, pure_bind]
++  simp only [hcur, hsub, array_into_iter, pure_bind, M.unwinding_pure, core.mem.drop_glue_if,
++    drop_glue_context, drop_glue_map, Bool.false_eq_true, ite_false, M.unwinding_cons_pure,
++    M.unwinding_nil]
+   refine wph_bind (wph_rustLoop_unfold ?_)
+   simp only [array_iter_next, List.head?_cons, List.tail_cons, bind_assoc, pure_bind,
+     string_deref, commonware_storage.metadata.storage.BLOB_NAMES, index_lt_two htl,
+-    blob_name htl, massert_true, storage_remove, wph_withDrops_bind]
++    blob_name htl, massert_true, storage_remove, wph_withDrops_bind, M.unwinding_pure,
++    core.mem.drop_glue_if, drop_glue_context, drop_glue_map, Bool.false_eq_true, ite_false,
++    M.unwinding_cons_pure, M.unwinding_nil]
+   obtain ⟨-, -, rk⟩ := remove_tgt hv hw2
+   obtain ⟨ft, hnt, -, -⟩ := hw2.copies _ htl
+   refine wph_bind (wph_removeFut_some hw2.idle hw2.fresh _ hvp (namesFit_nameOf hp _)
+@@ -149,7 +179,9 @@ theorem destroy_wph (s : Store) (w : World) (hl : LiveIdle s w)
+   -- Second iteration: remove the copy at the cursor.
+   apply wph_rustLoop_unfold
+   simp only [List.head?_cons, List.tail_cons, bind_assoc, pure_bind,
+-    index_lt_two hcl, blob_name hcl, massert_true, wph_withDrops_bind]
++    index_lt_two hcl, blob_name hcl, massert_true, wph_withDrops_bind, M.unwinding_pure,
++    core.mem.drop_glue_if, drop_glue_context, drop_glue_map, Bool.false_eq_true, ite_false,
++    M.unwinding_cons_pure, M.unwinding_nil]
+   obtain ⟨-, -, rk2⟩ := remove_cur hv hw3
+   obtain ⟨fc, hnc, -, -⟩ := hw3.cur
+   refine wph_bind (wph_removeFut_some hw3.idle hw3.fresh _ hvp (namesFit_nameOf hp _)
+@@ -161,14 +193,16 @@ theorem destroy_wph (s : Store) (w : World) (hl : LiveIdle s w)
+ 
+   -- The loop ends: remove the partition. PartitionMissing counts as Ok.
+   apply wph_rustLoop_unfold
+-  simp only [List.head?_nil, bind_assoc, wph_withDrops_bind]
++  simp only [List.head?_nil, bind_assoc, wph_withDrops_bind, M.unwinding_pure,
++    core.mem.drop_glue_if, drop_glue_context, drop_glue_map, Bool.false_eq_true, ite_false,
++    M.unwinding_cons_pure, M.unwinding_nil]
+   refine wph_bind (wph_removeFut_none hw4.idle hw4.fresh _ hvp (namesFit_none hp)
+     fun r hr => ?_)
+   show wph _ _ _
+   rcases hr with rfl | rfl
+-  · simp only [resOf, drop_glue_context, drop_glue_map, pure_bind]
++  · simp only [resOf, drop_glue_context, drop_glue_map, pure_bind, M.unwinding_pure]
+     exact wph_pure (wph_pure ⟨(), rfl⟩)
+-  · simp only [resOf, drop_glue_context, drop_glue_map, pure_bind, ofModel]
++  · simp only [resOf, drop_glue_context, drop_glue_map, pure_bind, ofModel, M.unwinding_pure]
+     exact wph_pure (wph_pure ⟨(), rfl⟩)
+ 
+ end Commonware.Proofs.Metadata.Real.Healthy
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealDone.lean b/verification/lean/Commonware/Proofs/MetadataRealDone.lean
+index 2fafccf5dc..daf5adc27c 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealDone.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealDone.lean
+@@ -31,6 +31,7 @@ namespace Commonware.Proofs.Interface.Metadata.Real
+ open Commonware Commonware.Runtime Commonware.Glue
+ open Commonware.Proofs.Metadata (Entries setKey MError Ops realOps)
+ open Commonware.Proofs.Metadata.Real
++open Commonware.Proofs.Metadata.Real.Healthy (wph_unwinding_bind_of)
+ open commonware_storage.metadata (Config)
+ open commonware_storage.metadata.storage (Metadata)
+ 
+@@ -112,6 +113,14 @@ theorem wp_await_done {α : Type} {Q : Post α} {t : Nat}
+     wp ((completionOf t).fut >>= k) Q w :=
+   (wpv_await_done (V := fun _ => True) hp hr k trivial trivial hc ⟨hk, fun _ _ => trivial⟩).1
+ 
++/-- The await of the completion of a done sync does not panic: its reply is stored Ok. -/
++theorem DoneAt.fut_ne_panic {s : Store} {t : Nat} (hd : DoneAt s w t) :
++    (completionOf t).fut.result w ≠ .panic := by
++  have h := wp_await_done (Q := M.noPanicPost _) hd.idle hd.reply pure trivial
++    (by simp [M.noPanicPost])
++  rw [bind_pure] at h
++  exact M.result_ne_panic h
++
+ /-- The await on a healthy run: the process does not die there. -/
+ theorem wph_await_done {α : Type} {Q : Post α} {t : Nat}
+     (hp : w.pending = []) (hr : w.reply? t = some (.unit (.Ok ())))
+@@ -457,7 +466,8 @@ theorem sync_clauseD
+       wpv_await_done hd.idle hd.reply _ (commitCrash_of_rep h _ _)
+         (commitCrash_of_rep (h.skip 1) _ _) (commitCrash_of_rep (h.skip 1) _ _) hk
+     show wpv _ (Metadata.sync.closure_0 s) _ w
+-    exact ⟨by rw [sync_some hd.stored]; exact hw.1, (always_sync_some hd.stored).mpr hw.2⟩
++    exact ⟨by rw [sync_some hd.stored hd.fut_ne_panic]; exact hw.1,
++      (always_sync_some hd.stored hd.fut_ne_panic).mpr hw.2⟩
+ 
+ /-- A handle that stands for a view is valid. -/
+ theorem RealRepD.validAt (h : RealRepD a s w) : ∃ cb, ValidAt s._0 cb := by
+@@ -525,7 +535,7 @@ theorem destroy_clauseD (a : View U64 V64 Unit) (s : Store) (w : World) (h : Rea
+   · exact destroy_clause a s w h
+   · have hk := destroy_clause a (quietS s) (w.skip 1) (h.skip 1)
+     rw [destroy_call_eq] at hk ⊢
+-    rw [destroy_some hd.stored]
++    rw [destroy_some hd.stored hd.fut_ne_panic]
+     refine wp_await_done hd.idle hd.reply _ ?_ hk
+     intro d hd'
+     exact .inl ((rep_clause a (quietS s) (w.skip 1) (h.skip 1)).2 d hd' d (CutC.refl _ d)).2
+@@ -535,7 +545,7 @@ theorem sync_wph_done {b : View U64 V64 Unit} {x : Store} {t : Nat} (hd : DoneAt
+     (h : RealRep b (quietS x) w) (hf : Fits240 b.map) (hr : 0 < b.room) :
+     wph (Metadata.sync.closure_0 x) Commonware.Proofs.Metadata.Real.Healthy.okRes w := by
+   rw [Commonware.Proofs.Metadata.Real.Healthy.wph_erase (sync_some_erase hd.stored)]
+-  refine wph_await_done hd.idle hd.reply _ ?_
++  refine wph_unwinding_bind_of hd.fut_ne_panic (wph_await_done hd.idle hd.reply _ ?_)
+   exact Commonware.Proofs.Metadata.Real.Healthy.sync_wph_idle (quietS x) (w.skip 1)
+     (h.skip 1).1 (small_of_fits (h.skip 1).1.valid ((h.skip 1).2.1 ▸ hf))
+     (by have := (h.skip 1).2.2.2.1; omega)
+@@ -595,7 +605,7 @@ theorem destroy_ok_clauseD (a : View U64 V64 Unit) (s : Store) (w : World) (h :
+   · refine okPost_of_wph (destroy_clauseD a s w (.inr ⟨t, hd, h⟩)) id ?_
+     show wph (commonware_storage.metadata.storage.Metadata.destroy.closure_0 s) _ w
+     rw [Commonware.Proofs.Metadata.Real.Healthy.wph_erase (destroy_some_erase hd.stored)]
+-    refine wph_await_done hd.idle hd.reply _ ?_
++    refine wph_unwinding_bind_of hd.fut_ne_panic (wph_await_done hd.idle hd.reply _ ?_)
+     exact Commonware.Proofs.Metadata.Real.Healthy.destroy_wph (quietS s) (w.skip 1) (h.skip 1).1
+       (by rw [(h.skip 1).2.2.1]; exact hv) (by rw [(h.skip 1).2.2.1]; exact hp)
+ 
+@@ -622,7 +632,7 @@ theorem sync_versions_clauseD
+         pure (.Err (commonware_storage.metadata.Error.Runtime e))) hd.idle hd.reply hs hs1
+       (commitCrash_of_rep (h.skip 1) _ _) hk
+     show (Metadata.sync.closure_0 s).Always _ w
+-    exact (always_sync_some hd.stored).mpr hw.2
++    exact (always_sync_some hd.stored hd.fut_ne_panic).mpr hw.2
+ 
+ /-- `put_sync_versions_clause` at `RealRepD`. -/
+ theorem put_sync_versions_clauseD
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealFrame.lean b/verification/lean/Commonware/Proofs/MetadataRealFrame.lean
+index 8cab3c9933..c806cd7abd 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealFrame.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealFrame.lean
+@@ -364,7 +364,7 @@ theorem sync_keeps {A : Eff → Prop} {S : World → Prop} (hS : World.Stable A
+       (fun _ _ h => h.2) (fun h => h.elim) (fun _ h => h.2) (fun h => h.elim)
+   | some c =>
+     obtain ⟨t, rfl⟩ := hl.completion hp
+-    rw [sync_some hp, wp_bind]
++    rw [sync_some hp (hl.fut_ne_panic hp), wp_bind]
+     have hc : wp (completionOf t).fut (awaitPost s) w := by
+       have h := hl.wp_completion hp pure (awaitPost s)
+         (fun _ hi _ _ _ => by rw [wp_pure]; exact hi)
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealFrameBufs.lean b/verification/lean/Commonware/Proofs/MetadataRealFrameBufs.lean
+index c3c1553888..31f9aa40b2 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealFrameBufs.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealFrameBufs.lean
+@@ -276,7 +276,7 @@ theorem sync_bufs (hl : Live s w) (hroom : 0 < (absOf s).headroom) (hfit : Small
+   | none => exact sync_bufs_idle (hl.idle_of_none hp) hroom hfit hb
+   | some c =>
+     obtain ⟨t, rfl⟩ := hl.completion hp
+-    rw [sync_some hp, wp_bind]
++    rw [sync_some hp (hl.fut_ne_panic hp), wp_bind]
+     refine wp_mono (await_cells hl hp) ?_ (fun _ => trivial) (fun _ _ => trivial)
+       (fun _ => trivial)
+     rintro r w' ⟨hr, hc⟩
+@@ -296,7 +296,7 @@ theorem start_bufs (hl : Live s w) (hroom : 0 < (absOf s).headroom) (hfit : Smal
+   | none => exact start_bufs_idle (hl.idle_of_none hp) hroom hfit hb
+   | some c =>
+     obtain ⟨t, rfl⟩ := hl.completion hp
+-    rw [start_sync_some hp, wp_bind]
++    rw [start_sync_some hp (hl.fut_ne_panic hp), wp_bind]
+     refine wp_mono (await_cells hl hp) ?_ (fun _ => trivial) (fun _ _ => trivial)
+       (fun _ => trivial)
+     rintro r w' ⟨hr, hc⟩
+@@ -319,7 +319,8 @@ theorem noCell_wait_for_pending_lent {lent : List (InnerS → M Unit)} (hl : Liv
+     obtain ⟨t, rfl⟩ := hl.completion hp
+     rw [wait_for_pending_some hp]
+     exact M.within_onDrops_nil
+-      ((M.within_withDrops (M.forall_within_map hlent _) (noCell_completion t)).bind fun r => by
++      ((M.within_unwinding (M.forall_within_map hlent _)
++        (M.within_withDrops (M.forall_within_map hlent _) (noCell_completion t))).bind fun r => by
+         cases r <;> exact M.within_pure _)
+ 
+ /-- `wait_for_pending` on a live handle performs no cell operation. This is the future that
+@@ -415,7 +416,7 @@ theorem wpd_destroy (hl : Live s w) (hb : Bufs w (bufsOf s._0 ++ hs)) :
+   have h2 := hl.valid.two
+   simp only [Metadata.destroy.closure_0, Inner.destroy, Inner.destroy.closure_0, pure_bind,
+     bind_assoc, Future.await, M.onDrop_pure_bind, M.onDrops_pure_bind, Inner.wait_for_pending,
+-    bind_pure]
++    bind_pure, M.unwinding_pure]
+   rw [wpd_onDrops, wpd_onDrops, wpd_bind]
+ 
+   -- `wait_for_pending`: no cell changes, and the state it returns has the store's wrappers.
+@@ -423,7 +424,7 @@ theorem wpd_destroy (hl : Live s w) (hb : Bufs w (bufsOf s._0 ++ hs)) :
+   refine wpd_mono (wpd_and (wpd_of_wp (wp_wait_for_pending hl
+     { ok := fun r _ => r.2 = quietI s._0 ∨ r.2 = s._0, panic := True, crash := fun _ => True,
+       div := True } (fun _ _ _ _ => .inl rfl) (fun _ _ _ _ _ => .inr rfl) (fun _ _ => trivial)))
+-    ((wpd_congr_erase (wait_for_pending_erase _ _ _) _ _).mp
++    ((wait_for_pending_unwLe_nil _ _).wpd_of (hl.wait_ne_panic [])
+     (wpd_within (noCell_stable w.cells) (noCell_wait_for_pending hl) rfl))) ?_
+     (fun _ => trivial) (fun _ _ => trivial) (fun _ => trivial)
+   rintro ⟨r1, r2⟩ w1 ⟨hr2, hc1⟩
+@@ -442,10 +443,10 @@ theorem wpd_destroy (hl : Live s w) (hb : Bufs w (bufsOf s._0 ++ hs)) :
+ 
+     -- An early error drops the state, whose wrappers release the buffers.
+     simp only [core.ops.try_trait.Try.branch, pure_bind, core.mem.drop_glue_if, ite_true,
+-      drop_glue_context, drop_glue_map, drop_glue_blobs_wraps]
++      drop_glue_context, drop_glue_map, drop_glue_blobs_wraps, M.unwinding_pure]
+     rw [show core.ops.try_trait.FromResidual.from_residual (Self := core.result.Result Unit MError)
+       (R := core.result.Result Empty commonware_runtime.Error) (.Err e) = pure (.Err (.Runtime e))
+-      from rfl, pure_bind, wpd_bind]
++      from rfl, M.unwinding_pure, pure_bind, wpd_bind]
+     refine wpd_mono (wpd_dropWraps _ hb1) (fun _ w2 hd => ?_) (fun _ => trivial)
+       (fun _ _ => trivial) (fun _ => trivial)
+     show wpd _ _ w2
+@@ -453,8 +454,12 @@ theorem wpd_destroy (hl : Live s w) (hb : Bufs w (bufsOf s._0 ++ hs)) :
+     exact hdrop w2 hd
+   | Ok u =>
+ 
+-    -- `drop(blobs)`: the wrappers release the buffers.
+-    simp only [core.ops.try_trait.Try.branch, pure_bind]
++    -- `drop(blobs)`: the wrappers release the buffers. From here on the copies have moved out
++    -- and the drops of the context and the map run no code, so no step has a drop on its unwind
++    -- edge.
++    simp only [core.ops.try_trait.Try.branch, pure_bind, M.unwinding_pure, core.mem.drop_glue_if,
++      drop_glue_context, drop_glue_map, Bool.false_eq_true, ite_false, M.unwinding_cons_pure,
++      M.unwinding_nil]
+     rw [drop_glue_blobs_wraps, wpd_bind]
+     refine wpd_mono (wpd_dropWraps _ hb1) (fun _ w2 hd => ?_) (fun _ => trivial)
+       (fun _ _ => trivial) (fun _ => trivial)
+@@ -478,7 +483,8 @@ theorem wpd_destroy (hl : Live s w) (hb : Bufs w (bufsOf s._0 ++ hs)) :
+       (noCell_stable v.cells) (fun _ h => h.elim) ?_ rfl) ?_ (fun _ => trivial)
+       (fun _ _ => trivial) (fun _ => trivial)
+     · simp only [core.mem.drop_glue_if, drop_glue_context, drop_glue_map,
+-        Bool.false_eq_true, ite_false, pure_bind, seqRight_eq_bind, storage_remove]
++        Bool.false_eq_true, ite_false, pure_bind, seqRight_eq_bind, storage_remove,
++        M.unwinding_pure, M.unwinding_cons_pure, M.unwinding_nil]
+       repeat' (first
+         | exact M.until_pure _ (fun _ h => by cases h; rfl)
+         | exact M.until_pure _ (fun _ h => nomatch h)
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealLive.lean b/verification/lean/Commonware/Proofs/MetadataRealLive.lean
+index fdafa47dd1..3f03ef478e 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealLive.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealLive.lean
+@@ -33,18 +33,19 @@ variable {s : Store} {w : World}
+ without it, or return the error with the state unchanged (storage.rs:358-359). Only the marks
+ differ: the call on the quiet state opens the scopes of a first poll again, where the code goes
+ on in the scopes it is in. None of these scopes owns a value whose drop runs code: the await
+-runs `lent`, the drops of the caller that lent the state. -/
++runs `lent`, the drops of the caller that lent the state, when it is dropped and when it
++panics. -/
+ theorem inner_sync_some {s : InnerS} {c : Completion} (h : s.state.pending = some c)
+     {lent : List (InnerS → M Unit)} :
+     (Inner.sync.closure_0 s lent).erase = (do
+-      let r ← c.fut
++      let r ← M.unwinding (lent.map fun (e : InnerS → M Unit) => e s) c.fut
+       match r with
+       | .Ok _ => Inner.sync.closure_0 (quietI s) lent
+       | .Err e => pure (.Err e, s)).erase := by
+   conv => lhs; unfold Inner.sync.closure_0
+   simp only [M.onDrops_pure_bind, M.onDrops_bind, M.erase_onDrops, Inner.wait_for_pending,
+     pure_bind, Future.await, wait_for_pending_some h, bind_assoc, M.erase_bind, M.erase_pure,
+-    M.erase_withDrops]
++    M.erase_withDrops, erase_unwinding_withDrops]
+   congr 1
+   funext r
+   cases r with
+@@ -67,14 +68,21 @@ abbrev syncSome (s : Store) (c : Completion) : M (core.result.Result Store MErro
+ 
+ /-- `sync` on a handle with a completion, up to scope marks: await it, then `sync` on the
+ handle without it, or drop the store and return the error (storage.rs:358-359, 711-712). The
+-marks differ as in `inner_sync_some`, and a drop of the future drops the store `s`. -/
++marks differ as in `inner_sync_some`, and a drop of the future drops the store `s`, as does a
++panic of the await. -/
+ theorem sync_some_erase {c : Completion} (h : s._0.state.pending = some c) :
+-    (Metadata.sync.closure_0 s).erase = (syncSome s c).erase := by
++    (Metadata.sync.closure_0 s).erase = (do
++      let r ← M.unwinding [core.mem.drop_glue s] c.fut
++      match r with
++      | .Ok _ => Metadata.sync.closure_0 (quietS s)
++      | .Err e => do
++        core.mem.drop_glue s
++        pure (.Err (.Runtime e))).erase := by
+   conv => lhs; unfold Metadata.sync.closure_0
+   simp only [M.onDrops_pure_bind, M.erase_onDrops, M.erase_bind, M.erase_withDrops, Inner.sync,
+     pure_bind, Future.await, M.erase_pure]
+   rw [inner_sync_some h]
+-  simp only [M.erase_bind, M.erase_pure, bind_assoc]
++  simp only [M.erase_bind, M.erase_pure, bind_assoc, List.map_cons, List.map_nil]
+   congr 1
+   funext r
+   cases r with
+@@ -86,17 +94,18 @@ theorem sync_some_erase {c : Completion} (h : s._0.state.pending = some c) :
+     simp [core.ops.try_trait.Try.branch, core.ops.try_trait.FromResidual.from_residual,
+       core.convert.From.from, commonware_storage.metadata.Error.From_commonware_runtime_Error.from]
+ 
+-/-- `sync_some_erase` under `wp`: the outcome of a run does not see the marks. -/
++/-- `sync_some_erase` under `wp` from a world where the await does not panic: the outcome
++of a run sees neither the marks nor the drops of the unwind edge of the await. -/
+ theorem sync_some {c : Completion} (h : s._0.state.pending = some c)
+-    {Q : Post (core.result.Result Store MError)} :
++    (hnp : c.fut.result w ≠ .panic) {Q : Post (core.result.Result Store MError)} :
+     wp (Metadata.sync.closure_0 s) Q w = wp (syncSome s c) Q w := by
+-  rw [← wp_erase, sync_some_erase h, wp_erase]
++  rw [← wp_erase, sync_some_erase h, wp_erase, wp_unwinding_bind hnp]
+ 
+-/-- `sync_some_erase` for the worlds a run passes through. -/
++/-- `sync_some` for the worlds a run passes through. -/
+ theorem always_sync_some {c : Completion} (h : s._0.state.pending = some c)
+-    {V : World → Prop} :
++    (hnp : c.fut.result w ≠ .panic) {V : World → Prop} :
+     (Metadata.sync.closure_0 s).Always V w ↔ (syncSome s c).Always V w := by
+-  rw [← M.always_erase, sync_some_erase h, M.always_erase]
++  rw [← M.always_erase, sync_some_erase h, M.always_erase, always_unwinding_bind hnp]
+ 
+ /-! ## After the await -/
+ 
+@@ -174,7 +183,7 @@ theorem sync_real (hw : WriteRule) (s : Store) (w : World) (hl : Live s w)
+   cases hp : s._0.state.pending with
+   | none => exact sync_idle hw s w (hl.idle_of_none hp) hroom hs
+   | some c =>
+-    rw [sync_some hp]
++    rw [sync_some hp (hl.fut_ne_panic hp)]
+     refine hl.wp_completion hp _ _ (fun w' hi hsh hk _ => ?_) (fun e w' hx hsh _ => ?_)
+       (fun w' hsh => ((hsh.old _).oldOrNew _).orBad _)
+     · have hwt := fun d => (hk d).mp
+@@ -207,7 +216,7 @@ theorem sync_real_idle (hw : WriteRule) (s : Store) (w : World) (hl : Live s w)
+     have hi := hl.idle_of_none hp
+     exact sync_idle_of hw.quiet s w hi hroom hs (syncEnds_u hi).errIdle
+   | some c =>
+-    rw [sync_some hp]
++    rw [sync_some hp (hl.fut_ne_panic hp)]
+     refine hl.wp_completion hp _ _ (fun w' hi hsh hk _ => ?_) (fun e w' hx hsh _ => ?_)
+       (fun w' hsh => ((hsh.old _).oldOrNew _).orBad _)
+     · have hwt := fun d => (hk d).mp
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealLiveDestroy.lean b/verification/lean/Commonware/Proofs/MetadataRealLiveDestroy.lean
+index b9a0820d5d..226d3465bf 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealLiveDestroy.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealLiveDestroy.lean
+@@ -25,21 +25,24 @@ variable {s : Store} {w : World}
+ /-- `Inner::destroy` on a state with a completion, up to scope marks: await it, then go on
+ without it, or drop the parts of the state and return the error (storage.rs:599). Only the
+ marks differ: the call on the quiet state opens the scope of a first poll again, where the code
+-goes on in the scopes it is in. -/
++goes on in the scopes it is in. A panic of the await drops the parts of the state, as does a
++panic of a drop of the error path: each drop is its own entry. -/
+ theorem inner_destroy_some {s : InnerS} {c : Completion} (h : s.state.pending = some c) :
+     (Inner.destroy.closure_0 s).erase = (do
+-      let r ← c.fut
++      let r ← M.unwinding [core.mem.drop_glue s.context, core.mem.drop_glue s.map,
++        core.mem.drop_glue s.state] c.fut
+       match r with
+       | .Ok _ => Inner.destroy.closure_0 (quietI s)
+       | .Err e => do
+-        core.mem.drop_glue s.context
+-        core.mem.drop_glue s.map
++        M.unwinding [core.mem.drop_glue s.map, core.mem.drop_glue s.state]
++          (core.mem.drop_glue s.context)
++        M.unwinding [core.mem.drop_glue s.state] (core.mem.drop_glue s.map)
+         core.mem.drop_glue s.state
+         pure (.Err (.Runtime e))).erase := by
+   conv => lhs; unfold Inner.destroy.closure_0
+   simp only [M.onDrops_pure_bind, M.onDrops_bind, M.erase_onDrops, M.erase_withDrops,
+     Inner.wait_for_pending, pure_bind, Future.await, wait_for_pending_some h, bind_assoc,
+-    M.erase_bind, M.erase_pure]
++    M.erase_bind, M.erase_pure, M.unwinding_pure, erase_unwinding_withDrops]
+   congr 1
+   funext r
+   cases r with
+@@ -47,11 +50,12 @@ theorem inner_destroy_some {s : InnerS} {c : Completion} (h : s.state.pending =
+     conv => rhs; unfold Inner.destroy.closure_0
+     simp only [M.onDrops_pure_bind, M.onDrops_bind, M.erase_onDrops, M.erase_withDrops,
+       Inner.wait_for_pending, pure_bind, Future.await,
+-      wait_for_pending_none (quietI_pending s), bind_assoc, M.erase_bind, M.erase_pure]
++      wait_for_pending_none (quietI_pending s), bind_assoc, M.erase_bind, M.erase_pure,
++      M.unwinding_pure]
+   | Err e =>
+     simp [core.ops.try_trait.Try.branch, core.ops.try_trait.FromResidual.from_residual,
+       core.convert.From.from, commonware_storage.metadata.Error.From_commonware_runtime_Error.from,
+-      core.mem.drop_glue_if]
++      core.mem.drop_glue_if, M.unwinding_pure]
+     rfl
+ 
+ /-- The body of `destroy` on a handle with a completion, as `destroy_some` states it. -/
+@@ -67,9 +71,19 @@ abbrev destroySome (s : Store) (c : Completion) : M (core.result.Result Unit MEr
+ 
+ /-- `destroy` on a handle with a completion, up to scope marks: await it, then `destroy` on
+ the handle without it, or drop the parts of the store and return the error (storage.rs:599).
+-The marks differ as in `inner_destroy_some`, and a drop of the future drops the store. -/
++The marks differ as in `inner_destroy_some`, and a drop of the future drops the store, as
++does a panic of the await. -/
+ theorem destroy_some_erase {c : Completion} (h : s._0.state.pending = some c) :
+-    (Metadata.destroy.closure_0 s).erase = (destroySome s c).erase := by
++    (Metadata.destroy.closure_0 s).erase = (do
++      let r ← M.unwinding [core.mem.drop_glue s._0.context, core.mem.drop_glue s._0.map,
++        core.mem.drop_glue s._0.state] c.fut
++      match r with
++      | .Ok _ => Metadata.destroy.closure_0 (quietS s)
++      | .Err e => do
++        core.mem.drop_glue s._0.context
++        core.mem.drop_glue s._0.map
++        core.mem.drop_glue s._0.state
++        pure (.Err (.Runtime e))).erase := by
+   unfold Metadata.destroy.closure_0
+   simp only [M.onDrops_pure_bind, M.erase_onDrops, M.erase_bind, M.erase_pure, Inner.destroy,
+     pure_bind, Future.await]
+@@ -82,13 +96,16 @@ theorem destroy_some_erase {c : Completion} (h : s._0.state.pending = some c) :
+     conv => rhs; unfold Metadata.destroy.closure_0
+     simp only [M.onDrops_pure_bind, M.erase_onDrops, M.erase_bind, M.erase_pure, Inner.destroy,
+       pure_bind, Future.await, quietS_inner, bind_pure]
+-  | Err e => simp only [M.erase_bind, M.erase_pure, bind_pure]
++  | Err e =>
++    simp only [M.erase_bind, M.erase_pure, bind_pure, drop_glue_context, drop_glue_map,
++      M.unwinding_pure, pure_bind]
+ 
+-/-- `destroy_some_erase` under `wp`: the outcome of a run does not see the marks. -/
++/-- `destroy_some_erase` under `wp` from a world where the await does not panic: the outcome
++of a run sees neither the marks nor the drops of the unwind edge of the await. -/
+ theorem destroy_some {c : Completion} (h : s._0.state.pending = some c)
+-    {Q : Post (core.result.Result Unit MError)} :
++    (hnp : c.fut.result w ≠ .panic) {Q : Post (core.result.Result Unit MError)} :
+     wp (Metadata.destroy.closure_0 s) Q w = wp (destroySome s c) Q w := by
+-  rw [← wp_erase, destroy_some_erase h, wp_erase]
++  rw [← wp_erase, destroy_some_erase h, wp_erase, wp_unwinding_bind hnp]
+ 
+ /--
+ `destroy` on a live handle. A started sync is awaited first. In every world, wherever the
+@@ -104,7 +121,7 @@ theorem destroy_real (s : Store) (w : World)
+   cases hp : s._0.state.pending with
+   | none => exact destroy_idle s w (hl.idle_of_none hp)
+   | some c =>
+-    rw [destroy_some hp]
++    rw [destroy_some hp (hl.fut_ne_panic hp)]
+     refine hl.wp_completion hp _ _ (fun w' hi hsh _ _ => ?_) (fun e w' hx hsh _ => ?_)
+       (fun w' hsh => (hsh.old _).oldOrNew _)
+     · refine wp_mono (destroy_idle (quietS s) w' hi) ?_ id ?_ id
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealPinV.lean b/verification/lean/Commonware/Proofs/MetadataRealPinV.lean
+index 98de81b916..3128e1057b 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealPinV.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealPinV.lean
+@@ -235,7 +235,7 @@ theorem sync_pinV_clauseD (a : View U64 V64 Unit) (s : Store) (w : World) (h : R
+           (tornCutAt (quietS s) (w.skip 1))) w :=
+       wpv_await_done hd.idle hd.reply _ (pinV_of_rep h) (pinV_of_rep (h.skip 1))
+         (commitCrash_of_rep (h.skip 1) _ _) hk
+-    exact (always_sync_some hd.stored).mpr hw.2
++    exact (always_sync_some hd.stored hd.fut_ne_panic).mpr hw.2
+ 
+ /-- `Metadata::start_sync` on a handle of the interface: the pin of `sync_pinV_clauseD` in
+ every world the call passes through. Premises and outcomes: those of `start_sync_clauseD`. -/
+@@ -256,7 +256,7 @@ theorem start_pinV_clauseD (a : View U64 V64 Unit) (s : Store) (w : World) (h :
+           (tornCutAt (quietS s) (w.skip 1))) w :=
+       wpv_await_done hd.idle hd.reply _ (pinV_of_rep h) (pinV_of_rep (h.skip 1))
+         (commitCrash_of_rep (h.skip 1) _ _) hk
+-    exact (always_start_sync_some hd.stored).mpr hw.2
++    exact (always_start_sync_some hd.stored hd.fut_ne_panic).mpr hw.2
+ 
+ /-- `Metadata::put_sync`: the pin of `sync_pinV_clauseD` for the entries after the put. -/
+ theorem put_sync_pinV_clauseD (a : View U64 V64 Unit) (s : Store) (w : World) (k : U64)
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealStartHealthy.lean b/verification/lean/Commonware/Proofs/MetadataRealStartHealthy.lean
+index 94edecf857..8ab8a8500b 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealStartHealthy.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealStartHealthy.lean
+@@ -26,6 +26,7 @@ namespace Commonware.Proofs.Interface.Metadata.Real
+ open Commonware Commonware.Runtime Commonware.Glue
+ open Commonware.Proofs.Metadata (Entries setKey MError Ops realOps)
+ open Commonware.Proofs.Metadata.Real
++open Commonware.Proofs.Metadata.Real.Healthy (wph_unwinding_bind_of)
+ open Commonware.Proofs.Metadata.Real.Healthy (okRes okWp write_wph wph_erase)
+ open Commonware.Proofs.PagedSync (okIs wph_await_ready)
+ open commonware_storage.metadata (Config)
+@@ -75,7 +76,7 @@ theorem start_wph (a : View U64 V64 Unit) (s : Store) (w : World) (h : RealRepD
+   · exact start_wph_idle s w h.1 (small_of_fits h.1.valid (h.2.1 ▸ hf))
+       (by have := h.2.2.2.1; omega)
+   · rw [wph_erase (start_sync_some_erase hd.stored)]
+-    refine wph_await_done hd.idle hd.reply _ ?_
++    refine wph_unwinding_bind_of hd.fut_ne_panic (wph_await_done hd.idle hd.reply _ ?_)
+     have h1 := h.skip 1
+     exact start_wph_idle (quietS s) (w.skip 1) h1.1 (small_of_fits h1.1.valid (h1.2.1 ▸ hf))
+       (by have := h1.2.2.2.1; omega)
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealStartRun.lean b/verification/lean/Commonware/Proofs/MetadataRealStartRun.lean
+index 48212edcbb..c7e3f9c970 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealStartRun.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealStartRun.lean
+@@ -113,18 +113,19 @@ theorem start_shrink_ops (hl : LiveIdle s w)
+ without it, or return the error with the state unchanged (storage.rs:365-366). Only the marks
+ differ: the call on the quiet state opens the scopes of a first poll again, where the code goes
+ on in the scopes it is in. None of these scopes owns a value whose drop runs code: the await
+-runs `lent`, the drops of the caller that lent the state. -/
++runs `lent`, the drops of the caller that lent the state, when it is dropped and when it
++panics. -/
+ theorem inner_start_sync_some {s : InnerS} {c : Completion} (h : s.state.pending = some c)
+     {lent : List (InnerS → M Unit)} :
+     (Inner.start_sync.closure_0 s lent).erase = (do
+-      let r ← c.fut
++      let r ← M.unwinding (lent.map fun (e : InnerS → M Unit) => e s) c.fut
+       match r with
+       | .Ok _ => Inner.start_sync.closure_0 (quietI s) lent
+       | .Err e => pure (.Err e, s)).erase := by
+   conv => lhs; unfold Inner.start_sync.closure_0
+   simp only [M.onDrops_pure_bind, M.onDrops_bind, M.erase_onDrops, Inner.wait_for_pending,
+     pure_bind, Future.await, wait_for_pending_some h, bind_assoc, M.erase_bind, M.erase_pure,
+-    M.erase_withDrops]
++    M.erase_withDrops, erase_unwinding_withDrops]
+   congr 1
+   funext r
+   cases r with
+@@ -150,14 +151,20 @@ abbrev startSyncSome (s : Store) (c : Completion) :
+ /-- `start_sync` on a handle with a completion, up to scope marks: await it, then
+ `start_sync` on the handle without it, or drop the store and return the error
+ (storage.rs:365, 724). The marks differ as in `inner_start_sync_some`, and a drop of the
+-future drops the store `s`. -/
++future drops the store `s`, as does a panic of the await. -/
+ theorem start_sync_some_erase {c : Completion} (h : s._0.state.pending = some c) :
+-    (Metadata.start_sync.closure_0 s).erase = (startSyncSome s c).erase := by
++    (Metadata.start_sync.closure_0 s).erase = (do
++      let r ← M.unwinding [core.mem.drop_glue s] c.fut
++      match r with
++      | .Ok _ => Metadata.start_sync.closure_0 (quietS s)
++      | .Err e => do
++        core.mem.drop_glue s
++        pure (.Err (.Runtime e))).erase := by
+   conv => lhs; unfold Metadata.start_sync.closure_0
+   simp only [M.onDrops_pure_bind, M.erase_onDrops, M.erase_bind, M.erase_withDrops,
+     Inner.start_sync, pure_bind, Future.await, M.erase_pure]
+   rw [inner_start_sync_some h]
+-  simp only [M.erase_bind, M.erase_pure, bind_assoc]
++  simp only [M.erase_bind, M.erase_pure, bind_assoc, List.map_cons, List.map_nil]
+   congr 1
+   funext r
+   cases r with
+@@ -169,17 +176,19 @@ theorem start_sync_some_erase {c : Completion} (h : s._0.state.pending = some c)
+     simp [core.ops.try_trait.Try.branch, core.ops.try_trait.FromResidual.from_residual,
+       core.convert.From.from, commonware_storage.metadata.Error.From_commonware_runtime_Error.from]
+ 
+-/-- `start_sync_some_erase` under `wp`: the outcome of a run does not see the marks. -/
++/-- `start_sync_some_erase` under `wp` from a world where the await does not panic: the
++outcome of a run sees neither the marks nor the drops of the unwind edge of the await. -/
+ theorem start_sync_some {c : Completion} (h : s._0.state.pending = some c)
++    (hnp : c.fut.result w ≠ .panic)
+     {Q : Post (core.result.Result (Store × SyncHandle) MError)} :
+     wp (Metadata.start_sync.closure_0 s) Q w = wp (startSyncSome s c) Q w := by
+-  rw [← wp_erase, start_sync_some_erase h, wp_erase]
++  rw [← wp_erase, start_sync_some_erase h, wp_erase, wp_unwinding_bind hnp]
+ 
+-/-- `start_sync_some_erase` for the worlds a run passes through. -/
++/-- `start_sync_some` for the worlds a run passes through. -/
+ theorem always_start_sync_some {c : Completion} (h : s._0.state.pending = some c)
+-    {V : World → Prop} :
++    (hnp : c.fut.result w ≠ .panic) {V : World → Prop} :
+     (Metadata.start_sync.closure_0 s).Always V w ↔ (startSyncSome s c).Always V w := by
+-  rw [← M.always_erase, start_sync_some_erase h, M.always_erase]
++  rw [← M.always_erase, start_sync_some_erase h, M.always_erase, always_unwinding_bind hnp]
+ 
+ /-! ## `start_sync` -/
+ 
+@@ -232,7 +241,7 @@ theorem start_real_handle (hw : WriteRule) (s : Store) (w : World)
+   cases hp : s._0.state.pending with
+   | none => exact start_idle hw s w (hl.idle_of_none hp) hroom hs
+   | some c =>
+-    rw [start_sync_some hp]
++    rw [start_sync_some hp (hl.fut_ne_panic hp)]
+     refine hl.wp_completion hp _ _ (fun w' hi hsh hk _ => ?_) (fun e w' hx hsh _ => ?_)
+       (fun w' hsh => ((hsh.old _).oldOrNew _).orBad _)
+     · have hwt := fun d => (hk d).mp
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealStarted.lean b/verification/lean/Commonware/Proofs/MetadataRealStarted.lean
+index c222bd3074..69f25621d0 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealStarted.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealStarted.lean
+@@ -180,8 +180,8 @@ theorem start_sync_clauseD
+         (startPost opensC durableAt RealStarted cutC a (tornAt s w) (tornCutAt s w)) w :=
+       wpv_await_done hd.idle hd.reply _ (commitCrash_of_rep h _ _)
+         (commitCrash_of_rep (h.skip 1) _ _) (commitCrash_of_rep (h.skip 1) _ _) hk
+-    exact ⟨by rw [start_sync_some hd.stored]; exact hw.1,
+-      (always_start_sync_some hd.stored).mpr hw.2⟩
++    exact ⟨by rw [start_sync_some hd.stored hd.fut_ne_panic]; exact hw.1,
++      (always_start_sync_some hd.stored hd.fut_ne_panic).mpr hw.2⟩
+ 
+ /-- Every crash state of a started commit is one of the commit. -/
+ theorem started_safe_clause (a : View U64 V64 Unit) (s : Store) (h : SyncHandle) (w : World)
+@@ -427,7 +427,8 @@ theorem sync_started_clauseD
+   · obtain ⟨t, f, hb, rfl, hin⟩ := hbusy
+     have hpend := hb.started.stored
+     suffices hw : wpv _ (syncSome s (completionOf t)) _ w from
+-      ⟨by rw [sync_some hpend]; exact hw.1, (always_sync_some hpend).mpr hw.2⟩
++      ⟨by rw [sync_some hpend hb.fut_ne_panic]; exact hw.1,
++        (always_sync_some hpend hb.fut_ne_panic).mpr hw.2⟩
+     rw [wpv_bind]
+     refine (noIssue_syncHandle_fut t).wpv hV0 ?_
+     have hraw := (wpv_withV ((noIssue_syncHandle_fut t).wpv hV0 (await_busy_raw hb))).1
+@@ -443,7 +444,8 @@ theorem sync_started_clauseD
+   · obtain ⟨t, f, e, hx, rfl⟩ := hfail
+     have hpend := hx.started.stored
+     suffices hw : wpv _ (syncSome s (completionOf t)) _ w from
+-      ⟨by rw [sync_some hpend]; exact hw.1, (always_sync_some hpend).mpr hw.2⟩
++      ⟨by rw [sync_some hpend hx.fut_ne_panic]; exact hw.1,
++        (always_sync_some hpend hx.fut_ne_panic).mpr hw.2⟩
+     rw [wpv_bind]
+     refine (noIssue_syncHandle_fut t).wpv hV0 ?_
+     have hraw := (wpv_withV ((noIssue_syncHandle_fut t).wpv hV0 (await_failed_raw hx))).1
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealStoreR.lean b/verification/lean/Commonware/Proofs/MetadataRealStoreR.lean
+index fcea1125cf..807604190f 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealStoreR.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealStoreR.lean
+@@ -297,7 +297,7 @@ theorem sync_copiesR (s : Store) (w : World) (hl : Live s w)
+     have hi := hl.idle_of_none hp
+     exact sync_idle_of writeRule.quiet s w hi (by omega) hs (syncEnds_copiesR hi hn hs)
+   | some c =>
+-    rw [sync_some hp]
++    rw [sync_some hp (hl.fut_ne_panic hp)]
+     refine hl.wp_completion hp _ _ (fun w' hi hsh hk _ => ?_) (fun e w' hx hsh _ => ?_)
+       (fun w' hsh d hd => .inl (hst d (hsh d hd)))
+     · refine wp_mono (sync_idle_of writeRule.quiet (quietS s) w' hi (by
+@@ -355,7 +355,7 @@ theorem sync_opens (s : Store) (w : World) (hl : Live s w) (hn : 0 < (absOf s).h
+     have hi := hl.idle_of_none hp
+     exact sync_idle_of writeRule.quiet s w hi hn hs (syncEnds_opens hi hn hs).errIdle
+   | some c =>
+-    rw [sync_some hp]
++    rw [sync_some hp (hl.fut_ne_panic hp)]
+     refine hl.wp_completion hp _ _ (fun w' hi hsh hk _ => ?_) (fun e w' hx hsh _ => ?_)
+       (fun w' hsh d hd => .inl (hst d (hsh d hd)))
+     · have hq : 0 < (absOf (quietS s)).headroom := by
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealSyncAlways.lean b/verification/lean/Commonware/Proofs/MetadataRealSyncAlways.lean
+index 1b76b962c6..ed11331ae0 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealSyncAlways.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealSyncAlways.lean
+@@ -395,7 +395,7 @@ theorem sync_live_always
+     exact (sync_idle_v s w hi hroom hs (syncEnds_u hi) ht
+       (hJ s w (.inl rfl) hi (Shrinks.refl w) fun _ => Iff.rfl)).always
+   | some c =>
+-    rw [always_sync_some hp]
++    rw [always_sync_some hp (hl.fut_ne_panic hp)]
+     refine live_wait_always s w hl hp _ hsafe (fun w1 hi hsh hk h1 => ?_)
+       (fun e w1 hf h1 =>
+         drop_err_always s _ hl.valid.two (Live.shows (.inr (.inr hf))).bufs h1)
+@@ -544,7 +544,7 @@ theorem start_live_always
+     exact start_idle_always s w hi hroom hs ht
+       (hJ s w (.inl rfl) hi (Shrinks.refl w) fun _ => Iff.rfl)
+   | some c =>
+-    rw [always_start_sync_some hp]
++    rw [always_start_sync_some hp (hl.fut_ne_panic hp)]
+     refine live_wait_always s w hl hp _ hsafe (fun w1 hi hsh hk h1 => ?_)
+       (fun e w1 hf h1 =>
+         drop_err_always s _ hl.valid.two (Live.shows (.inr (.inr hf))).bufs h1)
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealWait.lean b/verification/lean/Commonware/Proofs/MetadataRealWait.lean
+index 7b568826f0..5405ebe207 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealWait.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealWait.lean
+@@ -80,11 +80,13 @@ theorem wait_for_pending_none {s : InnerS} (h : s.state.pending = none)
+ /-- With a completion `wait_for_pending` awaits a clone of it. Ok clears the completion,
+ an error keeps it (storage.rs:352-355). A drop of its future before the first poll runs nothing,
+ and one while it waits runs what the awaited clone owes, then `lent` on the store as it is
+-there: the drops of the caller that lent it. -/
++there: the drops of the caller that lent it. A panic of the await runs `lent` on that store
++too, then goes on. -/
+ theorem wait_for_pending_some {s : InnerS} {c : Completion} (h : s.state.pending = some c)
+     {lent : List (InnerS → M Unit)} :
+     Inner.wait_for_pending.closure_0 s lent = M.onDrops [] (do
+-      let r ← M.withDrops (lent.map fun lent_e => lent_e s) c.fut
++      let r ← M.unwinding (lent.map fun lent_e => lent_e s)
++        (M.withDrops (lent.map fun lent_e => lent_e s) c.fut)
+       match r with
+       | .Ok _ => pure (.Ok (), quietI s)
+       | .Err e => pure (.Err e, s)) := by
+@@ -100,16 +102,96 @@ theorem wait_for_pending_some {s : InnerS} {c : Completion} (h : s.state.pending
+   | Err e => simp [core.ops.try_trait.Try.branch, core.ops.try_trait.FromResidual.from_residual,
+       core.convert.From.from]
+ 
+-/-- A run of `wait_for_pending` does not see the drops `lent` of the caller: only a drop of its
+-future runs them. -/
+-theorem wait_for_pending_erase (s : InnerS) (lent lent' : List (InnerS → M Unit)) :
++/-- A wait with more drops lent: from a world where the wait with fewer does not panic, the
++same outcome and only worlds that the wait with fewer passes. The lent drops run only at a
++panic of the awaited completion. No hypotheses. -/
++theorem wait_for_pending_unwLe (s : InnerS) (l l' : List (InnerS → M Unit)) :
++    M.UnwLe (Inner.wait_for_pending.closure_0 s l)
++      (Inner.wait_for_pending.closure_0 s (l ++ l')) := by
++  cases hp : s.state.pending with
++  | none => rw [wait_for_pending_none hp, wait_for_pending_none hp]; exact .refl _
++  | some c =>
++    rw [wait_for_pending_some hp, wait_for_pending_some hp]
++    refine M.UnwLe.onDrops (M.UnwLe.bind ?_ fun _ => .refl _) [] []
++    rw [List.map_append, M.unwinding_append]
++    exact (M.UnwLe.of_erase
++      (M.erase_unwinding_congr (by simp only [M.erase_withDrops]) _)).unwinding_right _
++
++/-- `wait_for_pending_unwLe` from the wait without a lent. No hypotheses. -/
++theorem wait_for_pending_unwLe_nil (s : InnerS) (lent : List (InnerS → M Unit)) :
++    M.UnwLe (Inner.wait_for_pending.closure_0 s) (Inner.wait_for_pending.closure_0 s lent) :=
++  wait_for_pending_unwLe s [] lent
++
++/-- A wait with drops lent is the wait without them, whose panics run them on the store `s`:
++the same runs, up to marks. No hypotheses. -/
++theorem wait_for_pending_erase_unwinding (s : InnerS) (lent : List (InnerS → M Unit)) :
+     (Inner.wait_for_pending.closure_0 s lent).erase =
+-      (Inner.wait_for_pending.closure_0 s lent').erase := by
++      (M.unwinding (lent.map fun e => e s) (Inner.wait_for_pending.closure_0 s)).erase := by
+   cases hp : s.state.pending with
+-  | none => rw [wait_for_pending_none hp, wait_for_pending_none hp]
++  | none =>
++    rw [wait_for_pending_none hp, wait_for_pending_none hp,
++      M.erase_unwinding_congr (m' := pure _) (M.erase_onDrops _ _) _, M.unwinding_pure,
++      M.erase_onDrops]
+   | some c =>
+     rw [wait_for_pending_some hp, wait_for_pending_some hp]
+-    simp only [M.erase_onDrops, M.erase_bind, M.erase_withDrops]
++    simp only [List.map_nil, M.unwinding_nil, M.withDrops_nil]
++    rw [M.erase_onDrops, M.erase_bind,
++      M.erase_unwinding_congr (m' := c.fut) (M.erase_withDrops _ _) _,
++      M.erase_unwinding_congr (m' := c.fut >>= fun r => match r with
++        | .Ok _ => pure (.Ok (), quietI s)
++        | .Err e => pure (.Err e, s))
++        (by rw [M.erase_onDrops] <;> rfl) _,
++      M.unwinding_bind, M.erase_bind]
++    congr 1
++    funext r
++    cases r <;> rfl
++
++/-! ## A first step whose unwind edge never runs -/
++
++/-- A tree passes through every world it passed through before its panics were replaced. -/
++theorem visits_onPanic_of {α : Type} {p h : Prog α} {w w' : World} (hv : p.Visits w w') :
++    (p.onPanic h).Visits w w' := by
++  induction hv with
++  | here => exact .here _ _
++  | next hx _ ih => exact .next hx ih
++  | crash hx => exact .crash hx
++  | mark _ ih => exact .mark ih
++
++/-- A run with drops on its unwind edges passes through every world the run without them
++passes through. No hypotheses. -/
++theorem always_of_unwinding {α : Type} {cs : List (M Unit)} {m : M α} {V : World → Prop}
++    {w : World} (h : (M.unwinding cs m).Always V w) : m.Always V w :=
++  fun w' ⟨n, hv⟩ => h w' ⟨n, by rw [M.tree_unwinding]; exact visits_onPanic_of hv⟩
++
++/-- A first step that does not panic from `w`: the drops on its unwind edge change no outcome.
++Premise: the step does not panic from `w`. -/
++theorem wp_unwinding_bind {α β : Type} {cs : List (M Unit)} {m : M α} {k : α → M β}
++    {w : World} (hp : m.result w ≠ .panic) (Q : Post β) :
++    wp (M.unwinding cs m >>= k) Q w = wp (m >>= k) Q w := by
++  rw [wp_bind, wp_bind, (M.UnwLe.unwinding cs m).wp_eq hp]
++
++/-- `wp_unwinding_bind` for the worlds a run passes through. -/
++theorem always_unwinding_bind {α β : Type} {cs : List (M Unit)} {m : M α} {k : α → M β}
++    {w : World} (hp : m.result w ≠ .panic) (V : World → Prop) :
++    (M.unwinding cs m >>= k).Always V w ↔ (m >>= k).Always V w := by
++  rw [M.always_bind, M.always_bind, ((M.UnwLe.unwinding cs m).same w hp).1]
++  constructor
++  · rintro ⟨h1, h2⟩
++    exact ⟨always_of_unwinding h1, h2⟩
++  · rintro ⟨h1, h2⟩
++    exact ⟨(M.UnwLe.unwinding cs m).always hp h1, h2⟩
++
++/-- `M.UnwLe` for a `wpd` fact: where `m` does not panic, `m'` has its outcome. -/
++theorem _root_.M.UnwLe.wpd_of {α : Type} {m m' : M α} (h : M.UnwLe m m') {w : World}
++    (hp : m.result w ≠ .panic) {Q : Post α} (hm : wpd m Q w) : wpd m' Q w := by
++  unfold wpd at hm ⊢
++  rw [(h.same w hp).1]
++  exact hm
++
++/-- Scope marks under drops on an unwind edge are marks: erased, they are gone. -/
++@[simp] theorem erase_unwinding_withDrops {α : Type} (cs ds : List (M Unit)) (m : M α) :
++    (M.unwinding cs (M.withDrops ds m)).erase = (M.unwinding cs m).erase :=
++  M.erase_unwinding_congr (M.erase_withDrops ds m) cs
+ 
+ /-! ## The await of the stored completion -/
+ 
+@@ -352,4 +434,30 @@ theorem Live.wp_completion {α : Type} {c : Completion} (hl : Live s w)
+     · simp only [h1, ite_false]
+       exact herr _ _ ⟨t, f, e, hx.skip⟩ (Shrinks.of_eq rfl rfl) (Buf.keeps_of_cells rfl)
+ 
++/-- The await of the completion a live handle keeps does not panic, whatever scope marks it
++runs under: its ticket is the handle's own and answers with a unit reply. So the drops a panic
++of that await would run never run. -/
++theorem Live.completion_ne_panic {c : Completion} (hl : Live s w)
++    (hc : s._0.state.pending = some c) (cs : List (M Unit)) :
++    (M.withDrops cs c.fut).result w ≠ .panic := by
++  have h := hl.wp_completion hc pure (M.noPanicPost _) (fun _ _ _ _ _ => by simp [M.noPanicPost])
++    (fun _ _ _ _ _ => by simp [M.noPanicPost]) (fun _ _ => trivial)
++  rw [bind_pure] at h
++  rw [← M.result_erase, M.erase_withDrops, M.result_erase]
++  exact M.result_ne_panic h
++
++/-- `Live.completion_ne_panic` without scope marks. -/
++theorem Live.fut_ne_panic {c : Completion} (hl : Live s w)
++    (hc : s._0.state.pending = some c) : c.fut.result w ≠ .panic :=
++  hl.completion_ne_panic hc []
++
++/-- The await of the completion of a busy handle does not panic. -/
++theorem BusyAt.fut_ne_panic (hb : BusyAt s w t f) : (completionOf t).fut.result w ≠ .panic :=
++  Live.fut_ne_panic (.inr (.inl ⟨t, f, hb⟩)) hb.started.stored
++
++/-- The await of the completion of a failed sync does not panic. -/
++theorem FailedAt.fut_ne_panic {e : Error} (hx : FailedAt s w t f e) :
++    (completionOf t).fut.result w ≠ .panic :=
++  Live.fut_ne_panic (.inr (.inr ⟨t, f, e, hx⟩)) hx.started.stored
++
+ end Commonware.Proofs.Metadata.Real
+diff --git a/verification/lean/Commonware/Proofs/MetadataRealWaitRun.lean b/verification/lean/Commonware/Proofs/MetadataRealWaitRun.lean
+index e6513ee233..3251cff293 100644
+--- a/verification/lean/Commonware/Proofs/MetadataRealWaitRun.lean
++++ b/verification/lean/Commonware/Proofs/MetadataRealWaitRun.lean
+@@ -27,7 +27,8 @@ variable {s : Store} {w : World}
+ The rule of `wait_for_pending` for a live handle. It returns Ok with the completion cleared
+ in a world where the handle is idle, or an error with the handle unchanged in a world where
+ it holds a failed sync, or the process dies. No outcome adds a crash state. It holds for every
+-`lent`, the drops of the caller that lent the state: a run never runs them.
++`lent`, the drops of the caller that lent the state: only a panic of the await runs them, and
++the await of a live handle's completion does not panic (`Live.completion_ne_panic`).
+ -/
+ theorem wp_wait_for_pending {lent : List (InnerS → M Unit)} (hl : Live s w)
+     (Q : Post (RRes Unit × InnerS))
+@@ -44,13 +45,20 @@ theorem wp_wait_for_pending {lent : List (InnerS → M Unit)} (hl : Live s w)
+       (Buf.keeps_of_cells rfl)
+     rwa [quietI_of_none hp] at h
+   | some c =>
+-    rw [wait_for_pending_some hp, wp_onDrops, wp_withDrops_bind]
++    rw [wait_for_pending_some hp, wp_onDrops, wp_bind,
++      (M.UnwLe.unwinding _ _).wp_eq (hl.completion_ne_panic hp _), ← wp_bind, wp_withDrops_bind]
+     refine hl.wp_completion hp _ Q (fun w' hi hsh _ hc => ?_) (fun e w' hx hsh hc => ?_) hcrash
+     · simp only [wp_pure]
+       exact hok w' hi hsh hc
+     · simp only [wp_pure]
+       exact herr e w' hx hsh hc
+ 
++/-- `wait_for_pending` on a live handle does not panic, whatever drops its caller lent it. -/
++theorem Live.wait_ne_panic (hl : Live s w) (lent : List (InnerS → M Unit)) :
++    (Inner.wait_for_pending.closure_0 s._0 lent).result w ≠ .panic :=
++  M.result_ne_panic (wp_wait_for_pending hl (M.noPanicPost _) (fun _ _ _ _ => trivial)
++    (fun _ _ _ _ _ => trivial) (fun _ _ => trivial))
++
+ /-- The entries of a started sync that the handle has not observed, if it keeps one. -/
+ theorem inflightOf_some (s : Store) {e : Entries U64 V64} (h : inflightOf s w = some e) :
+     e = fun k => lookup k (entriesOf w s._0 (cur s._0)) := by
+@@ -95,7 +103,7 @@ theorem wait_for_sync_eq (s : Store) :
+       | .Ok _ => pure (.Ok (), ⟨r.2⟩)
+       | .Err e => pure (.Err (.Runtime e), ⟨r.2⟩)) := by
+   unfold Metadata.wait_for_sync.closure_0 Inner.wait_for_pending
+-  simp only [M.onDrops_pure_bind, pure_bind, Future.await, List.map_nil]
++  simp only [M.onDrops_pure_bind, pure_bind, Future.await, List.map_nil, M.unwinding_nil]
+   congr 2
+   funext r
+   obtain ⟨r1, r2⟩ := r
+diff --git a/verification/targets.toml b/verification/targets.toml
+index 1bc94881b4..cbc7618306 100644
+--- a/verification/targets.toml
++++ b/verification/targets.toml
+@@ -155,6 +155,10 @@ unwind_edges = [
+     "commonware_storage::metadata::storage::Inner::put",
+     "commonware_storage::metadata::storage::Inner::remove",
+     "commonware_storage::metadata::storage::Wrapper::empty",
++    "commonware_storage::metadata::storage::Inner::wait_for_pending",
++    "commonware_storage::metadata::storage::Metadata::wait_for_sync",
++    "commonware_storage::metadata::storage::Inner::destroy",
++    "commonware_storage::metadata::storage::Metadata::destroy",
+ ]
+ roots = [
+     "commonware_storage::journal::durability::Barrier::*",

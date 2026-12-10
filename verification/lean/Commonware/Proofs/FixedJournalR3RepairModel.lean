@@ -105,7 +105,7 @@ theorem repairLaw_model [LawProof.OwnerDropsRun RawBytes.callerOwners]
   rintro r max_size w ⟨H, hr⟩ ⟨⟨b0, hwm0, hbk0⟩, hop0⟩
   have hsz := retained_eq r max_size
   refine wp_mono (repair_spec hA r max_size hr
-    (b0 := b0) fun d hd => ⟨hwm0 d hd, hbk0 d hd, hop0 d hd⟩) ?_ False.elim ?_ False.elim
+    (b0 := b0) fun d hd => ⟨hwm0 d hd, hbk0 d hd, hop0 d hd⟩).1 ?_ False.elim ?_ False.elim
   · rintro res w' ⟨hr', ⟨b, hw⟩, hok⟩
     rw [hsz, repairTorn_eq] at hw
     refine ⟨⟨hw.safeOr, hw.keptBelow⟩, fun r' he => ?_⟩
@@ -166,5 +166,33 @@ theorem repairLaw_model [LawProof.OwnerDropsRun RawBytes.callerOwners]
   · rintro w' ⟨b, hw⟩
     rw [hsz, repairTorn_eq] at hw
     exact ⟨hw.safeOr, hw.keptBelow⟩
+
+
+/--
+`Recovery::repair_to` in every world it passes through: a crash state that shows the torn image of
+its commit (`RepTorn`, the exception of `repairLaw_model`) holds a copy of the store that
+passes the check of a reopen and that no whole crash of that world leaves (`CopyTornIn`).
+
+Premises: those of `repairLaw_model`: an item size that is not zero, `ReadyM`, and `Safe` in the
+world of the call. Outcomes: the claim covers every visited world of every outcome (Ok, Err,
+crash; never a panic or divergence). Before the commit no crash state shows the image, during
+it the pin is that of the store (`sync_pin_real`), and after it every crash state shows the
+copies the commit left.
+-/
+theorem repairPin_model [LawProof.OwnerDropsRun RawBytes.callerOwners]
+    [commonware_codec.codec.FixedSize A]
+    (hA : commonware_codec.codec.FixedSize.SIZE (Self := A) ≠ 0) (r : Recovery Storage A)
+    (max_size : U64) {w : World} (hr : ReadyM n G lo home r max_size w)
+    (hs : R3Pub.Safe n G lo home w) :
+    (Recovery.repair_to.closure_0 r max_size).Always
+      (Interface.Journal.Real.CopyPin
+        (fun d => R3Pub.RepTorn n r max_size w (copiesView home.partition d))
+        home.partition) w := by
+  obtain ⟨H, hr'⟩ := hr
+  obtain ⟨⟨b0, hwm0, hbk0⟩, hop0⟩ := hs
+  have h := (repair_spec hA r max_size hr' (b0 := b0)
+    fun d hd => ⟨hwm0 d hd, hbk0 d hd, hop0 d hd⟩).2
+  rw [repairTorn_eq] at h
+  exact h
 
 end Commonware.Proofs.FixedJournal.R3R

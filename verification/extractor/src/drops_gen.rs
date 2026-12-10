@@ -142,6 +142,32 @@ pub const LENT_METHODS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Functions of dependencies whose model takes a callable with state (a variant 'lend) and the
+/// drops of its caller's unwind edge as lent, each a function of the callable. The model hands
+/// them to the callable after the callable's own drop, and the callable runs them where it
+/// panics, on its state there (Std/FnState.lean FnSt.run). A call whose unwind edge drops what
+/// the callable borrows hands those drops to the model (Gen::sync_lent_site). Each row names the
+/// parameter that is the callable and the model that shows it.
+///
+/// ~~~text
+///  self.key.with(|c| self.part.take())    edge drops self
+///  LocalKey.with'lend k (FnSt.mkLent1 ..) (lent := [fun f => drop (self with part := f.state)])
+/// ~~~
+pub const LENT_MODELS: &[(&str, usize, &str)] = &[(
+    "std::thread::local::LocalKey::with",
+    1,
+    "Std/ThreadLocal.lean with'lend: f is called once by value (thread/local.rs 430-438), so where it panics its own drop runs, then the caller's",
+)];
+
+/// The callable parameter of def when it is on LENT_MODELS.
+pub fn lent_model(cx: &Cx<'_, '_>, def: DefId) -> Option<usize> {
+    let path = crate::names::rust_path(&crate::names::path(cx.tcx, def).ok()?);
+    LENT_MODELS
+        .iter()
+        .find(|(p, _, _)| *p == path)
+        .map(|(_, k, _)| *k)
+}
+
 /// The row of LENT_METHODS of the trait method def, or of the trait method that the impl
 /// method def implements.
 pub fn lent_method(cx: &Cx<'_, '_>, def: DefId) -> Option<&'static str> {
@@ -2840,7 +2866,10 @@ impl<'a, 'b, 'tcx> Gen<'a, 'b, 'tcx> {
         // A closure that keeps a mutable borrow goes to a root as its callable with state, and
         // comes back as the root left it, with the root's lent (sync_lent_refusal).
         let threaded = match callee {
-            Some((def, _)) if *lend => crate::captures::root_lend_param(cx, def)?,
+            Some((def, _)) if *lend => match lent_model(cx, def) {
+                Some(k) => Some(k),
+                None => crate::captures::root_lend_param(cx, def)?,
+            },
             _ => None,
         };
         // A closure without state runs the lent around its call (Std/FnState.lean ofFn1).
@@ -2883,7 +2912,8 @@ impl<'a, 'b, 'tcx> Gen<'a, 'b, 'tcx> {
                 {
                     return Ok(false);
                 }
-                let found = if takes_sync_lent(cx, def)? {
+                let found = if takes_sync_lent(cx, def)? || (*lend && lent_model(cx, def).is_some())
+                {
                     Some((def, gargs))
                 } else if tcx.trait_of_assoc(def).is_some_and(|t| !tcx.is_fn_trait(t)) {
                     let local = match ty::Instance::try_resolve(tcx, self.tenv, def, gargs) {

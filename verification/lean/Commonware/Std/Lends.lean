@@ -19,6 +19,16 @@ the handle is made and after every write to the handle variable.
 The contract of `lends h` is the borrowed place as it would be if `h` were dropped now.
 The handle type fixes the type of the place, so a model that gives back the wrong
 collection does not elaborate. The extractor rejects a handle type without an instance.
+
+A handle type that does not fix the type of its place has no instance, since the place type
+is an output of the class. std's `hash_map::OccupiedEntry<'a, K, V, A>` borrows a
+`HashMap<K, V, S, A>` and does not name its hasher `S`. Its model defines instead a function
+`H.lends` with the same contract, generic in what the handle type does not fix, and the
+extractor states the type of the place at each read-back:
+
+```text
+ let m <- (std.collections.hash.map.OccupiedEntry.lends e : M (HashMap K V S A))
+```
 -/
 
 /-- What a handle of type `H` leaves in the place of type `S` that it borrows. -/

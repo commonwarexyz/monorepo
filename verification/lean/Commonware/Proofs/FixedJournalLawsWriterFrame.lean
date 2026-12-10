@@ -90,7 +90,7 @@ theorem alone_of_sameOn (hs : d.SameOn P d') {n : Bytes} {id : Nat}
 theorem holdsCopy_of_sameOn (hs : d.SameOn P d') {i : Nat} {wr : Wrap} {b : Bytes} {f : File}
     (h : HoldsCopy d P i wr b f) : HoldsCopy d' P i wr b f :=
   ⟨hs.left _ _ h.file (Or.inl ⟨_, h.name, rfl⟩), h.name, h.link, h.tentative, h.held,
-    alone_of_sameOn hs h.alone, h.bytes, h.pinned⟩
+    alone_of_sameOn hs h.alone, h.bytes, h.pinned, h.last⟩
 
 theorem startedCopy_of_sameOn (hs : d.SameOn P d') {i : Nat} {wr : Wrap} {b : Bytes} {f : File}
     (h : StartedCopy d P i wr b f) : StartedCopy d' P i wr b f :=

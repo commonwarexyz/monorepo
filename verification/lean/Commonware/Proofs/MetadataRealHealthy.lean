@@ -202,8 +202,10 @@ theorem wp_load_empty_ok {w : World} (idx : Usize) (b : Blob) :
     alloc.collections.btree.map.BTreeMap_Global.new,
     std.collections.hash.map.HashMap_RandomState_Global.new,
     alloc.collections.btree.set.BTreeSet_Global.new,
-    core.mem.drop_glue_if, beq_self_eq_true, ite_true, Bool.false_eq_true, ite_false, wp_bind]
-  refine wp_mono (Buf.default_mut (Buf.bufs_nil w)) ?_ False.elim (fun _ h => h.elim) False.elim
+    core.mem.drop_glue_if, beq_self_eq_true, ite_true, Bool.false_eq_true, ite_false, wp_bind,
+    M.unwinding_pure]
+  refine wp_mono (M.wp_unwinding _ _ _ _ (by exact fun h => False.elim h)
+    (Buf.default_mut (Buf.bufs_nil w))) ?_ False.elim (fun _ h => h.elim) False.elim
   intro d w' _
   simp only [Post.bind_ok, wp_pure]
   exact ⟨_, rfl⟩

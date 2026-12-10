@@ -915,6 +915,16 @@ def refusedUses : List (String × List String) := [
     ["neg_capacity_box", "neg_deque_capacity_box", "neg_reserve_box"]),
   ("<[T]>::sort_unstable (Std/CoreNum.lean) sorts stably. An element type whose equal " ++
     "elements can differ is refused (exact.rs, run).", ["neg_sort_unstable"]),
+  ("Std functions whose result holds values that they make by code of their caller (Clone, " ++
+    "Default, Iterator::next, a closure): Rust drops the values made so far when that code " ++
+    "panics. Their models take the destructor of that type and drop them there " ++
+    "(Std/WriteBack.lean to_vec, Std/CoreArray.lean from_fn'lend, Std/VecClone.lean). A call " ++
+    "of such a function whose model takes no destructor of the type, where its drop runs code, " ++
+    "is refused unless BUILT_UNDROPPED says why no made value is held at a panic (discards.rs, " ++
+    "built_drops). Iterator::collect, which drains the iterator before it builds, is listed " ++
+    "there as a model that says less (Iterator::collect into a Vec).",
+    ["neg_built_to_vec", "neg_built_from_fn", "neg_built_drops_generic",
+      "pos_built_drops_binder", "pos_built_drops_quiet"]),
   ("VecDeque::pop_front_if (Std/Deque.lean) leaves a closure it does not call to its caller. " ++
     "A closure that captures a value whose drop runs code is refused (discards.rs, " ++
     "check_closures).", ["neg_drop_closure"]),
@@ -1014,10 +1024,13 @@ def modelDefects : List ModelDefect := [
       "Vec): the model drains the iterator with next, then builds the Vec. Rust " ++
       "(alloc/src/vec/spec_from_iter_nested.rs) asks size_hint after the first item and again " ++
       "each time its buffer is full, panics with capacity overflow when the hinted capacity " ++
-      "passes isize::MAX bytes, and drops the iterator at the end. True of iterators whose " ++
-      "size_hint and drop run no code and whose hint is at most what they yield, as for the " ++
-      "std iterators over collections and ranges."
-    consts := #[`alloc.vec.instFromIteratorVec] },
+      "passes isize::MAX bytes, and drops the iterator at the end. When next panics, Rust " ++
+      "drops the collection made so far and the iterator, and the model drops neither " ++
+      "(discards.rs BUILT_UNDROPPED). True of iterators whose size_hint and drop run no code, " ++
+      "whose hint is at most what they yield and whose next does not panic after it yielded " ++
+      "an item whose drop runs code, as for the std iterators over collections and ranges."
+    consts := #[`alloc.vec.instFromIteratorVec, `core.iter.traits.iterator.Iterator.collect,
+      `core.iter.traits.iterator.Iterator.collect'lend] },
   { label := "VecDeque::extend"
     text := "VecDeque::extend (Std/Deque.lean): the model appends the items. Rust " ++
       "(alloc/src/collections/vec_deque/spec_extend.rs) asks size_hint and reserves before " ++
@@ -1421,6 +1434,8 @@ elab "#headlines " items:headlineItem+ adequacy:adequacyItem* : command => do
     for (fld, a) in clauseArgs env value do
       clauses := clauses.push (← clauseLabel fld, closure env true proofLayer a.getUsedConstants)
     users := users.push (name, whole, clauses)
+  -- The bodies in which a panic runs the drops of its unwind (targets key unwind_edges).
+  let unwindPats ← unwindPatterns
   for item in items do
     let `(headlineItem| $target:str $id:ident $[vacuous_by $v:ident]? $[witness $wid:ident]?
         $[finding%$fd]? $[scope%$sc]?) := item
@@ -1496,6 +1511,8 @@ elab "#headlines " items:headlineItem+ adequacy:adequacyItem* : command => do
       lines ++ ranConeLines rests ++ #["```"]
     -- Every member of the statement's cone is silent or named by the entry.
     let stmtCone := closure env false (fun _ => true) ci.type.getUsedConstants
+    let genFns := members env stmtCone .generated [.function]
+    let noUnwind := genFns.filter (!unwindSelected unwindPats ·)
     let dep := depCode env stmtCone
     let unmodelled := dep.filter fun d => !pendingDepCode.any (·.1 == d)
     unless unmodelled.isEmpty do
@@ -1531,6 +1548,7 @@ elab "#headlines " items:headlineItem+ adequacy:adequacyItem* : command => do
       (if hand.isEmpty then #["  none"] else hand.map fun (b, cs) =>
         s!"  {b.eraseMacroScopes}: {", ".intercalate cs.toList}") ++
       rests.lines rc ++ wrapWords 0 (ranLine rests.ran about) ++
+      wrapWords 0 (unwindLine noUnwind genFns.size) ++
       #[s!"world premises: {worlds.size}, listed in TRUST.md",
         s!"witness of the premises: {witnessText witness noPremise}",
         s!"flags: {flags.size}"] ++
@@ -1542,11 +1560,11 @@ elab "#headlines " items:headlineItem+ adequacy:adequacyItem* : command => do
     let entry : StatusEntry := {
       name, target := target.getString, kind := "headline", says := (← docLine name), posts,
       rests := { rests with printed := {} },
-      gen := (members env stmtCone .generated [.function]).size, about := inConcl,
+      gen := genFns.size, about := inConcl,
       aboutRan := (about.ran, about.total), deps, shaped, boundary, weak := weakIn,
       premises := codePrem.map fun p => toString p.binder.eraseMacroScopes,
       bodyOf := inConcl.filterMap fun c => (asyncParent? env c).map (c, ·),
-      fields := statementFields env ci.type, witness, noPremise }
+      fields := statementFields env ci.type, witness, noPremise, noUnwind }
     match v, fd <|> sc with
     | _, some _ =>
       if sc.isSome then
@@ -1675,9 +1693,9 @@ elab "#headlines " items:headlineItem+ adequacy:adequacyItem* : command => do
     "something exists, or none) and the flags. A post that accepts divergence is partial.",
     "\"every visited world\" is a prefix-closed statement: it holds in every world a run passes",
     "through, also when the run stops early.",
-    ""] ++ wrapWords 0 ("A run of the model ends at a panic in a body that the targets key " ++
-      "unwind_edges does not select. Rust goes on there to run the destructors of the live " ++
-      "locals while it unwinds. So a post that allows a panic, and a fact of every visited " ++
+    ""] ++ wrapWords 0 ("A body that the targets key unwind_edges does not select passes a " ++
+      "panic on to its caller without the destructors that Rust runs for the live locals of " ++
+      "its frame while it unwinds. So a post that allows a panic, and a fact of every visited " ++
       "world, say nothing of the worlds those destructors pass through. A post whose panic " ++
       "is never shows that no panic happens, and so no unwind. README.md, State of the " ++
       "claims, lists the bodies the key selects" ++ (if noUnwind.isEmpty then "." else
@@ -1896,8 +1914,9 @@ elab "#headlines " items:headlineItem+ adequacy:adequacyItem* : command => do
     "recursive function that takes its caller's drops as lent (LENT_METHODS, sync_lent). A",
     "destructor that reaches itself: a type with a field that names it again and needs a drop,",
     "or a Drop impl whose drop drops a value of its own type. An unsizing to a trait object other",
-    "than a stored future or a dyn Debug value, and a cast to a function pointer, are refused",
-    "where they are made. Rust values and drop logs = Lean ones:",
+    "than a stored future or a dyn Debug value is refused where it is made, and so is a call",
+    "through a function pointer inside a function it may call (fnptr.rs). Rust values and drop",
+    "logs = Lean ones:",
     "extractor/tests/inputs/lean_fix_direct.rs, lean_fix_mut.rs, lean_fix_spin.rs,",
     "lean_fix_item.rs, lean_fix_turn.rs, rdx_fix_drops.rs."]
   trust := trust ++ #["", "## Reads that overlap a mutation", "",

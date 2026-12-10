@@ -1237,6 +1237,19 @@ def laxCreated (sp : Created ops) : Created ops :=
 def laxSpec (sp : Spec ops) : Spec ops :=
   { sp with toCreated := laxCreated sp.toCreated }
 
+/-- `laxSafety` of the safety layer of an instance of `Pinned`: again an instance, since no
+field of `Pinned` reads `Torn` or `TornCut`. -/
+def laxPinned (sp : Pinned ops) : Pinned ops :=
+  { sp with toCreated := laxCreated sp.toCreated }
+
+/-- The lax twin of an instance of `Pinned` keeps what the pin `PinV` reads (`Opens`, `load`,
+`Cut`), so the headlines over `Pinned` bound the exception the same for both. Only the
+exceptions of `CrashThenOpen` (`Torn`, `TornCut`) differ (`lax_tornOf`, `lax_tornCutOf`). -/
+theorem laxPinned_pin (sp : Pinned ops) :
+    (laxPinned sp).Opens = sp.Opens ∧ (laxPinned sp).load = sp.load ∧
+      (laxPinned sp).Cut = sp.Cut :=
+  ⟨rfl, rfl, rfl⟩
+
 /-- The exception of a commit of `laxSafety` from a view is every disk that passes the check
 for a handle of that view. -/
 theorem lax_tornOf (sp : Safety ops) (b : View K' V' C') (d : Disk) :

@@ -429,7 +429,7 @@ Commonware.Std.VecBufMut (5):
 Commonware.Std.VecClone (3):
   Commonware.Std.VecFromElem.cloneN, alloc.vec.from_elem_global, core.ops.range.instCloneRange
 Commonware.Std.WriteBack (23):
-  Commonware.Std.MemSize, Commonware.Std.cloneAll, Commonware.Std.spliceBack,
+  Commonware.Std.MemSize, Commonware.Std.VecClone.cloneAll, Commonware.Std.spliceBack,
   Commonware.Std.unknownSize, Commonware.Std.vecCapacity, alloc.rcs.arc.Arc_Global.new,
   alloc.slice.Slice.to_vec, alloc.vec.Vec, alloc.vec.Vec.capacity,
   alloc.vec.Vec_Global.with_capacity, alloc.vec.instIndexMutUsize, alloc.vec.instIndexUsize,
@@ -715,10 +715,10 @@ no headline because a premise is false.
  H Interface.Paged.Real.open_script_healthy_real         2    3   16    0   29   28    2  ohdcie
  H Interface.Paged.Real.script_then_reboot_real          2    3   16    0   29   28    2  ohdcie
  H Interface.Paged.Real.prefix_then_reboot_real          2    3   16    0   29   28    2  ohdcie
- H Interface.Paged.Real.startAwait_real                  2    3   16    0   29   28    2  ohdcie
  H Interface.Paged.Real.recover_runs                     2    3   16    0   29   28    2  ohdcie
  F Interface.Paged.Real.reboot_no_cache                  2    3   16    0   29   28    2  ohdcie
  F Interface.Paged.Real.seal_aborts                      2    3   16    0   29   28    2  ohdcie
+ F Interface.Paged.Real.torn_page_coincidence            2    3   16    0   29   28    2  ohdcie
  H Interface.Buf.Real.realSpec                           0    0    2    0    9    8    2  oci
  L Durability.observe_boundary_le                        0    0    0    0    9    9    4  ohdc
  L Durability.observe_raised                             0    0    0    0    9    9    4  ohdc
@@ -754,12 +754,12 @@ no headline because a premise is false.
  L Metadata.Real.storeClosed_commit_always               0    1   10    0   29   35    7  ohdci
  L Metadata.Real.storeClosed_open                        0    1   10    0   22   34    6  ohdci
  L Metadata.Real.storeClosed_open_always                 0    1   10    0   27   34    6  ohdci
- H Interface.Journal.Real.realLive                       1    3   17    0   28   45    7  ohdcie
- A Interface.Journal.Real.live_script_real               1    3   17    1   30   45    7  ohdcie
- A Interface.Journal.Real.realAppends                    1    3   17    1   28   45    7  ohdcie
- A Interface.Journal.Real.realFresh                      1    3   17    1   30   45    7  ohdcie
- A Interface.Journal.Real.append_script_real             1    3   17    1   30   45    7  ohdcie
- A Interface.Journal.Real.script_healthy_real            1    3   17    1   30   45    7  ohdcie
+ H Interface.Journal.Real.realLive                       1    3   17    0   29   45    7  ohdcie
+ A Interface.Journal.Real.live_script_real               1    3   17    1   31   45    7  ohdcie
+ A Interface.Journal.Real.realAppends                    1    3   17    1   29   45    7  ohdcie
+ A Interface.Journal.Real.realFresh                      1    3   17    1   31   45    7  ohdcie
+ A Interface.Journal.Real.append_script_real             1    3   17    1   31   45    7  ohdcie
+ A Interface.Journal.Real.script_healthy_real            1    3   17    1   31   45    7  ohdcie
  A FixedRecovery.recover_bounds_sound_on                 1    3    1    1    9   28    4  ohdci
  A FixedRecovery.recover_by_walking_lengths_spec_on      1    3    1    1    9   28    4  ohdci
  A FixedJournal.R3MainAlways.repairLaw_model_always      1    3   17    1   28   43    7  ohdcie
@@ -813,8 +813,8 @@ commonware_utils::futures::shared::State: 47 theorems
     PagedClient.live_open, PagedClient.live_scan, PagedClient.live_truncate,
     Interface.Paged.Real.realSpec, Interface.Paged.Real.open_script_healthy_real,
     Interface.Paged.Real.script_then_reboot_real, Interface.Paged.Real.prefix_then_reboot_real,
-    Interface.Paged.Real.startAwait_real, Interface.Paged.Real.recover_runs,
-    Interface.Paged.Real.reboot_no_cache, Interface.Paged.Real.seal_aborts,
+    Interface.Paged.Real.recover_runs, Interface.Paged.Real.reboot_no_cache,
+    Interface.Paged.Real.seal_aborts, Interface.Paged.Real.torn_page_coincidence,
     Interface.Journal.Real.realLive, Interface.Journal.Real.live_script_real,
     Interface.Journal.Real.realAppends, Interface.Journal.Real.realFresh,
     Interface.Journal.Real.append_script_real, Interface.Journal.Real.script_healthy_real,
@@ -836,8 +836,8 @@ commonware_runtime::utils::buffer::paged::cache::CacheRef::read_after_page_fault
     PagedView.Laws.writer_read_your_write_tail, PagedClient.live_read, PagedClient.live_read_always,
     Interface.Paged.Real.realSpec, Interface.Paged.Real.open_script_healthy_real,
     Interface.Paged.Real.script_then_reboot_real, Interface.Paged.Real.prefix_then_reboot_real,
-    Interface.Paged.Real.startAwait_real, Interface.Paged.Real.recover_runs,
-    Interface.Paged.Real.reboot_no_cache, Interface.Paged.Real.seal_aborts
+    Interface.Paged.Real.recover_runs, Interface.Paged.Real.reboot_no_cache,
+    Interface.Paged.Real.seal_aborts, Interface.Paged.Real.torn_page_coincidence
 ```
 
 ### Commonware items not generated, and the headlines that reach them
@@ -852,10 +852,10 @@ still to generate: 4 items, 1 of them reached by a headline
     of a HashMap has no Lends model (Entry::Occupied::into_mut, VacantEntry::insert),
     BatchRegistry::unregister_retired, Subscription::select and PageSource::wait are blocked
     (targets.toml), and the functions of Shared stay opaque (wakers)
-    headlines (6):
+    headlines (5):
       Interface.Paged.Real.realSpec, Interface.Paged.Real.open_script_healthy_real,
       Interface.Paged.Real.script_then_reboot_real, Interface.Paged.Real.prefix_then_reboot_real,
-      Interface.Paged.Real.startAwait_real, Interface.Paged.Real.recover_runs
+      Interface.Paged.Real.recover_runs
   commonware_runtime.utils.buffer.paged.view.View.read_into_slots
     runtime/src/utils/buffer/paged/view.rs:295: split_read_ranges makes a Vec of disjoint &mut
     windows of one buffer, which no rule of the borrow pass follows, and the misses are read by
@@ -899,11 +899,10 @@ modelled with the runtime this phase: 8 items, 1 of them reached by a headline
     future, its output and the wakers of the waiting clones. Wakers are not modelled (DESIGN.md
     6.2), so it and every function that reads it stay opaque. Shared, WeakShared and Inner are
     generated over it. It was inside the opaque Shared before they were
-    headlines (7):
+    headlines (6):
       Interface.Paged.Real.realSpec, Interface.Paged.Real.open_script_healthy_real,
       Interface.Paged.Real.script_then_reboot_real, Interface.Paged.Real.prefix_then_reboot_real,
-      Interface.Paged.Real.startAwait_real, Interface.Paged.Real.recover_runs,
-      Interface.Journal.Real.realLive
+      Interface.Paged.Real.recover_runs, Interface.Journal.Real.realLive
   instance <commonware_runtime::Handle<()> as futures::Future>
     runtime/src/utils/handle.rs: hand-written Future::poll over tokio's oneshot. Modelled with the
     runtime boundary in Std/Handle.lean, proved with the runtime backends
@@ -924,8 +923,8 @@ theorem whose statement reaches one holds whatever the item does.
     PagedView.Laws.writer_read_your_write_tail, PagedClient.live_read, PagedClient.live_read_always,
     Interface.Paged.Real.realSpec, Interface.Paged.Real.open_script_healthy_real,
     Interface.Paged.Real.script_then_reboot_real, Interface.Paged.Real.prefix_then_reboot_real,
-    Interface.Paged.Real.startAwait_real, Interface.Paged.Real.recover_runs,
-    Interface.Paged.Real.reboot_no_cache, Interface.Paged.Real.seal_aborts
+    Interface.Paged.Real.recover_runs, Interface.Paged.Real.reboot_no_cache,
+    Interface.Paged.Real.seal_aborts, Interface.Paged.Real.torn_page_coincidence
   commonware_runtime::utils::buffer::paged::view::View::read_into_slots*: 0 theorems
   commonware_runtime::utils::buffer::paged::view::View::try_read_many_sync_into: 0 theorems
   commonware_runtime::utils::buffer::paged::view::View::try_read_ranges_sync_into: 0 theorems
@@ -1202,9 +1201,6 @@ Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real:
 Commonware.Proofs.Interface.Paged.Real.prefix_then_reboot_real:
   none
 
-Commonware.Proofs.Interface.Paged.Real.startAwait_real:
-  none
-
 Commonware.Proofs.Interface.Paged.Real.recover_runs:
   none
 
@@ -1212,6 +1208,9 @@ Commonware.Proofs.Interface.Paged.Real.reboot_no_cache:
   none
 
 Commonware.Proofs.Interface.Paged.Real.seal_aborts:
+  none
+
+Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence:
   none
 
 Commonware.Proofs.Interface.Buf.Real.realSpec:
@@ -1617,8 +1616,9 @@ with type parameters or instance binders. A knot in a generic impl or at a pinne
 recursive function that takes its caller's drops as lent (LENT_METHODS, sync_lent). A
 destructor that reaches itself: a type with a field that names it again and needs a drop,
 or a Drop impl whose drop drops a value of its own type. An unsizing to a trait object other
-than a stored future or a dyn Debug value, and a cast to a function pointer, are refused
-where they are made. Rust values and drop logs = Lean ones:
+than a stored future or a dyn Debug value is refused where it is made, and so is a call
+through a function pointer inside a function it may call (fnptr.rs). Rust values and drop
+logs = Lean ones:
 extractor/tests/inputs/lean_fix_direct.rs, lean_fix_mut.rs, lean_fix_spin.rs,
 lean_fix_item.rs, lean_fix_turn.rs, rdx_fix_drops.rs.
 
@@ -2172,9 +2172,11 @@ files.
 - Collecting into a Vec (Std/Iter.lean, Iterator::collect and FromIterator for Vec): the model
   drains the iterator with next, then builds the Vec. Rust (alloc/src/vec/spec_from_iter_nested.rs)
   asks size_hint after the first item and again each time its buffer is full, panics with capacity
-  overflow when the hinted capacity passes isize::MAX bytes, and drops the iterator at the end. True
-  of iterators whose size_hint and drop run no code and whose hint is at most what they yield, as
-  for the std iterators over collections and ranges.
+  overflow when the hinted capacity passes isize::MAX bytes, and drops the iterator at the end. When
+  next panics, Rust drops the collection made so far and the iterator, and the model drops neither
+  (discards.rs BUILT_UNDROPPED). True of iterators whose size_hint and drop run no code, whose hint
+  is at most what they yield and whose next does not panic after it yielded an item whose drop runs
+  code, as for the std iterators over collections and ranges.
   Generated code that names it: commonware_storage.journal.contiguous.fixed.Recovery.open,
   commonware_storage.journal.contiguous.fixed.Recovery.sync_pending,
   commonware_utils.futures.try_join_all.Unordered.Future.poll,
@@ -2195,6 +2197,7 @@ files.
   random seed of the map decides. Entries whose drop runs code see another order.
   Generated code that drops a HashMap: commonware_storage.metadata.storage.Inner.load,
   commonware_storage.metadata.storage.Inner.write_next_version,
+  commonware_storage.metadata.storage.Wrapper.empty,
   commonware_storage.metadata.storage.Wrapper.instDestruct.
 - Drop of a Bytes (Std/Bytes.lean, instDestructBytes; quiet_drop of bytes in
   verification/targets.toml): runs nothing. Rust drops the owner of a Bytes that Bytes::from_owner
@@ -2244,7 +2247,7 @@ that takes such a path can say what Rust does not do.
   that only that state holds, run between the two drops, answers None in the model where Rust
   answers Some (README.md, Reference counting).
 
-## Uses of dependencies the extractor refuses: 18
+## Uses of dependencies the extractor refuses: 19
 
 Each model below leaves out a part of what the dependency does. The extractor refuses
 every call that reaches that part, by a rule on the types of the call, with an error at
@@ -2304,6 +2307,15 @@ that show the refusal (neg_) or what the rule accepts (pos_).
   neg_reserve_box.
 - <[T]>::sort_unstable (Std/CoreNum.lean) sorts stably. An element type whose equal elements can
   differ is refused (exact.rs, run). Tests: neg_sort_unstable.
+- Std functions whose result holds values that they make by code of their caller (Clone, Default,
+  Iterator::next, a closure): Rust drops the values made so far when that code panics. Their models
+  take the destructor of that type and drop them there (Std/WriteBack.lean to_vec,
+  Std/CoreArray.lean from_fn'lend, Std/VecClone.lean). A call of such a function whose model takes
+  no destructor of the type, where its drop runs code, is refused unless BUILT_UNDROPPED says why no
+  made value is held at a panic (discards.rs, built_drops). Iterator::collect, which drains the
+  iterator before it builds, is listed there as a model that says less (Iterator::collect into a
+  Vec). Tests: neg_built_to_vec, neg_built_from_fn, neg_built_drops_generic, pos_built_drops_binder,
+  pos_built_drops_quiet.
 - VecDeque::pop_front_if (Std/Deque.lean) leaves a closure it does not call to its caller. A closure
   that captures a value whose drop runs code is refused (discards.rs, check_closures). Tests:
   neg_drop_closure.
@@ -2352,7 +2364,7 @@ Each rule with the one sentence a reviewer must trust. The rest of each rule is 
 | unknown drops | drops.rs opaque_destruct | Generated files erase the fallback destructor, so every drop names an instance of its type. An external type without a model drops with pure () when drop_code finds no code in its drop, which the std drops and quiet_drop rules above decide. Its other drops, those of a trait object, of the hidden result of a declared function, of a type an unknown_drops entry names, of a Lean function (a closure) and of a futures Shared stay uninterpreted: Commonware.Std.unknown_drop, which no proof can unfold. |
 | modelled destructors | drops.rs guards_end_in_a_drop | A callee whose body is generated runs or passes on the drop of every value it takes, and so does a call of GIVE_BACK. A std model drops a value it does not keep through core.marker.Destruct, so it may take a type with a drop model whose hand instance of Destruct, at default priority, is that model (the generated file states the equation and Lean checks it). The destructors that a std model runs at types its caller chooses are those its binders take ([core.marker.Destruct T], or a class of no Rust trait whose instances take one): the extractor reads them from the model (stubs.rs open_destructs) and binds each by name at every call, and #check_model_drops (Core/ExtractedGuard.lean) refuses a model that takes one from Lean's fallback instead. The futures of the tickets that hand models make own no cleanup, so the drop of a ticket runs nothing: any code may lose one, and a future owes no drop for it. Any other callee given a value that holds a type with a drop model is refused. |
 | drops from rustc | drops_gen.rs | Every body runs, at each drop, at each suspension and on each unwind edge, what rustc's own drop elaboration runs there, one stack entry per destructor (Core/Drops.lean M.withDrops, M.onDrops; Core/Conc.lean M.cancel). Session 1 takes the elaboration from a clone of mir_promoted with its yield type cleared, run through rustc's analysis-to-runtime pass list. It checks every drop and flag of a body that is not a coroutine against the compiler's own query, and the drop path of every yield of a coroutine against the compiler's coroutine drop shim. The other drops of a coroutine rest on the clone: clearing the yield type is trusted to switch off only the coroutine transform, which runs after drop elaboration. A body whose elaborated MIR constant evaluation consumed is not checked (line U of the table). A value lent by &mut reaches the lender's drops through lent, one function per destructor, which replays the write-backs between the lender and the future: the value-passing translation of &mut is trusted there as everywhere. A function whose body is not generated takes lent like a generated one and promises nothing about it. A future not made by a coroutine of the crate (a hand-written future, a model of a dependency, a coroutine of another crate) takes no lent, and an await that needs one is a hard error. What the future of a dependency model runs when it is dropped is that model's. |
-| drop glue | emit_types.rs drop_chain, fields_kept | The destructor generated for a struct or an enum of this crate drops its fields in declaration order with one drop call each, one stack entry each (Core/Conc.lean M.dropParts), after the drop method of its Drop impl when it has one, as rustc's drop glue does: when a part panics the later parts still drop, and a panic that leaves one of them aborts. The parts drop the fields of the value the destructor was given, so a drop method that may change a field dropped after it is refused: its MIR writes, borrows mutably or raw a field through self, or hands self on. Trusted: a field that a drop method reaches through a shared borrow changes only through interior mutability, which the model keeps in the world (cells.rs) or refuses. |
+| drop glue | emit_types.rs drop_chain, fields_kept, lent_destructor | The destructor generated for a struct or an enum of this crate drops its fields in declaration order with one drop call each, one stack entry each (Core/Conc.lean M.dropParts), after the drop method of its Drop impl when it has one, as rustc's drop glue does: when a part panics the later parts still drop, and a panic that leaves one of them aborts. The parts drop the fields of the value the destructor was given, so a drop method that may change a field dropped after it (its MIR writes, borrows mutably or raw a field through self, or hands self on) is refused, unless it is the drop method of a struct that takes the drops of the fields as lent (sync_lent names it and unwind_edges selects it): then the parts drop the fields of the value the method returns, and where it panics the method runs their drops on self as it left it. Trusted: a field that a drop method reaches through a shared borrow changes only through interior mutability, which the model keeps in the world (cells.rs) or refuses. |
 | panic messages | lower.rs message_runs_code, never_unwinds, exact.rs fmt_model | A function of core::panicking that rustc marks as never unwinding (rustc_nounwind) is refused: Rust aborts there. Every other one unwinds after the panic hook. A call of core::panicking whose message formats a value of a type other than an integer, bool, char, str or String, behind references, is the call of its hand model, which formats the message as std's panic handler does before the unwind, then panics. A call whose model the hand models lack is a hard error. The types are read from the constructors of fmt::rt::Argument that the message is built from, back through the assignments and calls of the body: a message that comes from anywhere else counts as formatting code. Trusted: std's Display and Debug of those types write the message only, end and never panic. An impl of a core::fmt trait of another crate that rustc selects for generated code and that no hand model has an instance of is refused where it is selected. |
 | error payloads | drops.rs error_payloads | An io::Error or a dyn Error made outside the extraction (an OS error, std, a runtime backend) holds a payload whose drop releases memory only. Every value of a type argument of a call that generated code makes one with is checked as a payload. |
 | sizes | exact.rs sized_args | A hand model that declares [Commonware.Std.MemSize X] reads the size of X's argument and nothing else of its layout, but for the models of a hashbrown table, which take the control bytes of the table to align to its group width. Every call binds X to the size rustc lays its argument out with, or, where a type parameter of a function decides that size, to a binder of the function that each of its callers binds the same way. A call is refused at an argument whose Lean type stands for Rust types of other sizes, and at the element of a hashbrown table aligned to more than 8 bytes. |
@@ -2378,12 +2390,12 @@ the count of those whose goal holds a type Lean writes as its content (erased).
 | --- | --- | --- | --- |
 | byname | 245 | 2 | (self := N), N the instance generated for the impl rustc chose |
 | generated | 310 | 0 | letI with the instance generated for the impl rustc chose |
-| named | 1854 | 205 | letI with the hand model of a row of NAMED, the clone or the iterator of a reference, or the instance of a Lean future |
+| named | 1872 | 205 | letI with the hand model of a row of NAMED, the clone or the iterator of a reference, or the instance of a Lean future |
 | stub | 405 | 10 | letI with the stub generated for the impl rustc chose, which has no hand model: its methods are uninterpreted, and its binders are the impl's where clauses |
-| destructor | 4391 | 71 | letI with the destructor of the dropped type, by its Rust type (destructs.rs) |
+| destructor | 4597 | 71 | letI with the destructor of the dropped type, by its Rust type (destructs.rs) |
 | builtin | 34 | 4 | letI with the term of a row of BUILTIN for the builtin impl rustc chose, or the instance of a Lean future |
 | silent | 137 | 135 | letI with core.marker.Destruct.none: rustc gives the type no drop glue while a part it holds by reference has some |
-| binder | 65228 | 0 | the binder of the definition: rustc resolved the goal from a where clause |
+| binder | 65787 | 0 | the binder of the definition: rustc resolved the goal from a where clause |
 | forward | 34 | 34 | an impl of FORWARD: the clause below it, whose Lean goal is the same, is named in its place |
 | bridge | 3 | 1 | a bridge of guard.rs: the class of a bound, from the instance of the impl rustc chose, which is named |
 | unasked | 31 | 0 | no Lean instance above it takes it (cx.rs asks) |
@@ -2437,7 +2449,7 @@ Left to Lean's search: 0 instance arguments of Rust classes, by the guard. Each 
 | --- | --- | --- | --- | --- |
 | core::convert::From | alloc::string::String, &str | alloc.string.String.instFromStr | 3 | the hand model of impl From<&str> for String. Both are Lean strings, so its goal is From String String, where the instance of impl<T> From<T> for T also applies |
 | core::iter::traits::collect::IntoIterator | core::option::Option<T> | instIntoIteratorOption | 1 | the hand model of impl IntoIterator for Option<T>. Its goal IntoIterator (Option X) also meets the hand model of impl<I: Iterator> IntoIterator for I |
-| core::convert::From | T, T | core.convert.instFromSelf | 246 | the hand model of impl<T> From<T> for T, whose from(t) is t. Its head From X X is also the head of impl<T> From<T> for Box<T>, Box<T> being T in Lean |
+| core::convert::From | T, T | core.convert.instFromSelf | 247 | the hand model of impl<T> From<T> for T, whose from(t) is t. Its head From X X is also the head of impl<T> From<T> for Box<T>, Box<T> being T in Lean |
 | core::iter::traits::collect::IntoIterator | I | core.iter.instIntoIteratorIter instIntoIteratorPinnedIter | 37 8 | the hand models of impl<I: Iterator> IntoIterator for I, whose into_iter(self) is self, at the class and at the class of the bound (IntoIterator.Pinned). Its head IntoIterator X is an instance of the head of every impl of IntoIterator |
 | core::iter::traits::collect::IntoIterator | alloc::vec::Vec<T, A> | alloc.vec.instIntoIteratorVec instIntoIteratorPinnedArray | 5 2 | the hand models of impl IntoIterator for Vec<T, A>, at the class and at the class of the bound (IntoIterator.Pinned). Vec<T>, [T; N] and Box<[T]> are all Array T in Lean, and the model of impl<I: Iterator> IntoIterator for I meets every goal of the class |
 | core::iter::traits::collect::IntoIterator | [T; N] | core.array.instIntoIteratorArray instIntoIteratorPinnedArray | 2 10 | the hand models of impl IntoIterator for [T; N], at the class (of low priority) and at the class of the bound (IntoIterator.Pinned). Vec<T> is Array T in Lean too, and the models of impl IntoIterator for Vec<T, A> and of impl<I: Iterator> IntoIterator for I meet the goal |
@@ -2584,22 +2596,24 @@ Left to Lean's search: 0 instance arguments of Rust classes, by the guard. Each 
 | core::ops::bit::BitOrAssign | u32, u32 | instBitOrAssignU32 | 4 | the hand model of impl BitOrAssign for u32, u32 |
 | core::ops::bit::Shl | u32, usize | instShlU32Usize instOutput_SelfU32Usize | 4 4 | the hand model of impl Shl for u32, usize, as the class Shl and as the class of the bound Shl<usize, Output = u32> |
 | core::ops::bit::ShrAssign | u32, usize | instShrAssignU32Usize | 4 | the hand model of impl ShrAssign for u32, usize |
+| core::ops::deref::Deref | ahash::hash_map::AHashMap<K, V, S> | instDerefAHashMap | 0 | the hand model of impl Deref for ahash::hash_map::AHashMap<K, V, S> (Std/Sets.lean): the std HashMap it wraps |
 | core::ops::deref::Deref | alloc::string::String | instDerefString | 17 | the hand model of impl Deref for alloc::string::String |
 | core::ops::deref::Deref | core::cell::Ref<T> | instDerefRef | 0 | the hand model of impl Deref for core::cell::Ref<T> |
-| core::ops::deref::Deref | core::cell::RefMut<T> | instDerefRefMut | 0 | the hand model of impl Deref for core::cell::RefMut<T> |
+| core::ops::deref::Deref | core::cell::RefMut<T> | instDerefRefMut | 9 | the hand model of impl Deref for core::cell::RefMut<T> |
 | core::ops::deref::Deref | alloc::vec::Vec<T, A> | instDerefVec | 15 | the hand model of impl Deref for alloc::vec::Vec<T, A> |
 | core::ops::deref::Deref | lock_api::mutex::MutexGuard<R, T> | instDerefMutexGuard | 5 | the hand model of impl Deref for lock_api::mutex::MutexGuard<R, T> |
 | core::ops::deref::Deref | lock_api::rwlock::RwLockReadGuard<R, T> | instDerefRwLockReadGuard | 1 | the hand model of impl Deref for lock_api::rwlock::RwLockReadGuard<R, T> |
 | core::ops::deref::Deref | lock_api::rwlock::RwLockWriteGuard<R, T> | instDerefRwLockWriteGuard | 1 | the hand model of impl Deref for lock_api::rwlock::RwLockWriteGuard<R, T> |
+| core::ops::deref::DerefMut | ahash::hash_map::AHashMap<K, V, S> | instDerefMutAHashMap | 0 | the hand model of impl DerefMut for ahash::hash_map::AHashMap<K, V, S> (Std/Sets.lean): the std HashMap it wraps, and the wrapper of a new one |
 | core::ops::deref::DerefMut | alloc::vec::Vec<T, A> | instDerefMutVec | 7 | the hand model of impl DerefMut for alloc::vec::Vec<T, A> |
-| core::ops::deref::DerefMut | core::cell::RefMut<T> | instDerefMutRefMut | 0 | the hand model of impl DerefMut for core::cell::RefMut<T> |
+| core::ops::deref::DerefMut | core::cell::RefMut<T> | instDerefMutRefMut | 6 | the hand model of impl DerefMut for core::cell::RefMut<T> |
 | core::ops::deref::DerefMut | lock_api::mutex::MutexGuard<R, T> | instDerefMutMutexGuard | 4 | the hand model of impl DerefMut for lock_api::mutex::MutexGuard<R, T> |
 | core::ops::deref::DerefMut | lock_api::rwlock::RwLockWriteGuard<R, T> | instDerefMutRwLockWriteGuard | 1 | the hand model of impl DerefMut for lock_api::rwlock::RwLockWriteGuard<R, T> |
 | core::ops::range::RangeBounds | core::ops::range::RangeFull, T | instRangeBoundsRangeFull | 3 | the hand model of impl RangeBounds for core::ops::range::RangeFull, T |
 | core::ops::try_trait::FromResidual | core::option::Option<T>, core::option::Option<!> | instFromResidualOptionEmpty | 7 | the hand model of impl FromResidual for core::option::Option<T>, core::option::Option<!> |
-| core::ops::try_trait::FromResidual | core::result::Result<T, F>, core::result::Result<!, E> | instFromResidualResultEmptyOfFrom | 283 | the hand model of impl FromResidual for core::result::Result<T, F>, core::result::Result<!, E> |
+| core::ops::try_trait::FromResidual | core::result::Result<T, F>, core::result::Result<!, E> | instFromResidualResultEmptyOfFrom | 284 | the hand model of impl FromResidual for core::result::Result<T, F>, core::result::Result<!, E> |
 | core::ops::try_trait::Try | core::option::Option<T> | instTryOption | 7 | the hand model of impl Try for core::option::Option<T> |
-| core::ops::try_trait::Try | core::result::Result<T, E> | instTryResult | 283 | the hand model of impl Try for core::result::Result<T, E> |
+| core::ops::try_trait::Try | core::result::Result<T, E> | instTryResult | 284 | the hand model of impl Try for core::result::Result<T, E> |
 | core::slice::index::SliceIndex | core::ops::range::Range<usize>, [T] | instSliceIndexRange | 12 | the hand model of impl SliceIndex for core::ops::range::Range<usize>, [T] |
 | core::slice::index::SliceIndex | core::ops::range::RangeFrom<usize>, [T] | instSliceIndexRangeFrom | 13 | the hand model of impl SliceIndex for core::ops::range::RangeFrom<usize>, [T] |
 | core::slice::index::SliceIndex | core::ops::range::RangeFull, [T] | instSliceIndexRangeFull | 4 | the hand model of impl SliceIndex for core::ops::range::RangeFull, [T] |
@@ -2768,6 +2782,26 @@ Hand models of functions that own a value of a type parameter and take no destru
 | core.task.poll.Poll.map | T | moves the value of Ready into the closure |
 | lock_api.rwlock.RwLock.new | T | moves the value into the lock |
 
+### BUILT_UNDROPPED (discards.rs)
+
+Hand models of functions whose result holds values of a type parameter that they make by code of their caller, and that take no destructor of it: built_drops accepts their calls, because no value they made is left to drop when that code panics.
+
+| model | parameter | why |
+| --- | --- | --- |
+| core.bool.Bool.«then» | T | calls f once, when self is true, and returns its value at once |
+| core.iter.traits.iterator.Iterator.chain | U::IntoIter | calls other.into_iter() once, then Chain::new, which runs no code |
+| core.iter.traits.iterator.Iterator.collect | B | a wrong model: Rust's FromIterator pulls the items as it builds, so when next panics it drops the collection made so far and the iterator, and the model drains the iterator first and drops neither (the trust page, Iterator::collect into a Vec) |
+| core.mem.take | T | calls T::default once, then moves the old value out, which runs no code |
+| core.option.Option.map | U | calls f once, on the value of Some, and returns its value at once |
+| core.option.Option.unwrap_or_default | T | returns the value of Some, or calls T::default once at None and returns its value at once |
+| core.option.Option.unwrap_or_else | T | returns the value of Some, or calls f once at None and returns its value at once |
+| core.result.Result.map | U | calls op once, on the value of Ok, and returns its value at once |
+| core.result.Result.map_err | F | calls op once, on the value of Err, and returns its value at once |
+| core.result.Result.unwrap_or_else | T | returns the value of Ok, or calls op once at Err and returns its value at once |
+| core.task.poll.Poll.map | U | calls f once, on the value of Ready, and returns its value at once |
+| futures_util.stream.stream.StreamExt.poll_next_unpin | Self::Item | polls the stream once and returns its item at once |
+| std.thread.«local».LocalKey.«with» | R | calls f once and returns its value at once (try_with, then expect of an Ok) |
+
 ### CALLS_ONCE (discards.rs)
 
 Hand models that call their callable exactly once on every path, so they never drop it uncalled: check_closures accepts any callable at them.
@@ -2844,18 +2878,18 @@ An entry of a list that matches no item in the extraction is an error.
 
 | class | entries |
 | --- | --- |
-| WIRING | 315 |
+| WIRING | 327 |
 | CHECKED | 23 |
 | CHECKABLE | 7 |
-| HUMAN | 48 |
-| all | 393 |
+| HUMAN | 51 |
+| all | 408 |
 
 | list | WIRING | CHECKED | CHECKABLE | HUMAN |
 | --- | --- | --- | --- | --- |
 | atomic_cells | 0 | 0 | 0 | 1 |
 | base | 1 | 0 | 0 | 0 |
-| cells | 0 | 0 | 0 | 12 |
-| drop_models | 0 | 0 | 0 | 3 |
+| cells | 0 | 0 | 0 | 14 |
+| drop_models | 0 | 0 | 0 | 4 |
 | erase | 0 | 0 | 2 | 8 |
 | erase_params | 0 | 0 | 2 | 0 |
 | erased_objects | 0 | 0 | 0 | 4 |
@@ -2866,13 +2900,13 @@ An entry of a list that matches no item in the extraction is an error.
 | opaque | 11 | 20 | 0 | 8 |
 | quiet_drop | 0 | 1 | 0 | 2 |
 | quiet_events | 0 | 2 | 0 | 3 |
-| roots | 173 | 0 | 0 | 0 |
+| roots | 178 | 0 | 0 | 0 |
 | shared_reads | 0 | 0 | 1 | 0 |
-| sync_lent | 15 | 0 | 0 | 0 |
+| sync_lent | 19 | 0 | 0 | 0 |
 | tickets | 0 | 0 | 0 | 4 |
 | type_imports | 2 | 0 | 0 | 0 |
 | unknown_drops | 2 | 0 | 0 | 0 |
-| unwind_edges | 84 | 0 | 0 | 0 |
+| unwind_edges | 87 | 0 | 0 | 0 |
 | value_cells | 0 | 0 | 0 | 1 |
 | weak | 2 | 0 | 0 | 0 |
 
@@ -2900,7 +2934,7 @@ Observability code (events, spans, logs, metrics) changes no state the model has
 | commonware_storage | erased_objects | tracing_core::field::Value | a field value of an event or span: an impl records the value into the visitor of a subscriber, through the Debug or Display impl of the value at most (tracing::field::debug, display), assumed to change no modelled state |  |
 | commonware_storage | erased_objects | log::Log | the logger that tracing hands events to when no subscriber is set: it is asked whether a level is enabled and handed records, assumed to change no modelled state |  |
 
-##### hand model (15)
+##### hand model (16)
 
 A Lean model written by hand means what the Rust item does, for every caller.
 
@@ -2921,6 +2955,7 @@ A Lean model written by hand means what the Rust item does, for every caller.
 | commonware_storage | tickets | futures_util::future::future::shared::Shared | shares the reply of the ticket it was made from | peephole.rs checks that ticket blocks only read tickets |
 | commonware_storage | drop_models | commonware_runtime::utils::handle::Handle | Handle has no Drop impl: its drop is the drop glue of its state. tokio Receiver::drop closes the channel and drops a sent unread result (tokio-1.52.3 oneshot.rs:1245-1266), Inner::drop releases the wakers of the channel (:1444-1470), a boxed completion future runs its own drop where it stands, and the abort handle and the metric only release Arcs: nothing aborts the task or finishes its metric. The model (Std/HandleDrop.lean) drops the completion future where it stands: a ready handle drops its result, the future of from_future runs what it owes, the ticket of a started request runs nothing (Rust frees its reply at the drop or at the send). A spawned task has no handle in Lean: init has no model | drops.rs checks that the Destruct instance is the model. config_check.rs: the drop glue of each type it names, as rustc builds it, reaches the destructors dyn core::future::future::Future, tokio::sync::oneshot::Inner, tokio::sync::oneshot::Receiver and no others. Left to believe: the model does what they do |
 | commonware_utils | opaque | commonware_utils::futures::shared::State | the state every clone of a Shared refers to: the inner future, its output and the wakers of the waiting clones. Wakers are not modelled (DESIGN.md 6.2), so this type and every function that reads it stay opaque | the differential suite tests some models |
+| commonware_utils | drop_models | core::cell::RefMut | the guard model of Std/ThreadLocal.lean: its drop (BorrowRefMut::drop, core/src/cell.rs 2055-2061) frees the cell, and Rust wrote through the guard at once. The model (RefMut.drop) stores the value of the guard in the cell and frees it. Its field BorrowRefMut resets the borrow flag of the cell (BorrowRefMut::drop), which is that release | drops.rs checks that the Destruct instance is the model. config_check.rs: the drop glue of each type it names, as rustc builds it, reaches the destructors core::cell::BorrowRefMut and no others. Left to believe: the model does what they do |
 
 ##### destructor (4)
 
@@ -2933,7 +2968,7 @@ The destructor of the type releases memory and runs no code the model could obse
 | commonware_storage | quiet_drop | commonware_codec::error::Error | its Wrapped variant frees a Box<dyn Error + Send + Sync>. A payload that generated code boxes is checked to run no code at its drop (drops.rs error_payloads). Assumed: a payload made outside the extraction releases memory only | config_check.rs: the drop glue of each type it names, as rustc builds it, reaches the destructors dyn core::error::Error and no others. Left to believe: what the reason says of them |
 | commonware_storage | no_drop | futures_util::future::future::shared::Shared | releases one reference to a ticket and its stored reply. Shared::drop removes the waker slot of the reference from the notifier under its mutex (futures-util-0.3.34 shared.rs:383-403). The last reference drops the ticket future or its output, which drops.rs follows through the output type | config_check.rs: the drop glue of each type it names, as rustc builds it, reaches the destructors futures_util::future::future::shared::Shared and no others. Left to believe: what the reason says of them |
 
-##### cell (13)
+##### cell (15)
 
 A copy of the Lean value of a type that holds state behind a shared reference is still right.
 
@@ -2952,6 +2987,8 @@ A copy of the Lean value of a type that holds state behind a shared reference is
 | commonware_utils | cells | core::sync::atomic::* | an atomic is a handle to a cell in the world (Core/Sync.lean) |  |
 | commonware_utils | cells | lock_api::* | a lock is a handle to a cell in the world (Core/Sync.lean) |  |
 | commonware_utils | cells | parking_lot::* | as lock_api |  |
+| commonware_utils | cells | core::cell::RefCell | a RefCell is a handle to a cell in the world (Std/ThreadLocal.lean) |  |
+| commonware_utils | cells | core::cell::RefMut | a guard holds the exclusive hold of the cell and the value behind it, which only the guard changes (Std/ThreadLocal.lean) |  |
 
 ##### invariant (1)
 
@@ -3019,11 +3056,11 @@ The operations of skipped event code at the lines the entry lists cannot panic.
 | imports | 16 | a Lean module the generated files import (lake build) |
 | memory | 9 | a switch that makes the translation of raw memory, Arcs or atomics more exact |
 | opaque | 11 | the trait is a class generated from its declaration |
-| roots | 173 | selects what to extract. A pattern that matches nothing is an error (extract.rs) |
-| sync_lent | 15 | the function takes the drops of a caller whose unwind edge drops a value it borrows by &mut, and runs them at each of its unwind edges on the value as it left it (drops_gen.rs takes_sync_lent). A call of a function that no entry names is refused at such an edge, and a body that takes them is refused where it cannot run them exactly |
+| roots | 178 | selects what to extract. A pattern that matches nothing is an error (extract.rs) |
+| sync_lent | 19 | the function takes the drops of a caller whose unwind edge drops a value it borrows by &mut, and runs them at each of its unwind edges on the value as it left it (drops_gen.rs takes_sync_lent). A call of a function that no entry names is refused at such an edge, and a body that takes them is refused where it cannot run them exactly |
 | type_imports | 2 | a hand-model module that Types.lean imports (lake build) |
 | unknown_drops | 2 | the destructor stays uninterpreted, so no proof can use it |
-| unwind_edges | 84 | a panic in the function runs the drops of the unwind edge of the call, assert or drop that panicked, as rustc's cleanup blocks say (Core/Unwind.lean). Every other body ends at the panic without them |
+| unwind_edges | 87 | a panic in the function runs the drops of the unwind edge of the call, assert or drop that panicked, as rustc's cleanup blocks say (Core/Unwind.lean). Every other body ends at the panic without them |
 | weak | 2 | the atomics of the function are weak operations, the more general model. An access in a function that no entry lists is refused (weak.rs) |
 
 ## Atomic accesses weaker than SeqCst in generated code: 12
@@ -3132,7 +3169,7 @@ commonware_runtime::iobuf::owner::Owner::clone_shared
     Commonware.Proofs.Interface.Paged.Real.recover_runs,
     Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real,
     Commonware.Proofs.Interface.Paged.Real.seal_aborts,
-    Commonware.Proofs.Interface.Paged.Real.startAwait_real,
+    Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence,
     Commonware.Proofs.Metadata.Real.checkpoint_persist_crashSafe_v,
     Commonware.Proofs.Metadata.Real.checkpoint_stage_clear_spec_v,
     Commonware.Proofs.Metadata.Real.cut_inside_new_run,
@@ -3213,7 +3250,7 @@ commonware_runtime::iobuf::owner::Owner::drop_shared_race_final
     Commonware.Proofs.Interface.Paged.Real.recover_runs,
     Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real,
     Commonware.Proofs.Interface.Paged.Real.seal_aborts,
-    Commonware.Proofs.Interface.Paged.Real.startAwait_real,
+    Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence,
     Commonware.Proofs.Metadata.Real.checkpoint_persist_crashSafe_v,
     Commonware.Proofs.Metadata.Real.checkpoint_stage_clear_spec_v,
     Commonware.Proofs.Metadata.Real.cut_inside_new_run,
@@ -3312,7 +3349,7 @@ commonware_runtime::iobuf::owner::Owner::drop_unless_unique
     Commonware.Proofs.Interface.Paged.Real.recover_runs,
     Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real,
     Commonware.Proofs.Interface.Paged.Real.seal_aborts,
-    Commonware.Proofs.Interface.Paged.Real.startAwait_real,
+    Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence,
     Commonware.Proofs.Metadata.Real.checkpoint_persist_crashSafe_v,
     Commonware.Proofs.Metadata.Real.checkpoint_stage_clear_spec_v,
     Commonware.Proofs.Metadata.Real.cut_inside_new_run,
@@ -3468,7 +3505,7 @@ commonware_runtime::iobuf::owner::Owner::release_record
     Commonware.Proofs.Interface.Paged.Real.recover_runs,
     Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real,
     Commonware.Proofs.Interface.Paged.Real.seal_aborts,
-    Commonware.Proofs.Interface.Paged.Real.startAwait_real,
+    Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence,
     Commonware.Proofs.Metadata.Real.checkpoint_persist_crashSafe_v,
     Commonware.Proofs.Metadata.Real.checkpoint_stage_clear_spec_v,
     Commonware.Proofs.Metadata.Real.cut_inside_new_run,
@@ -3560,7 +3597,7 @@ commonware_runtime::iobuf::owner::OwnerCell::load
     Commonware.Proofs.Interface.Paged.Real.recover_runs,
     Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real,
     Commonware.Proofs.Interface.Paged.Real.seal_aborts,
-    Commonware.Proofs.Interface.Paged.Real.startAwait_real,
+    Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence,
     Commonware.Proofs.Metadata.Real.checkpoint_persist_crashSafe_v,
     Commonware.Proofs.Metadata.Real.checkpoint_stage_clear_spec_v,
     Commonware.Proofs.Metadata.Real.cut_inside_new_run,
@@ -3641,7 +3678,7 @@ commonware_runtime::iobuf::owner::OwnerCell::promote
     Commonware.Proofs.Interface.Paged.Real.recover_runs,
     Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real,
     Commonware.Proofs.Interface.Paged.Real.seal_aborts,
-    Commonware.Proofs.Interface.Paged.Real.startAwait_real,
+    Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence,
     Commonware.Proofs.Metadata.Real.checkpoint_persist_crashSafe_v,
     Commonware.Proofs.Metadata.Real.checkpoint_stage_clear_spec_v,
     Commonware.Proofs.Metadata.Real.cut_inside_new_run,
@@ -3736,7 +3773,7 @@ commonware_runtime::utils::buffer::paged::cache::CacheRef::next_id
       no premise: its statement reaches the site through Commonware.Proofs.Interface.Paged.Real.realOps
     Commonware.Proofs.Interface.Paged.Real.seal_aborts
       no premise: its statement reaches the site through Commonware.Proofs.Interface.Paged.Real.realOps
-    Commonware.Proofs.Interface.Paged.Real.startAwait_real
+    Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence
       no premise: its statement reaches the site through Commonware.Proofs.Interface.Paged.Real.realOps
     Commonware.Proofs.PagedAlways.wpv_open
       premise in its statement
@@ -3784,7 +3821,7 @@ commonware_utils::cache::SlotState::earned_promotion
     Commonware.Proofs.Interface.Paged.Real.recover_runs,
     Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real,
     Commonware.Proofs.Interface.Paged.Real.seal_aborts,
-    Commonware.Proofs.Interface.Paged.Real.startAwait_real,
+    Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence,
     Commonware.Proofs.PagedAlways.wpv_sync_durable,
     Commonware.Proofs.PagedAlways.wpv_truncate_keeps_synced_prefix,
     Commonware.Proofs.PagedClient.live_append, Commonware.Proofs.PagedClient.live_start_sync,
@@ -3816,8 +3853,8 @@ commonware_utils::cache::SlotState::record_hit
     Commonware.Proofs.Interface.Paged.Real.recover_runs,
     Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real,
     Commonware.Proofs.Interface.Paged.Real.seal_aborts,
-    Commonware.Proofs.Interface.Paged.Real.startAwait_real, Commonware.Proofs.PagedClient.live_read,
-    Commonware.Proofs.PagedClient.live_read_always,
+    Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence,
+    Commonware.Proofs.PagedClient.live_read, Commonware.Proofs.PagedClient.live_read_always,
     Commonware.Proofs.PagedView.Laws.writer_read_your_write_tail
 
 commonware_utils::cache::SlotState::reset
@@ -3857,7 +3894,7 @@ commonware_utils::cache::SlotState::reset
     Commonware.Proofs.Interface.Paged.Real.recover_runs,
     Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real,
     Commonware.Proofs.Interface.Paged.Real.seal_aborts,
-    Commonware.Proofs.Interface.Paged.Real.startAwait_real,
+    Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence,
     Commonware.Proofs.PagedAlways.wpv_sync_durable,
     Commonware.Proofs.PagedAlways.wpv_truncate_keeps_synced_prefix,
     Commonware.Proofs.PagedClient.live_append, Commonware.Proofs.PagedClient.live_start_sync,
@@ -3903,7 +3940,7 @@ commonware_utils::cache::SlotState::take_reference
     Commonware.Proofs.Interface.Paged.Real.recover_runs,
     Commonware.Proofs.Interface.Paged.Real.script_then_reboot_real,
     Commonware.Proofs.Interface.Paged.Real.seal_aborts,
-    Commonware.Proofs.Interface.Paged.Real.startAwait_real,
+    Commonware.Proofs.Interface.Paged.Real.torn_page_coincidence,
     Commonware.Proofs.PagedAlways.wpv_sync_durable,
     Commonware.Proofs.PagedAlways.wpv_truncate_keeps_synced_prefix,
     Commonware.Proofs.PagedClient.live_append, Commonware.Proofs.PagedClient.live_start_sync,
@@ -3964,7 +4001,7 @@ Facts about code with a body that bundles still assume. BUNDLES.md has the uses.
   Commonware.Proofs.PagedInv.SyncSpec: commonware_runtime.utils.buffer.paged.writer.Writer.sync.closure_0 (paged). the contract of the generated Writer::sync is a hypothesis: prove it for every Pre used
 ```
 
-## Scoped bundle exceptions: 24 bundles (83 entries)
+## Scoped bundle exceptions: 24 bundles (86 entries)
 
 Constants with a body that a marked bundle may mention via bundle_exception
 (BundleGuard.allowedExt). Each entry is a premise on values or disk contents rather than
@@ -4052,7 +4089,10 @@ Commonware.Proofs.Interface.Metadata.Spec:
   listed headlines taking it directly: none
 Commonware.Proofs.Interface.Paged.Spec:
   commonware_runtime.iobuf.buf.IoBuf.AsRef_Slice.as_ref: the public functions of the buffer types by which a clause names the bytes of a buffer list a read returns (Buf.Holds, Interface/BufSpec.lean): what a caller of the list observes
+  commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref: the public functions of the buffer type by which a clause of read_up_to makes the buffer the read fills (IoBufMut::with_capacity) and names the bytes it returns (Buf.HoldsMut, Interface/BufSpec.lean): what a caller of the buffer observes
+  commonware_runtime.iobuf.buf.IoBufMut.with_capacity: the public functions of the buffer type by which a clause of read_up_to makes the buffer the read fills (IoBufMut::with_capacity) and names the bytes it returns (Buf.HoldsMut, Interface/BufSpec.lean): what a caller of the buffer observes
   commonware_runtime.iobuf.bufs.IoBufs.coalesce: the public functions of the buffer types by which a clause names the bytes of a buffer list a read returns (Buf.Holds, Interface/BufSpec.lean): what a caller of the list observes
+  commonware_runtime.utils.handle.Handle.await: the await of the runtime's Handle (impl Future for Handle<T>), by which startSyncAwait_spec and sealAwait_spec name what a caller does with the handle that start_sync or seal returns (startAwait, sealAwait)
   listed headlines taking it directly: none
 Commonware.Proofs.Metadata.Contract:
   Commonware.Buf.ioBytes: the runtime model of storage I/O over the generated buffers (Std/BufferIO.lean): the buffer a read hands back and the bytes a write sends. A premise names what a read or a write moves
@@ -4104,7 +4144,7 @@ Commonware.Proofs.PagedShrink.LastCovers:
   listed headlines taking it directly: Commonware.Proofs.PagedAlways.wpv_truncate_keeps_synced_prefix, Commonware.Proofs.PagedShrink.truncate_keeps_synced_prefix
 ```
 
-## Unmarked code-law candidates: 41
+## Unmarked code-law candidates: 43
 
 Unmarked definitions of propositions, of any module the walks look through, used in a
 theorem hypothesis, whose walk reaches an operation (Core/PremiseCheck.lean).
@@ -4121,6 +4161,8 @@ theorem hypothesis, whose walk reaches an operation (Core/PremiseCheck.lean).
   Commonware.LawProof.FreezeLaw: commonware_runtime.iobuf.buf.IoBufMut.freeze
     listed headlines taking it directly: none
   Commonware.LawProof.ShareNativeLast: core.marker.Destruct.drop_glue at Commonware.RawBytes.instDestructBytesOfOwnerDrops
+    listed headlines taking it directly: none
+  Commonware.Proofs.FixedJournal.R3Pub.InitD: Commonware.Buf.ioBytes, Commonware.Buf.readOut, commonware_storage.journal.contiguous.checkpoint.Checkpoint.open.closure_0, commonware_storage.journal.contiguous.fixed.Recovery.open.closure_0, core.convert.Into.into [method]
     listed headlines taking it directly: none
   Commonware.Proofs.FixedJournal.R3Pub.InitTorn: Commonware.Buf.ioBytes, Commonware.Buf.readOut, commonware_storage.journal.contiguous.checkpoint.Checkpoint.open.closure_0, commonware_storage.journal.contiguous.fixed.Recovery.open.closure_0, core.convert.Into.into [method]
     listed headlines taking it directly: none
@@ -4147,6 +4189,8 @@ theorem hypothesis, whose walk reaches an operation (Core/PremiseCheck.lean).
   Commonware.Proofs.Interface.Buf.HoldsMuts: commonware_runtime.iobuf.buf.IoBufMut.AsRef_Slice.as_ref, commonware_runtime.iobuf.bufs.IoBufsMut.coalesce
     listed headlines taking it directly: none
   Commonware.Proofs.Interface.Journal.Real.RealOpenTorn: Commonware.Buf.ioBytes, Commonware.Buf.readOut, commonware_storage.journal.contiguous.checkpoint.Checkpoint.open.closure_0, commonware_storage.journal.contiguous.fixed.Recovery.open.closure_0, core.convert.Into.into [method]
+    listed headlines taking it directly: none
+  Commonware.Proofs.Interface.Journal.Real.RealOpenTornP: Commonware.Buf.ioBytes, Commonware.Buf.readOut, commonware_storage.journal.contiguous.checkpoint.Checkpoint.open.closure_0, commonware_storage.journal.contiguous.fixed.Recovery.open.closure_0, core.convert.Into.into [method]
     listed headlines taking it directly: none
   Commonware.Proofs.Interface.Journal.Real.RealRep: commonware_runtime.utils.handle.Handle.await
     listed headlines taking it directly: none
@@ -4194,7 +4238,7 @@ theorem hypothesis, whose walk reaches an operation (Core/PremiseCheck.lean).
     listed headlines taking it directly: none
 ```
 
-## Inline premises about code: 818 across the use sites (18 on listed headlines)
+## Inline premises about code: 850 across the use sites (18 on listed headlines)
 
 Hypotheses that reach an operation with a body or a trait method at a variable instance
 (Core/PremiseCheck.lean), of the use sites: the declarations of any kind of every module
@@ -4250,7 +4294,7 @@ Commonware.Proofs.FixedJournal.R3Pub.pending_drop_needs_counts:
 
 ## Modules the checks of the whole library do not read: 7
 
-The library has 852 modules. Each builds, and the sorry guard and the positional
+The library has 860 modules. Each builds, and the sorry guard and the positional
 check run on each as it builds. The checks of the whole library (the read cones, the uses
 of the bundles and the destructors of the hand models) run at the end of
 Core/LibraryChecks.lean, which imports every module
@@ -4357,5 +4401,7 @@ harness calls 106 more: 106 ran on some arms only, 0 never ran. 141 of the teste
 code without a body, 412 more reached. Ran 580, arms 1532 of 2739: an arm is a branch of the
 function's own body. In headline cones 671: every arm 22, no branch and run 127, called, not run on
 every arm 83, reached 397, ran 527. Not reached: no case yet 23, generic 17, closure: runs inside
-its parent 55, needs the storage model 44, async 1
+its parent 55, needs the storage model 44, async 1. These counts are older than this tree, which has
+830 generated functions: 9 that the file does not list, and 0 that it lists are gone. A run of
+verification/differential/run.sh rewrites the file
 ```

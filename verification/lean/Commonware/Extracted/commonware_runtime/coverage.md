@@ -1,4 +1,4 @@
-<!-- Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162 -->
+<!-- Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b -->
 ## commonware_runtime
 
 ### runtime/src/iobuf/buf.rs
@@ -320,14 +320,14 @@ extracted 9, opaque 0, erased 0, not selected 1, blocked 0
 
 ### runtime/src/utils/buffer/paged/cache.rs
 
-extracted 25, opaque 1, erased 0, not selected 3, blocked 18
+extracted 25, opaque 2, erased 0, not selected 3, blocked 17
 
 | line | function | status | detail |
 | --- | --- | --- | --- |
 | 81 | PageFetchGuard::new | not selected |  |
 | 90 | PageFetchGuard::disarm | not selected |  |
 | 97 | PageFetchGuard::wait | blocked | runtime/src/utils/buffer/paged/cache.rs:98:40: 98:45: unsupported definition of a mutable reference |
-| 105 | Drop::drop | blocked | runtime/src/utils/buffer/paged/cache.rs:117:44: 117:78: a value of type std::collections::hash_map::Entry<'_, (u64, u64), utils::buffer::paged::cache::PageFetchEntry> keeps a mutable borrow, and no hand model says what it leaves in the borrowed place (an instance of Commonware.Std.Lends for std.collections.hash.map.Entry) |
+| 105 | Drop::drop | blocked | runtime/src/utils/buffer/paged/cache.rs:124:13: 124:29: std::collections::hash_map::OccupiedEntry::<'a, K, V, A>::remove owns a value of V, here utils::buffer::paged::cache::PageFetchEntry, whose drop runs code, and its hand model std.collections.hash.map.OccupiedEntry.remove and std.collections.hash.map.OccupiedEntry.remove'lend takes no destructor of V: where Rust drops that value (a path that does not move it on, or the unwind of a panic) the model cannot run it. The model needs [core.marker.Destruct V] |
 | 186 | Batch::new | blocked | <rust>/library/alloc/src/macros.rs:60:52: 60:84: alloc::boxed::Box_Global::new_uninit takes or returns a raw pointer, a NonNull or a Layout and has no row |
 | 205 | Batch::read | blocked | <rust>/library/core/src/pin.rs:2190:18: 2190:71: call of unsafe function core::pin::pin_new_unchecked_in_helper of another crate, which has no row |
 | 241 | Batch::publish | opaque | blocked: locks the page cache, whose value holds shared futures (page_fetches, batches): no Commonware.Cell instance. It extracts now |
@@ -336,7 +336,7 @@ extracted 25, opaque 1, erased 0, not selected 3, blocked 18
 | 307 | Default::default | extracted |  |
 | 316 | BatchRegistry::find_unpublished | not selected |  |
 | 334 | BatchRegistry::retire_on_drop | extracted |  |
-| 343 | BatchRegistry::register | blocked | runtime/src/utils/buffer/paged/cache.rs:344:9: 345:34: a value of type std::collections::hash_map::Entry<'_, u64, std::vec::Vec<(std::sync::Weak<utils::buffer::paged::cache::Batch>, commonware_utils::futures::WeakShared<std::pin::Pin<std::boxed::Box<dyn futures::Future<Output = std::result::Result<(), Error>> + std::marker::Send>>>)>> keeps a mutable borrow, and no hand model says what it leaves in the borrowed place (an instance of Commonware.Std.Lends for std.collections.hash.map.Entry) |
+| 343 | BatchRegistry::register | opaque | blocked: calls Shared::downgrade of commonware_utils::futures, which needs the unsafe support. It extracts now |
 | 351 | BatchRegistry::unregister_retired | blocked | runtime/src/utils/buffer/paged/cache.rs:360:45: 360:59: Weak::as_ptr of an Arc over utils::buffer::paged::cache::Batch that counts its references has no row (Std/Arc.lean) |
 | 392 | Subscription::starting | extracted |  |
 | 403 | Subscription::joining | extracted |  |
@@ -359,7 +359,7 @@ extracted 25, opaque 1, erased 0, not selected 3, blocked 18
 | 726 | CacheRef::read_cached_many | blocked | runtime/src/utils/buffer/paged/cache.rs:763:25: 763:59: UninitSlice::new of a slice that is not a whole &mut [u8] parameter or capture: its end has no place to write the bytes back to |
 | 784 | CacheRef::read_after_miss | extracted |  |
 | 824 | CacheRef::read_after_misses | blocked | runtime/src/utils/buffer/paged/cache.rs:824:5: 929:6: mutable reference inside a value: &mut [u8] |
-| 934 | CacheRef::read_after_page_fault | blocked | runtime/src/utils/buffer/paged/cache.rs:965:19: 965:42: a value of type std::collections::hash_map::Entry<'_, (u64, u64), utils::buffer::paged::cache::PageFetchEntry> keeps a mutable borrow, and no hand model says what it leaves in the borrowed place (an instance of Commonware.Std.Lends for std.collections.hash.map.Entry) |
+| 934 | CacheRef::read_after_page_fault | blocked | <cargo>/tracing-0.1.44/src/macros.rs:2854:68: 2854:98: erased call tracing::field::debug takes a value that is not inert: a value of type &&Error holds state that can change behind a shared reference (a value of type alloc::rcs::arc::ArcInner<std::io::Error>) |
 | 1036 | CacheRef::cache | extracted |  |
 | 1042 | CacheRef::cache_pages | extracted |  |
 | 1075 | Cache::new | extracted |  |

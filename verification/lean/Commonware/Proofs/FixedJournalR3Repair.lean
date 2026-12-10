@@ -1,4 +1,4 @@
-import Commonware.Proofs.FixedJournalR3RepairAnchor
+import Commonware.Proofs.FixedJournalCopyPin
 
 /-!
 # `Recovery::repair_to` at the model storage: the walk
@@ -26,6 +26,12 @@ below `size` are tracked, and each step either leaves their files alone or is a 
 writer itself that keeps what it knew durable. A remove touches only the file of its blob,
 which holds no item below `size`.
 
+A torn image of the commit can arise only while the commit runs: before it every crash state
+shows the copies the store holds, and after it every crash state shows the copies the commit
+left (`NoRepTorn`, carried through the removal phase with the entries, `DurP`). So in every world
+the call passes through, a crash state that shows that image holds a copy torn in that world
+(`repair_spec`, `CopyPin`).
+
 The start of the journal must not be inside the tail blob (`RepairReadyM.aligned`): with a
 start inside the tail blob the cut is below the bytes the backing predicate counts
 (`R3Reboot.backed_midblob`).
@@ -43,11 +49,43 @@ open commonware_storage.journal.contiguous.fixed (Inner Recovery)
 open commonware_storage.journal.contiguous.blobs (Partition)
 open commonware_storage.journal.contiguous.checkpoint (Checkpoint)
 open commonware_storage.metadata (Config)
+open Commonware.Proofs.Interface.Journal.Real (CopyPin copyPin_congr copyPin_close
+  stable_quietClose exit_within persist_pinS not_tornAt_of_agree)
 
 variable {A : Type} {n : Nat} {G : Geom} {lo : Nat} {home : Config Unit} {H : Nat → Prop}
 
 /-- The blob partition of the layout is the one partition the walk removes and opens in. -/
 abbrev BP (G : Geom) : String → Prop := (· = G.part)
+
+/-- What `RInv.dur` says of one crash state, with the copies `Pc`: it shows the entries `new`,
+reopens the store, and shows copies of the store that meet `Pc`. -/
+abbrev DurP (n : Nat) (home : Config Unit) (new : CpEntries) (Pc : Bytes × Bytes → Prop)
+    (d : Disk) : Prop :=
+  R3Pub.dur n home d = new ∧ Opens home.partition d ∧ Pc (copiesView home.partition d)
+
+/-- `Weak`, and every crash state shows copies of the store that meet `Pc`. -/
+def WeakP (n : Nat) (G : Geom) (lo : Nat) (home : Config Unit) (Pc : Bytes × Bytes → Prop)
+    (size b : U64) (w : World) : Prop :=
+  Weak n G lo home size b w ∧ CrashSafe (fun d => Pc (copiesView home.partition d)) w
+
+/-- A step that writes nothing keeps `WeakP`: it shows copies of crash states of its start. -/
+theorem WeakP.quiet {Pc : Bytes × Bytes → Prop} {size b : U64} {w w' : World}
+    (h : WeakP n G lo home Pc size b w) (hq : QuietStep home (Backed G lo) w w') :
+    WeakP n G lo home Pc size b w' := by
+  refine ⟨h.1.quiet hq, fun d' hd' => ?_⟩
+  obtain ⟨d, hd, he⟩ := hq.1 d' hd'
+  rw [he]
+  exact h.2 d hd
+
+/-- `durable_kept` with the copies `Pc`: a step that shows copies of crash states of its start
+keeps all three facts. -/
+theorem durable_keptP {new : CpEntries} {Pc : Bytes × Bytes → Prop} {w w' : World}
+    (hd : CrashSafe (DurP n home new Pc) w) (ho : Old (copiesView home.partition) w w') :
+    CrashSafe (DurP n home new Pc) w' := by
+  intro d' hd'
+  have h := durable_kept (fun d hd₀ => ⟨(hd d hd₀).1, (hd d hd₀).2.1⟩) ho d' hd'
+  obtain ⟨d, hd₀, he⟩ := ho d' hd'
+  exact ⟨h.1, h.2, by rw [he]; exact (hd d hd₀).2.2⟩
 
 /-- The facts of a repair to `size` that no step changes: the layout names the blobs of the
 partition handle of `r₁` with its page size, the tail blob holds position `size` and `c` is
@@ -77,12 +115,12 @@ reach are no cells of the buffers of the checkpoint store (`CountsOut`). When an
 the map has at most `2^56` entries. -/
 structure RInv
     (n : Nat) (G : Geom) (lo : Nat) (home : Config Unit) (H : Nat → Prop)
-    (T₀ : Prop) (size tail : U64) (c : Nat) (new : CpEntries) (r₁ s : Recovery Storage A)
-    (w : World) : Prop where
+    (T₀ : Prop) (Pc : Bytes × Bytes → Prop) (size tail : U64) (c : Nat) (new : CpEntries)
+    (r₁ s : Recovery Storage A) (w : World) : Prop where
   frame : frameOf s = frameOf r₁
   rest : RestH H (BP G) home w
   live : (storeContract n).Live r₁.checkpoint.metadata w
-  dur : CrashSafe (fun d => R3Pub.dur n home d = new ∧ Opens home.partition d) w
+  dur : CrashSafe (DurP n home new Pc) w
   writers : Writers G H tail c s.pending.entries w
   sorted : (s.pending.entries.map Prod.fst).Pairwise (· < ·)
   cover : Cover G lo size s.pending.entries
@@ -106,72 +144,96 @@ entries, its writers are outside the buffers of the checkpoint store (`CountsOut
 keys ascend. -/
 def suffixPost
     (n : Nat) (G : Geom) (lo : Nat) (home : Config Unit) (H : Nat → Prop)
-    (T₀ : Prop) (size tail : U64) (new : CpEntries) (r₁ : Recovery Storage A) :
+    (T₀ : Prop) (Pc : Bytes × Bytes → Prop) (size tail : U64) (new : CpEntries)
+    (r₁ : Recovery Storage A) :
     Post (core.result.Result (Recovery Storage A) JError) where
-  ok res w' := RestH H (BP G) home w' ∧ Weak n G lo home size size w' ∧ ∀ r', res = .Ok r' →
+  ok res w' := RestH H (BP G) home w' ∧ WeakP n G lo home Pc size size w' ∧ ∀ r', res = .Ok r' →
     frameOf r' = (r₁.context, r₁.cfg, r₁.checkpoint, r₁.partition,
       (⟨r₁.bounds.start, size⟩ : core.ops.range.Range U64), r₁.watermark, r₁.bounded) ∧
     (storeContract n).Live r₁.checkpoint.metadata w' ∧
-    CrashSafe (fun d => R3Pub.dur n home d = new ∧ Opens home.partition d) w' ∧
+    CrashSafe (DurP n home new Pc) w' ∧
     (∀ x ∈ r'.pending.entries, WrT G H w' x.2 x.1 (PagedInv.sizeOf x.2)) ∧
     Cover G lo size r'.pending.entries ∧ WApart r'.pending.entries w' ∧
     (T₀ → OpenTail G r₁.partition r'.pending tail w') ∧
     TailSz G tail size r'.pending.entries ∧ r'.pending.entries.length ≤ 2 ^ 56 ∧
     CountsOut n r₁.checkpoint r'.pending.entries w' ∧
     (r'.pending.entries.map Prod.fst).Pairwise (· < ·)
-  crash w' := Weak n G lo home size size w'
+  crash w' := WeakP n G lo home Pc size size w'
 
-variable {T₀ : Prop} {size tail : U64} {c : Nat} {new : CpEntries} {r₁ s : Recovery Storage A}
+variable {T₀ : Prop} {Pc : Bytes × Bytes → Prop} {size tail : U64} {c : Nat} {new : CpEntries}
+  {r₁ s : Recovery Storage A}
   {w w' : World}
 
-/-- `Weak` from the backing of each covering writer and the new entries. -/
+/-- `WeakP` from the backing of each covering writer, the new entries and the copies. -/
 theorem Geo.weak
     (hg : Geo n G home size tail c new r₁) {l : List (U64 × Wr Storage)}
     (hc : Cover G lo size l)
     (hb : ∀ x ∈ l, CrashSafe (BlobBacked G.ps (nmOf G x.1) (need tail c x.1 x.2)) w)
-    (hd : CrashSafe (fun d => R3Pub.dur n home d = new ∧ Opens home.partition d) w) :
-    Weak n G lo home size size w :=
-  weak_of (backed_of_cover hc hg.tail_eq hg.per_blob hg.cut hb) hd hg.wm
+    (hd : CrashSafe (DurP n home new Pc) w) :
+    WeakP n G lo home Pc size size w :=
+  ⟨weak_of (backed_of_cover hc hg.tail_eq hg.per_blob hg.cut hb)
+    (fun d h => ⟨(hd d h).1, (hd d h).2.1⟩) hg.wm, fun d h => (hd d h).2.2⟩
 
-/-- The removal invariant gives `Weak`. -/
+/-- The removal invariant gives `WeakP`. -/
 theorem RInv.weak
-    (hi : RInv n G lo home H T₀ size tail c new r₁ s w)
-    (hg : Geo n G home size tail c new r₁) : Weak n G lo home size size w :=
+    (hi : RInv n G lo home H T₀ Pc size tail c new r₁ s w)
+    (hg : Geo n G home size tail c new r₁) : WeakP n G lo home Pc size size w :=
   hg.weak hi.cover hi.writers.backed hi.dur
 
-/-- After a step on objects the writers do not use, the removal invariant gives `Weak` at a
+/-- After a step on objects the writers do not use, the removal invariant gives `WeakP` at a
 crash. -/
 theorem RInv.weak_crash
-    {X : Nat → Prop} (hi : RInv n G lo home H T₀ size tail c new r₁ s w)
+    {X : Nat → Prop} (hi : RInv n G lo home H T₀ Pc size tail c new r₁ s w)
     (hg : Geo n G home size tail c new r₁) (hX : ∀ x ∈ s.pending.entries, ¬ X x.2.blob.val.id)
-    (hk : KeptCrash n home X w w') : Weak n G lo home size size w' :=
-  hg.weak hi.cover (hi.writers.backed_crash hX hk) (durable_kept hi.dur hk.old)
+    (hk : KeptCrash n home X w w') : WeakP n G lo home Pc size size w' :=
+  hg.weak hi.cover (hi.writers.backed_crash hX hk) (durable_keptP hi.dur hk.old)
 
 /-- A quiet step on objects the writers do not use keeps the removal invariant when it returns,
 when it changed only cells outside the writers and the store's buffers and kept room in the
 tail blob and its objects empty. -/
 theorem RInv.kept
-    {X : Nat → Prop} {F : List Nat} (hi : RInv n G lo home H T₀ size tail c new r₁ s w)
+    {X : Nat → Prop} {F : List Nat} (hi : RInv n G lo home H T₀ Pc size tail c new r₁ s w)
     (hg : Geo n G home size tail c new r₁) (hX : ∀ x ∈ s.pending.entries, ¬ X x.2.blob.val.id)
     (hk : Kept n H (BP G) home X w w') (hc : Buf.CellsOut F w w')
     (hF : OutsideW F s.pending.entries w)
     (hFs : ∀ c ∈ F, c ∉ Buf.foot w ((storeContract n).handles r₁.checkpoint.metadata))
     (hroom : Room G.ps (nmOf G tail) w → Room G.ps (nmOf G tail) w')
     (hempty : Empty (nmOf G tail) w → Empty (nmOf G tail) w') (hq : StepQuiet w w') :
-    RInv n G lo home H T₀ size tail c new r₁ s w' :=
+    RInv n G lo home H T₀ Pc size tail c new r₁ s w' :=
   ⟨hi.frame, hk.rest, hk.live hi.rest hi.live hg.home_eq hc hFs,
-    durable_kept hi.dur hk.home.2,
+    durable_keptP hi.dur hk.home.2,
     hi.writers.kept_cells hX hk hc hF, hi.sorted, hi.cover, hi.disc, hi.apart,
     hi.counts.of_cellsOut hc hF, fun h0 => (hi.tail_ok h0).step hroom hempty hq,
     hi.store_out.of_cellsOut (live_bufs hi.live) hi.counts hc hF hFs, hi.tail_cov, hi.len⟩
 
 /-- The checkpoint of the recovery is the one of `r₁`. -/
 theorem RInv.cp
-    (hi : RInv n G lo home H T₀ size tail c new r₁ s w) :
+    (hi : RInv n G lo home H T₀ Pc size tail c new r₁ s w) :
     s.checkpoint = r₁.checkpoint := by
   have h := hi.frame
   simp only [frameOf, Prod.mk.injEq] at h
   exact h.2.2.1
+
+/-- The removal invariant does not read the oracle. -/
+theorem RInv.withTape (τ : Nat → Nat) (hi : RInv n G lo home H T₀ Pc size tail c new r₁ s w) :
+    RInv n G lo home H T₀ Pc size tail c new r₁ s (w.withTape τ) := by
+  have hrest := hi.rest
+  refine { hi with
+    rest := ⟨⟨hrest.rest.idle, ⟨hrest.rest.fresh.done, hrest.rest.fresh.pending⟩,
+      hrest.rest.links⟩, hrest.wf, hrest.homeIn, hrest.outOf⟩
+    live := R3MainAlways.storeLive_withTape τ hi.live hrest.rest.fresh
+    dur := fun d hd => hi.dur d ((crashStates_congr rfl rfl d).mp hd)
+    writers := fun x hx => ?_
+    counts := R3MainAlways.wApart_withTape τ hi.counts
+    tail_ok := fun h0 => ?_
+    store_out := fun x hx => ?_ }
+  · obtain ⟨hH, g, ht⟩ := hi.writers x hx
+    exact ⟨hH, g, ⟨R3MainAlways.inv_withTape τ ht.att.inv, ht.att.nm_eq, ht.att.ps_eq,
+      ht.att.small, ht.att.fits, ht.att.quiet⟩, ht.full, ht.last, ht.dur⟩
+  · have ht := hi.tail_ok h0
+    exact ⟨ht.page_pos, ht.cap, ht.room, ht.empty, ht.cnt⟩
+  · simp only [Buf.foot_of_cells (w := w) (w' := w.withTape τ) rfl]
+    exact hi.store_out x hx
 
 /-- A covered blob is at or below the tail blob. -/
 theorem Geo.covered_le
@@ -257,6 +319,11 @@ def repairTorn
   R3Pub.TornView (persistS (storeContract n) r.checkpoint r.cfg.items_per_blob.val
     r.bounds.start (loweredWm r max_size)).metadata w
 
+/-- Copies of the store that show no torn image of the commit of `repair_to` (`repairTorn`). -/
+def NoRepTorn (n : Nat) (r : Recovery Storage A) (max_size : U64) (w : World) :
+    Bytes × Bytes → Prop :=
+  fun c => ¬ repairTorn n r max_size w c
+
 /-- The postcondition of `repair_to` at the model storage. Wherever the call stops some `b`
 bounds every durable watermark, except one a torn image of its commit shows (`repairTorn`),
 and every crash state backs every item below `b` and below the retained size (`WeakT`). A return is at rest. On Ok the result is `Repaired`, every crash
@@ -334,6 +401,12 @@ recovery is `Repaired`, every crash state shows the entries of the repair, every
 all its bytes as valid durable pages, the writers cover every item below the retained size,
 and when the open of the tail blob had what it needs at the start (`OpenTail`), it still has.
 Panic: never. Crash: `Weak` for some `b`. Divergence: never.
+Every visited world, also between two waits: a crash state that shows a torn image of the commit
+(`repairTorn`) holds a copy of the store that passes the check of a reopen and that no whole crash
+of that world leaves (`CopyPin`). Before the commit no crash state shows the image, during it
+the pin is that of the store (`persist_pinS`), an exit closes blobs at rest
+(`exit_within`), and after it every crash state shows the copies the commit left
+(`NoRepTorn`, by the runs of every oracle tape).
 -/
 theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
     [commonware_codec.codec.FixedSize A]
@@ -342,11 +415,14 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
     (hr : RepairReadyM n G lo home H r max_size w) {b0 : U64}
     (hs0 : CrashSafe (fun d => WmLe (R3Pub.dur n home d) b0 ∧ Backed G lo d b0 ∧
       Opens home.partition d) w) :
-    wp (Recovery.repair_to.closure_0 r max_size) (repairPostM n G lo home H r max_size w) w := by
+    wpv (CopyPin (fun d => repairTorn n r max_size w (copiesView home.partition d))
+        home.partition)
+      (Recovery.repair_to.closure_0 r max_size) (repairPostM n G lo home H r max_size w) w := by
   unfold Recovery.repair_to.closure_0
   extract_lets bb302 bb300 ttrue self3 msz t6 t7 t11 t16 bb265 bb257 bb200 bb136 bb129 bb72 bb64
     tfalse tg1 tg2 bb34 t43 jp jp2
-  rw [M.onDrops_pure_bind, wp_onDrops]
+  rw [M.onDrops_pure_bind]
+  simp only [wpv_onDrops]
   have h300 : ∀ (P : World → Prop),
       (∀ w₂ w₃, P w₂ → QuietStep home (Backed G lo) w₂ w₃ → P w₃) →
       ∀ ret self f3 (Q : Post _) w₁, RestH H (BP G) home w₁ → P w₁ →
@@ -360,41 +436,43 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
     obtain ⟨hl, hc⟩ := hcp h3
     obtain ⟨h2, hb, ho⟩ := hc.exit hl
     exact ⟨h2, hb, fun _ => ho⟩
-  have hsuffix : ∀ (T₀ : Prop) (r₁ : Recovery Storage A) (size tail bytes : U64) (c : Nat)
-      (new : CpEntries), Geo n G home size tail c new r₁ → bytes.toNat = c →
+  have hsuffix : ∀ (T₀ : Prop) (Pc : Bytes × Bytes → Prop) (r₁ : Recovery Storage A)
+      (size tail bytes : U64) (c : Nat) (new : CpEntries), Geo n G home size tail c new r₁ →
+      bytes.toNat = c →
       ∀ (self : Recovery Storage A) f3 w₁,
-        RInv n G lo home H T₀ size tail c new r₁ self w₁ →
+        RInv n G lo home H T₀ Pc size tail c new r₁ self w₁ →
         (size = r₁.bounds.start → c = 0 ∧ ((∀ x ∈ self.pending.entries, x.1 ≠ tail) →
           (self.discarded ≠ #[] ∨ ∃ x ∈ self.pending.entries, tail < x.1) →
           AnchorEnv G r₁.partition tail w₁)) →
         self.pending.entries.length < 2 ^ 56 →
         wp (bb64 self size tail bytes f3)
-          (suffixPost n G lo home H T₀ size tail new r₁) w₁ := by
-    intro T₀ r₁ size tail bytes c new hg hbytes
+          (suffixPost n G lo home H T₀ Pc size tail new r₁) w₁ := by
+    intro T₀ Pc r₁ size tail bytes c new hg hbytes
     have hexit : ∀ (e : JError) self f3 w₁, RestH H (BP G) home w₁ →
-        Weak n G lo home size size w₁ →
+        WeakP n G lo home Pc size size w₁ →
         (true = true → WApart self.pending.entries w₁) →
         (f3 = true → self.checkpoint = r₁.checkpoint ∧
           (storeContract n).Live r₁.checkpoint.metadata w₁ ∧
           CountsOut n r₁.checkpoint self.pending.entries w₁) →
-        wp (bb300 (.Err e) self f3) (suffixPost n G lo home H T₀ size tail new r₁) w₁ :=
+        wp (bb300 (.Err e) self f3) (suffixPost n G lo home H T₀ Pc size tail new r₁) w₁ :=
       fun e self f3 w₁ hr₁ hw hp hcp => h300 _ (fun _ _ h h' => h.quiet h') _ self
         f3 _ w₁ hr₁ hw hp
         (fun h3 => by obtain ⟨he, hl, hc⟩ := hcp h3; rw [he]; exact ⟨hl, hc⟩)
         (fun w' hr' h => ⟨hr', h, fun r' he => nomatch he⟩) (fun w' h => h)
     have h265 : ∀ self w₁, frameOf self = frameOf r₁ → RestH H (BP G) home w₁ →
         (storeContract n).Live r₁.checkpoint.metadata w₁ →
-        CrashSafe (fun d => R3Pub.dur n home d = new ∧ Opens home.partition d) w₁ →
+        CrashSafe (DurP n home new Pc) w₁ →
         (∀ x ∈ self.pending.entries, WrT G H w₁ x.2 x.1 (PagedInv.sizeOf x.2)) →
         Cover G lo size self.pending.entries → WApart self.pending.entries w₁ →
         (T₀ → OpenTail G r₁.partition self.pending tail w₁) →
         TailSz G tail size self.pending.entries → self.pending.entries.length ≤ 2 ^ 56 →
         CountsOut n r₁.checkpoint self.pending.entries w₁ →
         (self.pending.entries.map Prod.fst).Pairwise (· < ·) →
-        wp (bb265 self size) (suffixPost n G lo home H T₀ size tail new r₁) w₁ := by
+        wp (bb265 self size) (suffixPost n G lo home H T₀ Pc size tail new r₁) w₁ := by
       intro self w₁ hfr hr₁ hl₁ hd₁ hw₁ hc₁ hap₁ hot₁ hts₁ hlen₁ hso₁ hsrt₁
       simp only [bb265, bb302, wp_pure]
-      refine ⟨hr₁, weak_of (backed_of_full hc₁ fun x hx => (hw₁ x hx).backed) hd₁ hg.wm,
+      refine ⟨hr₁, ⟨weak_of (backed_of_full hc₁ fun x hx => (hw₁ x hx).backed)
+        (fun d h => ⟨(hd₁ d h).1, (hd₁ d h).2.1⟩) hg.wm, fun d h => (hd₁ d h).2.2⟩,
         fun r' he => ?_⟩
       cases he
       refine ⟨?_, hl₁, hd₁, hw₁, hc₁, hap₁, hot₁, hts₁, hlen₁, hso₁, hsrt₁⟩
@@ -403,7 +481,7 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
       exact ⟨h1, h2, h3, h4, by rw [h5], h6, h7⟩
     have h257 : ∀ self wr w₁, frameOf self = frameOf r₁ → RestH H (BP G) home w₁ →
         (storeContract n).Live r₁.checkpoint.metadata w₁ →
-        CrashSafe (fun d => R3Pub.dur n home d = new ∧ Opens home.partition d) w₁ →
+        CrashSafe (DurP n home new Pc) w₁ →
         (∀ x ∈ self.pending.entries, x.1 ≠ tail ∧ WrT G H w₁ x.2 x.1 (PagedInv.sizeOf x.2)) →
         WrT G H w₁ wr tail (PagedInv.sizeOf wr) →
         Cover G lo size (Commonware.Std.Collections.insertEntry tail wr self.pending.entries).2 →
@@ -414,7 +492,7 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
         PagedInv.sizeOf wr = c → self.pending.entries.length + 1 ≤ 2 ^ 56 →
         CountsOut n r₁.checkpoint ((tail, wr) :: self.pending.entries) w₁ →
         (self.pending.entries.map Prod.fst).Pairwise (· < ·) →
-        wp (bb257 self size tail wr) (suffixPost n G lo home H T₀ size tail new r₁) w₁ := by
+        wp (bb257 self size tail wr) (suffixPost n G lo home H T₀ Pc size tail new r₁) w₁ := by
       intro self wr w₁ hfr hr₁ hl₁ hd₁ hw₁ hwr hc₁ hap₁ hpc₁ hex₁ hlen₁ hso₁ hsrt₁
       have hnone := insertEntry_none (k := tail) (v := wr) fun x hx => (hw₁ x hx).1
       have hperm := R3Pub.insertEntry_perm tail wr self.pending.entries hnone
@@ -433,10 +511,10 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
       · exact (hw₁ x h).2
       · subst h
         exact hwr
-    have h200 : ∀ self f3 w₁, RInv n G lo home H T₀ size tail c new r₁ self w₁ →
+    have h200 : ∀ self f3 w₁, RInv n G lo home H T₀ Pc size tail c new r₁ self w₁ →
         (∀ x ∈ self.pending.entries, x.1.toNat ≤ tail.toNat) →
         wp (bb200 self size tail bytes f3)
-          (suffixPost n G lo home H T₀ size tail new r₁) w₁ := by
+          (suffixPost n G lo home H T₀ Pc size tail new r₁) w₁ := by
       intro self f3 w₁ hi hle
       have hfull : ∀ x ∈ self.pending.entries, x.1 ≠ tail → ∀ w₂ k,
           WrT G H w₂ x.2 x.1 (need tail c x.1 x.2) →
@@ -571,7 +649,7 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
               have hs'' : PagedInv.sizeOf wr' = c := by rw [hs']; omega
               refine h257 _ wr' w₂ hi.frame hk.rest ((hi.store_out.perm (removeEntry_perm hrm)).live_tip hk hi.rest hi.live
                   hg.home_eq hc₂)
-                (durable_kept hi.dur hk.home.2) (fun x hx => ⟨(hothers x hx).1,
+                (durable_keptP hi.dur hk.home.2) (fun x hx => ⟨(hothers x hx).1,
                   hfull x (hothers x hx).2 (hothers x hx).1 w₂ _ (hw₂ x hx) id⟩) hwr'
                 (hcov wr' fun _ _ => by omega) (hap1.step_head hc₂ hff₂ hbl hwr'.bufs)
                 (fun h0 => ⟨(hi.tail_ok h0).page_pos, (hi.tail_ok h0).cap,
@@ -586,7 +664,7 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
                 core.ops.try_trait.FromResidual.from_residual, core.convert.From.from,
                 commonware_storage.journal.Error.From_commonware_runtime_Error.from]
               exact hexit _ _ _ w₂ hk.rest (hg.weak hi.cover
-                (hback w₂ hbk fun x hx => (hw₂ x hx).backed) (durable_kept hi.dur hk.home.2))
+                (hback w₂ hbk fun x hx => (hw₂ x hx).backed) (durable_keptP hi.dur hk.home.2))
                 (fun _ => hap1.drop_head hc₂) fun _ => ⟨hi.cp, (hi.store_out.perm (removeEntry_perm hrm)).live_head hk hi.rest
                   hi.live hg.home_eq hc₂,
                   (hi.store_out.perm (removeEntry_perm hrm)).drop_head (live_bufs hi.live) hap1
@@ -594,7 +672,7 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
           · rintro w₂ ⟨hk, hbk⟩
             exact hg.weak hi.cover (hback w₂ hbk fun x hx =>
               (hi.writers x (hothers x hx).2).backed_crash (hapart x hx) hk)
-              (durable_kept hi.dur hk.old)
+              (durable_keptP hi.dur hk.old)
         · have hcs : PagedInv.sizeOf wr ≤ c := by
             have : ¬ RInt.toInt bytes < RInt.toInt v := fun h => hlt ((RInt.lt_iff _ _).mpr h)
             rw [toInt_eq_toNat, toInt_eq_toNat] at this
@@ -612,7 +690,7 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
               have hex' : PagedInv.sizeOf wr' = c := by rw [hs']; omega
               refine h257 _ wr' w₂ hi.frame hk.rest ((hi.store_out.perm (removeEntry_perm hrm)).live_tip hk hi.rest hi.live
                   hg.home_eq hc₂)
-                (durable_kept hi.dur hk.home.2) (fun x hx => ⟨(hothers x hx).1,
+                (durable_keptP hi.dur hk.home.2) (fun x hx => ⟨(hothers x hx).1,
                   hfull x (hothers x hx).2 (hothers x hx).1 w₂ _ (hw₂ x hx) id⟩) (hwr' hcs)
                 (hcov wr' fun hlo hcv => ?_) (hap1.step_head hc₂ hff₂ hbl hwr0.bufs)
                 (fun h0 => ⟨(hi.tail_ok h0).page_pos, (hi.tail_ok h0).cap,
@@ -636,7 +714,7 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
                 core.ops.try_trait.FromResidual.from_residual, core.convert.From.from,
                 commonware_storage.journal.Error.From_commonware_runtime_Error.from]
               exact hexit _ _ _ w₂ hk.rest (hg.weak hi.cover
-                (hback w₂ hbk fun x hx => (hw₂ x hx).backed) (durable_kept hi.dur hk.home.2))
+                (hback w₂ hbk fun x hx => (hw₂ x hx).backed) (durable_keptP hi.dur hk.home.2))
                 (fun _ => hap1.drop_head hc₂) fun _ => ⟨hi.cp, (hi.store_out.perm (removeEntry_perm hrm)).live_head hk hi.rest
                   hi.live hg.home_eq hc₂,
                   (hi.store_out.perm (removeEntry_perm hrm)).drop_head (live_bufs hi.live) hap1
@@ -644,15 +722,15 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
           · rintro w₂ ⟨hk, hbk⟩
             exact hg.weak hi.cover (hback w₂ hbk fun x hx =>
               (hi.writers x (hothers x hx).2).backed_crash (hapart x hx) hk)
-              (durable_kept hi.dur hk.old)
-    have h136 : ∀ self f3 w₁, RInv n G lo home H T₀ size tail c new r₁ self w₁ →
+              (durable_keptP hi.dur hk.old)
+    have h136 : ∀ self f3 w₁, RInv n G lo home H T₀ Pc size tail c new r₁ self w₁ →
         wp (bb136 self size tail bytes f3)
-          (suffixPost n G lo home H T₀ size tail new r₁) w₁ := by
+          (suffixPost n G lo home H T₀ Pc size tail new r₁) w₁ := by
       intro self f3 w₁ hi
       simp only [bb136]
       refine wp_rustLoop_variant
         (Inv := fun s w' => s.2.1 = size ∧ s.2.2.1 = tail ∧ s.2.2.2.1 = bytes ∧
-          RInv n G lo home H T₀ size tail c new r₁ s.1 w')
+          RInv n G lo home H T₀ Pc size tail c new r₁ s.1 w')
         (measure := fun s _ => s.1.discarded.size) ?_ ⟨rfl, rfl, rfl, hi⟩
       rintro ⟨self, size', tail', bytes', g3⟩ w₂ ⟨hs, ht, hb, hi₂⟩
       simp only at hs ht hb
@@ -711,9 +789,9 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
           exact hi₂.weak_crash hg hX hk
       | none =>
         simp only [wp_bind]
-        refine wp_mono (Q := suffixPost n G lo home H T₀ size' tail' new r₁) (wp_rustLoop_variant
+        refine wp_mono (Q := suffixPost n G lo home H T₀ Pc size' tail' new r₁) (wp_rustLoop_variant
           (Inv := fun s w' => s.2.1 = size' ∧ s.2.2.1 = tail' ∧ s.2.2.2.1 = bytes' ∧
-            RInv n G lo home H T₀ size' tail' c new r₁ s.1 w')
+            RInv n G lo home H T₀ Pc size' tail' c new r₁ s.1 w')
           (measure := fun s _ => s.1.pending.entries.length) ?_
           ⟨rfl, rfl, rfl, ⟨hi₂.frame, hi₂.rest, hi₂.live, hi₂.dur, hi₂.writers, hi₂.sorted,
             hi₂.cover, fun b hb => hi₂.disc b (hpop b hb),
@@ -731,10 +809,10 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
             exact this.2.2.2.1
           have hdone : (∀ x ∈ self₂.pending.entries, x.1.toNat ≤ tail₂.toNat) →
               wp (bb200 self₂ size₂ tail₂ bytes₂ k3 >>= fun r12 => pure (Sum.inr r12))
-              ((suffixPost n G lo home H T₀ size₂ tail₂ new r₁).loop fun
+              ((suffixPost n G lo home H T₀ Pc size₂ tail₂ new r₁).loop fun
                 (s' : Recovery Storage A × U64 × U64 × U64 × Bool) w' =>
                 (s'.2.1 = size₂ ∧ s'.2.2.1 = tail₂ ∧ s'.2.2.2.1 = bytes₂ ∧
-                  RInv n G lo home H T₀ size₂ tail₂ c new r₁ s'.1 w') ∧
+                  RInv n G lo home H T₀ Pc size₂ tail₂ c new r₁ s'.1 w') ∧
                 s'.1.pending.entries.length < self₂.pending.entries.length) w₃ := by
             intro hle
             rw [wp_bind]
@@ -786,7 +864,7 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
               have hrest : ∀ x ∈ (Commonware.Std.Collections.removeEntry blob
                   self₂.pending.entries).2, x.1 ≠ blob ∧ x ∈ self₂.pending.entries :=
                 fun x hx => ⟨key_ne_removeEntry hi₃.sorted hx, mem_removeEntry blob hx⟩
-              have hi₄ : RInv n G lo home H T₀ size₂ tail₂ c new r₁
+              have hi₄ : RInv n G lo home H T₀ Pc size₂ tail₂ c new r₁
                   { self₂ with pending := ⟨(Commonware.Std.Collections.removeEntry blob
                     self₂.pending.entries).2⟩ } w₃ :=
                 ⟨hi₃.frame, hi₃.rest, hi₃.live, hi₃.dur,
@@ -903,7 +981,7 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
           exact h
     have h129 : ∀ self f3 w₁, frameOf self = frameOf r₁ → RestH H (BP G) home w₁ →
         (storeContract n).Live r₁.checkpoint.metadata w₁ →
-        CrashSafe (fun d => R3Pub.dur n home d = new ∧ Opens home.partition d) w₁ →
+        CrashSafe (DurP n home new Pc) w₁ →
         Writers G H tail c self.pending.entries w₁ →
         (self.pending.entries.map Prod.fst).Pairwise (· < ·) →
         Cover G lo size self.pending.entries →
@@ -916,7 +994,7 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
           ∃ x ∈ self.pending.entries, x.1 = tail ∧ c ≤ PagedInv.sizeOf x.2) →
         self.pending.entries.length ≤ 2 ^ 56 →
         wp (bb129 self size tail bytes f3)
-          (suffixPost n G lo home H T₀ size tail new r₁) w₁ := by
+          (suffixPost n G lo home H T₀ Pc size tail new r₁) w₁ := by
       intro self f3 w₁ hfr hr₁ hl₁ hd₁ hw₁ hs₁ hc₁ hdisc happ hap₁ hot₁ hso₁ htc₁
         hlen₁
       have hret := Commonware.Std.CollectionsLaws.retain_eq self.discarded (fun b => b != tail)
@@ -927,11 +1005,11 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
         hlen₁⟩
       have h := Array.mem_filter.mp hb
       exact happ b h.1 (by simpa using h.2)
-    have h72 : ∀ self f3 w₁, RInv n G lo home H T₀ size tail c new r₁ self w₁ →
+    have h72 : ∀ self f3 w₁, RInv n G lo home H T₀ Pc size tail c new r₁ self w₁ →
         self.pending.entries.length < 2 ^ 56 →
         c = 0 → ((∀ x ∈ self.pending.entries, x.1 ≠ tail) → AnchorEnv G r₁.partition tail w₁) →
         wp (bb72 self size tail bytes f3)
-          (suffixPost n G lo home H T₀ size tail new r₁) w₁ := by
+          (suffixPost n G lo home H T₀ Pc size tail new r₁) w₁ := by
       intro self f3 w₁ hi hl56 hc0 hA
       have hsp : self.partition = r₁.partition := by
         have := hi.frame
@@ -958,7 +1036,7 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
           (by rw [hsp]; exact hg.name) (by rw [hsp]; exact hg.page) tail hi.rest hi.writers hno
           (hsp ▸ hA hno)) ?_ False.elim ?_ False.elim
         · rintro r₂ w₂ ⟨hr₂, hk₂, hw₂, hwa, hcells, hcnt₂⟩
-          have hd₂ := durable_kept hi.dur hk₂.2
+          have hd₂ := durable_keptP hi.dur hk₂.2
           have hl₂ := (hk₂.liveRest hi.live hg.home_eq hi.rest.rest hr₂.rest ⟨hcells.1.1,
             fun c hm => hcells.1.2 c (Buf.foot_lt (live_bufs hi.live) c hm) List.not_mem_nil⟩).1
           have hap₂ := hi.counts.of_cellsOut hcells.1 (outsideW_nil _ _)
@@ -981,7 +1059,7 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
             rw [wp_bind_withDrops, wp_call_await]
             refine wp_mono (sync_m (n := n) hr₂ hwa₂) ?_ False.elim ?_ False.elim
             · rintro r₃ w₃ ⟨hk₃, -, hok₃, hcells₃, hq₃⟩
-              have hd₃ := durable_kept hd₂ hk₃.home.2
+              have hd₃ := durable_keptP hd₂ hk₃.home.2
               have hl₃ := hso₂.live_head hk₃ hr₂ hl₂ hg.home_eq hcells₃.cellsOut
               cases r₃ with
               | Err e =>
@@ -1028,9 +1106,9 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
                   · subst h
                     exact fun he => hbt he.symm
             · rintro w₃ ⟨hk₃, -⟩
-              exact hg.weak hi.cover (hw₂.backed_crash hY hk₃) (durable_kept hd₂ hk₃.old)
+              exact hg.weak hi.cover (hw₂.backed_crash hY hk₃) (durable_keptP hd₂ hk₃.old)
         · rintro w₂ ⟨hold, hb₂⟩
-          exact hg.weak hi.cover hb₂ (durable_kept hi.dur hold)
+          exact hg.weak hi.cover hb₂ (durable_keptP hi.dur hold)
     intro self f3 w₁ hi hanch hl56
     simp only [bb64]
     by_cases heq : (size == self.bounds.start) = true
@@ -1140,8 +1218,7 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
       ((storeContract n).abs cp₁.metadata).staged = repairEntries n r max_size →
       ((storeContract n).abs r.checkpoint.metadata).headroom ≤
         ((storeContract n).abs cp₁.metadata).headroom + 1 →
-      CrashSafe (fun d => R3Pub.dur n home d = repairEntries n r max_size ∧
-        Opens home.partition d) w₁ →
+      CrashSafe (DurP n home (repairEntries n r max_size) (NoRepTorn n r max_size w)) w₁ →
       Writers G H (repairTail r max_size)
         (G.bytesBelow (repairTail r max_size).toNat (retained r max_size).toNat)
         r.pending.entries w₁ →
@@ -1169,27 +1246,98 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
       obtain ⟨x, hx, hxb, hxs⟩ := hr.cover_start _
         (Nat.div_le_of_le_mul (by rw [Nat.mul_comm]; exact hr.aligned)) hlt
       exact ⟨x, hx, UInt64.toNat_inj.mp hxb, hxs⟩
-    refine wp_mono (hsuffix (OpenTail G r.partition r.pending (repairTail r max_size) w) _ _ _
-      bytes _ _ hg hbytes _ f3 w₁
+    refine wp_mono (hsuffix (OpenTail G r.partition r.pending (repairTail r max_size) w)
+      (NoRepTorn n r max_size w) _ _ _ bytes _ _ hg hbytes _ f3 w₁
       ⟨rfl, hr₁, hl₁, hd₁, hw₁, hr.sorted, hr.cover, hr.disc, hr.apart, hap₁, hT₁, hso₁, htc,
         Nat.le_of_lt hr.len⟩
       (fun hst => ⟨hc0 hst, hA₁ hst⟩) hr.len) ?_ False.elim ?_ False.elim
     · rintro res w' ⟨hr', hw', hfrm⟩
-      refine ⟨hr', ⟨_, hw'.weakT _⟩, fun r' he => ?_⟩
+      refine ⟨hr', ⟨_, hw'.1.weakT _⟩, fun r' he => ?_⟩
       obtain ⟨hfr, hl', hd', hwr', hc', hap', hot', hts', hlen', hso', hsrt'⟩ := hfrm r' he
       simp only [frameOf, Prod.mk.injEq] at hfr
       obtain ⟨h1, h2, h3, h4, h5, h6, h7⟩ := hfr
-      exact ⟨⟨h5, h6, h2, h7, h4, rfl, h3 ▸ hl', h3 ▸ hh₁, h3 ▸ hst₁, h3 ▸ hroom₁⟩, hd', hwr',
+      exact ⟨⟨h5, h6, h2, h7, h4, rfl, h3 ▸ hl', h3 ▸ hh₁, h3 ▸ hst₁, h3 ▸ hroom₁⟩,
+        fun d h => ⟨(hd' d h).1, (hd' d h).2.1⟩, hwr',
         hc', hap', fun h0 => by rw [h4]; exact hot' h0, hts',
         Nat.lt_of_le_of_lt hlen' (by decide), h3 ▸ hso', hsrt'⟩
     · intro w' h
-      exact ⟨_, h.weakT _⟩
+      exact ⟨_, h.1.weakT _⟩
+  -- The pin of the commit in every world the call passes through. Before the commit no crash
+  -- state shows its torn image, an exit closes blobs at rest, and after the commit every crash
+  -- state of the removal phase shows the copies the commit left (`NoRepTorn`, by the runs of
+  -- every oracle tape).
+  have hps := R3Pub.home_staged (staged_persistS (storeContract n) r.checkpoint
+    r.cfg.items_per_blob.val r.bounds.start (loweredWm r max_size))
+    ((storeContract n).valid_of_live _ _ hr.live) hr.home_eq
+  have hV : ∀ v, CrashSafe (fun d => NoRepTorn n r max_size w (copiesView home.partition d)) v →
+      CopyPin (fun d => repairTorn n r max_size w (copiesView home.partition d))
+        home.partition v :=
+    fun v h d hd ht => absurd ht (h d hd)
+  have hnt0 : CrashSafe (fun d => NoRepTorn n r max_size w (copiesView home.partition d)) w :=
+    fun d hd ht => ((staged_persistS (storeContract n) r.checkpoint r.cfg.items_per_blob.val
+      r.bounds.start (loweredWm r max_size)).2.1 w hr.live).1.not_collision hd
+      ((tornAt_iff _ w d).mp ((R3Pub.tornView_iff (n := n) hps).mp ht))
+  have hexitA : ∀ ret self f3 w₁, w₁.pending = [] →
+      CopyPin (fun d => repairTorn n r max_size w (copiesView home.partition d))
+        home.partition w₁ →
+      (bb300 ret self f3).Always
+        (CopyPin (fun d => repairTorn n r max_size w (copiesView home.partition d))
+          home.partition) w₁ :=
+    fun ret self f3 w₁ hi hv => (M.Within.always (stable_quietClose (copyPin_congr _ _)
+      (copyPin_close _ _)) (exit_within ret self true true f3 true true) ⟨hv, hi⟩).mono
+      fun _ h => h.1
+  have hKA : ∀ (cp₁ : Checkpoint Storage) (bytes : U64) w₁ f3,
+      bytes.toNat = G.bytesBelow (repairTail r max_size).toNat (retained r max_size).toNat →
+      RestH H (BP G) home w₁ → (storeContract n).Live cp₁.metadata w₁ →
+      ((storeContract n).abs cp₁.metadata).home = home →
+      CrashSafe (DurP n home (repairEntries n r max_size) (NoRepTorn n r max_size w)) w₁ →
+      Writers G H (repairTail r max_size)
+        (G.bytesBelow (repairTail r max_size).toNat (retained r max_size).toNat)
+        r.pending.entries w₁ →
+      (retained r max_size = r.bounds.start →
+        (∀ x ∈ r.pending.entries, x.1 ≠ repairTail r max_size) →
+        (r.discarded ≠ #[] ∨ ∃ x ∈ r.pending.entries, repairTail r max_size < x.1) →
+        AnchorEnv G r.partition (repairTail r max_size) w₁) →
+      WApart r.pending.entries w₁ → CountsOut n cp₁ r.pending.entries w₁ →
+      (bb64 { r with watermark := loweredWm r max_size, checkpoint := cp₁ }
+          (retained r max_size) (repairTail r max_size) bytes f3).Always
+        (CopyPin (fun d => repairTorn n r max_size w (copiesView home.partition d))
+          home.partition) w₁ := by
+    intro cp₁ bytes w₁ f3 hbytes hr₁ hl₁ hh₁ hd₁ hw₁ hA₁ hap₁ hso₁
+    have hg : Geo n G home (retained r max_size) (repairTail r max_size)
+        (G.bytesBelow (repairTail r max_size).toNat (retained r max_size).toNat)
+        (repairEntries n r max_size)
+        { r with watermark := loweredWm r max_size, checkpoint := cp₁ } :=
+      ⟨hr.hpart, hr.part, hr.page, hr.key, hr.per_blob_pos, htail_r, rfl, hwm, hh₁⟩
+    have htc : (repairTail r max_size).toNat * G.perBlob < (retained r max_size).toNat →
+        ∃ x ∈ r.pending.entries, x.1 = repairTail r max_size ∧
+          G.bytesBelow (repairTail r max_size).toNat (retained r max_size).toNat ≤
+            PagedInv.sizeOf x.2 := fun hlt => by
+      obtain ⟨x, hx, hxb, hxs⟩ := hr.cover_start _
+        (Nat.div_le_of_le_mul (by rw [Nat.mul_comm]; exact hr.aligned)) hlt
+      exact ⟨x, hx, UInt64.toNat_inj.mp hxb, hxs⟩
+    have hi : RInv n G lo home H False (NoRepTorn n r max_size w) (retained r max_size)
+        (repairTail r max_size)
+        (G.bytesBelow (repairTail r max_size).toNat (retained r max_size).toNat)
+        (repairEntries n r max_size)
+        { r with watermark := loweredWm r max_size, checkpoint := cp₁ }
+        { r with watermark := loweredWm r max_size, checkpoint := cp₁ } w₁ :=
+      ⟨rfl, hr₁, hl₁, hd₁, hw₁, hr.sorted, hr.cover, hr.disc, hr.apart, hap₁, False.elim, hso₁,
+        htc, Nat.le_of_lt hr.len⟩
+    refine (R3Pub.always_of_tapes (R := fun _ v => CrashSafe (fun d =>
+      NoRepTorn n r max_size w (copiesView home.partition d)) v) (fun τ => ?_)
+      (fun _ _ h => h) hr₁.wf).mono hV
+    refine wp_mono (hsuffix False (NoRepTorn n r max_size w) _ _ _ bytes _ _ hg hbytes _ f3 _
+      (hi.withTape τ) (fun hst => ⟨hc0 hst, fun hno hdi => ?_⟩) hr.len) (fun _ _ h => h.2.1.2)
+      id (fun _ h => h.2) id
+    have ha := hA₁ hst hno hdi
+    exact ⟨ha.ps0, ha.cap, ha.room, ha.cnt⟩
   -- The code before the commit.
   simp only [self3, ttrue, msz, t6, t7, t11, t16, t43, ord_min_eq, pure_bind]
   by_cases hlt : U64.lt (umin r.bounds.«end» max_size) r.bounds.start = true
   · simp only [hlt, ite_true]
-    exact hexit₀ _ _ _ w _ hr.rest (hweak0.weakT _) (fun _ => hr.counts)
-      fun _ => ⟨rfl, hr.live, hr.store_apart⟩
+    exact ⟨hexit₀ _ _ _ w _ hr.rest (hweak0.weakT _) (fun _ => hr.counts)
+      fun _ => ⟨rfl, hr.live, hr.store_apart⟩, hexitA _ _ _ w hr.rest.rest.idle (hV w hnt0)⟩
   · have hge : RInt.toInt r.bounds.start ≤ RInt.toInt (umin r.bounds.«end» max_size) :=
       Int.not_lt.mp fun h => hlt ((RInt.lt_iff _ _).mpr h)
     obtain ⟨first, hfirst, hfv, hfle⟩ := firstIn_blobOf r.bounds.start
@@ -1207,8 +1355,8 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
         (RInt.toInt (umin r.bounds.«end» max_size) - RInt.toInt first)) (chunk A) with
     | Err e =>
       simp only [FixedRecovery.branch_err, pure_bind, jp, self3, ttrue, from_residual_err]
-      exact hexit₀ _ _ _ w _ hr.rest (hweak0.weakT _) (fun _ => hr.counts)
-        fun _ => ⟨rfl, hr.live, hr.store_apart⟩
+      exact ⟨hexit₀ _ _ _ w _ hr.rest (hweak0.weakT _) (fun _ => hr.counts)
+        fun _ => ⟨rfl, hr.live, hr.store_apart⟩, hexitA _ _ _ w hr.rest.rest.idle (hV w hnt0)⟩
     | Ok bytes =>
       have hbv : RInt.toInt bytes =
           (RInt.toInt (retained r max_size) - RInt.toInt first) * RInt.toInt (chunk A) := by
@@ -1234,11 +1382,13 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
         core.bool.Bool.then_some_eq,
         watermark_eq (storeContract n) _ ((storeContract n).valid_of_live _ _ hr.live), optNe_eq,
         boundary_hint_eq (storeContract n) _ ((storeContract n).valid_of_live _ _ hr.live)]
-      have h34 : wp (bb34 { r with watermark := umin r.watermark (umin r.bounds.«end» max_size) }
+      have h34 : wpv (CopyPin (fun d => repairTorn n r max_size w (copiesView home.partition d))
+          home.partition)
+          (bb34 { r with watermark := umin r.watermark (umin r.bounds.«end» max_size) }
           (umin r.bounds.«end» max_size) r.cfg.items_per_blob.val
           (blobOf (umin r.bounds.«end» max_size) r.cfg.items_per_blob.val) bytes) (repairPostM n G lo home H r max_size w) w := by
-        simp only [bb34, tfalse, ttrue, persist_call, pure_bind, wp_bind, wp_withDrop, wp_withDrops,
-          wp_await]
+        simp only [bb34, tfalse, ttrue, persist_call, pure_bind, wpv_bind, wpv_withDrop,
+          wpv_withDrops, Future.await]
         have hboth := persist_both (N := n) (home := home) (Backed := Backed G lo)
           (Rest := RestH H (BP G) home)
           (syncFrame_la home hr.hpart (Journal.Model.backed_localTo G lo))
@@ -1297,19 +1447,32 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
           r.bounds.start (loweredWm r max_size) hr.live hr.room hr.fits hr.store_bufs
         have hbs : ∀ x ∈ r.pending.entries, Buf.Bufs w (PagedInv.handles x.2) :=
           fun x hx => (hr.writers x hx).bufs
-        refine wp_mono (wp_and (wp_and (wp_and (wp_and (wp_and (wp_and hboth hfiles) hanc') hT')
-            hsafe) hopens) hcells) ?_
-          (fun h => h.1.1.1.1.1.1.1.1.elim) ?_ (fun h => h.1.1.1.1.1.1.1.1.elim)
-        · rintro r₁ w₁ ⟨⟨⟨⟨⟨⟨⟨⟨hcm, hfr⟩, hr₁⟩, hf₁⟩, hA₁⟩, hT₁⟩, hs₁⟩, hop₁⟩, hcw₁, hff₁⟩
+        -- The commit in every world it passes through (`persist_pinS`).
+        have hps0 : (persistS (storeContract 0) r.checkpoint r.cfg.items_per_blob.val
+            r.bounds.start (loweredWm r max_size)).metadata._0.partition = home.partition := hps
+        have hApin : (Checkpoint.persist.closure_0 r.checkpoint r.cfg.items_per_blob.val
+            r.bounds.start (loweredWm r max_size)).Always
+            (CopyPin (fun d => repairTorn n r max_size w (copiesView home.partition d))
+              home.partition) w := by
+          have h := persist_pinS r.checkpoint r.cfg.items_per_blob.val r.bounds.start
+            (loweredWm r max_size) hr.live hr.room hr.fits
+            (Tame.of_pending_nil hr.rest.wf hr.rest.rest.idle)
+          rw [hps0] at h
+          exact h.mono fun v hv d hd ht => hv d hd ((R3Pub.tornView_iff (n := n) hps).mp ht)
+        refine wpv_mono ⟨wp_result (wp_and (wp_and (wp_and (wp_and (wp_and (wp_and hboth hfiles)
+            hanc') hT') hsafe) hopens) hcells), hApin⟩ ?_
+          (fun h => h.1.1.1.1.1.1.1.1.elim) ?_ (fun h => h.1.1.1.1.1.1.1.1.elim) (fun _ h => h)
+        · rintro r₁ w₁ ⟨⟨⟨⟨⟨⟨⟨⟨⟨hcm, hfr⟩, hr₁⟩, hf₁⟩, hA₁⟩, hT₁⟩, hs₁⟩, hop₁⟩, hcw₁, hff₁⟩,
+            hres₁⟩
           have hap₁ := hr.counts.of_cellsOut hcw₁ hr.store_apart
           cases r₁ with
           | Err e =>
-            simp only [Post.bind_ok, FixedRecovery.branch_err, pure_bind, from_residual_err]
-            exact hexit₀ _ _ _ w₁ _ hr₁ (hweak_oon w₁ hfr (hoor w₁ hs₁)
+            simp only [Post.bindV_ok, FixedRecovery.branch_err, pure_bind, from_residual_err]
+            exact ⟨hexit₀ _ _ _ w₁ _ hr₁ (hweak_oon w₁ hfr (hoor w₁ hs₁)
               fun d hd => R3Pub.opensOr_tornView_self (hop₁ d hd) hps) (fun _ => hap₁)
-              fun h => by cases h
+              (fun h => by cases h), hexitA _ _ _ w₁ hr₁.rest.idle (hApin.result_ok hres₁)⟩
           | Ok cp₁ =>
-            obtain ⟨hl₁, hst₁, hh₁, _, hroom₁, hdur₁⟩ := hcm
+            obtain ⟨hl₁, hst₁, hh₁, hinf₁, hroom₁, hdur₁⟩ := hcm
             rw [durableOf_home hr.home_eq] at hdur₁
             have hso₁ : CountsOut n cp₁ r.pending.entries w₁ := fun x hx => by
               have hv := hbs x hx
@@ -1318,13 +1481,43 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
               rw [Buf.foot_keeps hv ⟨hcw₁.1, fun c' hm => hcw₁.2 c' (Buf.foot_lt hv c' hm)
                 ((hr.store_apart x hx).2 c' hm)⟩] at hc
               exact (hff₁ cp₁ rfl).not_mem ((hr.store_apart x hx).2 c hc) (Buf.foot_lt hv c hc)
-            simp only [Post.bind_ok, FixedRecovery.branch_ok, pure_bind]
-            exact hfinish cp₁ bytes w₁ hbn hr₁ hl₁ (hh₁.trans hr.home_eq) hst₁ hroom₁
-              (fun d hd => ⟨hdur₁ d hd, hop₁ d hd⟩)
-              (fun x hx => (hr.writers x hx).kept_files hf₁.kept hr₁
+            simp only [Post.bindV_ok, FixedRecovery.branch_ok, pure_bind]
+            -- The commit landed: every crash state shows the copies of the idle store, and
+            -- one of them is a whole crash, so no crash state shows its torn image.
+            have hnt₁ : CrashSafe (fun d => NoRepTorn n r max_size w
+                (copiesView home.partition d)) w₁ := by
+              have hpin := hApin.result_ok hres₁
+              have hpart : cp₁.metadata._0.partition = home.partition := by
+                rw [← hh₁.trans hr.home_eq]; rfl
+              have hq : cp₁.metadata._0.state.pending = none := by
+                have h : inflightIn cp₁.metadata w₁ = none := hinf₁
+                simp only [inflightIn, inflightAt, ite_eq_right_iff, reduceCtorEq,
+                  imp_false] at h
+                simpa using h
+              have hidle : LiveIdle cp₁.metadata w₁ := Live.idle_of_none hl₁.1 hq
+              intro d₁ hd₁ ht
+              obtain ⟨nm, hnm, -, htorn⟩ := hpin d₁ hd₁ ht
+              refine not_tornAt_of_agree hr₁.rest.idle (fun e he => ?_) htorn
+              have hc : ∀ i, i < 2 → copyBytes e home.partition i = copyBytes d₁ home.partition i :=
+                fun i hi => by
+                  rw [← hpart]
+                  exact (hidle.copyBytes_crash he hi).trans (hidle.copyBytes_crash hd₁ hi).symm
+              simp only [Interface.Metadata.blobNames, List.mem_cons, List.not_mem_nil,
+                or_false] at hnm
+              rcases hnm with rfl | rfl
+              · exact congrArg (fun b => [b]) (hc 0 (by decide))
+              · exact congrArg (fun b => [b]) (hc 1 (by decide))
+            have hw₁ : Writers G H (repairTail r max_size)
+                (G.bytesBelow (repairTail r max_size).toNat (retained r max_size).toNat)
+                r.pending.entries w₁ :=
+              fun x hx => (hr.writers x hx).kept_files hf₁.kept hr₁
                 (keeps_of_cellsOut hcw₁ (hbs x hx) (hr.store_apart x hx).2)
                 (countKept_of_cellsOut hcw₁ (hbs x hx) (hr.store_apart x hx).1
-                  (hr.store_apart x hx).2)) hA₁ hT₁ hap₁ hso₁ _
+                  (hr.store_apart x hx).2)
+            exact ⟨hfinish cp₁ bytes w₁ hbn hr₁ hl₁ (hh₁.trans hr.home_eq) hst₁ hroom₁
+              (fun d hd => ⟨hdur₁ d hd, hop₁ d hd, hnt₁ d hd⟩) hw₁ hA₁ hT₁ hap₁ hso₁ _,
+              hKA cp₁ bytes w₁ _ hbn hr₁ hl₁ (hh₁.trans hr.home_eq)
+                (fun d hd => ⟨hdur₁ d hd, hop₁ d hd, hnt₁ d hd⟩) hw₁ hA₁ hap₁ hso₁⟩
         · rintro w₁ ⟨⟨⟨⟨⟨⟨⟨⟨-, hfr⟩, -⟩, -⟩, -⟩, -⟩, hs₁⟩, hop₁⟩, -⟩
           exact ⟨_, hweak_oon w₁ hfr (hoor w₁ hs₁) fun d hd =>
             R3Pub.opensOr_tornView_self (hop₁ d hd) hps⟩
@@ -1353,8 +1546,12 @@ theorem repair_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
               Opens home.partition d) w := by
             rw [hsame]
             exact fun d h => ⟨hr.settled d h, (hs0 d h).2.2⟩
-          exact hfinish r.checkpoint bytes w hbn hr.rest hr.live hr.home_eq hsame.symm
-            (Nat.le_succ _) hd hr.writers hr.anchor id hr.counts hr.store_apart _
+          exact ⟨hfinish r.checkpoint bytes w hbn hr.rest hr.live hr.home_eq hsame.symm
+            (Nat.le_succ _) (fun d h => ⟨(hd d h).1, (hd d h).2, hnt0 d h⟩) hr.writers hr.anchor id
+            hr.counts hr.store_apart _,
+            hKA r.checkpoint bytes w _ hbn hr.rest hr.live hr.home_eq
+              (fun d h => ⟨(hd d h).1, (hd d h).2, hnt0 d h⟩) hr.writers hr.anchor hr.counts
+              hr.store_apart⟩
         · have hc2 : decide (hintOf ((storeContract n).abs r.checkpoint.metadata).staged ≠
               (if (!isMultiple r.bounds.start r.cfg.items_per_blob.val) = true
                 then some r.bounds.start else none)) = true := by

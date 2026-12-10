@@ -1,0 +1,267 @@
+diff --git a/verification/lean/Commonware/Proofs/BundleRegistry.lean b/verification/lean/Commonware/Proofs/BundleRegistry.lean
+index 750e8cabbd..504ae37254 100644
+--- a/verification/lean/Commonware/Proofs/BundleRegistry.lean
++++ b/verification/lean/Commonware/Proofs/BundleRegistry.lean
+@@ -252,6 +252,7 @@ import Commonware.Proofs.MetadataRealSyncPlan
+ import Commonware.Proofs.MetadataRealSyncPost
+ import Commonware.Proofs.MetadataRealSyncHealthy
+ import Commonware.Proofs.HealthyRules
++import Commonware.Proofs.HealthyNoInj
+ import Commonware.Proofs.MetadataRealInitHealthy
+ import Commonware.Proofs.MetadataRealVersions
+ import Commonware.Proofs.MetadataRealDestroyHealthy
+diff --git a/verification/lean/Commonware/Proofs/HealthyNoInj.lean b/verification/lean/Commonware/Proofs/HealthyNoInj.lean
+new file mode 100644
+index 0000000000..653c9b51a3
+--- /dev/null
++++ b/verification/lean/Commonware/Proofs/HealthyNoInj.lean
+@@ -0,0 +1,249 @@
++import Commonware.Runtime.Healthy
++import Commonware.Runtime.WorldCrashLaws
++import Commonware.Core.TicketsOk
++
++/-!
++# A healthy run stores no injected read failure
++
++On a healthy run (`M.Healthy`) the oracle injects no failure (`World.ExecOk`): every request a
++background pass completes, and the request a wait completes, completes with fate `none`. A
++read completed without a fate replies its bytes or an error of its range, never
++`Error.injected` (`Disk.complete_none_ne`). So no reply a healthy run stores is the injected
++failure of a read.
++
++```text
++ HStable S          every effect that injects no failure keeps S where it returns
++ wph_and_hstable    a wp fact, and S at the start: S also where a healthy run returns
++ NoInj t0 w         no reply of a ticket from t0 on is a read failed by injection
++ noInj_hstable      every effect that injects no failure keeps NoInj t0
++```
++
++A run that starts with `NoInj w.next` (every world with tickets in order has it,
++`noInj_of_ticketsOk`) ends in a world where every injected read failure belongs to a ticket
++issued before it started.
++-/
++
++namespace World
++
++open Commonware Commonware.Runtime
++
++/-- `S` is kept by every effect that injects no failure, where the effect returns. -/
++def HStable (S : World → Prop) : Prop :=
++  ∀ (e : Eff) (w : World) (r : e.Resp) (w' : World), S w → w.ExecOk e →
++    w.exec e = .next r w' → S w'
++
++/-- No reply of a ticket from `t0` on is the reply of a read that failed by injection. -/
++def NoInj (t0 : Nat) (w : World) : Prop :=
++  ∀ t c, t0 ≤ t → w.reply? t ≠ some (.bytes (.Err (.injected c)))
++
++end World
++
++namespace Commonware.Runtime
++
++/-- A completion without a fate is no injected read failure: only a read replies bytes, and a
++read without a fate replies its bytes or an error of its range. -/
++theorem Disk.complete_none_ne (req : Request) (mark : Nat) (inflight : List Request)
++    (choice : Nat → Nat) (d : Disk) (c : Nat) :
++    (d.complete req mark none inflight choice).1 ≠ .bytes (.Err (.injected c)) := by
++  cases req <;>
++    simp only [Disk.complete, Disk.completeRead, Disk.completeWrite, Disk.completeResize,
++      Disk.completeSync, Disk.completeClose, Disk.completeOpen, Disk.completeRemove,
++      Disk.completeScan] <;>
++    (repeat' split) <;> simp
++
++end Commonware.Runtime
++
++namespace World
++
++open Commonware Commonware.Runtime
++
++variable {t0 : Nat}
++
++/-- A world whose tickets are in order has no reply of a ticket from its next ticket on. -/
++theorem noInj_of_ticketsOk {w : World} (h : w.TicketsOk) : w.NoInj w.next := by
++  intro t c ht hr
++  unfold reply? at hr
++  cases hf : w.done.find? (fun x => x.1 == t) with
++  | none => rw [hf] at hr; cases hr
++  | some x =>
++    have hx := List.mem_of_find?_eq_some hf
++    have he : x.1 = t := by simpa using List.find?_some hf
++    have := h.done x hx
++    omega
++
++/-- A completion without a fate keeps `NoInj`. -/
++theorem NoInj.completeAt {w : World} (h : w.NoInj t0) (i : Nat) :
++    (w.completeAt i none).NoInj t0 := by
++  intro t c ht
++  unfold World.completeAt
++  split
++  · exact h t c ht
++  · rename_i p hp
++    have hne := Disk.complete_none_ne p.req p.mark ((w.pending.eraseIdx i).map (·.req))
++      (fun j => w.peek j) w.disk c
++    simp only [reply?, List.find?_append]
++    cases hf : w.done.find? (fun x => x.1 == t) with
++    | some x =>
++      have h0 := h t c ht
++      unfold reply? at h0
++      rw [hf] at h0
++      simpa using h0
++    | none =>
++      simp only [Option.none_or, List.find?_cons, List.find?_nil]
++      split
++      · simpa using hne
++      · simp
++
++theorem NoInj.draw {w : World} (h : w.NoInj t0) : w.draw.2.NoInj t0 := h
++
++theorem NoInj.of_done {w w' : World} (hd : w'.done = w.done) (h : w.NoInj t0) :
++    w'.NoInj t0 := by
++  intro t c ht
++  unfold reply?
++  rw [hd]
++  exact h t c ht
++
++/-- A background pass that injects no failure keeps `NoInj`. -/
++theorem NoInj.background (allow : Pending → Bool) :
++    ∀ (n : Nat) (w : World), BgOk allow n w → w.NoInj t0 → (w.background allow n).NoInj t0
++  | 0, _, _, h => h
++  | n + 1, w, hb, h => by
++    rw [background_succ]
++    split
++    · exact h
++    · rename_i hne
++      split
++      · exact h.of_done rfl
++      · rename_i hk
++        have hb' := hb (by simpa using hne) hk
++        rw [ite_eq_left hb'.1]
++        refine NoInj.background allow n _ hb'.2 (NoInj.completeAt ?_ _)
++        exact h.of_done rfl
++
++theorem NoInj.completeNow {w : World} (h : w.NoInj t0) (t : Nat) :
++    (w.completeNow t none).NoInj t0 := by
++  unfold World.completeNow
++  split
++  · exact h.completeAt _
++  · exact h
++
++theorem NoInj.drain (sel : Pending → Bool) {w : World} (h : w.NoInj t0) :
++    (w.drain sel).NoInj t0 := by
++  unfold World.drain
++  generalize w.pending.filter sel = l
++  induction l generalizing w with
++  | nil => exact h
++  | cons q rest ih => exact ih (h.completeNow q.ticket)
++
++theorem NoInj.completeTicket {w : World} (h : w.NoInj t0) (t : Nat) (hok : w.TicketOk t) :
++    (w.completeTicket t none).NoInj t0 := by
++  unfold World.completeTicket
++  unfold TicketOk at hok
++  split
++  · exact h
++  · rename_i p hp
++    rw [hp] at hok
++    exact ((h.background _ _ _ hok).drain _).completeNow t
++
++/-- Every effect that injects no failure keeps `NoInj t0`. -/
++theorem noInj_hstable (t0 : Nat) : HStable (NoInj t0) := by
++  intro e w r w' h hok hx
++  cases e with
++  | draw =>
++    simp only [exec, Exec.next.injEq] at hx
++    rw [← hx.2]
++    exact h.draw
++  | emit ev =>
++    simp only [exec, Exec.next.injEq] at hx
++    rw [← hx.2]
++    exact h.of_done rfl
++  | issue q =>
++    simp only [exec, Exec.next.injEq] at hx
++    rw [← hx.2]
++    have hb := h.background _ _ _ hok
++    split
++    · refine NoInj.completeAt ?_ _
++      exact hb.of_done rfl
++    · exact hb.of_done rfl
++  | wait t =>
++    simp only [exec] at hx
++    split at hx
++    · exact absurd hx (by simp)
++    · rename_i hd
++      split at hx
++      · simp only [Exec.next.injEq] at hx
++        rw [← hx.2]
++        obtain ⟨hb, h0, ht⟩ := hok
++        rw [ite_eq_left h0]
++        exact ((h.background _ _ _ hb).draw).completeTicket t ht
++      · exact absurd hx (by simp)
++  | poll t =>
++    simp only [exec, Exec.next.injEq] at hx
++    rw [← hx.2]
++    exact h.background _ _ _ hok
++  | cell c =>
++    obtain ⟨cs, -, rfl⟩ := exec_cell_next hx
++    exact h.of_done rfl
++  | weak p op =>
++    obtain ⟨_, _, rfl⟩ := exec_weak_next hx
++    exact h.of_done rfl
++  | tls key put =>
++    obtain ⟨_, rfl⟩ := exec_tls_next hx
++    exact h.of_done rfl
++  | yield => rw [exec_yield_next hx]; exact h.draw
++  | task op =>
++    rcases exec_task_next hx with rfl | rfl
++    · exact h.draw
++    · exact h
++
++end World
++
++namespace Commonware
++
++open Commonware.Runtime
++
++/-- A predicate that every effect injecting no failure keeps holds where a healthy run of a
++program within no footprint returns, when it holds at the start. -/
++theorem Prog.run_hstable {α : Type} {S : World → Prop} (hS : World.HStable S) :
++    ∀ (p : Prog α) (w : World), p.StepsOk w → S w →
++      match p.run w with
++      | .ok _ w' => S w'
++      | _ => True
++  | .op e k, w, hp, hw => by
++    rw [Prog.run_op]
++    simp only [Prog.StepsOk] at hp
++    obtain ⟨hok, hk⟩ := hp
++    cases hx : w.exec e with
++    | next r w' =>
++      rw [hx] at hk
++      exact Prog.run_hstable hS (k r) w' hk (hS e w r w' hw hok hx)
++    | crash w' => trivial
++    | hang => trivial
++  | .mark m p, w, hp, hw => by
++    rw [Prog.run_mark]
++    exact Prog.run_hstable hS p w hp hw
++  | .ret a, w, _, hw => by simp [Prog.run]; exact hw
++  | .panic, _, _, _ => by simp [Prog.run]
++  | .ub, _, _, _ => by simp [Prog.run]
++  | .abort, _, _, _ => by simp [Prog.run]
++  | .div, _, _, _ => by simp [Prog.run]
++
++/-- A `wp` fact, and a predicate every effect injecting no failure keeps that holds at the
++start: on every healthy run the predicate also holds where the run returns. -/
++theorem wph_and_hstable {α : Type} {m : M α} {Q : Post α} {S : World → Prop} {w : World}
++    (hS : World.HStable S) (hw : S w) (h : wp m Q w) :
++    wph m { ok := fun a w' => Q.ok a w' ∧ S w', panic := Q.panic, crash := Q.crash,
++            div := Q.div } w := by
++  intro hH
++  unfold wp at h ⊢
++  by_cases hex : ∃ n, m.run n w ≠ .div
++  · obtain ⟨n, hn⟩ := hex
++    rw [M.result_eq_run m w n hn] at h ⊢
++    have hs := Prog.run_hstable hS (m.tree n) w (hH.1 n) hw
++    unfold M.run at h hn ⊢
++    cases hr : (m.tree n).run w <;> simp only [hr, Post.holds] at h hs hn ⊢ <;>
++      first | exact ⟨h, hs⟩ | exact h
++  · rw [M.result_eq_div m w fun n => Classical.byContradiction fun hc => hex ⟨n, hc⟩] at h ⊢
++    exact h
++
++end Commonware

@@ -31,25 +31,36 @@ functions is `Interface/PagedReal.lean`.
                              I/O
                size          returns |bytes|
                needs_sync    no: every byte is durable (synced := bytes holds)
-               read_into     a range in the last page: the bytes of that range
+               read_into     a range in the last page, or an empty buffer at any offset: the
+                             bytes of that range
                try_read_sync_into
-                             a range in the last page: true and the bytes of that range.
-                             No I/O
-               read_at       a nonempty range in the last page: Ok, a buffer list that holds
-                             the bytes of that range (Buf.Holds: IoBufs::coalesce, AsRef)
+                             the same ranges: true and the bytes of that range. No I/O
+               read_at       the same ranges: Ok, a buffer list that holds the bytes of that
+                             range (Buf.Holds: IoBufs::coalesce, AsRef)
+               read_up_to    into a new buffer with room for the bytes available, of no
+                             byte or from an offset in or past the last page: Ok with a
+                             buffer that holds the bytes available and their count, or Err
+                             BlobInsufficientLength when a byte is asked and none is left
+                             (UpTo). Less room: a panic
                sync          Ok: synced := bytes, and needs_sync then answers no
                start_sync    Ok: synced kept, a completion handle, and the started sync
-                             covers every byte (Started). Its handle, awaited: stated at the
-                             generated writer only (startAwait_real), not as a clause
+                             covers every byte (Started)
                wait_for_sync Ok: synced kept. After start_sync (Started): synced := bytes
                try_snapshot  Some sealed handle of the bytes, the writer kept. No I/O
                snapshot      Ok: the writer kept and a sealed handle of the bytes. No I/O
                seal          Ok: a sealed handle of the bytes, the writer consumed. Err: the
                              writer dropped
+ the handle    start_sync or seal, then an await of the completion handle it returns:
+               Ok makes every byte durable. An error of either call and a crash keep
+               synced. Never a panic (startSyncAwait_spec, sealAwait_spec)
  sealed        a read handle stands for the bytes it was captured with (SRep)
                size          returns their length
                read_into, try_read_sync_into, read_at
-                             a range in the last page: the bytes of that range. No I/O
+                             a range in the last page, or no byte at any offset: the bytes of
+                             that range. No I/O
+               read_at       a nonempty range past the bytes: Err BlobInsufficientLength
+                             (OffsetOverflow past u64), nothing changed
+               read_up_to    as the writer's, with no I/O
                replay        Ok when its pages fit u64: a replay of the bytes at position 0
  replay        a replay stands for the bytes, a position and what it buffers (RRep)
                seek_to       inside or at the end: Ok, at the offset, nothing buffered,
@@ -92,7 +103,9 @@ functions is `Interface/PagedReal.lean`.
                Recovery::truncate to its result (truncate_healthy): the recovery calls return
                a writer (recover_healthy). A writer that recovery returns has no failed sync
                (Unfailed). From such a writer every call of a script returns Ok with the effect
-               above and keeps it so (call_healthy), seal returns Ok (seal_healthy), and
+               above and keeps it so (call_healthy), seal returns Ok (seal_healthy), start_sync
+               or seal and the await of the handle it returns return Ok
+               (startSyncAwait_healthy, sealAwait_healthy), and
                try_snapshot and snapshot return on every run (trySnapshot_unfailed,
                snapshot_unfailed)
 
@@ -103,8 +116,9 @@ functions is `Interface/PagedReal.lean`.
                than the synced bytes of its first point (View.synced_trace_iff)
  prefix        a script q1 ++ q2 whose prefix q1 returned Ok, a crash anywhere in q2 (the
                world of a failed call among them), then the recovery calls of the next run:
-               X starts with the synced bytes at the end of q1 (prefix_then_open). So every
-               sync that returned Ok is kept through every later call
+               X starts with the synced bytes at the end of q1 (prefix_then_open), counting
+               a start_sync that wait_for_sync then awaited with only reads between
+               (View.finalS). So every sync that returned Ok is kept through every later call
  from a disk   the recovery calls from a handle Storage::open returned (recoverRun), then
                a script on the writer they return (openThenScript): the same, with the
                recovered view as the first point of the script (open_prefix_then_open)
@@ -118,10 +132,12 @@ page". `Writer::recoverable_prefix_len`: "Length of the longest contiguous prefi
 well-formed pages on the blob". `Recovery::truncate`: "Durably retain at most `size` logical bytes".
 
 The crash parts give a lower bound only: a crash state recovers bytes that start with synced,
-with no premise on the checksum function. That they are a prefix of the appended bytes is not
-stated: a torn rewrite can leave a page whose checksum verifies by collision
-(`Paged.write_page_image_old_new_or_collision`), so the upper bound needs a premise on the
-checksum that no clause takes.
+with no premise on the checksum function. No upper bound holds without one: after the recovery
+calls, an append of seven bytes and `start_sync`, a crash that keeps the CRC record of the page
+write and none of the bytes it covers recovers seven zero bytes, which no call appended, when
+the CRC-32C of the appended bytes is that of zeros (`Real.torn_page_coincidence`). An upper bound
+needs the premise that no crash state holds a page whose CRC slot verifies over bytes the write
+did not put there.
 
 Scope, stated on the script (`ScriptOk`): no append completes a page, reads lie in the page that
 holds the end of the bytes, and a `read_at` reads at least one byte. The flush of full pages and
@@ -132,14 +148,12 @@ too. `Writer::snapshot`'s doc says "Later appends
 preserve this view": the appends of the scope keep a sealed handle standing for its bytes
 (`appendSealed_spec`, `appends_keep_sealed`). The other writer calls are not stated to keep it.
 Not covered either: `Writer::new`, the bounded scan, truncate to other sizes,
-try_append_value, append_owned, `read_at` of no byte, the other reads, read_range past
+try_append_value, append_owned, the other reads, read_range past
 `load` on a blob with more pages, read_tail of a blob with pages past those of `load`, the
 other methods of `Sealed` and `Replay` (`seek_to_range`, `copy_to_bytes`), what `Sealed::replay`
 leaves of the handle, a nonempty `chunk` whenever a byte is buffered, a replay on a healthy run,
-the writer's methods on a recovery handle,
-and what awaiting the handle of `seal` makes durable. What awaiting the handle of `start_sync`
-makes durable is stated at the generated writer (`startAwait_real`), not as a clause: an
-instance of `Spec` whose handles panic when awaited meets every clause.
+the writer's methods on a recovery handle, and the await of a completion handle after later
+calls: the clauses of the handle await it right after the call that returned it.
 
 What the reader clauses do not say. Those about `load` take a blob with no page past the pages
 of `load c` (`readPast_spec`), or whose whole pages are exactly those pages (`readTail_spec`,
@@ -251,6 +265,103 @@ def ScriptOk : View → List Call → Prop
   | a, .startSync :: p => ScriptOk a p
   | a, .waitForSync :: p => ScriptOk a p
 
+/-! ## Syncs that `start_sync` started and `wait_for_sync` awaited -/
+
+/-- The view after a call that returns Ok, beside whether a sync that `start_sync` started
+covers every byte of the view: `start_sync` starts one, the calls that only read keep it, and
+`wait_for_sync` after it makes every byte synced (`Writer::wait_for_sync`: "Wait for any
+started sync to complete"). An append ends it, as the sync does not cover the bytes it adds,
+and so does `sync`, which syncs every byte itself.
+
+```text
+ call          view                                      a started sync covers every byte
+ start_sync    as before                                 yes
+ wait_for_sync synced := bytes when a started sync       no
+               covers every byte, else as before
+ append        bytes := bytes ++ data                    no
+ sync          synced := bytes                           no
+ the others    as before                                 as before
+```
+-/
+def View.stepS : View × Bool → Call → View × Bool
+  | (a, _), .append data => (a.step (.append data), false)
+  | (a, f), .size => (a, f)
+  | (a, f), .needsSync => (a, f)
+  | (a, f), .read _ _ => (a, f)
+  | (a, f), .tryRead _ _ => (a, f)
+  | (a, f), .readAt _ _ => (a, f)
+  | (a, _), .sync => (a.step .sync, false)
+  | (a, _), .startSync => (a, true)
+  | (a, f), .waitForSync => (cond f { a with synced := a.bytes } a, false)
+
+/-- `View.stepS` along a script. -/
+def View.finalF : View × Bool → List Call → View × Bool
+  | x, [] => x
+  | x, c :: p => View.finalF (View.stepS x c) p
+
+/-- The view at the end of a script whose calls all return Ok, counting each sync that
+`start_sync` started and `wait_for_sync` awaited: `View.final` with more synced bytes. -/
+def View.finalS (a : View) (p : List Call) : View := (View.finalF (a, false) p).1
+
+/-- Two views of the same blob, page size and bytes. -/
+def View.SameData (a b : View) : Prop := a.name = b.name ∧ a.ps = b.ps ∧ a.bytes = b.bytes
+
+theorem View.SameData.symm {a b : View} (h : a.SameData b) : b.SameData a :=
+  ⟨h.1.symm, h.2.1.symm, h.2.2.symm⟩
+
+theorem View.SameData.step {a b : View} (h : a.SameData b) (c : Call) :
+    (a.step c).SameData (b.step c) := by
+  obtain ⟨h1, h2, h3⟩ := h
+  cases c <;> simp only [View.SameData, View.step] <;> exact ⟨h1, h2, by rw [h3]⟩
+
+theorem View.SameData.final {a b : View} (h : a.SameData b) (p : List Call) :
+    (a.final p).SameData (b.final p) := by
+  induction p generalizing a b with
+  | nil => exact h
+  | cons c p ih => exact ih (h.step c)
+
+theorem View.stepS_same (x : View × Bool) (c : Call) :
+    (View.stepS x c).1.SameData (x.1.step c) := by
+  obtain ⟨a, f⟩ := x
+  cases c <;> cases f <;> exact ⟨rfl, rfl, rfl⟩
+
+/-- `View.finalS` differs from `View.final` in the synced bytes only. -/
+theorem View.finalF_same (x : View × Bool) (p : List Call) :
+    (View.finalF x p).1.SameData (x.1.final p) := by
+  induction p generalizing x with
+  | nil => exact ⟨rfl, rfl, rfl⟩
+  | cons c p ih =>
+    obtain ⟨h1, h2, h3⟩ := ih (View.stepS x c)
+    obtain ⟨g1, g2, g3⟩ := (View.stepS_same x c).final p
+    exact ⟨h1.trans g1, h2.trans g2, h3.trans g3⟩
+
+/-- The scope of a script reads only the bytes and the page size of the view. -/
+theorem ScriptOk.congr {a b : View} (h : a.SameData b) {p : List Call} (hp : ScriptOk a p) :
+    ScriptOk b p := by
+  induction p generalizing a b with
+  | nil => trivial
+  | cons c p ih =>
+    have h2 : a.ps = b.ps := h.2.1
+    have h3 : a.bytes = b.bytes := h.2.2
+    cases c with
+    | append data =>
+      obtain ⟨hf, hp'⟩ := hp
+      exact ⟨by rw [← h2, ← h3]; exact hf, ih (h.step (.append data)) hp'⟩
+    | read buf off =>
+      obtain ⟨hlo, hhi, hp'⟩ := hp
+      exact ⟨by rw [← h2, ← h3]; exact hlo, by rw [← h3]; exact hhi, ih h hp'⟩
+    | tryRead buf off =>
+      obtain ⟨hlo, hhi, hp'⟩ := hp
+      exact ⟨by rw [← h2, ← h3]; exact hlo, by rw [← h3]; exact hhi, ih h hp'⟩
+    | readAt off len =>
+      obtain ⟨hl, hlo, hhi, hp'⟩ := hp
+      exact ⟨hl, by rw [← h2, ← h3]; exact hlo, by rw [← h3]; exact hhi, ih h hp'⟩
+    | sync => exact ih (h.step .sync) hp
+    | size => exact ih h hp
+    | needsSync => exact ih h hp
+    | startSync => exact ih h hp
+    | waitForSync => exact ih h hp
+
 /-! ## The sealed read handle -/
 
 /-- What a caller of a sealed read handle sees: no field of the Rust value. -/
@@ -350,6 +461,9 @@ structure Ops where
   /-- `Writer::read_at`. -/
   readAt : Writer Blob Append → U64 → Usize →
     M (Future (RRes commonware_runtime.iobuf.bufs.IoBufs))
+  /-- `Writer::read_up_to`, with a buffer argument of the type it converts to. -/
+  readUpTo : Writer Blob Append → U64 → Usize → commonware_runtime.iobuf.buf.IoBufMut →
+    M (Future (RRes (commonware_runtime.iobuf.buf.IoBufMut × Usize)))
   /-- `Writer::sync`. -/
   sync : Writer Blob Append → M (Future (RRes (Writer Blob Append)))
   /-- `Writer::start_sync`. -/
@@ -377,6 +491,9 @@ structure Ops where
   /-- `Sealed::read_at`. -/
   sealedReadAt : sealed.Sealed Blob → U64 → Usize →
     M (Future (RRes commonware_runtime.iobuf.bufs.IoBufs))
+  /-- `Sealed::read_up_to`, with a buffer argument of the type it converts to. -/
+  sealedReadUpTo : sealed.Sealed Blob → U64 → Usize → commonware_runtime.iobuf.buf.IoBufMut →
+    M (Future (RRes (commonware_runtime.iobuf.buf.IoBufMut × Usize)))
   /-- `Sealed::replay`. -/
   sealedReplay : sealed.Sealed Blob → core.num.nonzero.NonZero Usize →
     commonware_runtime.ReadOptions → M (RRes (read.Replay Blob))
@@ -455,6 +572,41 @@ def Spec.startAwait (ops : Ops) (s : Writer Blob Append) : M (RRes Unit) :=
     match r with
     | .Ok x => commonware_runtime.utils.handle.Handle.await x.2
     | .Err e => pure (.Err e)
+
+/-- A client that seals the writer and awaits the completion handle it returns: `Writer::seal`,
+then on Ok the await of the handle. The sealed handle stays with the caller. -/
+def Spec.sealAwait (ops : Ops) (s : Writer Blob Append) : M (RRes Unit) :=
+  call (ops.«seal» s) >>= fun r =>
+    match r with
+    | .Ok x => commonware_runtime.utils.handle.Handle.await x.2
+    | .Err e => pure (.Err e)
+
+/-- A client that reads up to `len` bytes at `off` of a writer into a new buffer:
+`IoBufMut::with_capacity n`, then `Writer::read_up_to` with it. -/
+def Spec.readUpToNew (ops : Ops) (s : Writer Blob Append) (off : U64) (len n : Usize) :
+    M (RRes (commonware_runtime.iobuf.buf.IoBufMut × Usize)) :=
+  commonware_runtime.iobuf.buf.IoBufMut.with_capacity n >>= fun b =>
+    call (ops.readUpTo s off len b)
+
+/-- A client that reads up to `len` bytes at `off` of a sealed handle into a new buffer:
+`IoBufMut::with_capacity n`, then `Sealed::read_up_to` with it. -/
+def Spec.sealedReadUpToNew (ops : Ops) (x : sealed.Sealed Blob) (off : U64) (len n : Usize) :
+    M (RRes (commonware_runtime.iobuf.buf.IoBufMut × Usize)) :=
+  commonware_runtime.iobuf.buf.IoBufMut.with_capacity n >>= fun b =>
+    call (ops.sealedReadUpTo x off len b)
+
+/-- What a read of up to `len` bytes at `off` of the bytes `A` returns: "Reads up to `len`
+bytes starting at `offset`, but only as many as are available. ... A zero-length read returns
+`Ok((bufs, 0))` at any offset. Otherwise returns an error if no bytes are available at the
+given offset." No byte asked, or a byte available: Ok with a buffer that holds the bytes of `A`
+from `off` on, as many as are available (`min (|A| - off) len`), and their count. A byte asked
+and none available: Err `BlobInsufficientLength`. -/
+def UpTo (A : Bytes) (off : U64) (len : Usize)
+    (r : RRes (commonware_runtime.iobuf.buf.IoBufMut × Usize)) (w : World) : Prop :=
+  ((len.val.toNat = 0 ∨ off.toNat < A.size) → ∃ b k, r = .Ok (b, k) ∧
+    k.val.toNat = min (A.size - off.toNat) len.val.toNat ∧
+    Buf.HoldsMut b (A.extract off.toNat (off.toNat + k.val.toNat)) w) ∧
+  (0 < len.val.toNat → A.size ≤ off.toNat → r = .Err .BlobInsufficientLength)
 
 /-- Every crash state of `w` shows at most `B` bytes under `nm`: a bound on the length of the
 blob, which `Storage::open` of a new run returns. -/
@@ -553,37 +705,60 @@ structure Spec (ops : Ops) where
   the writer stands for the view with all its bytes synced. -/
   needsSync_spec : ∀ a s w, Rep a s w → ∃ b, ops.needsSync s = pure b ∧
     (b = false → Rep { a with synced := a.bytes } s w)
-  /-- `Writer::read_into` of a range in the page that holds the end of the bytes: "Reads bytes
-  starting at `offset` into `buf`." The crash part holds in every visited world whose disk is
-  well formed. -/
-  read_spec : ∀ a s w buf off, Rep a s w → a.bytes.size / a.ps * a.ps ≤ off.toNat →
-    off.toNat + buf.size ≤ a.bytes.size →
+  /-- `Writer::read_into` of a range in the page that holds the end of the bytes, or of an empty
+  buffer at any offset: "Reads bytes starting at `offset` into `buf`. An empty `buf` succeeds at
+  any offset." The crash part holds in every visited world whose disk is well formed. -/
+  read_spec : ∀ a s w buf off, Rep a s w →
+    (buf.size = 0 ∨ a.bytes.size / a.ps * a.ps ≤ off.toNat ∧
+      off.toNat + buf.size ≤ a.bytes.size) →
     wpv (fun v => v.disk.WellFormed → CrashSafe (Keeps load a.name a.ps a.synced) v)
       (call (ops.readInto s buf off))
       { ok := fun r w' => r = (.Ok (), a.bytes.extract off.toNat (off.toNat + buf.size)) ∧
           Rep a s w' } w
-  /-- `Writer::try_read_sync_into` of a range in the page that holds the end of the bytes: "Read
-  into `buf` if it can be done synchronously without I/O. Returns `true` only if all
-  `buf.len()` bytes were satisfied from the page cache and/or the in-memory tail." There it
-  returns true with the bytes of the range and performs no I/O: the disk and the requests in
-  flight are as before. The crash part holds in every visited world whose disk is well formed. -/
-  tryRead_spec : ∀ a s w buf off, Rep a s w → a.bytes.size / a.ps * a.ps ≤ off.toNat →
-    off.toNat + buf.size ≤ a.bytes.size →
+  /-- `Writer::try_read_sync_into` of a range in the page that holds the end of the bytes, or of
+  an empty buffer at any offset: "Read into `buf` if it can be done synchronously without I/O.
+  Returns `true` only if all `buf.len()` bytes were satisfied from the page cache and/or the
+  in-memory tail." There it returns true with the bytes of the range and performs no I/O: the
+  disk and the requests in flight are as before. The crash part holds in every visited world
+  whose disk is well formed. -/
+  tryRead_spec : ∀ a s w buf off, Rep a s w →
+    (buf.size = 0 ∨ a.bytes.size / a.ps * a.ps ≤ off.toNat ∧
+      off.toNat + buf.size ≤ a.bytes.size) →
     wpv (fun v => v.disk.WellFormed → CrashSafe (Keeps load a.name a.ps a.synced) v)
       (ops.tryRead s buf off)
       { ok := fun r w' => r = (true, a.bytes.extract off.toNat (off.toNat + buf.size)) ∧
           Rep a s w' ∧ w'.disk = w.disk ∧ w'.pending = w.pending } w
-  /-- `Writer::read_at` of at least one byte in the page that holds the end of the bytes: "Read
-  exactly `len` immutable bytes starting at `offset`." Ok with a buffer list that holds the bytes
-  of the range: `IoBufs::coalesce` of it, then `AsRef<[u8]>`, returns them (`Buf.Holds`). The
-  crash part holds in every visited world whose disk is well formed. -/
-  readAt_spec : ∀ a s w off len, Rep a s w → 0 < len.val.toNat →
-    a.bytes.size / a.ps * a.ps ≤ off.toNat → off.toNat + len.val.toNat ≤ a.bytes.size →
+  /-- `Writer::read_at` of a range in the page that holds the end of the bytes, or of no byte at
+  any offset: "Read exactly `len` immutable bytes starting at `offset`. A zero-length read
+  succeeds at any offset." Ok with a buffer list that holds the bytes of the range:
+  `IoBufs::coalesce` of it, then `AsRef<[u8]>`, returns them (`Buf.Holds`), none for no byte.
+  The crash part holds in every visited world whose disk is well formed. -/
+  readAt_spec : ∀ a s w off len, Rep a s w →
+    (len.val.toNat = 0 ∨ a.bytes.size / a.ps * a.ps ≤ off.toNat ∧
+      off.toNat + len.val.toNat ≤ a.bytes.size) →
     wpv (fun v => v.disk.WellFormed → CrashSafe (Keeps load a.name a.ps a.synced) v)
       (call (ops.readAt s off len))
       { ok := fun r w' => (∃ bs, r = .Ok bs ∧
           Buf.Holds bs (a.bytes.extract off.toNat (off.toNat + len.val.toNat)) w') ∧
           Rep a s w' } w
+  /-- `Writer::read_up_to` into a new buffer with room for the bytes available, of no byte at
+  any offset, or from an offset in or past the page that holds the end of the bytes: "Reads up
+  to `len` bytes starting at `offset`, but only as many as are available." It returns what
+  `UpTo` says, the writer still stands for its view, and the crash part holds in every visited
+  world whose disk is well formed. The buffer is `IoBufMut::with_capacity n`, which panics past
+  `isize::MAX` (`n < 2 ^ 63`). -/
+  readUpTo_spec : ∀ a s w off len n, Rep a s w →
+    (len.val.toNat = 0 ∨ a.bytes.size / a.ps * a.ps ≤ off.toNat) →
+    min (a.bytes.size - off.toNat) len.val.toNat ≤ n.val.toNat → n.val.toNat < 2 ^ 63 →
+    wpv (fun v => v.disk.WellFormed → CrashSafe (Keeps load a.name a.ps a.synced) v)
+      (Spec.readUpToNew ops s off len n)
+      { ok := fun r w' => UpTo a.bytes off len r w' ∧ Rep a s w' } w
+  /-- `Writer::read_up_to` into a new buffer with less room than the bytes available, at any
+  offset: "Panics if `bufs` has less capacity than the number of bytes read, the smaller of
+  `len` and the bytes available at `offset`." A panic, nothing else. -/
+  readUpToSmall_spec : ∀ a s w off len n, Rep a s w →
+    n.val.toNat < min (a.bytes.size - off.toNat) len.val.toNat →
+    wp (Spec.readUpToNew ops s off len n) { ok := fun _ _ => False, panic := True } w
   /-- `Writer::sync`: "Flushes buffered data and makes all pending mutations durable." Then
   `needs_sync` ("Whether [Self::sync] would write buffered bytes, sync the blob, or observe a
   started sync") answers no. -/
@@ -599,6 +774,16 @@ structure Spec (ops : Ops) where
       (resultPost (fun x w' => Started a x.1 w') (Keeps load a.name a.ps a.synced)) w
   /-- A writer whose started sync covers its bytes stands for its view. -/
   started_rep : ∀ a s w, Started a s w → Rep a s w
+  /-- A writer whose started sync covers its bytes still does in a later world where it stands
+  for the same view: the calls that only read return the writer value they were given, and what
+  it started is a fact of that value. -/
+  started_keep : ∀ a s w w', Started a s w → Rep a s w' → Started a s w'
+  /-- `Writer::start_sync`, then the await of the handle it returns: "Awaiting the returned
+  [Handle] waits for the same durability guarantee as [Self::sync] for the state flushed by this
+  call." Ok of the await: every byte is durable. An error of either call and a crash keep the
+  synced bytes. The least error: the started sync fails, and the await returns its error. Never a
+  panic, never divergence. -/
+  startSyncAwait_spec : ∀ a s w, Rep a s w → wp (Spec.startAwait ops s) (awaitPost load a) w
   /-- `Writer::wait_for_sync` after `start_sync`: "Wait for any started sync to complete without
   starting a new sync." Ok: the started sync completed, and it covered every byte
   (`Writer::start_sync`: "Awaiting the returned [Handle] waits for the same durability guarantee
@@ -650,43 +835,78 @@ structure Spec (ops : Ops) where
   Reads through the Sealed handle observe flushed bytes immediately." Ok: a handle that stands for
   the bytes. Err (the writer was dropped), a crash, and every visited world whose disk is well
   formed: every crash state recovers bytes that start with the synced bytes. Never a panic, never
-  divergence. "Durability isn't guaranteed until the sync handle completes": what the completion
-  handle makes durable is not stated. -/
+  divergence. "Durability isn't guaranteed until the sync handle completes": the await of the
+  completion handle is `sealAwait_spec`. -/
   seal_spec : ∀ a s w, Rep a s w →
     wpv (fun v => v.disk.WellFormed → CrashSafe (Keeps load a.name a.ps a.synced) v)
       (call (ops.«seal» s))
       (resultPost (fun r w' => SRep ⟨a.ps, a.bytes⟩ r.1 w') (Keeps load a.name a.ps a.synced)) w
+  /-- `Writer::seal`, then the await of the handle it returns: "Durability isn't guaranteed until
+  the sync handle completes." Ok of the await: every byte is durable. An error of either call and
+  a crash keep the synced bytes. The least error: the started sync fails, and the await returns
+  its error. Never a panic, never divergence. -/
+  sealAwait_spec : ∀ a s w, Rep a s w → wp (Spec.sealAwait ops s) (awaitPost load a) w
   /-- `Sealed::size`: "Returns the size of the blob", the number of bytes of the handle. -/
   sealedSize_spec : ∀ v x w, SRep v x w →
     ∃ n, ops.sealedSize x = pure n ∧ n.toNat = v.bytes.size
-  /-- `Sealed::read_into` of a range in the page that holds the end of the bytes: "Reads bytes
-  starting at `offset` into `buf`." No I/O: whatever held of every crash state before the call
-  holds at every world it visits whose disk is well formed. -/
+  /-- `Sealed::read_into` of a range in the page that holds the end of the bytes, or of an empty
+  buffer at any offset: "Reads bytes starting at `offset` into `buf`. An empty `buf` succeeds at
+  any offset." No I/O: whatever held of every crash state before the call holds at every world
+  it visits whose disk is well formed. -/
   sealedRead_spec : ∀ v x w buf off (I : Disk → Prop), SRep v x w →
-    v.bytes.size / v.ps * v.ps ≤ off.toNat → off.toNat + buf.size ≤ v.bytes.size →
+    (buf.size = 0 ∨ v.bytes.size / v.ps * v.ps ≤ off.toNat ∧
+      off.toNat + buf.size ≤ v.bytes.size) →
     CrashSafe I w →
     wpv (fun u => u.disk.WellFormed → CrashSafe I u) (call (ops.sealedReadInto x buf off))
       { ok := fun r w' => r = (.Ok (), v.bytes.extract off.toNat (off.toNat + buf.size)) ∧
           SRep v x w' ∧ w'.disk = w.disk ∧ w'.pending = w.pending } w
-  /-- `Sealed::try_read_sync_into` of a range in the page that holds the end of the bytes: "Read
-  into `buf` if it can be done synchronously without I/O." There it returns true with the bytes
-  of the range. No I/O, as `sealedRead_spec`. -/
+  /-- `Sealed::try_read_sync_into` of a range in the page that holds the end of the bytes, or of
+  an empty buffer at any offset: "Read into `buf` if it can be done synchronously without I/O."
+  There it returns true with the bytes of the range. No I/O, as `sealedRead_spec`. -/
   sealedTryRead_spec : ∀ v x w buf off (I : Disk → Prop), SRep v x w →
-    v.bytes.size / v.ps * v.ps ≤ off.toNat → off.toNat + buf.size ≤ v.bytes.size →
+    (buf.size = 0 ∨ v.bytes.size / v.ps * v.ps ≤ off.toNat ∧
+      off.toNat + buf.size ≤ v.bytes.size) →
     CrashSafe I w →
     wpv (fun u => u.disk.WellFormed → CrashSafe I u) (ops.sealedTryRead x buf off)
       { ok := fun r w' => r = (true, v.bytes.extract off.toNat (off.toNat + buf.size)) ∧
           SRep v x w' ∧ w'.disk = w.disk ∧ w'.pending = w.pending } w
-  /-- `Sealed::read_at` of at least one byte in the page that holds the end of the bytes: "Read
-  exactly `len` immutable bytes starting at `offset`." Ok with a buffer list that holds the bytes
-  of the range (`Buf.Holds`). No I/O, as `sealedRead_spec`. -/
-  sealedReadAt_spec : ∀ v x w off len (I : Disk → Prop), SRep v x w → 0 < len.val.toNat →
-    v.bytes.size / v.ps * v.ps ≤ off.toNat → off.toNat + len.val.toNat ≤ v.bytes.size →
+  /-- `Sealed::read_at` of a range in the page that holds the end of the bytes, or of no byte at
+  any offset: "Read exactly `len` immutable bytes starting at `offset`. A zero-length read
+  succeeds at any offset." Ok with a buffer list that holds the bytes of the range
+  (`Buf.Holds`), none for no byte. No I/O, as `sealedRead_spec`. -/
+  sealedReadAt_spec : ∀ v x w off len (I : Disk → Prop), SRep v x w →
+    (len.val.toNat = 0 ∨ v.bytes.size / v.ps * v.ps ≤ off.toNat ∧
+      off.toNat + len.val.toNat ≤ v.bytes.size) →
     CrashSafe I w →
     wpv (fun u => u.disk.WellFormed → CrashSafe I u) (call (ops.sealedReadAt x off len))
       { ok := fun r w' => (∃ bs, r = .Ok bs ∧
           Buf.Holds bs (v.bytes.extract off.toNat (off.toNat + len.val.toNat)) w') ∧
           SRep v x w' ∧ w'.disk = w.disk ∧ w'.pending = w.pending } w
+  /-- `Sealed::read_at` of a range that is not empty and ends past the bytes: `View::checked_end`
+  fails it before any buffer or read, with `BlobInsufficientLength`, or `OffsetOverflow` when the
+  end overflows `u64`. The world is as before. Never a panic, a crash or divergence. The
+  handle `try_snapshot` returns after the example's recovery (`Witnessed`) holds no byte, so every
+  nonempty range of it meets the premises. -/
+  sealedReadAtPast_spec : ∀ v x w off len, SRep v x w → 0 < len.val.toNat →
+    v.bytes.size < off.toNat + len.val.toNat →
+    wp (call (ops.sealedReadAt x off len))
+      { ok := fun r w' => w' = w ∧ r = .Err (if off.toNat + len.val.toNat < 2 ^ 64 then
+          .BlobInsufficientLength else .OffsetOverflow) } w
+  /-- `Sealed::read_up_to` into a new buffer with room for the bytes available, of no byte at
+  any offset, or from an offset in or past the page that holds the end of the bytes: what
+  `UpTo` says, as `readUpTo_spec`. No I/O, as `sealedRead_spec`. -/
+  sealedReadUpTo_spec : ∀ v x w off len n (I : Disk → Prop), SRep v x w →
+    (len.val.toNat = 0 ∨ v.bytes.size / v.ps * v.ps ≤ off.toNat) →
+    min (v.bytes.size - off.toNat) len.val.toNat ≤ n.val.toNat → n.val.toNat < 2 ^ 63 →
+    CrashSafe I w →
+    wpv (fun u => u.disk.WellFormed → CrashSafe I u) (Spec.sealedReadUpToNew ops x off len n)
+      { ok := fun r w' => UpTo v.bytes off len r w' ∧ SRep v x w' ∧ w'.disk = w.disk ∧
+          w'.pending = w.pending } w
+  /-- `Sealed::read_up_to` into a new buffer with less room than the bytes available, at any
+  offset: a panic, nothing else, as `readUpToSmall_spec`. -/
+  sealedReadUpToSmall_spec : ∀ v x w off len n, SRep v x w →
+    n.val.toNat < min (v.bytes.size - off.toNat) len.val.toNat →
+    wp (Spec.sealedReadUpToNew ops x off len n) { ok := fun _ _ => False, panic := True } w
   /-- A replay stands for the bytes of its view from its position on: it buffers no byte past
   the end, and an exhausted one buffers all that is left (`Replay::is_exhausted`: "When
   exhausted, the buffer may still contain data that hasn't been consumed"). -/
@@ -827,6 +1047,18 @@ structure Spec (ops : Ops) where
   clone of the blob's `Arc` that the sealed handle takes does not abort. -/
   seal_healthy : ∀ a s w, Unfailed a s w →
     wph (call (ops.«seal» s)) (okWith fun r w' => SRep ⟨a.ps, a.bytes⟩ r.1 w') w
+  /-- `Writer::start_sync`, then the await of the handle it returns, on a healthy run, from a
+  writer with no failed sync: both Ok. "Awaiting the returned [Handle] waits for the same
+  durability guarantee as [Self::sync]", which on such a run holds: no storage request fails.
+  With `startSyncAwait_spec`, every byte is then durable. Never an error, a panic, a crash or
+  divergence. -/
+  startSyncAwait_healthy : ∀ a s w, Unfailed a s w →
+    wph (Spec.startAwait ops s) (okWith fun _ _ => True) w
+  /-- `Writer::seal`, then the await of the handle it returns, on a healthy run, from a writer
+  with no failed sync: both Ok. With `sealAwait_spec`, every byte is then durable. Never an
+  error, a panic, a crash or divergence. -/
+  sealAwait_healthy : ∀ a s w, Unfailed a s w →
+    wph (Spec.sealAwait ops s) (okWith fun _ _ => True) w
   /-- `Writer::try_snapshot` from a writer with no failed sync returns, on every run: never a
   crash, a panic or divergence. What it returns is `trySnapshot_spec`. A crash of it is the abort
   of the clone of the blob's `Arc`, which the handle it returns shares: no other handle shares
@@ -1067,7 +1299,8 @@ theorem script (sp : Spec ops) {a : View} {s : Writer Blob Append} {w : World}
     | read buf off =>
       obtain ⟨hlo, hhi, hp'⟩ := hp
       simp only [runScript]
-      refine wpv_bind_of (wpv_mono (sp.read_spec a s w buf off h hlo hhi) (fun _ _ h => h) id
+      refine wpv_bind_of (wpv_mono (sp.read_spec a s w buf off h (Or.inr ⟨hlo, hhi⟩))
+        (fun _ _ h => h) id
         (fun _ h => h) id fun v hv hwf => ⟨a, View.mem_trace_self a _, hv hwf⟩) ?_ id
         (fun _ h => h.elim) id
       rintro r w' ⟨-, hr⟩
@@ -1075,7 +1308,8 @@ theorem script (sp : Spec ops) {a : View} {s : Writer Blob Append} {w : World}
     | tryRead buf off =>
       obtain ⟨hlo, hhi, hp'⟩ := hp
       simp only [runScript]
-      refine wpv_bind_of (wpv_mono (sp.tryRead_spec a s w buf off h hlo hhi) (fun _ _ h => h) id
+      refine wpv_bind_of (wpv_mono (sp.tryRead_spec a s w buf off h (Or.inr ⟨hlo, hhi⟩))
+        (fun _ _ h => h) id
         (fun _ h => h) id fun v hv hwf => ⟨a, View.mem_trace_self a _, hv hwf⟩) ?_ id
         (fun _ h => h.elim) id
       rintro r w' ⟨-, hr, -, -⟩
@@ -1083,8 +1317,9 @@ theorem script (sp : Spec ops) {a : View} {s : Writer Blob Append} {w : World}
     | readAt off len =>
       obtain ⟨hl0, hlo, hhi, hp'⟩ := hp
       simp only [runScript]
-      refine wpv_bind_of (wpv_mono (sp.readAt_spec a s w off len h hl0 hlo hhi) (fun _ _ h => h)
-        id (fun _ h => h) id fun v hv hwf => ⟨a, View.mem_trace_self a _, hv hwf⟩) ?_ id
+      refine wpv_bind_of (wpv_mono (sp.readAt_spec a s w off len h (Or.inr ⟨hlo, hhi⟩))
+        (fun _ _ h => h) id (fun _ h => h) id
+        fun v hv hwf => ⟨a, View.mem_trace_self a _, hv hwf⟩) ?_ id
         (fun _ h => h.elim) id
       rintro r w' ⟨-, hr⟩
       exact sp.script_cont (c := .readAt off len) (ih hr hp')
@@ -1175,7 +1410,8 @@ theorem sealed_read_after_appends (sp : Spec ops) {a : View} {s : Writer Blob Ap
   rintro r w' ⟨s', rfl, hb⟩
   rw [Post.bind_ok, wp_bind]
   refine wp_mono (sp.sealedRead_spec v x w' buf off (fun _ => True)
-    (sp.both_rep _ _ _ _ _ hb).2 hlo hhi (fun _ _ => trivial)).wp ?_ id (fun _ h => h.elim) id
+    (sp.both_rep _ _ _ _ _ hb).2 (Or.inr ⟨hlo, hhi⟩) (fun _ _ => trivial)).wp ?_ id
+    (fun _ h => h.elim) id
   rintro y w'' ⟨hy, -⟩
   rw [Post.bind_ok, wp_pure]
   exact ⟨⟨s', rfl⟩, hy⟩
@@ -1699,17 +1935,173 @@ theorem crashThenOpen_first (sp : Spec ops) {nm : BlobName} {ps : Nat} {b : View
 /-- The rest `q2` of a script from view `a`, run from the writer its prefix `q1` returned, which
 stands for the view at the end of `q1`: `script_then_open` there, with every crash state keeping
 the synced bytes of that view. -/
-theorem script_after_prefix (sp : Spec ops) {a : View} {q1 q2 : List Call}
-    {s1 : Writer Blob Append} {w1 : World} (hrep : sp.Rep (a.final q1) s1 w1)
-    (hq2 : ScriptOk (a.final q1) q2) :
-    wpv (sp.CrashThenOpen a.name a.ps [a.final q1]) (runScript ops q2 s1)
-      (sp.scriptPost (a.final q1) q2) w1 := by
-  obtain ⟨hnm, hps⟩ := View.name_of_mem_trace (View.final_mem_trace a q1)
+theorem script_after_prefix (sp : Spec ops) {a b : View} {q2 : List Call}
+    {s1 : Writer Blob Append} {w1 : World} (hnm : b.name = a.name) (hps : b.ps = a.ps)
+    (hrep : sp.Rep b s1 w1) (hq2 : ScriptOk b q2) :
+    wpv (sp.CrashThenOpen a.name a.ps [b]) (runScript ops q2 s1) (sp.scriptPost b q2) w1 := by
   have hs := sp.script_then_open hrep q2 hq2
   refine ⟨hs.1, hs.2.mono fun v hv => ?_⟩
   have h1 := sp.crashThenOpen_first (sp.rep_safe _ _ _ hrep).2.1 hv
   rw [hnm, hps] at h1
   exact h1
+
+/-- The end of a script whose calls returned Ok, counting each sync that `start_sync` started
+and `wait_for_sync` awaited (`View.finalF`): the writer stands for that view. The induction
+keeps `Started` while a started sync covers every byte, `Rep` otherwise. -/
+theorem script_finalF (sp : Spec ops) (p : List Call) : ∀ (a : View) (f : Bool)
+    (s : Writer Blob Append) (w : World), cond f (sp.Started a s w) (sp.Rep a s w) →
+    ScriptOk a p →
+    wp (runScript ops p s)
+      { ok := fun r w' => ∀ s', r = .Ok s' → sp.Rep (View.finalF (a, f) p).1 s' w'
+        panic := True, crash := fun _ => True, div := True } w := by
+  induction p with
+  | nil =>
+    intro a f s w h _
+    simp only [runScript, wp_pure]
+    rintro s' ⟨⟩
+    cases f
+    · exact h
+    · exact sp.started_rep _ _ _ h
+  | cons c p ih =>
+    intro a f s w h hp
+    have hr : sp.Rep a s w := by
+      cases f
+      · exact h
+      · exact sp.started_rep _ _ _ h
+    -- A call that returns the writer it was given, which stands for the same view, keeps the
+    -- invariant.
+    have hkeep : ∀ w', sp.Rep a s w' → cond f (sp.Started a s w') (sp.Rep a s w') :=
+      fun w' h' => by
+        cases f
+        · exact h'
+        · exact sp.started_keep a s w w' h h'
+    cases c with
+    | append data =>
+      obtain ⟨hfit, hp'⟩ := hp
+      simp only [runScript]
+      rw [wp_bind]
+      refine wp_mono (sp.append_spec a s w data hr hfit).1 (fun r w' hr' => ?_)
+        (fun _ => trivial) (fun _ _ => trivial) (fun _ => trivial)
+      obtain ⟨s', v, rfl, -, hrep⟩ := hr'
+      rw [Post.bind_ok]
+      exact ih _ false _ _ hrep hp'
+    | size =>
+      obtain ⟨v, he, -⟩ := sp.size_spec a s w hr
+      simp only [runScript]
+      rw [he, pure_bind]
+      exact ih a f s w h hp
+    | needsSync =>
+      obtain ⟨v, he, -⟩ := sp.needsSync_spec a s w hr
+      simp only [runScript]
+      rw [he, pure_bind]
+      exact ih a f s w h hp
+    | read buf off =>
+      obtain ⟨hlo, hhi, hp'⟩ := hp
+      simp only [runScript]
+      rw [wp_bind]
+      refine wp_mono (sp.read_spec a s w buf off hr (Or.inr ⟨hlo, hhi⟩)).1 (fun r w' hr' => ?_)
+        (fun _ => trivial) (fun _ _ => trivial) (fun _ => trivial)
+      rw [Post.bind_ok]
+      exact ih a f s w' (hkeep w' hr'.2) hp'
+    | tryRead buf off =>
+      obtain ⟨hlo, hhi, hp'⟩ := hp
+      simp only [runScript]
+      rw [wp_bind]
+      refine wp_mono (sp.tryRead_spec a s w buf off hr (Or.inr ⟨hlo, hhi⟩)).1
+        (fun r w' hr' => ?_) (fun _ => trivial) (fun _ _ => trivial) (fun _ => trivial)
+      rw [Post.bind_ok]
+      exact ih a f s w' (hkeep w' hr'.2.1) hp'
+    | readAt off len =>
+      obtain ⟨-, hlo, hhi, hp'⟩ := hp
+      simp only [runScript]
+      rw [wp_bind]
+      refine wp_mono (sp.readAt_spec a s w off len hr (Or.inr ⟨hlo, hhi⟩)).1
+        (fun r w' hr' => ?_) (fun _ => trivial) (fun _ _ => trivial) (fun _ => trivial)
+      rw [Post.bind_ok]
+      exact ih a f s w' (hkeep w' hr'.2) hp'
+    | sync =>
+      simp only [runScript]
+      rw [wp_bind]
+      refine wp_mono (sp.sync_spec a s w hr).1 (fun r w' hr' => ?_) (fun _ => trivial)
+        (fun _ _ => trivial) (fun _ => trivial)
+      rw [Post.bind_ok]
+      cases r with
+      | Ok s' => exact ih _ false s' w' hr'.1 hp
+      | Err e =>
+        show wp (pure (core.result.Result.Err e)) _ w'
+        rw [wp_pure]
+        rintro _ ⟨⟩
+    | startSync =>
+      simp only [runScript]
+      rw [wp_bind]
+      refine wp_mono (sp.startSync_spec a s w hr).1 (fun r w' hr' => ?_) (fun _ => trivial)
+        (fun _ _ => trivial) (fun _ => trivial)
+      rw [Post.bind_ok]
+      cases r with
+      | Ok x => exact ih a true x.1 w' hr' hp
+      | Err e =>
+        show wp (pure (core.result.Result.Err e)) _ w'
+        rw [wp_pure]
+        rintro _ ⟨⟩
+    | waitForSync =>
+      simp only [runScript]
+      rw [wp_bind]
+      cases f with
+      | false =>
+        refine wp_mono (sp.waitForSync_spec a s w h).1 (fun r w' hr' => ?_) (fun _ => trivial)
+          (fun _ _ => trivial) (fun _ => trivial)
+        rw [Post.bind_ok]
+        cases r with
+        | Ok s' => exact ih a false s' w' hr' hp
+        | Err e =>
+        show wp (pure (core.result.Result.Err e)) _ w'
+        rw [wp_pure]
+        rintro _ ⟨⟩
+      | true =>
+        refine wp_mono (sp.waitStarted_spec a s w h).1 (fun r w' hr' => ?_) (fun _ => trivial)
+          (fun _ _ => trivial) (fun _ => trivial)
+        rw [Post.bind_ok]
+        cases r with
+        | Ok s' =>
+          exact ih _ false s' w' hr'
+            (ScriptOk.congr (a := a) (b := { a with synced := a.bytes }) ⟨rfl, rfl, rfl⟩ hp)
+        | Err e =>
+        show wp (pure (core.result.Result.Err e)) _ w'
+        rw [wp_pure]
+        rintro _ ⟨⟩
+
+/-- `View.finalS` keeps the blob name and page size of the first view of the script. -/
+theorem View.finalS_name_ps (a : View) (p : List Call) :
+    (a.finalS p).name = a.name ∧ (a.finalS p).ps = a.ps := by
+  obtain ⟨h1, h2, -⟩ := View.finalF_same (a, false) p
+  obtain ⟨g1, g2⟩ := View.name_of_mem_trace (View.final_mem_trace a p)
+  exact ⟨h1.trans g1, h2.trans g2⟩
+
+/-- The recovery calls, then a script whose calls returned Ok, counting each sync that
+`start_sync` started and `wait_for_sync` awaited: the writer stands for `View.finalS` of the
+recovered view. -/
+theorem open_script_finalS (sp : Spec ops) {nm : BlobName} {c : Bytes} {b : Blob}
+    {size : U64} {w : World} {cap : Usize} {cr : cache.CacheRef}
+    {p : core.num.nonzero.NonZero U16} (buf : core.num.nonzero.NonZero Usize)
+    (o : commonware_runtime.ReadOptions) (hf : Fresh nm c b size w) (hc : sp.CacheOk cr w)
+    (hp : ops.pageSize cr = pure p) (hcap : cap.val.toNat + p.val.toNat ≤ 2 ^ 64)
+    (hroom : c.size + (p.val.toNat + 12) + dataOffset ≤ fileMax) (q : List Call)
+    (hq : ScriptOk (sp.recovered nm p.val.toNat c) q) :
+    wp (openThenScript ops b size cap cr buf o q)
+      { ok := fun r w' => ∀ s', r = .Ok s' →
+          sp.Rep ((sp.recovered nm p.val.toNat c).finalS q) s' w'
+        panic := True, crash := fun _ => True, div := True } w := by
+  unfold openThenScript
+  rw [wp_bind]
+  refine wp_mono (sp.recoverRun_spec buf o hf hc hp hcap hroom).1 (fun r w1 hr => ?_)
+    (fun _ => trivial) (fun _ _ => trivial) (fun _ => trivial)
+  rw [Post.bind_ok]
+  cases r with
+  | Ok s => exact sp.script_finalF q _ false s w1 (sp.unfailed_rep _ _ _ hr) hq
+  | Err e =>
+    show wp (pure (core.result.Result.Err e)) _ w1
+    rw [wp_pure]
+    rintro _ ⟨⟩
 
 /--
 The end-to-end statement at every prefix of a script: run a script `q1 ++ q2` of writer calls
@@ -1719,7 +2111,8 @@ calls in the next run, gives back bytes that start with the bytes synced at the 
 Premises: `Rep a s w`, the scope of the script `q1 ++ q2` (`ScriptOk`), and the run of `q1` from
 `s` in `w` returned Ok with the writer `s1` in world `w1` (`runScript_append`: the run of
 `q1 ++ q2` goes on with `q2` from there).
-- The writer `s1` stands for `b := a.final q1`, the view at the end of `q1`.
+- The writer `s1` stands for `b := a.finalS q1`, the view at the end of `q1` that counts each
+  sync that `start_sync` started and `wait_for_sync` then awaited (`View.stepS`).
 - Ok of `q2`: the writer stands for the view at the end of the script.
 - Err of `q2` (a call failed and dropped the writer), panic, divergence: as in `script`. The
   world of an Err is one the run passes through.
@@ -1732,15 +2125,17 @@ theorem prefix_then_open (sp : Spec ops) {a : View} {s : Writer Blob Append} {w 
     (h : sp.Rep a s w) (q1 q2 : List Call) (hq : ScriptOk a (q1 ++ q2))
     {s1 : Writer Blob Append} {w1 : World}
     (hr : (runScript ops q1 s).result w = .ok (.Ok s1) w1) :
-    sp.Rep (a.final q1) s1 w1 ∧
-      wpv (sp.CrashThenOpen a.name a.ps [a.final q1]) (runScript ops q2 s1)
-        (sp.scriptPost (a.final q1) q2) w1 := by
+    sp.Rep (a.finalS q1) s1 w1 ∧
+      wpv (sp.CrashThenOpen a.name a.ps [a.finalS q1]) (runScript ops q2 s1)
+        (sp.scriptPost (a.finalS q1) q2) w1 := by
   obtain ⟨hq1, hq2⟩ := ScriptOk.append hq
-  have hw := (sp.script h q1 hq1).1
+  have hw := sp.script_finalF q1 a false s w h hq1
   unfold wp at hw
   rw [hr] at hw
-  have hrep : sp.Rep (a.final q1) s1 w1 := hw
-  exact ⟨hrep, sp.script_after_prefix hrep hq2⟩
+  have hrep : sp.Rep (a.finalS q1) s1 w1 := hw s1 rfl
+  obtain ⟨hnm, hps⟩ := View.finalS_name_ps a q1
+  exact ⟨hrep, sp.script_after_prefix hnm hps hrep
+    (ScriptOk.congr (View.finalF_same (a, false) q1).symm hq2)⟩
 
 /--
 From an openable disk, at every prefix of a script: the recovery calls from a handle that
@@ -1751,7 +2146,7 @@ gives back bytes that start with the bytes synced at the end of `q1`.
 Premises: those of `recoverRun_spec`, the scope of `q1 ++ q2` from the recovered view
 `r := sp.recovered nm ps c`, and the recovery calls and `q1` returned Ok with the writer `s1`
 in world `w1` (`openThenScript_append`: the run of `q1 ++ q2` goes on with `q2` from there).
-- The writer `s1` stands for `b := r.final q1`.
+- The writer `s1` stands for `b := r.finalS q1`.
 - Ok, Err, panic, divergence of `q2`: as in `script`.
 - In every world the run of `q2` from `s1` passes through, `w1` among them: as in
   `prefix_then_open`, every crash state recovers bytes that start with `b.synced`.
@@ -1764,16 +2159,18 @@ theorem open_prefix_then_open (sp : Spec ops) {nm : BlobName} {c : Bytes} {b : B
     (hroom : c.size + (p.val.toNat + 12) + dataOffset ≤ fileMax) (q1 q2 : List Call)
     (hq : ScriptOk (sp.recovered nm p.val.toNat c) (q1 ++ q2)) {s1 : Writer Blob Append}
     {w1 : World} (hr : (openThenScript ops b size cap cr buf o q1).result w = .ok (.Ok s1) w1) :
-    sp.Rep ((sp.recovered nm p.val.toNat c).final q1) s1 w1 ∧
-      wpv (sp.CrashThenOpen nm p.val.toNat [(sp.recovered nm p.val.toNat c).final q1])
-        (runScript ops q2 s1) (sp.scriptPost ((sp.recovered nm p.val.toNat c).final q1) q2)
+    sp.Rep ((sp.recovered nm p.val.toNat c).finalS q1) s1 w1 ∧
+      wpv (sp.CrashThenOpen nm p.val.toNat [(sp.recovered nm p.val.toNat c).finalS q1])
+        (runScript ops q2 s1) (sp.scriptPost ((sp.recovered nm p.val.toNat c).finalS q1) q2)
         w1 := by
   obtain ⟨hq1, hq2⟩ := ScriptOk.append hq
-  have hw := (sp.open_script_then_open buf o hf hc hp hcap hroom q1 hq1).1
+  have hw := sp.open_script_finalS buf o hf hc hp hcap hroom q1 hq1
   unfold wp at hw
   rw [hr] at hw
-  have hrep : sp.Rep ((sp.recovered nm p.val.toNat c).final q1) s1 w1 := hw
-  exact ⟨hrep, sp.script_after_prefix hrep hq2⟩
+  have hrep : sp.Rep ((sp.recovered nm p.val.toNat c).finalS q1) s1 w1 := hw s1 rfl
+  obtain ⟨hnm, hps⟩ := View.finalS_name_ps (sp.recovered nm p.val.toNat c) q1
+  exact ⟨hrep, sp.script_after_prefix hnm hps hrep
+    (ScriptOk.congr (View.finalF_same (sp.recovered nm p.val.toNat c, false) q1).symm hq2)⟩
 
 /-- A script `q1 ++ q2` is the script `q1`, then `q2` on the writer it returns. -/
 theorem runScript_append (q1 q2 : List Call) (s : Writer Blob Append) :

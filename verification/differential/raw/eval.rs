@@ -93,6 +93,10 @@ pub fn eval(name: &str, args: &[&str]) -> Option<String> {
             let (v, x) = (unhex(h)?, byte(x)?);
             run(move || programs::alias_read_write(&v, x))
         }
+        ("slice_read_write", [h, x]) => {
+            let (v, x) = (unhex(h)?, byte(x)?);
+            run(move || programs::slice_read_write(&v, x))
+        }
         ("ub_use_after_free", [h]) => {
             let v = unhex(h)?;
             run(move || programs::ub_use_after_free(&v))

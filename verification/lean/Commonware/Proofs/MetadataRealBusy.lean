@@ -300,10 +300,11 @@ theorem StartedCopy.named {d : Disk} {part : String} {i : Nat} {wr : Wrap} {b : 
     {f : File} (h : StartedCopy d part i wr b f) : Named d part i wr.blob.id f :=
   ⟨h.file, h.name, h.link, h.tentative, h.alone⟩
 
-/-- A copy in place with a log of SYNC writes, held, showing the bytes `b`. -/
+/-- A copy in place with a log of SYNC writes, the last of all of `b`, held, showing `b`. -/
 theorem HoldsCopy.of_named {d : Disk} {part : String} {i : Nat} {wr : Wrap} {b : Bytes} {f : File}
     (h : Named d part i wr.blob.id f) (hl : f.lease = .held) (hb : f.visible = b)
-    (hp : AllPinned f.log) : HoldsCopy d part i wr b f :=
-  ⟨h.file, h.name, h.link, h.tentative, hl, h.alone, hb, hp⟩
+    (hp : AllPinned f.log) (hz : f.log = [] ∨ ∃ pre, f.log = pre ++ [.write 0 b true]) :
+    HoldsCopy d part i wr b f :=
+  ⟨h.file, h.name, h.link, h.tentative, hl, h.alone, hb, hp, hz⟩
 
 end Commonware.Proofs.Metadata.Real

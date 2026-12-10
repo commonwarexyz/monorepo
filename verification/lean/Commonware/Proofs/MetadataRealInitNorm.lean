@@ -395,7 +395,12 @@ theorem normalize_invalid_v {V : World → Prop} {w0 : World} {hs : List Buf.Han
       have hne2 : w2.disk.handle? b.id ≠ none := by rw [hf2]; exact fun h => nomatch h
       simp only [Post.bindV_ok, resOf_ok, core.ops.try_trait.Try.branch, pure_bind,
         wpv_withDrop_bind, wpv_withDrop, wpv_bind, sblob_sync]
-      refine wpv_of_wp_v (M.always_bind_pure.mpr (hI.sync b w2 hr2 hown2 hv2)) ?_
+      have hlog2 : ∀ f, w2.disk.handle? b.id = some f → ∀ m ∈ f.log, m = .resize 0 := by
+        intro f hf m hm
+        rw [hf2] at hf
+        cases hf
+        simpa [hlogi] using hm
+      refine wpv_of_wp_v (M.always_bind_pure.mpr (hI.sync b w2 hr2 hown2 hlog2 hv2)) ?_
       rw [wp_syncFut hr2.idle hr2.fresh hne2]
       by_cases htape2 : w2.tape w2.pos = 1
       · rw [if_pos htape2]
@@ -424,11 +429,13 @@ theorem normalize_invalid_v {V : World → Prop} {w0 : World} {hs : List Buf.Han
           simp only [Post.bindV_ok, resOf_ok, pure_bind,
             alloc.collections.btree.map.BTreeMap_Global.new, Wrapper.empty,
             std.collections.hash.map.HashMap_RandomState_Global.new,
-            alloc.collections.btree.set.BTreeSet_Global.new, wpv_bind]
+            alloc.collections.btree.set.BTreeSet_Global.new, wpv_bind, M.unwinding_pure]
 
-          -- The buffer of the empty wrapper: new cells that show no byte.
-          refine wpv_of_wp (wp_mono (Buf.wp_and (Buf.wp_and (Buf.default_mut hb3)
-            (Buf.default_mut_stays _)) (Buf.default_mut_fresh _)) ?_ (fun h => h.1.1.elim)
+          -- The buffer of the empty wrapper: new cells that show no byte. Its unwind edge never
+          -- runs: the default buffer does not panic.
+          refine wpv_of_wp (wp_mono (M.wp_unwinding _ _ _ _ (by exact fun h => h.1.1.elim)
+            (Buf.wp_and (Buf.wp_and (Buf.default_mut hb3)
+            (Buf.default_mut_stays _)) (Buf.default_mut_fresh _))) ?_ (fun h => h.1.1.elim)
             (fun _ h => h.1.1.elim) (fun h => h.1.1.elim))
             (hI.buf (by rw [hc3]; exact h0) (Buf.FootFrom.nil _ _ _) hv3
               (Buf.default_mut_always hb3))

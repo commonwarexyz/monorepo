@@ -101,7 +101,7 @@ theorem wf_world (ps : Nat) : (world ps).disk.WellFormed := by
 theorem holdsCopy_world (ps : Nat) (i : Nat) (hi : i < 2) (wr : Wrap) (hid : wr.blob.id = i) :
     HoldsCopy (world ps).disk part0 i wr #[] (file0 i) := by
   refine ⟨by rw [hid]; match i, hi with | 0, _ => rfl | 1, _ => rfl, rfl, rfl, rfl, rfl, ?_, rfl,
-    fun _ h => absurd h List.not_mem_nil⟩
+    fun _ h => absurd h List.not_mem_nil, .inl rfl⟩
   intro j g hj hg
   rcases four_files hg with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
   · match i, hi with

@@ -35,7 +35,8 @@ use rustc_span::Span;
 const LOCK_DROPS: &str = "Commonware.Std.lockDropsValue";
 
 /// The type arguments of a call whose destructors the model of the callee runs, read from the
-/// model (the table above).
+/// model (the table above). A call may use the variant 'lend or 'mut of the model (emit_body.rs
+/// plain_head), so the destructors of every variant that the models define are bound.
 pub fn dropped<'tcx>(cx: &Cx<'_, 'tcx>, def: DefId, args: GenericArgs<'tcx>) -> Res<Vec<Ty<'tcx>>> {
     let tcx = cx.tcx;
     let path = crate::names::rust_path(&crate::names::path(tcx, def)?);
@@ -63,14 +64,23 @@ pub fn dropped<'tcx>(cx: &Cx<'_, 'tcx>, def: DefId, args: GenericArgs<'tcx>) -> 
         Ok(args.get(param.index as usize).and_then(|a| a.as_type()))
     };
     let mut out = Vec::new();
-    for p in cx.def_destructs.get(&name).into_iter().flatten() {
+    let models = variants(cx, &name);
+    for p in models
+        .iter()
+        .flat_map(|m| cx.def_destructs.get(m))
+        .flatten()
+    {
         if let Some(t) = arg(p)? {
             if !out.contains(&t) {
                 out.push(t);
             }
         }
     }
-    for d in cx.def_open_destructs.get(&name).into_iter().flatten() {
+    for d in models
+        .iter()
+        .flat_map(|m| cx.def_open_destructs.get(m))
+        .flatten()
+    {
         let Some(t) = arg(&d.param)? else { continue };
         let t = match &d.assoc {
             None => t,
@@ -94,6 +104,34 @@ pub fn dropped<'tcx>(cx: &Cx<'_, 'tcx>, def: DefId, args: GenericArgs<'tcx>) -> 
         }
     }
     Ok(out)
+}
+
+/// The hand models that a call of the function with Lean name name may use: the function and its
+/// variants 'lend and 'mut, each where the models define it.
+fn variants(cx: &Cx<'_, '_>, name: &str) -> Vec<String> {
+    ["", "'lend", "'mut"]
+        .iter()
+        .map(|s| crate::names::suffixed(name, s))
+        .filter(|m| cx.provided.contains(m))
+        .collect()
+}
+
+/// True when the hand model takes the destructor of the type parameter lean: a binder
+/// [core.marker.Destruct lean], a class of no Rust trait whose instances take it, or the class of
+/// an IntoIterator bound, which takes the value into its into_iter and carries the destructor of
+/// the iterator it makes (def_pins).
+fn takes_destructor(cx: &Cx<'_, '_>, model: &str, lean: &str) -> bool {
+    cx.def_destructs
+        .get(model)
+        .is_some_and(|ps| ps.iter().any(|p| p == lean))
+        || cx
+            .def_open_destructs
+            .get(model)
+            .is_some_and(|ds| ds.iter().any(|d| d.param == lean && d.assoc.is_none()))
+        || cx
+            .def_pins
+            .get(model)
+            .is_some_and(|ps| ps.iter().any(|p| p == lean))
 }
 
 /// The hand models of functions that own a value of a type parameter and take no destructor of
@@ -313,12 +351,16 @@ pub fn by_value_drops<'tcx>(
             .hand_classes
             .get(&cx.lean_name(tr)?)
             .is_some_and(|fs| fs.iter().any(|(f, _)| *f == field));
-        if is_field || !cx.written.contains_key(&cx.lean_name(def)?) {
+        let written = variants(cx, &cx.lean_name(def)?)
+            .iter()
+            .any(|m| cx.written.contains_key(m));
+        if is_field || !written {
             return Ok(());
         }
     }
     let name = cx.lean_name(def)?;
-    if !cx.provided.contains(&name) || cx.imported_funs.contains(&name) {
+    let models = variants(cx, &name);
+    if models.is_empty() || cx.imported_funs.contains(&name) {
         return Ok(());
     }
     let sig = tcx.fn_sig(def).skip_binder().skip_binder();
@@ -349,27 +391,17 @@ pub fn by_value_drops<'tcx>(
         })
         .collect();
     let generics = tcx.generics_of(def);
-    for index in owned {
+    for &index in &owned {
         if callables.contains(&index) {
             continue;
         }
         let param = generics.param_at(index as usize, tcx);
         let lean = crate::types::param_ident(param.name.as_str(), param.index);
-        let binder = cx
-            .def_destructs
-            .get(&name)
-            .is_some_and(|ps| ps.contains(&lean));
-        let open = cx
-            .def_open_destructs
-            .get(&name)
-            .is_some_and(|ds| ds.iter().any(|d| d.param == lean && d.assoc.is_none()));
-        // The class of an IntoIterator bound takes the value into its into_iter and carries the
-        // destructor of the iterator it makes (def_pins).
-        let pinned = cx.def_pins.get(&name).is_some_and(|ps| ps.contains(&lean));
+        let takes = models.iter().all(|m| takes_destructor(cx, m, &lean));
         let listed = OWNED_UNDROPPED
             .iter()
             .any(|(m, p, _)| *m == name && *p == lean);
-        if binder || open || pinned || listed {
+        if takes || listed {
             continue;
         }
         let Some(t) = args.get(index as usize).and_then(|a| a.as_type()) else {
@@ -379,11 +411,11 @@ pub fn by_value_drops<'tcx>(
             continue;
         }
         let path = tcx.def_path_str(def);
-        return cx.err(span, format!("{path} owns a value of {}, here {t}, whose drop runs code, and its hand model {name} takes no destructor of {lean}: where Rust drops that value (a path that does not move it on, or the unwind of a panic) the model cannot run it. The model needs [core.marker.Destruct {lean}]", param.name));
+        return cx.err(span, format!("{path} owns a value of {}, here {t}, whose drop runs code, and its hand model {} takes no destructor of {lean}: where Rust drops that value (a path that does not move it on, or the unwind of a panic) the model cannot run it. The model needs [core.marker.Destruct {lean}]", param.name, models.join(" and ")));
     }
     // A value of an associated type of a type parameter: a model has no binder that names its
     // destructor, so the value must have a drop that runs no code at this call.
-    for a in assoc {
+    for &a in &assoc {
         let t = ty::EarlyBinder::bind(tcx, a)
             .instantiate(tcx, args)
             .skip_normalization();
@@ -396,7 +428,369 @@ pub fn by_value_drops<'tcx>(
         let path = tcx.def_path_str(def);
         return cx.err(span, format!("{path} owns a value of the associated type {a}, here {t}, whose drop runs code, and its hand model {name} cannot take the destructor of an associated type: where Rust drops that value (a path that does not move it on, or the unwind of a panic) the model cannot run it"));
     }
+    built_drops(cx, tenv, def, args, span, &models, &owned, &callables)
+}
+
+/// The hand models of functions whose result holds values of a type parameter that they make by
+/// code of their caller, and that take no destructor of it, which built_drops accepts: the Lean
+/// name of the function, the parameter as param_ident writes it (P::A for an associated type A
+/// of P), and why no value it made is left to drop when that code panics, or why the model is
+/// wrong there and the trust page counts it. TRUSTED-RULES.md prints it.
+pub const BUILT_UNDROPPED: &[(&str, &str, &str)] = &[
+    (
+        "core.bool.Bool.\u{ab}then\u{bb}",
+        "T",
+        "calls f once, when self is true, and returns its value at once",
+    ),
+    (
+        "core.iter.traits.iterator.Iterator.chain",
+        "U::IntoIter",
+        "calls other.into_iter() once, then Chain::new, which runs no code",
+    ),
+    (
+        "core.iter.traits.iterator.Iterator.collect",
+        "B",
+        "a wrong model: Rust's FromIterator pulls the items as it builds, so when next panics it drops the collection made so far and the iterator, and the model drains the iterator first and drops neither (the trust page, Iterator::collect into a Vec)",
+    ),
+    (
+        "core.mem.take",
+        "T",
+        "calls T::default once, then moves the old value out, which runs no code",
+    ),
+    (
+        "core.option.Option.map",
+        "U",
+        "calls f once, on the value of Some, and returns its value at once",
+    ),
+    (
+        "core.option.Option.unwrap_or_default",
+        "T",
+        "returns the value of Some, or calls T::default once at None and returns its value at once",
+    ),
+    (
+        "core.option.Option.unwrap_or_else",
+        "T",
+        "returns the value of Some, or calls f once at None and returns its value at once",
+    ),
+    (
+        "core.result.Result.map",
+        "U",
+        "calls op once, on the value of Ok, and returns its value at once",
+    ),
+    (
+        "core.result.Result.map_err",
+        "F",
+        "calls op once, on the value of Err, and returns its value at once",
+    ),
+    (
+        "core.result.Result.unwrap_or_else",
+        "T",
+        "returns the value of Ok, or calls op once at Err and returns its value at once",
+    ),
+    (
+        "core.task.poll.Poll.map",
+        "U",
+        "calls f once, on the value of Ready, and returns its value at once",
+    ),
+    (
+        "futures_util.stream.stream.StreamExt.poll_next_unpin",
+        "Self::Item",
+        "polls the stream once and returns its item at once",
+    ),
+    (
+        "std.thread.\u{ab}local\u{bb}.LocalKey.\u{ab}with\u{bb}",
+        "R",
+        "calls f once and returns its value at once (try_with, then expect of an Ok)",
+    ),
+];
+
+/// Refuses a call of a hand model of a function whose result holds values of a type parameter
+/// that the function makes by code of its caller, which can panic while the function holds
+/// values it made and has not returned yet, where the drop of the type runs code and the model
+/// takes no destructor of it. Rust drops those values while the panic unwinds:
+///
+/// ```text
+///  Rust signature                              result holds   code of the caller   binder
+///  fn to_vec(&self) -> Vec<T> where T: Clone   T              T::clone             [Destruct T]
+///  fn from_fn<T, F>(f: F) -> [T; N]            T              F: FnMut             [Destruct T]
+///    where F: FnMut(usize) -> T
+///  fn unwrap(self) -> T                        T, an input    none                 by_value_drops
+///  fn len(&self) -> usize                      nothing        none                 none
+/// ```
+///
+/// Only the signature is read. A bound of a type parameter whose trait or a supertrait has a
+/// method, on the function, its impl or its trait (Fn, FnMut, FnOnce, Clone, Iterator,
+/// Default, Ord, ..), says that the function can run code of its caller. An allocator is none:
+/// the extractor refuses every allocator but the global one, whose models run no code
+/// (Cx::custom_allocator). A type parameter that an input owns, where the model takes its
+/// destructor, is left to the rule of inputs above, and a callable to the rules of callables. A
+/// model that holds no value it made where that code can panic, such as one that makes one
+/// value by the last code of its caller that it runs, is listed in BUILT_UNDROPPED with why.
+#[allow(clippy::too_many_arguments)]
+fn built_drops<'tcx>(
+    cx: &Cx<'_, 'tcx>,
+    tenv: ty::TypingEnv<'tcx>,
+    def: DefId,
+    args: GenericArgs<'tcx>,
+    span: Span,
+    models: &[String],
+    inputs: &std::collections::BTreeSet<u32>,
+    callables: &[u32],
+) -> Res<()> {
+    let tcx = cx.tcx;
+    let name = cx.lean_name(def)?;
+    let sig = tcx.fn_sig(def).skip_binder().skip_binder();
+    let mut built = std::collections::BTreeSet::new();
+    let mut assoc = Vec::new();
+    owned_params(sig.output(), &mut built, &mut assoc, 0);
+    // A type parameter that an input owns and whose destructor the model takes is the rule of
+    // inputs above. One that OWNED_UNDROPPED excuses there is checked here too: its row says
+    // why the input needs no drop, not why a value the function makes needs none.
+    let generics = tcx.generics_of(def);
+    let lean_of = |index: u32| {
+        let param = generics.param_at(index as usize, tcx);
+        crate::types::param_ident(param.name.as_str(), param.index)
+    };
+    let excused = |index: u32| {
+        callables.contains(&index)
+            || (inputs.contains(&index)
+                && models
+                    .iter()
+                    .all(|m| takes_destructor(cx, m, &lean_of(index))))
+    };
+    if built.iter().all(|&i| excused(i)) && assoc.is_empty() {
+        return Ok(());
+    }
+    let (made, made_assoc) = made_by_caller(cx, def);
+    let path = tcx.def_path_str(def);
+    for index in built {
+        if excused(index) {
+            continue;
+        }
+        let Some(code) = made.get(&index) else {
+            continue;
+        };
+        let param = generics.param_at(index as usize, tcx);
+        let lean = lean_of(index);
+        let takes = models.iter().all(|m| takes_destructor(cx, m, &lean));
+        let listed = BUILT_UNDROPPED
+            .iter()
+            .any(|(m, p, _)| *m == name && *p == lean);
+        if takes || listed {
+            continue;
+        }
+        let Some(t) = args.get(index as usize).and_then(|a| a.as_type()) else {
+            continue;
+        };
+        if !crate::drops::runs_code(cx, tenv, t, 0)? {
+            continue;
+        }
+        return cx.err(span, format!("{path} returns values of {}, here {t}, whose drop runs code, and makes them by code of its caller ({code}), which can panic while it holds some of them: Rust drops those while the panic unwinds, and its hand model {} takes no destructor of {lean}. The model needs [core.marker.Destruct {lean}]", param.name, models.join(" and ")));
+    }
+    // A value of an associated type of a type parameter: the model takes its destructor through
+    // a class of no Rust trait whose instances take it (open_destructs), or the value must have a
+    // drop that runs no code at this call.
+    for a in assoc {
+        let ty::Alias(_, alias) = a.kind() else {
+            continue;
+        };
+        let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+            continue;
+        };
+        let Some(code) = alias
+            .args
+            .types()
+            .next()
+            .and_then(|s| made_assoc.iter().find(|(d, t, _)| *d == def_id && *t == s))
+            .map(|(_, _, c)| c.clone())
+        else {
+            continue;
+        };
+        let item = tcx.item_name(def_id);
+        let owner = alias.args.types().next().and_then(|s| match s.kind() {
+            ty::Param(p) => Some(crate::types::param_ident(p.name.as_str(), p.index)),
+            _ => None,
+        });
+        let takes = owner.as_ref().is_some_and(|o| {
+            models.iter().all(|m| {
+                cx.def_open_destructs.get(m).is_some_and(|ds| {
+                    ds.iter().any(|d| {
+                        d.param == *o && d.assoc.as_ref().is_some_and(|(_, n)| n == item.as_str())
+                    })
+                })
+            })
+        });
+        let key = owner.as_ref().map(|o| format!("{o}::{item}"));
+        let listed = BUILT_UNDROPPED
+            .iter()
+            .any(|(m, p, _)| *m == name && key.as_deref() == Some(*p));
+        if takes || listed {
+            continue;
+        }
+        let t = ty::EarlyBinder::bind(tcx, a)
+            .instantiate(tcx, args)
+            .skip_normalization();
+        let t = tcx
+            .try_normalize_erasing_regions(tenv, ty::Unnormalized::new_wip(t))
+            .unwrap_or(t);
+        if !crate::drops::runs_code(cx, tenv, t, 0)? {
+            continue;
+        }
+        return cx.err(span, format!("{path} returns values of the associated type {a}, here {t}, whose drop runs code, and makes them by code of its caller ({code}), which can panic while it holds some of them: Rust drops those while the panic unwinds, and its hand model {} takes no destructor of {a}", models.join(" and ")));
+    }
     Ok(())
+}
+
+/// The values that code of the caller makes for the function def, read from its bounds and those
+/// of its impl or trait: a type that a method of a bound returns as Self, as a parameter of its
+/// trait or as one of its associated types, at the top or inside an Option, a Result, a Poll or
+/// a tuple, and the type that an equality bound gives such an associated type.
+///
+/// ```text
+///  bound                      method                      makes
+///  T: Clone                   clone(&self) -> Self        T
+///  B: FromIterator<A>         from_iter(..) -> Self       B
+///  I: Iterator<Item = T>      next(&mut self) -> Option<Self::Item>   I::Item, so T
+///  F: FnMut(usize) -> T       call_mut(..) -> Self::Output            F::Output, so T
+///  K: Ord                     max(self, other) -> Self    nothing: it passes self or other on
+///  I: Iterator                fuse(self) -> Fuse<Self>    nothing: an adapter of std
+/// ```
+///
+/// The type parameters made, each with the bound that makes it, and the associated types made, as
+/// their item and self type. An allocator makes nothing: every allocator but the global one is
+/// refused (Cx::custom_allocator).
+#[allow(clippy::type_complexity)]
+fn made_by_caller<'tcx>(
+    cx: &Cx<'_, 'tcx>,
+    def: DefId,
+) -> (
+    std::collections::BTreeMap<u32, String>,
+    Vec<(DefId, Ty<'tcx>, String)>,
+) {
+    use rustc_middle::ty::{CallerBoundsIterator as _, TypeVisitableExt as _};
+    let tcx = cx.tcx;
+    let mut made = std::collections::BTreeMap::new();
+    let mut assoc: Vec<(DefId, Ty<'tcx>, String)> = Vec::new();
+    let env = tcx.param_env(def);
+    let mut add = |ty: Ty<'tcx>, code: &str, assoc: &mut Vec<(DefId, Ty<'tcx>, String)>| {
+        let mut ps = std::collections::BTreeSet::new();
+        let mut xs = Vec::new();
+        owned_params(ty, &mut ps, &mut xs, 0);
+        for p in ps {
+            made.entry(p).or_insert_with(|| code.to_string());
+        }
+        for x in xs {
+            if let ty::Alias(_, a) = x.kind() {
+                if let (ty::AliasTyKind::Projection { def_id }, Some(s)) =
+                    (a.kind, a.args.types().next())
+                {
+                    assoc.push((def_id, s, code.to_string()));
+                }
+            }
+        }
+    };
+    for c in env.caller_bounds().trait_clauses(tcx).iter() {
+        let c = c.skip_binder();
+        if !c.self_ty().has_param() || tcx.item_name(c.def_id()).as_str() == "Allocator" {
+            continue;
+        }
+        let code = format!("{}: {}", c.self_ty(), tcx.def_path_str(c.def_id()));
+        for t in std::iter::once(c.trait_ref).chain(cx.supertraits(c.trait_ref)) {
+            let count = tcx.generics_of(t.def_id).count() as u32;
+            for m in tcx.associated_items(t.def_id).in_definition_order() {
+                if !matches!(m.kind, ty::AssocKind::Fn { .. }) {
+                    continue;
+                }
+                let sig = tcx.fn_sig(m.def_id).skip_binder().skip_binder();
+                // A method that takes Self by value and returns Self passes a value on
+                // (Ord::max, Ord::clamp): it makes none.
+                let passes = sig
+                    .inputs()
+                    .iter()
+                    .any(|i| matches!(i.kind(), ty::Param(p) if p.index == 0));
+                let mut leaves = Vec::new();
+                made_leaves(tcx, sig.output(), &mut leaves, 0);
+                for leaf in leaves {
+                    match leaf.kind() {
+                        ty::Param(p) if p.index == 0 && passes => {}
+                        ty::Param(p) if p.index < count => {
+                            if let Some(x) = t.args.get(p.index as usize).and_then(|a| a.as_type())
+                            {
+                                add(x, &code, &mut assoc);
+                            }
+                        }
+                        ty::Alias(_, a) => {
+                            let self_is_param0 =
+                                a.args.types().next().is_some_and(
+                                    |s| matches!(s.kind(), ty::Param(p) if p.index == 0),
+                                );
+                            if let (ty::AliasTyKind::Projection { def_id }, true) =
+                                (a.kind, self_is_param0)
+                            {
+                                assoc.push((def_id, t.self_ty(), code.clone()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    // An equality bound gives a made associated type its type: <F as FnOnce<A>>::Output == T.
+    for c in env.caller_bounds().non_trait_clauses().iter() {
+        let Some(p) = c.as_projection_clause() else {
+            continue;
+        };
+        let p = p.skip_binder();
+        let ty::AliasTermKind::ProjectionTy { def_id: item } = p.projection_term.kind else {
+            continue;
+        };
+        let Some(s) = p.projection_term.args.types().next() else {
+            continue;
+        };
+        let Some(code) = assoc
+            .iter()
+            .find(|(d, t, _)| *d == item && *t == s)
+            .map(|x| x.2.clone())
+        else {
+            continue;
+        };
+        if let Some(x) = p.term.as_type() {
+            add(x, &code, &mut assoc);
+        }
+    }
+    (made, assoc)
+}
+
+/// The types that a value of type ty is, at the top or inside an Option, a Result, a Poll or a
+/// tuple: a type parameter or an associated type each. Any other type is no value a method of a
+/// bound makes for its caller (an adapter such as Fuse<Self> is code of std).
+fn made_leaves<'tcx>(tcx: ty::TyCtxt<'tcx>, ty: Ty<'tcx>, out: &mut Vec<Ty<'tcx>>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    match ty.kind() {
+        ty::Param(_)
+        | ty::Alias(
+            _,
+            ty::AliasTy {
+                kind: ty::AliasTyKind::Projection { .. },
+                ..
+            },
+        ) => out.push(ty),
+        ty::Tuple(parts) => parts
+            .iter()
+            .for_each(|t| made_leaves(tcx, t, out, depth + 1)),
+        ty::Adt(adt, args)
+            if tcx.is_diagnostic_item(rustc_span::sym::Option, adt.did())
+                || tcx.is_diagnostic_item(rustc_span::sym::Result, adt.did())
+                || tcx.lang_items().poll() == Some(adt.did()) =>
+        {
+            args.types()
+                .for_each(|t| made_leaves(tcx, t, out, depth + 1))
+        }
+        _ => {}
+    }
 }
 
 /// The type parameters that a value of type ty owns, and the associated types of them it owns

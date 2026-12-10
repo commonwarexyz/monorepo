@@ -1,4 +1,5 @@
 import Commonware.Proofs.JournalRealInitScope
+import Commonware.Proofs.JournalRealPinClauses
 
 /-!
 # The generated fixed journal meets the clauses of its interface
@@ -28,12 +29,15 @@ definitions over the generated journal and their clauses are theorems, both in
            their blob, the checkpoint store reopens to     of the interface of Metadata,
            the watermark only, at most a backed position,  Scope.CopiesLe
            and its copies have at most 29 bytes
- Torn      TornR: Torn of the interface of Metadata at     R3Pub.TornView, tornR_of_view
-           the checkpoint store that persist inside
-           Inner::sync stages. Commit needs no
-           exception with KeepsR (commit_clause)
- torn_crc  the left or right blob of {p}-metadata ends    tornR_crc, torn_clause of
-           in the CRC-32C of the bytes before it          Metadata
+ Torn      RealTornP: TornR, Torn of the interface of     R3Pub.TornView, tornR_of_view,
+           Metadata at the checkpoint store that persist  sync_pinR
+           inside Inner::sync stages, with a copy of
+           {p}-metadata torn at the world of the crash
+           (CopyTornIn). Commit needs no exception with
+           KeepsR (commit_clause)
+ torn_pin  that copy: it ends in the CRC-32C of the       torn_pin_clause
+           bytes before it and no whole crash of the
+           world leaves it
  sync      Inner::sync awaited                             R3Main.sync_model, SyncDone.ready
  commit    Inner::commit awaited                           R3Live.commit_model, commit_always
  size,     reads of bounds.end and bounds.start            the generated Inner::size,
@@ -54,10 +58,13 @@ definitions over the generated journal and their clauses are theorems, both in
  Keeps     KeepsS: KeepsR, no position at or above the     RepS.keptS, sync_clauseS,
            bound backed in the blobs, and the scope of     commit_clauseS, append_clauseS
            the recovery theorems (ScopeJ)
- Torn      RealTornU: TornR, or a whole torn tail page     JournalRealTorn: TornJ,
-           whose slot verifies by coincidence (TornJ)      tornJ_of_fileIn
- torn_crc  TornR as above. TornJ: a page of a blob of      pageCrc_of_tornPage,
-           {p}-blobs holds a CRC slot that verifies        slotCrc_iff
+ Torn      RealTornS: RealTornP, or a whole torn tail     JournalRealTorn: TornJ,
+           page whose slot verifies by coincidence         TornJX; JournalRealPinClauses:
+           (TornJ), with that slot torn at the world of    backed_le_or_big, sync_pinJ,
+           the crash (TailPageTorn)                        commit_pinJ
+ torn_pin  RealTornP as above. The tail page: a page of    torn_pin_clauseS
+           a section blob of {p}-blobs whose CRC slot
+           verifies, torn at the world of the crash
 ```
 
 `Live` and `Appends` state safety only, and alone they say nothing: every set of operations
@@ -86,7 +93,8 @@ its view. A journal whose `sync` and `commit` return Ok and write nothing meets 
 (`JournalTornScope.noop_fresh`): only `Spec.init_spec`, not proved here, ties `Keeps` to what
 a reopen shows. The instance they are proved with keeps the items in CRC-valid pages, backs no
 position past the size of the view and keeps every crash state in the scope of a reopen, but for
-a checksum coincidence (`realAppends`, `KeepsS`, `RealTornU`).
+a checksum coincidence on a unit torn in the world of the crash (`realAppends`, `KeepsS`,
+`RealTornS`).
 
 The values of the items: `Rep` and `Keeps` here read none (`RealRep` holds for every value of
 the items of the view, `KeepsR` for every value of the kept ones), so the clauses of `Live` and
@@ -138,9 +146,10 @@ a sealed blob pending, the checkpoint store usable with room and holding the wat
 and in every crash state the record of the tail page claims at most the buffered bytes),
 `Keeps` is `KeepsR` (the items in CRC-valid pages of their blob, the checkpoint store reopens
 to the watermark only and claims no unbacked item, in the words of the interface of
-`Metadata`, and its copies have at most 29 bytes), `Torn` is `Torn` of the interface of
-`Metadata` at the checkpoint store that the persist inside `Inner::sync` stages, whose left or
-right blob then ends in the CRC-32C of the bytes before it (`torn_crc_clause`). A handle that
+`Metadata`, and its copies have at most 29 bytes), `Torn` is `RealTornP`: `Torn` of the
+interface of `Metadata` at the checkpoint store that the persist inside `Inner::sync` stages,
+with a copy of the checkpoint that ends in the CRC-32C of the bytes before it and is torn at the
+world of the crash (`sync_clauseP`, `torn_pin_clause`). A handle that
 `Journal::init` returns meets `Rep` when its items lie in one blob and its checkpoint holds
 the watermark only (`rep_of_init`).
 -/
@@ -148,13 +157,13 @@ noncomputable def realLive
     : Live (realOps (A := A)) where
   Rep := RealRep
   Keeps := KeepsR (A := A)
-  Torn s w _ d := RealTorn s w d
+  Torn := RealTornP
   rep_safe _ _ _ h := RepI.kept h
-  torn_crc a s w _ d := torn_crc_clause a s w d
+  torn_pin := torn_pin_clause
   size_spec := size_clause
   pruning_spec := pruning_clause
-  sync_spec := sync_clause
-  commit_spec := commit_clause
+  sync_spec := sync_clauseP
+  commit_spec a s w h := commit_clause a s w h
 
 end commit
 
@@ -168,9 +177,10 @@ world and every oracle, with crash states bounded from above and in the scope of
 Its choices: `Rep` is `RealRepS`: `RepI` as `realLive`, and `RepS`, which keeps every crash
 state in the scope of a reopen (`JournalRealScopeRest.lean`). `Keeps` is `KeepsS`: `KeepsR`, no
 position at or above the bound backed in the blobs a reopen reads, and the scope of the recovery
-theorems (`ScopeJ`, `JournalRealScope.lean`). `Torn` is `RealTornU`: `TornR` of `realLive`,
+theorems (`ScopeJ`, `JournalRealScope.lean`). `Torn` is `RealTornS`: `RealTornP` of `realLive`,
 or a whole torn page of the tail blob whose slot verifies (`TornJ`), which the rewrite of that
-page by `sync` and `commit` can leave. Both pass the check of a reopen (`torn_crc_clauseS`).
+page by `sync` and `commit` can leave, with that slot torn at the world of the crash. Both are
+units torn at the world of the crash (`torn_pin_clauseS`).
 `Fits` is `AppendFits`, the fast path of the append in the user's terms: the size after the
 append fits `u64`, the item lands in the blob that holds the pruning boundary without filling
 it, and its eight bytes fit the page the items of that blob end in.
@@ -181,13 +191,13 @@ noncomputable def realAppends [LawProof.OwnerDropsRun RawBytes.callerOwners]
     : Appends (realOps (A := U64)) where
   Rep := RealRepS
   Keeps := KeepsS (A := U64)
-  Torn s w _ d := RealTornU s w d
+  Torn := RealTornS
   rep_safe _ _ _ h := RepS.keptS h.1 h.2 (by decide)
-  torn_crc a s w _ d := torn_crc_clauseS a s w d
+  torn_pin := torn_pin_clauseS
   size_spec a s w h := size_clause a s w h.1
   pruning_spec a s w h := pruning_clause a s w h.1
-  sync_spec := sync_clauseS (by decide)
-  commit_spec := commit_clauseS (by decide)
+  sync_spec := sync_clauseSP (by decide)
+  commit_spec := commit_clauseSP (by decide)
   Fits := AppendFits
   append_spec := append_clauseS
 
@@ -226,10 +236,11 @@ stand for views, the one that `Journal::init` returns on a storage with no blob 
 - panic, divergence: never.
 - crash: in every world the run passes through, every crash state is one of a point of the
   script: it meets `Keeps` of the items of that point, in the terms of the instance, or holds a
-  torn image of a sync or commit from it whose bytes pass the check of a reopen (`TornOf`:
-  the left or right blob of `{p}-metadata` ends in the CRC-32C of the bytes before it, or a
-  page of a blob of the items holds a CRC slot that verifies). `Fresh` does not pin `Keeps`,
-  so this says nothing more of the bytes a crash leaves.
+  torn image of a sync or commit from it with a unit that a reopen checks torn in that world
+  (`TornOf`, `TornPinV`: a copy of `{p}-metadata` that ends in the CRC-32C of the bytes before
+  it, or a CRC slot of a page of the blob of a section of the view that verifies, with bytes
+  that no crash of that world leaves when each pending write and resize lands entirely or not
+  at all). `Fresh` does not pin `Keeps`, so this says nothing more of the bytes a crash leaves.
 -/
 theorem live_script_real [LawProof.OwnerDropsRun RawBytes.callerOwners]
     : ∃ sp : Fresh (realOps (A := U64)),

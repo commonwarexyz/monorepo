@@ -1049,5 +1049,8 @@ pub fn write(tcx: TyCtxt<'_>, krate: &str, dir: &str) -> Result<(), String> {
         }
     }
     let path = format!("{dir}/{krate}.drops");
-    std::fs::write(&path, table).map_err(|e| format!("write {path}: {e}"))
+    std::fs::write(&path, table).map_err(|e| format!("write {path}: {e}"))?;
+    // The coercions to fn pointer types of every body, which the extraction session reads
+    // (fnptr.rs write_table).
+    crate::fnptr::write_table(tcx, krate, dir)
 }

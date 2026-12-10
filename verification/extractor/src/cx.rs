@@ -72,6 +72,16 @@ pub struct Cx<'a, 'tcx> {
     pub fn_sizes: RefCell<std::collections::HashMap<DefId, Vec<ty::Ty<'tcx>>>>,
     /// The types whose sizes the definition being emitted takes as binders so far.
     pub size_needs: RefCell<Vec<ty::Ty<'tcx>>>,
+    /// The destructors of associated types that instances declare, each with its impl and the
+    /// Drop impls of this crate that its value reaches. assemble.rs functions writes each one
+    /// after the instances and wired destructors of those Drop impls (instance_in).
+    pub late_destructs: RefCell<Vec<(DefId, Vec<DefId>, String)>>,
+    /// The type parameters whose Cell instances every finished definition takes as binders
+    /// (cells.rs keep).
+    pub fn_cells: RefCell<std::collections::HashMap<DefId, Vec<ty::Ty<'tcx>>>>,
+    /// The types whose Cell instances the definition or destructor being emitted needs so far,
+    /// each with where and why (cells.rs need).
+    pub cell_needs: RefCell<Vec<crate::cells::Need<'tcx>>>,
     /// Definitions started. None while one is still being emitted, else its index in outs.
     pub progress: RefCell<std::collections::HashMap<DefId, Option<usize>>>,
     /// The built MIR of each body whose extraction failed. rustc's analysis may steal
@@ -148,6 +158,10 @@ pub struct Cx<'a, 'tcx> {
     /// The local data types whose drop may drop a stored future, with the output types of
     /// those futures, computed once (dynfut.rs held).
     pub dyn_held: RefCell<Option<Vec<(String, Vec<String>)>>>,
+    /// The coercions to fn pointer types in every body of the crate, read once, and the code
+    /// types of the fn pointer types that generated code names (fnptr.rs).
+    pub fn_coercions: RefCell<Option<Vec<crate::fnptr::Coercion<'tcx>>>>,
+    pub fn_codes: RefCell<Vec<crate::fnptr::Code<'tcx>>>,
     /// The same for the imported crates (their reqs.txt lines "sized").
     pub imported_sized: std::collections::BTreeSet<String>,
     /// The owner types this crate gives Bytes::from_owner: Lean name to the Lean term of its
@@ -213,6 +227,12 @@ pub struct Cx<'a, 'tcx> {
     /// The type parameters that the Cell instance of each imported data type asks a Cell
     /// instance of, as generic indices, by Lean name (reqs.txt "cell" lines, cells.rs).
     pub imported_cells: BTreeMap<String, Vec<u32>>,
+    /// The type parameters whose Cell instances the functions of imported extracted crates
+    /// take as binders, by Lean name, as generic indices (reqs.txt "keep" lines, cells.rs).
+    pub imported_keeps: BTreeMap<String, Vec<u32>>,
+    /// The same for the destructors those crates generate for their data types, by the Lean
+    /// name of the type (reqs.txt "dropkeep" lines).
+    pub imported_drop_keeps: BTreeMap<String, Vec<u32>>,
     /// The data types of the imported crates whose destructor stays uninterpreted, by Lean name
     /// (reqs.txt "unknown_drop" lines, raw_rows.rs).
     pub imported_unknown_drops: std::collections::BTreeSet<String>,
@@ -371,6 +391,9 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
             fn_pins: Default::default(),
             fn_sizes: Default::default(),
             size_needs: Default::default(),
+            late_destructs: Default::default(),
+            fn_cells: Default::default(),
+            cell_needs: Default::default(),
             carrier: Default::default(),
             failures: Default::default(),
             ext_fns: Default::default(),
@@ -389,6 +412,8 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
             dyn_blocks: Default::default(),
             dyn_codes: Default::default(),
             dyn_held: Default::default(),
+            fn_coercions: Default::default(),
+            fn_codes: Default::default(),
             raw_returns: Default::default(),
             kept_caps: Default::default(),
             companions: Default::default(),
@@ -423,6 +448,8 @@ impl<'a, 'tcx> Cx<'a, 'tcx> {
             imported_impl_reqs: Default::default(),
             imported_drop_reqs: Default::default(),
             imported_cells: Default::default(),
+            imported_keeps: Default::default(),
+            imported_drop_keeps: Default::default(),
             imported_unknown_drops: Default::default(),
             imported_lends: Default::default(),
             imported_arg_lents: Default::default(),

@@ -40,7 +40,9 @@ so they live outside `Proofs/Interface`: a refactor of the journal changes them,
  Torn      TornR: Torn of the interface of Metadata at     R3Pub.TornView, tornR_of_view
            the checkpoint store that persist inside
            Inner::sync stages. Its left or right blob    tornR_crc
-           ends in the CRC-32C of the bytes before it
+           ends in the CRC-32C of the bytes before it.
+           The instance pins it at the world of the      JournalRealPinClauses
+           crash (RealTornP)
  sync      Inner::sync awaited                             R3Main.sync_model, SyncDone.ready
  commit    Inner::commit awaited                           R3Live.commit_model, commit_always
  size,     reads of bounds.end and bounds.start            the generated Inner::size,
@@ -177,9 +179,10 @@ structure RepI
   cp_quiet : (storeContract 0).inflight j.checkpoint.metadata w = none
   /-- `Journal::init` accepts the configuration: a new run with it exists on every disk. -/
   cfg_ok : CfgOk a.cfg
-  /-- In every crash state the record of the page that the buffered bytes of the tail belong
-  to claims at most those bytes (`RecJ`). What a crash inside the next sync or commit backs is
-  bounded from above by it (`JournalRealUpper.lean`). -/
+  /-- In every crash state the page that the buffered bytes of the tail belong to is whole or
+  past the end of the blob, and its record claims at most those bytes (`RecJ`). What a crash
+  inside the next sync or commit backs is bounded from above by it (`JournalRealUpper.lean`).
+  -/
   tip_le : CrashSafe (RecJ (geomOf (A := A) a.cfg) (loOf a.cfg a.start) j.blobs) w
   /-- The items end inside blob `lo`, short of its end: no item lies in a later blob. -/
   end_lt : a.size < (loOf a.cfg a.start + 1) * a.cfg.items_per_blob.val.toNat
@@ -507,6 +510,7 @@ noncomputable def realOps : Ops (Journal Storage A) A Storage JCfg where
   pruningBoundary := Journal.pruning_boundary
   partition cfg := cfg.partition
   pageSize cfg := commonware_runtime.utils.buffer.paged.cache.CacheRef.page_size' cfg.page_cache
+  itemsPerBlob cfg := cfg.items_per_blob
 
 /-- The result of an awaited call on a handle, from the result of the call on its boxed state:
 Ok puts the returned state back in the handle, an error is passed on. -/
@@ -579,15 +583,6 @@ def RealRep
 def RealTorn
     (s : Journal Storage A) (w : World) (d : Disk) : Prop := TornR s._0 w d
 
-/-- The clause `torn_crc`: the torn image of a sync passes the check of a reopen. The commit of
-the checkpoint that `Inner::sync` makes tears so that the left or right blob of `{p}-metadata`
-ends in the CRC-32C of the bytes before it (`tornR_crc`). -/
-theorem torn_crc_clause
-    (a : View A JCfg) (s : Journal Storage A) (w : World) (d : Disk)
-    (h : RealRep a s w) (ht : RealTorn s w d) : CrcOf (realOps (A := A)) a.cfg d := by
-  obtain ⟨k, -, hr, -⟩ := RepI.ready h
-  exact ⟨_, rfl, .inl (tornR_crc hr ht)⟩
-
 /-- The clause `rep_tape`: a handle stands for its view whatever the oracle answers from now
 on. -/
 theorem rep_tape_clause
@@ -632,20 +627,20 @@ section commit
 
 variable [PagedInv.PathEnv]
 
-/-- The clause `commit_spec`: every crash state of every world `Journal::commit` passes through
-keeps the items of the view (`commit_inner`), so the exception of its writes is not needed with
-`KeepsR`, which bounds the items of a disk from below only. -/
-theorem commit_clause
+/-- The clause `commit_spec`, for every exception `T`: every crash state of every world
+`Journal::commit` passes through keeps the items of the view (`commit_inner`), so the exception
+of its writes is not needed with `KeepsR`, which bounds the items of a disk from below only. -/
+theorem commit_clause {T : World → Disk → Prop}
     (a : View A JCfg) (s : Journal Storage A) (w : World) (h : RealRep a s w) :
-    wpv (SafeAt (SyncCrash (KeepsR (A := A)) a (RealTorn s w)))
+    wpv (fun v => SafeAt (SyncCrash (KeepsR (A := A)) a (T v)) v)
       (call ((realOps (A := A)).commit s))
-      (commitPost RealRep (KeepsR (A := A)) a fun _ => RealTorn s w) w := by
+      (commitPost RealRep (KeepsR (A := A)) a T) w := by
   have hk : ∀ w', SafeAt (KeptBy (KeepsR (A := A)) a) w' →
-      SafeAt (SyncCrash (KeepsR (A := A)) a (RealTorn s w)) w' :=
+      SafeAt (SyncCrash (KeepsR (A := A)) a (T w')) w' :=
     fun _ hw => ⟨hw.1, fun d hd => .inl (hw.2 d hd)⟩
   have hw : wpv (SafeAt (KeptBy (KeepsR (A := A)) a))
       (Inner.commit.closure_0 s._0 >>= fun r => pure (rewrap s r))
-      (commitPost RealRep (KeepsR (A := A)) a fun _ => RealTorn s w) w := by
+      (commitPost RealRep (KeepsR (A := A)) a T) w := by
     refine wpv_rewrap (Q := commitPostI a) (commit_inner a s._0 w h) ?_ (fun _ h => hk _ h) id
       id
     intro r w' hq _
@@ -782,6 +777,23 @@ def initPostJ
   crash w' := (R3Pub.initPost (A := A) n G lo home ctx cfg p w).crash w'
   div := True
 
+/-- `Journal::init` passes through the worlds of `Inner::init` and boxes the journal it returns: a
+fact of `Inner::init` about every visited world and its post of recovery is the same fact of
+`Journal::init`, read through the handle. -/
+theorem init_box {V : World → Prop} {n : Nat} {G : Geom} {lo : Nat} {home : Config Unit}
+    {ctx : Storage} {cfg : JCfg} {p : U64} {w : World}
+    (hj : wpv V (Inner.init.closure_0 (A := A) ctx cfg)
+      (R3Pub.initPost n G lo home ctx cfg p w) w) :
+    wpv V (call ((realOps (A := A)).init ctx cfg)) (initPostJ n G lo home ctx cfg p w) w := by
+  have hc : call ((realOps (A := A)).init ctx cfg) = Journal.init.closure_0 ctx cfg := by
+    simp only [call, realOps, Journal.init, pure_bind]
+  rw [hc, wpv_congr_erase (init_body ctx cfg)]
+  have hw := Commonware.Proofs.Interface.wpv_withV hj
+  refine wpv_bind_of hw ?_ id (fun _ h => h.1) id
+  intro r w' ⟨hq, hv⟩
+  rw [wpv_pure]
+  exact ⟨by cases r <;> exact hq, hv⟩
+
 variable [PagedInv.PathEnv]
 
 /--
@@ -808,16 +820,8 @@ theorem init_handle [LawProof.OwnerDropsRun RawBytes.callerOwners]
       (call ((realOps (A := A)).init ctx cfg))
       (initPostJ n G lo (homeOf cfg.partition) ctx cfg
         (floorOf (durableOf (homeOf cfg.partition).partition d)) (rebootCells d tape cs))
-      (rebootCells d tape cs) := by
-  have hj := R3Main.journal_recovery_always (A := A) cfg hA hn ctx hd hreb tape cs hbytes
-  have hc : call ((realOps (A := A)).init ctx cfg) = Journal.init.closure_0 ctx cfg := by
-    simp only [call, realOps, Journal.init, pure_bind]
-  rw [hc, wpv_congr_erase (init_body ctx cfg)]
-  have hw := Commonware.Proofs.Interface.wpv_withV hj
-  refine wpv_bind_of hw ?_ id (fun _ h => h.1) id
-  intro r w' ⟨hq, hv⟩
-  rw [wpv_pure]
-  exact ⟨by cases r <;> exact hq, hv⟩
+      (rebootCells d tape cs) :=
+  init_box (R3Main.journal_recovery_always (A := A) cfg hA hn ctx hd hreb tape cs hbytes)
 
 /--
 `Journal::init` on the reboot of a crash state keeps every position `K` that the crash state
@@ -1123,7 +1127,8 @@ theorem append_inner [LawProof.OwnerDropsRun RawBytes.callerOwners]
       omega
     · -- The record of the tip page: the disk is untouched and the buffered bytes grew.
       exact hTS.crashSafe fun d hd =>
-        PagedSync.FileIn.mono (fun c hc => RecordLe.mono hc (by rw [hlen']; omega)) (hrec d hd)
+        PagedSync.FileIn.mono (fun c hc => ⟨hc.1, RecordLe.mono hc.2 (by rw [hlen']; omega)⟩)
+          (hrec d hd)
 
 /-- The result of an awaited append on a handle, from the result of the append on its boxed
 state: Ok puts the returned state back in the handle and keeps the position. -/

@@ -3,6 +3,7 @@ import Commonware.Proofs.FixedJournalR3PubRecover
 import Commonware.Proofs.PagedWriterLocal
 import Commonware.Proofs.MetadataRealStoreOpen
 import Commonware.Proofs.FixedJournalR3RepairAlways
+import Commonware.Proofs.MetadataWpv
 
 /-!
 # `Recovery::publish` and `Inner::init` at the model storage
@@ -60,17 +61,18 @@ theorem wpv_bind_mono {α β γ : Type} {V V' : World → Prop} {m : M α} {k : 
   rw [wpv_bind] at h ⊢
   exact wpv_mono h hk hp hc hd hV
 
-/-- One crash state of a world that `publish` passes through: it backs some position at least its
-durable watermark and reopens the store, or its copies show a torn image of a commit of this
-call (`PubTorn`), and it backs the retained size and every position up to it that every crash
-state of the world `w` of the call backed. The form of `PubKept` for one crash state. -/
+/-- One crash state `d` of a world `v` that `publish` passes through: it backs some position at
+least its durable watermark and reopens the store, or its copies show a torn image of a commit
+of this call (`PubTorn`) and `X v d` holds, and it backs the retained size and every position
+up to it that every crash state of the world `w` of the call backed. The form of `PubKept` for
+one crash state. `X` pins the exception at the world of the crash: `True` leaves it free. -/
 def PubD
-    [commonware_codec.codec.FixedSize A] (n : Nat) (G : Geom) (lo : Nat)
-    (home : Config Unit) (r : Recovery Storage A) (max_size : U64) (w : World) (d : Disk) :
-    Prop :=
+    [commonware_codec.codec.FixedSize A] (X : World → Disk → Prop) (n : Nat) (G : Geom)
+    (lo : Nat) (home : Config Unit) (r : Recovery Storage A) (max_size : U64) (w v : World)
+    (d : Disk) : Prop :=
   (∃ b : U64, Backed G lo d b ∧
     ((Opens home.partition d ∧ WmLe (dur n home d) b) ∨
-      PubTorn n G lo home r max_size w (copiesView home.partition d))) ∧
+      PubTorn n G lo home r max_size w (copiesView home.partition d) ∧ X v d)) ∧
   Backed G lo d (repairSize r max_size) ∧
   ∀ k : U64, RInt.toInt k ≤ RInt.toInt (repairSize r max_size) →
     CrashSafe (fun d' => Backed G lo d' k) w → Backed G lo d k
@@ -83,11 +85,11 @@ omit [PathEnv] in
 /-- After the repair returned in a world, a later world whose crash states show the copies of
 crash states of that world and back the retained size meets `PubD` in every crash state: the
 staged watermark of the repair bounds the durable one, and the store reopens as there. -/
-theorem RepairDone.pubD
+theorem RepairDone.pubD {X : World → Disk → Prop}
     {r r' : Recovery Storage A} {max_size : U64} {w w₁ v : World}
     (hd : RepairDone n G lo home r max_size r' w₁) (hop : CrashSafe (Opens home.partition) w₁)
     (hv : StopP home G lo (repairSize r max_size) w₁ v) :
-    CrashSafe (PubD n G lo home r max_size w) v := by
+    CrashSafe (PubD X n G lo home r max_size w v) v := by
   have hle : RInt.toInt (repairWm r max_size) ≤ RInt.toInt (repairSize r max_size) := by
     unfold repairWm
     rw [toInt_umin]
@@ -125,25 +127,30 @@ Outcomes. Ok j: `PubKept` and `Published`: the world is at rest, every crash sta
 CRC-valid pages for every item below the retained size, the tail writer holds the items of
 the tail blob, and the barrier starts at the staged watermark. Err: `PubKept`: the checkpoint
 is a safe under-estimate in every crash state except one that shows a torn image that verifies
-of the commit of `repair_to` or of the `persist` of a bounded open (`PubTorn`). Panic: excluded, so the watermark that
-`Inner::from_blobs` expects exists. Crash: `PubKept` in the world of the crash. Div:
-allowed, where `Writable::recover` diverges (`RecoverLaw` is partial). Every visited world, also
-before a divergence: `PubD` in each crash state.
+of the commit of `repair_to` or of the `persist` of a bounded open (`PubTorn`). Panic:
+excluded, so the watermark that `Inner::from_blobs` expects exists. Crash: `PubKept` in the
+world of the crash. Div: allowed, where `Writable::recover` diverges (`RecoverLaw` is partial).
+Every visited world, also before a divergence: `PubD` in each crash state, with `X` at the
+exception: `hX` gives it inside `repair_to`, the only step that commits, and after it every
+crash state reopens the store.
 -/
-theorem publish_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
+theorem publish_specX [LawProof.OwnerDropsRun RawBytes.callerOwners] (X : World → Disk → Prop)
     (hA : commonware_codec.codec.FixedSize.SIZE (Self := A) ≠ 0)
     (r : Recovery Storage A) (max_size : U64) {w : World}
     (hr : PubReady n G lo home (ReadyM n G lo home) r max_size w) (hub : r.bounded = false)
     (hs : Safe n G lo home w) (hall : R3R.OpenTail G r.partition r.pending
-      (blobOf (repairSize r max_size) r.cfg.items_per_blob.val) w) :
-    wpv (CrashSafe (PubD n G lo home r max_size w)) (Recovery.publish.closure_0 r max_size)
-      (pubPost n G lo home r max_size w) w := by
+      (blobOf (repairSize r max_size) r.cfg.items_per_blob.val) w)
+    (hX : (Recovery.repair_to.closure_0 r max_size).Always (fun u => ∀ d, crashStates u d →
+      RepTorn n r max_size w (copiesView home.partition d) → X u d) w) :
+    wpv (fun v => CrashSafe (PubD X n G lo home r max_size w v) v)
+      (Recovery.publish.closure_0 r max_size) (pubPost n G lo home r max_size w) w := by
   have hArep : (Recovery.repair_to.closure_0 r max_size).Always
-      (CrashSafe (PubD n G lo home r max_size w)) w :=
-    (R3MainAlways.repairLaw_model_always (A := A) (n := n) (G := G) (lo := lo) (home := home) hA
-      r max_size hr.ready hs).2.mono fun _ h d hd =>
+      (fun v => CrashSafe (PubD X n G lo home r max_size w v) v) w :=
+    ((R3MainAlways.repairLaw_model_always (A := A) (n := n) (G := G) (lo := lo) (home := home) hA
+      r max_size hr.ready hs).2.and hX).mono fun _ ⟨h, hx⟩ d hd =>
         let h' := h d hd
-        ⟨let ⟨b, hb, hb'⟩ := h'.1; ⟨b, hb, hb'.imp_right fun h => Or.inl h⟩, h'.2.1, h'.2.2⟩
+        ⟨let ⟨b, hb, hb'⟩ := h'.1; ⟨b, hb, hb'.imp_right fun ht => ⟨Or.inl ht, hx d hd ht⟩⟩,
+          h'.2.1, h'.2.2⟩
   unfold Recovery.publish.closure_0
   dsimp only
   simp only [wpv_withDrops, M.onDrops_pure_bind, wpv_onDrops, M.onDrop_pure_bind, wpv_onDrop,
@@ -152,7 +159,7 @@ theorem publish_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
   refine wpv_mono ⟨wp_result (repairLaw_model (A := A) (n := n) (G := G) (lo := lo)
     (home := home) hA r max_size w hr.ready hs), hArep⟩ ?_ False.elim ?_ False.elim (fun _ h => h)
   · rintro res w₁ ⟨⟨hk₁, hdone⟩, hres₁⟩
-    have hV₁ : CrashSafe (PubD n G lo home r max_size w) w₁ := hArep.result_ok hres₁
+    have hV₁ : CrashSafe (PubD X n G lo home r max_size w w₁) w₁ := hArep.result_ok hres₁
     cases res with
     | Err e =>
       simp only [Post.bindV_ok, core.ops.try_trait.Try.branch, pure_bind,
@@ -187,7 +194,7 @@ theorem publish_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
           r'.cfg.items_per_blob.val) (repairSize r max_size) w₁).crash w' →
           PubKept n G lo home r max_size w w' := fun _ h => hd.kept hop₁ h.1 h.2
       have hV : ∀ v, StopP home G lo (repairSize r max_size) w₁ v →
-          CrashSafe (PubD n G lo home r max_size w) v := fun _ hv => hd.pubD hop₁ hv
+          CrashSafe (PubD X n G lo home r max_size w v) v := fun _ hv => hd.pubD hop₁ hv
       simp only [wpv_withDrops, Post.bindV_ok, core.ops.try_trait.Try.branch, pure_bind,
         core.num.nonzero.NonZero.get, position_to_blob_eq _ _ hipb, recover_call, wpv_bind,
         wpv_withDrop, wpv_await]
@@ -240,8 +247,8 @@ theorem publish_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
             (CpKeys ((storeContract n).abs r.checkpoint.metadata).staged →
               CpKeys ((storeContract n).abs cp₂.metadata).staged) →
             Model.Apart cp₂.metadata blobs w₃ →
-            CrashSafe (PubD n G lo home r max_size w) w₃ →
-            wpv (CrashSafe (PubD n G lo home r max_size w)) (do
+            CrashSafe (PubD X n G lo home r max_size w w₃) w₃ →
+            wpv (fun v => CrashSafe (PubD X n G lo home r max_size w v) v) (do
               let t109 ← Inner.from_blobs (A := A) blobs cp₂
                 ⟨r'.bounds.start, r'.bounds.«end»⟩ r'.cfg.items_per_blob Commonware.Erased.mk
               let _ ← core.mem.drop_glue r'.cfg
@@ -256,7 +263,7 @@ theorem publish_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
             by simp only [builtJournal, hd.cfg_eq], hl, hh, hse, hho, hbk,
             ⟨m, hwm, rfl, hle, hb1, hb2⟩, hcl, hop₃, hroom₃, hkeys₃, hap₃⟩
         have hplain : ∀ (_ : r.bounded = true → repairWm r max_size = repairSize r max_size),
-            wpv (CrashSafe (PubD n G lo home r max_size w)) (do
+            wpv (fun v => CrashSafe (PubD X n G lo home r max_size w v) v) (do
               let t109 ← Inner.from_blobs (A := A) blobs r'.checkpoint
                 ⟨r'.bounds.start, r'.bounds.«end»⟩ r'.cfg.items_per_blob Commonware.Erased.mk
               let _ ← core.mem.drop_glue r'.cfg
@@ -271,6 +278,17 @@ theorem publish_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
   · intro w₁ h₁
     exact ⟨h₁.1.mono fun _ h => .inl h, h₁.2⟩
 
+
+/-- `publish_specX` with the exception free. Premises and outcomes: those of `publish_specX`. -/
+theorem publish_spec [LawProof.OwnerDropsRun RawBytes.callerOwners]
+    (hA : commonware_codec.codec.FixedSize.SIZE (Self := A) ≠ 0)
+    (r : Recovery Storage A) (max_size : U64) {w : World}
+    (hr : PubReady n G lo home (ReadyM n G lo home) r max_size w) (hub : r.bounded = false)
+    (hs : Safe n G lo home w) (hall : R3R.OpenTail G r.partition r.pending
+      (blobOf (repairSize r max_size) r.cfg.items_per_blob.val) w) :
+    wpv (fun v => CrashSafe (PubD (fun _ _ => True) n G lo home r max_size w v) v)
+      (Recovery.publish.closure_0 r max_size) (pubPost n G lo home r max_size w) w :=
+  publish_specX _ hA r max_size hr hub hs hall (fun _ _ _ _ _ => trivial)
 
 /--
 Wherever `publish` stops the checkpoint never claims more than the bytes on disk hold, except
@@ -331,14 +349,23 @@ theorem checkpoint_open_bufs
     intro cp hcp
     cases hcp
 
+/-- One crash state `d` of a world `u` that `Inner::init` passes through: it backs the floor `p`
+and meets the journal invariant, or its copies show an exception of this run (`InitTorn`) and
+`X u d` holds. `X` pins the exception at the world of the crash: `True` leaves it free. -/
+def InitD (X : World → Disk → Prop) (n : Nat) (G : Geom) (lo : Nat) (home : Config Unit)
+    (ctx : Storage) (cfg : JCfg) (w : World) (p : U64) (u : World) (d : Disk) : Prop :=
+  Backed G lo d p ∧ (InvD n G lo home d ∨
+    InitTorn (A := A) n home ctx cfg w (copiesView home.partition d) ∧ X u d)
+
 /--
 Recovery of the fixed journal: `Inner::init` may crash anywhere and be retried, and on Ok
-the journal holds a durable prefix at or above the watermark of the disk. In every world its
-run passes through, also a run that never returns, every crash state backs the floor of `e`
-and meets the journal invariant up to `InitTorn`.
+the journal holds a durable prefix at or above the watermark of the disk. In every world `u`
+its run passes through, also a run that never returns, every crash state backs the floor of `e`
+and meets the journal invariant, or shows an exception of this run (`InitTorn`) on which
+`X u` holds (`InitD`).
 
 Premises. The world is at rest, admits an open of the checkpoint store with room for two
-commits (`2 ≤ n`), and meets `Start`. No reset proviso. Items have a nonzero size. Every
+commits (`2 <= n`), and meets `Start`. No reset proviso. Items have a nonzero size. Every
 crash state shows the checkpoint entries `e`, and the world meets `R3Open.OpenBytes` for
 them: what `Recovery::open` needs of
 the bytes of the blobs and of the weak counter the caller created, with the restrictions of the
@@ -350,7 +377,9 @@ No assumed statement about other code: `Supervisor::child` is the runtime model 
 world is proved: `Recovery::open` and `repair_to` hand on what an open of the tail blob needs
 (`R3R.OpenTail`, with the id counter of the page cache) and the counts of the writers
 (`R3Open.OpenedM`, `R3Open.ClearedM`, `R3R.repair_spec`). The partition names are
-distinct by the `format!` texts (`R3Open.partNames_holds`).
+distinct by the `format!` texts (`R3Open.partNames_holds`). `X` holds of the exception of each
+call that commits, in every world of that call: a stopped reset in `Checkpoint::open` (`hX1`),
+the `finish_clear` commit in `Recovery::open` (`hX2`), the commit of `repair_to` (`hX3`).
 Outcomes. Ok j: `JSafeOr` up to `InitTorn` (as Err), the checkpoint is a safe
 under-estimate of the bytes on disk, and `Recovered`: the end is at or above the loaded
 watermark, every crash state has CRC-valid pages for every item below the end, the tail writer
@@ -362,61 +391,79 @@ commit of `Recovery::open` or of the commit of `repair_to`, each on the checkpoi
 recovery that this run's own calls return (`InitTorn`): an exempt crash state still backs
 `b` (`JSafeOr`). Panic: excluded. Crash: the same in the world of the crash. Div:
 allowed, where `Writable::recover` diverges (`RecoverLaw` is partial). Every visited world, also
-before a divergence: every crash state backs `floorOf e` and meets `InvDOr` up to `InitTorn`.
-`Checkpoint::open` owes it by its `wpv` facts, `Recovery::open` by the runs of every oracle tape,
-`publish` by `publish_spec` (`PubD` in each crash state).
+before a divergence: every crash state meets `InitD X` above `floorOf e`. `Checkpoint::open`
+owes it by its `wpv` facts, `Recovery::open` by the runs of every oracle tape, `publish` by
+`publish_spec` (`PubD` in each crash state), each with its pin.
 Restriction: `LawsW.Backed` counts the bytes of a blob from its first item, so the premises
 about the writers can hold only for a journal whose start is blob aligned.
 -/
-theorem init_spec [LawProof.OwnerDropsRun RawBytes.callerOwners] (cfg : JCfg)
-    (hA : commonware_codec.codec.FixedSize.SIZE (Self := A) ≠ 0)
+theorem init_specX [LawProof.OwnerDropsRun RawBytes.callerOwners] (X : World → Disk → Prop)
+    (cfg : JCfg) (hA : commonware_codec.codec.FixedSize.SIZE (Self := A) ≠ 0)
     (hn : 2 ≤ n) (ctx : Storage) {w : World}
     (ho : (storeContract n).Openable (homeOf cfg.partition) w)
     (hr : Rest (homeOf cfg.partition) w) (hst : Start n G lo (homeOf cfg.partition) w)
     {e : CpEntries} (hbytes : R3Open.OpenBytes (A := A) n G lo (homeOf cfg.partition) cfg e w)
-    (he : CrashSafe (fun d => dur n (homeOf cfg.partition) d = e) w) :
-    wpv (CrashSafe fun d => Backed G lo d (floorOf e) ∧ InvDOr n G lo (homeOf cfg.partition)
-        (InitTorn (A := A) n (homeOf cfg.partition) ctx cfg w) d)
+    (he : CrashSafe (fun d => dur n (homeOf cfg.partition) d = e) w)
+    (hX1 : (Checkpoint.«open».closure_0 ctx cfg.partition).Always (fun u => ∀ d,
+      crashStates u d → StopView (homeOf cfg.partition).partition w
+        (copiesView (homeOf cfg.partition).partition d) → X u d) w)
+    (hX2 : ∀ (cp : Checkpoint Storage) (w₁ : World),
+      ((storeContract n).abs cp.metadata).staged = e →
+      (Recovery.«open».closure_0 (A := A) ctx cfg cp none).Always (fun u => ∀ d,
+        crashStates u d → OpenTorn n cfg cp w₁ (copiesView (homeOf cfg.partition).partition d) →
+          X u d) w₁)
+    (hX3 : ∀ (r : Recovery Storage A) (w₂ : World),
+      ReadyM n G lo (homeOf cfg.partition) r (18446744073709551615 : U64) w₂ →
+      Safe n G lo (homeOf cfg.partition) w₂ →
+      (Recovery.repair_to.closure_0 r (18446744073709551615 : U64)).Always (fun u => ∀ d,
+        crashStates u d → RepTorn n r (18446744073709551615 : U64) w₂
+          (copiesView (homeOf cfg.partition).partition d) → X u d) w₂) :
+    wpv (fun u => CrashSafe (InitD (A := A) X n G lo (homeOf cfg.partition) ctx cfg w
+        (floorOf e) u) u)
       (Inner.init.closure_0 (A := A) ctx cfg)
       (initPost n G lo (homeOf cfg.partition) ctx cfg (floorOf e) w) w := by
   have hpart : G.part ≠ (homeOf cfg.partition).partition := R3Open.blobs_ne_home hbytes.part
   have hp0 := hst.backed_floor he
   have hopen := R3Open.openLaw_model (A := A) (n := n) (G := G) (lo := lo)
     (home := homeOf cfg.partition)
-  obtain ⟨ctx', hc⟩ : ∃ ctx', commonware_runtime.Supervisor.child ctx "meta" = pure ctx' :=
-    ⟨ctx, child_meta ctx⟩
+  have hc : commonware_runtime.Supervisor.child ctx "meta" = pure ctx := child_meta ctx
   have hctx : core.mem.drop_glue ctx = pure () := rfl
   have hcfg : core.mem.drop_glue cfg = pure () := PathEnv.drop_cache cfg.page_cache
-  -- `Checkpoint::open` in every visited world, by its `wpv` facts.
-  have hAcp : (Checkpoint.«open».closure_0 ctx' cfg.partition).Always
-      (CrashSafe fun d => Backed G lo d (floorOf e) ∧ InvDOr n G lo (homeOf cfg.partition)
-        (InitTorn (A := A) n (homeOf cfg.partition) ctx cfg w) d) w := by
-    have hS := (init_safe_v ctx' (homeOf cfg.partition) w ho.1).always
-    have hF := (initFrame_store_always n G lo (homeOf cfg.partition) hpart ctx' w ho).always
-    have hO := (init_opens_v ctx' (homeOf cfg.partition) w ho.1 hst.opens).always
-    have hA' : ((storeContract n).initF ctx' (homeOf cfg.partition)).Always
+  -- `Checkpoint::open` in every visited world, by its `wpv` facts and the pin `hX1`.
+  have hAcp : (Checkpoint.«open».closure_0 ctx cfg.partition).Always
+      (fun u => CrashSafe (InitD (A := A) X n G lo (homeOf cfg.partition) ctx cfg w (floorOf e) u)
+        u) w := by
+    have hS := (init_safe_v ctx (homeOf cfg.partition) w ho.1).always
+    have hF := (initFrame_store_always n G lo (homeOf cfg.partition) hpart ctx w ho).always
+    have hO := (init_opens_v ctx (homeOf cfg.partition) w ho.1 hst.opens).always
+    have hA' : ((storeContract n).initF ctx (homeOf cfg.partition)).Always
         (CrashSafe fun d => Backed G lo d (floorOf e) ∧ InvDOr n G lo (homeOf cfg.partition)
-          (InitTorn (A := A) n (homeOf cfg.partition) ctx cfg w) d) w :=
+          (StopView (homeOf cfg.partition).partition w) d) w :=
       ((hS.and hF).and hO).mono fun _ h d hd =>
         let hj := hst.stop h.1.1.crashSafe h.1.2.1 h.2.2 hp0
-        ⟨hj.2 d hd, (hj.invDOr d hd).mono fun _ ht => .inl ht⟩
-    unfold Checkpoint.«open».closure_0
-    simp only [M.onDrops_pure_bind, M.always_onDrops, M.onDrop_pure_bind, M.always_onDrop,
-      Commonware.Std.Fmt.new_display_str,
-      core.fmt.Arguments.new, Commonware.Std.Fmt.format_metadata, core.hint.must_use,
-      minit_eq (storeContract n), pure_bind, Future.await]
-    refine M.always_bind.mpr ⟨hA', fun r w' hr => ?_⟩
-    cases r with
-    | Ok m => exact M.always_pure.mpr (hA'.result_ok hr)
-    | Err e => exact M.always_pure.mpr (hA'.result_ok hr)
+        ⟨hj.2 d hd, hj.invDOr d hd⟩
+    have hA0 : (Checkpoint.«open».closure_0 ctx cfg.partition).Always
+        (CrashSafe fun d => Backed G lo d (floorOf e) ∧ InvDOr n G lo (homeOf cfg.partition)
+          (StopView (homeOf cfg.partition).partition w) d) w := by
+      unfold Checkpoint.«open».closure_0
+      simp only [M.onDrops_pure_bind, M.always_onDrops, M.onDrop_pure_bind, M.always_onDrop,
+        Commonware.Std.Fmt.new_display_str,
+        core.fmt.Arguments.new, Commonware.Std.Fmt.format_metadata, core.hint.must_use,
+        minit_eq (storeContract n), pure_bind, Future.await]
+      refine M.always_bind.mpr ⟨hA', fun r w' hr => ?_⟩
+      cases r with
+      | Ok m => exact M.always_pure.mpr (hA'.result_ok hr)
+      | Err e => exact M.always_pure.mpr (hA'.result_ok hr)
+    exact (hA0.and hX1).mono fun _ ⟨h0, hx⟩ d hd =>
+      ⟨(h0 d hd).1, (h0 d hd).2.imp_right fun ht => ⟨.inl ht, hx d hd ht⟩⟩
   unfold Inner.init.closure_0
   dsimp only
   simp only [M.onDrops_pure_bind, wpv_onDrops, wpv_withDrops, M.onDrop_pure_bind, wpv_onDrop,
     wpv_withDrop, hc, core.ops.deref.Deref.deref,
     pure_bind, open_call, wpv_bind, wpv_await]
-  refine wpv_mono ⟨wp_result (wp_and (wp_and (checkpoint_open_all (lo := lo) hpart ctx' w ho
-    hr) (Metadata.Real.opens_open cfg.partition ctx' w ho.1 hst.opens))
-    (checkpoint_open_bufs ctx' cfg.partition w ho)), hAcp⟩ ?_
+  refine wpv_mono ⟨wp_result (wp_and (wp_and (checkpoint_open_all (lo := lo) hpart ctx w ho
+    hr) (Metadata.Real.opens_open cfg.partition ctx w ho.1 hst.opens))
+    (checkpoint_open_bufs ctx cfg.partition w ho)), hAcp⟩ ?_
     (fun h => h.1.1.1.1.1.1.elim) ?_
     (fun h => h.1.1.1.1.1.1.elim) (fun _ h => h)
   · rintro res w₁ ⟨⟨⟨⟨⟨⟨⟨hopened, hrm⟩, hf, hfr, hcells⟩, hk⟩, hstop⟩, hop₁⟩, hbufs₁⟩, hres₁⟩
@@ -442,20 +489,22 @@ theorem init_spec [LawProof.OwnerDropsRun RawBytes.callerOwners] (cfg : JCfg)
             (InitTorn (A := A) n (homeOf cfg.partition) ctx cfg w) (floorOf e) w₂ :=
         fun _ h => by
           rw [hst0] at h
-          exact h.mono fun _ ht => .inr (.inl ⟨ctx', cp, w₁, hc, hres₁, hcp, ht⟩)
+          exact h.mono fun _ ht => .inr (.inl ⟨ctx, cp, w₁, hc, hres₁, hcp, ht⟩)
       simp only [wpv_withDrops_bind, wpv_withDrops, Post.bindV_ok, core.ops.try_trait.Try.branch,
         pure_bind, recovery_open_call,
         wpv_bind, wpv_await]
       have hJ := R3Open.openReadyJ_of_bytes hbytes ctx hcp hst0 hst₁ (hk cp rfl) hfr hcells.2
         (hbufs₁ cp rfl) hpart (R3Open.partNames_holds cfg.partition).2
-      -- `Recovery::open` in every visited world, by the runs of every oracle tape.
-      have hAro : (Recovery.«open».closure_0 (A := A) ctx cfg cp none).Always
+      -- `Recovery::open` in every visited world, by the runs of every oracle tape and the
+      -- pin `hX2`.
+      have hAro0 : (Recovery.«open».closure_0 (A := A) ctx cfg cp none).Always
           (CrashSafe fun d => Backed G lo d (floorOf e) ∧ InvDOr n G lo (homeOf cfg.partition)
-            (InitTorn (A := A) n (homeOf cfg.partition) ctx cfg w) d) w₁ := by
+            (OpenTorn n cfg cp w₁) d) w₁ := by
         refine always_of_tapes (R := fun _ v => JSafeOr n G lo (homeOf cfg.partition)
           (OpenTorn n cfg cp w₁) (floorOf ((storeContract n).abs cp.metadata).staged) v)
-          (fun τ => ?_) (fun _ v h d hd => ⟨(hopn v h).2 d hd, (hopn v h).invDOr d hd⟩)
-          (hk cp rfl).wf
+          (fun τ => ?_) (fun _ v h d hd => by
+            rw [hst0] at h
+            exact ⟨h.2 d hd, h.invDOr d hd⟩) (hk cp rfl).wf
         have hrτ : Rest (homeOf cfg.partition) (w₁.withTape τ) :=
           ⟨⟨(hk cp rfl).rest.idle, ⟨(hk cp rfl).rest.fresh.done, (hk cp rfl).rest.fresh.pending⟩,
             (hk cp rfl).rest.links⟩, (hk cp rfl).wf, (hk cp rfl).out⟩
@@ -468,6 +517,12 @@ theorem init_spec [LawProof.OwnerDropsRun RawBytes.callerOwners] (cfg : JCfg)
           fun c h => (R3MainAlways.openTorn_withTape τ hlive c).mp h
         exact wp_mono (hopen ctx cfg cp (w₁.withTape τ) hJτ hst₁)
           (fun _ v h => h.1.mono hT) id (fun v h => h.mono hT) id
+      have hAro : (Recovery.«open».closure_0 (A := A) ctx cfg cp none).Always
+          (fun u => CrashSafe (InitD (A := A) X n G lo (homeOf cfg.partition) ctx cfg w
+            (floorOf e) u) u) w₁ :=
+        (hAro0.and (hX2 cp w₁ hst0)).mono fun _ ⟨h0, hx⟩ d hd =>
+          ⟨(h0 d hd).1, (h0 d hd).2.imp_right fun ht =>
+            ⟨.inr (.inl ⟨ctx, cp, w₁, hc, hres₁, hcp, ht⟩), hx d hd ht⟩⟩
       refine wpv_mono ⟨wp_result (hopen ctx cfg cp w₁ hJ hst₁), hAro⟩ ?_ False.elim ?_ False.elim
         (fun _ h => h)
       · rintro res₂ w₂ ⟨⟨hinv₂, hok₂⟩, hres₂⟩
@@ -490,7 +545,7 @@ theorem init_spec [LawProof.OwnerDropsRun RawBytes.callerOwners] (cfg : JCfg)
           have hT : ∀ x, PubTorn n G lo (homeOf cfg.partition) r (18446744073709551615 : U64)
               w₂ x → InitTorn (A := A) n (homeOf cfg.partition) ctx cfg w x := by
             rintro x (h | ⟨hb, -⟩)
-            · exact .inr (.inr ⟨ctx', cp, w₁, r, w₂, hc, hres₁, hres₂, hcp, hopT, h⟩)
+            · exact .inr (.inr ⟨ctx, cp, w₁, r, w₂, hc, hres₁, hres₂, hcp, hopT, h⟩)
             · exact absurd hb hnb
           have hp₂ : CrashSafe (fun d => Backed G lo d (floorOf e)) w₂ := by
             have h := hinv₂.2
@@ -505,24 +560,30 @@ theorem init_spec [LawProof.OwnerDropsRun RawBytes.callerOwners] (cfg : JCfg)
                 (InitTorn (A := A) n (homeOf cfg.partition) ctx cfg w) (floorOf e) w₃ :=
             fun w₃ hk => (hk.1.jSafeOr.mono hT).floor (hk.2 _ hle hp₂)
           -- `PubD` in a crash state gives the floor and the journal invariant up to `InitTorn`.
-          have hVp : ∀ v, CrashSafe (PubD n G lo (homeOf cfg.partition) r
-              (18446744073709551615 : U64) w₂) v → CrashSafe (fun d => Backed G lo d (floorOf e) ∧
-                InvDOr n G lo (homeOf cfg.partition)
-                  (InitTorn (A := A) n (homeOf cfg.partition) ctx cfg w) d) v := by
+          have hVp : ∀ v, CrashSafe (PubD X n G lo (homeOf cfg.partition) r
+              (18446744073709551615 : U64) w₂ v) v → CrashSafe (InitD (A := A) X n G lo
+                (homeOf cfg.partition) ctx cfg w (floorOf e) v) v := by
             intro v hv d hd
             obtain ⟨⟨b, hbk, hor⟩, -, hbelow⟩ := hv d hd
             refine ⟨hbelow _ hle hp₂, ?_⟩
-            rcases hor with ⟨ho', hwm⟩ | hT'
+            rcases hor with ⟨ho', hwm⟩ | ⟨hT', hx⟩
             · exact .inl ⟨ho', .inl ⟨b, hwm, hbk⟩⟩
-            · exact .inr (hT _ hT')
+            · exact .inr ⟨hT _ hT', hx⟩
+          have hpub := publish_specX X hA r _ hready hop.unbounded hs₂ hot₂
+            (hX3 r w₂ hready.ready hs₂)
           simp only [Post.bindV_ok, pure_bind, publish_call, wpv_bind, wpv_withDrops_bind,
             wpv_withDrops, wpv_await]
-          refine wpv_mono (publish_spec hA r _ hready hop.unbounded hs₂ hot₂) ?_ False.elim
+          refine wpv_mono (Metadata.Real.wpv_mono_v hpub (Q' := { pubPost n G lo
+              (homeOf cfg.partition) r (18446744073709551615 : U64) w₂ with
+                ok := fun res w' => (pubPost n G lo (homeOf cfg.partition) r
+                  (18446744073709551615 : U64) w₂).ok res w' ∧
+                  CrashSafe (PubD X n G lo (homeOf cfg.partition) r
+                    (18446744073709551615 : U64) w₂ w') w' })
+              (fun _ _ h hv => ⟨h, hv⟩) id (fun _ h => h) id) ?_ False.elim
             ?_ (fun _ => trivial) hVp
-          · rintro res₃ w₃ ⟨hk₃, hpub⟩
+          · rintro res₃ w₃ ⟨⟨hk₃, hpub⟩, hv₃⟩
             simp only [Post.bindV_ok, wpv_pure]
-            refine ⟨⟨hkinv w₃ hk₃, fun j hj => ⟨?_, d₀, hd₀, ?_⟩⟩,
-              fun d hd => ⟨(hkinv w₃ hk₃).2 d hd, (hkinv w₃ hk₃).invDOr d hd⟩⟩
+            refine ⟨⟨hkinv w₃ hk₃, fun j hj => ⟨?_, d₀, hd₀, ?_⟩⟩, hVp w₃ hv₃⟩
             · have hp := hpub j hj
               obtain ⟨m, hm, -, hle, -, -⟩ := hp.wm
               refine ⟨⟨repairSize r (18446744073709551615 : U64), fun d hd x hx => ?_, hp.backed⟩,
@@ -565,6 +626,29 @@ theorem init_spec [LawProof.OwnerDropsRun RawBytes.callerOwners] (cfg : JCfg)
         exact hopn w₂ hinv₂
   · rintro w₁ ⟨⟨⟨⟨⟨⟨hcr, -⟩, hf, -⟩, -⟩, hstop⟩, hop₁⟩, -⟩
     exact (hst.stop hstop hf hop₁ hp0).mono fun _ h => .inl h
+
+/--
+`init_specX` with the exception free: in every world the run passes through, every crash state
+backs the floor of `e` and meets the journal invariant up to `InitTorn`.
+
+Premises and outcomes: those of `init_specX`, with no pin.
+-/
+theorem init_spec [LawProof.OwnerDropsRun RawBytes.callerOwners] (cfg : JCfg)
+    (hA : commonware_codec.codec.FixedSize.SIZE (Self := A) ≠ 0)
+    (hn : 2 ≤ n) (ctx : Storage) {w : World}
+    (ho : (storeContract n).Openable (homeOf cfg.partition) w)
+    (hr : Rest (homeOf cfg.partition) w) (hst : Start n G lo (homeOf cfg.partition) w)
+    {e : CpEntries} (hbytes : R3Open.OpenBytes (A := A) n G lo (homeOf cfg.partition) cfg e w)
+    (he : CrashSafe (fun d => dur n (homeOf cfg.partition) d = e) w) :
+    wpv (CrashSafe fun d => Backed G lo d (floorOf e) ∧ InvDOr n G lo (homeOf cfg.partition)
+        (InitTorn (A := A) n (homeOf cfg.partition) ctx cfg w) d)
+      (Inner.init.closure_0 (A := A) ctx cfg)
+      (initPost n G lo (homeOf cfg.partition) ctx cfg (floorOf e) w) w :=
+  wpv_mono (init_specX (fun _ _ => True) cfg hA hn ctx ho hr hst hbytes he
+      (fun _ _ _ _ _ => trivial) (fun _ _ _ _ _ _ _ _ => trivial)
+      (fun _ _ _ _ _ _ _ _ _ => trivial))
+    (fun _ _ h => h) id (fun _ h => h) id
+    (fun _ h d hd => ⟨(h d hd).1, (h d hd).2.imp_right fun ht => ht.1⟩)
 
 end init
 

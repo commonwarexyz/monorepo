@@ -7,8 +7,10 @@ One row per clause of the three interface specifications (`Proofs/Interface/Meta
 `PagedSpec.lean`, `JournalSpec.lean`): the outcomes the clause states and the steps of the async
 cases (`Async.lean`, `src/storefn`) that call its public function on both sides. Rows marked as no
 clause are public functions the cases call that no clause states. `ClausesCheck.lean` checks at
-build time that the rows name exactly the clauses of the specifications. The checker of the async
-cases prints, per row, how many matching cases reached each outcome (`Async.main`).
+build time that the rows name exactly the clauses of the specifications. The checkers of the async
+cases and of the buffer programs print how many cases reached each outcome of each step (the
+tally: `Async.main`, `PureMain`), and `ClausesPage.lean` writes `differential/CLAUSES.md` from the
+rows and the tally of the last run.
 
 ```text
  outcome   a step of a case that ended so
@@ -26,8 +28,8 @@ such a step returns what the clause excludes (`Async.healthyErr`).
 
 An outcome the clause states that no case reaches carries its reason in `why`. Each stated row
 names one mutant of `mutants.py` that violates the clause: the mutation check catches it, and
-`mutants.py --check` fails when the name matches no mutant. `run.sh` fails when an outcome has
-neither a case nor a reason, or a reason for an outcome a case reaches.
+`mutants.py --check` fails when the name matches no mutant. `ClausesPage.lean` fails when an
+outcome has neither a case nor a reason, or a reason for an outcome a case reaches.
 -/
 
 namespace Commonware.Differential.Clauses
@@ -203,10 +205,22 @@ def table : List Row := [
     mutant := "checked_end: a read that ends at the size refused" },
   { pagedRow "readAt_spec" ["ok", "crash"] ["read_at"] with
     why := noRequest, mutant := "read_at.closure_0: Writer::read_at reads one byte later" },
+  { pagedRow "readUpTo_spec" ["ok", "err", "crash"] ["read_up_to"] with
+    note := "not judged: no differential case calls Writer::read_up_to yet"
+    mutant := "none: no case calls it; a read that fails when fewer than len bytes are " ++
+      "available is refused in Lean (PagedMutants, readUpToExact_no_spec)" },
+  { pagedRow "readUpToSmall_spec" ["panic"] ["read_up_to"] with
+    note := "not judged: no differential case calls Writer::read_up_to yet"
+    mutant := "none: no case calls it; a read that makes room for the bytes is refused in " ++
+      "Lean (PagedMutants, readUpToRoomy_no_spec)" },
   { pagedRow "sync_spec" ["ok", "err", "crash"] ["sync"] with
     mutant := "sync.closure_0: sync leaves the partial page unwritten" },
   { pagedRow "startSync_spec" ["ok", "err", "crash"] ["start_sync"] with
     mutant := "start_sync.closure_0: start_sync leaves the partial page unwritten" },
+  -- The step await of a case awaits the handle of its last start_sync or seal: the rows of both
+  -- clauses count every await.
+  { pagedRow "startSyncAwait_spec" ["ok", "err", "crash"] ["start_sync", "await"] with
+    mutant := "start_sync.closure_0: start_sync returns a spent handle" },
   { pagedRow "waitStarted_spec" ["ok", "err", "crash"] ["wait_started"] with
     why := startedOnly
     mutant := "wait_for_sync.closure_0: wait_for_sync fails after the sync completed" },
@@ -227,6 +241,12 @@ def table : List Row := [
     why := [("crash", "the abort of Arc::clone past isize::MAX references of the blob, which " ++
       "no case reaches: a case holds at most seven")]
     mutant := "seal.closure_0: a seal that completed reported as an error" },
+  -- The step await of a case awaits the handle of its last start_sync or seal: the rows of both
+  -- clauses count every await of a healthy run.
+  { pagedRow "startSyncAwait_healthy" ["ok"] ["healthy await"] with
+    mutant := "start_sync.closure_0: start_sync returns a handle that fails" },
+  { pagedRow "sealAwait_healthy" ["ok"] ["healthy await"] with
+    mutant := "seal.closure_0: seal returns a handle that fails" },
   { pagedRow "open_healthy" ["ok"] ["healthy popen"] with
     mutant := "«open».closure_0: an open that completed reported as an error" },
   { pagedRow "scan_healthy" ["ok"] ["healthy scan"] with
@@ -270,6 +290,8 @@ def table : List Row := [
     mutant := "none: no mutant yet; wrong readers are refused in Lean (PagedReadTailWitness)" },
   { pagedRow "seal_spec" ["ok", "err", "crash"] ["seal"] with
     mutant := "seal.closure_0: seal leaves the partial page unwritten" },
+  { pagedRow "sealAwait_spec" ["ok", "err", "crash"] ["seal", "await"] with
+    mutant := "seal.closure_0: seal returns a spent handle" },
   { pagedRow "sealedSize_spec" ["ok"] ["sealed_size"] with
     mutant := "size: a sealed handle reports one byte more" },
   { pagedRow "sealedRead_spec" ["ok", "crash"] ["sealed_read"] with
@@ -278,6 +300,16 @@ def table : List Row := [
     mutant := "try_read_sync_into: Sealed::try_read_sync_into reads one byte later" },
   { pagedRow "sealedReadAt_spec" ["ok", "crash"] ["sealed_read_at"] with
     why := noRequest, mutant := "read_at.closure_0: Sealed::read_at reads one byte later" },
+  { pagedRow "sealedReadAtPast_spec" ["err"] ["sealed_read_at"] with
+    mutant := "checked_end: checked_end accepts a range past the view" },
+  { pagedRow "sealedReadUpTo_spec" ["ok", "err", "crash"] ["sealed_read_up_to"] with
+    note := "not judged: no differential case calls Sealed::read_up_to yet"
+    mutant := "none: no case calls it; a read that fails when fewer than len bytes are " ++
+      "available is refused in Lean (PagedMutants, sealedReadUpToExact_no_spec)" },
+  { pagedRow "sealedReadUpToSmall_spec" ["panic"] ["sealed_read_up_to"] with
+    note := "not judged: no differential case calls Sealed::read_up_to yet"
+    mutant := "none: no case calls it; a read that makes room for the bytes is refused in " ++
+      "Lean (PagedMutants, sealedReadUpToRoomy_no_spec)" },
   { pagedRow "sealedReplay_spec" ["ok", "err", "crash"] ["sealed_replay"] with
     note := "not judged: no differential case calls Sealed::replay yet"
     mutant := "none: no mutant yet; wrong replays are refused in Lean (PagedMutants)" },
@@ -315,11 +347,6 @@ def table : List Row := [
     mutant := "recover_pruning_boundary: a journal with no blob starts at 1" },
   { journalRow "init_spec" ["ok", "err", "crash"] ["jinit"] with
     mutant := "recover_bounds: a watermark at the recovered size taken for corruption" },
-  { journalRow "torn_crc" ["crash"] ["jsync"] with
-    note := "not judged: the clause bounds the torn exception to a checkpoint copy or a page that ends " ++
-      "in its own CRC-32C; a checksum coincidence is outside scope and no case produces one"
-    mutant := "none: an instance whose exception is not a checksum match is refused in Lean " ++
-      "(JournalMutants)" },
   { journalRow "torn_pin" ["crash"] ["jsync", "jcommit"] with
     note := "not judged: the clause pins the torn exception to a unit a reopen checks, torn at " ++
       "the world of the crash inside the sync or commit; a checksum coincidence is outside " ++
@@ -404,5 +431,59 @@ def render (tally : List ((String × String × String) × Nat)) (rows : List Row
     let cells := if r.note.isEmpty then cells else r.note
     let mutant := if r.mutant.isEmpty then "-" else r.mutant
     s!"| {r.spec} | {r.clause}{tag} | {steps} | {cells} | {mutant} |"
+
+/-- A line of the tally that the checkers print after `tally ` and that `run.sh` keeps in
+`differential/clauses-tally.txt`: a case function, a step token, an outcome and the number of
+matching cases that reached it, separated by tabs. -/
+def tallyLine (key : String × String × String) (n : Nat) : String :=
+  s!"{key.1}\t{key.2.1}\t{key.2.2}\t{n}"
+
+/-- The tally of the text of `clauses-tally.txt`. A line that starts with `#` is a comment. A
+key on two lines is an error, as `count` would add both. -/
+def parseTally (text : String) : Except String (List ((String × String × String) × Nat)) := do
+  let mut out : List ((String × String × String) × Nat) := []
+  for l in text.splitOn "\n" do
+    if l.isEmpty || l.startsWith "#" then continue
+    match l.splitOn "\t" with
+    | [fn, tok, o, n] =>
+      let some k := n.toNat? | throw s!"not a count: {l}"
+      if out.any (·.1 == (fn, tok, o)) then throw s!"a key on two lines: {l}"
+      out := ((fn, tok, o), k) :: out
+    | _ => throw s!"not four fields separated by tabs: {l}"
+  return out.reverse
+
+/-- The text of `CLAUSES.md` above its rows. -/
+def pageHead : List String := [
+  "# Interface clauses and the cases that drive them",
+  "",
+  "Generated by verification/lean/reports.sh and differential/run.sh",
+  "(Commonware/Differential/ClausesPage.lean) from the rows of",
+  "Commonware/Differential/Clauses.lean and the counts of the last run of run.sh, which it keeps",
+  "in clauses-tally.txt. Do not edit.",
+  "Per clause of the interface specifications (Proofs/Interface/*Spec.lean), and per public",
+  "function no clause states: the steps that call its public function on both sides, the",
+  "matching cases per outcome, and a mutant of mutants.py that violates the clause. An",
+  "outcome the clause states that no matching case reached shows why. -: an outcome the",
+  "clause does not state. healthy: the steps of a run with no injected failure and no crash",
+  "before them, where the checker fails an error the clause excludes.",
+  "",
+  "| specification | clause | case function and step | matching cases per outcome | mutant |",
+  "| --- | --- | --- | --- | --- |"]
+
+/-- The lines of `CLAUSES.md`: its head, the rows that the checker of the async cases counts,
+then those of the buffer programs. -/
+def page (tally : List ((String × String × String) × Nat)) : List String :=
+  pageHead ++ render tally (table.filter (!·.onIob)) ++ render tally (table.filter (·.onIob))
+
+/-- Each outcome that a row without a note states and that neither a matching case nor a
+reason covers, and each reason left for an outcome that a case reaches. -/
+def gaps (tally : List ((String × String × String) × Nat)) : List String :=
+  table.flatMap fun r =>
+    if !r.note.isEmpty then [] else
+    r.outcomes.filterMap fun o =>
+      match count tally r o, r.why.lookup o with
+      | 0, none => some s!"{r.spec} {r.clause}: no case reaches {o} and no reason says why"
+      | n + 1, some _ => some s!"{r.spec} {r.clause}: {n + 1} cases reach {o}: drop its reason"
+      | _, _ => none
 
 end Commonware.Differential.Clauses

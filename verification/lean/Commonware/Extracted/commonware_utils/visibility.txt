@@ -1,4 +1,4 @@
-# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 a3534c918db2788a0a5d3234c6440162
+# Provenance: extractor 0.0.1, rustc 1.102.0-nightly (3ef0c22cd 2026-11-11), targets.toml sip128 5dc9a3a32ca32597a1d59f6e3bb9ab2b
 field	commonware_utils.cache.Cache.capacity	internal
 field	commonware_utils.cache.Cache.free	internal
 field	commonware_utils.cache.Cache.ghost	internal
@@ -48,6 +48,12 @@ field	commonware_utils.futures.try_join_all.Indexed.index	internal
 field	commonware_utils.futures.try_join_all.Unordered.futures	internal
 field	commonware_utils.futures.try_join_all.Unordered.values	internal
 field	commonware_utils.sequence.vec_u64.VecU64._0	internal
+field	commonware_utils.thread_local.Cached._not_send	internal
+field	commonware_utils.thread_local.Cached.cache	internal
+field	commonware_utils.thread_local.Cached.value	internal
+field	commonware_utils.thread_local.TakeCleanup.armed	internal
+field	commonware_utils.thread_local.TakeCleanup.cache	internal
+field	commonware_utils.thread_local.TakeCleanup.cached	internal
 fn	commonware_utils.NonZero_U16.Widen_U64.widen	exported
 fn	commonware_utils.NonZero_U16.Widen_Usize.widen	exported
 fn	commonware_utils.U32.Widen_Usize.widen	exported
@@ -114,6 +120,15 @@ fn	commonware_utils.sequence.vec_u64.VecU64.EncodeSize.encode_size	exported
 fn	commonware_utils.sequence.vec_u64.VecU64.From_U64.«from»	exported
 fn	commonware_utils.sequence.vec_u64.VecU64.Read.read_cfg	exported
 fn	commonware_utils.sequence.vec_u64.VecU64.Write.write	exported
+fn	commonware_utils.thread_local.Cached.Deref.deref	exported
+fn	commonware_utils.thread_local.Cached.DerefMut.deref_mut	exported
+fn	commonware_utils.thread_local.Cached.Drop.drop	exported
+fn	commonware_utils.thread_local.Cached.Drop.drop.closure_0	internal
+fn	commonware_utils.thread_local.Cached.take	exported
+fn	commonware_utils.thread_local.Cached.take.closure_0	internal
+fn	commonware_utils.thread_local.TakeCleanup.Drop.drop	internal
+fn	commonware_utils.thread_local.TakeCleanup.Drop.drop.closure_0	internal
+fn	commonware_utils.thread_local.TakeCleanup.disarm	internal
 trait	commonware_utils.TryFromIterator	exported
 trait	commonware_utils.Widen	exported
 type	commonware_utils.cache.Admission	internal
@@ -134,3 +149,5 @@ type	commonware_utils.futures.try_join_all.Bounded	internal
 type	commonware_utils.futures.try_join_all.Indexed	internal
 type	commonware_utils.futures.try_join_all.Unordered	internal
 type	commonware_utils.sequence.vec_u64.VecU64	exported
+type	commonware_utils.thread_local.Cached	exported
+type	commonware_utils.thread_local.TakeCleanup	internal

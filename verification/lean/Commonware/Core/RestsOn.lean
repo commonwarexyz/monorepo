@@ -1109,6 +1109,28 @@ def unwindPatterns : IO (Array String) := do
       if l.endsWith "]" then inKey := false
   return out
 
+/-- The Rust path of the function whose body a generated definition is part of: its closures,
+its async body and its lend variants carry its name, and the targets key `unwind_edges`
+selects them with it (the extractor's typeck root). -/
+def unwindRoot (c : Name) : String :=
+  let part (n : Name) : String := match n with
+    | .str _ s => s
+    | .num _ k => toString k
+    | .anonymous => ""
+  let isClosure (s : String) : Bool :=
+    let digits := (s.toList.drop "closure_".length).takeWhile Char.isDigit
+    s.startsWith "closure_" && !digits.isEmpty
+  let parts := (c.components.map part).takeWhile (!isClosure ·)
+  let strip (s : String) : String :=
+    let s := if s.endsWith "'lend" then String.ofList (s.toList.take (s.length - 5)) else s
+    if s.endsWith "'" then String.ofList s.toList.dropLast else s
+  "::".intercalate (parts.map strip)
+
+/-- Whether a pattern of `unwind_edges` selects the generated definition `c`. -/
+def unwindSelected (patterns : Array String) (c : Name) : Bool :=
+  let path := (unwindRoot c).toList
+  patterns.any fun p => globMatch p.toList path
+
 /-- The part of README.md that the page writes: what the listed theorems show and rest on,
 counted. `extraAxioms` is the number of headlines with an axiom beyond Lean's three, `known`
 the number of known defects of the translation that TRUST.md lists, `coverage` the summary

@@ -26,6 +26,8 @@ and `BytesMut::extend_from_slice` are the capacity overflow of a growth.
  const_hex::encode             as_ref                    data               crash
  BufMut::put (default, &mut)   src.remaining()           src                crash
  array::from_fn'lend           the second call           the callable       crash
+ array::from_fn'lend           the second call           the first element  crash
+ <[T]>::to_vec                 the second clone          the first clone    crash
  drop of a Range              the drop of start         end                crash
  drop of a pair                the drop of the first     the second         crash
  drop of ((a, b), c)           the drop of a             b, then c          crash
@@ -195,6 +197,35 @@ structure LoudEnd where
   abort : Bool
 
 instance : core.marker.Destruct LoudEnd := ⟨fun e => if e.abort then M.abort else M.panic⟩
+
+/-- The callable of `from_fn`: index 0 gives an element whose drop aborts, index 1 panics after
+the drops its caller lends it, and its drop runs nothing. -/
+def secondPanicsLoud : Commonware.Std.FnSt Unit (Unit → Usize → M (LoudEnd × Unit)) :=
+  Commonware.Std.FnSt.ofParts
+    (fun lent s i => if i.val = 0 then pure (⟨true⟩, ()) else M.unwinding (lent.map (· s)) M.panic)
+    () (fun _ => pure ())
+
+/-- `array::from_fn` of length 2 whose second call panics: the `Guard` drops the first element. -/
+theorem from_fn_drops_made_when_call_panics (w : World) :
+    (core.array.from_fn'lend (T := LoudEnd) (N := ⟨2⟩) secondPanicsLoud).result w = .crash w := by
+  have h : (core.array.from_fn'lend (T := LoudEnd) (N := ⟨2⟩) secondPanicsLoud).run 0 w
+      = .crash w := rfl
+  exact (M.result_eq_run _ w 0 (by rw [h]; intro e; cases e)).trans h
+
+/-- An element whose clone panics when `boom` is set and whose drop aborts the process. -/
+structure LoudClone where
+  boom : Bool
+
+instance : core.clone.Clone LoudClone := ⟨fun c => if c.boom then M.panic else pure c⟩
+instance : core.marker.Destruct LoudClone := ⟨fun _ => M.abort⟩
+
+/-- `<[T]>::to_vec` whose second clone panics: `DropGuard` leaves the first clone to the drop of
+the vector. -/
+theorem to_vec_drops_made_when_clone_panics (w : World) :
+    (alloc.slice.Slice.to_vec #[LoudClone.mk false, LoudClone.mk true]).result w = .crash w := by
+  have h : (alloc.slice.Slice.to_vec #[LoudClone.mk false, LoudClone.mk true]).run 0 w
+      = .crash w := rfl
+  exact (M.result_eq_run _ w 0 (by rw [h]; intro e; cases e)).trans h
 
 /-- Dropping `start..end` where the drop of `start` panics: drop glue still drops `end`. -/
 theorem range_drops_end_when_start_panics (w : World) :

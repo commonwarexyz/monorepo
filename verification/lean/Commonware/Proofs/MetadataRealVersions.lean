@@ -244,7 +244,7 @@ theorem InitSteps.versions (part : String) (w0 : World) :
         (dv_cut hr.idle hs.2 _ fun _ _ _ _ _ h => dv_interrupt_open h))
   read b off len _ _ _ hs := b.always_read_at off len hs
   close b _ _ _ hs := b.always_close hs
-  sync b _ _ _ hs := b.always_sync hs
+  sync b _ _ _ _ hs := b.always_sync hs
   reset i j b bj bytes bytesj w hr hO hi hj hi2 hj2 hij himg hs := by
     obtain ⟨f, hf, -, -⟩ := hi.handle
     have hiss : Issuable w (.resize b.id 0) := Runtime.issuable_resize (by rw [hf]; rfl) _
