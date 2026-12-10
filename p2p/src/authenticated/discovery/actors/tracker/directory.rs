@@ -140,7 +140,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
         let metrics = Metrics::init(&context);
         let _ = metrics.tracked.try_set(peers.len() - 1); // Exclude self
 
-        Self {
+        let directory = Self {
             context,
             myself,
             allow_private_ips: cfg.allow_private_ips,
@@ -157,7 +157,11 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite, G: Clone + E
             releaser,
             reservations: 0,
             metrics,
+        };
+        for peer in directory.peers.keys() {
+            directory.sync_known(peer);
         }
+        directory
     }
 
     /// Releases reservation `id` of a peer.
@@ -3350,7 +3354,7 @@ mod tests {
                     .unwrap();
             }
 
-            let verify_keyed = |signed: &Signed<PublicKey, Signature>, suite: u8| {
+            let verify_named = |signed: &Signed<PublicKey, Signature>, suite: u8| {
                 let Signed::Named(info) = signed else {
                     return false;
                 };
@@ -3383,10 +3387,10 @@ mod tests {
                 infos.pop()
             };
             let first = record(&mut directory, 1).unwrap();
-            assert!(verify_keyed(&first, 1));
-            assert!(!verify_keyed(&first, 2));
+            assert!(verify_named(&first, 1));
+            assert!(!verify_named(&first, 2));
             let second = record(&mut directory, 2).unwrap();
-            assert!(verify_keyed(&second, 2));
+            assert!(verify_named(&second, 2));
 
             // Nothing is shared for a suite without a key or whose record does not verify.
             assert!(record(&mut directory, 3).is_none());
@@ -3401,7 +3405,7 @@ mod tests {
 
             // A greeting is signed for the suite of its connection.
             let greeting = directory.greeting(&2).unwrap();
-            assert!(verify_keyed(&greeting, 2));
+            assert!(verify_named(&greeting, 2));
             assert!(directory.greeting(&3).is_none());
 
             // Evicting the set of a suite drops the record held for it.
@@ -3409,6 +3413,62 @@ mod tests {
             let record = directory.peers.get(&local).unwrap();
             assert!(record.sharable(&1).is_none());
             assert!(record.sharable(&2).is_some());
+        });
+    }
+
+    #[test]
+    fn test_init_syncs_known_suites_for_bootstrappers() {
+        struct NamedSuite;
+        impl types::Keys<PublicKey, u8, Signature> for NamedSuite {
+            fn supports(&self, _: &u8) -> bool {
+                true
+            }
+            fn sign(&self, _: &u8, _: &[u8], _: &[u8]) -> Option<Signature> {
+                None
+            }
+            fn verify(&self, _: &PublicKey, _: &u8, _: &[u8], _: &[u8], _: &Signature) -> bool {
+                false
+            }
+            fn is_keyed(&self, _: &PublicKey, suite: &u8) -> bool {
+                *suite == 0
+            }
+            fn local_is_keyed(&self, suite: &u8) -> bool {
+                *suite == 0
+            }
+            fn scheme(&self, suite: &u8) -> Option<u8> {
+                (*suite != 0).then_some(*suite)
+            }
+        }
+
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let local = PrivateKey::from_seed(0);
+            let bootstrapper = PrivateKey::from_seed(1).public_key();
+            let myself = Myself {
+                public_key: local.public_key(),
+                ingress: test_socket().into(),
+                timestamp: 0,
+                namespace: NAMESPACE.to_vec(),
+                keys: Arc::new(NamedSuite),
+            };
+            let known = KnownSuites::default();
+            let _directory = Directory::init(
+                context.child("directory"),
+                vec![(bootstrapper.clone(), test_socket().into(), Some(2u8))],
+                myself,
+                known.clone(),
+                Config {
+                    allow_private_ips: true,
+                    allow_dns: true,
+                    max_sets: NZUsize!(2),
+                    dial_fail_limit: 1,
+                    block_duration: Duration::from_secs(10),
+                    peer_connection_cooldown: Duration::from_secs(1),
+                },
+                new_releaser(context.child("releaser")),
+            );
+
+            assert_eq!(known.read().get(&bootstrapper), Some(&vec![(2u8, 2u8)]));
         });
     }
 }

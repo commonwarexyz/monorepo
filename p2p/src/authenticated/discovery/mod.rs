@@ -68,8 +68,9 @@
 //! self-delimited, a receiver decodes named greetings and gossip without consulting peer sets and
 //! verifies each record against the tracked suites it holds for that `(name, scheme)` pair. A
 //! record whose `(name, scheme)` matches no tracked suite is skipped so peer-set skew does not
-//! drop other records in the same message. Assigning a fresh scheme byte when rotating a peer's
-//! key keeps stale records from an evicted set from failing verification against the new key.
+//! drop other records in the same message. Assigning a fresh scheme byte across a whole new peer
+//! set separates its records from stale records of an evicted set; a fresh scheme byte must be
+//! shared across all peers in that set rather than applied to a single rotated peer alone.
 //!
 //! ## Discovery
 //!
@@ -102,9 +103,9 @@
 //! _Warning: If peers are not synchronized on the peer set composition at a given index,
 //! discovery messages can be misinterpreted. A peer might associate a bit vector index with the
 //! wrong peer or fail to parse the vector if its length doesn't match the expected set size.
-//! Peers that share a set index must also agree on the key the set gives each primary peer so
-//! bit-vector replies carry records the requester tracks. The application layer is
-//! responsible for ensuring peer set synchronization._
+//! Peers that share a set index must also agree on the suite (both the key and the scheme byte)
+//! the set gives each primary peer so greetings and bit-vector replies carry records the
+//! requester tracks. The application layer is responsible for ensuring peer set synchronization._
 //!
 //! Due to their small size, these `BitVec` messages are exchanged periodically (configured by
 //! `gossip_bit_vec_frequency` in the [Config]) between connected peers. This serves as both a
@@ -433,17 +434,17 @@ pub trait Records<N: Array, S>: Clone + Send + Sync + 'static {
     /// Returns `false` if there is no configuration for the suite.
     fn local_is_keyed(&self, suite: &S) -> bool;
 
-    /// Returns the scheme byte carried in keyed address records signed under `suite`, or `None`
+    /// Returns the scheme byte carried in named address records signed under `suite`, or `None`
     /// if the suite has no scheme byte or no configuration was added for it.
-    fn scheme(&self, _suite: &S) -> Option<u8> {
-        None
-    }
+    ///
+    /// Every suite that this upgrader accepts for a peer must either satisfy
+    /// [Self::local_is_keyed] (legacy keyed greeting) or return `Some(scheme)` here (named
+    /// greeting).
+    fn scheme(&self, suite: &S) -> Option<u8>;
 
     /// Returns the configuration to read a [Self::Signature] made by a key of the name's own type
     /// (for legacy `Peers` gossip), or `None` when peer names are not signing keys.
-    fn keyed_signature_cfg(&self) -> Option<<Self::Signature as Read>::Cfg> {
-        None
-    }
+    fn keyed_signature_cfg(&self) -> Option<<Self::Signature as Read>::Cfg>;
 
     /// Returns whether `signature` verifies `message` in `namespace` under the key `name`
     /// itself is.
@@ -451,13 +452,11 @@ pub trait Records<N: Array, S>: Clone + Send + Sync + 'static {
     /// Returns `false` when peer names are not signing keys or `name` does not decode as one.
     fn verify_keyed(
         &self,
-        _name: &N,
-        _namespace: &[u8],
-        _message: &[u8],
-        _signature: &Self::Signature,
-    ) -> bool {
-        false
-    }
+        name: &N,
+        namespace: &[u8],
+        message: &[u8],
+        signature: &Self::Signature,
+    ) -> bool;
 }
 
 /// An upgrader that authenticates connections and signs and verifies discovery address records
