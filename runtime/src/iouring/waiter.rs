@@ -11,13 +11,19 @@
 //! even though their IDs still resolve in the slab. Outstanding storage SQEs
 //! are also counted on their own.
 //!
-//! Observer wakers, detached publications, and owners ready for destruction are handed
-//! to [`Deferred`]. The worker invokes callbacks after releasing its local borrow.
+//! This module also owns the kernel's `user_data` tags. An operation SQE
+//! carries its waiter's ID, the slot index in the low 32 bits and the low 32
+//! bits of the generation above them, which [`Waiters::stage`] applies once the
+//! request has built the SQE. No slot uses [`RESERVED_INDEX`], which the two
+//! control tags share: [`CANCEL`] for cancellation SQEs and [`RING_WAIT`] for
+//! the ring's futex wait. The driver matches both before it looks up a waiter.
+//!
+//! Observer wakers, detached publications, and owners ready for destruction are handed to
+//! [`Deferred`]. The worker invokes callbacks after releasing its local borrow.
 
 use super::{
-    operation::Observation,
-    request::{Request, RequestOutput},
-    runtime::Deferred,
+    deferred::Deferred,
+    request::{Request, RequestOutput, WaiterState},
     slab::{Id, Slab},
     sys::SqueueEntry,
 };
@@ -28,13 +34,30 @@ use std::{mem, task::Waker, time::Instant};
 /// Kernel completion identity packed into an SQE's `user_data` field.
 pub type UserData = u64;
 
+/// Slot index reserved for control completions.
+pub const RESERVED_INDEX: u32 = u32::MAX;
+
+/// Completion tag for control SQEs: cancellations, which post CQEs only on
+/// failure, and the test-only NOP.
+pub const CANCEL: UserData = RESERVED_INDEX as UserData;
+
+/// Completion tag for the ring futex wait.
+pub const RING_WAIT: UserData = UserData::MAX;
+
+// Both control tags carry the index that no waiter slot uses, so no operation
+// CQE can carry either, and they differ, so the driver tells them apart.
+const _: () = assert!(CANCEL as u32 == RESERVED_INDEX);
+const _: () = assert!(RING_WAIT as u32 == RESERVED_INDEX);
+const _: () = assert!(CANCEL != RING_WAIT);
+
 /// Slab identity used for operation SQE/CQE `user_data`.
 ///
 /// Userspace retains the full generation. Kernel `user_data` packs the index in
-/// the low 32 bits and the low 32 generation bits in the high 32 bits.
-/// An operation CQE cannot be stale because its slot cannot recycle before it
+/// the low 32 bits and the low 32 generation bits in the high 32 bits. An
+/// operation CQE cannot be stale because its slot cannot recycle before it
 /// arrives, so completion lookup recovers the full identity from the live slot.
-/// Cancellation CQEs use a separate token handled by the driver.
+/// Control completions use the reserved tags [`CANCEL`] and [`RING_WAIT`],
+/// which the driver handles.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WaiterId(pub Id);
 
@@ -51,18 +74,6 @@ impl WaiterId {
     const fn from_user_data(user_data: UserData) -> (u32, u32) {
         (user_data as u32, (user_data >> 32) as u32)
     }
-}
-
-/// Lifecycle state of a tracked request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WaiterState {
-    /// Request is still tracked and has not transitioned to cancellation.
-    Active,
-    /// Cancellation was requested.
-    ///
-    /// The driver completes queued requests locally and schedules async cancel
-    /// for in-flight requests. In-flight resources stay owned until the operation CQE.
-    CancelRequested,
 }
 
 /// Destination of a logical request's terminal output.
@@ -113,6 +124,16 @@ pub enum CompletionOutcome {
     Requeue(WaiterId),
     /// Terminal status the driver must pass to [`Waiters::finish`] for this ID.
     Complete(WaiterId, Result<(), Error>),
+}
+
+/// Inspection without cloning or invoking the observer's waker.
+pub enum Observation {
+    /// The request has completed and relinquished its output.
+    Ready(RequestOutput),
+    /// The installed waker already matches the current task.
+    Pending,
+    /// A new waker must be cloned outside the worker borrow.
+    Refresh,
 }
 
 /// Tracks logical requests and the state needed to complete them.
@@ -168,7 +189,7 @@ impl Waiters {
     pub fn insert(&mut self, request: Request, observer: Observer) -> WaiterId {
         let id = self.entries.insert_with(|id| {
             // Reserve the maximum index for cancellation and ring wait tokens.
-            assert!(id.index < u32::MAX, "waiter slot index overflow");
+            assert!(id.index < RESERVED_INDEX, "waiter slot index overflow");
             Entry::Pending(Waiter {
                 state: WaiterState::Active,
                 in_flight: false,
@@ -444,9 +465,12 @@ impl Waiters {
 
     /// Stage the next SQE for a waiter.
     ///
-    /// Marks the request in flight before returning the SQE. The driver retires
-    /// cancelled requests before staging or at their operation CQE.
-    /// Panics if the ID is not pending, is cancelled, or already has an SQE in flight.
+    /// Tags the SQE with the waiter's `user_data`. Marks the request in flight
+    /// before returning the SQE. The driver retires cancelled requests before
+    /// staging or at their operation CQE. The waiter retains all descriptors,
+    /// buffers and scratch memory referenced by the SQE until its operation
+    /// CQE, including after cancellation is requested. Panics if the ID is not
+    /// pending, is cancelled, or already has an SQE in flight.
     pub fn stage(&mut self, id: WaiterId) -> SqueueEntry {
         let waiter = self.get_mut(id).expect("stage called for untracked waiter");
         assert!(
@@ -464,7 +488,7 @@ impl Waiters {
 
         // Construction can reject an invalid buffer range. Until it
         // succeeds, cleanup must remain able to finish the request locally.
-        let sqe = waiter.request.build_sqe(id);
+        let sqe = waiter.request.build_sqe().with_user_data(id.user_data());
         waiter.in_flight = true;
         if waiter.request.is_storage() {
             self.storage_in_flight += 1;
@@ -544,11 +568,11 @@ pub mod tests {
         iouring::{
             request::{
                 Cache, ConnectRequest, PollRequest, ReadAtRequest, RecvRequest, ResizeRequest,
-                SendRequest, SyncRequest, WriteAtRequest, WriteAtState,
+                SendRequest, SyncRequest, WriteAtRequest, WriteIntent,
             },
             slab::tests::set_generation,
         },
-        storage::{hold::Hold, iouring::Shared},
+        storage::{hold::Hold, iouring::open::Shared},
     };
     use commonware_utils::channel::oneshot::error::TryRecvError;
     use std::{
@@ -620,8 +644,8 @@ pub mod tests {
     /// exercise slot lifecycle without submitting kernel work.
     fn make_sync_request() -> Request {
         let file = make_file(File::from(make_socket_fd()));
-        file.tracker.write();
-        file.tracker.complete();
+        file.record_mutation();
+        file.complete_mutation();
         Request::Sync(SyncRequest::new(file))
     }
 
@@ -664,7 +688,7 @@ pub mod tests {
             make_file(File::from(make_socket_fd())),
             0,
             IoBufs::from(IoBuf::from(b"hello")).into(),
-            WriteAtState::Writing,
+            WriteIntent::Plain,
             Cache::Enabled,
         ))
     }
@@ -700,7 +724,9 @@ pub mod tests {
             let permit = mutex.clone().try_lock_owned().unwrap();
             assert!(waiters.acquire_durability(id, permit).is_none());
         }
-        waiters.stage(id)
+        let sqe = waiters.stage(id);
+        assert_eq!(sqe.user_data(), id.user_data());
+        sqe
     }
 
     /// Apply a terminal simulated CQE and finish its request.
@@ -912,7 +938,7 @@ pub mod tests {
         let mut waiters = Waiters::new(5);
         let mut deferred = Deferred::default();
         let file = make_file(File::from(make_socket_fd()));
-        file.tracker.write();
+        file.record_mutation();
 
         let read = waiters.insert(make_read_request(), observer());
         let write = waiters.insert(make_write_request(), observer());

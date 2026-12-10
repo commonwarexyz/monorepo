@@ -18,7 +18,7 @@ use super::{
     mailbox::{Mailbox, Message},
     request::{Request, RequestOutput, SyncRequest},
     runtime::Local,
-    waiter::{Observer, WaiterId},
+    waiter::{Observation, Observer, WaiterId},
 };
 use crate::Error;
 use commonware_utils::channel::oneshot;
@@ -29,16 +29,6 @@ use std::{
     sync::{Arc, Weak},
     task::{Context, Poll},
 };
-
-/// Inspection without cloning or invoking the observer's waker.
-pub enum Observation {
-    /// The request has completed and relinquished its output.
-    Ready(RequestOutput),
-    /// The installed waker already matches the current task.
-    Pending,
-    /// A new waker must be cloned outside the worker borrow.
-    Refresh,
-}
 
 /// Ownership retained between polls.
 enum State {
@@ -251,7 +241,7 @@ pub mod tests {
             request::{RecvRequest, SendRequest},
             sleep::Sleep,
         },
-        storage::{hold::Hold, iouring::Shared},
+        storage::{hold::Hold, iouring::open::Shared},
         utils::{extract_panic_message, reschedule},
     };
     use commonware_utils::sync::Mutex;
@@ -885,7 +875,7 @@ pub mod tests {
         let shared = Shared::detached(file, hold);
 
         let (operation, release) = runner().start(|_| async {
-            let gate = shared.durability.clone();
+            let gate = shared.gate().clone();
             let mailbox = Local::current().unwrap().borrow().mailbox.clone();
             let (acquired, ready) = mpsc::channel();
             let release = thread::spawn(move || {
@@ -1233,7 +1223,7 @@ pub mod tests {
 
         let outcome = runner().start(|_| async move {
             // Hold the open's permit so the sync waits for it in the driver.
-            let permit = shared.durability.clone().try_lock_owned().unwrap();
+            let permit = shared.gate().clone().try_lock_owned().unwrap();
             let mut sync = Operation::register(Request::Sync(SyncRequest::new(shared.clone())));
             assert!(poll!(&mut sync).is_pending());
 

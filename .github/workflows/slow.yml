@@ -236,7 +236,7 @@ jobs:
         tool: just@1.59.0,cargo-nextest@0.9.152
     - name: Run miri tests
       run: |
-        just miri -p commonware-runtime -p commonware-utils -p commonware-p2p --partition slice:${{matrix.partition}}/12
+        just miri -p commonware-runtime -p commonware-utils -p commonware-p2p -p commonware-cryptography --partition slice:${{matrix.partition}}/12
         just -f allocator/justfile bcmalloc-miri --partition slice:${{matrix.partition}}/12
         just miri-lenient -p commonware-parallel --partition slice:${{matrix.partition}}/12
 
