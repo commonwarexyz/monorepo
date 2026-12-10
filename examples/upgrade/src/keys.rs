@@ -5,7 +5,7 @@ use crate::{
         Era, FnDsaPrivateKey, FnDsaPublicKey, KEM, MAX_HANDSHAKE_AGE, MlDsaPrivateKey,
         MlDsaPublicKey, NAMESPACE, Plan, SYNCHRONY_BOUND,
     },
-    types::{Bls, FnDsa, MlDsa, Provider, PublicKey, multi_scheme},
+    types::{Bls, FnDsa, MlDsa, Provider, PublicKey, indexed_scheme},
 };
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::{
@@ -15,7 +15,7 @@ use commonware_cryptography::{
         ops::compute_public,
         variant::{MinSig, Variant},
     },
-    certificate::{ConstantProvider, multi},
+    certificate::{ConstantProvider, indexed},
     ed25519,
 };
 use commonware_math::algebra::Random as _;
@@ -265,8 +265,8 @@ impl Network {
 
     /// Returns the provider marshal verifies certificates with. `schedule` names the scheme of
     /// each epoch the node has entered.
-    pub fn provider(&self, schedule: multi::Schedule<Epoch, Era>) -> Provider {
-        multi_scheme::Provider::new(
+    pub fn provider(&self, schedule: indexed::Index<Epoch, Era>) -> Provider {
+        indexed_scheme::Provider::new(
             schedule,
             ConstantProvider::new(Bls::verifier(NAMESPACE, self.bls_participants())),
             ConstantProvider::new(MlDsa::verifier(NAMESPACE, self.ml_dsa_participants())),

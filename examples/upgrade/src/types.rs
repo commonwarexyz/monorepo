@@ -32,11 +32,11 @@ pub type MlDsa = MlDsaScheme<PublicKey>;
 pub type FnDsa = FnDsaScheme<PublicKey>;
 
 /// Flat static-dispatch multi-era verifier generated over all three schemes.
-pub mod multi_scheme {
+pub mod indexed_scheme {
     use super::{Bls, Epoch, FnDsa, MlDsa};
-    use commonware_cryptography::impl_certificate_multi;
+    use commonware_cryptography::impl_certificate_indexed;
 
-    impl_certificate_multi!(
+    impl_certificate_indexed!(
         Epoch;
         Classical => Bls,
         MlDsa => MlDsa,
@@ -52,7 +52,7 @@ pub mod multi_scheme {
 ///   records         CUPS V0                    CUPS V1                          CUPS V1
 ///   certificates    BLS12-381 multisig         ML-DSA-65                        FN-DSA-512
 /// ```
-pub use multi_scheme::{Certificate, Era, Scheme};
+pub use indexed_scheme::{Certificate, Kind as Era, Scheme};
 
 impl Era {
     /// All eras supported by this example.
@@ -79,7 +79,7 @@ impl Era {
 }
 
 /// Supplies marshal with the scheme of each epoch.
-pub type Provider = multi_scheme::Provider<
+pub type Provider = indexed_scheme::Provider<
     ConstantProvider<Bls, Epoch>,
     ConstantProvider<MlDsa, Epoch>,
     ConstantProvider<FnDsa, Epoch>,

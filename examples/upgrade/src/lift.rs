@@ -92,7 +92,7 @@ mod tests {
     };
     use commonware_cryptography::{
         Hasher as _, Sha256,
-        certificate::{Provider as _, multi},
+        certificate::{Provider as _, indexed},
     };
     use commonware_parallel::Sequential;
     use commonware_utils::{NZU64, non_empty, sync::Mutex, test_rng};
@@ -225,7 +225,7 @@ mod tests {
         assert!(matches!(mldsa_fin.certificate, Certificate::MlDsa(_)));
         assert!(matches!(fn_dsa_fin.certificate, Certificate::FnDsa(_)));
 
-        let schedule = multi::Schedule::new();
+        let schedule = indexed::Index::new();
         schedule.set(Epoch::new(1), Era::Classical);
         schedule.set(Epoch::new(2), Era::MlDsa);
         schedule.set(Epoch::new(3), Era::FnDsa);
