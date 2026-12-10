@@ -62,15 +62,17 @@
 
 use crate::{
     merkle::{
-        self, Family, Graftable, Location, Position, Readable, hasher::Hasher as HasherTrait,
+        self, Family, Graftable, Location, Position, Readable,
+        hasher::{Hasher as HasherTrait, MIN_HASH_MANY, has_wide_simd, node_digest_pairs},
         storage::Storage as StorageTrait,
     },
     qmdb,
 };
-use commonware_cryptography::Hasher;
-use commonware_parallel::Strategy;
+use commonware_codec::FixedSize;
+use commonware_cryptography::{Digest, Hasher};
+use commonware_parallel::{Sequential, Strategy};
 use commonware_utils::bitmap::BitMap;
-use core::{cmp::Ordering, marker::PhantomData};
+use core::{cmp::Ordering, marker::PhantomData, num::NonZeroUsize};
 use tracing::debug;
 
 /// Get the grafting height for a bitmap with chunk size determined by N.
@@ -119,18 +121,145 @@ fn grafted_leaf_digest<H: Hasher>(
     }
 }
 
+#[inline(never)]
+fn grafted_leaf_digests_64<H: Hasher, const N: usize>(
+    slice: &[(usize, H::Digest, [u8; N])],
+) -> Vec<(usize, H::Digest)> {
+    let mut out = Vec::with_capacity(slice.len());
+    let mut bufs = [[0u8; 64]; 16];
+    let mut slot_pos = [0usize; 16];
+    let mut pending = 0usize;
+    for &(chunk_idx, ops_root, chunk) in slice {
+        if chunk.iter().all(|&b| b == 0) {
+            out.push((chunk_idx, ops_root));
+            continue;
+        }
+        let pos = out.len();
+        out.push((chunk_idx, H::Digest::EMPTY));
+        bufs[pending][..32].copy_from_slice(&chunk);
+        bufs[pending][32..64].copy_from_slice(ops_root.as_ref());
+        slot_pos[pending] = pos;
+        pending += 1;
+        if pending == 16 {
+            let digests = H::hash_many(&bufs[..16], &Sequential);
+            for i in 0..16 {
+                out[slot_pos[i]].1 = digests[i];
+            }
+            pending = 0;
+        }
+    }
+    if pending >= MIN_HASH_MANY {
+        let digests = H::hash_many(&bufs[..pending], &Sequential);
+        for i in 0..pending {
+            out[slot_pos[i]].1 = digests[i];
+        }
+    } else if pending > 0 {
+        let hasher = qmdb::hasher::<H>();
+        for i in 0..pending {
+            out[slot_pos[i]].1 = hasher.digest(&bufs[i]);
+        }
+    }
+    out
+}
+
+#[inline(never)]
+fn grafted_leaf_digests_generic<H: Hasher, const N: usize>(
+    slice: &[(usize, H::Digest, [u8; N])],
+) -> Vec<(usize, H::Digest)> {
+    let digest_size = <H::Digest as FixedSize>::SIZE;
+    let msg_len = N + digest_size;
+    let mut out = Vec::with_capacity(slice.len());
+    let mut scratch = Vec::with_capacity(msg_len * 16);
+    let mut slot_pos = [0usize; 16];
+    let mut pending = 0usize;
+    for &(chunk_idx, ops_root, chunk) in slice {
+        if chunk.iter().all(|&b| b == 0) {
+            out.push((chunk_idx, ops_root));
+            continue;
+        }
+        let pos = out.len();
+        out.push((chunk_idx, H::Digest::EMPTY));
+        scratch.extend_from_slice(&chunk);
+        scratch.extend_from_slice(ops_root.as_ref());
+        slot_pos[pending] = pos;
+        pending += 1;
+        if pending == 16 {
+            let mut slices: [&[u8]; 16] = [&[]; 16];
+            for (i, slot) in slices.iter_mut().enumerate() {
+                *slot = &scratch[i * msg_len..(i + 1) * msg_len];
+            }
+            let digests = H::hash_many(&slices, &Sequential);
+            for i in 0..16 {
+                out[slot_pos[i]].1 = digests[i];
+            }
+            scratch.clear();
+            pending = 0;
+        }
+    }
+    if pending >= MIN_HASH_MANY {
+        let mut slices: [&[u8]; 16] = [&[]; 16];
+        for (i, slot) in slices[..pending].iter_mut().enumerate() {
+            *slot = &scratch[i * msg_len..(i + 1) * msg_len];
+        }
+        let digests = H::hash_many(&slices[..pending], &Sequential);
+        for i in 0..pending {
+            out[slot_pos[i]].1 = digests[i];
+        }
+    } else if pending > 0 {
+        let hasher = qmdb::hasher::<H>();
+        for i in 0..pending {
+            out[slot_pos[i]].1 = hasher.digest(&scratch[i * msg_len..(i + 1) * msg_len]);
+        }
+    }
+    out
+}
+
 /// Compute the grafted leaf digest of each resolved `(chunk_idx, chunk_ops_digest, chunk)` triple.
 pub(super) fn grafted_leaf_digests<H: Hasher, S: Strategy, const N: usize>(
     strategy: &S,
     inputs: Vec<(usize, H::Digest, [u8; N])>,
 ) -> Vec<(usize, H::Digest)> {
-    strategy.map_init_collect_vec(
-        inputs,
-        || qmdb::hasher::<H>(),
-        |h, (chunk_idx, chunk_ops_digest, chunk)| {
-            (chunk_idx, grafted_leaf_digest(h, &chunk, chunk_ops_digest))
-        },
-    )
+    if inputs.len() < MIN_HASH_MANY {
+        let hasher = qmdb::hasher::<H>();
+        return inputs
+            .into_iter()
+            .map(|(chunk_idx, ops_root, chunk)| {
+                (chunk_idx, grafted_leaf_digest(&hasher, &chunk, ops_root))
+            })
+            .collect();
+    }
+    if !has_wide_simd() {
+        return strategy.map_init_collect_vec(
+            inputs,
+            || qmdb::hasher::<H>(),
+            |h, (chunk_idx, chunk_ops_digest, chunk)| {
+                (chunk_idx, grafted_leaf_digest(h, &chunk, chunk_ops_digest))
+            },
+        );
+    }
+    let use_64 = N == 32 && <H::Digest as FixedSize>::SIZE == 32;
+    let parts = strategy.run_batches(inputs.len(), NonZeroUsize::MIN, 1, |batches| {
+        batches.map_collect_vec(
+            |ranges| ranges,
+            |range| {
+                let slice = &inputs[range];
+                if use_64 {
+                    grafted_leaf_digests_64::<H, N>(slice)
+                } else {
+                    grafted_leaf_digests_generic::<H, N>(slice)
+                }
+            },
+        )
+    });
+    let mut iter = parts.into_iter();
+    let Some(mut first) = iter.next() else {
+        return Vec::new();
+    };
+    first.reserve(inputs.len().saturating_sub(first.len()));
+    for part in iter {
+        first.extend(part);
+    }
+    first
 }
 
 /// Return the number of root peaks whose covered leaves end on or before `inactivity_floor`, while
@@ -241,6 +370,35 @@ impl<F: Graftable, H: HasherTrait<F>> GraftedHasher<F, H> {
             _family: PhantomData,
         }
     }
+
+    #[inline(never)]
+    fn node_digest_many_batched(
+        &self,
+        nodes: &[(Position<F>, H::Digest, H::Digest)],
+        out: &mut [H::Digest],
+    ) {
+        if nodes.len() <= 16 {
+            let mut mapped = [(Position::new(0), H::Digest::EMPTY, H::Digest::EMPTY); 16];
+            for (dst, &(pos, left, right)) in mapped.iter_mut().zip(nodes) {
+                *dst = (
+                    grafted_to_ops_pos::<F>(pos, self.grafting_height),
+                    left,
+                    right,
+                );
+            }
+            self.inner.node_digest_many(&mapped[..nodes.len()], out);
+            return;
+        }
+        let mut mapped = Vec::with_capacity(nodes.len());
+        for &(pos, left, right) in nodes {
+            mapped.push((
+                grafted_to_ops_pos::<F>(pos, self.grafting_height),
+                left,
+                right,
+            ));
+        }
+        self.inner.node_digest_many(&mapped, out);
+    }
 }
 
 impl<F: Graftable, H: HasherTrait<F>> HasherTrait<F> for GraftedHasher<F, H> {
@@ -284,6 +442,19 @@ impl<F: Graftable, H: HasherTrait<F>> HasherTrait<F> for GraftedHasher<F, H> {
                 right_right,
             ),
         ])
+    }
+
+    fn node_digest_many(
+        &self,
+        nodes: &[(Position<F>, Self::Digest, Self::Digest)],
+        out: &mut [Self::Digest],
+    ) {
+        assert_eq!(nodes.len(), out.len());
+        if !has_wide_simd() || nodes.len() < MIN_HASH_MANY {
+            node_digest_pairs(self, nodes, out);
+            return;
+        }
+        self.node_digest_many_batched(nodes, out);
     }
 }
 
@@ -583,7 +754,9 @@ mod tests {
     };
     use commonware_cryptography::{Sha256, sha256};
     use commonware_macros::test_traced;
+    use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
     use commonware_runtime::{Runner, deterministic};
+    use commonware_utils::NZUsize;
 
     /// MMR has no pending state, so every supplied chunk should be treated as graftable during
     /// verification. Tests use this sentinel to avoid threading the actual chunk count through
@@ -1444,5 +1617,84 @@ mod tests {
             exercised_pending > 0,
             "expected to exercise at least one multi-peak pending chunk"
         );
+    }
+
+    #[test]
+    fn test_batched_grafted_digests_match_single() {
+        let std_hasher = qmdb::hasher::<Sha256>();
+        let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+
+        // Check both the 64-byte fast path (N=32) and generic path (N=16) across tails and
+        // all-zero identity chunks.
+        for count in [0usize, 1, 6, 7, 15, 16, 23, 40] {
+            let inputs_32: Vec<(usize, <Sha256 as Hasher>::Digest, [u8; 32])> = (0..count)
+                .map(|i| {
+                    let mut chunk = [0u8; 32];
+                    if i % 4 != 0 {
+                        chunk[i % 32] = (i as u8).wrapping_mul(19).wrapping_add(1);
+                    }
+                    (i, Sha256::hash(&[&(i as u64).to_be_bytes()]), chunk)
+                })
+                .collect();
+            let expected_32: Vec<_> = inputs_32
+                .iter()
+                .map(|&(idx, root, chunk)| (idx, grafted_leaf_digest(&std_hasher, &chunk, root)))
+                .collect();
+            assert_eq!(grafted_leaf_digests_64::<Sha256, 32>(&inputs_32), expected_32);
+            assert_eq!(
+                grafted_leaf_digests::<Sha256, _, 32>(&Sequential, inputs_32.clone()),
+                expected_32
+            );
+            assert_eq!(
+                grafted_leaf_digests::<Sha256, _, 32>(&rayon, inputs_32),
+                expected_32
+            );
+
+            let inputs_16: Vec<(usize, <Sha256 as Hasher>::Digest, [u8; 16])> = (0..count)
+                .map(|i| {
+                    let mut chunk = [0u8; 16];
+                    if i % 3 != 0 {
+                        chunk[i % 16] = (i as u8).wrapping_mul(11).wrapping_add(3);
+                    }
+                    (i, Sha256::hash(&[&(i as u64 + 100).to_be_bytes()]), chunk)
+                })
+                .collect();
+            let expected_16: Vec<_> = inputs_16
+                .iter()
+                .map(|&(idx, root, chunk)| (idx, grafted_leaf_digest(&std_hasher, &chunk, root)))
+                .collect();
+            assert_eq!(
+                grafted_leaf_digests_generic::<Sha256, 16>(&inputs_16),
+                expected_16
+            );
+            assert_eq!(
+                grafted_leaf_digests::<Sha256, _, 16>(&rayon, inputs_16),
+                expected_16
+            );
+        }
+
+        // Check GraftedHasher::node_digest_many and node_digest_many_batched across small and >16.
+        let grafted_hasher = GraftedHasher::<mmr::Family, _>::new(std_hasher, 8);
+        for count in [0usize, 1, 6, 7, 16, 25] {
+            let nodes: Vec<_> = (0..count)
+                .map(|i| {
+                    (
+                        Position::new(i as u64 * 3 + 2),
+                        Sha256::hash(&[&(i as u64 * 2).to_be_bytes()]),
+                        Sha256::hash(&[&(i as u64 * 2 + 1).to_be_bytes()]),
+                    )
+                })
+                .collect();
+            let expected: Vec<_> = nodes
+                .iter()
+                .map(|&(pos, l, r)| grafted_hasher.node_digest(pos, &l, &r))
+                .collect();
+            let mut got_many = vec![<Sha256 as Hasher>::Digest::EMPTY; count];
+            grafted_hasher.node_digest_many(&nodes, &mut got_many);
+            assert_eq!(got_many, expected);
+            let mut got_batched = vec![<Sha256 as Hasher>::Digest::EMPTY; count];
+            grafted_hasher.node_digest_many_batched(&nodes, &mut got_batched);
+            assert_eq!(got_batched, expected);
+        }
     }
 }
