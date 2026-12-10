@@ -148,21 +148,19 @@ fn noise<'a>(
 ///
 /// # Panics
 ///
-/// Panics if `a` and `b` differ in length.
+/// Panics if `a` and `b` differ in length, or if the length is not a multiple of eight bytes, which
+/// the length of every ciphertext is.
 fn equal(a: &[u8], b: &[u8]) -> Choice {
-    assert_eq!(a.len(), b.len());
+    let (a, a_rest) = a.as_chunks::<8>();
+    let (b, b_rest) = b.as_chunks::<8>();
+    assert!(a.len() == b.len() && a_rest.is_empty() && b_rest.is_empty());
 
     // Gather the differences between all the bytes in one word, eight bytes at a time. The slice
     // comparison of `subtle` compares one pair of bytes at a time and puts a barrier against the
     // optimizer after each pair, where one word of differences takes one barrier.
-    let (a_words, a_rest) = a.as_chunks::<8>();
-    let (b_words, b_rest) = b.as_chunks::<8>();
     let mut differences = 0;
-    for (a, b) in a_words.iter().zip(b_words) {
+    for (a, b) in a.iter().zip(b) {
         differences |= u64::from_le_bytes(*a) ^ u64::from_le_bytes(*b);
-    }
-    for (a, b) in a_rest.iter().zip(b_rest) {
-        differences |= u64::from(a ^ b);
     }
     differences.ct_eq(&0)
 }
@@ -505,37 +503,46 @@ pub mod fuzz {
         parameters: PhantomData<P>,
     }
 
-    impl<P: Parameters, const K: usize> Exchange<P, K> {
-        /// Returns `ct` with the bit `flip` flipped, counted from the first bit and wrapped at
-        /// the last.
-        fn modified(&self, ct: &[u8]) -> Vec<u8> {
-            let mut modified = ct.to_vec();
-            modified[self.flip / 8 % ct.len()] ^= 1 << (self.flip % 8);
-            modified
-        }
+    /// Returns `ct` with the bit `flip` flipped, counted from the first bit and wrapped at the
+    /// last.
+    fn flipped(ct: &[u8], flip: usize) -> Vec<u8> {
+        let mut flipped = ct.to_vec();
+        flipped[flip / 8 % ct.len()] ^= 1 << (flip % 8);
+        flipped
+    }
 
-        /// Draws the seeds and the bit to flip.
+    /// Returns the secret that FIPS 203 derives from the seed `z` for a ciphertext that
+    /// decapsulation rejects (the function `J` on `z || ct`).
+    fn reference_rejection(z: &[u8], ct: &[u8]) -> [u8; SEED] {
+        let mut shake = Shake256::default();
+        shake.update(z);
+        shake.update(ct);
+        let mut secret = [0; SEED];
+        shake.finalize_xof().read(&mut secret);
+        secret
+    }
+
+    impl<P: Parameters, const K: usize> Exchange<P, K> {
+        /// Draws the bit to flip and then the seeds, so that a short input still chooses the bit.
         fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
+            let flip = u.arbitrary()?;
             Ok(Self {
                 key_seed: u.arbitrary()?,
                 m: u.arbitrary()?,
-                flip: u.arbitrary()?,
+                flip,
                 parameters: PhantomData,
             })
         }
 
         /// Checks that every backend agrees, that the receiver gets the secret of the sender, and
-        /// that the modified ciphertext gives the secret that FIPS 203 derives from it and from
-        /// `z`.
+        /// that decapsulation rejects the ciphertext with the flipped bit.
         fn check(self) {
             let outcome = backends::run!(&self);
             assert_eq!(outcome.received, outcome.sent);
-            let mut shake = Shake256::default();
-            shake.update(&self.key_seed[SEED..]);
-            shake.update(&self.modified(&outcome.ct));
-            let mut expected = [0; SEED];
-            shake.finalize_xof().read(&mut expected);
-            assert_eq!(outcome.rejected, expected);
+            assert_eq!(
+                outcome.rejected,
+                reference_rejection(&self.key_seed[SEED..], &flipped(&outcome.ct, self.flip))
+            );
         }
     }
 
@@ -549,7 +556,7 @@ pub mod fuzz {
             let sent = encapsulate::<S, P, K>(simd, &ek, &self.m, &mut ct)
                 .expect("a generated key must pass the modulus check");
             let received = decapsulate::<S, P, K>(simd, &key, &ct);
-            let rejected = decapsulate::<S, P, K>(simd, &key, &self.modified(&ct));
+            let rejected = decapsulate::<S, P, K>(simd, &key, &flipped(&ct, self.flip));
             Outcome {
                 ek,
                 ct,
@@ -585,8 +592,52 @@ pub mod fuzz {
 
     #[cfg(test)]
     mod tests {
-        use super::Plan;
+        use super::*;
         use commonware_invariants::minifuzz;
+        use commonware_simd::emulated::EmulatedScalar;
+
+        /// Checks that decapsulation rejects a ciphertext with any one of its bits flipped.
+        ///
+        /// Most flips leave the message that the ciphertext decrypts to unchanged. Decapsulation
+        /// then encrypts the message again, into the ciphertext of the sender, and only the
+        /// comparison of the two ciphertexts rejects the flip. A comparison that missed the bit
+        /// would return the secret of the sender. The test of a plan flips one bit in each of its
+        /// exchanges, too few to meet every position.
+        ///
+        /// The comparison computes on no vectors, so the test runs on one backend.
+        fn rejects_every_flipped_bit<P: Parameters, const K: usize>() {
+            let simd = EmulatedScalar;
+            let key_seed = [1; KEY_SEED];
+            let mut ek = vec![0; P::ENCAPSULATION_KEY];
+            let key = generate::<_, P, K>(simd, &key_seed, &mut ek);
+            let mut ct = vec![0; P::CIPHERTEXT];
+            let sent = encapsulate::<_, P, K>(simd, &ek, &[2; SEED], &mut ct)
+                .expect("a generated key must pass the modulus check");
+            assert_eq!(decapsulate::<_, P, K>(simd, &key, &ct), sent);
+            for flip in 0..8 * ct.len() {
+                let flipped = flipped(&ct, flip);
+                assert_eq!(
+                    *decapsulate::<_, P, K>(simd, &key, &flipped),
+                    reference_rejection(&key_seed[SEED..], &flipped),
+                    "bit {flip}"
+                );
+            }
+        }
+
+        #[test]
+        fn rejects_every_flipped_bit_ml_kem_512() {
+            rejects_every_flipped_bit::<MlKem512, 2>();
+        }
+
+        #[test]
+        fn rejects_every_flipped_bit_ml_kem_768() {
+            rejects_every_flipped_bit::<MlKem768, 3>();
+        }
+
+        #[test]
+        fn rejects_every_flipped_bit_ml_kem_1024() {
+            rejects_every_flipped_bit::<MlKem1024, 4>();
+        }
 
         #[test]
         fn minifuzz_ml_kem_512() {
