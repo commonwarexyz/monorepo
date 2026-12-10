@@ -4029,8 +4029,8 @@ fn test_remote_task_panic_respects_policy() {
 }
 
 /// Shutdown completes the writes that tasks dropped while they were still
-/// queued behind a one-slot ring, on the ring of each worker, so a second
-/// runner reads back every byte.
+/// queued beyond a storage queue depth of one, on the ring of each worker, so
+/// a second runner reads back every byte.
 #[test]
 fn test_shutdown_drains_queued_writes_on_every_ring() {
     let cfg = config()
@@ -4048,7 +4048,8 @@ fn test_shutdown_drains_queued_writes_on_every_ring() {
                         let mut write = pin!(write);
 
                         // Dropping a registered write retains its kernel work,
-                        // including submissions queued behind the single slot.
+                        // including submissions queued beyond the storage
+                        // queue depth.
                         let _ = futures::poll!(&mut write);
                     }
                     pending::<()>().await;

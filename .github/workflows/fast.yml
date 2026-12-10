@@ -521,7 +521,7 @@ jobs:
     timeout-minutes: 30
     steps:
     - name: Checkout repository
-      uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
     - name: Run setup
@@ -532,9 +532,9 @@ jobs:
         kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
         kache-r2-secret-access-key: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
     - name: Install just
-      uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
+      uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
-        tool: just@1.43.0
+        tool: just@1.59.0
     - name: Check that the benchmark tables and figure match benchmarks.json
       run: just -f allocator/justfile bcmalloc-bench-check
     - name: Check that the benchmarks build with every allocator
