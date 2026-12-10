@@ -55,8 +55,9 @@ macro_rules! impl_certificate_secp256r1 {
         );
 
         impl<P: $crate::PublicKey> $crate::certificate::Aggregator for Scheme<P> {
-            type Aggregate =
-                Vec<commonware_codec::types::lazy::Lazy<$crate::secp256r1::standard::Signature>>;
+            type Aggregate = $crate::certificate::Vec<
+                commonware_codec::types::lazy::Lazy<$crate::secp256r1::standard::Signature>,
+            >;
 
             fn aggregate<'a, I>(
                 &self,
@@ -73,7 +74,7 @@ macro_rules! impl_certificate_secp256r1 {
                 rng: &mut R,
                 items: &[$crate::certificate::Item<'_, '_, Self, D>],
                 _strategy: &impl commonware_parallel::Strategy,
-            ) -> Vec<bool>
+            ) -> $crate::certificate::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
