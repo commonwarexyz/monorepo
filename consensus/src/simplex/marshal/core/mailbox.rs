@@ -1,4 +1,8 @@
-use super::{Processed, Variant, durability::Durable as _};
+use super::{
+    Processed, Variant,
+    durability::Durable as _,
+    finalized::{LocalReads, LocalReply},
+};
 use crate::{
     Reporter,
     simplex::{
@@ -24,7 +28,10 @@ use commonware_utils::{channel::oneshot, vec::NonEmptyVec};
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     num::NonZeroUsize,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use tracing::{Span, info_span};
 
@@ -220,6 +227,8 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         span: Span,
         /// The candidate floor finalization, verified by the actor before use.
         finalization: Finalization<S, V::Commitment>,
+        /// Holds height reads off the fast path until the actor handles this floor.
+        removal: RemovalGuard,
     },
     /// Requests pruning finalized blocks and certificates below the given height.
     ///
@@ -233,6 +242,8 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         span: Span,
         /// The minimum height to keep (blocks below this are pruned).
         height: Height,
+        /// Holds height reads off the fast path until the actor handles this prune.
+        removal: RemovalGuard,
     },
     /// A notarization from the consensus engine.
     Notarization {
@@ -447,8 +458,10 @@ impl<S: Scheme, V: Variant> Message<S, V> {
 }
 
 pub(crate) struct Pending<S: Scheme, V: Variant> {
-    floor: Option<(Span, Finalization<S, V::Commitment>)>,
-    prune: Option<(Span, Height)>,
+    /// Highest floor round in overflow, with the guard that orders later reads.
+    floor: Option<(Span, Finalization<S, V::Commitment>, RemovalGuard)>,
+    /// Highest prune height in overflow, with the guard that orders later reads.
+    prune: Option<(Span, Height, RemovalGuard)>,
     hints: BTreeMap<Height, (Span, NonEmptyVec<S::PublicKey>)>,
     messages: VecDeque<PendingMessage<S, V>>,
 }
@@ -473,7 +486,7 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
     // Only prune advances are usable for height staleness checks. A pending
     // floor finalization does not carry the block height until the block is decoded.
     fn height(&self) -> Option<Height> {
-        self.prune.as_ref().map(|(_, height)| *height)
+        self.prune.as_ref().map(|(_, height, _)| *height)
     }
 
     fn retain(&mut self) {
@@ -489,26 +502,33 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
         });
     }
 
-    fn set_floor(&mut self, span: Span, finalization: Finalization<S, V::Commitment>) {
+    // A floor or prune dropped here releases its removal guard, but the pending one that
+    // supersedes it still holds its own.
+    fn set_floor(
+        &mut self,
+        span: Span,
+        finalization: Finalization<S, V::Commitment>,
+        removal: RemovalGuard,
+    ) {
         let round = finalization.round();
         if self
             .floor
             .as_ref()
-            .is_some_and(|(_, floor)| floor.round() >= round)
+            .is_some_and(|(_, floor, _)| floor.round() >= round)
         {
             return;
         }
 
-        self.floor = Some((span, finalization));
+        self.floor = Some((span, finalization, removal));
     }
 
-    fn prune(&mut self, span: Span, height: Height) {
+    fn prune(&mut self, span: Span, height: Height, removal: RemovalGuard) {
         let current = self.height();
         if current >= Some(height) {
             return;
         }
 
-        self.prune = Some((span, height));
+        self.prune = Some((span, height, removal));
         self.retain();
     }
 
@@ -566,8 +586,16 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
 
         // Receiver rejected; restore so the next drain retries from the same point
         match message {
-            Message::SetFloor { span, finalization } => self.set_floor(span, finalization),
-            Message::Prune { span, height } => self.prune(span, height),
+            Message::SetFloor {
+                span,
+                finalization,
+                removal,
+            } => self.set_floor(span, finalization, removal),
+            Message::Prune {
+                span,
+                height,
+                removal,
+            } => self.prune(span, height, removal),
             Message::HintFinalized {
                 span,
                 height,
@@ -593,13 +621,27 @@ impl<S: Scheme, V: Variant> Overflow<Message<S, V>> for Pending<S, V> {
     {
         // Drain floor and prune first so the actor advances its floor before
         // it sees the height-bounded reads that follow
-        if let Some((span, finalization)) = self.floor.take()
-            && !self.drain_one(Message::SetFloor { span, finalization }, &mut push)
+        if let Some((span, finalization, removal)) = self.floor.take()
+            && !self.drain_one(
+                Message::SetFloor {
+                    span,
+                    finalization,
+                    removal,
+                },
+                &mut push,
+            )
         {
             return;
         }
-        if let Some((span, height)) = self.prune.take()
-            && !self.drain_one(Message::Prune { span, height }, &mut push)
+        if let Some((span, height, removal)) = self.prune.take()
+            && !self.drain_one(
+                Message::Prune {
+                    span,
+                    height,
+                    removal,
+                },
+                &mut push,
+            )
         {
             return;
         }
@@ -654,11 +696,19 @@ impl<S: Scheme, V: Variant> Policy for Message<S, V> {
             }
             // Floors collapse to the highest round seen; prune collapses to
             // the highest height seen.
-            Self::SetFloor { span, finalization } => {
-                overflow.set_floor(span, finalization);
+            Self::SetFloor {
+                span,
+                finalization,
+                removal,
+            } => {
+                overflow.set_floor(span, finalization, removal);
             }
-            Self::Prune { span, height } => {
-                overflow.prune(span, height);
+            Self::Prune {
+                span,
+                height,
+                removal,
+            } => {
+                overflow.prune(span, height, removal);
             }
             message => {
                 if message.stale(overflow.height()) {
@@ -672,19 +722,69 @@ impl<S: Scheme, V: Variant> Policy for Message<S, V> {
     }
 }
 
+/// Counts outstanding prunes and floors, including a configured startup floor. While any are
+/// pending, height reads use the actor so they cannot overtake an earlier removal request.
+/// The actor can still serve old heights while a floor awaits its anchor.
+#[derive(Clone, Default)]
+pub(crate) struct PendingRemovals {
+    /// Number of live floor and prune guards across all handles for these stores.
+    count: Arc<AtomicUsize>,
+}
+
+impl PendingRemovals {
+    /// Count one removal until the returned guard is dropped.
+    pub(crate) fn hold(&self) -> RemovalGuard {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        RemovalGuard {
+            count: Arc::clone(&self.count),
+        }
+    }
+
+    /// Whether no removal is pending.
+    pub(super) fn is_empty(&self) -> bool {
+        self.count.load(Ordering::Acquire) == 0
+    }
+}
+
+/// One pending removal, counted until dropped.
+pub(crate) struct RemovalGuard {
+    /// Shared count decremented when this removal is applied or discarded.
+    count: Arc<AtomicUsize>,
+}
+
+impl Drop for RemovalGuard {
+    fn drop(&mut self) {
+        self.count.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// A mailbox for sending messages to the marshal [Actor](super::Actor).
+///
+/// Height lookups try the finalized archives directly unless a prune or floor is pending.
+/// A lookup reflects every prune and floor requested before it is first polled. One requested
+/// while the lookup is in flight may or may not be reflected. A lookup that finds its value
+/// does not wait for messages sent before it. A miss goes through the actor, behind the
+/// messages already sent. Buffered writes can be read before they are durable.
+/// [`Update::Block`](crate::simplex::marshal::Update::Block) signals durable block delivery.
 #[derive(Clone)]
 pub struct Mailbox<S: Scheme, V: Variant> {
     sender: Sender<Message<S, V>>,
     max_pending_acks: usize,
+    /// Tries the finalized archives before enqueueing a height lookup.
+    local_reads: LocalReads<S, V>,
 }
 
 impl<S: Scheme, V: Variant> Mailbox<S, V> {
     /// Creates a new mailbox.
-    pub(crate) const fn new(sender: Sender<Message<S, V>>, max_pending_acks: NonZeroUsize) -> Self {
+    pub(crate) const fn new(
+        sender: Sender<Message<S, V>>,
+        max_pending_acks: NonZeroUsize,
+        local_reads: LocalReads<S, V>,
+    ) -> Self {
         Self {
             sender,
             max_pending_acks: max_pending_acks.get(),
+            local_reads,
         }
     }
 
@@ -700,9 +800,18 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         identifier: impl Into<Identifier<<V::Block as Digestible>::Digest>>,
     ) -> Option<(Height, <V::Block as Digestible>::Digest)> {
         let identifier = identifier.into();
+        let span = info_span!("marshal.mailbox.get_info");
+        if let Identifier::Height(height) = identifier
+            && let Some(info) = self
+                .local_reads
+                .submit(span.clone(), height, LocalReply::Info)
+                .await
+        {
+            return Some(info);
+        }
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetInfo {
-            span: info_span!("marshal.mailbox.get_info"),
+            span,
             identifier,
             response,
         });
@@ -716,9 +825,18 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         identifier: impl Into<Identifier<<V::Block as Digestible>::Digest>>,
     ) -> Option<V::Block> {
         let identifier = identifier.into();
+        let span = info_span!("marshal.mailbox.get_block");
+        if let Identifier::Height(height) = identifier
+            && let Some(block) = self
+                .local_reads
+                .submit(span.clone(), height, LocalReply::Block)
+                .await
+        {
+            return Some(block);
+        }
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetBlock {
-            span: info_span!("marshal.mailbox.get_block"),
+            span,
             identifier,
             response,
         });
@@ -728,9 +846,17 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     /// A best-effort attempt to retrieve a given [Finalization] from local
     /// storage. It is not an indication to go fetch the [Finalization] from the network.
     pub async fn get_finalization(&self, height: Height) -> Option<Finalization<S, V::Commitment>> {
+        let span = info_span!("marshal.mailbox.get_finalization", height = height.traced());
+        if let Some(finalization) = self
+            .local_reads
+            .submit(span.clone(), height, LocalReply::Finalization)
+            .await
+        {
+            return Some(finalization);
+        }
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetFinalization {
-            span: info_span!("marshal.mailbox.get_finalization", height = height.traced()),
+            span,
             height,
             response,
         });
@@ -1052,6 +1178,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         let _ = self.sender.enqueue(Message::SetFloor {
             span: info_span!("marshal.mailbox.set_floor", round = %finalization.round()),
             finalization,
+            removal: self.local_reads.hold_removal(),
         });
     }
 
@@ -1066,6 +1193,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         let _ = self.sender.enqueue(Message::Prune {
             span: info_span!("marshal.mailbox.prune", height = height.traced()),
             height,
+            removal: self.local_reads.hold_removal(),
         });
     }
 
@@ -1124,7 +1252,10 @@ mod tests {
         Digest as _, Digested, Signer as _, certificate::mocks::Fixture, ed25519::PrivateKey,
     };
     use commonware_runtime::{Runner as _, deterministic};
-    use commonware_utils::{NZUsize, TestRng, channel::oneshot::error::TryRecvError};
+    use commonware_utils::{
+        NZUsize, TestRng,
+        channel::{mpsc, oneshot::error::TryRecvError},
+    };
 
     type TestMessage = Message<harness::S, Standard<harness::B>>;
     type TestPending = Pending<harness::S, Standard<harness::B>>;
@@ -1294,6 +1425,7 @@ mod tests {
         TestMessage::SetFloor {
             span: Span::none(),
             finalization: finalization(height),
+            removal: PendingRemovals::default().hold(),
         }
     }
 
@@ -1301,6 +1433,7 @@ mod tests {
         TestMessage::Prune {
             span: Span::none(),
             height: Height::new(height),
+            removal: PendingRemovals::default().hold(),
         }
     }
 
@@ -1378,7 +1511,7 @@ mod tests {
     }
 
     fn has_prune(overflow: &TestPending, height: u64) -> bool {
-        overflow.prune.as_ref().map(|(_, height)| *height) == Some(Height::new(height))
+        overflow.prune.as_ref().map(|(_, height, _)| *height) == Some(Height::new(height))
     }
 
     fn has_subscription(overflow: &TestPending, height: u64) -> bool {
@@ -1406,7 +1539,11 @@ mod tests {
         runner.start(|context| async move {
             let (sender, receiver) =
                 commonware_actor::mailbox::new::<TestMessage>(context, NZUsize!(1));
-            let mailbox = Mailbox::<harness::S, Standard<harness::B>>::new(sender, NZUsize!(1));
+            let mailbox = Mailbox::<harness::S, Standard<harness::B>>::new(
+                sender,
+                NZUsize!(1),
+                LocalReads::new(mpsc::channel(1).0, PendingRemovals::default()),
+            );
             drop(receiver);
 
             let (ack, receiver) = oneshot::channel();
@@ -1635,11 +1772,11 @@ mod tests {
         <TestMessage as Policy>::handle(&mut overflow, prune(7));
 
         assert_eq!(
-            overflow.floor.as_ref().map(|(_, floor)| floor.round()),
+            overflow.floor.as_ref().map(|(_, floor, _)| floor.round()),
             Some(round(8))
         );
         assert_eq!(
-            overflow.prune.as_ref().map(|(_, height)| *height),
+            overflow.prune.as_ref().map(|(_, height, _)| *height),
             Some(Height::new(7))
         );
         assert!(overflow.messages.is_empty());
@@ -1657,10 +1794,48 @@ mod tests {
     }
 
     #[test]
+    fn policy_keeps_coalesced_removals_pending_until_handled() {
+        let removals = PendingRemovals::default();
+        let mut overflow = pending();
+        for height in [5, 3, 8] {
+            <TestMessage as Policy>::handle(
+                &mut overflow,
+                TestMessage::SetFloor {
+                    span: Span::none(),
+                    finalization: finalization(height),
+                    removal: removals.hold(),
+                },
+            );
+        }
+        for height in [4, 2, 7] {
+            <TestMessage as Policy>::handle(
+                &mut overflow,
+                TestMessage::Prune {
+                    span: Span::none(),
+                    height: Height::new(height),
+                    removal: removals.hold(),
+                },
+            );
+        }
+
+        // Superseded removals are released, and the floor and prune that remain stay pending
+        // until the actor drops them.
+        assert_eq!(removals.count.load(Ordering::Acquire), 2);
+        let drained = drain(&mut overflow);
+        assert!(!removals.is_empty());
+        drop(drained);
+        assert!(removals.is_empty());
+    }
+
+    #[test]
     fn policy_replaces_floor_and_prune_and_drops_stale_pending_on_drain() {
         let mut overflow = pending();
 
-        overflow.floor = Some((Span::none(), finalization(5)));
+        overflow.floor = Some((
+            Span::none(),
+            finalization(5),
+            PendingRemovals::default().hold(),
+        ));
         let (get_info_4, _get_info_4_rx) = get_info(4);
         let (get_block_7, _get_block_7_rx) = get_block(7);
         let (get_block_8, _get_block_8_rx) = get_block(8);
@@ -1681,7 +1856,7 @@ mod tests {
         <TestMessage as Policy>::handle(&mut overflow, set_floor(8));
         <TestMessage as Policy>::handle(&mut overflow, prune(8));
         assert_eq!(
-            overflow.floor.as_ref().map(|(_, floor)| floor.round()),
+            overflow.floor.as_ref().map(|(_, floor, _)| floor.round()),
             Some(round(8))
         );
         assert_eq!(overflow.messages.len(), 1);
@@ -1708,7 +1883,11 @@ mod tests {
         ));
 
         let mut overflow = pending();
-        overflow.prune = Some((Span::none(), Height::new(5)));
+        overflow.prune = Some((
+            Span::none(),
+            Height::new(5),
+            PendingRemovals::default().hold(),
+        ));
         let (get_finalization_4, _get_finalization_4_rx) = get_finalization(4);
         let (get_block_6, _get_block_6_rx) = get_block(6);
         let (get_block_7, _get_block_7_rx) = get_block(7);
@@ -1728,7 +1907,7 @@ mod tests {
             .push_back(PendingMessage::Message(get_block_7));
         <TestMessage as Policy>::handle(&mut overflow, prune(7));
         assert_eq!(
-            overflow.prune.as_ref().map(|(_, height)| *height),
+            overflow.prune.as_ref().map(|(_, height, _)| *height),
             Some(Height::new(7))
         );
         assert_eq!(overflow.messages.len(), 1);

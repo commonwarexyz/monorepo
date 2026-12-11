@@ -10845,6 +10845,7 @@ mod tests {
                 pace: sync_pace,
                 read_pace,
                 gate: gate.clone(),
+                fail_next_read: Default::default(),
             },
             PacedStore {
                 inner: finalized_blocks,
@@ -10852,6 +10853,7 @@ mod tests {
                 pace: sync_pace,
                 read_pace,
                 gate: gate.clone(),
+                fail_next_read: Default::default(),
             },
             gate,
         )
@@ -11218,6 +11220,7 @@ mod tests {
 
     /// A slow backfill read must not stall the actor loop: the backfill
     /// server performs it while marshal keeps answering unrelated mailbox messages.
+    /// A local height read starts while that serve is still in flight.
     #[test_traced("WARN")]
     fn test_standard_paced_serve_does_not_block_mailbox() {
         const READ_PACE: Duration = Duration::from_millis(100);
@@ -11311,7 +11314,18 @@ mod tests {
                         panic!("get_verified queued behind the held serve");
                     },
                 }
+
+                // A local height read starts while the peer serve is still held, since the
+                // server polls one of each independently.
+                let mut local = std::pin::pin!(mailbox.get_block(Height::new(1)));
+                assert!(futures::poll!(&mut local).is_pending());
+                wait_until(&context, Duration::from_secs(5), "local read held", || {
+                    gate.held() == 3
+                })
+                .await;
                 gate.open();
+                let local = local.await.expect("stored block missing");
+                assert_eq!(local.digest(), block.digest());
 
                 // The serve itself completes with the identical wire encoding.
                 let served = response_rx.await.expect("finalized height must be served");
@@ -11462,6 +11476,316 @@ mod tests {
             let encoded = context.encode();
             assert!(has_metric_value(&encoded, "served_total", 2 * MAX_REPAIR));
             assert!(has_metric_value(&encoded, "dropped_total", MAX_REPAIR));
+        });
+    }
+
+    /// Height reads of stored data must not wait for the actor loop, even while it is blocked
+    /// on a sync of the finalized stores. A prune sent before a read still applies to it.
+    #[test_traced("WARN")]
+    fn test_standard_height_reads_skip_blocked_loop() {
+        const SYNC_PACE: Duration = Duration::from_secs(1);
+        let runner = deterministic::Runner::timed(Duration::from_secs(120));
+        runner.start(|mut context| async move {
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
+            let mut blocks = vec![genesis.inner().clone()];
+            for height in 1..=31u64 {
+                let parent = blocks.last().expect("chain starts at genesis").digest();
+                blocks.push(make_raw_block(parent, Height::new(height), height * 100));
+            }
+            let finalize = |block: &B| {
+                let view = block.height().get();
+                StandardHarness::make_finalization(
+                    Proposal::new(
+                        Round::new(Epoch::zero(), View::new(view)),
+                        View::new(view - 1),
+                        block.digest(),
+                    ),
+                    &schemes,
+                    QUORUM,
+                )
+            };
+
+            // Reads are instant, but every sync of the finalized stores takes SYNC_PACE.
+            let mut config = test_config(
+                "height-reads",
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            );
+            config.epocher = FixedEpocher::new(NZU64!(100));
+            let (finalizations_by_height, finalized_blocks) =
+                paced_finalized_stores(&context, "height-reads", SYNC_PACE).await;
+            let fail_certificate_read = finalizations_by_height.fail_next_read.clone();
+            let (actor, mut mailbox, _) = Actor::init(
+                context.child("actor"),
+                finalizations_by_height,
+                finalized_blocks,
+                config,
+            )
+            .await;
+            let buffer = RecordingBuffer::default();
+            for block in &blocks[1..=21] {
+                buffer.insert(block.clone());
+            }
+            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let application = Application::<B>::default();
+            let _actor_handle = actor.start(application.clone(), buffer, (resolver_rx, resolver));
+
+            // Finalizing the tip repairs every block below it from the buffer without its
+            // finalization. Let the paced syncs settle before measuring.
+            let tip = &blocks[21];
+            StandardHarness::report_finalization(&mut mailbox, finalize(tip)).await;
+            while mailbox.get_processed().await != Some(Processed::Block(tip.height())) {
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            context.sleep(SYNC_PACE * 2).await;
+
+            assert!(mailbox.get_block(Height::new(5)).await.is_some());
+
+            // A late finalization for a repaired block blocks the loop on a certificate sync.
+            let reported_at = context.current();
+            StandardHarness::report_finalization(&mut mailbox, finalize(&blocks[15])).await;
+            context.sleep(Duration::from_millis(1)).await;
+
+            // Stored heights are read without waiting for the loop or the sync. Block one has
+            // no finalization, so its info comes from the block itself.
+            let block = mailbox.get_block(tip.height()).await;
+            assert_eq!(block.expect("tip block missing").digest(), tip.digest());
+            let finalization = mailbox.get_finalization(tip.height()).await;
+            assert_eq!(
+                finalization
+                    .expect("tip finalization missing")
+                    .proposal
+                    .payload,
+                tip.digest()
+            );
+            assert_eq!(
+                mailbox.get_info(Height::new(1)).await,
+                Some((Height::new(1), blocks[1].digest()))
+            );
+            let elapsed = context
+                .current()
+                .duration_since(reported_at)
+                .expect("time went backwards");
+            assert!(
+                elapsed < SYNC_PACE / 10,
+                "height reads waited for the loop or its sync: took {elapsed:?}"
+            );
+
+            // A prune queued behind the blocked loop removes the first two sections. A read sent
+            // after it waits for the actor to apply it instead of returning the pruned block.
+            mailbox.prune(Height::new(20));
+            assert!(mailbox.get_block(Height::new(5)).await.is_none());
+            let elapsed = context
+                .current()
+                .duration_since(reported_at)
+                .expect("time went backwards");
+            assert!(
+                elapsed >= SYNC_PACE,
+                "the read did not wait for the queued prune: took {elapsed:?}"
+            );
+
+            // With the prune applied, stored heights are read directly again.
+            let reported_at = context.current();
+            StandardHarness::report_finalization(&mut mailbox, finalize(&blocks[20])).await;
+            context.sleep(Duration::from_millis(10)).await;
+            let proof = mailbox.get_finalization(blocks[20].height()).await.unwrap();
+            assert_eq!(proof.proposal.payload, blocks[20].digest());
+            assert!(context.current().duration_since(reported_at).unwrap() < SYNC_PACE / 10);
+
+            // Both stores have the tip. A certificate error retries through the blocked actor
+            // before returning info, even though the block alone could answer immediately.
+            fail_certificate_read.store(true, Ordering::Relaxed);
+            assert_eq!(
+                mailbox.get_info(tip.height()).await,
+                Some((tip.height(), tip.digest()))
+            );
+            assert!(context.current().duration_since(reported_at).unwrap() >= SYNC_PACE);
+
+            // Installing a floor can prune in a later handler when its missing anchor arrives.
+            let anchor = &blocks[31];
+            let proof = finalize(anchor);
+            let round = proof.round();
+            mailbox.set_floor(proof);
+            assert_eq!(
+                mailbox.get_processed().await,
+                Some(Processed::Block(tip.height()))
+            );
+            assert_eq!(
+                mailbox.get_block(tip.height()).await.unwrap().digest(),
+                tip.digest()
+            );
+            let (ack, _receiver) = oneshot::channel();
+            mailbox.verified_deferred(round, ready(anchor.clone()), ack);
+
+            // The actor is now applying the floor, with the tip still stored.
+            context.sleep(Duration::from_millis(10)).await;
+            assert!(mailbox.get_block(tip.height()).await.is_none());
+        });
+    }
+
+    /// How long each sync of the paced finalized stores takes in the removal-ordering tests.
+    const REMOVAL_SYNC_PACE: Duration = Duration::from_secs(1);
+
+    /// Blocks from genesis through `tip`, each the child of the one before.
+    fn linked_blocks(tip: u64) -> Vec<B> {
+        let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
+        let mut blocks = vec![genesis.inner().clone()];
+        for height in 1..=tip {
+            let parent = blocks.last().expect("chain starts at genesis").digest();
+            blocks.push(make_raw_block(parent, Height::new(height), height * 100));
+        }
+        blocks
+    }
+
+    /// A finalization of `block` in the view equal to its height.
+    fn finalization_at_height(schemes: &[S], block: &B) -> Finalization<S, D> {
+        let view = block.height().get();
+        StandardHarness::make_finalization(
+            Proposal::new(
+                Round::new(Epoch::zero(), View::new(view)),
+                View::new(view - 1),
+                block.digest(),
+            ),
+            schemes,
+            QUORUM,
+        )
+    }
+
+    /// Starts marshal on finalized stores whose syncs take [`REMOVAL_SYNC_PACE`], with an
+    /// optional configured floor.
+    async fn start_on_paced_stores(
+        context: deterministic::Context,
+        partition_prefix: &str,
+        schemes: &[S],
+        floor: Option<Finalization<S, D>>,
+        buffer: RecordingBuffer,
+    ) -> (Mailbox<S, Standard<B>>, commonware_runtime::Handle<()>) {
+        let mut config = test_config(
+            partition_prefix,
+            ConstantProvider::new(schemes[0].clone()),
+            NZUsize!(1),
+        );
+        config.epocher = FixedEpocher::new(NZU64!(100));
+        if let Some(floor) = floor {
+            config.start = Start::Floor(floor);
+        }
+        let (finalizations_by_height, finalized_blocks) =
+            paced_finalized_stores(&context, partition_prefix, REMOVAL_SYNC_PACE).await;
+        let (actor, mailbox, _) = Actor::init(
+            context.child("actor"),
+            finalizations_by_height,
+            finalized_blocks,
+            config,
+        )
+        .await;
+        let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+        let handle = actor.start(Application::<B>::default(), buffer, (resolver_rx, resolver));
+        (mailbox, handle)
+    }
+
+    /// Finalizes `tip`, whose ancestors the buffer holds, and waits until marshal has processed
+    /// it and every paced sync has finished.
+    async fn process_through(
+        context: &deterministic::Context,
+        mailbox: &mut Mailbox<S, Standard<B>>,
+        schemes: &[S],
+        tip: &B,
+    ) {
+        StandardHarness::report_finalization(mailbox, finalization_at_height(schemes, tip)).await;
+        while mailbox.get_processed().await != Some(Processed::Block(tip.height())) {
+            context.sleep(Duration::from_millis(10)).await;
+        }
+        context.sleep(REMOVAL_SYNC_PACE * 2).await;
+    }
+
+    /// The prune handler keeps height reads on the actor until the archives are pruned. A read
+    /// sent while the handler waits for an earlier sync must not return a block the prune removes.
+    #[test_traced("WARN")]
+    fn test_standard_height_read_during_prune_sees_prune() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(120));
+        runner.start(|mut context| async move {
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let blocks = linked_blocks(22);
+            let buffer = RecordingBuffer::default();
+            for block in &blocks[1..=22] {
+                buffer.insert(block.clone());
+            }
+            let (mut mailbox, _handle) = start_on_paced_stores(
+                context.child("marshal"),
+                "prune-guard",
+                &schemes,
+                None,
+                buffer,
+            )
+            .await;
+            process_through(&context, &mut mailbox, &schemes, &blocks[21]).await;
+            assert!(mailbox.get_block(Height::new(5)).await.is_some());
+
+            // A new block leaves a sync of both stores in flight for REMOVAL_SYNC_PACE.
+            StandardHarness::report_finalization(
+                &mut mailbox,
+                finalization_at_height(&schemes, &blocks[22]),
+            )
+            .await;
+            context.sleep(Duration::from_millis(10)).await;
+
+            // The handler takes the prune and waits for that sync before it prunes.
+            mailbox.prune(Height::new(20));
+            context.sleep(Duration::from_millis(10)).await;
+            assert!(
+                mailbox.get_block(Height::new(5)).await.is_none(),
+                "a read sent after the prune returned a block that the prune removes"
+            );
+        });
+    }
+
+    /// A floor configured at startup keeps height reads on the actor until it is applied. A read
+    /// sent while startup syncs the floor must not return a block the floor removes.
+    #[test_traced("WARN")]
+    fn test_standard_height_read_during_configured_floor_sees_floor() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(120));
+        runner.start(|mut context| async move {
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let blocks = linked_blocks(31);
+            let buffer = RecordingBuffer::default();
+            for block in &blocks[1..=21] {
+                buffer.insert(block.clone());
+            }
+            let (mut mailbox, handle) = start_on_paced_stores(
+                context.child("first"),
+                "floor-guard",
+                &schemes,
+                None,
+                buffer.clone(),
+            )
+            .await;
+            process_through(&context, &mut mailbox, &schemes, &blocks[21]).await;
+            assert!(mailbox.get_block(Height::new(21)).await.is_some());
+            handle.abort();
+            let _ = handle.await;
+            drop(mailbox);
+
+            // Restart with a configured floor whose anchor is in the buffer.
+            buffer.insert(blocks[31].clone());
+            let (mailbox, _handle) = start_on_paced_stores(
+                context.child("second"),
+                "floor-guard",
+                &schemes,
+                Some(finalization_at_height(&schemes, &blocks[31])),
+                buffer,
+            )
+            .await;
+
+            // Startup is now in the floor's paced sync, with the old tip still stored.
+            context.sleep(Duration::from_millis(10)).await;
+            assert!(
+                mailbox.get_block(Height::new(21)).await.is_none(),
+                "a read sent after startup returned a block that the configured floor removes"
+            );
         });
     }
 

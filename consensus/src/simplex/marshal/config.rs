@@ -71,7 +71,8 @@ where
     /// 199 bytes to stay within `Storage`'s 255-byte partition name limit.
     pub partition_prefix: String,
 
-    /// Size of backfill request/response mailbox.
+    /// Capacity of the actor's mailbox, and of the queue of height lookups that the
+    /// [`Mailbox`](super::core::Mailbox) reads from the finalized stores without the actor.
     pub mailbox_size: NonZeroUsize,
 
     /// Minimum number of views to retain temporary data after the application processes a block.
