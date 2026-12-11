@@ -145,8 +145,10 @@ order and defaults to every participant.
   default, which builds as fast as block custody admits).
 - `--pipeline-depth <blocks>`: how many blocks a producer builds above its latest DA certificate
   (32 by default).
-- `--proposal-policy endorsed|certified`: append the leader's contiguous DA-voted frontier
-  (default: `endorsed`), or propose only its highest held DA certificate (`certified`).
+- `--proposal-policy endorsed|tip-anchored`: append the leader's contiguous DA-voted frontier
+  above its highest held DA certificate (default: `endorsed`), or anchor at the parent tip when
+  that frontier reaches the same block, leaving the certificate out (`tip-anchored`; see the
+  consensus state-machine guide for the tradeoffs).
 - `--extension-bound <blocks>`: how many fresh blocks one vote extension carries per chain (16 by
   default); zero disables extensions.
 - `--pipeline-window <blocks>`: how many blocks a producer builds, and a validator DA-votes, above

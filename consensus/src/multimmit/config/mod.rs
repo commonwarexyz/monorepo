@@ -38,8 +38,6 @@ pub enum ProposalPolicy {
     /// bounded by the pipeline depth.
     #[default]
     Endorsed,
-    /// Propose only the highest held DA certificate, or the parent tip if none is newer.
-    Certified,
     /// Propose the same block as [`Self::Endorsed`], anchored at the parent V-QC tip instead of the
     /// held DA certificate whenever the local contiguous DA-voted path from the tip reaches that
     /// block within the pipeline depth, falling back to the certificate otherwise.
