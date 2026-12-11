@@ -49,6 +49,7 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 | B20 | Suspended syncs and durability brackets | `consensus/fuzz/experimental/core/src/yielding_sync.rs`, `durability.rs` |
 | B21 | Runtime crashes with torn writes | `consensus/fuzz/experimental/core/src/torn_crash.rs` |
 | B22 | Rollback of a view only the leader and one peer saw | `consensus/fuzz/experimental/core/src/rollback.rs` |
+| B23 | Fault budget | `consensus/fuzz/experimental/core/src/fault_budget.rs` |
 | C1 | Simplex entry point and mode dispatch | `consensus/fuzz/experimental/simplex/src/lib.rs` |
 | C2 | Simplex safety invariants | `consensus/fuzz/experimental/simplex/src/invariants.rs` |
 | C3 | Happens-before coverage | `consensus/fuzz/experimental/simplex/src/happens_before.rs` |
@@ -342,6 +343,32 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
     - Marshal checks the voter journal (and on the coding stack the shard engines) at the crash, and the marshal at the restart.
     - Glue checks I13, the durability bracket of Stateful's recovered sync height, marshal's recovered processed height and the first delivery after the restart, at measurement.
   - Glue keeps its own copy (R16) and drops messages only, never holds them. It narrows only `P`'s notarize and finalize votes when it confines `P`, so `O1` and `O2` collect the nullify votes themselves. Its waiters count only heights in views after the target term.
+
+### B23. Fault budget
+- **Goal:** Let a run stack faults before GST, with more than `f` validators faulty for a while, and still guarantee that at least `n - f` validators are free of every fault once its measured progress window opens. A stall in that window is then the protocol's, not the harness's.
+- **Path:** `consensus/fuzz/experimental/core/src/fault_budget.rs` (`FaultBudget::{new, with_barrier, phase, enter, request, healed, barrier, faulty, faults, granted, refused}`, `Fault`, `Lifetime`, `Phase`, `Decision`, `Refusal`, `BarrierError`, `arm`, `Armed`, `armed`, `peek`, `request`, `healed`, `enter`)
+- **When to use:** A runner that stacks faults from several components (B15 clogs, B16 slow links, D9 crashes, cuts, a Byzantine peer) and then checks progress:
+  - It builds `FaultBudget::new(n, f)`, with `with_barrier(deadline)` when the heal barrier has a fixed end.
+  - Before arming each component's plan, it asks the ledger for every planned fault, in time order: `request(node, fault, Lifetime::Temporary { heal_by })` for a clog, a slow link, a cut, or a crash with its restart; `Lifetime::Persistent` for a Byzantine peer. It drops what the ledger refuses.
+  - It then arms the components as they are. At each heal and restart it calls `healed`.
+  - At GST it calls `enter(Phase::HealBarrier)`. When B18's `progress::heal` has run, it calls `enter(Phase::MeasuredProgress)`, which panics if a temporary fault is still recorded. A safety-only run calls `enter(Phase::SafetyOnly)` instead.
+  - A runner that cannot pass the ledger down arms it with `arm`. The free functions then reach it, and grant everything when nothing is armed.
+  - Its user is B24's fault envelope (the compound targets).
+- **Rules:**
+  - A validator counts once, however many faults it carries.
+  - `PreGst`: a temporary fault is granted unless it heals after the barrier deadline (`Refusal::HealAfterBarrier`). A persistent one is granted only while at most `f` validators carry a persistent fault.
+  - `HealBarrier`: nothing is granted (`Refusal::HealBarrierActive`).
+  - `MeasuredProgress`: a fault is granted only while at most `f` validators are faulty.
+  - `SafetyOnly`: everything is granted.
+  - The transitions are `PreGst -> HealBarrier -> MeasuredProgress` or `PreGst -> SafetyOnly`.
+- **Example:** the tests of `fault_budget.rs`; B24's compound runs.
+- **Gotchas:**
+  - The ledger records, it does not act: `healed` must follow a real heal, and the barrier panics rather than heal anything itself, so a missing heal shows as a harness bug ("fault budget: validator <i> still <fault> at the heal barrier").
+  - A Byzantine fault is persistent and never heals; asking otherwise panics. `healed` lifts only a temporary fault: a persistent one stays for the run, and healing a fault that is not active does nothing.
+  - `Decision` is `#[must_use]`: apply a fault only when it is granted.
+  - The armed ledger is a thread-local, like B17's summary. The guard restores the previous one on drop, a panic included. `armed` and `peek` never panic, and the free `enter` panics only after releasing the ledger, so a panic hook can read it.
+  - Only the compound targets arm it; every other target runs unarmed, with its plans and pins unchanged.
+
 
 ## C. Simplex harness (`consensus/fuzz/experimental/simplex`)
 
