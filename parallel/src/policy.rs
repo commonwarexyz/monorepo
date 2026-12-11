@@ -374,7 +374,7 @@ impl Policy {
     /// caller. The calling thread's inline burst budget then sends an inline choice to the pool
     /// when the thread already has a spawn outstanding and the job exceeds what is left of its
     /// allowance, checking `job_ns` when the inline choice is a recovery probe. Returns the plan,
-    /// whether the entry is still unseeded, the guard of an inline job that the budget times, and
+    /// whether the entry is still unseeded, the guard of an inline job that the budget tracks, and
     /// the overlap token of an offloaded job.
     pub(super) fn choose_outside_spawn(
         &self,
@@ -411,8 +411,14 @@ impl Policy {
             && plan.execution == SpawnExecution::Inline
             && !plan.measure
         {
-            let _ = OUTSIDE_BUDGET.try_with(|budget| budget.borrow_mut().drain_estimated(bound));
-            return (plan, cold, None, None);
+            let guard = OUTSIDE_BUDGET
+                .try_with(|budget| {
+                    let mut budget = budget.borrow_mut();
+                    budget.drain_estimated(bound);
+                    budget.begin_micro()
+                })
+                .ok();
+            return (plan, cold, guard, None);
         }
 
         // A thread that is destroying its thread-locals has no budget left to consult, so a spawn
@@ -1322,6 +1328,8 @@ struct OutsideBudget {
     unmeasured_inline_ns: u64,
     /// Nesting depth of active timed inline outside `spawn` calls on this thread.
     inline_depth: u32,
+    /// Nesting depth of clock-free micro-jobs running on this thread.
+    micro_depth: u32,
     /// Lazily allocated token cloned into an [`InFlightGuard`] for each offloaded spawn of this
     /// thread and for each inline spawn above the micro-job floor. Because guards only drop and
     /// never clone, `Arc::strong_count > 1` reports live overlap on this thread even when futures
@@ -1336,6 +1344,7 @@ impl OutsideBudget {
             last_mark: None,
             unmeasured_inline_ns: 0,
             inline_depth: 0,
+            micro_depth: 0,
             in_flight: None,
         }
     }
@@ -1387,10 +1396,11 @@ impl OutsideBudget {
         self.last_mark = Some(now);
     }
 
-    /// Drains an estimated micro-job duration without reading the system clock. Nested calls inside
-    /// an enclosing timed inline `spawn` are covered by `exit_inline`.
+    /// Drains an estimated micro-job duration without reading the system clock. A call nested in a
+    /// timed inline `spawn` is covered by `exit_inline`, and a call nested in another micro-job is
+    /// covered by that job's estimate.
     fn drain_estimated(&mut self, estimated_ns: u64) {
-        if self.inline_depth == 0 {
+        if self.inline_depth == 0 && self.micro_depth == 0 {
             self.remaining_ns = self
                 .remaining_ns
                 .saturating_sub(estimated_ns)
@@ -1408,8 +1418,18 @@ impl OutsideBudget {
     const fn begin_inline(&mut self, start: Instant, track: bool) -> OutsideInlineGuard {
         self.enter_inline();
         OutsideInlineGuard {
-            start,
+            start: Some(start),
             track,
+            finished: false,
+        }
+    }
+
+    /// Enters a clock-free micro-job. Its estimate covers the micro-jobs nested in it.
+    const fn begin_micro(&mut self) -> OutsideInlineGuard {
+        self.micro_depth = self.micro_depth.saturating_add(1);
+        OutsideInlineGuard {
+            start: None,
+            track: false,
             finished: false,
         }
     }
@@ -1433,7 +1453,8 @@ thread_local! {
 
 /// Guard tracking an outside caller's inline `Strategy::spawn` execution.
 pub(super) struct OutsideInlineGuard {
-    start: Instant,
+    /// When a timed job arrived, or `None` for a clock-free micro-job.
+    start: Option<Instant>,
     /// Whether the job's ready future holds an overlap token until its first poll or drop.
     track: bool,
     finished: bool,
@@ -1443,22 +1464,32 @@ impl OutsideInlineGuard {
     /// Records normal completion of the inline job and returns its elapsed wall duration along with
     /// any overlap token to hold until the returned future is polled or dropped. The token starts
     /// here and not when the job starts, so a spawn the job makes and waits for does not count
-    /// the job that is running it as overlap.
+    /// the job that is running it as overlap. A clock-free micro-job reads no clock and returns a
+    /// zero duration and no token.
     pub(super) fn finish(mut self) -> (Duration, Option<InFlightGuard>) {
         self.finished = true;
+        let Some(start) = self.start else {
+            OUTSIDE_BUDGET.with_borrow_mut(|budget| {
+                budget.micro_depth = budget.micro_depth.saturating_sub(1);
+            });
+            return (Duration::ZERO, None);
+        };
         let end = Instant::now();
         let in_flight = OUTSIDE_BUDGET.with_borrow_mut(|budget| {
             budget.exit_inline(end);
             self.track.then(|| budget.begin_in_flight())
         });
-        (end.saturating_duration_since(self.start), in_flight)
+        (end.saturating_duration_since(start), in_flight)
     }
 }
 
 impl Drop for OutsideInlineGuard {
     fn drop(&mut self) {
         if !self.finished {
-            OUTSIDE_BUDGET.with_borrow_mut(|budget| budget.exit_inline(Instant::now()));
+            OUTSIDE_BUDGET.with_borrow_mut(|budget| match self.start {
+                Some(_) => budget.exit_inline(Instant::now()),
+                None => budget.micro_depth = budget.micro_depth.saturating_sub(1),
+            });
         }
     }
 }
@@ -4887,7 +4918,9 @@ mod tests {
                 assert!(token.is_none());
                 saw_timed_inline = true;
             } else {
-                assert!(inline.is_none());
+                let (elapsed, token) = inline.expect("a micro-job is tracked").finish();
+                assert_eq!(elapsed, Duration::ZERO);
+                assert!(token.is_none());
                 saw_untimed_inline = true;
             }
             assert!(!super::outside_has_in_flight());
@@ -5224,5 +5257,44 @@ mod tests {
         now += Duration::from_micros(110);
         budget.exit_inline(now);
         assert_eq!(budget.remaining_ns, SPAWN_INLINE_BUDGET_NS - 200_000);
+    }
+
+    /// Clock-free micro-jobs that run inside another drain the allowance once, by the estimate of
+    /// the outer job.
+    #[test]
+    fn outside_budget_nested_micro_jobs_drain_once() {
+        let policy = Policy::default();
+        let outer_site = Location::caller();
+        let inner_site = Location::caller();
+
+        // Seed a 25us and a 15us micro-job, each with 80us hand-off overhead.
+        let seed = spawn_plan(SpawnExecution::Offload, Spawner::Outside, true);
+        for (site, job) in [(outer_site, 25), (inner_site, 15)] {
+            let job = Duration::from_micros(job);
+            let round_trip = job + Duration::from_micros(80);
+            policy.record_spawn_job(site, 64, PARALLELISM, seed, job);
+            policy.record_spawn_round_trip(site, 64, PARALLELISM, seed, round_trip, job);
+        }
+        let remaining = || super::OUTSIDE_BUDGET.with_borrow(|budget| budget.remaining_ns);
+        assert_eq!(remaining(), SPAWN_INLINE_BUDGET_NS);
+
+        // Run the 15us job twice inside the 25us job.
+        let (outer_plan, _, outer, _) = policy.choose_outside_spawn(outer_site, 64, PARALLELISM);
+        assert_eq!(outer_plan.execution, SpawnExecution::Inline);
+        assert!(!outer_plan.measure);
+        for _ in 0..2 {
+            let (inner_plan, _, inner, _) =
+                policy.choose_outside_spawn(inner_site, 64, PARALLELISM);
+            assert_eq!(inner_plan.execution, SpawnExecution::Inline);
+            assert!(!inner_plan.measure);
+            drop(inner.expect("a micro-job is tracked").finish());
+        }
+        drop(outer.expect("a micro-job is tracked").finish());
+        assert_eq!(remaining(), SPAWN_INLINE_BUDGET_NS - 25_000);
+
+        // A micro-job that starts after the outer job ended drains again.
+        let (_, _, next, _) = policy.choose_outside_spawn(inner_site, 64, PARALLELISM);
+        drop(next.expect("a micro-job is tracked").finish());
+        assert_eq!(remaining(), SPAWN_INLINE_BUDGET_NS - 40_000);
     }
 }
