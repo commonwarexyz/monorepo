@@ -265,6 +265,10 @@
 //! | `get_finalization` | Returns the stored finalization | Returns the stored finalization, which no peer can verify (`None` on walked ancestors) |
 //! | Stored block above every finalization | Released by `hint_finalized` or a later finalization | Released only by a later finalization or a floor |
 //!
+//! Signature-free Simplex (`crate::simplex::unsigned`) uses a non-transferable scheme. Its local
+//! quorum bitmaps contain at least `Q` participants. Finalizations based on `Finalized` statements
+//! contain at least `f + 1`. Its module docs explain how a lagging node crosses an epoch boundary.
+//!
 //! ### Epoch Boundaries
 //!
 //! With a non-transferable scheme, marshal cannot learn the finality of a height from peers. A
@@ -310,6 +314,9 @@ pub mod mocks;
 
 #[cfg(test)]
 mod transfer_tests;
+
+#[cfg(test)]
+mod unsigned_tests;
 
 /// An identifier for a block request.
 pub enum Identifier<D: Digest> {

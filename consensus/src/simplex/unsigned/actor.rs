@@ -1,0 +1,800 @@
+//! Single-actor runtime shell for signature-free Simplex consensus.
+//!
+//! Drives the protocol [`State`] over one authenticated p2p channel, one segmented
+//! journal (one section per [`VIEWS_PER_SECTION`] views), three runtime-clock timers (`t_l`,
+//! `t_a`, `t_s`), and the application interfaces (`CertifiableAutomaton`, `Relay`, `Reporter`,
+//! `Blocker`).
+//!
+//! ```text
+//!   p2p Receiver (Batch) --------+
+//!   t_l / t_a / t_s (Clock) -----+--> State --> leading Output::Relay (immediate)
+//!   propose / verify / certify --+                 |
+//!                                                  v
+//!                                      Output::Record -> journal append, ordered syncs
+//!                                                  |
+//!                                                  v
+//!                                      synchronous effects in order:
+//!                                      Broadcast and BroadcastFinalized (prio),
+//!                                      BroadcastBatch, Block,
+//!                                      Report, Entered (re-arm t_l, t_a), Pruned (abort)
+//!                                                  |
+//!                                                  v
+//!                                      async effects (after all sends):
+//!                                      automaton.propose / verify / certify, journal.prune
+//! ```
+
+use crate::{
+    CertifiableAutomaton, Relay, Reporter, Viewable,
+    simplex::{
+        Plan,
+        elector::{Elector, Scheduled},
+        types::{Activity, Context},
+        unsigned::{
+            scheme::Scheme,
+            state::{BlockReason, Output, State, TimeoutReason},
+            types::{Batch, Candidate, Id, MAX_BATCH_SIZE, Record, Statement},
+        },
+    },
+    types::{Epoch, Round, View},
+};
+use commonware_cryptography::{
+    Digest, PublicKey,
+    certificate::{Scheme as _, Verifier as _},
+};
+use commonware_macros::select_loop;
+use commonware_p2p::{
+    Blocker, Receiver, Recipients, Sender,
+    utils::codec::{WrappedReceiver, WrappedSender},
+};
+use commonware_runtime::{
+    Clock, ContextCell, Handle, Metrics, ReadOptions, Spawner, Storage,
+    buffer::paged::CacheRef,
+    spawn_cell,
+    telemetry::metrics::{
+        Counter, CounterFamily, EncodeLabelSet, EncodeLabelValue, Gauge, GaugeExt as _,
+        MetricsExt as _,
+    },
+};
+use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
+use commonware_utils::{
+    channel::oneshot,
+    futures::{AbortablePool, Aborter, rebind},
+    ordered::Quorum as _,
+};
+use core::{
+    future::Future,
+    pin::Pin,
+    task::{self, Poll},
+};
+use std::{
+    collections::BTreeMap,
+    num::NonZeroUsize,
+    time::{Duration, SystemTime},
+};
+use tracing::{debug, info, warn};
+
+/// Configuration passed from [`Engine`](super::Engine) to [`Actor`].
+pub(super) struct ActorConfig<P, L, B, D, A, R, Rep>
+where
+    P: PublicKey,
+    L: Elector<Scheme<P>, Mode = Scheduled>,
+    B: Blocker<PublicKey = P>,
+    D: Digest,
+    A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
+    R: Relay<Digest = D, PublicKey = P, Plan = Plan<P>>,
+    Rep: Reporter<Activity = Activity<Scheme<P>, D>>,
+{
+    pub scheme: Scheme<P>,
+    pub elector: L,
+    pub blocker: B,
+    pub automaton: A,
+    pub relay: R,
+    pub reporter: Rep,
+    pub partition: String,
+    pub epoch: Epoch,
+    pub floor: Candidate<D>,
+    pub replay_buffer: NonZeroUsize,
+    pub write_buffer: NonZeroUsize,
+    pub page_cache: CacheRef,
+    pub leader_timeout: Duration,
+    pub certification_timeout: Duration,
+    pub summary_interval: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimerKind {
+    Leader,
+    Certification,
+    Summary,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+enum TimeoutMetricReason {
+    Leader,
+    Certification,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct TimeoutMetric {
+    leader: String,
+    reason: TimeoutMetricReason,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+enum BlockMetricReason {
+    UnknownParticipant,
+    Malformed,
+    ConflictingNotarize,
+    ConflictingFinalize,
+    NullifyFinalize,
+}
+
+impl From<BlockReason> for BlockMetricReason {
+    fn from(reason: BlockReason) -> Self {
+        match reason {
+            BlockReason::UnknownParticipant => Self::UnknownParticipant,
+            BlockReason::ConflictingNotarize => Self::ConflictingNotarize,
+            BlockReason::ConflictingFinalize => Self::ConflictingFinalize,
+            BlockReason::NullifyFinalize => Self::NullifyFinalize,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct BlockMetric {
+    reason: BlockMetricReason,
+}
+
+/// Deferred application request dispatched after all synchronous peer sends complete.
+enum DeferredApp<P: PublicKey, D: Digest> {
+    Propose(Context<D, P>),
+    Verify {
+        context: Context<D, P>,
+        candidate_id: Id,
+        payload: D,
+    },
+    Certify {
+        round: Round,
+        payload: D,
+    },
+}
+
+/// Adapter polling an optional in-flight oneshot response in place.
+struct Waiter<'a, M, T>(&'a mut Option<(M, oneshot::Receiver<T>)>);
+
+impl<'a, M, T> Future for Waiter<'a, M, T> {
+    type Output = (M, Result<T, oneshot::error::RecvError>);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Self::Output> {
+        let Waiter(slot) = self.get_mut();
+        let res = match slot.as_mut() {
+            Some((_, receiver)) => match Pin::new(receiver).poll(cx) {
+                Poll::Ready(res) => res,
+                Poll::Pending => return Poll::Pending,
+            },
+            None => return Poll::Pending,
+        };
+        let (meta, _) = slot.take().expect("pending waiter must exist");
+        Poll::Ready((meta, res))
+    }
+}
+
+type PendingPropose<D> = Option<(View, oneshot::Receiver<D>)>;
+type PendingVerify = Option<((View, Id), oneshot::Receiver<bool>)>;
+type CertifyResult<D> = (Round, D, Result<bool, oneshot::error::RecvError>);
+
+/// Number of consecutive views whose records share one journal section.
+pub(super) const VIEWS_PER_SECTION: u64 = 1_024;
+
+/// Returns the journal section that holds the records of `view`.
+pub(super) const fn section(view: View) -> u64 {
+    view.get() / VIEWS_PER_SECTION
+}
+
+/// Single consensus actor owning [`State`], journal, timers, p2p channel, and app handles.
+pub struct Actor<E, P, L, B, D, A, R, Rep>
+where
+    E: Clock + Spawner + Storage + Metrics,
+    P: PublicKey,
+    L: Elector<Scheme<P>, Mode = Scheduled>,
+    B: Blocker<PublicKey = P>,
+    D: Digest,
+    A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
+    R: Relay<Digest = D, PublicKey = P, Plan = Plan<P>>,
+    Rep: Reporter<Activity = Activity<Scheme<P>, D>>,
+{
+    context: ContextCell<E>,
+    scheme: Scheme<P>,
+    state: State<P, D, L>,
+    blocker: B,
+    automaton: A,
+    relay: R,
+    reporter: Rep,
+
+    partition: String,
+    replay_buffer: NonZeroUsize,
+    write_buffer: NonZeroUsize,
+    page_cache: CacheRef,
+    journal: Option<Journal<E, Record<D>>>,
+    /// The section that holds records appended since its last sync.
+    dirty_section: Option<u64>,
+
+    leader_timeout: Duration,
+    certification_timeout: Duration,
+    summary_interval: Duration,
+    leader_deadline: Option<SystemTime>,
+    certification_deadline: Option<SystemTime>,
+    summary_deadline: SystemTime,
+
+    current_view: Gauge,
+    finalized_view: Gauge,
+    tracked_window: Gauge,
+    timeouts: CounterFamily<TimeoutMetric>,
+    summaries_sent: Counter,
+    blocked_peers: CounterFamily<BlockMetric>,
+}
+
+impl<E, P, L, B, D, A, R, Rep> Actor<E, P, L, B, D, A, R, Rep>
+where
+    E: Clock + Spawner + Storage + Metrics,
+    P: PublicKey,
+    L: Elector<Scheme<P>, Mode = Scheduled>,
+    B: Blocker<PublicKey = P>,
+    D: Digest,
+    A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
+    R: Relay<Digest = D, PublicKey = P, Plan = Plan<P>>,
+    Rep: Reporter<Activity = Activity<Scheme<P>, D>>,
+{
+    pub(super) fn new(context: E, cfg: ActorConfig<P, L, B, D, A, R, Rep>) -> Self {
+        let current_view = context.gauge("current_view", "current consensus view");
+        let finalized_view = context.gauge("finalized_view", "highest finalized consensus view");
+        let tracked_window = context.gauge(
+            "tracked_window",
+            "tracked window length (current view minus highest finalized view)",
+        );
+        let timeouts = context.family("timeouts", "number of view timeouts");
+        let summaries_sent =
+            context.counter("summaries_sent", "number of summary batches broadcast");
+        let blocked_peers = context.family("blocked_peers", "number of peer blocks issued");
+
+        let state = State::new(cfg.epoch, cfg.scheme.clone(), cfg.elector, cfg.floor);
+        let now = context.current();
+
+        Self {
+            context: ContextCell::new(context),
+            scheme: cfg.scheme,
+            state,
+            blocker: cfg.blocker,
+            automaton: cfg.automaton,
+            relay: cfg.relay,
+            reporter: cfg.reporter,
+
+            partition: cfg.partition,
+            replay_buffer: cfg.replay_buffer,
+            write_buffer: cfg.write_buffer,
+            page_cache: cfg.page_cache,
+            journal: None,
+            dirty_section: None,
+
+            leader_timeout: cfg.leader_timeout,
+            certification_timeout: cfg.certification_timeout,
+            summary_interval: cfg.summary_interval,
+            leader_deadline: None,
+            certification_deadline: None,
+            summary_deadline: now + cfg.summary_interval,
+
+            current_view,
+            finalized_view,
+            tracked_window,
+            timeouts,
+            summaries_sent,
+            blocked_peers,
+        }
+    }
+
+    /// Spawns the actor loop onto its runtime context.
+    pub fn start(
+        mut self,
+        sender: impl Sender<PublicKey = P>,
+        receiver: impl Receiver<PublicKey = P>,
+    ) -> Handle<()> {
+        spawn_cell!(self.context, self.run(sender, receiver))
+    }
+
+    fn update_gauges(&self) {
+        let cv = self.state.current_view().get();
+        let finalized = self.state.highest_finalized().view().get();
+        let window = self.state.window_len();
+        let _ = self.current_view.try_set(cv);
+        let _ = self.finalized_view.try_set(finalized);
+        let _ = self.tracked_window.try_set(window);
+    }
+
+    fn record_block(&self, reason: BlockMetricReason) {
+        self.blocked_peers
+            .get_or_create(&BlockMetric { reason })
+            .inc();
+    }
+
+    fn record_timeout(&self, view: View, reason: TimeoutMetricReason) {
+        let leader = self.state.leader(view);
+        let leader_str = self
+            .scheme
+            .participants()
+            .key(leader)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| leader.to_string());
+        self.timeouts
+            .get_or_create(&TimeoutMetric {
+                leader: leader_str,
+                reason,
+            })
+            .inc();
+    }
+
+    /// Computes the earliest armed timer deadline and kind.
+    ///
+    /// View timers (`Leader` then `Certification`) win ties over `Summary` so a view timeout marks
+    /// the view stuck before the periodic summary tick advances `tick_seq`.
+    fn next_timer(&self) -> (SystemTime, TimerKind) {
+        let mut best = (self.summary_deadline, TimerKind::Summary);
+        if let Some(certification) = self.certification_deadline
+            && certification <= best.0
+        {
+            best = (certification, TimerKind::Certification);
+        }
+        if let Some(leader) = self.leader_deadline
+            && leader <= best.0
+        {
+            best = (leader, TimerKind::Leader);
+        }
+        best
+    }
+
+    fn handle_timer(&mut self, kind: TimerKind) -> Vec<Output<P, D>> {
+        match kind {
+            TimerKind::Leader => {
+                self.leader_deadline = None;
+                let cv = self.state.current_view();
+                self.record_timeout(cv, TimeoutMetricReason::Leader);
+                let outputs = self.state.timeout(cv, TimeoutReason::Leader);
+                if outputs
+                    .iter()
+                    .any(|o| matches!(o, Output::BroadcastBatch(_)))
+                {
+                    self.summary_deadline = self.context.current() + self.summary_interval;
+                }
+                outputs
+            }
+            TimerKind::Certification => {
+                self.certification_deadline = None;
+                let cv = self.state.current_view();
+                self.record_timeout(cv, TimeoutMetricReason::Certification);
+                let outputs = self.state.timeout(cv, TimeoutReason::Certification);
+                if outputs
+                    .iter()
+                    .any(|o| matches!(o, Output::BroadcastBatch(_)))
+                {
+                    self.summary_deadline = self.context.current() + self.summary_interval;
+                }
+                outputs
+            }
+            TimerKind::Summary => {
+                self.summary_deadline = self.context.current() + self.summary_interval;
+                self.state.summary_tick()
+            }
+        }
+    }
+
+    /// Appends one durable record to the section of its view. When the record belongs to
+    /// another section than the dirty one, it syncs the dirty section first, so a crash keeps a
+    /// prefix of the records in append order.
+    async fn append_record(mut self, record: &Record<D>) -> Self {
+        let section = section(record.view());
+        if self.dirty_section.is_some_and(|dirty| dirty != section) {
+            self = self.sync_dirty_section().await;
+        }
+        rebind(&mut self.journal, |journal| journal.append(section, record))
+            .await
+            .expect("unable to append record to journal");
+        self.dirty_section = Some(section);
+        self
+    }
+
+    /// Syncs the dirty journal section, if any.
+    async fn sync_dirty_section(mut self) -> Self {
+        let Some(section) = self.dirty_section.take() else {
+            return self;
+        };
+        rebind(&mut self.journal, |journal| journal.sync(section))
+            .await
+            .expect("unable to sync journal");
+        self
+    }
+
+    /// Flushes accumulated live statements (votes and decision statements) as priority batches
+    /// of at most `MAX_BATCH_SIZE`.
+    fn flush_live_votes<T: Sender<PublicKey = P>>(
+        sender: &mut WrappedSender<T, Batch<D>>,
+        live_votes: &mut Vec<Statement<D>>,
+    ) {
+        if live_votes.is_empty() {
+            return;
+        }
+        let drained = std::mem::take(live_votes);
+        for chunk in drained.chunks(MAX_BATCH_SIZE) {
+            let batch = Batch::new(chunk.to_vec()).expect("chunk is non-empty");
+            sender.send(Recipients::All, batch, true);
+        }
+    }
+
+    /// Executes a batch of state outputs while enforcing durability and send-before-await order.
+    ///
+    /// 1. Any leading `Relay` before the first `Record` runs immediately so payload bytes overlap
+    ///    disk sync.
+    /// 2. Every `Record` in `outputs` is appended in order. The dirty section is synced before
+    ///    the first append to another section and after the last append, so a crash keeps a
+    ///    prefix of the records in output order.
+    /// 3. All synchronous effects (`Relay`, `Broadcast`, `BroadcastFinalized`, `BroadcastBatch`,
+    ///    `Block`, `Report`, `Entered`, `Pruned` abort) run in order with zero awaits, so
+    ///    peer-unblocking sends always go out before any await on the application.
+    /// 4. Deferred application calls (`Propose`, `Verify`, `Certify`) and `journal.prune` run
+    ///    after all sends and after sync.
+    async fn execute_outputs<T: Sender<PublicKey = P>>(
+        mut self,
+        outputs: Vec<Output<P, D>>,
+        sender: &mut WrappedSender<T, Batch<D>>,
+        pending_propose: &mut PendingPropose<D>,
+        pending_verify: &mut PendingVerify,
+        certify_pool: &mut AbortablePool<'static, CertifyResult<D>>,
+        certify_aborters: &mut BTreeMap<(View, D), Aborter>,
+    ) -> Self {
+        if outputs.is_empty() {
+            self.update_gauges();
+            return self;
+        }
+
+        // Phase 1: relay any proposal payload preceding the first record, then append every
+        // Output::Record in order, syncing each section before the next one, and sync the last
+        // section before any dependent effect executes.
+        let mut saw_record = false;
+        let mut leading_relayed = 0usize;
+        for (idx, output) in outputs.iter().enumerate() {
+            match output {
+                Output::Relay { round, payload } if !saw_record => {
+                    let _ = self
+                        .relay
+                        .broadcast(*payload, Plan::Propose { round: *round });
+                    leading_relayed = idx + 1;
+                }
+                Output::Record(record) => {
+                    saw_record = true;
+                    self = self.append_record(record).await;
+                }
+                _ => {}
+            }
+        }
+        self = self.sync_dirty_section().await;
+        assert!(
+            self.dirty_section.is_none(),
+            "journal must be synced before executing dependent outputs"
+        );
+
+        // Phase 2: execute all synchronous side effects in output order before any await.
+        let mut live_votes: Vec<Statement<D>> = Vec::new();
+        let mut deferred_app: Vec<DeferredApp<P, D>> = Vec::new();
+        let mut prune_to: Option<View> = None;
+
+        for (idx, output) in outputs.into_iter().enumerate() {
+            match output {
+                Output::Record(_) => {}
+                Output::Relay { round, payload } => {
+                    if idx >= leading_relayed {
+                        Self::flush_live_votes(sender, &mut live_votes);
+                        let _ = self.relay.broadcast(payload, Plan::Propose { round });
+                    }
+                }
+                Output::Broadcast(vote) => {
+                    live_votes.push(Statement::from(vote));
+                }
+                Output::BroadcastFinalized(candidate) => {
+                    live_votes.push(Statement::Finalized(candidate));
+                }
+                Output::BroadcastBatch(batch) => {
+                    Self::flush_live_votes(sender, &mut live_votes);
+                    self.summaries_sent.inc();
+                    sender.send(Recipients::All, batch, false);
+                }
+                Output::Block {
+                    sender: peer_id,
+                    reason,
+                } => {
+                    if let Some(peer) = self.scheme.participants().key(peer_id).cloned() {
+                        commonware_p2p::block!(
+                            self.blocker,
+                            peer,
+                            ?reason,
+                            "blocking faulty participant"
+                        );
+                        self.record_block(reason.into());
+                    }
+                }
+                Output::Report(activity) => {
+                    let _ = self.reporter.report(activity);
+                }
+                Output::Entered { view, leader } => {
+                    let now = self.context.current();
+                    self.leader_deadline = Some(now + self.leader_timeout);
+                    self.certification_deadline = Some(now + self.certification_timeout);
+                    if pending_propose.as_ref().is_some_and(|(v, _)| *v < view) {
+                        *pending_propose = None;
+                    }
+                    if pending_verify.as_ref().is_some_and(|((v, _), _)| *v < view) {
+                        *pending_verify = None;
+                    }
+                    debug!(%view, %leader, "entered view");
+                }
+                Output::Pruned(view) => {
+                    prune_to = Some(prune_to.map_or(view, |prev| prev.max(view)));
+                    certify_aborters.retain(|(v, _), _| *v > view);
+                }
+                Output::Propose(context) => {
+                    deferred_app.push(DeferredApp::Propose(context));
+                }
+                Output::Verify {
+                    context,
+                    candidate_id,
+                    payload,
+                } => {
+                    deferred_app.push(DeferredApp::Verify {
+                        context,
+                        candidate_id,
+                        payload,
+                    });
+                }
+                Output::Certify { round, payload } => {
+                    deferred_app.push(DeferredApp::Certify { round, payload });
+                }
+            }
+        }
+        Self::flush_live_votes(sender, &mut live_votes);
+        self.update_gauges();
+
+        // Phase 3: dispatch deferred application requests after every peer send has gone out.
+        for req in deferred_app {
+            match req {
+                DeferredApp::Propose(context) => {
+                    let view = context.round.view();
+                    if view != self.state.current_view() {
+                        continue;
+                    }
+                    let rx = self.automaton.propose(context).await;
+                    *pending_propose = Some((view, rx));
+                }
+                DeferredApp::Verify {
+                    context,
+                    candidate_id,
+                    payload,
+                } => {
+                    let view = context.round.view();
+                    if view != self.state.current_view() {
+                        continue;
+                    }
+                    let rx = self.automaton.verify(context, payload).await;
+                    *pending_verify = Some(((view, candidate_id), rx));
+                }
+                DeferredApp::Certify { round, payload } => {
+                    let view = round.view();
+                    if view <= self.state.highest_finalized().view() {
+                        continue;
+                    }
+                    let rx = self.automaton.certify(round, payload).await;
+                    let aborter = certify_pool.push(async move { (round, payload, rx.await) });
+                    certify_aborters.insert((view, payload), aborter);
+                }
+            }
+        }
+
+        // Phase 4: prune the journal sections below the section of the newly durable floor. The
+        // floor's section keeps the records of lower views that share it, and replay drops them
+        // at the floor record.
+        if let Some(view) = prune_to {
+            rebind(&mut self.journal, |journal| journal.prune(section(view)))
+                .await
+                .expect("unable to prune journal");
+        }
+
+        self
+    }
+
+    async fn run(
+        mut self,
+        sender: impl Sender<PublicKey = P>,
+        receiver: impl Receiver<PublicKey = P>,
+    ) {
+        let mut sender: WrappedSender<_, Batch<D>> = WrappedSender::new(sender);
+        let mut receiver: WrappedReceiver<_, Batch<D>> =
+            WrappedReceiver::new(MAX_BATCH_SIZE, receiver);
+
+        // Open and replay the journal before emitting or sending anything.
+        let start = self.context.current();
+        let mut replay = Journal::<_, Record<D>>::init(
+            self.context.child("journal"),
+            JConfig {
+                partition: self.partition.clone(),
+                compression: None,
+                codec_config: self.scheme.certificate_codec_config(),
+                page_cache: self.page_cache.clone(),
+                write_buffer: self.write_buffer,
+                replay_buffer: self.replay_buffer,
+            },
+            ReadOptions::DONT_CACHE,
+        )
+        .await
+        .expect("unable to open journal");
+
+        while let Some(item) = replay.next().await {
+            let (_, _, _, record) = item.expect("unable to replay journal");
+            self.state
+                .replay(record)
+                .expect("unable to replay record into state");
+        }
+        self.journal = Some(replay.finish().expect("unable to finish journal replay"));
+
+        // Activate live execution, re-report durable finalizations, and arm view timers.
+        let mut pending_propose: PendingPropose<D> = None;
+        let mut pending_verify: PendingVerify = None;
+        let mut certify_pool: AbortablePool<'static, CertifyResult<D>> = AbortablePool::default();
+        let mut certify_aborters: BTreeMap<(View, D), Aborter> = BTreeMap::new();
+
+        let init_outputs = self.state.end_replay();
+        self = self
+            .execute_outputs(
+                init_outputs,
+                &mut sender,
+                &mut pending_propose,
+                &mut pending_verify,
+                &mut certify_pool,
+                &mut certify_aborters,
+            )
+            .await;
+
+        self.summary_deadline = self.context.current() + self.summary_interval;
+        let elapsed = self
+            .context
+            .current()
+            .duration_since(start)
+            .unwrap_or_default();
+        info!(
+            current_view = %self.state.current_view(),
+            finalized_view = %self.state.highest_finalized().view(),
+            ?elapsed,
+            "unsigned simplex initialized"
+        );
+
+        select_loop! {
+            self.context,
+            on_start => {
+                let (next_deadline, timer_kind) = self.next_timer();
+                let propose_wait = Waiter(&mut pending_propose);
+                let verify_wait = Waiter(&mut pending_verify);
+                let certify_wait = certify_pool.next_completed();
+            },
+            on_stopped => {
+                debug!("context shutdown, stopping unsigned simplex actor");
+            },
+            _ = self.context.sleep_until(next_deadline) => {
+                let outputs = self.handle_timer(timer_kind);
+                self = self
+                    .execute_outputs(
+                        outputs,
+                        &mut sender,
+                        &mut pending_propose,
+                        &mut pending_verify,
+                        &mut certify_pool,
+                        &mut certify_aborters,
+                    )
+                    .await;
+            },
+            (view, res) = propose_wait => {
+                let payload = match res {
+                    Ok(payload) => Some(payload),
+                    Err(err) => {
+                        debug!(?err, %view, "propose response dropped");
+                        None
+                    }
+                };
+                let outputs = self.state.proposed(view, payload);
+                self = self
+                    .execute_outputs(
+                        outputs,
+                        &mut sender,
+                        &mut pending_propose,
+                        &mut pending_verify,
+                        &mut certify_pool,
+                        &mut certify_aborters,
+                    )
+                    .await;
+            },
+            ((view, candidate_id), res) = verify_wait => {
+                let ok = match res {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        debug!(?err, %view, "verify response dropped");
+                        false
+                    }
+                };
+                let outputs = self.state.verified(view, candidate_id, ok);
+                self = self
+                    .execute_outputs(
+                        outputs,
+                        &mut sender,
+                        &mut pending_propose,
+                        &mut pending_verify,
+                        &mut certify_pool,
+                        &mut certify_aborters,
+                    )
+                    .await;
+            },
+            Ok((round, payload, res)) = certify_wait else continue => {
+                certify_aborters.remove(&(round.view(), payload));
+                let success = match res {
+                    Ok(success) => success,
+                    Err(err) => {
+                        // Leave certification unset without retrying or journaling: t_a stays
+                        // armed to nullify cv if unlocked, and restart re-requests certification
+                        // for any unfinalized notarized candidate lacking Record::Certified.
+                        warn!(?err, ?round, "certify response dropped");
+                        continue;
+                    }
+                };
+                let outputs = self.state.certified(round, payload, success);
+                self = self
+                    .execute_outputs(
+                        outputs,
+                        &mut sender,
+                        &mut pending_propose,
+                        &mut pending_verify,
+                        &mut certify_pool,
+                        &mut certify_aborters,
+                    )
+                    .await;
+            },
+            Ok((peer, message)) = receiver.recv() else break => {
+                let Some(sender_id) = self.scheme.participants().index(&peer) else {
+                    commonware_p2p::block!(self.blocker, peer, "unknown participant");
+                    self.record_block(BlockMetricReason::UnknownParticipant);
+                    continue;
+                };
+                if Some(sender_id) == self.state.me() {
+                    debug!(%sender_id, "dropping self-sent message");
+                    continue;
+                }
+                let Ok(batch) = message else {
+                    commonware_p2p::block!(self.blocker, peer, "malformed message");
+                    self.record_block(BlockMetricReason::Malformed);
+                    continue;
+                };
+                let outputs = self.state.batch(sender_id, batch);
+                self = self
+                    .execute_outputs(
+                        outputs,
+                        &mut sender,
+                        &mut pending_propose,
+                        &mut pending_verify,
+                        &mut certify_pool,
+                        &mut certify_aborters,
+                    )
+                    .await;
+            },
+        }
+
+        // Sync any open journal sections on clean exit.
+        self.journal
+            .take()
+            .expect("journal missing on actor exit")
+            .sync_all()
+            .await
+            .expect("unable to sync journal on exit");
+    }
+}
