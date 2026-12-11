@@ -367,16 +367,23 @@ pub mod fuzz {
         use super::*;
         use commonware_invariants::minifuzz;
 
-        /// Returns every coefficient below `q` in order, the last polynomial padded with zeros.
-        fn every_coefficient() -> Vec<Poly> {
-            let mut coefficients = (0..Q).collect::<Vec<_>>();
-            coefficients.resize(coefficients.len().next_multiple_of(N), 0);
-            coefficients
-                .as_chunks::<N>()
-                .0
-                .iter()
-                .map(|chunk| Poly(*chunk))
-                .collect()
+        /// Number of polynomials that [every_coefficient_rounds] checks at a time.
+        const BATCH: usize = 256;
+
+        /// Returns the batches of polynomials that hold every coefficient below `q` in order, the
+        /// last polynomial padded with zeros.
+        fn every_coefficient() -> impl Iterator<Item = Vec<Poly>> {
+            let polys = (Q as usize).div_ceil(N);
+            (0..polys).step_by(BATCH).map(move |first| {
+                (first..polys.min(first + BATCH))
+                    .map(|poly| {
+                        Poly(core::array::from_fn(|i| {
+                            let coefficient = (poly * N + i) as u32;
+                            if coefficient < Q { coefficient } else { 0 }
+                        }))
+                    })
+                    .collect()
+            })
         }
 
         /// Checks every kernel on every coefficient, with its hint clear and with its hint set.
@@ -385,25 +392,26 @@ pub mod fuzz {
         /// check of every input shows that it returns the high bits of each.
         #[test]
         fn every_coefficient_rounds() {
-            let r = every_coefficient();
-
-            // `z` holds 2 at every second coefficient and 1 at the others. `make_hint` adds those
-            // numbers, and `use_hint` takes their low bits as hints, so every second hint is clear.
-            let mut z = vec![Poly([1; N]); r.len()];
-            for z in &mut z {
-                for coefficient in z.0.iter_mut().step_by(2) {
-                    *coefficient = 2;
+            for r in every_coefficient() {
+                // `z` holds 2 at every second coefficient and 1 at the others. `make_hint` adds
+                // those numbers, and `use_hint` takes their low bits as hints, so every second hint
+                // is clear.
+                let mut z = vec![Poly([1; N]); r.len()];
+                for z in &mut z {
+                    for coefficient in z.0.iter_mut().step_by(2) {
+                        *coefficient = 2;
+                    }
                 }
-            }
-            check::<MlDsa44>(r.clone(), z.clone());
-            check::<MlDsa65>(r.clone(), z.clone());
+                check::<MlDsa44>(r.clone(), z.clone());
+                check::<MlDsa65>(r.clone(), z.clone());
 
-            // Swap the two numbers, which sets the hints that were clear.
-            for coefficient in z.iter_mut().flat_map(|z| &mut z.0) {
-                *coefficient ^= 3;
+                // Swap the two numbers, which sets the hints that were clear.
+                for coefficient in z.iter_mut().flat_map(|z| &mut z.0) {
+                    *coefficient ^= 3;
+                }
+                check::<MlDsa44>(r.clone(), z.clone());
+                check::<MlDsa65>(r, z);
             }
-            check::<MlDsa44>(r.clone(), z.clone());
-            check::<MlDsa65>(r, z);
         }
 
         #[test]
