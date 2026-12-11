@@ -32,7 +32,7 @@ use crate::{
             BuildCompletion, Capabilities, CoreError, CoreState, CoreTurn, CryptoCompletion,
             CustodyCancellation, CustodyCompletion, EffectCompletion, Generation,
             IdentifiedArtifact, Input, InputTicket, Issued, JobId, PollResult, StepStatus,
-            ViewTimer,
+            ViewTimer, VoteBuild,
         },
         types::{Activity, Artifact},
     },
@@ -315,6 +315,9 @@ where
                         if matches!(serviced.transition.status(), StepStatus::StaleCompletion) {
                             self.telemetry.metrics.stale.inc();
                         }
+                        self.telemetry
+                            .metrics
+                            .observe_placement_halts(serviced.transition.placement_halts);
                         let (capabilities, activities) = serviced.transition.into_parts();
                         self.apply(capabilities, activities, root)
                     })?;
@@ -351,9 +354,20 @@ where
             capabilities,
             activities,
             vote_builds,
-            ..
+            placement_halts,
         } = work;
+        for build in vote_builds {
+            if let VoteBuild::Completed(stats) = build {
+                self.telemetry
+                    .metrics
+                    .vote_short_chains
+                    .observe(stats.short_chains as f64);
+            }
+        }
         self.telemetry.vote_build.observe(vote_builds);
+        self.telemetry
+            .metrics
+            .observe_placement_halts(placement_halts);
         self.apply(capabilities, activities, root)?;
         self.maybe_checkpoint().at(root)
     }

@@ -2,7 +2,7 @@
 
 use crate::multimmit::{
     actors::metrics::{COUNT_POW2_FROM_ZERO, STAGE_LATENCY, Traffic, WAN_LATENCY, plane_counter},
-    machine::{ObservationStatus, Rejection, SignRequest},
+    machine::{ObservationStatus, PlacementHalts, Rejection, SignRequest},
     scheme::Scheme,
     types::{Anchor, Artifact, ViewProof},
 };
@@ -115,6 +115,22 @@ impl ViewProofAdmission {
         ViewProofAdmissionOutcome::VerificationJobsFull,
         ViewProofAdmissionOutcome::OtherRejected,
     ];
+}
+
+/// Which ordinary pass of a placement final sweep halted.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelValue)]
+pub(crate) enum PlacementSweepPass {
+    /// Proposal pass: an ordinary chain fell short of its proposed tip.
+    Proposal,
+    /// Extension pass: an ordinary chain was unsettled.
+    Extension,
+}
+
+/// Label set of the placement sweep-halt counter.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+pub(crate) struct PlacementSweepHalt {
+    /// The ordinary pass that halted.
+    pub(crate) pass: PlacementSweepPass,
 }
 
 /// Per-producer-chain gauges.
@@ -258,6 +274,10 @@ pub(crate) struct Metrics {
     pub(crate) validation_latency: Histogram,
     /// Chains one signed leader block anchors at a DA certificate rather than at the carried tip.
     pub(crate) proposal_certified_anchors: Histogram,
+    /// Chains whose endorsed position in one of this node's votes stops short of the proposal.
+    pub(crate) vote_short_chains: Histogram,
+    /// Placement final sweeps that halted and deferred finalized slots, by pass.
+    pub(crate) placement_sweep_halts: CounterFamily<PlacementSweepHalt>,
     /// Proposal positions endorsed by one signed vote. Coverage per unit of bandwidth.
     pub(crate) vote_positions: Histogram,
     /// Extension entries carried by one signed vote, summed over chains.
@@ -509,6 +529,21 @@ impl Metrics {
                 "chains one signed leader block anchors at a DA certificate",
                 COUNT_POW2_FROM_ZERO,
             ),
+            vote_short_chains: context.histogram(
+                "vote_short_chains",
+                "chains whose endorsed position in one vote stops short of the proposal",
+                COUNT_POW2_FROM_ZERO,
+            ),
+            placement_sweep_halts: {
+                let placement_sweep_halts = context.family(
+                    "placement_sweep_halts",
+                    "placement final sweeps that halted and deferred finalized slots, by pass",
+                );
+                for pass in [PlacementSweepPass::Proposal, PlacementSweepPass::Extension] {
+                    let _ = placement_sweep_halts.get_or_create(&PlacementSweepHalt { pass });
+                }
+                placement_sweep_halts
+            },
             vote_positions: context.histogram(
                 "vote_positions",
                 "proposal positions endorsed by one signed ordinary vote, summed over chains",
@@ -553,6 +588,24 @@ impl Metrics {
                 "queue wait of bulk verification jobs before workers are reserved",
                 histogram::Buckets::LOCAL,
             ),
+        }
+    }
+
+    /// Records placement final-sweep halts reported by one machine transition.
+    pub(crate) fn observe_placement_halts(&self, halts: PlacementHalts) {
+        if halts.proposal > 0 {
+            self.placement_sweep_halts
+                .get_or_create(&PlacementSweepHalt {
+                    pass: PlacementSweepPass::Proposal,
+                })
+                .inc_by(halts.proposal);
+        }
+        if halts.extension > 0 {
+            self.placement_sweep_halts
+                .get_or_create(&PlacementSweepHalt {
+                    pass: PlacementSweepPass::Extension,
+                })
+                .inc_by(halts.extension);
         }
     }
 
@@ -690,6 +743,11 @@ mod tests {
                     outcome: ViewProofAdmissionOutcome::VerificationJobsFull,
                 })
                 .inc();
+            metrics.vote_short_chains.observe(2.0);
+            metrics.observe_placement_halts(PlacementHalts {
+                proposal: 3,
+                extension: 2,
+            });
 
             let encoded = context.encode();
             for name in [
@@ -707,6 +765,7 @@ mod tests {
                 "engine_voter_chain_da_voted_floor",
                 "engine_voter_chain_known_floor",
                 "engine_voter_lagging_chains",
+                "engine_voter_vote_short_chains_count",
             ] {
                 assert!(
                     encoded.lines().any(|line| line.starts_with(name)),
@@ -727,6 +786,23 @@ mod tests {
                     && line.contains("outcome=\"VerificationJobsFull\"")
                     && line.ends_with(" 1")
             }));
+            assert_eq!(
+                encoded
+                    .lines()
+                    .filter(|line| line.starts_with("engine_voter_placement_sweep_halts_total{"))
+                    .count(),
+                2
+            );
+            assert!(encoded.lines().any(|line| {
+                line.starts_with("engine_voter_placement_sweep_halts_total{")
+                    && line.contains("pass=\"Proposal\"")
+                    && line.ends_with(" 3")
+            }));
+            assert!(encoded.lines().any(|line| {
+                line.starts_with("engine_voter_placement_sweep_halts_total{")
+                    && line.contains("pass=\"Extension\"")
+                    && line.ends_with(" 2")
+            }));
         });
     }
 
@@ -737,7 +813,7 @@ mod tests {
     fn voter_series_footprint_stays_within_budget() {
         const CHAINS: usize = 50;
         // Includes five 213-bucket WAN histograms and two 12-bucket crypto submission histograms.
-        const BUDGET: usize = 1_538;
+        const BUDGET: usize = 1_553;
 
         deterministic::Runner::default().start(|context| async move {
             let voter = context.child("engine").child("voter");
