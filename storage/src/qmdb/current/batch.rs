@@ -787,8 +787,8 @@ fn build_chunk_overlay<
         let pruned_chunks = overlay.parent.pruned_chunks;
 
         const CLEAR_BUCKETS: usize = 32;
-        let partials: Vec<(Vec<[u8; N]>, [Vec<(usize, u16, u8)>; CLEAR_BUCKETS])> =
-            strategy.run_batches(diff.len(), NonZeroUsize::MIN, 1, |batches| {
+        let partials: Vec<(Vec<[u8; N]>, [Vec<(usize, u16, u8)>; CLEAR_BUCKETS])> = strategy
+            .run_batches(diff.len(), NonZeroUsize::MIN, 1, |batches| {
                 batches.map_collect_vec(
                     |ranges| ranges,
                     |range| {
@@ -1746,14 +1746,8 @@ mod tests {
         )];
         diff.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let overlay = build_chunk_overlay::<mmr::Family, K, _, _, N>(
-            &base,
-            20,
-            20,
-            &diff,
-            &[],
-            &Sequential,
-        );
+        let overlay =
+            build_chunk_overlay::<mmr::Family, K, _, _, N>(&base, 20, 20, &diff, &[], &Sequential);
 
         // Chunk 0 should be materialized and preserve the parent's first 20 bits.
         let c0 = overlay.get(0).expect("chunk 0 should be in overlay");
@@ -1853,7 +1847,11 @@ mod tests {
             assert_eq!(par.len, expected.len);
             assert_eq!(par.chunks.len(), expected.chunks.len());
             for (idx, chunk) in &expected.chunks {
-                assert_eq!(par.get(*idx), Some(chunk), "chunk mismatch for CN={CN} idx={idx}");
+                assert_eq!(
+                    par.get(*idx),
+                    Some(chunk),
+                    "chunk mismatch for CN={CN} idx={idx}"
+                );
             }
         }
 

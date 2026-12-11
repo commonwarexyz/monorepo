@@ -128,56 +128,60 @@ impl<F: Family, D: Digest, U: update::Update, S: Strategy> MerkleizedBatch<F, D,
                 .partition_point(|ancestor| ancestor.size > db_size);
             let (pending, applied) = self.ancestor_diffs.split_at(split);
 
-            if I::PARALLEL_BATCH_UPDATES && pending.is_empty() && self.diff.len() >= PARALLEL_THRESHOLD {
+            if I::PARALLEL_BATCH_UPDATES
+                && pending.is_empty()
+                && self.diff.len() >= PARALLEL_THRESHOLD
+            {
                 let diff_slice = self.diff.as_slice();
                 let base_locs_slice = self.ancestor_base_locs.as_slice();
                 #[allow(clippy::type_complexity)]
-                let parts: Vec<Vec<(&[u8], Option<Location<F>>, Option<Location<F>>)>> = strategy
-                    .run_batches(
-                        diff_slice.len(),
-                        commonware_utils::NZUsize!(256),
-                        64,
-                        |batches| {
-                            batches.map_collect_vec(
-                                |ranges| ranges,
-                                |range| {
-                                    let sub = &diff_slice[range];
-                                    let first_key = &sub[0].0;
-                                    let mut resolver = DiffCursors::new_from(
-                                        applied.iter().map(|d| d.as_slice()),
-                                        first_key,
-                                    );
-                                    let mut base_idx = base_locs_slice
-                                        .partition_point(|(candidate, _)| candidate < first_key);
-                                    let mut out = Vec::with_capacity(sub.len());
-                                    for (key, entry) in sub {
-                                        while base_idx < base_locs_slice.len()
-                                            && &base_locs_slice[base_idx].0 < key
-                                        {
-                                            base_idx += 1;
-                                        }
-                                        let old = resolver
-                                            .resolve(key)
-                                            .map(DiffEntry::loc)
-                                            .or_else(|| {
-                                                if base_idx < base_locs_slice.len()
-                                                    && &base_locs_slice[base_idx].0 == key
-                                                {
-                                                    let loc = base_locs_slice[base_idx].1;
-                                                    base_idx += 1;
-                                                    Some(loc)
-                                                } else {
-                                                    None
-                                                }
-                                            })
-                                            .unwrap_or_else(|| entry.base_old_loc());
-                                        out.push((key.as_ref(), old, entry.loc()));
+                let parts: Vec<
+                    Vec<(&[u8], Option<Location<F>>, Option<Location<F>>)>,
+                > = strategy.run_batches(
+                    diff_slice.len(),
+                    commonware_utils::NZUsize!(256),
+                    64,
+                    |batches| {
+                        batches.map_collect_vec(
+                            |ranges| ranges,
+                            |range| {
+                                let sub = &diff_slice[range];
+                                let first_key = &sub[0].0;
+                                let mut resolver = DiffCursors::new_from(
+                                    applied.iter().map(|d| d.as_slice()),
+                                    first_key,
+                                );
+                                let mut base_idx = base_locs_slice
+                                    .partition_point(|(candidate, _)| candidate < first_key);
+                                let mut out = Vec::with_capacity(sub.len());
+                                for (key, entry) in sub {
+                                    while base_idx < base_locs_slice.len()
+                                        && &base_locs_slice[base_idx].0 < key
+                                    {
+                                        base_idx += 1;
                                     }
-                                    out
-                                },
-                            )
-                        },
-                    );
+                                    let old = resolver
+                                        .resolve(key)
+                                        .map(DiffEntry::loc)
+                                        .or_else(|| {
+                                            if base_idx < base_locs_slice.len()
+                                                && &base_locs_slice[base_idx].0 == key
+                                            {
+                                                let loc = base_locs_slice[base_idx].1;
+                                                base_idx += 1;
+                                                Some(loc)
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or_else(|| entry.base_old_loc());
+                                    out.push((key.as_ref(), old, entry.loc()));
+                                }
+                                out
+                            },
+                        )
+                    },
+                );
                 let mut updates = Vec::with_capacity(self.diff.len());
                 for part in parts {
                     for &(_key, old_loc, new_loc) in &part {

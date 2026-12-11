@@ -1640,7 +1640,10 @@ mod tests {
                 .iter()
                 .map(|&(idx, root, chunk)| (idx, grafted_leaf_digest(&std_hasher, &chunk, root)))
                 .collect();
-            assert_eq!(grafted_leaf_digests_64::<Sha256, 32>(&inputs_32), expected_32);
+            assert_eq!(
+                grafted_leaf_digests_64::<Sha256, 32>(&inputs_32),
+                expected_32
+            );
             assert_eq!(
                 grafted_leaf_digests::<Sha256, _, 32>(&Sequential, inputs_32.clone()),
                 expected_32
