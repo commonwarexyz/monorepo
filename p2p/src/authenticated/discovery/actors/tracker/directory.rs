@@ -368,24 +368,12 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
         let mut kill_peers = Vec::new();
         let mut affected = Vec::new();
         for (primary, suite) in peers.primary.iter_pairs() {
-            self.register_peer(
-                index,
-                primary,
-                suite,
-                Record::increment_primary,
-                &mut kill_peers,
-            );
+            self.register_peer(index, primary, suite, Record::increment_primary);
             affected.push(primary.clone());
         }
         for secondary in secondary_deduped.iter() {
             let suite = peers.secondary.get_value(secondary).unwrap();
-            self.register_peer(
-                index,
-                secondary,
-                suite,
-                Record::increment_secondary,
-                &mut kill_peers,
-            );
+            self.register_peer(index, secondary, suite, Record::increment_secondary);
             affected.push(secondary.clone());
         }
 
@@ -457,16 +445,11 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
     }
 
     /// Registers `suite` for `peer` at set `index`, creating its record if needed, and bumps
-    /// the set counter `count` of the record. Queues the peer in `kill_peers` if its
-    /// connection must close.
-    fn register_peer(
-        &mut self,
-        index: u64,
-        peer: &N,
-        suite: &S,
-        count: fn(&mut Record<N, S>),
-        kill_peers: &mut Vec<N>,
-    ) {
+    /// the set counter `count` of the record.
+    ///
+    /// A registration closes no connection. A peer only gains a suite it is accepted under, and
+    /// a connection of a bootstrapper is never stale on account of its suite.
+    fn register_peer(&mut self, index: u64, peer: &N, suite: &S, count: fn(&mut Record<N, S>)) {
         let record = self.peers.entry(peer.clone()).or_insert_with(|| {
             self.metrics.tracked.inc();
             Record::unknown()
@@ -481,9 +464,6 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
         record.register(index, suite.clone());
         if let Some(keyed) = keyed {
             record.update(suite.clone(), keyed);
-        }
-        if record.needs_teardown() {
-            kill_peers.push(peer.clone());
         }
         count(record);
         if *peer == self.myself.name {
@@ -4181,6 +4161,29 @@ mod tests {
             context.sleep(Duration::from_millis(100)).await;
             let (_reservation, pair) = directory.dial(&peer).expect("peer must reserve");
             assert_eq!(pair, inbound(1));
+        });
+    }
+
+    /// Checks that a set that names a peer again asks for no connection to close. The peer
+    /// leaves every tracked set while a reservation for it is held, which queues it once. A
+    /// later set names it again before the reservation is released and queues nothing.
+    #[test]
+    fn test_track_queues_no_peer_it_names_again() {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut directory, local, peer) = paired_directory(&context, 1);
+            directory.track(0, pair_set(&local, 1, &peer, 1)).unwrap();
+            let _reservation = directory
+                .accept(&peer, inbound(1))
+                .expect("peer must reserve");
+
+            // Set 1 does not name the peer and evicts set 0.
+            let killed = directory.track(1, suited_set(&[&local], 1)).unwrap();
+            assert!(killed.iter().eq([&peer]));
+
+            // Set 2 names the peer again while the reservation is held.
+            let killed = directory.track(2, pair_set(&local, 1, &peer, 1)).unwrap();
+            assert!(killed.is_empty(), "{killed:?}");
+            assert!(!directory.teardown(&peer).any());
         });
     }
 
