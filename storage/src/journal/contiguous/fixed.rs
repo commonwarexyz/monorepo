@@ -1978,38 +1978,48 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
             self.validate_readable(*pos.borrow())?;
         }
 
-        // Read all positions grouped by blob. Positions are sorted, so they split into maximal
-        // runs that share one blob. Each group goes through the blob's batched read,
-        // which serves page-cache and tip-buffer hits under a single lock acquisition and reads only
-        // true misses from the blob (concurrently).
+        // Sorted positions split into maximal runs that share one blob.
         let mut result: Vec<A> = Vec::with_capacity(positions.len());
         let mut buf = vec![0u8; positions.len() * A::SIZE];
 
         // The buffer is pre-sized for every position, so each group can own a disjoint slice and
-        // all groups can read concurrently.
+        // the groups that need the batched read can run concurrently.
+        let mut hits = 0u64;
         let mut reads = Vec::new();
         let mut remaining_buf = buf.as_mut_slice();
         for run in self.blob_runs(positions) {
             let (run, blob_num, first) = run?;
             let group = &positions[run];
-            let mut blob_offsets = Vec::with_capacity(group.len());
-            Self::byte_offsets(group, first, &mut blob_offsets)?;
             let blob = self
                 .blobs
                 .get(blob_num)
                 .expect("positions in bounds map to a retained blob");
             let (group_buf, rest) = remaining_buf.split_at_mut(group.len() * A::SIZE);
             remaining_buf = rest;
+
+            // A consecutive group can be copied from resident pages in one read.
+            let start = *group[0].borrow();
+            if group.len() > 1
+                && *group[group.len() - 1].borrow() - start == (group.len() - 1) as u64
+            {
+                let offset = Inner::<E, A>::items_to_bytes(start - first)?;
+                if blob.try_read_sync_into(group_buf, offset) {
+                    hits += group.len() as u64;
+                    continue;
+                }
+            }
             reads.push(async move {
+                let mut blob_offsets = Vec::with_capacity(group.len());
+                Self::byte_offsets(group, first, &mut blob_offsets)?;
                 blob.read_many_into(group_buf, &blob_offsets, Inner::<E, A>::CHUNK_SIZE)
                     .await
             });
         }
-        let hits: u64 = try_join_all(reads)
+        hits += try_join_all(reads)
             .await?
             .into_iter()
             .map(|group_hits| group_hits as u64)
-            .sum();
+            .sum::<u64>();
 
         let bytes = Bytes::from(buf);
         let mut items = Viewing::new(&bytes);
@@ -9260,6 +9270,83 @@ mod tests {
             assert_eq!(
                 counter(&after, "second_cache_hits") - counter(&before, "second_cache_hits"),
                 positions.len() as u64
+            );
+            for (i, &pos) in positions.iter().enumerate() {
+                assert_eq!(batch[i], test_digest(pos), "position {pos}");
+            }
+            drop(reader);
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_read_many_consecutive_group_hit_accounting() {
+        // A consecutive group is first tried as one cached read. Check its hit and miss counts
+        // when every page is cached, and when only its first pages are, which makes the batched
+        // fallback overwrite the cached prefix that the first attempt already copied.
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let mut cfg = test_cfg(NZU64!(8));
+            cfg.page_cache = CacheRef::new(PAGE_SIZE, NZUsize!(32));
+            let mut journal = Journal::<_, Digest>::init(context.child("first"), cfg.clone())
+                .await
+                .unwrap();
+            for i in 0..16u64 {
+                (journal, _) = journal.append(&test_digest(i)).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+            drop(journal);
+
+            // Reopen with a fresh page cache so every full page is cold. Positions 1..=4 cover
+            // bytes 32..160 of the first blob, which is pages 0 through 3 and none of the blob's
+            // trailing bytes that a sealed blob keeps in memory.
+            cfg.page_cache = CacheRef::new(PAGE_SIZE, NZUsize!(32));
+            let mut journal = Journal::<_, Digest>::init(context.child("second"), cfg)
+                .await
+                .unwrap();
+            let reader;
+            (journal, reader) = journal.snapshot().await.unwrap();
+            let positions = [1, 2, 3, 4];
+
+            // Cache only pages 0 and 1, so position 1 is cached and the rest still need page 2
+            // or 3. `try_read_sync` probes do not populate the cache.
+            assert_eq!(reader.read(1).await.unwrap(), test_digest(1));
+            let cached: Vec<u64> = positions
+                .into_iter()
+                .filter(|&pos| reader.try_read_sync(pos).is_some())
+                .collect();
+            assert_eq!(cached, [1]);
+
+            // The one-read attempt misses on page 2, so the group falls back to the batched read,
+            // which counts only position 1 as a hit.
+            let before = context.encode();
+            let batch = reader.read_many(&positions).await.unwrap();
+            let after = context.encode();
+            assert_eq!(
+                counter(&after, "second_cache_hits") - counter(&before, "second_cache_hits"),
+                1
+            );
+            assert_eq!(
+                counter(&after, "second_cache_misses") - counter(&before, "second_cache_misses"),
+                3
+            );
+            for (i, &pos) in positions.iter().enumerate() {
+                assert_eq!(batch[i], test_digest(pos), "position {pos}");
+            }
+
+            // The fallback cached the pages it faulted, so the whole group is now served by the
+            // one-read path and counts every position as a hit.
+            let before = context.encode();
+            let batch = reader.read_many(&positions).await.unwrap();
+            let after = context.encode();
+            assert_eq!(
+                counter(&after, "second_cache_hits") - counter(&before, "second_cache_hits"),
+                positions.len() as u64
+            );
+            assert_eq!(
+                counter(&after, "second_cache_misses"),
+                counter(&before, "second_cache_misses")
             );
             for (i, &pos) in positions.iter().enumerate() {
                 assert_eq!(batch[i], test_digest(pos), "position {pos}");
