@@ -7,6 +7,7 @@
 
 use super::{
     da::DaChoice,
+    input::DaVotesOffer,
     job::{Generation, IdSequence, Issued, SequenceId},
     verification::Observation,
 };
@@ -119,6 +120,7 @@ struct BlockRecord<S: Scheme, D: Digest> {
 /// `ready_through` is the greatest height the run covers, or the certified anchor when the run is
 /// empty. The machine keeps a copy of it that can only lag this plane by an in-flight message and
 /// is therefore a safe lower bound.
+#[cfg(any(test, feature = "mocks"))]
 pub(crate) struct EligibleRun<S: Scheme, D: Digest> {
     pub(crate) run: Vec<Arc<SignedTransactionBlock<S, D>>>,
     pub(crate) ready_through: Height,
@@ -440,51 +442,68 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     /// The run starts at the lowest unvoted height above the anchor whose path from the anchor is
     /// fully DA-voted and validated, and extends with consecutive valid children while they stay
     /// within `pipeline_depth` of the anchor.
-    pub(crate) fn eligible_run(&self, cap: usize) -> EligibleRun<S, D> {
-        let empty = EligibleRun {
-            run: Vec::new(),
-            ready_through: self.anchor.height(),
-        };
-        if cap == 0 {
-            return empty;
-        }
+    fn eligible_records(&self, cap: usize) -> impl Iterator<Item = &BlockRecord<S, D>> + Clone {
         let scanned = self.anchor.height().max(self.chosen_run);
-        for (&height, records) in self
+        let first = self
             .blocks
             .range((Bound::Excluded(scanned), Bound::Unbounded))
-        {
-            if self.chosen.contains_key(&height) || !self.within_pipeline(height) {
-                continue;
-            }
-            let Some(parent) = self.voted_prefix_parent(height) else {
-                continue;
-            };
-            let Some(record) = Self::valid_child(records, parent) else {
-                continue;
-            };
-            let mut run = vec![Arc::clone(&record.block)];
-            let mut parent = record.block_ref;
-            while run.len() < cap {
-                let Some(next) = parent.height().get().checked_add(1).map(Height::new) else {
-                    break;
-                };
-                if !self.within_pipeline(next) {
-                    break;
+            .find_map(|(&height, records)| {
+                if self.chosen.contains_key(&height) || !self.within_pipeline(height) {
+                    return None;
                 }
-                let Some(record) = self
-                    .blocks
-                    .get(&next)
-                    .and_then(|records| Self::valid_child(records, parent.digest()))
-                else {
-                    break;
-                };
-                run.push(Arc::clone(&record.block));
-                parent = record.block_ref;
+                Self::valid_child(records, self.voted_prefix_parent(height)?)
+            });
+        std::iter::successors(first, |record| {
+            let parent = record.block_ref;
+            let next = Height::new(parent.height().get().checked_add(1)?);
+            if !self.within_pipeline(next) {
+                return None;
             }
-            let ready_through = parent.height();
-            return EligibleRun { run, ready_through };
+            Self::valid_child(self.blocks.get(&next)?, parent.digest())
+        })
+        .take(cap)
+    }
+
+    /// Compare cached identities before allocating the voter message or cloning any blocks.
+    pub(crate) fn offer(
+        &self,
+        cap: usize,
+        previous: &mut Vec<BlockRef<D>>,
+    ) -> Option<DaVotesOffer<S, D>> {
+        let records = self.eligible_records(cap);
+        if records
+            .clone()
+            .map(|record| record.block_ref)
+            .eq(previous.iter().copied())
+        {
+            return None;
         }
-        empty
+        previous.clear();
+        let candidates = records
+            .map(|record| {
+                previous.push(record.block_ref);
+                Arc::clone(&record.block)
+            })
+            .collect();
+        Some(DaVotesOffer {
+            generation: self.generation(),
+            chain: self.chain,
+            candidates,
+            ready_through: previous.last().unwrap_or(&self.anchor).height(),
+        })
+    }
+
+    #[cfg(any(test, feature = "mocks"))]
+    pub(crate) fn eligible_run(&self, cap: usize) -> EligibleRun<S, D> {
+        let mut ready_through = self.anchor.height();
+        let run = self
+            .eligible_records(cap)
+            .map(|record| {
+                ready_through = record.block_ref.height();
+                Arc::clone(&record.block)
+            })
+            .collect();
+        EligibleRun { run, ready_through }
     }
 
     /// Whether `height` sits within `pipeline_depth` of the certified anchor.
@@ -861,13 +880,19 @@ mod tests {
         }
         validate_all(&mut v);
 
+        let mut previous = Vec::new();
         CountingHasher::reset();
-        for _ in 0..2 {
-            assert_eq!(
-                heights(&v.eligible_run(4).run),
-                vec![Height::new(1), Height::new(2), Height::new(3)]
-            );
-        }
+        let offer = v.offer(4, &mut previous).unwrap();
+        assert_eq!(
+            heights(&offer.candidates),
+            vec![Height::new(1), Height::new(2), Height::new(3)]
+        );
+        assert_eq!(offer.ready_through, Height::new(3));
+        assert!(v.offer(4, &mut previous).is_none());
+        let shorter = v.offer(2, &mut previous).unwrap();
+        assert_eq!(shorter.candidates.len(), 2);
+        assert!(v.offer(0, &mut previous).unwrap().candidates.is_empty());
+        assert!(v.offer(0, &mut previous).is_none());
         assert_eq!(
             CountingHasher::count(),
             0,
