@@ -167,12 +167,24 @@ impl crate::Storage for Storage {
     ) -> Result<(Blob, u64, BlobVersion), Error> {
         super::validate_partition_name(partition)?;
 
-        let (blob, mut logical_len, blob_version, wait, owed) = {
+        // Blocking filesystem calls (directory creation, opens, header writes, and fsyncs) run
+        // on a helper thread so they never stall a ring worker and the I/O registered on it.
+        let lock = self.lock.clone();
+        let storage_directory = self.storage_directory.clone();
+        let blob_layouts = self.blob_layouts.clone();
+        let hold = self.hold.clone();
+        let pending = self.pending.clone();
+        let partition = partition.to_string();
+        let name = name.to_vec();
+        let (mut blob, mut logical_len, blob_version, wait, owed) = offload(move || {
+            let partition = partition.as_str();
+            let name = name.as_slice();
+
             // Acquire the filesystem lock
-            let _guard = self.lock.lock();
+            let _guard = lock.lock();
 
             // Construct the full path
-            let path = self.storage_directory.join(partition).join(hex(name));
+            let path = storage_directory.join(partition).join(hex(name));
             let parent = path
                 .parent()
                 .ok_or_else(|| Error::PartitionMissing(partition.into()))?;
@@ -197,15 +209,14 @@ impl crate::Storage for Storage {
             let existing = resolve_header(
                 &mut file,
                 raw_len,
-                &self.blob_layouts,
+                &blob_layouts,
                 &versions,
                 partition,
                 name,
             )?;
 
             // Claim the name for this open. A fresh header starts a new incarnation.
-            let (generation, wait, owed) =
-                self.pending.admit(partition, name, existing.is_some())?;
+            let (generation, wait, owed) = pending.admit(partition, name, existing.is_some())?;
 
             // Existing headers retain their layout. New headers become visible only after
             // their namespace entries are durable.
@@ -218,11 +229,11 @@ impl crate::Storage for Storage {
                     // the partition directory existing in the namespace does not imply its
                     // entry is durable.
                     sync_dir(parent)?;
-                    sync_dir(&self.storage_directory)?;
+                    sync_dir(&storage_directory)?;
 
                     // Retain a creation failure until the blob is removed or recreated.
-                    create_header(&mut file, &self.blob_layouts, &versions, &generation)
-                        .inspect_err(|error| self.pending.fail(&generation, error.clone()))?
+                    create_header(&mut file, &blob_layouts, &versions, &generation)
+                        .inspect_err(|error| pending.fail(&generation, error.clone()))?
                 }
             };
 
@@ -232,15 +243,22 @@ impl crate::Storage for Storage {
                 logical_len = file.metadata().map_err(|_| Error::ReadFailed)?.len() - data_offset;
             }
 
-            let blob = Blob::new(file, self.hold.clone(), data_offset, generation);
-            (blob, logical_len, blob_version, wait, owed)
-        };
+            let blob = Blob::new(file, hold.clone(), data_offset, generation);
+            Ok::<_, Error>((blob, logical_len, blob_version, wait, owed))
+        })
+        .await?;
 
         // Outside the namespace lock, wait for any outstanding work, then flush any debt and read
         // the final file length.
         if owed {
             Pending::wait(wait).await?;
-            logical_len = blob.complete()?;
+            let (settled, len) = offload(move || {
+                let len = blob.complete();
+                (blob, len)
+            })
+            .await;
+            blob = settled;
+            logical_len = len?;
         }
         Ok((blob, logical_len, blob_version))
     }
@@ -248,68 +266,103 @@ impl crate::Storage for Storage {
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         super::validate_partition_name(partition)?;
 
-        // Acquire the filesystem lock
-        let _guard = self.lock.lock();
+        let lock = self.lock.clone();
+        let storage_directory = self.storage_directory.clone();
+        let pending = self.pending.clone();
+        let partition = partition.to_string();
+        let name = name.map(<[u8]>::to_vec);
+        offload(move || {
+            let partition = partition.as_str();
+            let name = name.as_deref();
+            // Acquire the filesystem lock
+            let _guard = lock.lock();
 
-        let path = self.storage_directory.join(partition);
-        let sync_path = if let Some(name) = name {
-            let blob_path = path.join(hex(name));
-            fs::remove_file(blob_path)
-                .map_err(|_| Error::BlobMissing(partition.into(), hex(name)))?;
+            let path = storage_directory.join(partition);
+            let sync_path = if let Some(name) = name {
+                let blob_path = path.join(hex(name));
+                fs::remove_file(blob_path)
+                    .map_err(|_| Error::BlobMissing(partition.into(), hex(name)))?;
 
-            &path
-        } else {
-            // Distinguish missing partitions from other filesystem failures.
-            fs::remove_dir_all(&path).map_err(|error| match error.kind() {
-                ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
-                _ => Error::Io(error.into()),
-            })?;
+                &path
+            } else {
+                // Distinguish missing partitions from other filesystem failures.
+                fs::remove_dir_all(&path).map_err(|error| match error.kind() {
+                    ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
+                    _ => Error::Io(error.into()),
+                })?;
 
-            &self.storage_directory
-        };
+                &storage_directory
+            };
 
-        // Retire the removed names before the directory sync makes the removal durable.
-        self.pending.forget(partition, name);
-        sync_dir(sync_path)
+            // Retire the removed names before the directory sync makes the removal durable.
+            pending.forget(partition, name);
+            sync_dir(sync_path)
+        })
+        .await
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
         super::validate_partition_name(partition)?;
 
-        // Acquire the filesystem lock
-        let _guard = self.lock.lock();
+        let lock = self.lock.clone();
+        let storage_directory = self.storage_directory.clone();
+        let partition = partition.to_string();
+        offload(move || {
+            let partition = partition.as_str();
+            // Acquire the filesystem lock
+            let _guard = lock.lock();
 
-        let path = self.storage_directory.join(partition);
+            let path = storage_directory.join(partition);
 
-        // Distinguish missing partitions from other filesystem failures.
-        let entries = fs::read_dir(&path).map_err(|error| match error.kind() {
-            ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
-            _ => Error::ReadFailed,
-        })?;
+            // Distinguish missing partitions from other filesystem failures.
+            let entries = fs::read_dir(&path).map_err(|error| match error.kind() {
+                ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
+                _ => Error::ReadFailed,
+            })?;
 
-        let mut blobs = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|_| Error::ReadFailed)?;
-            let file_type = entry.file_type().map_err(|_| Error::ReadFailed)?;
+            let mut blobs = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|_| Error::ReadFailed)?;
+                let file_type = entry.file_type().map_err(|_| Error::ReadFailed)?;
 
-            if !file_type.is_file() {
-                return Err(Error::PartitionCorrupt(partition.into()));
-            }
-
-            if let Some(name) = entry.file_name().to_str() {
-                // Reject anything that isn't canonical lowercase hex (no `0x`
-                // prefix, no whitespace) since `from_hex` is lenient and
-                // storage only ever writes the canonical form via `hex()`.
-                let decoded = from_hex(name).ok_or(Error::PartitionCorrupt(partition.into()))?;
-                if hex(&decoded) != name {
+                if !file_type.is_file() {
                     return Err(Error::PartitionCorrupt(partition.into()));
                 }
 
-                blobs.push(decoded);
-            }
-        }
+                if let Some(name) = entry.file_name().to_str() {
+                    // Reject anything that isn't canonical lowercase hex (no `0x`
+                    // prefix, no whitespace) since `from_hex` is lenient and
+                    // storage only ever writes the canonical form via `hex()`.
+                    let decoded =
+                        from_hex(name).ok_or(Error::PartitionCorrupt(partition.into()))?;
+                    if hex(&decoded) != name {
+                        return Err(Error::PartitionCorrupt(partition.into()));
+                    }
 
-        Ok(blobs)
+                    blobs.push(decoded);
+                }
+            }
+
+            Ok(blobs)
+        })
+        .await
+    }
+}
+
+/// Runs blocking filesystem work on a helper thread so it never stalls a ring worker.
+///
+/// The work runs to completion even if the returned future is dropped.
+async fn offload<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, receiver) = futures::channel::oneshot::channel();
+    std::thread::Builder::new()
+        .name("storage-blocking".into())
+        .spawn(move || {
+            let _ = sender.send(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
+        })
+        .expect("failed to spawn storage thread");
+    match receiver.await.expect("storage thread dropped its result") {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
     }
 }
 
