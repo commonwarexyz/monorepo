@@ -239,19 +239,16 @@ impl<T: Translator, V: Send + Sync, const P: usize> UnorderedTrait for Index<T, 
         let group_size = num_partitions / group_count;
         let group_shift = group_size.trailing_zeros();
 
-        let grouped: Vec<Vec<Vec<(usize, &[u8], Option<V>, Option<V>)>>> = strategy.run_batches(
-            updates.len(),
-            NZUsize!(256),
-            64,
-            |batches| {
+        let grouped: Vec<Vec<Vec<(usize, &[u8], Option<V>, Option<V>)>>> =
+            strategy.run_batches(updates.len(), NZUsize!(256), 64, |batches| {
                 batches.map_collect_vec(
                     |ranges| ranges,
                     |range| {
                         let per_group = (range.len() / group_count).saturating_add(4);
-                        let mut local: Vec<Vec<(usize, &[u8], Option<V>, Option<V>)>> =
-                            (0..group_count)
-                                .map(|_| Vec::with_capacity(per_group))
-                                .collect();
+                        let mut local: Vec<Vec<(usize, &[u8], Option<V>, Option<V>)>> = (0
+                            ..group_count)
+                            .map(|_| Vec::with_capacity(per_group))
+                            .collect();
                         for &(key, old_val, new_val) in &updates[range] {
                             let (part_idx, sub_key) = partition_index_and_sub_key::<P>(key);
                             local[part_idx >> group_shift]
@@ -260,8 +257,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> UnorderedTrait for Index<T, 
                         local
                     },
                 )
-            },
-        );
+            });
 
         let partitions_slice: &mut [UnorderedIndex<T, V>] = &mut self.partitions[..];
         strategy.run_batches(group_count, NZUsize!(1), 4096, |batches| {
@@ -486,7 +482,14 @@ mod tests {
 
             // Generate 1,024 keys spanning all 256 partitions with colliding sub-keys under OneCap.
             let keys: Vec<[u8; 4]> = (0..1024u32)
-                .map(|i| [(i & 0xFF) as u8, ((i >> 8) & 0x03) as u8, (i & 0xFF) as u8, 0])
+                .map(|i| {
+                    [
+                        (i & 0xFF) as u8,
+                        ((i >> 8) & 0x03) as u8,
+                        (i & 0xFF) as u8,
+                        0,
+                    ]
+                })
                 .collect();
 
             // Batch 1: insert all 1,024 keys.
