@@ -2011,6 +2011,7 @@ dependencies = [
  "commonware-conformance",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-cryptography-faest",
  "commonware-cryptography-fn-dsa",
  "commonware-cryptography-ml-dsa",
  "commonware-formatting",
@@ -2099,6 +2100,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-cryptography-aes"
+version = "2026.11.0"
+dependencies = [
+ "commonware-macros",
+ "commonware-simd",
+ "zeroize",
+]
+
+[[package]]
 name = "commonware-cryptography-curve25519"
 version = "2026.11.0"
 dependencies = [
@@ -2130,6 +2140,27 @@ dependencies = [
  "arbitrary",
  "commonware-cryptography-curve25519",
  "libfuzzer-sys",
+]
+
+[[package]]
+name = "commonware-cryptography-faest"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "bytes",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-cryptography-aes",
+ "commonware-formatting",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-parallel",
+ "commonware-simd",
+ "commonware-utils",
+ "rand_core 0.10.1",
+ "sha3",
+ "zeroize",
 ]
 
 [[package]]

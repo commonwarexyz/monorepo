@@ -525,6 +525,30 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
         assert_eq!(words(n, n.u32_shuffle_groups::<$m>(na, nb)), words(e, e.u32_shuffle_groups::<$m>(ea, eb)));
     )* }; }
     groups!(0, 255, 0x44, 0xee, 0x88, 0xdd);
+    {
+        let st: [u8; 64] = u.arbitrary()?;
+        let rk: [u8; 64] = u.arbitrary()?;
+        let (nst, nrk) = (n.u8_load(&st), n.u8_load(&rk));
+        let (est, erk) = (e.u8_load(&st), e.u8_load(&rk));
+        assert_eq!(
+            bytes(n, n.aes_enc_round(nst, nrk)),
+            bytes(e, e.aes_enc_round(est, erk))
+        );
+        assert_eq!(
+            bytes(n, n.aes_enc_last(nst, nrk)),
+            bytes(e, e.aes_enc_last(est, erk))
+        );
+    }
+    {
+        let a: [u64; 8] = u.arbitrary()?;
+        let b: [u64; 8] = u.arbitrary()?;
+        let (na, nb) = (n.u64_load(&a), n.u64_load(&b));
+        let (ea, eb) = (e.u64_load(&a), e.u64_load(&b));
+        macro_rules! clmul { ($($m:literal),*) => { $(
+            assert_eq!(longs(n, n.u64_clmul::<$m>(na, nb)), longs(e, e.u64_clmul::<$m>(ea, eb)));
+        )* }; }
+        clmul!(0x00, 0x01, 0x02, 0x10, 0x11, 0xee, 0xff);
+    }
     Ok(())
 }
 

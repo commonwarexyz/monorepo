@@ -1,0 +1,31 @@
+[package]
+name = "commonware-cryptography-aes"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "Constant-time AES (FIPS 197) and Rijndael-192/256 encryption, with VAES acceleration via commonware-simd."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/aes"
+documentation = "https://docs.rs/commonware-cryptography-aes"
+
+[lints]
+workspace = true
+
+[dependencies]
+commonware-macros.workspace = true
+commonware-simd.workspace = true
+zeroize = { workspace = true, features = [ "zeroize_derive" ] }
+
+[lib]
+bench = false
+
+[features]
+default = [ "std" ]
+std = [
+	"commonware-macros/std",
+	"commonware-simd/std",
+	"zeroize/std",
+]

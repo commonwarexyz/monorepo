@@ -502,12 +502,13 @@ pub trait Simd: Copy + Send + Sync + 'static {
 
 /// x86v4c instruction profile implemented by native and emulated backend tokens.
 ///
-/// x86v4c is x86-64-v4 (AVX-512) plus crypto instructions (AVX-512IFMA, GFNI, and
-/// SHA-NI). It targets Intel Ice Lake and AMD Zen 4 and later CPUs with AVX-512.
-/// This profile models 512-bit vectors with 64 unsigned byte lanes, 16 unsigned
-/// 32-bit lanes, and eight unsigned 64-bit lanes. Native implementations currently
-/// require only AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, and SHA-NI, but may require
-/// other instructions available on the targeted generations in the future.
+/// x86v4c is x86-64-v4 (AVX-512) plus crypto instructions (AVX-512IFMA, GFNI,
+/// SHA-NI, VAES, and VPCLMULQDQ). It targets Intel Ice Lake and AMD Zen 4 and
+/// later CPUs with AVX-512. This profile models 512-bit vectors with 64 unsigned
+/// byte lanes, 16 unsigned 32-bit lanes, and eight unsigned 64-bit lanes. Native
+/// implementations currently require AVX-512F, AVX-512BW, GFNI, AVX-512IFMA,
+/// SHA-NI, VAES, and VPCLMULQDQ, and may require other instructions available on
+/// the targeted generations in the future.
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
 pub trait X86V4C: Simd {
@@ -611,6 +612,26 @@ pub trait X86V4C: Simd {
 
     /// `r[4*g..4*g+4] = [a[4*g], a[4*g+1], b[4*g], b[4*g+1]]` for `0 <= g < 4`.
     fn u32_unpacklo64(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// One AES encryption round (`ShiftRows`, `SubBytes`, `MixColumns`, `AddRoundKey`)
+    /// independently on each of the four 128-bit groups `16*g..16*g+16` (VAESENC).
+    /// Within each 16-byte group, byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
+    fn aes_enc_round(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
+
+    /// Final AES encryption round (`ShiftRows`, `SubBytes`, `AddRoundKey`, without
+    /// `MixColumns`) independently on each of the four 128-bit groups `16*g..16*g+16` (VAESENCLAST).
+    /// Within each 16-byte group, byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
+    fn aes_enc_last(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
+
+    /// Carry-less 64x64 -> 128-bit polynomial product in `GF(2)[X]` independently on
+    /// each of the four 128-bit pairs (VPCLMULQDQ).
+    ///
+    /// For each `0 <= g < 4`, let `lhs = a[2*g + (IMM & 1)]` and
+    /// `rhs = b[2*g + ((IMM >> 4) & 1)]`. Then
+    /// `P(r[2*g]) + X^64 * P(r[2*g+1]) = P(lhs) * P(rhs)`.
+    ///
+    /// - **Immediate:** `0 <= IMM < 256`. Invalid values may be rejected at compile time or panic.
+    fn u64_clmul<const IMM: i32>(self, a: Self::U64, b: Self::U64) -> Self::U64;
 }
 
 /// Armv9-A with SVE2 instruction profile implemented by native and emulated backend tokens.

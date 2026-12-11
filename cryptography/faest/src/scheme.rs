@@ -1,0 +1,961 @@
+use crate::faest::{
+    self,
+    params::{
+        FAEST_128F, FAEST_128S, FAEST_192F, FAEST_192S, FAEST_256F, FAEST_256S, FAEST_EM_128F,
+        FAEST_EM_128S, FAEST_EM_192F, FAEST_EM_192S, FAEST_EM_256F, FAEST_EM_256S, Params,
+    },
+};
+use alloc::{sync::Arc, vec};
+use bytes::{BufMut, Bytes};
+use commonware_codec::{
+    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
+    FixedSize, Read, ReadExt, Write, util::at_least,
+};
+use commonware_cryptography::Secret;
+use commonware_formatting::Hex;
+use commonware_math::algebra::Random;
+use commonware_utils::{Array, Span, sequence::FixedBytes, union_unique};
+use core::{
+    fmt::{Debug, Display},
+    hash::Hash,
+    marker::PhantomData,
+    ops::Deref,
+};
+use rand_core::CryptoRng;
+use zeroize::Zeroizing;
+
+const MAX_SK_BYTES: usize = 64;
+const MAX_PK_BYTES: usize = 64;
+const MAX_WITNESS_BYTES: usize = 276;
+
+/// A FAEST v3.0 parameter set.
+///
+/// The trait is sealed to the 12 NIST Round 3 parameter sets ([Faest128s]..[FaestEm256f]).
+pub trait Variant:
+    Copy + Debug + Default + Hash + Ord + Send + Sync + 'static + private::SealedVariant
+{
+    /// Encoded public key (`owf_input || owf_output`).
+    type PublicKeyBytes: Array;
+}
+
+mod private {
+    use super::Params;
+
+    pub trait SealedVariant {
+        const PARAMS: Params;
+
+        /// Fixed `lambda / 8`-byte domain tag passed as `rho` to `H3` during deterministic
+        /// signing. Distinct across every variant so importing the same raw private key under
+        /// both `s` and `f` variants never reuses a BAVC seed tree.
+        const DETERMINISTIC_RHO: &'static [u8];
+    }
+}
+
+/// Builds a fixed-size, zero-padded `DETERMINISTIC_RHO` tag from an ASCII variant name.
+const fn variant_rho<const N: usize>(tag: &[u8]) -> [u8; N] {
+    assert!(!tag.is_empty() && tag.len() <= N);
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < tag.len() {
+        out[i] = tag[i];
+        i += 1;
+    }
+    out
+}
+
+macro_rules! define_variant {
+    ($name:ident, $doc:expr, $params:ident, $tag:expr) => {
+        #[doc = $doc]
+        #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct $name;
+
+        impl private::SealedVariant for $name {
+            const PARAMS: Params = $params;
+            const DETERMINISTIC_RHO: &'static [u8] =
+                &variant_rho::<{ $params.lambda / 8 }>($tag);
+        }
+
+        impl Variant for $name {
+            type PublicKeyBytes = FixedBytes<{ $params.pk_size }>;
+        }
+
+        const _: () = {
+            assert!(
+                <$name as private::SealedVariant>::DETERMINISTIC_RHO.len() == $params.lambda / 8
+            );
+            assert!(<$name as Variant>::PublicKeyBytes::SIZE == $params.pk_size);
+        };
+    };
+}
+
+define_variant!(
+    Faest128s,
+    "FAEST-128s (NIST Category 1, 4,066-byte signatures).",
+    FAEST_128S,
+    b"FAEST-128s"
+);
+define_variant!(
+    Faest128f,
+    "FAEST-128f (NIST Category 1, 5,170-byte signatures).",
+    FAEST_128F,
+    b"FAEST-128f"
+);
+define_variant!(
+    FaestEm128s,
+    "FAEST-EM-128s (NIST Category 1, 3,466-byte signatures).",
+    FAEST_EM_128S,
+    b"FAEST-EM-128s"
+);
+define_variant!(
+    FaestEm128f,
+    "FAEST-EM-128f (NIST Category 1, 4,170-byte signatures).",
+    FAEST_EM_128F,
+    b"FAEST-EM-128f"
+);
+define_variant!(
+    Faest192s,
+    "FAEST-192s (NIST Category 3, 9,410-byte signatures).",
+    FAEST_192S,
+    b"FAEST-192s"
+);
+define_variant!(
+    Faest192f,
+    "FAEST-192f (NIST Category 3, 11,738-byte signatures).",
+    FAEST_192F,
+    b"FAEST-192f"
+);
+define_variant!(
+    FaestEm192s,
+    "FAEST-EM-192s (NIST Category 3, 7,874-byte signatures).",
+    FAEST_EM_192S,
+    b"FAEST-EM-192s"
+);
+define_variant!(
+    FaestEm192f,
+    "FAEST-EM-192f (NIST Category 3, 9,818-byte signatures).",
+    FAEST_EM_192F,
+    b"FAEST-EM-192f"
+);
+define_variant!(
+    Faest256s,
+    "FAEST-256s (NIST Category 5, 16,626-byte signatures).",
+    FAEST_256S,
+    b"FAEST-256s"
+);
+define_variant!(
+    Faest256f,
+    "FAEST-256f (NIST Category 5, 20,856-byte signatures).",
+    FAEST_256F,
+    b"FAEST-256f"
+);
+define_variant!(
+    FaestEm256s,
+    "FAEST-EM-256s (NIST Category 5, 14,554-byte signatures).",
+    FAEST_EM_256S,
+    b"FAEST-EM-256s"
+);
+define_variant!(
+    FaestEm256f,
+    "FAEST-EM-256f (NIST Category 5, 18,084-byte signatures).",
+    FAEST_EM_256F,
+    b"FAEST-EM-256f"
+);
+
+/// FAEST v3.0 private key for variant `V`.
+///
+/// The encoding is `owf_input || owf_key` with `(owf_key[0] & 0x03) != 0x03`. Decoding validates
+/// the key constraint, derives the public key, and precomputes the extended witness once.
+#[derive(Clone)]
+pub struct PrivateKey<V: Variant> {
+    keys: Arc<Keys<V>>,
+}
+
+// The extended witness starts with the raw OWF key (first `lambda / 8` bytes) and
+// `public_key` starts with `owf_input`, so `owf_input || witness[..lambda/8]` reconstructs the
+// serialized secret key without keeping a second resident copy of it.
+struct Keys<V: Variant> {
+    witness: Secret<[u8; MAX_WITNESS_BYTES]>,
+    public_key: PublicKey<V>,
+}
+
+impl<V: Variant> PrivateKey<V> {
+    fn from_valid_sk(raw_sk: &[u8]) -> Self {
+        let params = &V::PARAMS;
+        debug_assert!(faest::validate_sk(raw_sk, params));
+
+        let mut pk_buf = [0u8; MAX_PK_BYTES];
+        let mut wit_buf = Zeroizing::new([0u8; MAX_WITNESS_BYTES]);
+        faest::expand_sk(
+            raw_sk,
+            &mut pk_buf[..params.pk_size],
+            &mut wit_buf[..params.ell_bytes()],
+            params,
+        );
+        debug_assert_eq!(
+            &wit_buf[..params.lambda_bytes()],
+            &raw_sk[params.owf_input_size..params.sk_size]
+        );
+        let public_key = PublicKey::decode(Copying(&pk_buf[..params.pk_size]))
+            .expect("derived public key must match variant public key size");
+
+        Self {
+            keys: Arc::new(Keys {
+                witness: Secret::new(*wit_buf),
+                public_key,
+            }),
+        }
+    }
+}
+
+impl<V: Variant> commonware_cryptography::PrivateKey for PrivateKey<V> {}
+
+impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
+    type Signature = Signature<V>;
+    type PublicKey = PublicKey<V>;
+
+    fn sign(&self, namespace: &[u8], msg: &[u8]) -> Self::Signature {
+        let params = &V::PARAMS;
+        let message = union_unique(namespace, msg);
+        let pk_raw = self.keys.public_key.as_ref();
+        let owf_in = &pk_raw[..params.owf_input_size];
+        let owf_out = &pk_raw[params.owf_input_size..params.pk_size];
+        let mut sig = vec![0u8; params.sig_size];
+        self.keys.witness.expose(|wit| {
+            faest::sign_with_randomness(
+                &mut sig,
+                &message,
+                &wit[..params.lambda_bytes()],
+                owf_in,
+                owf_out,
+                &wit[..params.ell_bytes()],
+                V::DETERMINISTIC_RHO,
+                params,
+            );
+        });
+        Signature {
+            raw: Bytes::from(sig),
+            _variant: PhantomData,
+        }
+    }
+
+    fn public_key(&self) -> Self::PublicKey {
+        self.keys.public_key.clone()
+    }
+}
+
+impl<V: Variant> Random for PrivateKey<V> {
+    fn random(mut rng: impl CryptoRng) -> Self {
+        let params = &V::PARAMS;
+        let mut raw = Zeroizing::new([0u8; MAX_SK_BYTES]);
+        loop {
+            rng.fill_bytes(&mut raw[..params.sk_size]);
+            if faest::validate_sk(&raw[..params.sk_size], params) {
+                return Self::from_valid_sk(&raw[..params.sk_size]);
+            }
+        }
+    }
+}
+
+impl<V: Variant> Write for PrivateKey<V> {
+    fn write(&self, buf: &mut impl BufMut) {
+        let params = &V::PARAMS;
+        buf.put_slice(&self.keys.public_key.as_ref()[..params.owf_input_size]);
+        self.keys
+            .witness
+            .expose(|wit| buf.put_slice(&wit[..params.lambda_bytes()]));
+    }
+}
+
+impl<V: Variant> Read for PrivateKey<V> {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        let params = &V::PARAMS;
+        let len = params.sk_size;
+        at_least(buf, len)?;
+        let mut raw = Zeroizing::new([0u8; MAX_SK_BYTES]);
+        buf.copy_to_slice(&mut raw[..len]);
+        if !faest::validate_sk(&raw[..len], params) {
+            return Err(CodecError::Invalid(
+                "faest::PrivateKey",
+                "invalid secret key: lowest two key bits cannot both be 1",
+            ));
+        }
+        Ok(Self::from_valid_sk(&raw[..len]))
+    }
+}
+
+impl<V: Variant> FixedSize for PrivateKey<V> {
+    const SIZE: usize = V::PARAMS.sk_size;
+}
+
+impl<V: Variant> PartialEq for PrivateKey<V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.keys.public_key == other.keys.public_key && self.keys.witness == other.keys.witness
+    }
+}
+
+impl<V: Variant> Eq for PrivateKey<V> {}
+
+impl<V: Variant> Debug for PrivateKey<V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("PrivateKey")
+            .field(&self.keys.witness)
+            .finish()
+    }
+}
+
+impl<V: Variant> Display for PrivateKey<V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<V: Variant> arbitrary::Arbitrary<'_> for PrivateKey<V> {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let params = &V::PARAMS;
+        let mut raw = Zeroizing::new([0u8; MAX_SK_BYTES]);
+        u.fill_buffer(&mut raw[..params.sk_size])?;
+        if (raw[params.owf_input_size] & 0x03) == 0x03 {
+            raw[params.owf_input_size] &= !0x01;
+        }
+        Ok(Self::from_valid_sk(&raw[..params.sk_size]))
+    }
+}
+
+/// FAEST v3.0 public key for variant `V`.
+///
+/// The encoding is `owf_input || owf_output`. Every byte string of the variant's public key size
+/// decodes.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct PublicKey<V: Variant> {
+    raw: V::PublicKeyBytes,
+}
+
+impl<V: Variant> From<PrivateKey<V>> for PublicKey<V> {
+    fn from(value: PrivateKey<V>) -> Self {
+        value.keys.public_key.clone()
+    }
+}
+
+impl<V: Variant> commonware_cryptography::PublicKey for PublicKey<V> {}
+
+impl<V: Variant> commonware_cryptography::Verifier for PublicKey<V> {
+    type Signature = Signature<V>;
+
+    fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
+        let params = &V::PARAMS;
+        let raw = self.raw.as_ref();
+        faest::verify(
+            &union_unique(namespace, msg),
+            sig.as_ref(),
+            &raw[..params.owf_input_size],
+            &raw[params.owf_input_size..params.pk_size],
+            params,
+        )
+    }
+}
+
+impl<V: Variant> Write for PublicKey<V> {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.raw.write(buf);
+    }
+}
+
+impl<V: Variant> Read for PublicKey<V> {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        let raw = V::PublicKeyBytes::read(buf)?;
+        Ok(Self { raw })
+    }
+}
+
+impl<V: Variant> FixedSize for PublicKey<V> {
+    const SIZE: usize = V::PARAMS.pk_size;
+}
+
+impl<V: Variant> Span for PublicKey<V> {}
+
+impl<V: Variant> Array for PublicKey<V> {}
+
+impl<V: Variant> AsRef<[u8]> for PublicKey<V> {
+    fn as_ref(&self) -> &[u8] {
+        self.raw.as_ref()
+    }
+}
+
+impl<V: Variant> Deref for PublicKey<V> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.raw.as_ref()
+    }
+}
+
+impl<V: Variant> Debug for PublicKey<V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", Hex(&self.raw))
+    }
+}
+
+impl<V: Variant> Display for PublicKey<V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", Hex(&self.raw))
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<V: Variant> arbitrary::Arbitrary<'_> for PublicKey<V> {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let mut bytes = [0u8; MAX_PK_BYTES];
+        let len = V::PARAMS.pk_size;
+        u.fill_buffer(&mut bytes[..len])?;
+        Ok(Self::decode(Copying(&bytes[..len]))
+            .expect("any pk_size bytes decode as a FAEST public key"))
+    }
+}
+
+/// FAEST v3.0 signature for variant `V`.
+///
+/// The payload is stored in a shared `Bytes` buffer to keep large signatures (up to 20,856 bytes
+/// for `Faest256f`) off the stack and avoid copies on `Clone` or `Viewing` decode. Any bytes of
+/// the variant's signature size decode, and verification checks validity.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Signature<V: Variant> {
+    raw: Bytes,
+    _variant: PhantomData<V>,
+}
+
+impl<V: Variant> commonware_cryptography::Signature for Signature<V> {}
+
+impl<V: Variant> Write for Signature<V> {
+    fn write(&self, buf: &mut impl BufMut) {
+        buf.put_slice(&self.raw);
+    }
+}
+
+impl<V: Variant> Read for Signature<V> {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        let raw = buf
+            .try_take_owned::<Bytes>(V::PARAMS.sig_size)
+            .map_err(|_| CodecError::EndOfBuffer)?;
+        Ok(Self {
+            raw,
+            _variant: PhantomData,
+        })
+    }
+}
+
+impl<V: Variant> FixedSize for Signature<V> {
+    const SIZE: usize = V::PARAMS.sig_size;
+}
+
+impl<V: Variant> Span for Signature<V> {}
+
+impl<V: Variant> Array for Signature<V> {}
+
+impl<V: Variant> AsRef<[u8]> for Signature<V> {
+    fn as_ref(&self) -> &[u8] {
+        &self.raw
+    }
+}
+
+impl<V: Variant> Deref for Signature<V> {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.raw
+    }
+}
+
+impl<V: Variant> Debug for Signature<V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", Hex(&self.raw))
+    }
+}
+
+impl<V: Variant> Display for Signature<V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}", Hex(&self.raw))
+    }
+}
+
+#[cfg(feature = "arbitrary")]
+impl<V: Variant> arbitrary::Arbitrary<'_> for Signature<V> {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let mut raw = vec![0u8; V::PARAMS.sig_size];
+        u.fill_buffer(&mut raw)?;
+        Ok(Self {
+            raw: Bytes::from(raw),
+            _variant: PhantomData,
+        })
+    }
+}
+
+/// Implements fixed-array byte conversions for generic FAEST public keys and signatures.
+macro_rules! impl_fixed_array {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl From<[u8; <$ty as FixedSize>::SIZE]> for $ty {
+            fn from(bytes: [u8; <$ty as FixedSize>::SIZE]) -> Self {
+                Self::decode_fixed(bytes).expect("any bytes of the encoded size must decode")
+            }
+        }
+
+        impl From<&[u8; <$ty as FixedSize>::SIZE]> for $ty {
+            fn from(bytes: &[u8; <$ty as FixedSize>::SIZE]) -> Self {
+                Self::from(*bytes)
+            }
+        }
+
+        impl TryFrom<&[u8]> for $ty {
+            type Error = CodecError;
+
+            fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
+                Self::decode(Copying(bytes))
+            }
+        }
+
+        impl From<$ty> for [u8; <$ty as FixedSize>::SIZE] {
+            fn from(value: $ty) -> Self {
+                value.encode_fixed()
+            }
+        }
+
+        impl From<&$ty> for [u8; <$ty as FixedSize>::SIZE] {
+            fn from(value: &$ty) -> Self {
+                value.encode_fixed()
+            }
+        }
+    )+};
+}
+
+impl_fixed_array!(
+    PublicKey<Faest128s>,
+    PublicKey<Faest128f>,
+    PublicKey<FaestEm128s>,
+    PublicKey<FaestEm128f>,
+    PublicKey<Faest192s>,
+    PublicKey<Faest192f>,
+    PublicKey<FaestEm192s>,
+    PublicKey<FaestEm192f>,
+    PublicKey<Faest256s>,
+    PublicKey<Faest256f>,
+    PublicKey<FaestEm256s>,
+    PublicKey<FaestEm256f>,
+    Signature<Faest128s>,
+    Signature<Faest128f>,
+    Signature<FaestEm128s>,
+    Signature<FaestEm128f>,
+    Signature<Faest192s>,
+    Signature<Faest192f>,
+    Signature<FaestEm192s>,
+    Signature<FaestEm192f>,
+    Signature<Faest256s>,
+    Signature<Faest256f>,
+    Signature<FaestEm256s>,
+    Signature<FaestEm256f>,
+);
+
+#[cfg(test)]
+mod tests {
+    use super::{private::SealedVariant, *};
+    use commonware_codec::{DecodeExt, Encode};
+    use commonware_cryptography::{Signer as _, Verifier as _};
+    use commonware_formatting::from_hex;
+    use commonware_utils::test_rng;
+
+    fn verify_kat<V: Variant>(kat_text: &str) {
+        let mut seed = std::vec::Vec::new();
+        let mut msg = std::vec::Vec::new();
+        let mut sk = std::vec::Vec::new();
+        let mut pk = std::vec::Vec::new();
+        let mut witness = std::vec::Vec::new();
+        let mut expected_sig = std::vec::Vec::new();
+        for line in kat_text.lines() {
+            if let Some((k, v)) = line.split_once(" = ") {
+                match k {
+                    "seed" => seed = from_hex(v).unwrap(),
+                    "msg" => msg = from_hex(v).unwrap(),
+                    "sk" => sk = from_hex(v).unwrap(),
+                    "pk" => pk = from_hex(v).unwrap(),
+                    "witness" => witness = from_hex(v).unwrap(),
+                    "sig" => expected_sig = from_hex(v).unwrap(),
+                    _ => {}
+                }
+            }
+        }
+        let params = &V::PARAMS;
+        assert!(faest::validate_sk(&sk, params));
+
+        let mut derived_pk = vec![0u8; params.pk_size];
+        let mut derived_wit = vec![0u8; params.ell_bytes()];
+        faest::expand_sk(&sk, &mut derived_pk, &mut derived_wit, params);
+        assert_eq!(derived_pk, pk, "pk mismatch");
+        assert_eq!(derived_wit, witness, "witness mismatch");
+
+        let mut sig = vec![0u8; params.sig_size];
+        faest::sign_with_randomness(
+            &mut sig,
+            &msg,
+            &sk[params.owf_input_size..params.sk_size],
+            &pk[..params.owf_input_size],
+            &pk[params.owf_input_size..],
+            &derived_wit,
+            &seed,
+            params,
+        );
+        assert_eq!(sig, expected_sig, "signature KAT mismatch");
+
+        assert!(faest::verify(
+            &msg,
+            &sig,
+            &pk[..params.owf_input_size],
+            &pk[params.owf_input_size..],
+            params
+        ));
+
+        let mut bad_msg = msg.clone();
+        bad_msg[0] ^= 0x01;
+        assert!(!faest::verify(
+            &bad_msg,
+            &sig,
+            &pk[..params.owf_input_size],
+            &pk[params.owf_input_size..],
+            params
+        ));
+
+        let mut bad_sig = sig.clone();
+        bad_sig[0] ^= 0x01;
+        assert!(!faest::verify(
+            &msg,
+            &bad_sig,
+            &pk[..params.owf_input_size],
+            &pk[params.owf_input_size..],
+            params
+        ));
+
+        let mut bad_pk = pk;
+        bad_pk[params.owf_input_size] ^= 0x01;
+        assert!(!faest::verify(
+            &msg,
+            &sig,
+            &bad_pk[..params.owf_input_size],
+            &bad_pk[params.owf_input_size..],
+            params
+        ));
+    }
+
+    #[test]
+    fn kat_all_12_faest_v3_variants() {
+        // Vectors generated by faest-sign/faest-ref v3.0.4 (NIST Round 3 reference).
+        verify_kat::<Faest128s>(include_str!("test_vectors/faest_128s.txt"));
+        verify_kat::<Faest128f>(include_str!("test_vectors/faest_128f.txt"));
+        verify_kat::<FaestEm128s>(include_str!("test_vectors/faest_em_128s.txt"));
+        verify_kat::<FaestEm128f>(include_str!("test_vectors/faest_em_128f.txt"));
+        verify_kat::<Faest192s>(include_str!("test_vectors/faest_192s.txt"));
+        verify_kat::<Faest192f>(include_str!("test_vectors/faest_192f.txt"));
+        verify_kat::<FaestEm192s>(include_str!("test_vectors/faest_em_192s.txt"));
+        verify_kat::<FaestEm192f>(include_str!("test_vectors/faest_em_192f.txt"));
+        verify_kat::<Faest256s>(include_str!("test_vectors/faest_256s.txt"));
+        verify_kat::<Faest256f>(include_str!("test_vectors/faest_256f.txt"));
+        verify_kat::<FaestEm256s>(include_str!("test_vectors/faest_em_256s.txt"));
+        verify_kat::<FaestEm256f>(include_str!("test_vectors/faest_em_256f.txt"));
+    }
+
+    fn roundtrip_variant<V: Variant>()
+    where
+        PublicKey<V>: TryFrom<&'static [u8]>,
+    {
+        let mut rng = test_rng();
+        let sk = PrivateKey::<V>::random(&mut rng);
+        let pk = sk.public_key();
+        let sig1 = sk.sign(b"ns", b"hello faest");
+        let sig2 = sk.sign(b"ns", b"hello faest");
+        assert_eq!(sig1, sig2, "signing must be deterministic");
+        assert!(pk.verify(b"ns", b"hello faest", &sig1));
+        assert!(!pk.verify(b"other", b"hello faest", &sig1));
+        assert!(!pk.verify(b"ns", b"other", &sig1));
+
+        // PrivateKey formatting must redact key bytes.
+        let dbg = std::format!("{sk:?}");
+        assert!(dbg.contains("REDACTED"), "expected redacted debug: {dbg}");
+
+        // Codec round-trips and wrong-length rejection.
+        let sk_bytes = sk.encode();
+        assert_eq!(sk_bytes.len(), PrivateKey::<V>::SIZE);
+        assert!(PrivateKey::<V>::decode(Copying(&sk_bytes[..sk_bytes.len() - 1])).is_err());
+        let sk_dec = PrivateKey::<V>::decode(sk_bytes.clone()).unwrap();
+        assert_eq!(sk, sk_dec);
+        assert_eq!(sk.public_key(), sk_dec.public_key());
+
+        let pk_bytes = pk.encode();
+        assert_eq!(pk_bytes.len(), PublicKey::<V>::SIZE);
+        assert!(PublicKey::<V>::decode(Copying(&pk_bytes[..pk_bytes.len() - 1])).is_err());
+        let pk_dec = PublicKey::<V>::decode(pk_bytes).unwrap();
+        assert_eq!(pk, pk_dec);
+
+        let sig_bytes = sig1.encode();
+        assert_eq!(sig_bytes.len(), Signature::<V>::SIZE);
+        assert!(Signature::<V>::decode(Copying(&sig_bytes[..sig_bytes.len() - 1])).is_err());
+        let sig_dec = Signature::<V>::decode(sig_bytes).unwrap();
+        assert_eq!(sig1, sig_dec);
+        assert!(pk_dec.verify(b"ns", b"hello faest", &sig_dec));
+
+        // Reject private key with lowest two key bits both equal to 1.
+        let mut bad_sk = sk_bytes.to_vec();
+        bad_sk[V::PARAMS.owf_input_size] |= 0x03;
+        assert!(PrivateKey::<V>::decode(Copying(bad_sk.as_slice())).is_err());
+    }
+
+    #[test]
+    fn all_12_variants_public_api_roundtrip() {
+        roundtrip_variant::<Faest128s>();
+        roundtrip_variant::<Faest128f>();
+        roundtrip_variant::<FaestEm128s>();
+        roundtrip_variant::<FaestEm128f>();
+        roundtrip_variant::<Faest192s>();
+        roundtrip_variant::<Faest192f>();
+        roundtrip_variant::<FaestEm192s>();
+        roundtrip_variant::<FaestEm192f>();
+        roundtrip_variant::<Faest256s>();
+        roundtrip_variant::<Faest256f>();
+        roundtrip_variant::<FaestEm256s>();
+        roundtrip_variant::<FaestEm256f>();
+
+        // Verify TryFrom<&[u8]> and [u8; N] fixed-array conversions.
+        let mut rng = test_rng();
+        let sk = PrivateKey::<FaestEm128f>::random(&mut rng);
+        let pk = sk.public_key();
+        let pk_arr: [u8; 32] = (&pk).into();
+        assert_eq!(PublicKey::<FaestEm128f>::from(pk_arr), pk);
+        assert_eq!(PublicKey::<FaestEm128f>::try_from(pk_arr.as_slice()).unwrap(), pk);
+        let sig = sk.sign(b"ns", b"fixed-arr");
+        let sig_arr: [u8; 4170] = (&sig).into();
+        assert_eq!(Signature::<FaestEm128f>::from(sig_arr), sig);
+        assert_eq!(
+            Signature::<FaestEm128f>::try_from(sig_arr.as_slice()).unwrap(),
+            sig
+        );
+    }
+
+    #[test]
+    fn cross_variant_sf_key_reuse_produces_distinct_iv_pre() {
+        // Every variant must carry a distinct, non-zero, lambda/8-byte deterministic rho tag.
+        let rhos: [&[u8]; 12] = [
+            Faest128s::DETERMINISTIC_RHO,
+            Faest128f::DETERMINISTIC_RHO,
+            FaestEm128s::DETERMINISTIC_RHO,
+            FaestEm128f::DETERMINISTIC_RHO,
+            Faest192s::DETERMINISTIC_RHO,
+            Faest192f::DETERMINISTIC_RHO,
+            FaestEm192s::DETERMINISTIC_RHO,
+            FaestEm192f::DETERMINISTIC_RHO,
+            Faest256s::DETERMINISTIC_RHO,
+            Faest256f::DETERMINISTIC_RHO,
+            FaestEm256s::DETERMINISTIC_RHO,
+            FaestEm256f::DETERMINISTIC_RHO,
+        ];
+        for (i, a) in rhos.iter().enumerate() {
+            assert!(a.iter().any(|&b| b != 0), "rho tag {i} must be non-zero");
+            for (j, b) in rhos.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "rho tags {i} and {j} must be distinct");
+                }
+            }
+        }
+
+        // Importing the same raw secret key into an s/f pair and signing the same message must
+        // derive distinct iv_pre values (and therefore independent BAVC seed trees).
+        fn check_pair<S: Variant, F: Variant>() {
+            let mut rng = test_rng();
+            let sk_s = PrivateKey::<S>::random(&mut rng);
+            let raw = sk_s.encode();
+            let sk_f = PrivateKey::<F>::decode(raw).unwrap();
+            assert_eq!(sk_s.public_key().as_ref(), sk_f.public_key().as_ref());
+
+            let sig_s = sk_s.sign(b"ns", b"same subject");
+            let sig_f = sk_f.sign(b"ns", b"same subject");
+            let iv_pre_s = &sig_s[sig_s.len() - 20..sig_s.len() - 4];
+            let iv_pre_f = &sig_f[sig_f.len() - 20..sig_f.len() - 4];
+            assert_ne!(
+                iv_pre_s, iv_pre_f,
+                "s/f pair reused iv_pre and BAVC seed tree for the same raw key"
+            );
+            assert!(sk_s.public_key().verify(b"ns", b"same subject", &sig_s));
+            assert!(sk_f.public_key().verify(b"ns", b"same subject", &sig_f));
+        }
+
+        check_pair::<Faest128s, Faest128f>();
+        check_pair::<FaestEm128s, FaestEm128f>();
+        check_pair::<Faest192s, Faest192f>();
+        check_pair::<FaestEm192s, FaestEm192f>();
+        check_pair::<Faest256s, Faest256f>();
+        check_pair::<FaestEm256s, FaestEm256f>();
+    }
+
+    #[test]
+    fn adversarial_signature_rejections() {
+        let mut rng = test_rng();
+        let sk = PrivateKey::<Faest128s>::random(&mut rng);
+        let pk = sk.public_key();
+        let params = &Faest128s::PARAMS;
+        let msg = union_unique(b"ns", b"adversarial");
+        let sig = sk.sign(b"ns", b"adversarial");
+        let owf_in = &pk.as_ref()[..params.owf_input_size];
+        let owf_out = &pk.as_ref()[params.owf_input_size..];
+
+        // Wrong signature lengths must fail cleanly without panicking.
+        assert!(!faest::verify(&msg, &sig[..sig.len() - 1], owf_in, owf_out, params));
+        let mut oversized = sig.to_vec();
+        oversized.push(0);
+        assert!(!faest::verify(&msg, &oversized, owf_in, owf_out, params));
+
+        // Setting a grinding bit in chall_3 must be rejected immediately.
+        let lb = params.lambda_bytes();
+        let chall_3_start = params.sig_size - 4 - 16 - lb;
+        let mut bad_grind = sig.to_vec();
+        bad_grind[chall_3_start + lb - 1] |= 0x80;
+        assert!(!faest::verify(&msg, &bad_grind, owf_in, owf_out, params));
+
+        // Flipping a byte in every signature section (c, c_mult, u_tilde, d, a_tilde, decom,
+        // chall_3, iv_pre, ctr) must be rejected.
+        let c_mult_start = (params.tau - 1) * params.ell_bytes();
+        let u_tilde_start = c_mult_start + params.c_mult_bytes();
+        let d_start = u_tilde_start + 4 * lb;
+        let a_start = d_start + params.ell_bytes();
+        let decom_start = a_start + 6 * lb;
+        let iv_pre_start = params.sig_size - 20;
+        let ctr_start = params.sig_size - 4;
+        for pos in [
+            0,
+            c_mult_start,
+            u_tilde_start,
+            d_start,
+            a_start,
+            decom_start,
+            chall_3_start,
+            iv_pre_start,
+            ctr_start,
+        ] {
+            let mut mutated = sig.to_vec();
+            mutated[pos] ^= 0x01;
+            assert!(
+                !faest::verify(&msg, &mutated, owf_in, owf_out, params),
+                "mutated byte at offset {pos} must not verify"
+            );
+        }
+
+        // Non-zero trailing decommitment padding byte must be rejected (non-malleability).
+        // Search for a message whose valid opening uses strictly fewer than T_open seeds so the
+        // final decommitment byte is unused zero padding.
+        let decom_end = chall_3_start;
+        let mut tested_padding = false;
+        for trial in 0u32..128 {
+            let trial_msg = trial.to_le_bytes();
+            let s = sk.sign(b"pad", &trial_msg);
+            if s[decom_end - lb..decom_end].iter().all(|&b| b == 0) {
+                let mut padded = s.to_vec();
+                padded[decom_end - 1] = 1;
+                let framed = union_unique(b"pad", &trial_msg);
+                assert!(!faest::verify(&framed, &padded, owf_in, owf_out, params));
+                tested_padding = true;
+                break;
+            }
+        }
+        assert!(tested_padding, "expected at least one opening with slack padding");
+    }
+
+    #[cfg(feature = "arbitrary")]
+    mod conformance {
+        use super::*;
+        use commonware_codec::conformance::CodecConformance;
+        use commonware_conformance::{Conformance, conformance_tests};
+        use std::sync::OnceLock;
+
+        const KEYS: usize = 2;
+        const NAMESPACE: &[u8] = b"conformance";
+
+        trait Signers: Variant {
+            fn signers() -> &'static [PrivateKey<Self>; KEYS];
+        }
+
+        fn build_signers<V: Variant>() -> [PrivateKey<V>; KEYS] {
+            core::array::from_fn(|i| {
+                let mut raw = vec![(i as u8 + 1).wrapping_mul(0x11); V::PARAMS.sk_size];
+                raw[V::PARAMS.owf_input_size] &= !0x03;
+                PrivateKey::decode(Copying(raw.as_slice())).unwrap()
+            })
+        }
+
+        macro_rules! impl_signers {
+            ($($v:ty),+ $(,)?) => {$(
+                impl Signers for $v {
+                    fn signers() -> &'static [PrivateKey<Self>; KEYS] {
+                        static SIGNERS: OnceLock<[PrivateKey<$v>; KEYS]> = OnceLock::new();
+                        SIGNERS.get_or_init(build_signers)
+                    }
+                }
+            )+};
+        }
+
+        impl_signers!(
+            Faest128s,
+            Faest128f,
+            FaestEm128s,
+            FaestEm128f,
+            Faest192s,
+            Faest192f,
+            FaestEm192s,
+            FaestEm192f,
+            Faest256s,
+            Faest256f,
+            FaestEm256s,
+            FaestEm256f,
+        );
+
+        /// Pins deterministic public-API signing output across releases and targets.
+        struct Sign<V>(PhantomData<V>);
+
+        impl<V: Signers> Conformance for Sign<V> {
+            async fn commit(seed: u64) -> Vec<u8> {
+                let signer = &V::signers()[(seed % KEYS as u64) as usize];
+                signer.sign(NAMESPACE, &seed.to_be_bytes()).to_vec()
+            }
+        }
+
+        conformance_tests! {
+            CodecConformance<PrivateKey<Faest128s>> => 64,
+            CodecConformance<PublicKey<Faest128s>> => 64,
+            CodecConformance<Signature<Faest128s>> => 64,
+            CodecConformance<PrivateKey<FaestEm128f>> => 64,
+            CodecConformance<PublicKey<FaestEm128f>> => 64,
+            CodecConformance<Signature<FaestEm128f>> => 64,
+            CodecConformance<PrivateKey<Faest192s>> => 64,
+            CodecConformance<PublicKey<Faest192s>> => 64,
+            CodecConformance<Signature<Faest192s>> => 64,
+            CodecConformance<PrivateKey<FaestEm192f>> => 64,
+            CodecConformance<PublicKey<FaestEm192f>> => 64,
+            CodecConformance<Signature<FaestEm192f>> => 64,
+            CodecConformance<PrivateKey<Faest256s>> => 64,
+            CodecConformance<PublicKey<Faest256s>> => 64,
+            CodecConformance<Signature<Faest256s>> => 64,
+            CodecConformance<PrivateKey<FaestEm256f>> => 64,
+            CodecConformance<PublicKey<FaestEm256f>> => 64,
+            CodecConformance<Signature<FaestEm256f>> => 64,
+            Sign<Faest128s> => 8,
+            Sign<Faest128f> => 8,
+            Sign<FaestEm128s> => 8,
+            Sign<FaestEm128f> => 8,
+            Sign<Faest192s> => 4,
+            Sign<Faest192f> => 4,
+            Sign<FaestEm192s> => 4,
+            Sign<FaestEm192f> => 4,
+            Sign<Faest256s> => 4,
+            Sign<Faest256f> => 4,
+            Sign<FaestEm256s> => 4,
+            Sign<FaestEm256f> => 4,
+        }
+    }
+}

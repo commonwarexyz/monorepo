@@ -5,7 +5,9 @@ no_std_packages=(
   commonware-codec
   commonware-utils
   commonware-cryptography
+  commonware-cryptography-aes
   commonware-cryptography-curve25519
+  commonware-cryptography-faest
   commonware-cryptography-fn-dsa
   commonware-math
   commonware-storage
