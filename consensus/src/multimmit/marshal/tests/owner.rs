@@ -1,13 +1,18 @@
 //! Marshal's public queue and its owner under load.
 
 use super::harness::*;
-use crate::multimmit::{
-    actors::util::Completion,
-    marshal::{
-        Error, Mailbox,
-        input::{Lane, Message},
+use crate::{
+    Reporter as _,
+    multimmit::{
+        actors::util::Completion,
+        marshal::{
+            Error, Mailbox,
+            input::{Lane, Message},
+        },
     },
 };
+use commonware_actor::Feedback;
+use commonware_codec::EncodeSize as _;
 use commonware_runtime::{Clock as _, Runner as _, Spawner as _, Supervisor as _};
 use commonware_utils::{NZUsize, channel::mpsc};
 use std::{
@@ -124,5 +129,69 @@ fn the_owner_takes_every_ready_request_in_one_turn() {
             turns * 20 < inputs,
             "{inputs} inputs took {turns} turns, so they were not taken together"
         );
+    });
+}
+
+#[test]
+fn record_backlog_stays_bounded_across_drains() {
+    let mut script = Script::new(42);
+    let codec = script.codec();
+    let budget = script.certify([1, 0]).history.encode_size();
+    let (lane, _signal) = Lane::new(CHAINS, budget);
+    for _ in 0..32 {
+        let view = script.certify([1, 0]);
+        lane.report(view.proven(codec, vec![view.history.clone()]));
+    }
+    let fed = lane.take();
+    let held = fed.records.iter().map(|r| r.encode_size()).sum::<usize>();
+    assert!(fed.overflowed);
+    let view = script.certify([1, 0]);
+    lane.report(view.proven(codec, vec![view.history.clone()]));
+    let next = lane.take();
+    assert!(next.overflowed && next.records.is_empty());
+    assert!(
+        held <= budget,
+        "held {held} bytes across {} records, budget {budget}",
+        fed.records.len()
+    );
+}
+
+#[test]
+fn closed_feed_stops_retaining_records() {
+    let mut script = Script::new(42);
+    let codec = script.codec();
+    let (lane, signal) = Lane::new(CHAINS, 1024);
+    drop(signal);
+    for _ in 0..8 {
+        let view = script.certify([1, 0]);
+        assert!(matches!(
+            lane.report(view.proven(codec, vec![view.history.clone()])),
+            Feedback::Closed
+        ));
+    }
+    let fed = lane.take();
+    assert!(
+        fed.records.is_empty(),
+        "{} retained after close",
+        fed.records.len()
+    );
+}
+
+#[test]
+fn oversized_record_stops_the_owner_and_closes_the_reporter() {
+    runner(46).start(|context| async move {
+        let mut harness = Harness::new(context, 46, 1).await;
+        harness.limits.max_record_backlog_bytes = NZUsize!(1);
+        harness.start(0).await;
+        let mut mailbox = harness.mailbox(0);
+        let codec = harness.script.codec();
+        let view = harness.script.certify([1, 0]);
+        let report = view.proven(codec, vec![Arc::clone(&view.history)]);
+        assert_eq!(mailbox.report(report.clone()), Feedback::Closed);
+        let node = harness.nodes[0].as_mut().unwrap();
+        let error = node.marshal.wait().await.unwrap_err();
+        assert!(matches!(error, Error::Failed(_)));
+        assert!(error.to_string().contains("backlog"));
+        assert_eq!(mailbox.report(report), Feedback::Closed);
     });
 }
