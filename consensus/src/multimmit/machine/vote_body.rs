@@ -136,22 +136,46 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                     .clone()
                     .map(|certificate| (certificate, certified.block))
             });
-        let (anchor, mut parent) = match certified {
-            Some((certificate, block)) => (Anchor::Certificate(certificate), block),
-            None => (Anchor::Tip(tip), tip),
-        };
         let depth = self.chain_limits(tip.chain())?.pipeline_depth() as usize;
         let budget = match self.proposal_policy {
-            ProposalPolicy::Endorsed => depth,
+            ProposalPolicy::Endorsed | ProposalPolicy::TipAnchored => depth,
             ProposalPolicy::Certified => 0,
         };
+        let (anchor, payloads) = match certified {
+            Some((certificate, block)) => {
+                let (payloads, top) = Self::da_voted_path(&state.local_da_votes, block, budget);
+                // The tip's path reaches the same block only through the certified one, since
+                // each block names its parent. Anchoring there proposes the same tip without
+                // carrying the certificate.
+                let from_tip = (self.proposal_policy == ProposalPolicy::TipAnchored)
+                    .then(|| Self::da_voted_path(&state.local_da_votes, tip, budget))
+                    .filter(|(_, reached)| *reached == top);
+                match from_tip {
+                    Some((payloads, _)) => (Anchor::Tip(tip), payloads),
+                    None => (Anchor::Certificate(certificate), payloads),
+                }
+            }
+            None => (
+                Anchor::Tip(tip),
+                Self::da_voted_path(&state.local_da_votes, tip, budget).0,
+            ),
+        };
+        ChainProposal::new(tip.chain(), anchor, payloads, depth).map_err(|_| ChainError::Context)
+    }
+
+    /// Returns the payloads of the contiguous DA choices above `parent`, at most `budget` of
+    /// them, and the highest block they reach (`parent` itself when there are none).
+    fn da_voted_path(
+        votes: &BTreeMap<Height, DaChoice<D>>,
+        mut parent: BlockRef<D>,
+        budget: usize,
+    ) -> (Vec<D>, BlockRef<D>) {
         let mut payloads = Vec::new();
         while payloads.len() < budget {
             let Some(height) = parent.height().get().checked_add(1).map(Height::new) else {
                 break;
             };
-            let Some(choice) = state
-                .local_da_votes
+            let Some(choice) = votes
                 .get(&height)
                 .filter(|choice| choice.header().parent() == parent.digest())
             else {
@@ -160,7 +184,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             payloads.push(choice.header().body_digest());
             parent = choice.block_ref();
         }
-        ChainProposal::new(tip.chain(), anchor, payloads, depth).map_err(|_| ChainError::Context)
+        (payloads, parent)
     }
 
     /// Starts a resumable vote-body pass for `leader` against the current DA frontiers.
