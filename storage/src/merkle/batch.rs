@@ -257,18 +257,118 @@ fn build_range<F: Family, D: Digest, Item: Write>(
         (nodes[index(left)], nodes[index(right)])
     };
 
-    // Append the leaves one at a time, visiting the nodes each one creates in position order. A
-    // left child waits for its sibling so the two hash as a pair. A parent is created after its
-    // right child, so both children are hashed by then.
     let mut unhashed = Vec::new();
-    // Left children waiting for their sibling, by height.
-    let mut waiting: [Option<Position<F>>; 64] = [None; 64];
-    let mut buf = Vec::new();
+    if items.len() < crate::merkle::hasher::MIN_HASH_MANY {
+        // Small range: stream leaves and pair internal nodes without level allocations.
+        let mut waiting: [Option<Position<F>>; 64] = [None; 64];
+        let mut buf = Vec::new();
+        let mut pos = first_pos;
+        for (loc, item) in (*first..).zip(items) {
+            buf.clear();
+            item.write(&mut buf);
+            nodes[index(pos)] = hasher.leaf_digest(pos, &buf);
+            for height in F::parent_heights(Location::new(loc)) {
+                pos += 1;
+                let leftmost = loc + 1 - F::birth_offset(height);
+                if leftmost < *first {
+                    unhashed.push((height, pos));
+                    continue;
+                }
+                let h = height as usize;
+                let is_left_child = (leftmost >> height).is_multiple_of(2);
+                if is_left_child {
+                    debug_assert!(waiting[h].is_none());
+                    waiting[h] = Some(pos);
+                    continue;
+                }
+                let (rl, rr) = child_digests(nodes, pos, height);
+                match waiting[h].take() {
+                    Some(left) => {
+                        let (ll, lr) = child_digests(nodes, left, height);
+                        let (left_digest, right_digest) =
+                            hasher.node_digest_pair([(left, &ll, &lr), (pos, &rl, &rr)]);
+                        nodes[index(left)] = left_digest;
+                        nodes[index(pos)] = right_digest;
+                    }
+                    None => nodes[index(pos)] = hasher.node_digest(pos, &rl, &rr),
+                }
+            }
+            pos += 1;
+        }
+        for (height, left) in (0u32..).zip(waiting) {
+            if let Some(left) = left {
+                let (ll, lr) = child_digests(nodes, left, height);
+                nodes[index(left)] = hasher.node_digest(left, &ll, &lr);
+            }
+        }
+        return unhashed;
+    }
+
+    // Phase 1: encode and hash leaves in batches of 16 via `leaf_digest_many`, recording
+    // range-local internal nodes grouped by height (bottom-up) and cross-boundary nodes in
+    // `unhashed`. Large leaves bypass batching to avoid holding multiple large buffers.
+    let mut local_levels: Vec<Vec<Position<F>>> = Vec::new();
+    let mut flat_buf = Vec::with_capacity(2048);
+    let mut leaf_meta: [(Position<F>, usize, usize); 16] = [(first_pos, 0, 0); 16];
+    let mut leaf_digests: [D; 16] = [D::EMPTY; 16];
+    let mut batch_len = 0usize;
+
+    let flush_leaves = |batch_len: &mut usize,
+                        leaf_meta: &[(Position<F>, usize, usize); 16],
+                        flat_buf: &mut Vec<u8>,
+                        leaf_digests: &mut [D; 16],
+                        nodes: &mut [D]| {
+        if *batch_len == 0 {
+            return;
+        }
+        let mut req: [(Position<F>, &[u8]); 16] = [(first_pos, &[]); 16];
+        for i in 0..*batch_len {
+            let (lpos, s, e) = leaf_meta[i];
+            req[i] = (lpos, &flat_buf[s..e]);
+        }
+        hasher.leaf_digest_many(&req[..*batch_len], &mut leaf_digests[..*batch_len]);
+        for i in 0..*batch_len {
+            nodes[index(leaf_meta[i].0)] = leaf_digests[i];
+        }
+        flat_buf.clear();
+        *batch_len = 0;
+    };
+
     let mut pos = first_pos;
     for (loc, item) in (*first..).zip(items) {
-        buf.clear();
-        item.write(&mut buf);
-        nodes[index(pos)] = hasher.leaf_digest(pos, &buf);
+        let start = flat_buf.len();
+        item.write(&mut flat_buf);
+        let end = flat_buf.len();
+        if end - start > crate::merkle::hasher::MAX_BATCH_LEAF_LEN {
+            if batch_len > 0 {
+                // Hash pending small leaves first (their slices lie in 0..start), then this leaf.
+                let mut req: [(Position<F>, &[u8]); 16] = [(first_pos, &[]); 16];
+                for i in 0..batch_len {
+                    let (lpos, s, e) = leaf_meta[i];
+                    req[i] = (lpos, &flat_buf[s..e]);
+                }
+                hasher.leaf_digest_many(&req[..batch_len], &mut leaf_digests[..batch_len]);
+                for i in 0..batch_len {
+                    nodes[index(leaf_meta[i].0)] = leaf_digests[i];
+                }
+                batch_len = 0;
+            }
+            nodes[index(pos)] = hasher.leaf_digest(pos, &flat_buf[start..end]);
+            flat_buf.clear();
+        } else {
+            leaf_meta[batch_len] = (pos, start, end);
+            batch_len += 1;
+            if batch_len == 16 {
+                flush_leaves(
+                    &mut batch_len,
+                    &leaf_meta,
+                    &mut flat_buf,
+                    &mut leaf_digests,
+                    nodes,
+                );
+            }
+        }
+
         for height in F::parent_heights(Location::new(loc)) {
             pos += 1;
             // The count is now `loc + 1`, `birth_offset` past this node's leftmost leaf.
@@ -277,34 +377,38 @@ fn build_range<F: Family, D: Digest, Item: Write>(
                 unhashed.push((height, pos));
                 continue;
             }
-            let h = height as usize;
-            let is_left_child = (leftmost >> height).is_multiple_of(2);
-            if is_left_child {
-                // At each height, the right sibling takes the slot before the next left child.
-                debug_assert!(waiting[h].is_none());
-                waiting[h] = Some(pos);
-                continue;
-            }
-            let (rl, rr) = child_digests(nodes, pos, height);
-            match waiting[h].take() {
-                Some(left) => {
-                    let (ll, lr) = child_digests(nodes, left, height);
-                    let (left_digest, right_digest) =
-                        hasher.node_digest_pair([(left, &ll, &lr), (pos, &rl, &rr)]);
-                    nodes[index(left)] = left_digest;
-                    nodes[index(pos)] = right_digest;
-                }
-                None => nodes[index(pos)] = hasher.node_digest(pos, &rl, &rr),
-            }
+            push_node(&mut local_levels, height, pos);
         }
         pos += 1;
     }
 
-    // Hash alone the left children whose sibling is created after this range.
-    for (height, left) in (0u32..).zip(waiting) {
-        if let Some(left) = left {
-            let (ll, lr) = child_digests(nodes, left, height);
-            nodes[index(left)] = hasher.node_digest(left, &ll, &lr);
+    flush_leaves(
+        &mut batch_len,
+        &leaf_meta,
+        &mut flat_buf,
+        &mut leaf_digests,
+        nodes,
+    );
+
+    // Phase 2: hash internal nodes bottom-up by height in batches of 16 via `node_digest_many`.
+    // Every child of a node at `height` lies at `height - 1` and was already populated above.
+    let mut node_req: [(Position<F>, D, D); 16] = [(first_pos, D::EMPTY, D::EMPTY); 16];
+    let mut node_out: [D; 16] = [D::EMPTY; 16];
+    for (h, level) in local_levels.iter().enumerate() {
+        if level.is_empty() {
+            continue;
+        }
+        let height = h as u32;
+        for chunk in level.chunks(16) {
+            let n = chunk.len();
+            for (i, &npos) in chunk.iter().enumerate() {
+                let (l, r) = child_digests(nodes, npos, height);
+                node_req[i] = (npos, l, r);
+            }
+            hasher.node_digest_many(&node_req[..n], &mut node_out[..n]);
+            for (i, &npos) in chunk.iter().enumerate() {
+                nodes[index(npos)] = node_out[i];
+            }
         }
     }
     unhashed
@@ -690,8 +794,8 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         (left, right)
     }
 
-    /// Compute the digests of `positions` two at a time so the hasher can make progress on both
-    /// concurrently, writing each to its position's place in `digests`.
+    /// Compute the digests of `positions` in batches of up to 16 via `node_digest_many`,
+    /// writing each to its position's place in `digests`.
     fn zip_nodes(
         &self,
         base: &Mem<F, D>,
@@ -700,19 +804,17 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         height: u32,
         digests: &mut [D],
     ) {
-        let (pairs, remainder) = positions.as_chunks::<2>();
-        let (pair_digests, remainder_digest) = digests.as_chunks_mut::<2>();
-        for (pair, digests) in pairs.iter().zip(pair_digests) {
-            let (left, right) = (pair[0], pair[1]);
-            let (ll, lr) = self.child_digests(base, left, height);
-            let (rl, rr) = self.child_digests(base, right, height);
-            let (left_digest, right_digest) =
-                hasher.node_digest_pair([(left, &ll, &lr), (right, &rl, &rr)]);
-            *digests = [left_digest, right_digest];
-        }
-        if let ([pos], [digest]) = (remainder, remainder_digest) {
-            let (left, right) = self.child_digests(base, *pos, height);
-            *digest = hasher.node_digest(*pos, &left, &right);
+        let mut req = [(Position::new(0), D::EMPTY, D::EMPTY); 16];
+        let mut offset = 0usize;
+        while offset < positions.len() {
+            let take = (positions.len() - offset).min(16);
+            for i in 0..take {
+                let pos = positions[offset + i];
+                let (l, r) = self.child_digests(base, pos, height);
+                req[i] = (pos, l, r);
+            }
+            hasher.node_digest_many(&req[..take], &mut digests[offset..offset + take]);
+            offset += take;
         }
     }
 

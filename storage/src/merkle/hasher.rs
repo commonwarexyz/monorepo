@@ -1,9 +1,65 @@
 //! Shared hasher trait and standard implementation for Merkle-family data structures.
 
 use crate::merkle::{Bagging, Error, Family, Location, Position};
+use commonware_codec::FixedSize;
 use commonware_cryptography::{Digest, Hasher as CHasher};
 use commonware_parallel::Sequential;
 use core::marker::PhantomData;
+
+/// Minimum equal-length batch size routed to `Hasher::hash_many`.
+///
+/// Matches SHA-256's AVX-512 vs. SHA-NI cutoff so smaller tails stay on `node_digest_pair`.
+pub(crate) const MIN_HASH_MANY: usize = 7;
+
+/// Maximum leaf byte length copied into a scratch buffer for batched `hash_many`.
+/// Larger leaves hash directly via `leaf_digest` to avoid redundant copies on skewed workloads.
+pub(crate) const MAX_BATCH_LEAF_LEN: usize = 1024;
+
+cfg_if::cfg_if! {
+    if #[cfg(all(
+        target_arch = "x86_64",
+        feature = "std",
+        not(all(target_feature = "avx512f", target_feature = "avx512vl"))
+    ))] {
+        /// Detect wide SIMD at runtime on portable x86-64 builds.
+        #[inline]
+        pub(crate) fn has_wide_simd() -> bool {
+            std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+        }
+    } else {
+        /// Whether the target enables wide SIMD for 16-lane hashing.
+        #[inline]
+        pub(crate) const fn has_wide_simd() -> bool {
+            cfg!(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512vl"
+            ))
+        }
+    }
+}
+
+/// Hash `nodes` using `node_digest_pair` for pairs and `node_digest` for any odd tail.
+pub(crate) fn node_digest_pairs<F: Family, H: Hasher<F>>(
+    hasher: &H,
+    nodes: &[(Position<F>, H::Digest, H::Digest)],
+    out: &mut [H::Digest],
+) {
+    assert_eq!(nodes.len(), out.len());
+    let (pairs, rem) = nodes.as_chunks::<2>();
+    let (out_pairs, out_rem) = out.as_chunks_mut::<2>();
+    for (pair, dst) in pairs.iter().zip(out_pairs) {
+        let (l, r) = hasher.node_digest_pair([
+            (pair[0].0, &pair[0].1, &pair[0].2),
+            (pair[1].0, &pair[1].1, &pair[1].2),
+        ]);
+        *dst = [l, r];
+    }
+    if let ([(pos, left, right)], [dst]) = (rem, out_rem) {
+        *dst = hasher.node_digest(*pos, left, right);
+    }
+}
 
 /// A trait for computing the various digests of a Merkle-family structure.
 ///
@@ -41,9 +97,30 @@ pub trait Hasher<F: Family>: Clone + Send + Sync {
         nodes: [(Position<F>, &Self::Digest, &Self::Digest); 2],
     ) -> (Self::Digest, Self::Digest);
 
+    /// Computes digests for a slice of nodes in order, writing each into `out`.
+    ///
+    /// Must be equivalent to calling [`node_digest`](Self::node_digest) for each entry.
+    fn node_digest_many(
+        &self,
+        nodes: &[(Position<F>, Self::Digest, Self::Digest)],
+        out: &mut [Self::Digest],
+    ) {
+        node_digest_pairs(self, nodes, out);
+    }
+
     /// Computes the digest for a leaf given its position and the element it represents.
     fn leaf_digest(&self, pos: Position<F>, element: &[u8]) -> Self::Digest {
         self.hash(&[&(*pos).to_be_bytes(), element])
+    }
+
+    /// Computes digests for a slice of leaves in order, writing each into `out`.
+    ///
+    /// Must be equivalent to calling [`leaf_digest`](Self::leaf_digest) for each entry.
+    fn leaf_digest_many(&self, leaves: &[(Position<F>, &[u8])], out: &mut [Self::Digest]) {
+        assert_eq!(leaves.len(), out.len());
+        for ((pos, elem), dst) in leaves.iter().zip(out.iter_mut()) {
+            *dst = self.leaf_digest(*pos, elem);
+        }
     }
 
     /// Compute the digest of a byte slice.
@@ -225,6 +302,86 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
             &Sequential,
         )
     }
+
+    fn node_digest_many(
+        &self,
+        nodes: &[(Position<F>, Self::Digest, Self::Digest)],
+        out: &mut [Self::Digest],
+    ) {
+        assert_eq!(nodes.len(), out.len());
+        if !has_wide_simd() || <H::Digest as FixedSize>::SIZE != 32 || nodes.len() < MIN_HASH_MANY {
+            node_digest_pairs(self, nodes, out);
+            return;
+        }
+        let mut offset = 0usize;
+        while offset < nodes.len() {
+            let rem = nodes.len() - offset;
+            if rem < MIN_HASH_MANY {
+                node_digest_pairs(self, &nodes[offset..], &mut out[offset..]);
+                break;
+            }
+            let take = rem.min(16);
+            let mut bufs = [[0u8; 72]; 16];
+            for i in 0..take {
+                let (pos, ref left, ref right) = nodes[offset + i];
+                bufs[i][..8].copy_from_slice(&(*pos).to_be_bytes());
+                bufs[i][8..40].copy_from_slice(left.as_ref());
+                bufs[i][40..72].copy_from_slice(right.as_ref());
+            }
+            let digests = H::hash_many(&bufs[..take], &Sequential);
+            out[offset..offset + take].copy_from_slice(&digests);
+            offset += take;
+        }
+    }
+
+    fn leaf_digest_many(&self, leaves: &[(Position<F>, &[u8])], out: &mut [Self::Digest]) {
+        assert_eq!(leaves.len(), out.len());
+        if !has_wide_simd() || leaves.len() < MIN_HASH_MANY {
+            for ((pos, elem), dst) in leaves.iter().zip(out.iter_mut()) {
+                *dst = self.leaf_digest(*pos, elem);
+            }
+            return;
+        }
+        let mut scratch = alloc::vec::Vec::new();
+        let mut base = 0usize;
+        for run in leaves.chunk_by(|a, b| a.1.len() == b.1.len()) {
+            let elem_len = run[0].1.len();
+            let run_out = &mut out[base..base + run.len()];
+            base += run.len();
+            if elem_len > MAX_BATCH_LEAF_LEN || run.len() < MIN_HASH_MANY {
+                for ((pos, elem), dst) in run.iter().zip(run_out.iter_mut()) {
+                    *dst = self.leaf_digest(*pos, elem);
+                }
+                continue;
+            }
+            let msg_len = 8 + elem_len;
+            let mut offset = 0usize;
+            while offset < run.len() {
+                let rem = run.len() - offset;
+                if rem < MIN_HASH_MANY {
+                    for ((pos, elem), dst) in run[offset..].iter().zip(run_out[offset..].iter_mut())
+                    {
+                        *dst = self.leaf_digest(*pos, elem);
+                    }
+                    break;
+                }
+                let take = rem.min(16);
+                scratch.clear();
+                scratch.reserve(take * msg_len);
+                for &(pos, elem) in &run[offset..offset + take] {
+                    scratch.extend_from_slice(&(*pos).to_be_bytes());
+                    scratch.extend_from_slice(elem);
+                }
+                let mut slices: [&[u8]; 16] = [&[]; 16];
+                for (i, slot) in slices[..take].iter_mut().enumerate() {
+                    *slot = &scratch[i * msg_len..(i + 1) * msg_len];
+                }
+                let digests = H::hash_many(&slices[..take], &Sequential);
+                run_out[offset..offset + take].copy_from_slice(&digests);
+                offset += take;
+            }
+        }
+    }
 }
 
 impl<F: Family, T: Hasher<F>> Hasher<F> for &T {
@@ -247,8 +404,20 @@ impl<F: Family, T: Hasher<F>> Hasher<F> for &T {
         (**self).node_digest(pos, left, right)
     }
 
+    fn node_digest_many(
+        &self,
+        nodes: &[(Position<F>, Self::Digest, Self::Digest)],
+        out: &mut [Self::Digest],
+    ) {
+        (**self).node_digest_many(nodes, out);
+    }
+
     fn leaf_digest(&self, pos: Position<F>, element: &[u8]) -> Self::Digest {
         (**self).leaf_digest(pos, element)
+    }
+
+    fn leaf_digest_many(&self, leaves: &[(Position<F>, &[u8])], out: &mut [Self::Digest]) {
+        (**self).leaf_digest_many(leaves, out);
     }
 
     fn digest(&self, data: &[u8]) -> Self::Digest {
@@ -493,5 +662,56 @@ mod tests {
             out, out2,
             "root should change with different number of hashes"
         );
+    }
+
+    #[test]
+    fn test_digest_many_matches_single() {
+        let hasher = Standard::<Sha256>::new(Bagging::ForwardFold);
+        for count in 0..=35usize {
+            let nodes: alloc::vec::Vec<_> = (0..count)
+                .map(|i| {
+                    (
+                        Position::new(i as u64 * 3 + 2),
+                        test_digest::<Sha256>(i as u8),
+                        test_digest::<Sha256>(i as u8 ^ 0x55),
+                    )
+                })
+                .collect();
+            let mut got_nodes = alloc::vec![<Sha256 as CHasher>::Digest::EMPTY; count];
+            hasher.node_digest_many(&nodes, &mut got_nodes);
+            for (i, &(pos, left, right)) in nodes.iter().enumerate() {
+                assert_eq!(got_nodes[i], hasher.node_digest(pos, &left, &right));
+            }
+
+            let payloads: alloc::vec::Vec<alloc::vec::Vec<u8>> =
+                (0..count).map(|i| alloc::vec![i as u8; 64]).collect();
+            let leaves: alloc::vec::Vec<_> = payloads
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (Position::new(i as u64), p.as_slice()))
+                .collect();
+            let mut got_leaves = alloc::vec![<Sha256 as CHasher>::Digest::EMPTY; count];
+            hasher.leaf_digest_many(&leaves, &mut got_leaves);
+            for (i, &(pos, elem)) in leaves.iter().enumerate() {
+                assert_eq!(got_leaves[i], hasher.leaf_digest(pos, elem));
+            }
+        }
+
+        // Mixed leaf sizes including large (> MAX_BATCH_LEAF_LEN) and short runs.
+        let large = alloc::vec![0xABu8; MAX_BATCH_LEAF_LEN + 257];
+        let small = [0x11u8; 48];
+        let tiny = [0x22u8; 7];
+        let mut mixed = alloc::vec::Vec::new();
+        mixed.push((Position::new(0), large.as_slice()));
+        for i in 1..=18u64 {
+            mixed.push((Position::new(i), small.as_slice()));
+        }
+        mixed.push((Position::new(19), tiny.as_slice()));
+        mixed.push((Position::new(20), large.as_slice()));
+        let mut got_mixed = alloc::vec![<Sha256 as CHasher>::Digest::EMPTY; mixed.len()];
+        hasher.leaf_digest_many(&mixed, &mut got_mixed);
+        for (i, &(pos, elem)) in mixed.iter().enumerate() {
+            assert_eq!(got_mixed[i], hasher.leaf_digest(pos, elem));
+        }
     }
 }
