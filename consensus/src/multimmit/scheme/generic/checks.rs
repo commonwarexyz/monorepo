@@ -443,7 +443,8 @@ impl<S: Scheme> Generic<S> {
         certificate: &DaCertificate<S, D>,
         strategy: &impl Strategy,
     ) -> bool {
-        self.is_receipt(certificate.certificate())
+        self.parameters.payment_chain(certificate.header().chain())
+            && self.is_receipt(certificate.certificate())
             && self.verify_da_certificate(rng, certificate, strategy)
     }
 
