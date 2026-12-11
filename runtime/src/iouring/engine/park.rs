@@ -34,9 +34,10 @@
 //! release sequence of the increments before it.
 //!
 //! A producer first makes its condition visible (a mailbox message, a pool
-//! claim, or a driver permit grant), then calls [`Unparker::unpark`]. The
-//! worker never acknowledges a notification, so it detects one only by
-//! finding the sequence changed. Each turn it:
+//! claim, a driver permit grant, or a blocking task or the registry's closing
+//! that the worker registry publishes to an idle blocking thread), then calls
+//! [`Unparker::unpark`]. The worker never acknowledges a notification, so it
+//! detects one only by finding the sequence changed. Each turn it:
 //! - loads the sequence with [`Parker::observe`] after its task polls and before
 //!   checking any source of work,
 //! - runs again if it found work, left a mailbox batch untaken, or the sequence
@@ -47,9 +48,12 @@
 //!
 //! The worker waits on the word in two places: in the ring through a one-shot
 //! `IORING_OP_FUTEX_WAIT` while it has unfinished requests, and with a thread
-//! futex wait ([`Parker::park`]) when fully idle. Before either queues, the
-//! kernel compares the word with the armed snapshot under its futex lock and
-//! fails the wait at once if they differ.
+//! futex wait ([`Parker::park`]) when fully idle. A blocking thread's worker
+//! has no ring, so it always waits with a thread futex wait, including between
+//! tasks, when it observes the word under the worker registry's lock after it
+//! lists itself idle there. Before either queues, the kernel compares the word
+//! with the armed snapshot under its futex lock and fails the wait at once if
+//! they differ.
 //!
 //! The thread wait uses futex2 `futex_wait` rather than `FUTEX_WAIT`, whose
 //! timeout the kernel may delay by up to the thread's timer slack, 50 us by
@@ -108,15 +112,17 @@
 //! another search and publication, so the last looks of a turn collect at most
 //! one claim. Permit grants wake the worker at most once per poll of the
 //! driver's set of permit futures, and each further poll advances one of the
-//! worker's requests, so they are bounded by the requests it holds. A
-//! notification can also lag behind its condition, but only while its producer
-//! thread is inside the call, one per thread.
+//! worker's requests, so they are bounded by the requests it holds. The worker
+//! registry notifies an idle blocking thread at most once per listing as idle,
+//! since a spawn or the registry's closing removes the listing that it
+//! notifies. A notification can also lag behind its condition, but only while
+//! its producer thread is inside the call, one per thread.
 //!
 //! The types bound who waits. A word has one [`Parker`], which is neither
 //! [`Clone`] nor [`Sync`], so one thread at a time can arm it or wait on it,
 //! and the arguments of a ring wait can be taken only from a live [`ArmGuard`].
 //! [`Unparker`]s can only notify. The rest of the bound rests on each worker
-//! owning one driver. The driver stages a ring wait while it holds the guard
+//! owning at most one driver. The driver stages a ring wait while it holds the guard
 //! that supplied the arguments, and stages another only after reaping the
 //! completion of the last, so at most one ring wait is live.
 //!

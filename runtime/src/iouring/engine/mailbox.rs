@@ -20,12 +20,24 @@
 //! through it, without a message. See the scheduler's [idle] module for parking
 //! order.
 //!
+//! A worker without a ring, which runs blocking tasks, hands each of its I/O
+//! requests to the blocking I/O worker as a [`Message::Admit`]. A request's
+//! [`Ticket`] carries its waiter ID from that admission to a later
+//! [`Message::Release`], which follows the admission in the same mailbox.
+//!
 //! [idle]: crate::iouring::sched::idle
 
-use super::{park::Unparker, request::RequestOutput, waiter::WaiterId};
+use super::{
+    park::Unparker,
+    request::{Request, RequestOutput},
+    waiter::{Observer, WaiterId},
+};
 use crate::Error;
 use commonware_utils::channel::oneshot;
-use std::mem;
+use std::{
+    mem,
+    sync::{Arc, OnceLock},
+};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
@@ -51,6 +63,64 @@ pub enum Message {
     /// Stop observing an admitted operation or retained result, for an
     /// operation dropped on another thread.
     Cancel(WaiterId),
+    /// Admit a request that a worker without a ring hands over.
+    Admit(Box<Admission>),
+    /// Stop observing a request handed over with [`Message::Admit`].
+    Release(Arc<Ticket>),
+}
+
+/// A request that a worker without a ring hands to the worker that performs
+/// its I/O.
+pub struct Admission {
+    /// The request, owned by the message until the worker admits it.
+    pub request: Request,
+    /// Where the result goes: a forwarding channel, or a detached sync's.
+    pub observer: Observer,
+    /// The identity of the request for its release, absent for a detached
+    /// sync, which nothing releases.
+    pub ticket: Option<Arc<Ticket>>,
+}
+
+impl Admission {
+    /// Whether the request keeps running once nothing observes it: a write,
+    /// sync, or resize.
+    pub const fn retains(&self) -> bool {
+        self.request.retains_on_orphan()
+    }
+}
+
+/// The identity of a handed-over request, shared by its operation, the worker
+/// that handed it over, and the worker that admits it.
+#[derive(Default)]
+pub struct Ticket {
+    /// The request's waiter ID, set once by the worker that admits it and read
+    /// only there.
+    id: OnceLock<WaiterId>,
+    /// Set by the worker that handed the request over once its root has
+    /// ended, after which the operation reports closure.
+    closed: AtomicBool,
+}
+
+impl Ticket {
+    /// Record the waiter ID that admission gave the request.
+    pub fn admit(&self, id: WaiterId) {
+        let _ = self.id.set(id);
+    }
+
+    /// The waiter ID that admission gave the request, if it was admitted.
+    pub fn id(&self) -> Option<WaiterId> {
+        self.id.get().copied()
+    }
+
+    /// Close the request's observation for the root that registered it.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    /// Whether the root that registered the request has ended.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
 }
 
 /// Queue state synchronized between producers and the owning worker.

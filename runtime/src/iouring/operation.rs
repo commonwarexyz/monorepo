@@ -13,14 +13,23 @@
 //! An operation may be polled or dropped on any thread after registration.
 //! Dropping it releases its observer. The driver decides whether to cancel the
 //! request or finish retained work such as writes, syncs, and resizes.
+//!
+//! A blocking thread's worker has no ring. It hands each request to the
+//! blocking I/O worker as a message that carries the result channel, so the
+//! operation observes that channel from the start, and keeps the request's
+//! [`Ticket`]. Dropping the operation sends a release behind the admission in
+//! the same mailbox. When the registering root ends, its worker closes every
+//! ticket still observed and releases it, so the operation then reports
+//! closure, even with a result already sent, as one registered on a worker
+//! that closes would.
 
 use super::{
     engine::{
-        mailbox::{Mailbox, Message},
+        mailbox::{Admission, Mailbox, Message, Ticket},
         request::{Request, RequestOutput, SyncRequest},
         waiter::{Observation, Observer, WaiterId},
     },
-    sched::local::Local,
+    sched::local::{Local, Uplink},
 };
 use crate::Error;
 use commonware_utils::channel::oneshot;
@@ -43,7 +52,19 @@ enum State {
         /// Permanent observation path once forwarding is requested.
         receiver: Option<oneshot::Receiver<Result<RequestOutput, Error>>>,
     },
-    /// Request rejected by a closing worker, with closure not yet observed.
+    /// Request handed to the blocking I/O worker, observed through its channel
+    /// from the start.
+    Remote {
+        /// The blocking I/O worker, without extending its lifetime.
+        mailbox: Weak<Mailbox>,
+        /// The request's identity for its release, closed when the
+        /// registering root ends.
+        ticket: Arc<Ticket>,
+        /// The observation path.
+        receiver: oneshot::Receiver<Result<RequestOutput, Error>>,
+    },
+    /// Request rejected by a closing worker, or by a blocking I/O worker that
+    /// cannot start or has closed, with closure not yet observed.
     Closed,
     /// Observation completed or released, with no cancellation identity retained.
     Done,
@@ -60,7 +81,9 @@ impl Operation {
     ///
     /// Call this inside the adapter's async body so creating an I/O future
     /// remains lazy. The request is transferred before this handle is awaited.
-    /// A closing worker returns a handle that resolves to [`Error::Closed`].
+    /// A blocking thread's worker hands it to the blocking I/O worker instead.
+    /// A closing worker, or a blocking I/O worker that cannot start or has
+    /// closed, returns a handle that resolves to [`Error::Closed`].
     pub fn register(request: Request) -> Self {
         let owner = Local::current().expect("io_uring I/O requires a current worker");
         let mut local = owner.borrow_mut();
@@ -71,6 +94,13 @@ impl Operation {
             return Self {
                 state: State::Closed,
             };
+        }
+
+        // A worker without a ring hands the request over. Connecting can start
+        // the blocking I/O worker, so it runs outside the borrow.
+        if let Some(uplink) = local.uplink() {
+            drop(local);
+            return Self::remote(&uplink, request);
         }
         let mailbox = Arc::downgrade(local.mailbox());
 
@@ -86,18 +116,63 @@ impl Operation {
         }
     }
 
+    /// Hand `request` to the blocking I/O worker through `uplink`. A worker
+    /// that cannot start or has closed returns a handle that resolves to
+    /// [`Error::Closed`], after destroying the request outside any borrow.
+    fn remote(uplink: &Uplink, request: Request) -> Self {
+        let (sender, receiver) = oneshot::channel();
+        let ticket = Arc::new(Ticket::default());
+        let admission = Admission {
+            request,
+            observer: Observer::Forwarded(sender),
+            ticket: Some(ticket.clone()),
+        };
+        match uplink.hand_over(admission) {
+            Ok(mailbox) => Self {
+                state: State::Remote {
+                    mailbox: Arc::downgrade(mailbox),
+                    ticket,
+                    receiver,
+                },
+            },
+            Err(message) => {
+                drop(message);
+                Self {
+                    state: State::Closed,
+                }
+            }
+        }
+    }
+
     /// Release the operation before destroying a channel's observer waker.
     fn release(&mut self) {
         // Consume the identity before cleanup can unwind. Publish cancellation
         // before dropping the receiver, whose waker destructor may run user code.
-        if let State::Waiting {
-            mailbox,
-            id,
-            receiver,
-        } = mem::replace(&mut self.state, State::Done)
-        {
-            Local::release(&mailbox, id);
-            drop(receiver);
+        match mem::replace(&mut self.state, State::Done) {
+            State::Waiting {
+                mailbox,
+                id,
+                receiver,
+            } => {
+                Local::release(&mailbox, id);
+                drop(receiver);
+            }
+            State::Remote {
+                mailbox,
+                ticket,
+                receiver,
+            } => {
+                // The release follows the admission in the blocking I/O
+                // worker's mailbox, so the ticket carries the waiter ID by
+                // then. A closed ticket was released when its root ended.
+                if !ticket.is_closed()
+                    && let Some(mailbox) = mailbox.upgrade()
+                {
+                    let _ = mailbox.send(Message::Release(ticket));
+                }
+                drop(receiver);
+            }
+            State::Closed | State::Done => {}
         }
     }
 }
@@ -115,6 +190,21 @@ impl Future for Operation {
                 id,
                 receiver,
             } => (mailbox, *id, receiver),
+            State::Remote {
+                ticket, receiver, ..
+            } => {
+                // A closed ticket reports closure at once, before the blocking
+                // I/O worker has applied its release, and discards a result
+                // that arrived unobserved, as a closing worker does.
+                let result = if ticket.is_closed() {
+                    Err(Error::Closed)
+                } else {
+                    let result = std::task::ready!(Pin::new(receiver).poll(cx));
+                    result.unwrap_or(Err(Error::Closed))
+                };
+                this.state = State::Done;
+                return Poll::Ready(result);
+            }
             State::Closed => {
                 this.state = State::Done;
                 return Poll::Ready(Err(Error::Closed));
@@ -197,8 +287,9 @@ impl Drop for Operation {
 
 /// Transfer a sync to its worker and return its independent completion receiver.
 ///
-/// Dropping the receiver leaves the sync running. A closing worker rejects the
-/// request and publishes [`Error::Closed`] through the receiver.
+/// Dropping the receiver leaves the sync running. A closing worker, or a
+/// blocking I/O worker that cannot start or has closed, rejects the request
+/// and publishes [`Error::Closed`] through the receiver.
 pub fn start_sync(request: SyncRequest) -> oneshot::Receiver<Result<(), Error>> {
     let owner = Local::current().expect("io_uring sync requires a current worker");
     let (sender, receiver) = oneshot::channel();
@@ -208,6 +299,26 @@ pub fn start_sync(request: SyncRequest) -> oneshot::Receiver<Result<(), Error>> 
         drop(local);
         drop(request);
         let _ = sender.send(Err(Error::Closed));
+    } else if let Some(uplink) = local.uplink() {
+        // A worker without a ring hands the sync over without a ticket, since
+        // nothing releases a detached sync. A blocking I/O worker that cannot
+        // start or has closed returns the message, which is destroyed and
+        // reported outside any borrow.
+        drop(local);
+        let admission = Admission {
+            request: Request::Sync(request),
+            observer: Observer::DetachedSync(sender),
+            ticket: None,
+        };
+        if let Err(Message::Admit(admission)) = uplink.hand_over(admission) {
+            let Admission {
+                request, observer, ..
+            } = *admission;
+            drop(request);
+            if let Observer::DetachedSync(sender) = observer {
+                let _ = sender.send(Err(Error::Closed));
+            }
+        }
     } else {
         // Registration needs no task waker. The worker publishes to this
         // channel when the sync finishes.

@@ -13,8 +13,16 @@
 //! [`Local::service`], applies mailbox messages through [`Local::apply`] and
 //! calls [`Local::park`] when it needs to wait in the ring. Shutdown calls
 //! [`Local::begin_closing`], [`Local::close_io`] and [`Local::take_driver`].
+//!
 //! [`RootWaker`] marks the root ready here on its own worker and through the
 //! mailbox elsewhere.
+//!
+//! A blocking thread's worker has no driver. It hands its I/O requests to the
+//! blocking I/O worker through an [`Uplink`], which keeps the [`Ticket`] of
+//! each until [`Local::begin_closing`] closes them at the end of the root.
+//! [`Local::reopen`] then prepares the worker for its next root. The blocking
+//! I/O worker admits those requests in [`Local::apply`], or through
+//! [`Local::accept`] while it closes.
 //!
 //! [runtime]: crate::iouring::runtime
 
@@ -26,13 +34,13 @@ use super::{
 use crate::iouring::engine::{
     deferred::Deferred,
     driver::Driver,
-    mailbox::{Mailbox, Message},
+    mailbox::{Admission, Mailbox, Message, Ticket},
     park::Parker,
     request::Request,
     waiter::{Observation, Observer, WaiterId},
 };
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     marker::PhantomData,
     mem,
     num::NonZeroU64,
@@ -49,8 +57,10 @@ pub enum Role {
     /// Pool worker at this index, polling ordinary tasks. Worker zero runs on
     /// the thread calling [`crate::Runner::start`] and shuts the runner down.
     Pool(u32),
-    /// A worker with a thread and io_uring ring of its own, started for one
-    /// dedicated or blocking task that it polls as its root.
+    /// A worker without a pool seat, on a thread of its own: a dedicated
+    /// task's worker or the blocking I/O worker, each with an io_uring ring, or
+    /// a blocking thread's worker, which has none and polls one blocking task
+    /// at a time as its root.
     Dedicated,
 }
 
@@ -64,6 +74,83 @@ impl Role {
     /// runner down.
     pub const fn owns_runner(self) -> bool {
         matches!(self, Self::Pool(0))
+    }
+}
+
+/// How a worker without a ring hands its I/O requests to the blocking I/O
+/// worker, and the tickets of the requests its current root handed over.
+pub struct Uplink {
+    /// The blocking I/O worker's mailbox, once this worker has connected.
+    mailbox: OnceCell<Arc<Mailbox>>,
+    /// Start the blocking I/O worker unless it runs, and return its mailbox,
+    /// or `None` if it cannot start. It can block, so callers hold no worker
+    /// borrow.
+    connect: Box<dyn Fn() -> Option<Arc<Mailbox>>>,
+    /// The tickets of the requests that the current root handed over and that
+    /// an operation may still observe.
+    tickets: RefCell<Vec<Arc<Ticket>>>,
+}
+
+impl Uplink {
+    /// An uplink that connects through `connect` on first use.
+    pub fn new(connect: impl Fn() -> Option<Arc<Mailbox>> + 'static) -> Rc<Self> {
+        Rc::new(Self {
+            mailbox: OnceCell::new(),
+            connect: Box::new(connect),
+            tickets: RefCell::new(Vec::new()),
+        })
+    }
+
+    /// Hand `admission` to the blocking I/O worker, starting the worker unless
+    /// it runs, and keep its ticket until the current root ends. Returns the
+    /// worker's mailbox, or the message if the worker cannot start or has
+    /// closed, for the caller to destroy outside any borrow.
+    pub fn hand_over(&self, admission: Admission) -> Result<&Arc<Mailbox>, Message> {
+        let ticket = admission.ticket.clone();
+        let message = Message::Admit(Box::new(admission));
+        let mailbox = match self.mailbox.get() {
+            Some(mailbox) => mailbox,
+            None => match (self.connect)() {
+                Some(mailbox) => self.mailbox.get_or_init(|| mailbox),
+                None => return Err(message),
+            },
+        };
+        mailbox.send(message)?;
+        if let Some(ticket) = ticket {
+            self.track(ticket);
+        }
+        Ok(mailbox)
+    }
+
+    /// Keep `ticket` until the current root ends. Tickets that only this list
+    /// holds belong to finished or dropped operations, and are pruned once the
+    /// list fills, which then grows to twice what remains, so pruning stays
+    /// amortized.
+    fn track(&self, ticket: Arc<Ticket>) {
+        let mut tickets = self.tickets.borrow_mut();
+        if tickets.len() == tickets.capacity() {
+            tickets.retain(|ticket| Arc::strong_count(ticket) > 1);
+            let live = tickets.len();
+            tickets.reserve(live);
+        }
+        tickets.push(ticket);
+    }
+
+    /// Close the tickets of the requests that the ending root handed over and
+    /// that an operation still holds, and release them, so those operations
+    /// report closure at once and the blocking I/O worker stops observing
+    /// their requests. Runs no user code.
+    fn close(&self) {
+        let mut tickets = self.tickets.borrow_mut();
+        let Some(mailbox) = self.mailbox.get() else {
+            return;
+        };
+        for ticket in tickets.drain(..) {
+            if Arc::strong_count(&ticket) > 1 {
+                ticket.close();
+                let _ = mailbox.send(Message::Release(ticket));
+            }
+        }
     }
 }
 
@@ -92,8 +179,10 @@ pub struct Local {
     /// its root.
     seat: Option<Seat>,
     /// The io_uring ring's owner, taken only after kernel retirement so it can
-    /// be dropped unborrowed.
+    /// be dropped unborrowed. A blocking thread's worker has none.
     driver: Option<Driver>,
+    /// How a blocking thread's worker reaches the blocking I/O worker.
+    uplink: Option<Rc<Uplink>>,
     /// This worker's end of its sleep timers: the timers, their cached bound,
     /// the registrations of sleeps dropped here, and the rescue pacing.
     timers: WorkerTimers,
@@ -159,6 +248,7 @@ impl Local {
         Ok(Self {
             seat,
             driver: Some(driver),
+            uplink: None,
             timers: WorkerTimers::new(timers, now),
             closing: false,
             clock: ServiceClock::new(now),
@@ -166,6 +256,24 @@ impl Local {
             mailbox,
             deferred: Deferred::default(),
         })
+    }
+
+    /// Construct the state of a blocking thread's worker, which has no ring,
+    /// waits through `parker`, and hands its I/O requests to the blocking I/O
+    /// worker through `uplink`.
+    pub fn ringless(parker: &Parker, uplink: Rc<Uplink>) -> Self {
+        let now = Instant::now();
+        Self {
+            seat: None,
+            driver: None,
+            uplink: Some(uplink),
+            timers: WorkerTimers::new(Arc::new(Timers::new(now)), now),
+            closing: false,
+            clock: ServiceClock::new(now),
+            root_ready: true,
+            mailbox: Arc::new(Mailbox::new(parker.unparker())),
+            deferred: Deferred::default(),
+        }
     }
 
     /// Return the worker installed on this thread, including during cleanup.
@@ -278,9 +386,32 @@ impl Local {
         }
     }
 
+    /// The uplink of a blocking thread's worker, which has no ring.
+    #[inline]
+    pub fn uplink(&self) -> Option<Rc<Uplink>> {
+        self.uplink.clone()
+    }
+
+    /// Admit a request that a worker without a ring handed over, recording its
+    /// waiter ID in its ticket. The worker must have a ring and must not have
+    /// closed its I/O. Closing calls this for queued writes, syncs, and resizes
+    /// before [`Self::close_io`].
+    pub fn accept(&mut self, admission: Admission) {
+        let Admission {
+            request,
+            observer,
+            ticket,
+        } = admission;
+        let id = self.admit(request, observer);
+        if let Some(ticket) = ticket {
+            ticket.admit(id);
+        }
+    }
+
     /// Hand `request` to this worker's driver, observed by `observer`, at the
     /// current service time, and return its waiter ID. The driver takes
-    /// ownership even when the SQ is full. The worker must not be closing.
+    /// ownership even when the SQ is full. The worker must not have closed its
+    /// I/O ([`Self::close_io`]).
     #[inline]
     pub fn admit(&mut self, request: Request, observer: Observer) -> WaiterId {
         let Self {
@@ -337,7 +468,10 @@ impl Local {
     /// pending-operations gauge. Completed results waiting for their callers do
     /// not count.
     const fn pending_requests(&self) -> usize {
-        self.driver.as_ref().unwrap().len()
+        match &self.driver {
+            Some(driver) => driver.len(),
+            None => 0,
+        }
     }
 
     /// Whether task polling or callbacks prevent the worker from parking. A
@@ -389,7 +523,7 @@ impl Local {
     /// before parking.
     pub fn next_deadline(&self) -> Option<Instant> {
         [
-            self.driver.as_ref().unwrap().next_deadline(),
+            self.driver.as_ref().and_then(Driver::next_deadline),
             self.timers.next_deadline(),
         ]
         .into_iter()
@@ -426,11 +560,11 @@ impl Local {
             deferred,
             ..
         } = self;
-        let result = driver
-            .as_mut()
-            .unwrap()
-            .service(now, defer_kernel_service, deferred);
-        let kernel_deferred = result.expect("io_uring driver service failed");
+        let kernel_deferred = driver.as_mut().is_some_and(|driver| {
+            driver
+                .service(now, defer_kernel_service, deferred)
+                .expect("io_uring driver service failed")
+        });
 
         // A pool worker caps its fires at its run queue's room, clamped to at
         // least one, and a dedicated worker, which has none, at a full budget.
@@ -442,8 +576,7 @@ impl Local {
 
         // Both backlog checks are conservative. An early deadline bound or a
         // stale cancellation ID can keep the flag set.
-        let driver = driver.as_ref().unwrap();
-        let behind = pass.behind || driver.is_behind(now);
+        let behind = pass.behind || driver.as_ref().is_some_and(|driver| driver.is_behind(now));
 
         // A peer stalled in a long poll cannot serve its own timers. A closing
         // worker runs no more tasks, so it leaves them to the others.
@@ -480,6 +613,16 @@ impl Local {
                 driver.as_mut().unwrap().forward(id, sender, deferred);
             }
             Message::Cancel(id) => self.orphan(id),
+            Message::Admit(admission) => self.accept(*admission),
+
+            // A release follows its admission in this mailbox, so the ticket
+            // carries the waiter ID by now. Closing discards queued releases
+            // instead of applying them.
+            Message::Release(ticket) => {
+                if let Some(id) = ticket.id() {
+                    self.orphan(id);
+                }
+            }
         }
     }
 
@@ -506,7 +649,10 @@ impl Local {
     /// Whether the driver has unfinished requests.
     #[inline]
     pub const fn has_requests(&self) -> bool {
-        !self.driver.as_ref().unwrap().is_empty()
+        match &self.driver {
+            Some(driver) => !driver.is_empty(),
+            None => false,
+        }
     }
 
     /// What a turn finds once its messages and callbacks have run.
@@ -515,7 +661,10 @@ impl Local {
         Snapshot {
             ready: self.is_ready() || self.timers.has_dropped(),
             needs_kernel: self.has_requests(),
-            pending_submissions: self.driver.as_ref().unwrap().has_pending_submissions(),
+            pending_submissions: self
+                .driver
+                .as_ref()
+                .is_some_and(Driver::has_pending_submissions),
         }
     }
 
@@ -531,10 +680,14 @@ impl Local {
         self.driver.as_mut().unwrap().park(parker, seen, deadline)
     }
 
-    /// Reject new registration from now on.
+    /// Reject new registration from now on. A blocking thread's worker also
+    /// closes the requests its root handed over (see [`Uplink`]).
     #[inline]
-    pub const fn begin_closing(&mut self) {
+    pub fn begin_closing(&mut self) {
         self.closing = true;
+        if let Some(uplink) = &self.uplink {
+            uplink.close();
+        }
     }
 
     /// Detach local and forwarded observers and close the timers, collecting
@@ -549,7 +702,9 @@ impl Local {
             deferred,
             ..
         } = self;
-        driver.as_mut().unwrap().close(deferred);
+        if let Some(driver) = driver {
+            driver.close(deferred);
+        }
 
         // Registrations queued by sleeps dropped here before the worker
         // began closing leave first, so closure wakes no dropped sleep's
@@ -557,6 +712,28 @@ impl Local {
         // at once, so none queues from now on.
         timers.close(deferred);
         self.pending_requests()
+    }
+
+    /// Reopen a closed blocking thread's worker for another root, as a new
+    /// worker waiting through `parker` with the same uplink. The previous
+    /// root's sleeps and wakers keep the old mailbox and timers, so they find
+    /// their worker closed, and a new allocation cannot take an address they
+    /// still hold. Panics on a worker with a ring, or if the worker is open or
+    /// still has callbacks.
+    pub fn reopen(&mut self, parker: &Parker) {
+        assert!(self.closing, "only a closed worker can reopen");
+        assert!(
+            !self.has_deferred(),
+            "a worker must run its root's callbacks before it reopens"
+        );
+        let uplink = self
+            .uplink
+            .take()
+            .expect("only a blocking thread's worker can reopen");
+
+        // The old mailbox is closed and empty, and the old timers are closed
+        // and hold no registration, so releasing them runs no user code.
+        *self = Self::ringless(parker, uplink);
     }
 
     /// Take the driver after kernel retirement, so it can be dropped
@@ -784,6 +961,12 @@ mod tests {
         /// This worker's end of its sleep timers.
         pub const fn timers(&self) -> &WorkerTimers {
             &self.timers
+        }
+
+        /// The ticket of the request the current root handed over last.
+        pub fn last_ticket(&self) -> Option<Arc<Ticket>> {
+            let uplink = self.uplink.as_ref()?;
+            uplink.tickets.borrow().last().cloned()
         }
 
         /// This worker's end of its sleep timers, mutably.

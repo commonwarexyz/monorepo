@@ -1,8 +1,8 @@
 //! The I/O engine: one worker's io_uring ring, the requests on it, and the ways
 //! the worker's thread blocks and is notified.
 //!
-//! Each worker owns one [`Driver`](driver::Driver), created and dropped on its
-//! own thread. Only that thread enters the ring and advances its requests.
+//! Each worker with a ring, which is every worker but a blocking thread's, owns
+//! one [`Driver`](driver::Driver), created and dropped on its own thread. Only that thread enters the ring and advances its requests.
 //! Other threads hand it owned messages through its
 //! [`Mailbox`](mailbox::Mailbox) and notify it through
 //! [`Unparker`](park::Unparker)s of its futex word.
@@ -36,7 +36,8 @@
 //!   in a thread futex wait and arms the word for the ring wait that the driver
 //!   stages, and [`Unparker`](park::Unparker)s notify.
 //! - [`mailbox`]: owned messages from other threads (a root wake, a forwarding
-//!   channel, a cancellation), which notify the worker once per batch.
+//!   channel, a cancellation, or a blocking thread's admission or release),
+//!   which notify the worker once per batch.
 //! - [`sockaddr`]: native socket addresses for connect and accept.
 //!
 //! # A request, from admission to its result
@@ -86,8 +87,11 @@
 //! wait ([`Parker::park`](park::Parker::park)), both against the sequence it
 //! observed on its word before it last checked for work. Another thread makes a
 //! condition visible and then unparks that word: a mailbox batch, a durability
-//! permit granted to the driver, or, from the scheduler, the claim of an idle
-//! pool worker. [`park`] describes the word's protocol.
+//! permit granted to the driver, the scheduler's claim of an idle pool worker,
+//! or a blocking task or closing that the runtime's worker registry publishes
+//! to an idle blocking thread. A blocking thread's worker
+//! has no ring, so it always waits in a thread futex wait. [`park`] describes
+//! the word's protocol.
 //!
 //! # Imports
 //!
