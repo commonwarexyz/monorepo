@@ -8,7 +8,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, Configuration, DEFAULT_MAILBOX_SIZE, EPOCH,
     FuzzInput as DriverInput, MAX_RAW_BYTES, MAX_TERM_LENGTH, N4F0C4, N4F1C3, N4F3C1,
-    ReporterWiring, SimplexCertificateMock, reach,
+    ReporterWiring, SimplexCertificateMock, fuzz_runtime_timeout, reach,
     simplex::Simplex,
     state_bounds::{self, ADMISSION_CHECKED, RETENTION_CHECKED, UNIQUENESS_CHECKED, VoteKind},
     strategy::StrategyChoice,
@@ -547,10 +547,36 @@ fn flood_acceptance_run_level_negative_controls() {
     });
     assert!(i2.starts_with("C6-I2"), "{i2}");
 
+    // The window is the old runtime timeout; the runtime now times out later, so
+    // the named failure comes first.
+    let isolated = empty_input();
+    let required = isolated.required_containers;
     let i4 = panic_text(|| {
-        flood::run_planted(&empty_input(), Some(Plant::Isolate { node: 1 }));
+        flood::run_planted(&isolated, Some(Plant::Isolate { node: 1 }));
     });
-    assert!(i4.contains("runtime timeout"), "{i4}");
+    assert!(
+        i4.starts_with(&format!(
+            "{} within {:?}: phase=connected;",
+            flood::NO_PROGRESS,
+            fuzz_runtime_timeout(required, 0)
+        )),
+        "{i4}"
+    );
+    for node in 1..=3 {
+        assert!(
+            i4.contains(&format!(
+                " node{node}={{baseline=0 target={required} current=0}}"
+            )),
+            "{i4}"
+        );
+        assert!(i4.contains(&format!("node{node}={{current_view=")), "{i4}");
+    }
+    assert!(i4.contains(" voter={node1={current_view="), "{i4}");
+    assert!(i4.contains(" tracked_views="), "{i4}");
+    assert!(!i4.contains("=?"), "{i4}");
+    assert!(i4.contains(" held=0 flood={bursts="), "{i4}");
+    assert!(i4.contains(" votes="), "{i4}");
+    assert!(i4.contains(" heard="), "{i4}");
 }
 
 #[test]

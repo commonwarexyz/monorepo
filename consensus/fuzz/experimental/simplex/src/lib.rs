@@ -500,6 +500,85 @@ async fn join_finalizers<K, R>(
     .await;
 }
 
+/// The progress phase of a run on a connected network without a GST whose
+/// honest nodes must each finalize `required` containers: [`connected_window`]
+/// from `started`, the start of its runtime; a miss fails with `failure`. The
+/// run's runtime times out at [`counted_deadline`], so the named failure of
+/// [`join_counted`] comes first.
+#[cfg(any(feature = "mocks", test))]
+pub(crate) fn counted_phase(
+    failure: &'static str,
+    started: SystemTime,
+    required: u64,
+) -> Phase<'static> {
+    Phase {
+        failure,
+        name: "connected",
+        since: started,
+        window: connected_window(required),
+        mode: HealMode::Progress,
+    }
+}
+
+/// The runtime timeout of a run whose progress phase is [`counted_phase`]: the
+/// end of its window plus [`progress::DEADLINE_MARGIN`].
+#[cfg(any(feature = "mocks", test))]
+pub(crate) fn counted_deadline(required: u64) -> Duration {
+    connected_window(required) + progress::DEADLINE_MARGIN
+}
+
+/// Waits until every task of `finalizers` has ended, within the window of
+/// `phase` ([`progress::race`]), and returns what each task returned, in order.
+/// `phase` checks progress ([`counted_phase`]). Each task
+/// ends once its node's count of finalizations reaches its target: `watches`
+/// gives the node (an index into `participants`), its count when the task
+/// started and its target, and `count` reads a node's count now. When the
+/// window ends first, the run fails with a named panic ([`progress::conclude`]):
+/// the phase, its window, each watched node's count at the start, target and
+/// count now, then [`stall_state`] and `extra` (each item starting with a space).
+///
+/// # Panics
+///
+/// Panics if `phase` checks safety only, or if a task did not run to its end.
+#[cfg(any(feature = "mocks", test))]
+pub(crate) async fn join_counted<K: PublicKey, T: Send + 'static>(
+    context: &deterministic::Context,
+    phase: &Phase<'_>,
+    finalizers: Vec<Handle<T>>,
+    watches: &[Watch],
+    participants: &[K],
+    count: impl FnMut(usize) -> u64,
+    extra: impl FnOnce() -> String,
+) -> Vec<T> {
+    assert_eq!(
+        phase.mode,
+        HealMode::Progress,
+        "a counted phase checks progress"
+    );
+    let mut joined = None;
+    let reached = progress::race(context, phase, async {
+        joined = Some(join_all(finalizers).await);
+        true
+    })
+    .await;
+    progress::conclude(phase, watches, reached, count, |stall| {
+        let engines: Vec<_> = stall
+            .watched
+            .iter()
+            .map(|watch| {
+                let key = &participants[watch.node];
+                (watch.node, state_bounds::Node::public_key(key))
+            })
+            .collect();
+        Some(stall_state(context, &engines) + &extra())
+    });
+    joined
+        .expect("the finalizers ended within the window")
+        .into_iter()
+        .map(|finalized| finalized.expect("the finalizer ran to its end"))
+        .collect()
+}
+
 /// Bounded wait for a run that checks safety only (`target` is `None`):
 ///
 /// - A trusted continuation (`trusted` is `true`) sleeps [`MAX_SLEEP_DURATION`].

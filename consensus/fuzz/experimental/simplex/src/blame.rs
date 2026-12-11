@@ -22,11 +22,12 @@
 //! two honest nodes into one honest node. The node then misses certificates and
 //! fetches them, so honest nodes check resolver answers of honest nodes.
 //!
-//! The run waits until every honest node has finalized [`CONTAINERS`] containers; a
-//! stall ends it in the runtime's timeout panic. After [`SETTLE`] it reads the block
-//! list once. No pair in it may name an honest participant as the blocked one
-//! (`C7-I1`, [`check_blocks`]). The certificate-state invariants of the Standard
-//! driver run last.
+//! The run waits until every honest node has finalized [`CONTAINERS`] containers. A
+//! node that has not done so by the end of its window fails the run with a panic
+//! that starts with [`NO_PROGRESS`], before the runtime's timeout. After [`SETTLE`]
+//! it reads the block list once. No pair in it may name an honest participant as the
+//! blocked one (`C7-I1`, [`check_blocks`]). The certificate-state invariants of the
+//! Standard driver run last.
 //!
 //! An [`Outcome`] also holds every message `B` received and sent ([`Adversary`]) and
 //! the windows as they happened ([`Window`]), so a test can check the script itself.
@@ -43,9 +44,10 @@
 //! epoch change.
 
 use crate::{
+    counted_deadline, counted_phase,
     evidence::Log,
     flood::{FloodClass, sample_burst},
-    invariants,
+    invariants, join_counted,
 };
 use commonware_actor::{Feedback, Unreliable};
 use commonware_codec::{Copying, Decode, DecodeExt, Encode};
@@ -66,6 +68,7 @@ use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, BlockFilterChoice, CertifyChoice, DEFAULT_MAILBOX_SIZE, EPOCH,
     FuzzInput as BaseInput, N4F1C3, PublicKeyOf, ReporterWiring, bounded_fuzz_runtime_config,
     byzantine::Counting,
+    progress::Watch,
     setup_network,
     simplex::{Simplex, SimplexEd25519},
     simplex_audit::{ActivityRecorder, summaries},
@@ -90,7 +93,6 @@ use commonware_runtime::{
 use commonware_utils::{
     NZU32, iter::NonEmpty, ordered::Set, probability, sequence::U64, sync::Mutex,
 };
-use futures::future::join_all;
 use rand::{Rng as _, RngExt as _};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -107,6 +109,9 @@ pub const BYZANTINE: usize = BYZANTINE_IDX;
 
 /// Participant indices of the honest nodes.
 pub const HONEST: [usize; 3] = [1, 2, 3];
+
+/// The start of the failure message of a run whose honest nodes stop finalizing.
+pub const NO_PROGRESS: &str = "simplex blame: no progress";
 
 /// Containers every honest node must finalize.
 pub const CONTAINERS: u64 = 60;
@@ -374,6 +379,10 @@ pub enum Plant {
     SwallowBlocks { node: usize },
     /// No link is ever cut.
     NoWindows,
+    /// No link into an honest node is up for the whole run, so no honest node hears
+    /// another participant and none gathers a quorum. No window cuts a link. The run
+    /// must fail with [`NO_PROGRESS`].
+    Isolate,
 }
 
 impl Plant {
@@ -399,7 +408,7 @@ impl Plant {
             Self::CorruptVotes { node }
             | Self::CorruptCertificates { node }
             | Self::SwallowBlocks { node } => honest(node),
-            Self::CorruptResponses | Self::NoWindows => {}
+            Self::CorruptResponses | Self::NoWindows | Self::Isolate => {}
         }
     }
 }
@@ -1939,15 +1948,16 @@ fn base(scenario: &Scenario, raw_bytes: Vec<u8>) -> BaseInput {
 /// # Panics
 ///
 /// Panics with a text that starts with `C7-I1` when the block list at the measurement
-/// names an honest participant as blocked, with the runtime's timeout when the honest
-/// nodes stop finalizing, and when `plant` names a node it cannot act on.
+/// names an honest participant as blocked, with [`NO_PROGRESS`] when the honest nodes
+/// stop finalizing, and when `plant` names a node it cannot act on.
 pub fn run_planted(scenario: &Scenario, plant: Option<Plant>) -> Outcome {
     if let Some(plant) = plant {
         plant.validate();
     }
     let raw_bytes = scenario.seed.to_be_bytes().to_vec();
     let base = base(scenario, raw_bytes.clone());
-    let cfg = bounded_fuzz_runtime_config(&raw_bytes, CONTAINERS, 0);
+    let cfg = bounded_fuzz_runtime_config(&raw_bytes, CONTAINERS, 0)
+        .with_timeout(Some(counted_deadline(CONTAINERS)));
     let scenario = scenario.clone();
     deterministic::Runner::new(cfg).start(move |mut context| async move {
         let started = context.current();
@@ -1963,6 +1973,9 @@ pub fn run_planted(scenario: &Scenario, plant: Option<Plant>) -> Outcome {
                     .remove_link(sender.clone(), receiver.clone())
                     .await
                     .expect("the network is connected");
+                if plant == Some(Plant::Isolate) && HONEST.contains(&to) {
+                    continue;
+                }
                 oracle
                     .add_link(sender.clone(), receiver.clone(), link(from, to))
                     .await
@@ -2121,9 +2134,15 @@ pub fn run_planted(scenario: &Scenario, plant: Option<Plant>) -> Outcome {
         }
 
         let mut finalizers = Vec::new();
-        for (_, validator, recorder) in recorders.iter_mut() {
+        let mut watches = Vec::new();
+        for (index, validator, recorder) in recorders.iter_mut() {
             let (_, mut monitor) = recorder.subscribe().await;
             let reporter = recorder.recording().inner().clone();
+            watches.push(Watch {
+                node: *index,
+                baseline: reporter.finalizations.lock().len() as u64,
+                target: CONTAINERS,
+            });
             finalizers.push(
                 context
                     .child("finalizer")
@@ -2138,7 +2157,7 @@ pub fn run_planted(scenario: &Scenario, plant: Option<Plant>) -> Outcome {
         }
 
         let mut windows = Vec::new();
-        if plant != Some(Plant::NoWindows) {
+        if !matches!(plant, Some(Plant::NoWindows | Plant::Isolate)) {
             let mut cut_at = started;
             for window in 0..WINDOWS {
                 cut_at += WINDOW_GAP;
@@ -2174,12 +2193,25 @@ pub fn run_planted(scenario: &Scenario, plant: Option<Plant>) -> Outcome {
             }
         }
 
-        let finalized_at = join_all(finalizers)
-            .await
-            .into_iter()
-            .map(|finalized| finalized.expect("the finalizer ran to its end"))
-            .max()
-            .expect("there are honest nodes");
+        let finalized_at = join_counted(
+            &context,
+            &counted_phase(NO_PROGRESS, started, CONTAINERS),
+            finalizers,
+            &watches,
+            &participants,
+            |node| {
+                let (_, _, recorder) = recorders
+                    .iter()
+                    .find(|(index, _, _)| *index == node)
+                    .expect("every watched node is honest");
+                recorder.recording().inner().finalizations.lock().len() as u64
+            },
+            String::new,
+        )
+        .await
+        .into_iter()
+        .max()
+        .expect("there are honest nodes");
         context.sleep(SETTLE).await;
         if let Some(Plant::DirectBlock { from, to }) = plant {
             #[allow(
