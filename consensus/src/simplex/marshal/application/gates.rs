@@ -67,8 +67,8 @@ struct Inner<D: Digest, B> {
 /// durability first), keeping marshal's mailbox free of any propose-time
 /// handshake.
 ///
-/// [`claim`](Self::claim) drops a gate when certification claims its round for another
-/// block, and [`retain_after`](Self::retain_after) drops it once consensus finalizes its
+/// [`claim_with`](Self::claim_with) drops sibling gates when `unique_notarization_per_view` is
+/// true, and [`retain_after`](Self::retain_after) drops a gate once consensus finalizes its
 /// round or a later one.
 #[derive(Clone)]
 pub(crate) struct Gates<D: Digest, B> {
@@ -155,13 +155,16 @@ impl<D: Digest, B: Clone> Gates<D, B> {
     /// that `persist` receives here or that the lock-in broadcast already took. A later stage
     /// of the same block only leaves entries that pruning discards.
     ///
-    /// Consensus certifies at most one block per round, so the gates registered for the
-    /// round's other blocks can never be claimed. Dropping them here closes their senders, so
-    /// the tasks behind them can stop.
-    pub(crate) fn claim(
+    /// When `unique_notarization_per_view` is true (consensus permits at most one notarized
+    /// block per view), gates registered for other blocks of `round` are dropped immediately so
+    /// their tasks can stop. When `unique_notarization_per_view` is false (consensus can
+    /// notarize and certify multiple payloads in one view), sibling gates remain until claimed
+    /// or pruned by [`retain_after`](Self::retain_after).
+    pub(crate) fn claim_with(
         &self,
         round: Round,
         digest: D,
+        unique_notarization_per_view: bool,
         persist: impl FnOnce(B, oneshot::Sender<Handle<()>>),
     ) -> Option<oneshot::Receiver<GateOutcome>> {
         let (gate, staged) = {
@@ -174,16 +177,29 @@ impl<D: Digest, B: Clone> Gates<D, B> {
                 inner.proposals.remove(&(round, digest)),
             );
 
-            // No certification can claim the round's other gates.
-            inner
-                .certifications
-                .retain(|(gate_round, _), _| *gate_round != round);
+            if unique_notarization_per_view {
+                // No certification can claim the round's other gates.
+                inner
+                    .certifications
+                    .retain(|(gate_round, _), _| *gate_round != round);
+            }
             claimed
         };
         if let Some(Staged { block, ack }) = staged {
             persist(block, ack);
         }
         gate
+    }
+
+    /// Claims the gate for `(round, digest)` and drops sibling gates of `round`.
+    #[cfg(test)]
+    pub(crate) fn claim(
+        &self,
+        round: Round,
+        digest: D,
+        persist: impl FnOnce(B, oneshot::Sender<Handle<()>>),
+    ) -> Option<oneshot::Receiver<GateOutcome>> {
+        self.claim_with(round, digest, true, persist)
     }
 
     /// Discards all entries and sent marks whose round is at or before `finalized_round` and

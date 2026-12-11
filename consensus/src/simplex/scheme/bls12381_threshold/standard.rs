@@ -10,8 +10,18 @@
 //! authenticated, evidence can be used locally (as it must be sent by said
 //! participant) but can't be used by an external observer.
 
-use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography::impl_certificate_bls12381_threshold;
+use crate::simplex::{
+    scheme::{Namespace, Scheme as SimplexScheme},
+    types::Subject,
+};
+use commonware_cryptography::{
+    Digest, PublicKey, bls12381::primitives::variant::Variant, impl_certificate_bls12381_threshold,
+};
 use commonware_utils::N3f1;
 
 impl_certificate_bls12381_threshold!(Subject<'a, D>, Namespace, N3f1);
+
+impl<D: Digest, P: PublicKey, V: Variant> SimplexScheme<D> for Scheme<P, V> {
+    #[commonware_macros::stability(ALPHA)]
+    const TRANSFERABLE: bool = true;
+}

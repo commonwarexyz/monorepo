@@ -1,5 +1,8 @@
 use crate::{
-    simplex::elector::{self, Input, Terms},
+    simplex::{
+        elector::{self, Input, Terms},
+        scheme::Scheme as SimplexScheme,
+    },
     types::Round,
 };
 use bytes::Bytes;
@@ -318,4 +321,8 @@ where
     fn is_attributable() -> bool {
         S::is_attributable()
     }
+}
+
+impl<D: Digest, S: SimplexScheme<D>> SimplexScheme<D> for Scheme<S> {
+    const TRANSFERABLE: bool = S::TRANSFERABLE;
 }

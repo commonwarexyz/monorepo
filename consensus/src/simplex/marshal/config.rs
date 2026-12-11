@@ -23,6 +23,15 @@ pub enum Start<S: Scheme, C: Digest, B> {
     /// Start from the height-zero genesis block.
     Genesis(B),
     /// Start from a finalized commitment.
+    ///
+    /// With a transferable scheme, marshal verifies the finalization certificate before installing
+    /// the floor. With a non-transferable scheme, the floor is trusted and installed without
+    /// verification or a provider lookup, and marshal logs a warning. Callers must obtain the floor
+    /// from a trusted source such as operator configuration, because an untrusted floor can
+    /// redirect sync onto an arbitrary chain. If marshal lacks the floor's block, it waits until
+    /// the block becomes available or the pending floor is superseded. The floor's round must be
+    /// the block's true round, because a round that is too high permanently denies fetches below
+    /// it.
     Floor(Finalization<S, C>),
 }
 

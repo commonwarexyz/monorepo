@@ -36,8 +36,10 @@
 //!
 //! A certificate can form for a block this participant was never asked to verify. Certification
 //! then recovers the block and verifies it under its embedded context, so the application can be
-//! asked to verify more than one block of a round. Certifying a block stops the verification of
-//! any conflicting block of its round, since at most one block of a round is notarized.
+//! asked to verify more than one block of a round. With a transferable scheme, certifying a block
+//! stops the verification of any conflicting block of its round because at most one block of a
+//! round is notarized. With a non-transferable scheme, sibling gates of the round stay until
+//! claimed or pruned because consensus can certify more than one payload in a round.
 //!
 //! # Usage
 //!
@@ -111,7 +113,7 @@ use crate::{
             },
             core,
         },
-        scheme::Scheme,
+        scheme::{Scheme, is_transferable},
         types::{Activity, Context},
     },
     types::{Epoch, Epocher, Round, View, coding::Commitment},
@@ -520,12 +522,12 @@ where
     ) -> oneshot::Receiver<bool> {
         // No in-progress task means we never verified this proposal locally.
         // We can use the block's embedded context to move to the next view. If a Byzantine
-        // proposer embedded a malicious context, the f+1 honest validators from the notarizing quorum
+        // proposer embedded a malicious context, honest validators that notarized it
         // will verify against the proper context and reject the mismatch, preventing a 2f+1
         // finalization quorum.
         //
         // We must fetch here rather than only wait for local reconstruction. A Byzantine
-        // leader can send enough shards to just f+1 honest validators, collect enough honest
+        // leader can send enough shards to a subset of honest validators, collect enough honest
         // notarize votes to form a notarization, and leave the remaining honest validators
         // unable to reconstruct the block. Those validators need the notarized round to
         // recover and certify; otherwise they can remain stuck if the Byzantine validators
@@ -1123,9 +1125,12 @@ where
         self.shards.gather(payload, round);
 
         // Check for an in-progress certification gate task.
-        let task = self.gates.claim(round, payload, |block, ack| {
-            self.marshal.verified_deferred(round, block, ack)
-        });
+        let task = self.gates.claim_with(
+            round,
+            payload,
+            is_transferable::<Commitment<B, C, H>, Z::Scheme>(),
+            |block, ack| self.marshal.verified_deferred(round, block, ack),
+        );
         if let Some(task) = task {
             return self.certify_from_existing_task(round, payload, task);
         }
