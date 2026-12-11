@@ -72,7 +72,7 @@ impl<P: PublicKey> crate::UnlimitedSender for UnlimitedSender<P> {
 /// burst for every configured peer, but does not reserve that capacity exclusively. Sends follow
 /// the rules of [`LimitedSender`].
 pub struct Sender<P: PublicKey, C: Clock> {
-    limited_sender: LimitedSender<C, UnlimitedSender<P>, Messenger<P>>,
+    limited_sender: LimitedSender<C, UnlimitedSender<P>>,
 }
 
 impl<P: PublicKey, C: Clock> Clone for Sender<P, C> {

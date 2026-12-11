@@ -921,7 +921,7 @@ mod tests {
     // Rate-limits per peer with the production limiter, which charges a peer only when its
     // submission is accepted
     struct LimitedMockSender<E: Clock, S: UnlimitedSender<PublicKey = PublicKey>>(
-        limited::LimitedSender<E, S, NoPeers>,
+        limited::LimitedSender<E, S>,
     );
 
     impl<E: Clock, S: UnlimitedSender<PublicKey = PublicKey>> Clone for LimitedMockSender<E, S> {

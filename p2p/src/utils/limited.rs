@@ -42,15 +42,13 @@ pub trait Connected: Clone + Send + Sync + 'static {
 /// must not call into a clone of this sender, because a send holds the lock while it submits. This
 /// includes the destructor of a payload from an earlier submission. The wrapped sender's send
 /// method must return without blocking.
-pub struct LimitedSender<E, S, P>
+pub struct LimitedSender<E, S>
 where
     E: Clock,
     S: UnlimitedSender,
-    P: Connected<PublicKey = S::PublicKey>,
 {
     sender: S,
     state: Arc<Mutex<State<S::PublicKey, E>>>,
-    peers: P,
 }
 
 // Smallest number of tracked peers at which an accepted send prunes the rate limiter
@@ -125,26 +123,23 @@ impl<P: PublicKey, E: Clock> State<P, E> {
     }
 }
 
-impl<E, S, P> Clone for LimitedSender<E, S, P>
+impl<E, S> Clone for LimitedSender<E, S>
 where
     E: Clock,
     S: UnlimitedSender,
-    P: Connected<PublicKey = S::PublicKey>,
 {
     fn clone(&self) -> Self {
         Self {
             sender: self.sender.clone(),
             state: self.state.clone(),
-            peers: self.peers.clone(),
         }
     }
 }
 
-impl<E, S, P> fmt::Debug for LimitedSender<E, S, P>
+impl<E, S> fmt::Debug for LimitedSender<E, S>
 where
     E: Clock,
     S: UnlimitedSender,
-    P: Connected<PublicKey = S::PublicKey>,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let known_peers = self.state.lock().known_peers.len();
@@ -154,25 +149,25 @@ where
     }
 }
 
-impl<E, S, P> LimitedSender<E, S, P>
+impl<E, S> LimitedSender<E, S>
 where
     E: Clock,
     S: UnlimitedSender,
-    P: Connected<PublicKey = S::PublicKey>,
 {
     /// Create a new [`LimitedSender`] with the given sender, [`Quota`], and peer source.
-    pub fn new(sender: S, quota: Quota, clock: E, peers: P) -> Self {
+    pub fn new(
+        sender: S,
+        quota: Quota,
+        clock: E,
+        peers: impl Connected<PublicKey = S::PublicKey>,
+    ) -> Self {
         let state = Arc::new(Mutex::new(State {
             rate_limit: KeyedRateLimiter::new(quota, clock),
             peer_subscription: peers.subscribe(),
             known_peers: peers.peers(),
             prune_at: MIN_PRUNE_AT,
         }));
-        Self {
-            sender,
-            state,
-            peers,
-        }
+        Self { sender, state }
     }
 
     /// Sends a message to the unique `recipients` that are not rate-limited, and charges each of
