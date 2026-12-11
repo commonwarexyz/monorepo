@@ -233,6 +233,7 @@ bls_payments_test!(
 fn receipts_count_n_minus_f_signers<S: Suite>() {
     let committee = Committee::<S>::builder(SEED, PARTICIPANTS)
         .namespace(NAMESPACE)
+        .limits(PathLimits::new(0, 0))
         .payments(true)
         .build();
     let codec = committee.codec();
@@ -343,4 +344,53 @@ fn threshold_suites_form_no_receipts<S: Suite>() {
 fn threshold_suites_form_no_receipts_for_both_variants() {
     threshold_suites_form_no_receipts::<Bls<MinPk>>();
     threshold_suites_form_no_receipts::<Bls<MinSig>>();
+}
+
+#[test]
+fn receipts_require_payment_lanes_in_the_verifying_epoch() {
+    let committee = |payments| {
+        let mut limits = vec![PathLimits::new(2, 1); PARTICIPANTS as usize];
+        limits[1] = PathLimits::new(0, 0);
+        Committee::<Ed25519>::builder(SEED, PARTICIPANTS)
+            .namespace(NAMESPACE)
+            .chain_limits(limits)
+            .payments(payments)
+            .build()
+    };
+    let mixed = committee(true);
+    let disabled = committee(false);
+    let mut rng = test_rng();
+    for chain in [ChainId::new(0), ChainId::new(1)] {
+        let header = mixed.transaction_header(chain, digest(b"receipt", 0));
+        let votes = mixed
+            .signers
+            .iter()
+            .take(mixed.verifier.receipt_quorum())
+            .map(|signer| signer.sign_da_vote(header.clone()).unwrap())
+            .collect::<Vec<_>>();
+        // Count the same authentic signatures under each lane policy.
+        let paying = Committee::<Ed25519>::builder(SEED, PARTICIPANTS)
+            .namespace(NAMESPACE)
+            .limits(PathLimits::new(0, 0))
+            .payments(true)
+            .build();
+        let receipt = paying
+            .verifier
+            .assemble_receipt(&mut rng, &votes, &Sequential)
+            .unwrap();
+        for verifier in [&mixed.verifier, &disabled.verifier] {
+            let expected = verifier.parameters().payment_chain(chain);
+            assert!(verifier.verify_da_certificate(&mut rng, &receipt, &Sequential));
+            assert_eq!(
+                verifier.verify_receipt(&mut rng, &receipt, &Sequential),
+                expected
+            );
+            assert_eq!(
+                verifier
+                    .assemble_receipt(&mut rng, &votes, &Sequential)
+                    .is_ok(),
+                expected
+            );
+        }
+    }
 }
