@@ -115,8 +115,9 @@ produces, and on whether a block verifies.
 
 - **R1 — Focused fuzz targets.** The feature MUST expose independently runnable libFuzzer targets
   for Twins safety over the standard marshal, Twins safety over the coding marshal, restart
-  recovery, database-adapter coverage under restart recovery, rollback over every database
-  adapter, late-joiner state sync, database-set state sync, and the Stateful probe protocol.
+  recovery, database-adapter coverage under restart recovery, the same under clogs and slow
+  links, rollback over every database adapter, late-joiner state sync, database-set state sync,
+  and the Stateful probe protocol.
   Targets MAY share library machinery, but each distinct search space MUST retain its own corpus so
   progress in one does not displace inputs for another.
 - **R2 — Thin targets.** Every fuzz-target file MUST only instantiate libFuzzer and invoke a
@@ -185,7 +186,10 @@ produces, and on whether a block verifies.
 - **R16 — Self-contained.** The feature MUST NOT depend on `commonware-consensus-fuzz-*`. The twins
   driver and channel-splitting logic are re-derived in `glue/fuzz` from the published crates. The
   corresponding code in `consensus/fuzz` is a reference to model on, not a dependency, and this
-  duplication is deliberate.
+  duplication is deliberate. There is one exception (R28): the clogged database-adapter target
+  uses the consensus fuzzers' clogs and slow links from `commonware-consensus-fuzz-core` as they
+  are, through an optional dependency that only its feature enables. Every other target builds
+  without it.
 - **R17 — Non-blocking peer policy.** Simulated networks carrying adversarial traffic MUST set
   `disconnect_on_block` to `false` so blocking one peer does not prevent the harness from continuing
   to explore later faulty messages.
@@ -280,6 +284,25 @@ produces, and on whether a block verifies.
   Every run MUST report whether its rollback staged and whether it was superseded. A run whose
   rollback did not stage is vacuous. A vacuous run, and a run that staged but was not superseded
   before the timeout, are reported and are not failures.
+- **R28 — Clogs and slow links.** The clogged database-adapter target MUST run the
+  database-adapter target's run (§7.2) with two time-based environment faults at the channel
+  layer, drawn from its input (§7.7):
+  - clogs, which hold what one node sends or receives for a while and then deliver it in arrival
+    order;
+  - slow links, which give every directed pair a speed class for the whole run, with short spells
+    of extra latency on some pairs. Spells swap a pair's link out and back in, and a message sent
+    during a swap is dropped. So a spell is a delay plus a short loss at its start and at its end.
+
+  These are the only faults that change delivery by time rather than by the view a message names.
+  No other target arms them: the Twins targets and the rollback target keep their view-derived
+  routing (§11). R8, R12 and R16's exception apply:
+  - no progress is asserted;
+  - all four identities are correct, and at most one is down at a time;
+  - the faults are the consensus fuzzers' own (R16).
+
+  Every run MUST report how many messages a clog held and how many links the slow plan changed. A
+  run whose plans held or slowed nothing is not a failure and is not unmeasured: a clog can start
+  after a fast run has ended.
 
 ## 4. Properties
 
@@ -340,6 +363,8 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   configuration, and the phase loop that crashes and recovers the runtime.
 - `rollback.rs` — the rollback driver of §7.6: the plan and its decoding, the leader lookup, the
   view-scoped partition, the leader's crash, and the report of whether the rollback staged.
+- `net_faults.rs` — the clogged database-adapter target of §7.7: its input, the two plans drawn
+  from it, the hooks through which the network and the channels take them, and its report.
 - `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart,
   database-adapter, and rollback targets.
 - `invariants.rs` — the checks in §8.
@@ -350,6 +375,7 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_twins_coding.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts_db.rs`
+- `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts_db_clog.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_rollback_db.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_state_sync.rs`
 - `glue/fuzz/fuzz_targets/stateful_db_sync.rs`
@@ -374,6 +400,8 @@ The existing infrastructure must be reused as much as possible.
 - The deterministic runtime and its storage, from `commonware_runtime::deterministic`.
 - The database-set traits and QMDB adapters in `glue::stateful::db`, and the QMDB implementations
   they wrap in `commonware_storage::qmdb`.
+- The consensus fuzzers' clogs (`clog`) and slow links (`slow`), from
+  `commonware-consensus-fuzz-core`, for the clogged database-adapter target only (R16, R28).
 - The parts of `commonware_glue::simulate`, behind the `test-utils` feature, that fit. Note the
   limit: that harness keys engines one-per-identity and does not split channels, so it cannot host
   Twins and is not the driver.
@@ -422,7 +450,10 @@ target contains none either: its partition and its leader's crash are environmen
 Crash and restart of correct identities is an environment fault, not adversarial behaviour; it is
 specified in §7. So is the rollback partition (§7.6): it drops some messages that `L` sends
 and, when the plan confines `P`, some votes that `P` sends. It never alters a message, and never
-sends one to an identity the engine did not address.
+sends one to an identity the engine did not address. So are the clogs and slow links of the
+clogged database-adapter target (§7.7). They delay messages, and a spell's swap drops the
+messages sent during it. They never alter a message, and never send one to an identity the
+engine did not address.
 
 ## 7. Run structures
 
@@ -579,6 +610,37 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 
    It was **superseded** if it staged and `O1` or `O2` applied a height in a view after the
    target term. The report also counts the messages the filter withheld.
+
+### 7.7 Clogged database-adapter target
+
+1. **Setup.** As in §7.2. The input decodes from all of its bytes exactly as the database-adapter
+   target's does, and two plans are drawn beside it from its tail, from disjoint bytes:
+   - the slow plan, from the last 16 bytes;
+   - the clog plan, from the 16 bytes before them.
+
+   An input no longer than the database-adapter input's minimum size has neither plan, and one at
+   most 16 bytes longer has no clog plan. So the empty input runs the database-adapter target's
+   baseline, without faults.
+2. **Faults.**
+   - The clog plan is empty for half of the inputs and otherwise holds one to three clogs. Each
+     holds what one node sends, receives, or both, from a start to an end within 10 s of the
+     network's start: the consensus fuzzers draw it for a 30 s fault phase, and the start and the
+     length of every clog are divided by 3 (a length is at least 1 ms), because a restart run ends
+     within about 10 s. The clogs keep their strict order of start and of end (two that end
+     together may end up to 1 ns apart). A held message waits at its receiver and is delivered,
+     in arrival order, when no clog holds it any longer.
+   - The slow plan gives each directed pair one of four classes of added latency and jitter (the
+     marshal classes, up to 300 ms / 59 ms more than the 10 ms / 1 ms link), for the whole run.
+     It also gives some pairs spells of up to 5 s more latency, each lasting 5 to 100 ms and
+     starting within 30 s.
+
+   There is no GST: nothing heals, and nothing is required to progress. A restart re-registers
+   the node's channels behind the same clogs. No other link change happens in the run, so a
+   spell never meets another one.
+3. **Measurement.** As in §7.2: I1-I4, I9 and I13 are checked, and I14 for every adapter but the
+   compact ones. A stalled run is not a liveness failure.
+4. **Report.** The run's report, plus the messages the clogs held and the links the slow plan
+   changed (class links and spell links).
 
 ## 8. Invariants (must hold at the measurement point)
 
@@ -812,12 +874,22 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    a static history, a moving tip, and peers that answer almost only from the divergent set, and
    keep the fuzzer-found input whose final served height went unannounced as a fixed regression
    case for the terminal-tip rule of §7.5. The rollback scenarios pin the empty input and three
-   fixed inputs. Each of them stages its rollback and sees it superseded.
+   fixed inputs. Each of them stages its rollback and sees it superseded. The clogged
+   database-adapter scenarios pin the empty input, which runs without faults, and seven faulted
+   inputs:
+   - six explicit plans, one for each adapter, whose clogs and spells all fall early in the run;
+   - one decoded input whose scaled clog plan holds messages.
+
+   Each explicit plan runs with pruning, holds messages, slows links by class, installs spells,
+   and restarts nodes. Each reads state back (I14), except over the compact adapters, which have
+   none to read. The plan over `any` also moves its oldest retained height. A run without plans
+   measures exactly what the database-adapter target measures on the same input.
 
 6. **The fuzz targets build.**
    `cargo +nightly fuzz build --fuzz-dir glue/fuzz <target>` completes with no warnings and no
    errors for `stateful_cert_mock_twins`, `stateful_cert_mock_twins_coding`,
-   `stateful_cert_mock_state_sync`, and `stateful_db_sync` (acceptance criterion 1). The coding
+   `stateful_cert_mock_state_sync`, `stateful_cert_mock_restarts_db_clog`, and `stateful_db_sync`
+   (acceptance criterion 1). The coding
    target is built with only its own feature enabled, so the standard targets are confirmed not
    to pull in the erasure coding stack.
 
@@ -892,6 +964,12 @@ reference implementation and may change without amending this document.
   split MUST derive the view from the message itself rather than from ambient state, so that
   routing a message never depends on when it is routed. Channels whose traffic carries no
   determinable view MUST follow the single stated rule required by A1.
+- **Clogs and slow links.** They change delivery by time, never by view, and only in the clogged
+  database-adapter target. Their hooks sit in the network and channel construction every target
+  shares, and do nothing unless that target armed a plan on the run's thread. In a build without
+  its feature, they are not compiled at all. A clog holds messages at the receivers and leaves
+  the links as they are. A slow link replaces the link the harness installs. Neither changes a
+  message or its recipients.
 - **Rollback partition.** The rollback partition is not a split. It filters what `L` sends on
   every view-addressable channel and, when the plan confines `P`, `P`'s notarize and finalize
   votes. It narrows the recipients of such a message whose view lies in the target term, and
