@@ -697,6 +697,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .map(history_accepted),
         );
         self.report_placement(Vec::new(), &mut activities);
+        let _ = self.placement.take_halts();
         Ok(activities)
     }
 
