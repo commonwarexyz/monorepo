@@ -14,6 +14,7 @@ use super::{
             waiter::{Observer, WaiterId},
         },
         operation::{Operation, start_sync},
+        placement::{CpuSet, tests as placement_tests},
         sched::{
             idle::tests::{WakePoint, on_wake_point},
             pool::tests::on_next_overflow,
@@ -31,10 +32,11 @@ use super::{
 };
 use crate::{
     Blob as _, IoBufMut, IoBufsMut, Listener as _, Metrics as _, Network as _, ReadOptions,
-    Resolver as _, Runner as _, Sink as _, Storage as _, Stream as _, WriteOptions,
+    Resolver as _, Runner as _, Sink as _, Storage as _, Strategizer as _, Stream as _,
+    WriteOptions,
     utils::{extract_panic_message, reschedule},
 };
-use commonware_utils::{channel::oneshot, sync::OwnedAsyncMutexGuard};
+use commonware_utils::{NZUsize, channel::oneshot, sync::OwnedAsyncMutexGuard};
 use futures::{
     FutureExt,
     executor::block_on,
@@ -6509,4 +6511,238 @@ fn test_due_sleep_fires_beside_a_full_run_queue() {
             spinner.await.unwrap();
         }
     });
+}
+
+/// Injects a topology of two-CPU domains over this thread's allowed CPUs and
+/// returns the guard with the starting mask. Returns `None`, after reporting
+/// the skip, when the mask is unreadable or allows fewer than four CPUs, since
+/// homing then needs two usable domains of two cores the host cannot provide.
+fn inject_pairs(test: &str) -> Option<(impl Drop, CpuSet)> {
+    let Some(start) = CpuSet::current() else {
+        placement_tests::skip(test, "the affinity mask is unreadable");
+        return None;
+    };
+    let cpus = placement_tests::cpus(&start);
+    if cpus.len() < 4 {
+        placement_tests::skip(test, "fewer than four CPUs are allowed");
+        return None;
+    }
+    let mut domains: Vec<Vec<usize>> = cpus.chunks(2).map(<[usize]>::to_vec).collect();
+    if let Some(odd) = domains.pop_if(|last| last.len() == 1) {
+        domains.last_mut().unwrap().extend(odd);
+    }
+    let injected = placement_tests::inject(placement_tests::topology(&domains, &[]));
+    Some((injected, start))
+}
+
+/// A test configuration that homes pool workers to cache domains.
+fn homing(workers: usize) -> Config {
+    config()
+        .with_worker_threads(workers)
+        .with_affinity(Affinity::CacheDomain)
+}
+
+#[test]
+fn test_placement_without_topology_writes_no_mask() {
+    let start = CpuSet::current();
+    Runner::new(homing(4)).start(|context| async move {
+        assert!(context.shared.placement.is_none());
+        assert_eq!(CpuSet::current(), start);
+    });
+    assert_eq!(CpuSet::current(), start);
+}
+
+#[test]
+fn test_placement_default_writes_no_mask() {
+    let Some((_injected, start)) = inject_pairs("test_placement_default_writes_no_mask") else {
+        return;
+    };
+    assert_eq!(Config::default().affinity(), Affinity::Inherit);
+    for cfg in [
+        config().with_worker_threads(4),
+        config()
+            .with_worker_threads(4)
+            .with_affinity(Affinity::Inherit),
+    ] {
+        Runner::new(cfg).start(|context| async move {
+            assert!(context.shared.placement.is_none());
+            assert_eq!(CpuSet::current(), Some(start));
+            let pool = context
+                .child("pool")
+                .spawn(|_| async { CpuSet::current() })
+                .await
+                .unwrap();
+            assert_eq!(pool, Some(start));
+        });
+        assert_eq!(CpuSet::current(), Some(start));
+    }
+}
+
+#[test]
+fn test_placement_homes_workers_and_restores_worker_zero() {
+    let Some((_injected, start)) =
+        inject_pairs("test_placement_homes_workers_and_restores_worker_zero")
+    else {
+        return;
+    };
+    Runner::new(homing(4)).start(|context| async move {
+        let placement = context.shared.placement.as_ref().unwrap();
+        assert_eq!(placement.inherited(), start);
+
+        // Two workers share each of two domains, and worker zero is homed.
+        assert_eq!(placement.home(0), placement.home(1));
+        assert_eq!(placement.home(2), placement.home(3));
+        assert_ne!(placement.home(1), placement.home(2));
+        assert_eq!(CpuSet::current(), Some(placement.home(0)));
+
+        // Every worker entered its home before the root was built.
+        let mut entered = placement.entered.lock().clone();
+        entered.sort_by_key(|(index, _)| *index);
+        let expected: Vec<_> = (0..4)
+            .map(|index| (index, Some(placement.home(index))))
+            .collect();
+        assert_eq!(entered, expected);
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+}
+
+#[test]
+fn test_placement_restores_worker_zero_on_unwind() {
+    let Some((_injected, start)) = inject_pairs("test_placement_restores_worker_zero_on_unwind")
+    else {
+        return;
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        Runner::new(homing(2)).start(|context| async move {
+            let placement = context.shared.placement.as_ref().unwrap();
+            assert_eq!(CpuSet::current(), Some(placement.home(0)));
+            assert_ne!(CpuSet::current(), Some(start));
+            panic!("the root fails");
+        })
+    }));
+    assert!(result.is_err());
+    assert_eq!(CpuSet::current(), Some(start));
+}
+
+/// The masks a strategy build sees through `context`: the calling thread's
+/// mask just before and just after the build, read on the same thread with
+/// no await between, and the mask each of the strategy's two threads started
+/// with.
+struct StrategyMasks {
+    before: Option<CpuSet>,
+    after: Option<CpuSet>,
+    threads: Vec<Option<CpuSet>>,
+}
+
+/// Builds a strategy of two threads through `context` and returns its masks.
+async fn strategy_masks(context: &Context) -> StrategyMasks {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let builder = ThreadPoolBuilder::new(NZUsize!(2)).start_handler({
+        let seen = seen.clone();
+        move |_| seen.lock().push(CpuSet::current())
+    });
+    let before = CpuSet::current();
+    let strategy = context.strategy_with(builder);
+    let after = CpuSet::current();
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while seen.lock().len() < 2 {
+        assert!(Instant::now() < deadline, "the strategy threads must start");
+        context.sleep(Duration::from_millis(1)).await;
+    }
+    drop(strategy);
+    let threads = seen.lock().clone();
+    StrategyMasks {
+        before,
+        after,
+        threads,
+    }
+}
+
+#[test]
+fn test_placement_gives_strategies_and_dedicated_threads_the_starting_mask() {
+    let Some((_injected, start)) =
+        inject_pairs("test_placement_gives_strategies_and_dedicated_threads_the_starting_mask")
+    else {
+        return;
+    };
+    Runner::new(homing(4)).start(|context| async move {
+        let home = context.shared.placement.as_ref().unwrap().home(0);
+
+        // A strategy built on worker zero sees every allowed CPU, and the
+        // worker keeps its home.
+        let masks = strategy_masks(&context).await;
+        assert_eq!(masks.threads, [Some(start), Some(start)]);
+        assert_eq!(masks.before, Some(home));
+        assert_eq!(masks.after, Some(home));
+        drop(context.strategy(NZUsize!(2)));
+        assert_eq!(CpuSet::current(), Some(home));
+
+        // So does one built by a task on any pool worker.
+        let masks = context
+            .child("pool")
+            .spawn(|context| async move { strategy_masks(&context).await })
+            .await
+            .unwrap();
+        assert_eq!(masks.threads, [Some(start), Some(start)]);
+        assert_ne!(masks.before, Some(start));
+        assert_eq!(masks.after, masks.before);
+
+        // Dedicated and blocking threads start with the starting mask.
+        let dedicated = context
+            .child("dedicated")
+            .dedicated()
+            .spawn(|_| async { CpuSet::current() })
+            .await
+            .unwrap();
+        assert_eq!(dedicated, Some(start));
+        let blocking = context
+            .child("blocking")
+            .shared(true)
+            .spawn(|_| async { CpuSet::current() })
+            .await
+            .unwrap();
+        assert_eq!(blocking, Some(start));
+
+        // A native thread a task spawns itself inherits its worker's home.
+        let native = thread::spawn(CpuSet::current).join().unwrap();
+        assert_eq!(native, Some(home));
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+}
+
+#[test]
+fn test_placement_widens_from_any_thread() {
+    let Some((_injected, start)) = inject_pairs("test_placement_widens_from_any_thread") else {
+        return;
+    };
+    let narrow = placement_tests::cpus(&start)
+        .first()
+        .map(|&cpu| placement_tests::set([cpu]));
+    Runner::new(homing(4)).start(|context| async move {
+        // A dedicated task whose thread was narrowed builds a strategy and
+        // spawns a dedicated task that both get the starting mask, and keeps
+        // its own mask.
+        let (masks, child, after) = context
+            .child("dedicated")
+            .dedicated()
+            .spawn(move |context| async move {
+                assert!(narrow.unwrap().apply());
+                let masks = strategy_masks(&context).await;
+                let child = context
+                    .child("child")
+                    .dedicated()
+                    .spawn(|_| async { CpuSet::current() })
+                    .await
+                    .unwrap();
+                (masks, child, CpuSet::current())
+            })
+            .await
+            .unwrap();
+        assert_eq!(masks.threads, [Some(start), Some(start)]);
+        assert_eq!(masks.before, narrow);
+        assert_eq!(masks.after, narrow);
+        assert_eq!(child, Some(start));
+        assert_eq!(after, narrow);
+    });
+    assert_eq!(CpuSet::current(), Some(start));
 }

@@ -227,6 +227,7 @@ use super::{
         park::Parker,
     },
     panics::{Panic, Panics},
+    placement::{Affinity, Placement},
     sched::{
         idle::{MAX_WORKERS, Searcher},
         local::{Local, Role, RootWaker, Scope, Service, Snapshot},
@@ -332,6 +333,8 @@ type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// first on the thread calling [`crate::Runner::start`]. Tasks marked dedicated
 /// or blocking each receive a fresh thread and io_uring ring. Shutdown
 /// completes retained writes, syncs, and resizes without a configured time limit.
+/// The runner writes no CPU affinity mask unless [`Self::with_affinity`]
+/// opts in to homing pool workers to last-level cache domains.
 #[derive(Clone)]
 pub struct Config {
     /// Pool workers, including the calling thread.
@@ -364,6 +367,9 @@ pub struct Config {
     read_write_timeout: Duration,
     /// Network receive buffering capacity, defaulting to 64 KiB.
     read_buffer_size: usize,
+    /// How the runner sets the CPU affinity of its threads, defaulting to
+    /// writing no mask.
+    affinity: Affinity,
 }
 
 impl Config {
@@ -386,6 +392,7 @@ impl Config {
             connect_timeout: Duration::from_secs(10),
             read_write_timeout: Duration::from_secs(60),
             read_buffer_size: 64 * 1024,
+            affinity: Affinity::Inherit,
         }
     }
 
@@ -447,6 +454,24 @@ impl Config {
     /// Set idle spinning policy. Use [`SpinnerConfig::disabled`] to disable it.
     pub const fn with_idle_spinner(mut self, config: SpinnerConfig) -> Self {
         self.idle_spinner = config;
+        self
+    }
+
+    /// Choose how the runner sets the CPU affinity of its threads. Defaults to
+    /// [`Affinity::Inherit`], which writes no mask.
+    ///
+    /// With [`Affinity::CacheDomain`], each pool worker is homed to the
+    /// allowed CPUs of one last-level cache domain, and the calling thread
+    /// gets its mask back when the runner returns. Strategy pools and the
+    /// threads of dedicated and blocking tasks get the calling thread's
+    /// starting mask. Threads and pools a pool task creates itself inherit
+    /// its worker's home, and [`std::thread::available_parallelism`] in a
+    /// pool task reports only the home's CPUs. Runners are not coordinated,
+    /// so opt in only when one runner owns the machine or its cpuset. See
+    /// [CPU Affinity](crate::iouring#cpu-affinity) for the details, including
+    /// how written masks interact with cpuset changes.
+    pub const fn with_affinity(mut self, affinity: Affinity) -> Self {
+        self.affinity = affinity;
         self
     }
 
@@ -559,6 +584,11 @@ impl Config {
     /// Return how many storage operations each worker keeps in flight.
     pub const fn storage_queue_depth(&self) -> u32 {
         self.storage_queue_depth
+    }
+
+    /// Return how the runner sets the CPU affinity of its threads.
+    pub const fn affinity(&self) -> Affinity {
+        self.affinity
     }
 
     /// Return per-worker idle spinning configuration.
@@ -783,6 +813,9 @@ pub struct Shared {
     storage: MeteredStorage<Storage>,
     /// Metered native socket adapter.
     network: MeteredNetwork<Network>,
+    /// Homes of the pool workers in cache domains, or `None` when they are
+    /// left unhomed.
+    placement: Option<Placement>,
 }
 
 /// Task and runtime ownership transferred to a dedicated worker's thread.
@@ -809,7 +842,14 @@ impl Shared {
         #[cfg(test)]
         let payload = tests::before_launch(payload);
 
+        // With homing, the thread takes the runner's starting mask rather than
+        // the mask of the thread that spawns it. If the kernel refuses, it
+        // keeps the spawner's mask.
+        let mask = self.placement.as_ref().map(Placement::inherited);
         utils::thread::spawn(self.cfg.thread_stack_size, move || {
+            if let Some(mask) = mask {
+                mask.apply();
+            }
             Worker::run_task(payload)
         });
     }
@@ -843,6 +883,18 @@ impl Context {
     /// Access shared task metric families for the common spawn helper.
     fn metrics(&self) -> &TaskMetrics {
         &self.shared.metrics
+    }
+
+    /// Builds a strategy from `builder`. With homing, the pool is built under
+    /// the runner's starting mask, whichever thread builds it, so its threads
+    /// and groups see every CPU the runner was given. The calling thread gets
+    /// its own mask back afterward.
+    fn strategy_with(&self, builder: ThreadPoolBuilder) -> Rayon {
+        let build = || Rayon::new(builder).expect("the io_uring Rayon thread pool must build");
+        match &self.shared.placement {
+            Some(placement) => placement.widened(build),
+            None => build(),
+        }
     }
 }
 
@@ -941,10 +993,9 @@ impl crate::Spawner for Context {
 
 impl crate::Strategizer for Context {
     fn strategy(&self, parallelism: NonZeroUsize) -> Rayon {
-        Rayon::new(
+        self.strategy_with(
             ThreadPoolBuilder::new(parallelism).stack_size(self.shared.cfg.thread_stack_size),
         )
-        .expect("the io_uring Rayon thread pool must build")
     }
 }
 
@@ -2079,6 +2130,12 @@ fn run_pool_worker(
     // still wake worker zero's root.
     let pool = shared.pool.clone();
 
+    // Home the worker before it creates its ring and calibrates its spinner.
+    // A refused home leaves it on the runner's starting mask.
+    if let Some(placement) = &shared.placement {
+        placement.enter(index as usize);
+    }
+
     // Readiness is sent only once the worker exists with its io_uring ring and
     // TLS. The sender is kept until then so a startup failure can be returned.
     let mut ready = Some(ready);
@@ -2233,7 +2290,9 @@ impl crate::Runner for Runner {
         // Pool::new creates every pool worker's parker, its mailbox, and the
         // unparker the idle state wakes it through before any worker starts, so
         // a push can wake any of them from the first spawn on. Each worker
-        // starts with the parker the pool created for it.
+        // starts with the parker the pool created for it. The pool workers'
+        // homes are planned from this thread's mask and CPU before any starts.
+        let placement = Placement::detect(self.cfg.worker_threads, self.cfg.affinity);
         let (pool, parkers) = Pool::new(self.cfg.worker_threads);
         let workers = pool.workers();
         let mut parkers = parkers.into_iter();
@@ -2251,7 +2310,17 @@ impl crate::Runner for Runner {
             tasks: Tasks::new(workers),
             storage,
             network,
+            placement,
         });
+
+        // Worker zero runs on this thread, homed in the caller's domain when
+        // that domain is usable. The starting mask returns when the runner
+        // returns or unwinds, once the pool is joined and dedicated workers
+        // have finished.
+        let _home = shared
+            .placement
+            .as_ref()
+            .and_then(|placement| placement.enter_runner());
 
         let label = Label::root();
         shared.metrics.tasks_spawned.get_or_create(&label).inc();

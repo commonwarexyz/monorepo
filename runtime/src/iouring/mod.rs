@@ -76,6 +76,66 @@
 //! wait in the kernel. A completion the kernel drops fails its worker, and the
 //! process aborts, since cleanup cannot retire the requests still in flight.
 //!
+//! # CPU Affinity
+//!
+//! By default ([`Affinity::Inherit`]), the runner writes no CPU affinity mask:
+//! every runtime thread keeps the mask of the thread that creates it, starting
+//! with the thread calling [`crate::Runner::start`].
+//!
+//! With [`Affinity::CacheDomain`], set through [`Config::with_affinity`], the
+//! runner homes each pool worker to one last-level cache domain. At start, it
+//! reads the mask of the calling thread and each CPU's last-level cache (its
+//! highest-level Data or Unified cache) from sysfs. A domain is usable when
+//! that mask allows at least two of its physical cores, counting SMT siblings
+//! once. The domain the calling thread runs on comes first, then the domains
+//! with the most allowed cores. Workers fill them in index order, each domain
+//! taking up to one worker per allowed core, so a pool that fits one domain
+//! stays in it and no domain holds more workers than cores while another has
+//! room. If the last domain used would hold a single worker, it takes a second
+//! one from the domain before it when that domain keeps at least two. Workers
+//! beyond all allowed cores go to the usable domains in turn. A worker's mask
+//! is every allowed CPU of its domain, never a single CPU, and each worker
+//! applies it before it creates its ring. A worker whose mask the kernel
+//! refuses takes the calling thread's starting mask instead.
+//!
+//! Even with [`Affinity::CacheDomain`], the runner writes no mask when the pool
+//! has one worker, when fewer than two domains are usable, when an allowed CPU
+//! belongs to no domain (for example, because the cache lists of the CPUs of
+//! a domain disagree), or when the topology or the calling thread's mask
+//! cannot be read.
+//!
+//! Worker zero runs on the calling thread, so that thread is homed while the
+//! runner runs, and the runner restores its starting mask when
+//! [`crate::Runner::start`] returns or unwinds. The pool that
+//! [`crate::Strategizer::strategy`] builds and the thread of each dedicated or
+//! blocking task start with that starting mask, whichever thread creates them.
+//! Everything else created inside a task inherits the mask of the thread that
+//! creates it, which on a pool worker is its home domain. This includes
+//! threads from [`std::thread::spawn`], lazily initialized global pools such as
+//! Rayon's, and other async runtimes, and
+//! [`std::thread::available_parallelism`] in a pool task reports only the
+//! home's CPUs. Create such pools before [`crate::Runner::start`] or from a
+//! dedicated task, or use [`crate::Strategizer::strategy`].
+//!
+//! Opt in when one runner owns the machine or its cpuset and the latency of
+//! wakes and offloaded work matters. Runners are not coordinated, in one
+//! process or across processes, so two of them can home their workers to the
+//! same domain: give each its own cpuset (with taskset or a cgroup) or keep
+//! [`Affinity::Inherit`]. A pool that fills a domain also shares its cores with
+//! any strategy group that `commonware_parallel` homes there for work
+//! offloaded from that domain.
+//!
+//! A written mask stays a thread's requested affinity, and threads it creates
+//! inherit the request. When the cgroup cpuset grows, such a thread does not
+//! gain the added CPUs. When the cpuset shrinks, the kernel runs the thread on
+//! the CPUs in both the request and the cpuset, and on the whole cpuset only
+//! when none are in both. This applies to pool workers, to the calling thread
+//! after its mask is restored, and to the threads given the starting mask. The
+//! starting mask omits CPUs that were offline at start, so these threads do not
+//! use CPUs brought online later. The cache topology is read once per process,
+//! when the first runner that homes its workers starts. A CPU that was offline
+//! then has no domain, so a later runner whose mask allows it writes no mask.
+//!
 //! # Shutdown
 //!
 //! On shutdown, the runner rejects new tasks and I/O, aborts supervised tasks,
@@ -105,11 +165,13 @@
 pub(crate) mod engine;
 pub(crate) mod operation;
 mod panics;
+mod placement;
 mod runtime;
 mod sched;
 mod slab;
 mod spinner;
 mod wheel;
 
+pub use placement::Affinity;
 pub use runtime::{Config, Context, Runner};
 pub use spinner::Config as SpinnerConfig;
