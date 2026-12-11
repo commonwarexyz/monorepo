@@ -393,7 +393,7 @@ pub(crate) mod test {
     use commonware_codec::{Codec, CodecShared, Encode as _};
     use commonware_cryptography::{Hasher, Sha256, sha256::Digest};
     use commonware_runtime::{Supervisor as _, buffer::paged::CacheRef, deterministic::Context};
-    use commonware_utils::{NZU16, NZU64, NZUsize, Widen, bitmap::Prunable};
+    use commonware_utils::{NZU16, NZU64, NZUsize, TestRng, Widen, bitmap::Prunable};
     use core::{fmt::Debug, future::Future, ops::RangeInclusive, pin::Pin};
     use std::{
         collections::{BTreeMap, BTreeSet, HashMap},
@@ -1882,6 +1882,207 @@ pub(crate) mod test {
         db
     }
 
+    /// Apply the chain A <- B <- C <- D <- E. A is applied before D is merkleized on C, and B
+    /// before E is merkleized on D, so E takes the base locations of the keys A shares with C
+    /// from the ones D recorded and those of B's keys from B, the ancestor applied since. C and D
+    /// are each dropped once a child is merkleized on them. A recorded location that is lost, or
+    /// taken ahead of B's write, duplicates its key silently.
+    #[boxed]
+    async fn apply_relayed_chain<F: Family, U, S, D>(
+        db: D,
+        model: &mut Model,
+        make_value: &impl Fn(u64) -> Digest,
+    ) -> D
+    where
+        U: Update<Key = Digest, Value = Digest>,
+        S: Strategy,
+        Operation<F, U>: Codec,
+        D: DbAny<
+                Family = F,
+                Key = Digest,
+                Value = Digest,
+                Merkleized = Arc<batch::MerkleizedBatch<F, Digest, U, S>>,
+                Batch = batch::UnmerkleizedBatch<F, Sha256, U, S>,
+            >,
+    {
+        // A updates and deletes siblings and creates new ones.
+        let a = vec![
+            (sibling(5), Some(make_value(400))),
+            (sibling(6), Some(make_value(401))),
+            (sibling(7), None),
+            (sibling(8), Some(make_value(402))),
+            (sibling(1000), Some(make_value(403))),
+            (sibling(1001), Some(make_value(404))),
+            (sibling(1002), Some(make_value(405))),
+        ];
+
+        // B updates keys A updated and created, and creates a sibling. No later batch writes
+        // sibling 1000.
+        let b = vec![
+            (sibling(5), Some(make_value(406))),
+            (sibling(8), Some(make_value(407))),
+            (sibling(1000), Some(make_value(408))),
+            (sibling(2000), Some(make_value(409))),
+        ];
+
+        // C updates keys A updated and created and recreates the key A deleted. B touches none
+        // of them. C also updates a key A and B both updated and the key B created.
+        let c = vec![
+            (sibling(6), Some(make_value(410))),
+            (sibling(7), Some(make_value(411))),
+            (sibling(8), Some(make_value(412))),
+            (sibling(1001), Some(make_value(413))),
+            (sibling(2000), Some(make_value(414))),
+        ];
+
+        // D updates a key A created and C updated and a key only A wrote, and creates a sibling.
+        let d = vec![
+            (sibling(1001), Some(make_value(415))),
+            (sibling(1002), Some(make_value(416))),
+            (sibling(3000), Some(make_value(417))),
+        ];
+
+        // E updates keys written by B, C, and D.
+        let e = vec![
+            (sibling(5), Some(make_value(418))),
+            (sibling(6), Some(make_value(419))),
+            (sibling(3000), Some(make_value(420))),
+        ];
+
+        // Build A <- B <- C, then apply A and drop it before D is merkleized on C.
+        let a_batch = build(&db, db.new_batch(), &a).await;
+        let b_batch = build(&db, a_batch.new_batch::<Sha256>(), &b).await;
+        let c_batch = build(&db, b_batch.new_batch::<Sha256>(), &c).await;
+        let db = db.apply_batch(a_batch).await.unwrap();
+        let db = db.commit().await.unwrap();
+        let d_batch = build(&db, c_batch.new_batch::<Sha256>(), &d).await;
+        drop(c_batch);
+
+        // Apply B and drop it before E is merkleized on D, then apply E over pending C and D.
+        let db = db.apply_batch(b_batch).await.unwrap();
+        let e_batch = build(&db, d_batch.new_batch::<Sha256>(), &e).await;
+        drop(d_batch);
+        let db = db.apply_batch(e_batch).await.unwrap();
+        for writes in [&a, &b, &c, &d, &e] {
+            model.apply(writes);
+        }
+        db
+    }
+
+    /// Steps of [`apply_random_chains`].
+    const RANDOM_STEPS: usize = 96;
+
+    /// Take [`RANDOM_STEPS`] random steps over chains of batches. A step extends the newest
+    /// batch with writes to a few keys, applies a held pending batch, or drops a pending batch
+    /// other than the newest, so batches are merkleized and applied over every mix of applied,
+    /// pending, and dropped ancestors. Whatever is pending at the end is applied.
+    ///
+    /// Each batch must serve the writes of its chain, and each applied state must serve `model`
+    /// with an [exact](assert_exact) index and activity bitmap.
+    #[boxed]
+    async fn apply_random_chains<F, C, I, U, const N: usize, S>(
+        rng: &mut TestRng,
+        mut db: Db<F, Context, C, I, Sha256, U, S, N>,
+        model: &mut Model,
+        make_value: &impl Fn(u64) -> Digest,
+    ) -> Db<F, Context, C, I, Sha256, U, S, N>
+    where
+        F: Family,
+        C: Mutable<Item = Operation<F, U>>,
+        I: UnorderedIndex<Value = GenericLocation<F>> + 'static,
+        U: Update<Key = Digest, Value = Digest>,
+        S: Strategy,
+        Operation<F, U>: Codec,
+        Db<F, Context, C, I, Sha256, U, S, N>: DbAny<
+                Family = F,
+                Key = Digest,
+                Value = Digest,
+                Digest = Digest,
+                Merkleized = Arc<batch::MerkleizedBatch<F, Digest, U, S>>,
+                Batch = batch::UnmerkleizedBatch<F, Sha256, U, S>,
+            >,
+    {
+        // The newest batch, which the next one extends, and the pending batches, oldest first.
+        // A pending batch keeps its writes, and its handle until a step drops it.
+        let mut tip: Option<Arc<batch::MerkleizedBatch<F, Digest, U, S>>> = None;
+        let mut pending = Vec::new();
+        let mut written = 0;
+        for _ in 0..RANDOM_STEPS {
+            match rng.random_range(0..8) {
+                // Extend the chain with up to four writes over eight siblings, half of them
+                // seeded. Three writes in ten are deletes.
+                0..=3 => {
+                    let writes: Vec<_> = (0..rng.random_range(1..=4))
+                        .map(|_| {
+                            let key = sibling(SIBLINGS - 4 + rng.random_range(0..8));
+                            written += 1;
+                            let value = rng.random_bool(0.7).then(|| make_value(6000 + written));
+                            (key, value)
+                        })
+                        .collect();
+                    let batch = tip
+                        .as_ref()
+                        .map_or_else(|| db.new_batch(), |tip| tip.new_batch::<Sha256>());
+                    let merkleized = build(&db, batch, &writes).await;
+                    pending.push((Some(Arc::clone(&merkleized)), writes));
+
+                    // The batch serves the pending writes over the applied ones.
+                    let mut expected = model.clone();
+                    for (_, writes) in &pending {
+                        expected.apply(writes);
+                    }
+                    for key in &expected.keys {
+                        assert_eq!(
+                            merkleized.get(key, &db).await.unwrap(),
+                            expected.values.get(key).copied(),
+                            "value of {key} diverged from the chain's writes",
+                        );
+                    }
+                    tip = Some(merkleized);
+                }
+
+                // Apply a held pending batch, and with it every older pending batch.
+                4..=5 if !pending.is_empty() => {
+                    let held: Vec<_> = pending
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, (batch, _))| batch.is_some().then_some(i))
+                        .collect();
+                    let newest = held[rng.random_range(0..held.len())];
+                    let batch = pending[newest].0.take().unwrap();
+                    db = db.apply_batch(batch).await.unwrap();
+                    for (_, writes) in pending.drain(..=newest) {
+                        model.apply(&writes);
+                    }
+                    assert_values(&db, model).await;
+                    assert_exact(&db).await;
+
+                    // With the whole chain applied, the next batch extends the applied tip or
+                    // starts from the database.
+                    if pending.is_empty() && rng.random_bool(0.5) {
+                        tip = None;
+                    }
+                }
+
+                // Drop a pending batch other than the newest.
+                6 if pending.len() > 1 => {
+                    let dropped = rng.random_range(0..pending.len() - 1);
+                    pending[dropped].0 = None;
+                }
+                _ => {}
+            }
+        }
+
+        // Apply what is still pending through the newest batch, which is never dropped.
+        if !pending.is_empty() {
+            db = db.apply_batch(tip.unwrap()).await.unwrap();
+            for (_, writes) in &pending {
+                model.apply(writes);
+            }
+        }
+        db
+    }
+
     /// Assert `db` serves `model` for every written key, then that a rebuild from the log matches
     /// the live state. Returns the rebuilt db.
     #[boxed]
@@ -1925,7 +2126,7 @@ pub(crate) mod test {
     ) where
         F: Family,
         C: Mutable<Item = Operation<F, U>>,
-        I: UnorderedIndex<Value = GenericLocation<F>>,
+        I: UnorderedIndex<Value = GenericLocation<F>> + 'static,
         U: Update<Key = Digest, Value = Digest>,
         S: Strategy,
         Operation<F, U>: Codec,
@@ -2008,6 +2209,37 @@ pub(crate) mod test {
         )
         .await;
         db.destroy().await.unwrap();
+
+        // Shape 5: a batch takes base locations its parent recorded and locations from an
+        // ancestor applied since.
+        let db = reopen(context.child("shape").with_attribute("index", 5)).await;
+        let mut model = Model::default();
+        let db = seed_siblings(db, &mut model, &make_value).await;
+        let db = apply_relayed_chain(db, &mut model, &make_value).await;
+        let db = assert_model_rebuild(
+            db,
+            &model,
+            reopen(context.child("rebuild").with_attribute("index", 5)),
+        )
+        .await;
+        db.destroy().await.unwrap();
+
+        // Shape 6: random chains with batches applied and dropped at random points.
+        for seed in 0..4 {
+            let index = 6 + seed;
+            let db = reopen(context.child("shape").with_attribute("index", index)).await;
+            let mut model = Model::default();
+            let db = seed_siblings(db, &mut model, &make_value).await;
+            let mut rng = TestRng::new(seed);
+            let db = apply_random_chains(&mut rng, db, &mut model, &make_value).await;
+            let db = assert_model_rebuild(
+                db,
+                &model,
+                reopen(context.child("rebuild").with_attribute("index", index)),
+            )
+            .await;
+            db.destroy().await.unwrap();
+        }
     }
 
     use crate::{
