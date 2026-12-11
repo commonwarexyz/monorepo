@@ -414,14 +414,17 @@
 //!                            +------------+          +++++++++++++++
 //! ```
 //!
+//! The [marshal] submodule disseminates proposed blocks, orders finalized blocks, delivers them
+//! at-least-once, and backfills missing blocks.
+//!
 //! ### Batched Verification
 //!
 //! Unlike other consensus constructions that verify all incoming messages received from peers, for schemes
 //! where [`Verifier::is_batchable()`](commonware_cryptography::certificate::Verifier::is_batchable) returns `true`
 //! (such as [scheme::ed25519], [scheme::bls12381_multisig] and [scheme::bls12381_threshold]), `simplex` lazily
 //! verifies messages (only when a quorum is met), enabling efficient batch verification. For schemes where
-//! `is_batchable()` returns `false` (such as [scheme::secp256r1]), signatures are verified eagerly as they
-//! arrive since there is no batching benefit.
+//! `is_batchable()` returns `false` (such as [scheme::secp256r1], [scheme::ml_dsa] and [scheme::fn_dsa]), signatures are verified
+//! eagerly as they arrive since there is no batching benefit.
 //!
 //! When buffered votes of one kind reach quorum, the `Batcher` asks the scheme to construct an
 //! authenticated certificate using
@@ -546,6 +549,21 @@
 //! supported by commercial HSMs and hardware security modules. Unlike [commonware_cryptography::ed25519], Secp256r1 does not
 //! benefit from batch verification, so signatures are verified individually. Certificates grow linearly with quorum size
 //! (similar to ed25519).
+//!
+//! ### [scheme::ml_dsa]
+//!
+//! [commonware_cryptography_ml_dsa] signatures are ML-DSA ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)),
+//! a post-quantum scheme with three parameter sets. ML-DSA-65 has 1952 byte public keys and 3309 byte signatures.
+//! Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with quorum size.
+//! For 34 ML-DSA-65 signers, a certificate is about 112 KB.
+//!
+//! ### [scheme::fn_dsa]
+//!
+//! [commonware_cryptography_fn_dsa] signatures are FN-DSA (Falcon), a post-quantum scheme that NIST has selected and not
+//! yet standardized (expected FIPS 206). FN-DSA-512 has 897 byte public keys and 666 byte signatures, and FN-DSA-1024
+//! has 1793 and 1280. Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with
+//! quorum size. For 34 FN-DSA-512 signers, a certificate is about 23 KB. Signing is deterministic and computes with
+//! integers only, so every target produces the same signatures (see `commonware_cryptography_fn_dsa`).
 //!
 //! ### [scheme::bls12381_threshold]
 //!
@@ -824,6 +842,7 @@ cfg_if::cfg_if! {
         pub use engine::Engine;
         mod limits;
         pub use limits::max_payload_size;
+        pub mod marshal;
         mod metrics;
 
         /// The window of views an actor tracks, bounded below by retention
@@ -945,7 +964,7 @@ mod tests {
                     standard as bls12381_threshold_std,
                     vrf::{self as bls12381_threshold_vrf, Seedable},
                 },
-                ed25519, secp256r1,
+                ed25519, fn_dsa, ml_dsa, secp256r1,
             },
             types::{
                 Certificate, Finalization as TFinalization, Finalize as TFinalize,
@@ -963,6 +982,8 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
         sha256::{Digest as Sha256Digest, Digest as D},
     };
+    use commonware_cryptography_fn_dsa::FnDsa512;
+    use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,
@@ -1574,6 +1595,28 @@ mod tests {
     }
 
     test_for_all_fixtures!(all_online, |_| Sequential);
+
+    /// Runs consensus with every validator online on ML-DSA-65. The fixture macro above omits it.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_ml_dsa() {
+        all_online::<_, _, RoundRobin, _>(
+            ml_dsa::fixture::<MlDsa65, _>,
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Runs consensus with every validator online on FN-DSA-512. The fixture macro above omits it.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_fn_dsa() {
+        all_online::<_, _, RoundRobin, _>(
+            fn_dsa::fixture::<FnDsa512, _>,
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
 
     #[test_group("slow")]
     #[test_traced]

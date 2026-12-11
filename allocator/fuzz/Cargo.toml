@@ -1,0 +1,31 @@
+[package]
+name = "commonware-allocator-fuzz"
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[package.metadata]
+cargo-fuzz = true
+
+[lints.cargo]
+unused_dependencies = "allow"
+
+[dependencies]
+commonware-allocator = { workspace = true, features = ["fuzz"] }
+libfuzzer-sys.workspace = true
+
+[[bin]]
+name = "bcmalloc_chunk_ops"
+path = "fuzz_targets/bcmalloc_chunk_ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bcmalloc_heap_ops"
+path = "fuzz_targets/bcmalloc_heap_ops.rs"
+test = false
+doc = false
+bench = false

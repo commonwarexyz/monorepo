@@ -4,7 +4,7 @@ use crate::aws::{
     CREATED_FILE_NAME, Config, DESTROYED_FILE_NAME, Error, InstanceConfig, MONITORING_NAME,
     MONITORING_REGION, deployer_directory,
     ec2::{self, *},
-    s3::{self, *},
+    s3::*,
     utils::*,
 };
 use aws_sdk_ec2::types::Filter;
@@ -42,6 +42,10 @@ pub async fn update(config_path: &PathBuf, concurrency: NonZeroUsize) -> Result<
         return Err(Error::PrivateKeyNotFound);
     }
 
+    // Read how instances download from the environment, as `create` did
+    let access = Access::from_env()?;
+    info!(?access, "read download access from environment");
+
     // Create a map from instance name to InstanceConfig for lookup
     let instance_map: HashMap<String, InstanceConfig> = config
         .instances
@@ -49,15 +53,15 @@ pub async fn update(config_path: &PathBuf, concurrency: NonZeroUsize) -> Result<
         .map(|i| (i.name.clone(), i.clone()))
         .collect();
 
-    // Upload updated binaries and configs to S3 and generate pre-signed URLs
+    // Upload updated binaries and configs to S3 and get their download URLs
     // Uses digest-based deduplication to avoid re-uploading identical files
-    let bucket_name = get_bucket_name();
-    let s3_client = s3::create_client(Region::new(MONITORING_REGION)).await;
+    let downloads = Downloads::open(access).await?;
 
     // Upload unique binaries and configs (deduplicated by digest)
     info!("uploading unique binaries and configs to S3");
-    let instance_file_urls =
-        s3::upload_instance_files(&s3_client, &bucket_name, tag, &config.instances).await?;
+    let instance_file_urls = downloads
+        .upload_instance_files(tag, &config.instances)
+        .await?;
     let instance_binary_urls = instance_file_urls.binary_urls;
     let instance_config_urls = instance_file_urls.config_urls;
     info!("uploaded all updated binaries and configs");
@@ -116,12 +120,13 @@ pub async fn update(config_path: &PathBuf, concurrency: NonZeroUsize) -> Result<
 
     // Update each binary instance with limited concurrency to avoid SSH overload
     let private_key = private_key_path.to_str().unwrap();
+    let access = downloads.access();
     stream::iter(binary_instances.into_iter().filter_map(|(name, ip)| {
         if instance_map.contains_key(&name) {
             let binary_url = instance_binary_urls[&name].clone();
             let config_url = instance_config_urls[&name].clone();
             Some(async move {
-                update_instance(private_key, &ip, &binary_url, &config_url).await?;
+                update_instance(private_key, &ip, &binary_url, &config_url, access).await?;
                 info!(name, ip, "updated instance");
                 Ok::<(), Error>(())
             })
@@ -137,42 +142,31 @@ pub async fn update(config_path: &PathBuf, concurrency: NonZeroUsize) -> Result<
     Ok(())
 }
 
-/// Updates a single instance with new binary and config via S3 pre-signed URLs
+/// Updates a single instance with new binary and config downloaded from S3
 async fn update_instance(
     private_key: &str,
     ip: &str,
     binary_url: &str,
     config_url: &str,
+    access: &Access,
 ) -> Result<(), Error> {
+    // Download the latest binary and config next to the running ones first, so a failed download
+    // leaves the instance running its current version
+    ssh_execute(
+        private_key,
+        ip,
+        &download_cmd(binary_url, config_url, access),
+    )
+    .await?;
+
     // Stop the binary service
     ssh_execute(private_key, ip, "sudo systemctl stop binary").await?;
 
     // Wait for the service to become inactive
     poll_service_inactive(private_key, ip, "binary").await?;
 
-    // Remove the existing binary and config (to ensure new copy is used)
-    ssh_execute(private_key, ip, "rm -f /home/ubuntu/binary").await?;
-    ssh_execute(private_key, ip, "rm -f /home/ubuntu/config.conf").await?;
-
-    // Download the latest binary and config from S3 concurrently via pre-signed URLs
-    let download_cmd = format!(
-        r#"{WGET} -O /home/ubuntu/binary '{}' &
-{WGET} -O /home/ubuntu/config.conf '{}' &
-wait
-
-# Verify all downloads succeeded
-for f in binary config.conf; do
-    if [ ! -f "/home/ubuntu/$f" ]; then
-        echo "ERROR: Failed to download $f" >&2
-        exit 1
-    fi
-done
-
-# Ensure the binary is executable
-chmod +x /home/ubuntu/binary"#,
-        binary_url, config_url
-    );
-    ssh_execute(private_key, ip, &download_cmd).await?;
+    // Replace the binary and config with the downloaded copies
+    ssh_execute(private_key, ip, INSTALL_CMD).await?;
 
     // Restart the binary service
     ssh_execute(private_key, ip, "sudo systemctl start binary").await?;
@@ -180,4 +174,106 @@ chmod +x /home/ubuntu/binary"#,
     // Verify the service is active (optional but recommended for reliability)
     poll_service_active(private_key, ip, "binary").await?;
     Ok(())
+}
+
+/// Returns a command that downloads the binary and config to staging paths
+/// (`<file>.update`), verifies them, and makes the staged binary executable
+fn download_cmd(binary_url: &str, config_url: &str, access: &Access) -> String {
+    let setup = access.download_setup();
+    let download = access.download_command();
+    format!(
+        r#"{setup}rm -f /home/ubuntu/binary.update /home/ubuntu/config.conf.update
+pids=
+{download} /home/ubuntu/binary.update '{binary_url}' & pids="$pids $!"
+{download} /home/ubuntu/config.conf.update '{config_url}' & pids="$pids $!"
+{WAIT_FOR_DOWNLOADS}
+
+# Verify the downloaded files (a binary is never empty, but a config may be)
+if [ ! -s /home/ubuntu/binary.update ] || [ ! -f /home/ubuntu/config.conf.update ]; then
+    echo "ERROR: Failed to download the binary or config" >&2
+    exit 1
+fi
+
+# Ensure the binary is executable
+chmod +x /home/ubuntu/binary.update"#
+    )
+}
+
+/// Moves the staged binary and config into place.
+///
+/// Rerunning it after a partial failure (the SSH command is retried) finishes the remaining moves,
+/// treating a missing staged file as already moved. That holds only while no other update of the
+/// deployment runs, which the `aws update` documentation requires.
+const INSTALL_CMD: &str = r#"set -e
+for f in binary config.conf; do
+    if [ -f "/home/ubuntu/$f.update" ]; then
+        mv -f "/home/ubuntu/$f.update" "/home/ubuntu/$f"
+    fi
+done"#;
+
+#[cfg(test)]
+mod tests {
+    use super::download_cmd;
+    use crate::aws::s3::{Access, WGET, fake_downloads};
+    use std::{fs, os::unix::fs::PermissionsExt as _, process::Command};
+
+    #[test]
+    fn download_cmd_fails_when_a_download_fails() {
+        for access in &[
+            Access::Presigned,
+            Access::InstanceProfile("instance-profile".to_string()),
+        ] {
+            // A failed download can leave an empty or partial file behind.
+            for (binary, config) in [("binary", "fail-empty"), ("fail-partial", "config")] {
+                let run = fake_downloads::run(
+                    &format!("update-{binary}-{config}"),
+                    &download_cmd(binary, config, access),
+                );
+                assert!(!run.success, "{access:?} {binary} {config}: {}", run.stderr);
+                assert!(
+                    run.stderr
+                        .contains("ERROR: Failed to download files from S3")
+                );
+            }
+
+            // A config may legitimately be empty.
+            let run = fake_downloads::run("update-ok", &download_cmd("binary", "empty", access));
+            assert!(run.success, "{access:?}: {}", run.stderr);
+            let config = run.home.join("config.conf.update");
+            assert_eq!(fs::read_to_string(config).unwrap(), "");
+            let binary = fs::metadata(run.home.join("binary.update")).unwrap();
+            assert_ne!(binary.permissions().mode() & 0o111, 0);
+        }
+    }
+
+    #[test]
+    fn download_cmd_uses_the_configured_access() {
+        let presigned = download_cmd("binary-url", "config-url", &Access::Presigned);
+        assert!(presigned.contains(&format!(
+            "\n{WGET} -O /home/ubuntu/binary.update 'binary-url' & pids=\"$pids $!\"\n{WGET} -O /home/ubuntu/config.conf.update 'config-url' & pids=\"$pids $!\"\n"
+        )));
+        assert!(!presigned.contains("s3_download"));
+
+        let role = download_cmd(
+            "binary-url",
+            "config-url",
+            &Access::InstanceProfile("instance-profile".to_string()),
+        );
+        assert!(role.contains("s3_download() {"));
+        assert!(role.contains(
+            "\ns3_download /home/ubuntu/binary.update 'binary-url' & pids=\"$pids $!\"\n"
+        ));
+        assert!(role.contains(
+            "\ns3_download /home/ubuntu/config.conf.update 'config-url' & pids=\"$pids $!\"\n"
+        ));
+        assert!(!role.contains("wget"));
+
+        for script in [presigned, role] {
+            let status = Command::new("bash")
+                .args(["-n", "-c", &script])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{script}");
+        }
+    }
 }

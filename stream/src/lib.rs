@@ -19,8 +19,8 @@ commonware_macros::stability_scope!(BETA {
     pub mod sake;
     pub mod utils;
 
-    /// [CUPS](cups::Cups) running a [SAKE](sake::Sake) handshake with cipher `C`.
-    pub type SakeCups<S, C> = cups::Cups<sake::Sake<S>, C>;
+    /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake with KEM `K`.
+    pub type SakeCups<S, C, K = sake::X25519> = cups::Cups<sake::Sake<S, K>, C>;
 
     /// Authenticates a raw connection and upgrades it to an ordered message stream.
     ///

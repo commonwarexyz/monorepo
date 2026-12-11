@@ -1,0 +1,58 @@
+[package]
+name = "commonware-allocator-bcmalloc-bench-apps"
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Real programs measured with the bcmalloc benchmark driver, as a held-out check against tuning to synthetic loops."
+
+[lints]
+workspace = true
+
+[dependencies]
+commonware-allocator = { workspace = true, features = ["bcmalloc", "mimalloc"] }
+fjall.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+libc.workspace = true
+quote.workspace = true
+rayon.workspace = true
+regex.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+snmalloc-rs = { workspace = true, optional = true }
+syn3 = { workspace = true, features = ["full", "parsing", "printing", "visit"] }
+tempfile.workspace = true
+tikv-jemallocator = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[features]
+# The competing allocators that build from C sources, jemalloc with make and snmalloc with CMake.
+# Their benchmarks need these features, which the report driver enables, so that other builds of the
+# workspace skip them.
+jemalloc = [ "dep:tikv-jemallocator" ]
+snmalloc = [ "dep:snmalloc-rs" ]
+
+[[bench]]
+name = "system"
+harness = false
+
+[[bench]]
+name = "bcmalloc"
+harness = false
+
+[[bench]]
+name = "mimalloc"
+harness = false
+
+[[bench]]
+name = "jemalloc"
+harness = false
+required-features = ["jemalloc"]
+
+[[bench]]
+name = "snmalloc"
+harness = false
+required-features = ["snmalloc"]
