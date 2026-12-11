@@ -145,6 +145,7 @@ impl<S: Scheme, D: Digest> Lane<S, D> {
     pub(crate) fn take(&self) -> Fed<S, D> {
         let mut fed = self.fed.lock();
         let chains = fed.released.len();
+        let overflowed = fed.overflowed;
         std::mem::replace(
             &mut *fed,
             Fed {
@@ -153,57 +154,69 @@ impl<S: Scheme, D: Digest> Lane<S, D> {
                 placed: VecDeque::new(),
                 released: vec![None; chains],
                 record_bytes: 0,
-                overflowed: false,
+                overflowed,
             },
         )
     }
 
     /// Records one activity.
     pub(crate) fn report(&self, activity: Activity<S, D>) -> Feedback {
-        {
-            let mut fed = self.fed.lock();
-            match activity {
-                Activity::Proven {
-                    proof,
-                    fact,
-                    records,
-                } => {
-                    for record in records.iter() {
-                        fed.record_bytes += record.encode_size();
-                        fed.records.push(Arc::clone(record));
-                    }
-                    if fed.record_bytes > self.max_record_bytes {
+        if !matches!(
+            activity,
+            Activity::Proven { .. }
+                | Activity::Placed { .. }
+                | Activity::CertificateRecorded { .. }
+        ) {
+            return Feedback::Ok;
+        }
+        let mut fed = self.fed.lock();
+        if fed.overflowed {
+            return Feedback::Closed;
+        }
+        // Signal under the lock. The owner cannot drain until this report is complete.
+        if let Err(mpsc::error::TrySendError::Closed(())) = self.signal.try_send(()) {
+            return Feedback::Closed;
+        }
+        match activity {
+            Activity::Proven {
+                proof,
+                fact,
+                records,
+            } => {
+                for record in records.iter() {
+                    let bytes = record.encode_size();
+                    if bytes > self.max_record_bytes - fed.record_bytes {
                         fed.overflowed = true;
+                        return Feedback::Closed;
                     }
-                    if fed.proofs.len() == LANE_PROOFS {
-                        fed.proofs.pop_front();
-                    }
-                    fed.proofs.push_back((proof, fact));
+                    fed.record_bytes += bytes;
+                    fed.records.push(Arc::clone(record));
                 }
-                Activity::Placed { placed, .. } => {
-                    for run in placed {
-                        if fed.placed.len() == LANE_PLACEMENTS {
-                            fed.placed.pop_front();
-                        }
-                        fed.placed.push_back(run);
-                    }
+                if fed.proofs.len() == LANE_PROOFS {
+                    fed.proofs.pop_front();
                 }
-                Activity::CertificateRecorded {
-                    certified,
-                    released,
-                } => {
-                    let chain = certified.chain().get() as usize;
-                    if let Some(slot) = fed.released.get_mut(chain) {
-                        *slot = Some(slot.map_or(released, |known| known.max(released)));
-                    }
-                }
-                _ => return Feedback::Ok,
+                fed.proofs.push_back((proof, fact));
             }
+            Activity::Placed { placed, .. } => {
+                for run in placed {
+                    if fed.placed.len() == LANE_PLACEMENTS {
+                        fed.placed.pop_front();
+                    }
+                    fed.placed.push_back(run);
+                }
+            }
+            Activity::CertificateRecorded {
+                certified,
+                released,
+            } => {
+                let chain = certified.chain().get() as usize;
+                if let Some(slot) = fed.released.get_mut(chain) {
+                    *slot = Some(slot.map_or(released, |known| known.max(released)));
+                }
+            }
+            _ => unreachable!("only feed activities reach the lane"),
         }
-        match self.signal.try_send(()) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(())) => Feedback::Ok,
-            Err(mpsc::error::TrySendError::Closed(())) => Feedback::Closed,
-        }
+        Feedback::Ok
     }
 }
 
