@@ -117,6 +117,10 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
         let spread = simd.u8_load(&Self::SPREAD);
         let mut accepted = 0;
         for (offset, first_word, untested) in &Self::VECTORS {
+            if accepted == self.coefficients.len() {
+                break;
+            }
+
             // Move the twelve bytes of every four candidates into a 128-bit group of their own.
             // Widen each candidate from three bytes to a lane, and clear bit 23, which is not part
             // of a candidate.
