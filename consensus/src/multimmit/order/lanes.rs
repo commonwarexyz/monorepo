@@ -40,7 +40,8 @@ impl Lanes {
     }
 
     /// Returns whether each chain is a payment chain, in chain order, or nothing when none is.
-    pub(crate) fn to_mask(&self) -> Vec<bool> {
+    #[cfg(test)]
+    fn to_mask(&self) -> Vec<bool> {
         self.0.as_deref().map_or_else(Vec::new, <[bool]>::to_vec)
     }
 

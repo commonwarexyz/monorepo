@@ -70,35 +70,38 @@ fn config(
     }
     .within_memory(tuning.marshal_memory_bytes);
     Config::new(
-        committee.config.genesis().clone(),
+        &committee.config,
         PARTITION_PREFIX.into(),
         CacheRef::new(INDEX_PAGE_SIZE, INDEX_CACHE_PAGES),
-        committee.codec(),
         Body::codec_config(tuning.body_size),
     )
     .with_limits(limits)
-    .with_payments(committee.config.parameters())
 }
 
 /// Handles of marshal and the transport services it runs on.
 pub struct Services {
-    marshal: ServiceHandle,
+    pub(crate) marshal: ServiceHandle,
     resolver: Handle<()>,
     broadcast: Handle<()>,
 }
 
 impl Services {
     /// Stops marshal, then its transport services.
-    pub async fn stop(mut self) {
-        self.marshal.abort();
-        self.marshal
-            .join()
-            .await
-            .expect("marshal shuts down cleanly");
+    pub async fn stop(
+        mut self,
+        stopped: Option<Result<(), commonware_consensus::multimmit::marshal::Error>>,
+    ) {
+        let result = if let Some(result) = stopped {
+            result
+        } else {
+            self.marshal.abort();
+            self.marshal.join().await
+        };
         for handle in [self.resolver, self.broadcast] {
             handle.abort();
             let _ = handle.await;
         }
+        result.expect("marshal shuts down cleanly");
     }
 }
 

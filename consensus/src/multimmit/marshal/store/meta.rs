@@ -19,7 +19,7 @@ use commonware_cryptography::Digest;
 use commonware_storage::Context;
 
 /// Version byte leading every encoded [`State`].
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 /// A cut marshal acknowledged: the newest incorporated record with its tips, the exact last
 /// emitted block of every chain, and whether the record's boundary was acknowledged.
@@ -60,6 +60,8 @@ impl<D: Digest> Ack<D> {
 pub(crate) struct State<D: Digest> {
     /// The epoch of the stream.
     pub(crate) epoch: Epoch,
+    /// Commitment to the stream ordering inputs.
+    pub(crate) ordering: D,
     /// The acknowledged cut.
     pub(crate) ack: Ack<D>,
     /// The floor last installed or pruned to, if any.
@@ -74,6 +76,7 @@ impl<D: Digest> Write for State<D> {
     fn write(&self, buf: &mut impl BufMut) {
         VERSION.write(buf);
         self.epoch.write(buf);
+        self.ordering.write(buf);
         self.ack.history.write(buf);
         self.ack.ordered.write(buf);
         self.ack.emitted.write(buf);
@@ -88,6 +91,7 @@ impl<D: Digest> EncodeSize for State<D> {
     fn encode_size(&self) -> usize {
         VERSION.encode_size()
             + self.epoch.encode_size()
+            + self.ordering.encode_size()
             + self.ack.history.encode_size()
             + self.ack.ordered.encode_size()
             + self.ack.emitted.encode_size()
@@ -109,6 +113,7 @@ impl<D: Digest> Read for State<D> {
         }
         let chains = RangeCfg::exact(*chains);
         let epoch = Epoch::read(buf)?;
+        let ordering = D::read(buf)?;
         let history = D::read(buf)?;
         let ordered = Vec::<BlockRef<D>>::read_cfg(buf, &(chains, ()))?;
         let emitted = Vec::<BlockRef<D>>::read_cfg(buf, &(chains, ()))?;
@@ -118,6 +123,7 @@ impl<D: Digest> Read for State<D> {
         let retained = Vec::<Height>::read_cfg(buf, &(chains, ()))?;
         let state = Self {
             epoch,
+            ordering,
             ack: Ack {
                 history,
                 ordered,
@@ -235,6 +241,7 @@ mod tests {
         };
         State {
             epoch: Epoch::new(3),
+            ordering: Sha256::hash(&[b"order"]),
             ack: Ack {
                 history: Sha256::hash(&[b"history"]),
                 ordered: vec![block(0, 1), block(1, 1)],
@@ -308,6 +315,7 @@ mod tests {
                 }
                 Ok(Self {
                     epoch: u.arbitrary()?,
+                    ordering: u.arbitrary()?,
                     ack: Ack {
                         history: u.arbitrary()?,
                         ordered,

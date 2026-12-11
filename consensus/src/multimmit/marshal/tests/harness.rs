@@ -4,7 +4,7 @@ use crate::{
     Epochable as _, Reporter,
     multimmit::{
         algebra::FinalTips,
-        config::Parameters,
+        config::Protocol,
         marshal::{
             Bridge, Config, Floor, Key, Limits, LqcVerifier, Mailbox, MarshalProgress, OutputIndex,
             ServiceHandle, Update, open,
@@ -13,7 +13,7 @@ use crate::{
             Bls, Committee,
             cluster::{BOUNDED_QUOTA, link_all, start_network},
         },
-        scheme::Generic,
+        scheme::{Generic, bls12381},
         testing::TestBody,
         types::{
             Activity, Anchor, Artifact, BlockRef, ChainId, ChainProposal, DigestedLeader,
@@ -51,7 +51,7 @@ const WAIT_STEP: Duration = Duration::from_millis(5);
 const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MARSHAL_V2_TEST";
 
 pub(super) type D = Sha256Digest;
-pub(super) type S = Bls<MinPk>;
+pub(super) type S = Bls<MinPk, bls12381::Aggregate>;
 pub(super) type TestBlock = TransactionBlock<Sha256, TestBody>;
 pub(super) type TestMailbox = Mailbox<Sha256, S, TestBody>;
 
@@ -269,7 +269,7 @@ impl Producer for Serving {
 pub(super) struct Node {
     pub(super) mailbox: TestMailbox,
     pub(super) buffer: buffered::Mailbox<ed25519::PublicKey, TestBlock>,
-    marshal: ServiceHandle,
+    pub(super) marshal: ServiceHandle,
     resolver: Handle<()>,
     broadcast: Handle<()>,
 }
@@ -345,8 +345,6 @@ impl Certified {
 /// A scripted consensus: a chain of certified views over the genesis tips.
 pub(super) struct Script {
     pub(super) committee: Committee<S>,
-    /// The epoch parameters marshal orders with.
-    pub(super) parameters: Parameters,
     pub(super) views: Vec<Certified>,
     /// Tips after each view, the genesis tips first.
     pub(super) tips: Vec<Vec<BlockRef<D>>>,
@@ -372,13 +370,13 @@ impl Script {
             limits[CHAINS - 1] = PathLimits::new(0, 0);
             builder = builder.chain_limits(limits);
         }
-        let committee = builder.build();
-        let parameters =
-            Arc::unwrap_or_clone(Arc::clone(committee.config.parameters())).with_payments(payments);
+        Self::from_committee(builder.payments(payments).build())
+    }
+
+    pub(super) fn from_committee(committee: Committee<S>) -> Self {
         let tips = vec![committee.config.genesis().tips().to_vec()];
         Self {
             committee,
-            parameters,
             views: Vec::new(),
             tips,
         }
@@ -387,7 +385,7 @@ impl Script {
     /// Returns whether each chain is a payment chain.
     fn payment(&self) -> Arc<[bool]> {
         (0..CHAINS as u32)
-            .map(|chain| self.parameters.payment_chain(ChainId::new(chain)))
+            .map(|chain| self.committee.config.payment_chain(ChainId::new(chain)))
             .collect()
     }
 
@@ -640,7 +638,11 @@ impl Harness {
         Self::with_script(context, Script::with_payments(seed), nodes).await
     }
 
-    async fn with_script(context: deterministic::Context, script: Script, nodes: usize) -> Self {
+    pub(super) async fn with_script(
+        context: deterministic::Context,
+        script: Script,
+        nodes: usize,
+    ) -> Self {
         let identities = script.committee.identities[..nodes].to_vec();
         let oracle = start_network(&context, identities.clone(), 4 * 1024 * 1024).await;
         link_all(&oracle, &identities).await;
@@ -664,6 +666,13 @@ impl Harness {
 
     /// Starts node `index`.
     pub(super) async fn start(&mut self, index: usize) {
+        self.try_start(index).await.unwrap();
+    }
+
+    pub(super) async fn try_start(
+        &mut self,
+        index: usize,
+    ) -> Result<(), crate::multimmit::marshal::OpenError> {
         assert!(self.nodes[index].is_none(), "node is running");
         let launch = self.launches[index];
         self.launches[index] += 1;
@@ -695,26 +704,27 @@ impl Harness {
                 strategy: Sequential,
             },
         );
-        let broadcast = broadcast_engine.start(broadcast_network);
-        let mut config = Config::new(
-            self.script.committee.config.genesis().clone(),
+        let mut protocol = self.script.committee.config.clone();
+        if self.ordinary[index] {
+            let parameters =
+                Arc::unwrap_or_clone(Arc::clone(protocol.parameters())).with_payments(false);
+            protocol = Protocol::from_parameters(Arc::new(parameters), protocol.genesis().clone())
+                .unwrap();
+        }
+        let config = Config::new(
+            &protocol,
             format!("marshal_{index}"),
             CacheRef::new(NZU16!(1024), NZUsize!(8)),
-            self.script.codec(),
             (),
         )
-        .with_limits(self.limits)
-        .with_payments(&self.script.parameters);
-        if self.ordinary[index] {
-            config.payment_chains = Vec::new();
-        }
+        .with_limits(self.limits);
         let (service, bridge) = open::<_, Sha256, S, TestBody, ed25519::PublicKey>(
             context.child("marshal"),
             config,
             buffer.clone(),
         )
-        .await
-        .unwrap();
+        .await?;
+        let broadcast = broadcast_engine.start(broadcast_network);
         let (resolver_engine, resolver) = p2p::Engine::new(
             context.child("resolver"),
             p2p::Config {
@@ -746,6 +756,7 @@ impl Harness {
             resolver: resolver_handle,
             broadcast,
         });
+        Ok(())
     }
 
     /// Makes node `index` order without the payment chains from its next start, as a node

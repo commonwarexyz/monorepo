@@ -389,6 +389,7 @@ where
                 let retained = self.retained(durable.retained.clone(), install.floor.emitted());
                 let state = State {
                     epoch: durable.epoch,
+                    ordering: durable.ordering,
                     ack: floor_ack(&install.floor, install.commitment),
                     floor: Some(id),
                     base: install.commitment,
@@ -599,6 +600,7 @@ where
                 }
                 let state = State {
                     epoch: durable.epoch,
+                    ordering: durable.ordering,
                     ack: durable.ack,
                     floor: Some(id),
                     base: history,

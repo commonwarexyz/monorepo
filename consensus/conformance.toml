@@ -39,7 +39,7 @@ hash = "a126c35158f9379c40c1eb31b6b5fb3d3cd7dfcf7dd0df6f1f1604158ef2dc67"
 n_cases = 256
 
 ["commonware_consensus::multimmit::marshal::store::meta::tests::conformance::StateConformance"]
-hash = "80832f90637a98938cffe0b09936ea653d3c0fae681096918f2cc8786aa1c37a"
+hash = "2c8a69fa9f70231f8ecbebb6b0b319bae7988b554d4980442b5191213da315b5"
 n_cases = 128
 
 ["commonware_consensus::multimmit::marshal::store::proofs::tests::conformance::PartConformance"]
