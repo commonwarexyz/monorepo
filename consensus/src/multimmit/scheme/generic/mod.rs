@@ -109,7 +109,7 @@ pub enum Error {
     /// certificates do not reveal their signers.
     #[error("payment chains need attributable DA certificates")]
     Receipts,
-    /// A DA certificate has fewer than `n - f` signers, so it is not a receipt.
+    /// The chain does not run payments or the certificate lacks a receipt quorum.
     #[error("not a receipt")]
     Receipt,
     /// The role schemes do not agree on the local participant.
