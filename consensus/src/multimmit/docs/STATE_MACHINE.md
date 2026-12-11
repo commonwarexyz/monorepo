@@ -456,9 +456,39 @@ record, and a lost send is repeated at a later view entry.
 1. The current scheduled leader proposes at most once. It selects a V-QC from the greatest view it
    holds. Within one view it prefers the certificate with the larger complete message transcript,
    then applies canonical byte/identity tie-breaking.
-2. For each chain, the base is its highest held DA certificate above the selected V-QC tip, otherwise
-   that tip's explicit `(digest, height)`. The proposal is the base alone: fresh blocks above it
-   reach voters as vote extensions, at most the chain's `e`.
+2. For each chain, the local `ProposalPolicy` chooses the anchor and payload suffix (voters and
+   validity rules are identical for all policies):
+   - `ProposalPolicy::Endorsed` (default): anchor at the highest held DA certificate above the
+     selected V-QC tip (or at that tip's explicit `(digest, height)` if none is newer) and append
+     the contiguous local DA-voted path above the anchor, up to the chain's pipeline depth `d`.
+   - `ProposalPolicy::Certified`: propose the certified anchor (or parent tip) alone with no
+     payload suffix; fresh blocks above it reach voters as vote extensions, at most the chain's `e`.
+   - `ProposalPolicy::TipAnchored` (opt-in): anchor at the parent V-QC tip instead of the held DA
+     certificate whenever the leader's contiguous local DA-voted path from that tip reaches the
+     same block that `Endorsed` would reach within the chain's pipeline depth `d`, falling back
+     to the certificate otherwise; the proposed tip, voters, and validity rules are unchanged.
+
+   `TipAnchored` targets suites whose DA certificates list signatures (such as FN-DSA), where
+   inlined certificates otherwise dominate leader-block and V-QC size and slow every view. Safety
+   (well-formed per footnote 28 of the specification; a Byzantine leader could already send it),
+   data availability (`3f + 1` votes endorsing a position guarantee `2f + 1` correct holders),
+   leader-independent block inclusion, certified-only and payment chains (`d = 0` allows no
+   payloads, so they always carry the certificate), and fallback proposal size are all unchanged.
+   The tradeoff is that blocks between the parent tip and the certified height are no longer
+   settled by a certificate and finalize only if at least `3f + 1` pool votes DA-voted the path
+   from the tip, tolerating at most `n - 4f - 1` missing voters in an `n - f` pool (`f` when
+   `n = 5f + 1`), faulty voters included. A lagging, restarted, pruned (DA choices are retained
+   only one pipeline window below the certified floor), or certificate-before-block voter reports a
+   short position; the placement sweep halts at the first ordinary chain short of its proposed tip,
+   and the slots after it wait for a later view (extending an exposure a withholding producer
+   already had above the certificate to blocks below it). This exposes a gap from the
+   implementation's DA-vote rule, which holds under every policy: a validator DA-votes only a
+   contiguous path above its newest durable certificate, whereas the specification's rule (iii)
+   measures from the greatest certified height below the block, so under `Endorsed` receiving a
+   certificate before its blocks never matters (positions start at the certificate) while under
+   `TipAnchored` such a voter never endorses those heights until the tip passes them. Monitor
+   `vote_short_chains`, `placement_sweep_halts` (split by proposal and extension pass), and
+   `proposal_certified_anchors` when enabling `TipAnchored`.
 3. The leader block includes the next tip commitment `H(previous_commitment, Tips(selected_vqc))`.
 4. The leader block, selected parent V-QC, and whether that parent still needs transmission are one
    durable signing/publication choice. The parent is included with the proposal exactly when the

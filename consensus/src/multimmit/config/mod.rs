@@ -29,16 +29,27 @@ pub(crate) use profile::{
 pub use protocol::{LeaderSchedule, Parameters, Protocol};
 use std::time::Duration;
 
-/// How a leader selects blocks above its proposal's certified anchor.
+/// How a leader selects anchors and blocks for each chain in its proposal.
 ///
-/// This is a local construction policy; both proposal forms have the same validation rules.
+/// This is a local construction policy; all proposal forms have the same validation rules.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ProposalPolicy {
-    /// Append the contiguous local DA-voted frontier, bounded by the pipeline depth.
+    /// Append the contiguous local DA-voted frontier above the highest held DA certificate,
+    /// bounded by the pipeline depth.
     #[default]
     Endorsed,
     /// Propose only the highest held DA certificate, or the parent tip if none is newer.
     Certified,
+    /// Propose the same block as [`Self::Endorsed`], anchored at the parent V-QC tip instead of the
+    /// held DA certificate whenever the local contiguous DA-voted path from the tip reaches that
+    /// block within the pipeline depth, falling back to the certificate otherwise.
+    ///
+    /// Intended for suites whose DA certificates list signatures (such as FN-DSA), where inlined
+    /// certificates dominate leader-block and V-QC size. See the
+    /// [proposal section](crate::multimmit::docs::state_machine#proposal) for tradeoffs and
+    /// liveness assumptions, and monitor `vote_short_chains`, `placement_sweep_halts`, and
+    /// `proposal_certified_anchors`.
+    TipAnchored,
 }
 
 /// An invalid protocol, tuning, or engine configuration.
