@@ -266,3 +266,111 @@ fn an_lqc_verified_below_the_finality_floor_still_places() {
     assert_eq!(placed[0].tip().height(), Height::new(1));
     assert_eq!(placed[0].above(), Height::zero());
 }
+
+#[test]
+fn machine_reports_proposal_and_extension_placement_halts() {
+    use crate::multimmit::{
+        machine::PlacementHalts,
+        types::{Anchor, ChainProposal},
+    };
+
+    // Proposal pass halt: chain 0 and chain 1 each propose one block, five voters endorse chain 1,
+    // and only three (below 3f + 1 = 4) endorse chain 0, so chain 0 falls short and defers chain 1.
+    let profile = Harness::observer().participants(6).profile();
+    let (mut machine, _) = start_profile(profile);
+    let protocol = machine.profile().protocol();
+    let codec = protocol.codec_config();
+    let proposals = protocol
+        .genesis()
+        .tips()
+        .iter()
+        .enumerate()
+        .map(|(index, tip)| {
+            let payloads = if index < 2 {
+                vec![digest(format!("proposed {index}").as_bytes())]
+            } else {
+                Vec::new()
+            };
+            ChainProposal::new(tip.chain(), Anchor::Tip(*tip), payloads, codec.pipeline_depth())
+                .unwrap()
+        })
+        .collect();
+    let proposed = LeaderBlock::new(
+        leader(&machine, 1).round(),
+        protocol.genesis().vqc(),
+        leader(&machine, 1).history(),
+        proposals,
+        codec,
+    )
+    .unwrap();
+    let proposal = observe(
+        &mut machine,
+        Artifact::LeaderBlock(SignedLeaderBlock::new(proposed.clone(), attestation(0))),
+    );
+    let accepted = machine.verify(&proposal, true, Until::CursorAdvance);
+    assert_eq!(accepted.placement_halts(), PlacementHalts::default());
+
+    let mut votes = Vec::new();
+    for signer in 0..5u32 {
+        let mut positions = vec![Position::new(0); codec.chains()];
+        if signer < 3 {
+            positions[0] = Position::new(1);
+        }
+        positions[1] = Position::new(1);
+        let body = VoteBody::for_leader(
+            DigestedLeader::new::<Sha256>(&proposed),
+            positions,
+            vec![Extension::empty(); codec.chains()],
+            codec,
+        )
+        .unwrap();
+        votes.push(Vote::new(body, attestation(signer)));
+    }
+    let certificate = Artifact::Lqc(lqc(&machine, proposed, &votes));
+    let certificate = observe(&mut machine, certificate);
+    let step = machine.verify(&certificate, true, Until::CursorAdvance);
+    assert_eq!(
+        step.placement_halts(),
+        PlacementHalts {
+            proposal: 1,
+            extension: 0,
+        }
+    );
+
+    // Extension pass halt: on an empty proposal, all five voters extend chain 1 (finalizing its
+    // extension), while two voters extend chain 0 (leaving chain 0 unsettled, since 2 + 1 > f = 1).
+    let (mut machine, _) = start_profile(Harness::observer().participants(6).profile());
+    let proposed = leader(&machine, 1);
+    let codec = machine.profile().codec();
+    let proposal = observe(
+        &mut machine,
+        Artifact::LeaderBlock(SignedLeaderBlock::new(proposed.clone(), attestation(0))),
+    );
+    machine.verify(&proposal, true, Until::CursorAdvance);
+    let mut votes = Vec::new();
+    for signer in 0..5u32 {
+        let mut extensions = vec![Extension::empty(); codec.chains()];
+        if signer < 2 {
+            extensions[0] = Extension::new(vec![digest(b"chain0 ext")], 1).unwrap();
+        }
+        extensions[1] = Extension::new(vec![digest(b"chain1 ext")], 1).unwrap();
+        let body = VoteBody::for_leader(
+            DigestedLeader::new::<Sha256>(&proposed),
+            vec![Position::new(0); codec.chains()],
+            extensions,
+            codec,
+        )
+        .unwrap();
+        votes.push(Vote::new(body, attestation(signer)));
+    }
+    let certificate = Artifact::Lqc(lqc(&machine, proposed, &votes));
+    let certificate = observe(&mut machine, certificate);
+    let step = machine.verify(&certificate, true, Until::CursorAdvance);
+    assert_eq!(
+        step.placement_halts(),
+        PlacementHalts {
+            proposal: 0,
+            extension: 1,
+        }
+    );
+}

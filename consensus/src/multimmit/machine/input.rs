@@ -11,6 +11,7 @@ use crate::{
             durability::{BarrierAck, ChangeKind, EffectCompletion, ReplayError},
             finality::{FinalityError, LqcAggregateCompletion},
             job::Generation,
+            placement::PlacementHalts,
             producer::{BuildCompletion, CustodyCancellation, CustodyCompletion, ProductionTimer},
             resolution::{CertificateCompletion, ResolutionCompletion, ResolutionError},
             verification::VerificationCompletion,
@@ -223,6 +224,8 @@ pub(crate) struct PollResult<S: Scheme, D: Digest> {
     pub(crate) activities: Vec<Activity<S, D>>,
     /// Vote-pass lifecycle events for tracing. They never influence protocol decisions.
     pub(crate) vote_builds: VoteBuilds,
+    /// Placement final-sweep halts recorded during this poll, for telemetry.
+    pub(crate) placement_halts: PlacementHalts,
 }
 
 impl<S: Scheme, D: Digest> PollResult<S, D> {
@@ -257,6 +260,8 @@ pub(crate) struct Step<S: Scheme, D: Digest> {
     pub(crate) status: StepStatus<D>,
     pub(crate) capabilities: Capabilities<S, D>,
     pub(crate) activities: Vec<Activity<S, D>>,
+    /// Placement final-sweep halts recorded during this step, for telemetry.
+    pub(crate) placement_halts: PlacementHalts,
 }
 
 impl<S: Scheme, D: Digest> Step<S, D> {
@@ -265,16 +270,24 @@ impl<S: Scheme, D: Digest> Step<S, D> {
             status,
             capabilities: capabilities.into(),
             activities: Vec::new(),
+            placement_halts: PlacementHalts::default(),
         }
     }
 
     /// Returns the result for a completion that belonged to a missing or prior-generation job.
-    pub(crate) const fn stale() -> Self {
+    pub(crate) fn stale() -> Self {
         Self {
             status: StepStatus::StaleCompletion,
             capabilities: Capabilities::new(),
             activities: Vec::new(),
+            placement_halts: PlacementHalts::default(),
         }
+    }
+
+    /// Returns placement final-sweep halts recorded during this step.
+    #[cfg(test)]
+    pub(crate) const fn placement_halts(&self) -> PlacementHalts {
+        self.placement_halts
     }
 
     /// Returns the input classification.
@@ -311,6 +324,7 @@ impl<S: Scheme, D: Digest> From<StepStatus<D>> for Step<S, D> {
             status,
             capabilities: Capabilities::new(),
             activities: Vec::new(),
+            placement_halts: PlacementHalts::default(),
         }
     }
 }
