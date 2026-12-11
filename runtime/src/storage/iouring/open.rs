@@ -36,6 +36,7 @@ use commonware_utils::sync::AsyncMutex;
 use once_cell::sync::OnceCell;
 use std::{
     fs::File,
+    mem::ManuallyDrop,
     ops::Deref,
     sync::{
         Arc, OnceLock, Weak,
@@ -54,7 +55,10 @@ pub(crate) struct Shared {
     /// succeeds or is rejected, and `None` once the filesystem rejected direct I/O for this open.
     /// Declared before `file` so both descriptors close before the hold is released.
     direct: OnceCell<Option<File>>,
-    file: Held,
+    /// Whether a helper thread is opening the direct descriptor.
+    direct_opening: AtomicBool,
+    /// Closed on a helper thread when the open drops, so no worker blocks in `close`.
+    file: ManuallyDrop<Held>,
     tracker: Tracker,
     /// Serializes kernel durability operations through terminal accounting.
     /// Only driver-owned futures may wait on this mutex. Permits are released while
@@ -71,15 +75,21 @@ pub(crate) struct Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        let Some(sender) = self.promise.take() else {
-            return;
-        };
-        self.pending.settle(
-            &self.key,
-            sender,
-            self.tracker.is_dirty(),
-            self.tracker.failure(),
-        );
+        if let Some(sender) = self.promise.take() {
+            self.pending.settle(
+                &self.key,
+                sender,
+                self.tracker.is_dirty(),
+                self.tracker.failure(),
+            );
+        }
+
+        // Close both descriptors on a helper thread. The directory hold travels with the file,
+        // so it is released only after both descriptors are closed.
+        // SAFETY: `file` is not used again after this point.
+        let file = unsafe { ManuallyDrop::take(&mut self.file) };
+        let direct = self.direct.take();
+        super::spawn_fs(move || drop((direct, file)));
     }
 }
 
@@ -88,7 +98,8 @@ impl Shared {
     pub(super) fn new(file: File, hold: Arc<Hold>, generation: &Generation) -> Arc<Self> {
         Arc::new(Self {
             direct: OnceCell::new(),
-            file: Held::new(file, hold),
+            direct_opening: AtomicBool::new(false),
+            file: ManuallyDrop::new(Held::new(file, hold)),
             tracker: Tracker::default(),
             durability: Arc::new(AsyncMutex::new(())),
             pending: generation.pending.clone(),
@@ -271,6 +282,23 @@ impl Shared {
         open_direct(&self.direct, &self.file)
     }
 
+    /// Whether uncached reads can use the direct descriptor now. While it is unopened, a helper
+    /// thread opens it and reads use buffered I/O, so no worker blocks in `open`.
+    pub(super) fn direct_ready(self: &Arc<Self>) -> bool {
+        match self.direct.get() {
+            Some(direct) => direct.is_some(),
+            None => {
+                if !self.direct_opening.swap(true, Ordering::AcqRel) {
+                    let shared = Arc::clone(self);
+                    super::spawn_fs(move || {
+                        let _ = shared.open_direct();
+                    });
+                }
+                false
+            }
+        }
+    }
+
     /// Return the direct descriptor if it is already open.
     pub(crate) fn direct_file(&self) -> Option<&File> {
         self.direct.get().and_then(Option::as_ref)
@@ -294,7 +322,8 @@ mod tests {
         pub(crate) fn detached(file: File, hold: Arc<Hold>) -> Arc<Self> {
             Arc::new(Self {
                 direct: OnceCell::new(),
-                file: Held::new(file, hold),
+                direct_opening: AtomicBool::new(false),
+                file: ManuallyDrop::new(Held::new(file, hold)),
                 tracker: Tracker::default(),
                 durability: Arc::new(AsyncMutex::new(())),
                 pending: Arc::new(Pending::default()),

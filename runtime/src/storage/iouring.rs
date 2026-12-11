@@ -349,6 +349,14 @@ impl crate::Storage for Storage {
     }
 }
 
+/// Runs blocking filesystem work on a helper thread without waiting for it.
+pub(crate) fn spawn_fs(work: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .name("storage-blocking".into())
+        .spawn(work)
+        .expect("failed to spawn storage thread");
+}
+
 /// Runs blocking filesystem work on a helper thread so it never stalls a ring worker.
 ///
 /// The work runs to completion even if the returned future is dropped.
@@ -469,9 +477,7 @@ impl Blob {
     /// Returns whether this read can use the descriptor. Filesystem rejection or any other failure
     /// to open the descriptor selects buffered I/O for this read.
     fn prepare_direct_read(&self, options: ReadOptions, reads_bytes: bool) -> bool {
-        reads_bytes
-            && options.contains(ReadOptions::DONT_CACHE)
-            && self.shared.open_direct().is_some()
+        reads_bytes && options.contains(ReadOptions::DONT_CACHE) && self.shared.direct_ready()
     }
 
     /// Register a read of the `len` bytes at physical `offset` on the current worker.
