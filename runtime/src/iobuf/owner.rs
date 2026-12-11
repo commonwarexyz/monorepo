@@ -123,7 +123,7 @@
 //!
 //! Clones, slices, and drops of the `IoBuf` touch only the record's refcount.
 //! The inner `Bytes` refcount is touched only at final release and by the
-//! `slice_ref` fast paths (partial `copy_to_bytes` drains and
+//! slicing fast paths (partial `copy_to_bytes` drains and
 //! `Bytes::from(IoBuf)` conversions of external-backed views).
 //!
 //! # Refcount state machine
@@ -680,7 +680,7 @@ pub(crate) enum Storage {
     Native { base: NonNull<u8>, layout: Layout },
     /// Caller-supplied [`Bytes`], kept alive while any handle remains. Every
     /// handle's view `ptr..ptr+len` lies within this value's range, as the
-    /// `slice_ref` conversion fast paths require.
+    /// slicing conversion fast paths require.
     External(Bytes),
 }
 
