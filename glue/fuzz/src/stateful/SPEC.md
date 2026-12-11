@@ -215,7 +215,8 @@ produces, and on whether a block verifies.
   deterministic restart driver, the real Stateful stack, and the safety predicates through a
   statically dispatched, harness-local backend abstraction. Adapter-specific
   code MUST be limited to database types and configuration, valid batch operations, sync-target
-  construction, and canonical-commitment extraction. The feature MUST NOT duplicate the complete
+  construction, canonical-commitment extraction, and reading back the keyed workload's state for
+  I14. The feature MUST NOT duplicate the complete
   runner or node stack for each adapter or add dynamic dispatch to the path through the Stateful
   actor and its adapter; the only erasure is the one R23 places at the consensus boundary.
 - **R23 — Consensus monomorphized per marshal variant.** The block type consensus carries MUST be
@@ -297,12 +298,13 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   dissemination-channel routing) and the type-erased application and reporter of R23.
 - `app.rs` — the correct application and the faulty application.
 - `backend.rs` — statically dispatched database types, configurations, valid workload operations,
-  and the shared commitment with its conversion to each adapter's sync target.
+  the shared commitment with its conversion to each adapter's sync target, and the closed form of
+  the keyed workload with its read-back (I14).
 - `probe.rs` — deterministic Probe topology, adversarial event driver, global source-state model,
   and Probe-specific oracles.
 - `state_sync.rs` — the late-joiner driver of R25.
 - `db_sync.rs` — the database-set driver of R26: set shapes, the serving and divergent history,
-  the peer wrapper, and the convergence, prune, replay, crash, and reopen checks.
+  the peer wrapper, and the convergence, prune, replay, crash, reopen, and read-back checks.
 - `torn_crash.rs` — the runtime crash with torn writes of §7.5: the crash plan, its fault
   configuration, and the phase loop that crashes and recovers the runtime.
 - `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart, and
@@ -405,8 +407,9 @@ Every target MUST use its bounded, deterministic structure below.
    themselves.
 4. **Measurement.** The run ends when every correct node applies the required heights past the
    script's last round, or the bounded timeout expires. Without a bound that is past the first 16
-   rounds. I1-I4 are checked over everything observed. A stalled run is not a liveness
-   failure.
+   rounds. I1-I4 and I14 are checked over everything observed. Both halves of the compromised
+   identity run the correct application's read-back too, so the primary half stays configured
+   like the correct nodes; their reads are not judged. A stalled run is not a liveness failure.
 
 Twins observations MUST be keyed by engine because the compromised halves share an identity.
 
@@ -420,7 +423,7 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    partitions are retained, forcing reconciliation and lazy recovery.
 3. **Measurement.** The run ends when every correct node applies the required heights or the bounded
    timeout expires. I1-I4 and I9 are checked using the same observations and predicates as
-   before. A stalled run is not a liveness failure.
+   before, and I14 for the `any` and `current` adapters. A stalled run is not a liveness failure.
 4. **Durability.** Every storage sync of an engine waits 16 scheduler turns before it reaches
    storage, so a crash can land while one is in flight; a restart aborts the engine and awaits its
    task before the partitions reopen; I13 is checked.
@@ -449,8 +452,9 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    started, so an in-flight sync is interrupted and resumed; the general restart schedule then
    runs over every node.
 4. **Measurement.** The run ends when every node, the joiner included, has applied the required
-   heights, or the bounded timeout expires. I1-I4, I9, and I10 are checked. A joiner whose
-   sync stalls because the serving nodes pruned what it needed is a healthy timeout.
+   heights, or the bounded timeout expires. I1-I4, I9, I10, and I14 are checked. The joiner's
+   first read-back, at the height above its sync anchor, reads every key the sync brought in. A
+   joiner whose sync stalls because the serving nodes pruned what it needed is a healthy timeout.
 5. **Durability.** As in §7.2: syncs wait 16 scheduler turns, a restart awaits the aborted
    engine, and I13 is checked.
 
@@ -475,7 +479,10 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    and advanced through the rest of the history by re-execution. If the history ends at the
    anchor, nothing is left to advance through, and the set is reopened there. Otherwise a runtime
    crash comes in a second pass (step 5), and the set is then rewound to the anchor and advanced
-   again. Every re-executed height MUST reproduce the recorded targets and roots.
+   again. Every re-executed height MUST reproduce the recorded targets and roots. The synced
+   set's members that hold the keyed workload are read back (I14) after convergence, after the
+   prune, after every re-executed height, and after every reopen. The serving and divergent sets
+   are not read.
 5. **Crash.** A height above the anchor and a crash point are drawn from the runtime RNG. The
    set is reopened at the anchor on a context whose syncs suspend, a crash plan is drawn and
    armed, and the set re-executes the heights below the drawn one, each finalization awaited,
@@ -488,8 +495,9 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    clean plan loses every write no completed sync covered; a torn plan keeps a prefix or a
    scattered part of each.
    On the recovered runtime the set reopens at the height before the crash height, the last
-   durable one, which MUST restore its recorded targets and roots; it then re-executes the rest
-   of the history and goes on with the rewind of step 4.
+   durable one, which MUST restore its recorded targets and roots and pass the read-back of I14,
+   with the crash height's keys absent; it then re-executes the rest of the history and goes on
+   with the rewind of step 4.
 
 ## 8. Invariants (must hold at the measurement point)
 
@@ -499,7 +507,10 @@ state-sync targets, with both compromised halves excluded from the Twins compari
 to every target. I7-I8 apply to the probe target. I9 applies to every cluster target that prunes,
 I10 to the state-sync target, and I11 to the database-set target. I12 applies to the probe target
 and to every cluster target. I13 applies to the restart, database-adapter, and state-sync
-targets.
+targets. I14 applies to correct nodes in the Twins, restart, database-adapter, and state-sync
+targets whose adapter is `any` or `current`, and to the members of those adapters in the
+database-set target. The immutable, keyless, and compact adapters keep no keyed state that the
+workload of R19 can read back, so they read nothing.
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
@@ -602,6 +613,34 @@ targets.
   The first delivery after the start MUST be at least `marshal_durable + 1`, or 0 when
   `marshal_durable` is absent, and at most `max_inflight + 1`, or 0 when there is no
   `max_inflight`.
+- **I14 — Applied-state fold.** The keyed workload of `any` and `current` writes, at height `k`,
+  the counter key with the counter's value plus the transition's bump, and the height key of `k`
+  with `k`. Every correct block applies the bump 1, so a node that applied height `h` MUST hold
+  the counter key with `h`, the height key of every `k` in `1..=h` with `k`, and no height key of
+  `h + 1..=m`, where `m` is the highest height the node applied before. This closed form is a
+  function of `h` alone. A fold over a node's `finalized` calls is not the model: those calls
+  skip the heights a peer sync brings in and repeat heights after a crash. The observable is the
+  value `get` returns for each key, read by the correct application in `finalized` while the
+  database holds exactly height `h`, and recorded with the height. Every application of a height
+  reads the counter, the height key of `h`, and the height keys of `h + 1..=m`; the first
+  application after each start, and every application of a height that is a power of two, read
+  every height key of `1..=h`. A read that fails, a counter or a height key of `1..=h` that is
+  absent or holds another value, and a height key of `h + 1..=m` that is present each violate
+  I14. In the database-set target the same closed form holds for every synced member that keeps
+  the keyed workload, at every point §7.5 names, with every height key of `1..=h` read and the
+  absent keys running to the newest height the serving set applied. The canonical root
+  authenticates the operation log but not the index that `get` searches, so a key the index lost
+  or kept after a rewind leaves every root, and with it I2, unchanged. A state that every correct
+  node holds identically wrong is invisible to I2; I14 checks it against the model.
+
+  An I14 failure while I1 and I2 pass means every correct node holds the same wrong state, so the
+  model or the system under test is wrong. It is reported as a candidate defect once it
+  reproduces on a minimal input, its expected values are checked against the closed form for
+  that height, and harness timing is ruled out. A read of the same key after a fresh reopen of
+  the same partitions then classifies it: a fault the reopen clears is in the in-memory index, a
+  fault it reproduces is in the stored state. Both classes are candidate defects. A mismatch
+  traced to the harness, such as a read at a height the database does not hold, is fixed in the
+  harness.
 
 An invariant MUST NOT be disabled, weakened, or narrowed to make a configuration pass. A
 configuration that cannot satisfy one is either a reportable defect or an exclusion recorded in §9;
@@ -655,7 +694,9 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
 
 5. **The regression suite passes.**
    `cargo nextest run -p commonware-glue-fuzz stateful::` runs every fixed-input scenario and
-   reports all tests passing, exercising I1-I4, I6, I9-I11, and I13 (R15; acceptance criterion 2).
+   reports all tests passing, exercising I1-I4, I6, I9-I11, I13, and I14 (R15; acceptance
+   criterion 2). Every fixed input's report, without the read-back counts, is pinned: reading the
+   state back must not change what any run measures.
    The state-sync scenarios include one that interrupts the joiner's sync and one that restarts
    the joiner after its sync completed; the database-set scenarios run every set shape against
    a static history, a moving tip, and peers that answer almost only from the divergent set, and
@@ -693,9 +734,12 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
 
    Each run reports how many correct nodes were observed, how many heights were compared under I1,
    how many database-state comparisons were made under I2, how many verdict pairs were compared
-   under I3, and how many restarts were executed. Across the suite every one of these counts MUST
-   be above zero. A run that stalled and measured nothing MUST be reported as unmeasured, with its
-   reason, and never counted as passing.
+   under I3, how many restarts were executed, and how many read-backs and keys were checked under
+   I14 (`fold_checks`, `fold_keys`; the database-set target reports `read_backs`). Across the
+   suite every one of these counts MUST be above zero. A run that stalled and measured nothing
+   MUST be reported as unmeasured, with its reason, and never counted as passing; a cluster run
+   over `any` or `current`, and a database-set run whose set holds one of them, with no I14
+   read-back is unmeasured too.
 
    As a negative control, an auditor perturbs the database root observed for one correct engine at
    one height, after Stateful's sync-target validation, and confirms the suite fails under I2 while
@@ -703,6 +747,14 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    check does not without relying on an application-level divergence, which Stateful rejects
    earlier. `invariants.rs` MUST NOT be changed for this control: the defect is introduced at the
    observation boundary, not in the check.
+
+   I14 has three negative controls of its own, each a test-only fault that no fuzz input can
+   reach. The shared workload writes the counter one above its value at one height, or skips the
+   height key at one height, on every node: every correct node then holds the same wrong state,
+   so I1 and I2 pass and I14 fails, in a cluster target and in the database-set target, where the
+   serving and synced sets agree and I11 passes too. The value one engine reads at one height is
+   perturbed after the read, at the observation boundary: I14 fails, I1 and I2 pass, and
+   `invariants.rs` is unchanged.
 
 Passing steps 1-7, plus the negative control in step 8, constitutes acceptance of this
 specification.

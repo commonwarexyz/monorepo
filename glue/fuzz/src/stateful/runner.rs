@@ -101,10 +101,14 @@ pub struct RunReport {
 }
 
 impl RunReport {
+    /// The report of a run that never started. `keyed` says whether its
+    /// adapter keeps the keyed workload, whose read-backs are then counted as
+    /// zero rather than absent.
     pub(super) const fn skipped(
         target: &'static str,
         database: &'static str,
         marshal: &'static str,
+        keyed: bool,
         outcome: Outcome,
     ) -> Self {
         Self {
@@ -123,6 +127,8 @@ impl RunReport {
                 sync_starts: 0,
                 synced_nodes: 0,
                 restarts: 0,
+                fold_checks: if keyed { Some(0) } else { None },
+                fold_keys: 0,
             },
         }
     }
@@ -139,7 +145,7 @@ impl fmt::Display for RunReport {
             f,
             "[{}] database={} marshal={} outcome={} correct_nodes={} chain_heights={} \
              unlinked_anchors={} state_comparisons={} verdict_comparisons={} retention_checks={} \
-             prunes={} sync_starts={} synced_nodes={} restarts={}{}",
+             prunes={} sync_starts={} synced_nodes={} restarts={} fold_checks={} fold_keys={}{}",
             self.target,
             self.database,
             self.marshal,
@@ -154,8 +160,19 @@ impl fmt::Display for RunReport {
             self.counts.sync_starts,
             self.counts.synced_nodes,
             self.counts.restarts,
+            self.counts
+                .fold_checks
+                .map_or_else(|| "-".to_string(), |checks| checks.to_string()),
+            self.counts.fold_keys,
             if self.measured() {
                 ""
+            } else if (Counts {
+                fold_checks: None,
+                ..self.counts
+            })
+            .measured()
+            {
+                " UNMEASURED (nothing was read back)"
             } else {
                 " UNMEASURED (nothing was compared)"
             },
@@ -723,17 +740,24 @@ pub(super) fn measure<B: Backend, M: Marshal, EC>(
     invariants::check_durability_bracket(&correct, MAX_PENDING_ACKS.get());
     let (chain_heights, unlinked_anchors) =
         invariants::check_chain_of_blocks(&correct, genesis.digest());
+    let state_comparisons = invariants::check_state_agreement(&correct);
+    let verdict_comparisons = invariants::check_verdict_agreement(&correct);
+    // I14 comes after I1-I3, so a state every correct node holds identically
+    // wrong is told apart from one they disagree on.
+    let (fold_checks, fold_keys) = invariants::check_state_fold(&correct);
     let counts = Counts {
         correct_nodes: correct.len(),
         chain_heights,
         unlinked_anchors,
-        state_comparisons: invariants::check_state_agreement(&correct),
-        verdict_comparisons: invariants::check_verdict_agreement(&correct),
+        state_comparisons,
+        verdict_comparisons,
         retention_checks,
         prunes,
         sync_starts,
         synced_nodes,
         restarts: observations.iter().map(EngineObservations::restarts).sum(),
+        fold_checks: B::KEYED.then_some(fold_checks),
+        fold_keys,
     };
     RunReport {
         target,
@@ -747,4 +771,111 @@ pub(super) fn measure<B: Backend, M: Marshal, EC>(
 /// The downtime a scheduled restart waits between abort and rejoin.
 pub(super) const fn downtime() -> Duration {
     RESTART_DOWNTIME
+}
+
+/// Pinned measurements of fixed inputs, so a change that must leave every run
+/// as it was can show that it did.
+#[cfg(test)]
+pub(super) mod pins {
+    use super::RunReport;
+
+    /// What a cluster run measured, in the report's order, without the counts
+    /// of the applied-state read-back: reading the state back must leave every
+    /// other count as it was.
+    pub(in super::super) fn cluster(report: &RunReport) -> String {
+        let counts = &report.counts;
+        format!(
+            "{} {} {} {} {} {} {} {} {} {} {}",
+            report.outcome,
+            counts.correct_nodes,
+            counts.chain_heights,
+            counts.unlinked_anchors,
+            counts.state_comparisons,
+            counts.verdict_comparisons,
+            counts.retention_checks,
+            counts.prunes,
+            counts.sync_starts,
+            counts.synced_nodes,
+            counts.restarts,
+        )
+    }
+
+    /// Asserts that every measured line equals its pin, naming each that does
+    /// not and printing every measured line in the form a pin takes.
+    pub(in super::super) fn assert_pinned(measured: &[String], pinned: &[&str]) {
+        let changed: Vec<String> = measured
+            .iter()
+            .zip(pinned)
+            .enumerate()
+            .filter(|(_, (measured, pinned))| measured != *pinned)
+            .map(|(index, (measured, pinned))| {
+                format!("#{index}: pinned {pinned:?}, measured {measured:?}")
+            })
+            .collect();
+        assert!(
+            changed.is_empty() && measured.len() == pinned.len(),
+            "{} of {} pinned reports changed, {} measured:\n{}\nmeasured:\n{}",
+            changed.len(),
+            pinned.len(),
+            measured.len(),
+            changed.join("\n"),
+            measured
+                .iter()
+                .map(|line| format!("{line:?},"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A report whose every count is above zero, with `fold_checks` read-backs.
+    fn report(fold_checks: Option<usize>) -> RunReport {
+        RunReport {
+            target: "test",
+            database: "any",
+            marshal: "standard",
+            outcome: Outcome::Suffix,
+            counts: Counts {
+                correct_nodes: 4,
+                chain_heights: 1,
+                unlinked_anchors: 0,
+                state_comparisons: 1,
+                verdict_comparisons: 1,
+                retention_checks: 1,
+                prunes: 0,
+                sync_starts: 0,
+                synced_nodes: 0,
+                restarts: 0,
+                fold_checks,
+                fold_keys: 2,
+            },
+        }
+    }
+
+    /// An unmeasured report names its reason: no read-back when that alone
+    /// is missing, nothing compared otherwise.
+    #[test]
+    fn an_unmeasured_report_names_its_reason() {
+        assert!(report(Some(1)).measured());
+        assert!(report(None).measured());
+        assert!(
+            report(Some(0))
+                .to_string()
+                .ends_with(" UNMEASURED (nothing was read back)")
+        );
+        let keyed = RunReport::skipped("test", "any", "standard", true, Outcome::NoCase);
+        assert_eq!(keyed.counts.fold_checks, Some(0));
+        assert!(
+            keyed
+                .to_string()
+                .ends_with(" UNMEASURED (nothing was compared)")
+        );
+        let plain = RunReport::skipped("test", "keyless", "standard", false, Outcome::NoCase);
+        assert_eq!(plain.counts.fold_checks, None);
+        assert!(plain.to_string().contains(" fold_checks=- "));
+    }
 }

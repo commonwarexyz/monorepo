@@ -6,7 +6,7 @@
 //! keyed by engine rather than by identity because the compromised identity's
 //! two halves share a key.
 
-use super::{Digest, app::Block, marshal::Marshal};
+use super::{Digest, app::Block, backend::StateFold, marshal::Marshal};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Block as _, Heightable as _, Reporter,
@@ -65,6 +65,8 @@ struct Records {
     /// Every height applied so far, in order, so a subscriber that arrives
     /// after the fact still sees what it missed.
     applied: Vec<(Height, View)>,
+    /// Every read-back of the keyed workload's state, in order.
+    folds: Vec<StateFold>,
     /// Subscribers woken when a height is applied and committed.
     waiters: Vec<mpsc::UnboundedSender<(Height, View)>>,
 }
@@ -110,9 +112,11 @@ impl EngineObservations {
             root,
             prune_floor,
             oldest_retained,
+            fold,
         } = applied;
         let mut records = self.0.lock();
         records.states.entry(height).or_default().insert(root);
+        records.folds.extend(fold);
         let new_max = records.max_applied.is_none_or(|max| height > max);
         if new_max {
             records.max_applied = Some(height);
@@ -157,6 +161,24 @@ impl EngineObservations {
         } else {
             entry.rejected = true;
         }
+    }
+
+    /// What the read-back at the next applied height covers: the highest
+    /// height this engine applied before it, across restarts, and whether it
+    /// applied nothing since it last started.
+    pub(super) fn fold_scope(&self) -> (Option<Height>, bool) {
+        let records = self.0.lock();
+        let fresh = records
+            .timeline
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::Startup(_) => Some(true),
+                Event::Applied(_) => Some(false),
+                Event::Delivered(..) => None,
+            })
+            .unwrap_or(true);
+        (records.max_applied, fresh)
     }
 
     pub(super) fn note_restart(&self) {
@@ -207,6 +229,10 @@ impl EngineObservations {
     fn floors(&self) -> BTreeMap<Height, u64> {
         self.0.lock().floors.clone()
     }
+
+    fn folds(&self) -> Vec<StateFold> {
+        self.0.lock().folds.clone()
+    }
 }
 
 /// What the application observed when one height was applied.
@@ -221,6 +247,9 @@ pub(super) struct Applied {
     /// The oldest operation location the database still retained, when the
     /// adapter's retention is observable.
     pub(super) oldest_retained: Option<u64>,
+    /// What reading the keyed workload's state back found, when the adapter
+    /// keeps keyed state.
+    pub(super) fold: Option<StateFold>,
 }
 
 /// One entry of an engine's timeline.
@@ -340,16 +369,23 @@ pub struct Counts {
     pub synced_nodes: usize,
     /// Restarts executed.
     pub restarts: usize,
+    /// Read-backs of the applied state judged under I14, or `None` for an
+    /// adapter whose workload keeps no keyed state to read back.
+    pub fold_checks: Option<usize>,
+    /// Keys those read-backs read.
+    pub fold_keys: usize,
 }
 
 impl Counts {
-    /// Whether every check compared something.
+    /// Whether every check compared something, the read-back of I14
+    /// included for an adapter that keeps keyed state.
     pub const fn measured(&self) -> bool {
         self.correct_nodes > 0
             && self.chain_heights > 0
             && self.unlinked_anchors == 0
             && self.state_comparisons > 0
             && self.verdict_comparisons > 0
+            && !matches!(self.fold_checks, Some(0))
     }
 }
 
@@ -980,10 +1016,38 @@ fn check_restart_bracket(engine: usize, timeline: &[Event], window: usize) {
     }
 }
 
+/// I14: every read-back a correct node took of the keyed workload's state
+/// matched the closed form at the height it applied.
+///
+/// The judging happens where the state is read, against the closed form the
+/// workload's keys come from; this check fails the run on the first
+/// read-back that departed from it. Returns the number of read-backs and the
+/// keys they read.
+pub(super) fn check_state_fold(nodes: &[CorrectNode<'_>]) -> (usize, usize) {
+    let (mut checks, mut keys) = (0, 0);
+    for (engine, observations) in nodes {
+        for fold in observations.folds() {
+            if let Some(mismatch) = &fold.mismatch {
+                panic!(
+                    "I14 violated: engine{engine} applied height {} but {mismatch}",
+                    fold.height
+                );
+            }
+            checks += 1;
+            keys += fold.keys;
+        }
+    }
+    (checks, keys)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::{app::Block, backend::StateCommitment, marshal::Standard};
+    use crate::stateful::{
+        app::Block,
+        backend::{FoldKey, FoldMismatch, StateCommitment, u64_to_digest},
+        marshal::Standard,
+    };
     use commonware_consensus::{
         simplex::types::Context,
         types::{Epoch, View},
@@ -1433,6 +1497,8 @@ mod tests {
             sync_starts: 1,
             synced_nodes: 0,
             restarts: 0,
+            fold_checks: None,
+            fold_keys: 0,
         };
         assert!(!counts.measured());
     }
@@ -1456,7 +1522,104 @@ mod tests {
             root: digest(root),
             prune_floor: Some(floor),
             oldest_retained: Some(oldest),
+            fold: None,
         }
+    }
+
+    /// An application of `height` whose read-back of the keyed state read
+    /// two keys and found `mismatch`.
+    fn folded(height: u64, mismatch: Option<FoldMismatch>) -> Applied {
+        Applied {
+            fold: Some(StateFold {
+                height,
+                counter: Some(height),
+                keys: 2,
+                mismatch,
+            }),
+            ..applied(height, b"root", 0, 0)
+        }
+    }
+
+    #[test]
+    fn state_fold_counts_every_read_back() {
+        let node = EngineObservations::new();
+        node.record_applied(folded(1, None));
+        node.record_applied(folded(2, None));
+        node.record_applied(applied(3, b"root", 0, 0));
+        assert_eq!(check_state_fold(&[(0, &node)]), (2, 4));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "I14 violated: engine1 applied height 2 but the height key of 3 held 3, \
+                               expected nothing"
+    )]
+    fn state_fold_rejects_a_present_key_above_the_height() {
+        let left = EngineObservations::new();
+        let right = EngineObservations::new();
+        left.record_applied(folded(2, None));
+        right.record_applied(folded(1, None));
+        right.record_applied(folded(
+            2,
+            Some(FoldMismatch::Value {
+                key: FoldKey::Height(3),
+                expected: None,
+                found: Some(u64_to_digest(3)),
+            }),
+        ));
+        check_state_fold(&[(0, &left), (1, &right)]);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "I14 violated: engine0 applied height 1 but the read-back failed: lost"
+    )]
+    fn state_fold_rejects_a_failed_read() {
+        let node = EngineObservations::new();
+        node.record_applied(folded(1, Some(FoldMismatch::Read("lost".to_string()))));
+        check_state_fold(&[(0, &node)]);
+    }
+
+    /// The read-back reads every key at the first application after each
+    /// start, and its absent keys run to the highest height applied before,
+    /// across restarts.
+    #[test]
+    fn fold_scope_follows_starts_and_applications() {
+        let node = EngineObservations::new();
+        assert_eq!(node.fold_scope(), (None, true));
+        node.note_startup(sync_start());
+        assert_eq!(node.fold_scope(), (None, true));
+        node.record_applied(applied(1, b"a", 0, 0));
+        node.record_applied(applied(2, b"b", 0, 0));
+        assert_eq!(node.fold_scope(), (Some(Height::new(2)), false));
+        node.note_startup(sync_start());
+        node.record_delivery(&block(1, b"a"));
+        assert_eq!(node.fold_scope(), (Some(Height::new(2)), true));
+        node.record_applied(applied(1, b"a", 0, 0));
+        assert_eq!(node.fold_scope(), (Some(Height::new(2)), false));
+    }
+
+    /// A run over an adapter that keeps keyed state is unmeasured without a
+    /// read-back; a run over one that keeps none is not held to it.
+    #[test]
+    fn a_keyed_run_without_read_backs_is_unmeasured() {
+        let counts = |fold_checks| Counts {
+            correct_nodes: 4,
+            chain_heights: 1,
+            unlinked_anchors: 0,
+            state_comparisons: 1,
+            verdict_comparisons: 1,
+            retention_checks: 0,
+            prunes: 0,
+            sync_starts: 0,
+            synced_nodes: 0,
+            restarts: 0,
+            fold_checks,
+            fold_keys: 0,
+        };
+        assert!(!counts(Some(0)).measured());
+        assert!(counts(Some(1)).measured());
+        assert!(counts(None).measured());
     }
 
     #[test]
