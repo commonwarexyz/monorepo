@@ -74,14 +74,18 @@ pub use crate::secp256r1::certificate as secp256r1;
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, Read,
-    ReadExt, Write, types::lazy::Lazy, util::max_items_size,
+    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg,
+    Read, ReadExt, Write, types::lazy::Lazy, util::max_items_size,
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
     Array, Faults, Participant, Widen, bitmap::BitMap, iter::NonEmpty, ordered::Set,
 };
-use core::{fmt::Debug, hash::Hash};
+use core::{
+    fmt::Debug,
+    hash::Hash,
+    num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
+};
 use rand_chacha::ChaCha20Rng;
 use rand_core::{CryptoRng, SeedableRng};
 #[cfg(feature = "std")]
@@ -931,8 +935,17 @@ impl<S: Scheme + UnboundedCodec, Sc: Clone + Send + Sync + 'static> crate::certi
 
 /// Derives a certificate codec configuration for a specific `Scope`.
 ///
-/// Single-scheme configurations (`()` and `usize`) do not vary by scope and return themselves.
-/// Indexed configurations resolve `scope` to the active era's configuration.
+/// A configuration that does not depend on the scope returns itself. That holds for `()`, the
+/// unsigned integers and their non-zero forms, and [`RangeCfg`], which together with tuples are
+/// the configurations the types of `commonware-codec` read with. A tuple resolves each of its
+/// elements. Indexed configurations resolve `scope` to the active era's configuration.
+///
+/// ```text
+///   configuration                  for_scope(scope)
+///   (), usize, RangeCfg<T>, ...    itself
+///   (A, B)                         (A.for_scope(scope), B.for_scope(scope))
+///   indexed Config                 the configuration of the era of scope
+/// ```
 pub trait ScopeCfg<Scope>: Clone + Send + Sync + 'static {
     /// Returns the certificate codec configuration for `scope`.
     fn for_scope(&self, scope: Scope) -> Result<Self, CodecError>;
@@ -944,11 +957,66 @@ impl<Scope> ScopeCfg<Scope> for () {
     }
 }
 
-impl<Scope> ScopeCfg<Scope> for usize {
+/// Implements [`ScopeCfg`] for configurations that are a plain limit.
+macro_rules! impl_scope_cfg_identity {
+    ($($cfg:ty),+ $(,)?) => {
+        $(
+            impl<Scope> ScopeCfg<Scope> for $cfg {
+                fn for_scope(&self, _scope: Scope) -> Result<Self, CodecError> {
+                    Ok(*self)
+                }
+            }
+        )+
+    };
+}
+
+impl_scope_cfg_identity!(
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    NonZeroU8,
+    NonZeroU16,
+    NonZeroU32,
+    NonZeroU64,
+    NonZeroUsize,
+);
+
+impl<Scope, T> ScopeCfg<Scope> for RangeCfg<T>
+where
+    T: Copy + PartialOrd + Send + Sync + 'static,
+{
     fn for_scope(&self, _scope: Scope) -> Result<Self, CodecError> {
         Ok(*self)
     }
 }
+
+/// Implements [`ScopeCfg`] for a tuple of configurations, as `commonware-codec` composes them.
+macro_rules! impl_scope_cfg_for_tuple {
+    ($($cfg:ident),+) => {
+        impl<Scope: Copy, $($cfg: ScopeCfg<Scope>),+> ScopeCfg<Scope> for ($($cfg,)+) {
+            fn for_scope(&self, scope: Scope) -> Result<Self, CodecError> {
+                #[allow(non_snake_case)]
+                let ($($cfg,)+) = self;
+                Ok(($($cfg.for_scope(scope)?,)+))
+            }
+        }
+    };
+}
+
+impl_scope_cfg_for_tuple!(A);
+impl_scope_cfg_for_tuple!(A, B);
+impl_scope_cfg_for_tuple!(A, B, C);
+impl_scope_cfg_for_tuple!(A, B, C, D);
+impl_scope_cfg_for_tuple!(A, B, C, D, E);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I, J);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I, J, K);
+impl_scope_cfg_for_tuple!(A, B, C, D, E, F, G, H, I, J, K, L);
 
 // Modules containing #[macro_export] macros must use verbose cfg.
 #[cfg(not(any(
@@ -1006,7 +1074,7 @@ mod tests {
         ed25519::{PrivateKey, Signature},
         sha256::Digest as Sha256Digest,
     };
-    use commonware_codec::{Decode, Encode, varint::MAX_U32_VARINT_SIZE};
+    use commonware_codec::{Decode, Encode, RangeCfg, varint::MAX_U32_VARINT_SIZE};
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_utils::{
@@ -1294,6 +1362,36 @@ mod tests {
         let result =
             verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
         assert_eq!(result, vec![false]);
+    }
+
+    /// Configuration that depends on the scope: it resolves to the scope, or fails for scope zero.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ByScope(u64);
+
+    impl ScopeCfg<u64> for ByScope {
+        fn for_scope(&self, scope: u64) -> Result<Self, CodecError> {
+            if scope == 0 {
+                return Err(CodecError::Invalid("ByScope", "unknown scope"));
+            }
+            Ok(Self(scope))
+        }
+    }
+
+    #[test]
+    fn test_scope_cfg_of_codec_configurations() {
+        // A configuration that does not depend on the scope returns itself.
+        let range = RangeCfg::new(1..=8usize);
+        assert_eq!(range.for_scope(7u64).unwrap(), range);
+        assert_eq!(16usize.for_scope(7u64).unwrap(), 16);
+        let one = core::num::NonZeroU32::MIN;
+        assert_eq!(one.for_scope(7u64).unwrap(), one);
+        let nested = (range, ((), 3u64));
+        assert_eq!(nested.for_scope(7u64).unwrap(), nested);
+
+        // A tuple resolves each of its elements, and fails if one of them fails.
+        let mixed = (range, ByScope(1));
+        assert_eq!(mixed.for_scope(7).unwrap(), (range, ByScope(7)));
+        assert!(mixed.for_scope(0).is_err());
     }
 
     #[test]

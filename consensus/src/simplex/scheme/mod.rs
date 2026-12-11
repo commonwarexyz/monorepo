@@ -518,3 +518,98 @@ mod indexed_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::BufMut;
+    use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Write};
+    use commonware_cryptography::{ed25519::PublicKey, sha256::Digest as Sha256Digest};
+    use commonware_parallel::Strategy;
+    use rand_core::CryptoRng;
+
+    /// Certificate of a scheme defined outside this workspace. Its encoding does not depend on
+    /// the epoch, and it reads with a configuration that commonware-codec defines.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct Opaque(Vec<u8>);
+
+    impl Write for Opaque {
+        fn write(&self, buf: &mut impl BufMut) {
+            self.0.write(buf);
+        }
+    }
+
+    impl EncodeSize for Opaque {
+        fn encode_size(&self) -> usize {
+            self.0.encode_size()
+        }
+    }
+
+    impl Read for Opaque {
+        type Cfg = (RangeCfg<usize>, ());
+
+        fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
+            Ok(Self(Vec::read_cfg(buf, cfg)?))
+        }
+    }
+
+    /// Verifier of [Opaque] certificates.
+    #[derive(Clone, Debug)]
+    struct OpaqueVerifier;
+
+    impl Verifier for OpaqueVerifier {
+        type Subject<'a, D: Digest> = Subject<'a, D>;
+        type Faults = N3f1;
+        type Name = PublicKey;
+        type Certificate = Opaque;
+
+        fn verify_certificate<R, D>(
+            &self,
+            _: &mut R,
+            _: Self::Subject<'_, D>,
+            _: &Self::Certificate,
+            _: &impl Strategy,
+        ) -> bool
+        where
+            R: CryptoRng,
+            D: Digest,
+        {
+            true
+        }
+
+        fn is_batchable() -> bool {
+            false
+        }
+
+        fn max_certificate_size(_: u32) -> usize {
+            64
+        }
+
+        fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
+            (RangeCfg::new(..=64), ())
+        }
+    }
+
+    /// Returns the configuration `verifier` decodes a certificate of `epoch` with.
+    fn config_of<S: CertificateVerifier<Sha256Digest>>(
+        verifier: &S,
+        epoch: Epoch,
+    ) -> <<S as Verifier>::Certificate as Read>::Cfg {
+        verifier
+            .certificate_codec_config()
+            .for_scope(epoch)
+            .expect("configuration must resolve for the epoch")
+    }
+
+    #[test]
+    fn codec_configuration_satisfies_the_certificate_bound() {
+        // A single-scheme certificate decodes with the same configuration in every epoch.
+        let verifier = OpaqueVerifier;
+        for epoch in [0, 7] {
+            assert_eq!(
+                config_of(&verifier, Epoch::new(epoch)),
+                verifier.certificate_codec_config()
+            );
+        }
+    }
+}
