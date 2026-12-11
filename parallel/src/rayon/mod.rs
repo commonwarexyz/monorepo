@@ -207,6 +207,10 @@ pub struct ThreadPoolBuilder {
     /// The width of each worker group, or zero for one group.
     group_width: usize,
 
+    /// Explicit group widths in group order, which take precedence over `group_width` when they
+    /// are all nonzero and sum to the thread count.
+    group_widths: Option<Box<[usize]>>,
+
     /// The thread we're building *from* will also be part of the pool.
     use_current_thread: bool,
 
@@ -231,8 +235,8 @@ type StartHandler = dyn Fn(WorkerPosition) + Send + Sync;
 /// A worker's position in its pool, passed to the closures set with
 /// [`ThreadPoolBuilder::thread_name`] and [`ThreadPoolBuilder::start_handler`].
 ///
-/// A pool's workers form consecutive groups, each of the same width except possibly the last.
-/// A pool built directly from a [`ThreadPoolBuilder`] has one group holding every worker.
+/// A pool's workers form consecutive groups. A pool built directly from a [`ThreadPoolBuilder`]
+/// has one group holding every worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkerPosition {
     /// The worker's index in the pool, from zero.
@@ -250,6 +254,7 @@ impl ThreadPoolBuilder {
         Self {
             num_threads,
             group_width: 0,
+            group_widths: None,
             use_current_thread: false,
             get_thread_name: None,
             stack_size: None,
@@ -268,14 +273,24 @@ impl ThreadPoolBuilder {
         self.num_threads.get()
     }
 
-    /// Get the width of the groups a pool of `n_threads` threads is split into.
-    /// See `group_width()` for more information.
-    const fn get_group_width(&self, n_threads: usize) -> usize {
-        if self.group_width == 0 || self.group_width > n_threads {
+    /// Get the width of each group a pool of `n_threads` threads is split into, in group order.
+    /// See `group_width()` and `group_widths()` for more information.
+    fn get_group_widths(&self, n_threads: usize) -> Box<[usize]> {
+        if let Some(widths) = &self.group_widths
+            && widths.iter().all(|&width| width > 0)
+            && widths.iter().sum::<usize>() == n_threads
+        {
+            return widths.clone();
+        }
+        let width = if self.group_width == 0 || self.group_width > n_threads {
             n_threads
         } else {
             self.group_width
-        }
+        };
+        (0..n_threads)
+            .step_by(width.max(1))
+            .map(|start| Ord::min(width, n_threads - start))
+            .collect()
     }
 
     /// Splits the workers into consecutive groups of `width` workers, the last one narrower when
@@ -286,6 +301,15 @@ impl ThreadPoolBuilder {
     /// count, or you do not call this function, all workers form one group.
     pub(crate) const fn group_width(mut self, width: usize) -> Self {
         self.group_width = width;
+        self
+    }
+
+    /// Splits the workers into consecutive groups of the given widths, in group order. The
+    /// widths apply only when every width is nonzero and they sum to the thread count the pool
+    /// creates. Otherwise [`Self::group_width`] decides.
+    #[commonware_macros::stability(ALPHA)]
+    pub(crate) fn group_widths(mut self, widths: impl Into<Box<[usize]>>) -> Self {
+        self.group_widths = Some(widths.into());
         self
     }
 
@@ -326,6 +350,12 @@ impl ThreadPoolBuilder {
     pub const fn use_current_thread(mut self) -> Self {
         self.use_current_thread = true;
         self
+    }
+
+    /// Whether the pool takes over the building thread as worker 0.
+    #[commonware_macros::stability(ALPHA)]
+    pub(crate) const fn uses_current_thread(&self) -> bool {
+        self.use_current_thread
     }
 
     /// Get the stack size of the worker threads
@@ -369,6 +399,16 @@ impl ThreadPoolBuildError {
     const fn new(kind: ErrorKind) -> Self {
         Self { kind }
     }
+
+    /// The error of a plan with CPU masks for a builder that takes over the current thread, whose
+    /// mask the pool does not own.
+    #[commonware_macros::stability(ALPHA)]
+    pub(crate) fn planned_current_thread() -> Self {
+        Self::new(ErrorKind::IOError(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a pool planned with CPU masks cannot take over the current thread",
+        )))
+    }
 }
 
 const CURRENT_THREAD_ALREADY_IN_POOL: &str =
@@ -397,6 +437,7 @@ impl fmt::Debug for ThreadPoolBuilder {
         let Self {
             ref num_threads,
             ref group_width,
+            ref group_widths,
             ref use_current_thread,
             ref get_thread_name,
             ref stack_size,
@@ -418,6 +459,7 @@ impl fmt::Debug for ThreadPoolBuilder {
         f.debug_struct("ThreadPoolBuilder")
             .field("num_threads", num_threads)
             .field("group_width", group_width)
+            .field("group_widths", group_widths)
             .field("use_current_thread", use_current_thread)
             .field("get_thread_name", &get_thread_name)
             .field("stack_size", &stack_size)

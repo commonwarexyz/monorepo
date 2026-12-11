@@ -248,6 +248,10 @@ use super::{
         park::Parker,
     },
     panics::{Panic, Panics},
+    placement::{
+        Charge, CpuSet, Entry, Homes, Placement, Planned, RayonPlan, honored_by,
+        inherited_parallelism, widened,
+    },
     sched::{
         idle::{MAX_WORKERS, Searcher},
         local::{Local, Role, RootWaker, Scope, Service, Snapshot},
@@ -307,6 +311,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
 };
+use tracing::{debug, warn};
 
 /// Maximum task polls or mailbox messages processed before yielding to other work.
 const BATCH_SIZE: usize = 64;
@@ -390,6 +395,7 @@ type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// first on the thread calling [`crate::Runner::start`]. Tasks marked dedicated
 /// or blocking each receive a fresh thread and io_uring ring. Shutdown
 /// completes retained writes, syncs, and resizes without a configured time limit.
+/// [`Self::with_placement`] chooses where pool workers and strategies run.
 #[derive(Clone)]
 pub struct Config {
     /// Pool workers, including the calling thread.
@@ -422,6 +428,11 @@ pub struct Config {
     read_write_timeout: Duration,
     /// Network receive buffering capacity, defaulting to 64 KiB.
     read_buffer_size: usize,
+    /// Where pool workers and strategies run, defaulting to inherited masks.
+    placement: Placement,
+    /// Whether [`Self::with_worker_threads`] set the worker count, which a
+    /// planned runner then keeps.
+    worker_threads_set: bool,
 }
 
 impl Config {
@@ -444,16 +455,46 @@ impl Config {
             connect_timeout: Duration::from_secs(10),
             read_write_timeout: Duration::from_secs(60),
             read_buffer_size: 64 * 1024,
+            placement: Placement::Inherit,
+            worker_threads_set: false,
         }
     }
 
     /// Set the number of pool workers, including the calling thread. Defaults
-    /// to 2.
+    /// to 2, or under [`Placement::Auto`] to the count the runner plans and
+    /// under [`Placement::Manual`] to the count of its worker homes.
     ///
     /// Must be between 1 and 64. Each worker has its own io_uring ring.
     /// Dedicated and blocking threads are additional to this count.
     pub const fn with_worker_threads(mut self, workers: usize) -> Self {
         self.worker_threads = workers;
+        self.worker_threads_set = true;
+        self
+    }
+
+    /// Choose where pool workers and the strategies
+    /// [`crate::Strategizer::strategy`] builds run. Defaults to
+    /// [`Placement::Inherit`], under which the runner writes no CPU affinity
+    /// mask.
+    ///
+    /// With [`Placement::Auto`], the runner plans at start, from the physical
+    /// cores the calling thread may use, the worker count (unless
+    /// [`Self::with_worker_threads`] sets it), the default strategy
+    /// parallelism, and the last-level cache domains of both. See
+    /// [CPU Placement](crate::iouring#cpu-placement).
+    ///
+    /// # Panics
+    ///
+    /// [`crate::Runner::start`] panics on a runtime share that is not between 0
+    /// and 1, on manual worker homes that list no worker or more than 64, on a
+    /// manual home that lists no CPU or a CPU a mask cannot hold, on manual
+    /// strategy widths whose sum overflows a `usize`, on a worker count set
+    /// with [`Self::with_worker_threads`] that differs from the manual worker
+    /// homes, and, under manual placement, when the calling thread's mask
+    /// cannot be read, a home lies outside it, or the kernel refuses a worker's
+    /// home.
+    pub fn with_placement(mut self, placement: Placement) -> Self {
+        self.placement = placement;
         self
     }
 
@@ -603,7 +644,9 @@ impl Config {
         self
     }
 
-    /// Return the number of pool workers, including the calling thread.
+    /// Return the configured number of pool workers, including the calling
+    /// thread. A planned placement can replace it at start: see
+    /// [`Context::worker_threads`] for the count a runner uses.
     pub const fn worker_threads(&self) -> usize {
         self.worker_threads
     }
@@ -622,6 +665,11 @@ impl Config {
     /// Return how many storage operations each worker keeps in flight.
     pub const fn storage_queue_depth(&self) -> u32 {
         self.storage_queue_depth
+    }
+
+    /// Return where pool workers and strategies run.
+    pub const fn placement(&self) -> &Placement {
+        &self.placement
     }
 
     /// Return per-worker idle spinning configuration.
@@ -681,6 +729,16 @@ impl Config {
             "worker threads ({}) must be between 1 and {MAX_WORKERS}",
             self.worker_threads,
         );
+        self.placement.validate();
+        if let Some(homes) = self.placement.manual_workers()
+            && self.worker_threads_set
+        {
+            assert_eq!(
+                homes, self.worker_threads,
+                "worker threads ({}) must match the manual worker homes ({homes})",
+                self.worker_threads,
+            );
+        }
         assert!(
             self.global_queue_interval != 0,
             "global queue interval must be nonzero"
@@ -846,6 +904,15 @@ pub struct Shared {
     storage: MeteredStorage<Storage>,
     /// Metered native socket adapter.
     network: MeteredNetwork<Network>,
+    /// The mask of the thread that started a planned runner, which its
+    /// strategies and dedicated and blocking threads start with, or `None`
+    /// under [`Placement::Inherit`] or when the mask cannot be read.
+    start: Option<CpuSet>,
+    /// The pool workers' homes, or `None` when no worker mask is written.
+    placement: Option<Homes>,
+    /// The groups of the strategies a planned runner builds, or `None` under
+    /// [`Placement::Inherit`].
+    rayon: Option<RayonPlan>,
 }
 
 /// Task and runtime ownership transferred to a dedicated worker's thread.
@@ -872,7 +939,16 @@ impl Shared {
         #[cfg(test)]
         let payload = tests::before_launch(payload);
 
+        // A planned runner's thread takes the runner's starting mask rather
+        // than the mask of the thread that spawns it. If the kernel refuses,
+        // it keeps the spawner's mask.
+        let mask = self.start;
         utils::thread::spawn(self.cfg.thread_stack_size, move || {
+            if let Some(mask) = mask
+                && CpuSet::current() != Some(mask)
+            {
+                mask.apply();
+            }
             Worker::run_task(payload)
         });
     }
@@ -906,6 +982,98 @@ impl Context {
     /// Access shared task metric families for the common spawn helper.
     fn metrics(&self) -> &TaskMetrics {
         &self.shared.metrics
+    }
+
+    /// Builds a strategy of `parallelism` workers from `builder`, which must
+    /// have that worker count. A planned runner gives it the planned groups,
+    /// scaled to `parallelism`, and builds it under the starting mask whichever
+    /// thread builds it, so its groups see every CPU the runner was given. It
+    /// then requests the calling thread's own mask back, also when the build
+    /// panics. A pool worker of this runner that the kernel does not let back
+    /// into its home is handled as a refused home. Another thread logs a
+    /// warning, and its mask may stay changed. Otherwise the strategy groups
+    /// its workers from the calling thread's mask.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the Rayon pool fails to build. Panics when the CPUs of a
+    /// manual strategy group it builds lie outside the mask the calling thread
+    /// holds for the build, which is the starting mask unless the kernel
+    /// refuses or narrows it, or when that mask cannot be read and a manual
+    /// group lists CPUs, since the strategy would narrow the group to CPUs it
+    /// was not given. Panics as well under [`Placement::Manual`] when the
+    /// calling thread is a pool worker that the kernel does not let back into
+    /// its home after the build. That panic replaces a panic of the build,
+    /// which the panic hook has already reported. Under [`Placement::Auto`],
+    /// the build's panic resumes after the refused home is handled.
+    fn strategy_with(&self, parallelism: NonZeroUsize, builder: ThreadPoolBuilder) -> Rayon {
+        let Some(rayon) = &self.shared.rayon else {
+            return Rayon::new(builder).expect("the io_uring Rayon thread pool must build");
+        };
+        let plan = rayon.plan(parallelism);
+        let Some(start) = self.shared.start else {
+            return Rayon::with_plan(builder, plan)
+                .expect("the io_uring Rayon thread pool must build");
+        };
+        let before = CpuSet::current();
+
+        // A panic of the build is carried past the restore, so the thread's
+        // return is checked before it resumes.
+        let built = widened(start, |established| {
+            catch_unwind(AssertUnwindSafe(|| {
+                let mask = CpuSet::current();
+                assert!(
+                    established || honored_by(&plan, mask),
+                    "manual strategy groups need the runner's starting mask, which this \
+                     thread, on {mask:?}, cannot take"
+                );
+                Rayon::with_plan(builder, plan).expect("the io_uring Rayon thread pool must build")
+            }))
+        });
+
+        // The kernel can refuse or narrow the write that returns the thread.
+        // A manual runner's refused home panics here, in place of any panic of
+        // the build.
+        let after = CpuSet::current();
+        if after != before {
+            let worker =
+                Local::current().and_then(|local| local.borrow().index_in(&self.shared.pool));
+            match (worker, &self.shared.placement) {
+                (Some(index), Some(placement)) => {
+                    if placement.verify(index as usize) == Entry::Refused {
+                        refused(&self.shared, index);
+                    }
+                }
+                _ => warn!(
+                    ?before,
+                    ?after,
+                    "a thread that built a strategy did not get its mask back"
+                ),
+            }
+        }
+        built.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    /// Builds a new strategy of [`Self::strategy_parallelism`] workers, as
+    /// [`crate::Strategizer::strategy`] does.
+    pub fn strategy_auto(&self) -> Rayon {
+        crate::Strategizer::strategy(self, self.strategy_parallelism())
+    }
+
+    /// The runner's pool workers, worker zero included: the configured count,
+    /// or the count a planned placement chose.
+    pub fn worker_threads(&self) -> usize {
+        self.shared.cfg.worker_threads
+    }
+
+    /// The default strategy parallelism: the planned one, or under
+    /// [`Placement::Inherit`] the cores of the calling thread's mask that the
+    /// pool workers leave, at least one.
+    pub fn strategy_parallelism(&self) -> NonZeroUsize {
+        self.shared.rayon.as_ref().map_or_else(
+            || inherited_parallelism(self.shared.cfg.worker_threads),
+            RayonPlan::parallelism,
+        )
     }
 }
 
@@ -1004,10 +1172,10 @@ impl crate::Spawner for Context {
 
 impl crate::Strategizer for Context {
     fn strategy(&self, parallelism: NonZeroUsize) -> Rayon {
-        Rayon::new(
+        self.strategy_with(
+            parallelism,
             ThreadPoolBuilder::new(parallelism).stack_size(self.shared.cfg.thread_stack_size),
         )
-        .expect("the io_uring Rayon thread pool must build")
     }
 }
 
@@ -2323,6 +2491,18 @@ impl Drop for Threads {
     }
 }
 
+/// Reports that the kernel refused pool worker `index`'s home, with the mask
+/// the worker runs on instead. Panics under [`Placement::Manual`], whose homes
+/// are explicit.
+fn refused(shared: &Shared, index: u32) {
+    let mask = CpuSet::current();
+    assert!(
+        !matches!(shared.cfg.placement, Placement::Manual { .. }),
+        "the kernel refused manual home of pool worker {index}, which runs on {mask:?}"
+    );
+    warn!(worker = index, ?mask, "pool worker home refused");
+}
+
 /// Run pool worker `index` on its own thread until worker zero stops the
 /// pool. Reports readiness, or the startup failure, through `ready`.
 ///
@@ -2345,6 +2525,15 @@ fn run_pool_worker(
     // TLS. The sender is kept until then so a startup failure can be returned.
     let mut ready = Some(ready);
     let result = catch_unwind(AssertUnwindSafe(|| {
+        // Home the worker before it creates its ring and calibrates its
+        // spinner. A refused home fails a manual runner, and otherwise
+        // leaves the worker on the runner's starting mask.
+        if let Some(placement) = &shared.placement
+            && placement.enter(index as usize) == Entry::Refused
+        {
+            refused(&shared, index);
+        }
+
         let (mut worker, _) = Worker::run(
             shared,
             Role::Pool(index),
@@ -2436,6 +2625,33 @@ impl crate::Runner for Runner {
         Scope::assert_vacant();
         self.cfg.validate();
 
+        // A planned runner plans its cores before acquiring storage or creating
+        // any worker, with the worker count unless configured, and charges them
+        // in the process-wide occupancy table. The charge is held until the
+        // workers have joined, also on unwind, so it is declared before them.
+        let (start, placement, rayon, _charge) = match &self.cfg.placement {
+            Placement::Inherit => (None, None, None, None),
+            placement => {
+                let workers = self
+                    .cfg
+                    .worker_threads_set
+                    .then_some(self.cfg.worker_threads);
+                let planned = Planned::resolve(placement, workers);
+                debug!(
+                    plan = %planned.plan,
+                    occupancy = ?Charge::occupied(),
+                    "planned io_uring placement"
+                );
+                self.cfg.worker_threads = planned.plan.workers;
+                (
+                    planned.start,
+                    planned.homes,
+                    Some(planned.rayon),
+                    Some(planned.charge),
+                )
+            }
+        };
+
         // On Linux 6.16 and later without upstream fix 3eff68bce255, a private
         // futex wait that io_uring queues before the process has created its
         // first thread lands in the global futex hash. The first thread
@@ -2513,7 +2729,21 @@ impl crate::Runner for Runner {
             tasks: Tasks::new(workers),
             storage,
             network,
+            start,
+            placement,
+            rayon,
         });
+
+        // Worker zero runs on this thread, homed with the first planned
+        // workers. The starting mask returns when the runner returns or
+        // unwinds, once the pool is joined and dedicated workers have finished.
+        let (homed, _home) = shared
+            .placement
+            .as_ref()
+            .map_or((true, None), Homes::enter_runner);
+        if !homed {
+            refused(&shared, 0);
+        }
 
         let label = Label::root();
         shared.metrics.tasks_spawned.get_or_create(&label).inc();
@@ -2541,8 +2771,25 @@ impl crate::Runner for Runner {
             Role::Pool(0),
             parker,
             || {
-                for (index, parker) in (1..).zip(parkers) {
-                    threads.start(&shared, &pool_panicker, index, parker);
+                // The other pool workers start from the starting mask, not
+                // worker zero's home, so one whose home is refused keeps it.
+                let spawn = || {
+                    for (index, parker) in (1..).zip(parkers) {
+                        threads.start(&shared, &pool_panicker, index, parker);
+                    }
+                };
+                match (shared.start, &shared.placement) {
+                    (Some(start), Some(placement)) => {
+                        widened(start, |_| spawn());
+
+                        // Widening moved worker zero off its home and back. A
+                        // refused return is handled as a refused home, before
+                        // the root runs.
+                        if homed && placement.verify(0) == Entry::Refused {
+                            refused(&shared, 0);
+                        }
+                    }
+                    _ => spawn(),
                 }
                 let root = tasks.interrupt(f(Context {
                     name: label.name().to_string(),

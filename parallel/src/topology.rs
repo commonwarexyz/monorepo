@@ -67,6 +67,21 @@
 //!           fixed                             fixed
 //! ```
 //!
+//! # Planned groups
+//!
+//! A strategy built from an explicit plan has exactly the planned groups, in worker order, each as
+//! wide as planned and homed in the domain of its CPUs. Widths may differ, and several groups may
+//! share a domain. Homes are fixed at startup and no group takes one on demand. A group too narrow
+//! for Local work takes neither Local calls nor root admissions. Local work from a domain goes to
+//! the least loaded group homed there. A job submitted from outside the pool is admitted by the
+//! least loaded group homed in its submitter's domain that has admitted fewer jobs than it has
+//! workers, and otherwise by the least loaded group with room, ties going home. Like any root, it
+//! is queued for the whole pool and wakes its group first. A single planned group tracks no
+//! claims. A plan whose widths do not sum to the pool's workers is one unhomed group, as is a plan
+//! for a building thread that may use two or more cores in fewer than two domains or without a
+//! known topology, unless the plan forces its masks: its groups then keep their widths and masks,
+//! without home domains.
+//!
 //! # Calls
 //!
 //! Local work uses the group homed in the caller's domain, homing one if it can, and otherwise
@@ -268,6 +283,12 @@ cfg_if::cfg_if! {
                 }
             }
 
+            /// The domain's CPUs, in ascending order.
+            #[commonware_macros::stability(ALPHA)]
+            pub(crate) fn cpus(&self) -> &[usize] {
+                &self.cpus
+            }
+
             /// The domain's CPUs that `allowed` also contains, and how many there are. The scan
             /// tests one bit per CPU in this domain.
             fn within(&self, allowed: &CpuSet) -> (CpuSet, usize) {
@@ -340,6 +361,11 @@ cfg_if::cfg_if! {
             /// CPU past the end is a core of its own.
             cores: Box<[usize]>,
         }
+
+        /// A planned group's home domain, if its CPUs lie in one, and the mask its workers request,
+        /// if any of its CPUs is allowed.
+        #[commonware_macros::stability(ALPHA)]
+        type PlannedHome = (Option<u16>, Option<CpuSet>);
 
         /// A permanent assignment of one group to each domain with allowed CPUs, used when the
         /// allowed cores split evenly into those domains and the pool has exactly that many
@@ -619,8 +645,14 @@ cfg_if::cfg_if! {
                 self
             }
 
+            /// Each domain, in domain order.
+            #[commonware_macros::stability(ALPHA)]
+            pub(crate) fn domains(&self) -> &[Domain] {
+                &self.domains
+            }
+
             /// The core of `cpu`, as the lowest CPU among its SMT siblings.
-            fn core_of(&self, cpu: usize) -> usize {
+            pub(crate) fn core_of(&self, cpu: usize) -> usize {
                 self.cores.get(cpu).copied().unwrap_or(cpu)
             }
 
@@ -633,6 +665,28 @@ cfg_if::cfg_if! {
                 cores.cpus().count()
             }
 
+            /// The number of domains in which `allowed` has at least two cores. Below two, a
+            /// planned pool has nowhere to move work and keeps one unhomed group.
+            #[commonware_macros::stability(ALPHA)]
+            fn effective_domains(&self, allowed: &CpuSet) -> usize {
+                self.domains
+                    .iter()
+                    .filter(|domain| self.cores_in(&domain.within(allowed).0) >= 2)
+                    .count()
+            }
+
+            /// The home of a planned group of workers allowed on `cpus`: the domain holding every
+            /// requested CPU, if one does, and the requested mask (see [`planned_mask`]).
+            #[commonware_macros::stability(ALPHA)]
+            fn plan_home(&self, allowed: &CpuSet, cpus: &[usize]) -> PlannedHome {
+                let Some(mask) = planned_mask(allowed, cpus) else {
+                    return (None, None);
+                };
+                let mut domains = mask.cpus().map(|cpu| self.domain_of(cpu));
+                let first = domains.next().flatten();
+                let domain = first.filter(|_| domains.all(|domain| domain == first));
+                (domain, Some(mask))
+            }
         }
 
         std::thread_local! {
@@ -660,6 +714,19 @@ cfg_if::cfg_if! {
                 }
             }
             set_thread_affinity(&inherited);
+        }
+
+        /// The mask a planned group's workers request: those of `cpus` that `allowed` holds,
+        /// ignoring any a mask cannot hold, or `None` when there are none.
+        #[commonware_macros::stability(ALPHA)]
+        fn planned_mask(allowed: &CpuSet, cpus: &[usize]) -> Option<CpuSet> {
+            let mut mask = CpuSet::empty();
+            for &cpu in cpus {
+                if allowed.contains(cpu) {
+                    mask.set(cpu);
+                }
+            }
+            (!mask.is_empty()).then_some(mask)
         }
 
         /// Requests the calling thread's original mask, as read before the nudge, when dropped.
@@ -693,6 +760,11 @@ std::thread_local! {
     /// A pause tests insert into the calling thread's next `local` call whose first home lookup
     /// misses, so another caller can home a group before the call decides what to do.
     static HOMING_SCAN_PAUSE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+
+    /// A pause tests insert into the calling thread's next planned root between choosing a group
+    /// in its domain and admitting the root there, so another root can fill that group first.
+    static ADMISSION_PAUSE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -818,6 +890,16 @@ pub(crate) struct Groups {
     /// allows two cores, or the mask allows two cores in only one domain.
     #[cfg(target_os = "linux")]
     affinity: Option<(&'static Topology, CpuSet)>,
+
+    /// Whether the groups come from an explicit plan. Planned groups have fixed homes or none,
+    /// never take a home on demand, and a root stays in its submitter's home group while that
+    /// group can admit it. A single planned group tracks no claims. No group can take a home
+    /// later, so a claim need not count against the other groups to keep them from being homed.
+    planned: bool,
+
+    /// Whether a call from outside every pool may be moved to its group's home domain.
+    #[cfg(target_os = "linux")]
+    allow_nudge: bool,
 }
 
 impl std::fmt::Debug for Groups {
@@ -876,7 +958,8 @@ impl Lease {
         }
     }
 
-    /// Extends this claim to every group while retaining its root admission, if any.
+    /// Extends this claim to every group while retaining its root admission, if any. Planned
+    /// groups never take a home after build, so their claims stay on their own group.
     pub(crate) fn into_wide(mut self) -> Self {
         if let Self::Tracked {
             groups,
@@ -886,6 +969,7 @@ impl Lease {
             ..
         } = &mut self
             && !*wide
+            && !groups.planned
         {
             let tick = groups.ticks.fetch_add(1, Ordering::Relaxed);
             for (other, group) in groups.groups.iter().enumerate() {
@@ -949,6 +1033,9 @@ impl Groups {
             homing: Mutex::new(()),
             #[cfg(target_os = "linux")]
             affinity: None,
+            planned: false,
+            #[cfg(target_os = "linux")]
+            allow_nudge: true,
         }
     }
 
@@ -1069,6 +1156,145 @@ impl Groups {
         Ok(groups)
     }
 
+    /// Builds the pool `builder` describes with the groups of `plan`: one group per home, in
+    /// worker order, as wide as the home asks, with its workers requesting the home's CPUs within
+    /// the building thread's mask before running any job. A group takes the home's domain when
+    /// those CPUs lie in one domain, and has no home otherwise. Homes never move and no group
+    /// takes one on demand.
+    ///
+    /// The pool is one unhomed group that tracks no claims and writes no mask when the widths do
+    /// not sum to the builder's worker count, on platforms without affinity control, and, unless
+    /// the plan forces its masks, when the topology is unknown or the building thread's CPUs fall
+    /// in one effective domain. A plan that forces its masks keeps its groups and masks there, but
+    /// no group gets a home domain.
+    #[commonware_macros::stability(ALPHA)]
+    pub(crate) fn build_planned(
+        builder: crate::rayon::ThreadPoolBuilder,
+        plan: &crate::placement::Plan,
+    ) -> Result<Self, crate::rayon::ThreadPoolBuildError> {
+        #[cfg(target_os = "linux")]
+        let topology = topology();
+        #[cfg(not(target_os = "linux"))]
+        let topology = None;
+        Self::build_planned_in(topology, builder, plan)
+    }
+
+    /// [`Self::build_planned`] for an explicit topology, or none.
+    #[commonware_macros::stability(ALPHA)]
+    fn build_planned_in(
+        #[cfg(target_os = "linux")] topology: Option<&'static Topology>,
+        #[cfg(not(target_os = "linux"))] topology: Option<()>,
+        mut builder: crate::rayon::ThreadPoolBuilder,
+        plan: &crate::placement::Plan,
+    ) -> Result<Self, crate::rayon::ThreadPoolBuildError> {
+        // A taken-over thread keeps its own mask, which the plan cannot own.
+        if builder.uses_current_thread() && plan.homes().iter().any(|home| !home.cpus().is_empty())
+        {
+            return Err(crate::rayon::ThreadPoolBuildError::planned_current_thread());
+        }
+        let parallelism = builder
+            .get_num_threads()
+            .clamp(1, crate::rayon::THREADS_MAX);
+        let fits = plan.parallelism() == parallelism;
+
+        // Homes need a topology, the building thread's mask, and two effective domains in it.
+        // Forced masks need only the mask. Miri makes no affinity syscall, and has no topology.
+        #[cfg(target_os = "linux")]
+        let (affinity, homes) = {
+            let domains = topology
+                .filter(|_| fits)
+                .and_then(|topology| Some((topology, thread_affinity()?)))
+                .filter(|(topology, allowed)| topology.effective_domains(allowed) >= 2);
+            match domains {
+                Some((topology, allowed)) => {
+                    let homes: Box<[PlannedHome]> = plan
+                        .homes()
+                        .iter()
+                        .map(|home| topology.plan_home(&allowed, home.cpus()))
+                        .collect();
+                    (Some((topology, allowed)), Some(homes))
+                }
+                None if fits && plan.forced_masks() && !cfg!(miri) => {
+                    let homes = thread_affinity().map(|allowed| -> Box<[PlannedHome]> {
+                        plan.homes()
+                            .iter()
+                            .map(|home| (None, planned_mask(&allowed, home.cpus())))
+                            .collect()
+                    });
+                    (None, homes)
+                }
+                None => (None, None),
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let homes: Option<()> = {
+            let _ = (topology, fits);
+            None
+        };
+        let widths: Box<[usize]> = if homes.is_some() {
+            plan.homes().iter().map(|home| home.width().get()).collect()
+        } else {
+            Box::new([parallelism])
+        };
+        builder = builder.group_widths(widths.clone());
+        if !builder.has_thread_name() {
+            builder =
+                builder.thread_name(|worker| format!("group{}-{}", worker.group, worker.offset));
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(homes) = &homes {
+            // Workers request their masks before running any job, after the builder's own start
+            // handler. A worker whose mask holds its whole inherited mask writes nothing, and one
+            // the kernel refuses keeps its inherited mask.
+            let masks: Box<[Option<CpuSet>]> = homes.iter().map(|&(_, mask)| mask).collect();
+            let start_handler = builder.take_start_handler();
+            builder = builder.start_handler(move |worker| {
+                if let Some(start_handler) = &start_handler {
+                    start_handler(worker);
+                }
+                let Some(mask) = masks[worker.group] else {
+                    return;
+                };
+                remember_inherited_mask();
+                if let Some(inherited) = INHERITED.with(std::cell::Cell::get) {
+                    let effective = mask.intersection(&inherited);
+                    if !effective.is_empty()
+                        && effective != inherited
+                        && !set_thread_affinity(&effective)
+                    {
+                        set_thread_affinity(&inherited);
+                    }
+                }
+            });
+        }
+        let pool = builder.build()?;
+        let groups = widths
+            .iter()
+            .map(|&width| Group::new(width, width))
+            .collect();
+
+        // No planned group takes a home after build, homed or not.
+        let groups = Self {
+            groups,
+            planned: true,
+            #[cfg(target_os = "linux")]
+            allow_nudge: plan.allow_nudge(),
+            ..Self::new(Arc::new(pool))
+        };
+        #[cfg(target_os = "linux")]
+        let groups = {
+            if let Some(homes) = &homes {
+                for (group, &(home, _)) in groups.groups.iter().zip(homes.iter()) {
+                    if let Some(home) = home {
+                        assert!(group.home.set(home).is_ok(), "a group must be homed once");
+                    }
+                }
+            }
+            Self { affinity, ..groups }
+        };
+        Ok(groups)
+    }
+
     /// Assigns `domain` to the calling thread for the group logic, in place of the domain the
     /// kernel reports.
     #[cfg(test)]
@@ -1107,10 +1333,15 @@ impl Groups {
     }
 
     /// Claims a group for a Local call from the calling thread. The call takes the group homed in
-    /// the thread's domain, or homes the first idle, unhomed group that can take Local work. A new
-    /// home requires enough allowed cores for every worker in the group. Returns `None` when the
-    /// thread's domain is unknown or no group can serve it.
+    /// the thread's domain that can take Local work, the least loaded of a plan's several, or homes
+    /// the first idle, unhomed group that can take Local work. A new home requires enough allowed
+    /// cores for every worker in the group. Returns `None` when the thread's domain is unknown or
+    /// no group can serve it.
     pub(crate) fn local(self: &Arc<Self>) -> Option<Lease> {
+        // A single planned group is the only choice, and its claims are not tracked.
+        if self.planned && self.groups.len() == 1 {
+            return Some(Lease::Untracked);
+        }
         let domain = self.current_domain()?;
         self.local_in(domain)
     }
@@ -1120,20 +1351,33 @@ impl Groups {
         let submitter = std::thread::current().id();
 
         // A home never changes once set, so the scans read homes without a lock and only a claim
-        // locks its group's state.
+        // locks its group's state. Only a plan can home several groups in one domain, so only a
+        // plan compares their loads.
         let claim_home = || {
-            for (index, group) in self.groups.iter().enumerate() {
-                if group.home.get() != Some(&domain) {
-                    continue;
-                }
-                let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
-                group.state.lock().claim(tick, submitter);
-                return Some(Lease::tracked(self, submitter, index, false));
-            }
-            None
+            let mut homed = self
+                .groups
+                .iter()
+                .enumerate()
+                .filter(|(_, group)| group.placeable() && group.home.get() == Some(&domain));
+            let first = homed.next()?;
+            let (index, group) = if self.planned {
+                std::iter::once(first)
+                    .chain(homed)
+                    .min_by_key(|(_, group)| group.state.lock().in_flight())?
+            } else {
+                first
+            };
+            let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
+            group.state.lock().claim(tick, submitter);
+            Some(Lease::tracked(self, submitter, index, false))
         };
         if let Some(lease) = claim_home() {
             return Some(lease);
+        }
+
+        // Planned homes are fixed at build.
+        if self.planned {
+            return None;
         }
         #[cfg(test)]
         if let Some(pause) = HOMING_SCAN_PAUSE.take() {
@@ -1275,9 +1519,10 @@ impl Groups {
     }
 
     /// Whether a claim must be tracked. A claim is tracked when the strategy has several groups or
-    /// the claiming thread's domain is known. `domain` is only called when there is one group.
+    /// the claiming thread's domain is known, except on a single planned group. `domain` is only
+    /// called when there is one group.
     fn must_track(&self, domain: impl FnOnce() -> Option<u16>) -> bool {
-        self.groups.len() > 1 || domain().is_some()
+        self.groups.len() > 1 || (!self.planned && domain().is_some())
     }
 
     /// Requests placement in the home domain of `group`, within the caller's current mask. A
@@ -1289,7 +1534,7 @@ impl Groups {
     /// caller keeps the limits described under Platform limits in the [module docs](self).
     #[cfg(target_os = "linux")]
     pub(crate) fn nudge(&self, group: usize) -> Option<Restore> {
-        if crate::rayon::current_thread_index().is_some() {
+        if !self.allow_nudge || crate::rayon::current_thread_index().is_some() {
             return None;
         }
         let (topology, _) = self.affinity.as_ref()?;
@@ -1321,6 +1566,12 @@ impl Groups {
     /// one root per worker. Excess roots execute Wide. Admission lasts until the job drops its
     /// lease, independently of its descendants' claims. A single-group pool admits every root.
     pub(crate) fn root(self: &Arc<Self>) -> (Lease, bool) {
+        if self.planned {
+            if self.groups.len() == 1 {
+                return (Lease::Untracked, true);
+            }
+            return self.planned_root();
+        }
         let mut lease = self
             .current_domain()
             .and_then(|domain| {
@@ -1353,6 +1604,99 @@ impl Groups {
         state.admitted_roots += 1;
         *admitted = true;
         (lease, true)
+    }
+
+    /// [`Self::root`] for planned groups. Of the groups homed in the submitter's domain that can
+    /// take Local work and have admitted fewer roots than they have workers, the least loaded one
+    /// claims and admits the root, whatever else runs there. Otherwise the least loaded group with
+    /// room elsewhere does, ties going to groups homed in the submitter's domain. When no group
+    /// has room, the least loaded group takes the root without admission, so it runs Wide.
+    fn planned_root(self: &Arc<Self>) -> (Lease, bool) {
+        let submitter = std::thread::current().id();
+        let domain = self.current_domain();
+        let room =
+            |group: &Group, state: &State| group.placeable() && state.admitted_roots < group.width;
+        let admit = |index: usize| {
+            let group = &self.groups[index];
+            let mut state = group.state.lock();
+            if !room(group, &state) {
+                return None;
+            }
+            let tick = self.ticks.fetch_add(1, Ordering::Relaxed);
+            state.claim(tick, submitter);
+            state.admitted_roots += 1;
+            drop(state);
+            Some(Lease::Tracked {
+                groups: Arc::clone(self),
+                submitter,
+                index,
+                wide: false,
+                admitted: true,
+            })
+        };
+
+        // Homes never change, so only the groups homed in the submitter's domain are locked. A
+        // lone such group is tried without a scan. A concurrent root can fill the chosen group
+        // first, and the scan then runs again, checking every group's room, so the root stays in
+        // its domain while any group there has room.
+        let home = |group: &Group| domain.is_some() && group.home.get() == domain.as_ref();
+        let mut scanned = false;
+        loop {
+            let mut homed = (0..self.groups.len())
+                .filter(|&index| self.groups[index].placeable() && home(&self.groups[index]));
+            let chosen = match (homed.next(), homed.next()) {
+                (Some(only), None) if !scanned => Some(only),
+                (Some(first), second) => std::iter::once(first)
+                    .chain(second)
+                    .chain(homed)
+                    .filter_map(|index| {
+                        let group = &self.groups[index];
+                        let state = group.state.lock();
+                        room(group, &state).then(|| (state.in_flight(), index))
+                    })
+                    .min()
+                    .map(|(_, index)| index),
+                (None, _) => None,
+            };
+            let Some(index) = chosen else {
+                break;
+            };
+            #[cfg(test)]
+            if let Some(pause) = ADMISSION_PAUSE.take() {
+                pause();
+            }
+            if let Some(lease) = admit(index) {
+                return (lease, true);
+            }
+            scanned = true;
+        }
+
+        // The scan reads each group under its own lock, so a concurrent root can fill the chosen
+        // group first, and the scan then runs again. Each retry follows another root's admission,
+        // so the roots as a whole make progress.
+        loop {
+            let (full, index) = (0..self.groups.len())
+                .map(|index| {
+                    let group = &self.groups[index];
+                    let state = group.state.lock();
+                    let key = (
+                        !room(group, &state),
+                        state.in_flight(),
+                        !home(group),
+                        state.last_used,
+                    );
+                    (key, index)
+                })
+                .min()
+                .map(|((full, ..), index)| (full, index))
+                .expect("a strategy must have at least one group");
+            if full {
+                return (self.lease(index), false);
+            }
+            if let Some(lease) = admit(index) {
+                return (lease, true);
+            }
+        }
     }
 
     /// One line per group: width, home, and in-flight count.
@@ -1958,10 +2302,234 @@ mod tests {
         }
     }
 
+    /// Planned groups of `widths` workers, group `g` homed in fake domain `homes[g]`.
+    fn planned_in(widths: &[usize], homes: &[u16]) -> Arc<Groups> {
+        let pool = ThreadPoolBuilder::new(NZUsize!(widths.iter().sum()))
+            .group_widths(widths.to_vec())
+            .build()
+            .unwrap();
+        assert_eq!(pool.group_widths(), widths);
+        let groups = Groups {
+            groups: widths
+                .iter()
+                .map(|&width| Group::new(width, width))
+                .collect(),
+            planned: true,
+            ..Groups::new(Arc::new(pool))
+        };
+        for (&home, group) in homes.iter().zip(groups.groups.iter()) {
+            group.home.set(home).unwrap();
+        }
+        Arc::new(groups)
+    }
+
+    /// Planned groups of `widths` workers, group `g` homed in fake domain `g`.
+    fn planned(widths: &[usize]) -> Arc<Groups> {
+        let homes: Vec<u16> = (0..widths.len())
+            .map(|home| u16::try_from(home).unwrap())
+            .collect();
+        planned_in(widths, &homes)
+    }
+
+    /// A planned root stays in its submitter's home group while that group admits fewer roots
+    /// than it has workers, even when another thread's roots, widened over every group, are in
+    /// flight there. A full home sends the root to the least loaded group, and a tie in load goes
+    /// to the home group.
+    #[test]
+    fn planned_root_keeps_home_while_it_has_capacity() {
+        let groups = planned(&[2, 2]);
+
+        // Another thread in domain 1 holds a widened root. With fixed homes, widening keeps the
+        // claim on its own group.
+        let other = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    Groups::fake_domain(Some(1));
+                    let (root, admitted) = groups.root();
+                    Groups::fake_domain(None);
+                    assert!(admitted);
+                    assert_eq!(root.group(), 1);
+                    root.into_wide()
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(groups.groups[1].busy_with_others());
+        assert!(!groups.groups[0].has_leases());
+
+        // This thread's roots from domain 1 stay home while group 1 has room. Unplanned groups
+        // would have moved the first one away.
+        Groups::fake_domain(Some(1));
+        let (second, admitted) = groups.root();
+        assert!(admitted);
+        assert_eq!(second.group(), 1);
+
+        // Group 1 has admitted two roots for its two workers, so the next root takes the less
+        // loaded group 0.
+        let (third, admitted) = groups.root();
+        assert!(admitted);
+        assert_eq!(third.group(), 0);
+
+        // Group 0 has admitted one root, so another root from domain 0 stays home.
+        Groups::fake_domain(Some(0));
+        let (fourth, admitted) = groups.root();
+        assert!(admitted);
+        assert_eq!(fourth.group(), 0);
+        drop((other, second, third, fourth));
+        for group in &groups.groups {
+            let state = group.state.lock();
+            assert_eq!(state.admitted_roots, 0);
+            assert_eq!(state.in_flight(), 0);
+        }
+        Groups::fake_domain(None);
+    }
+
+    /// When every group is full and carries the same load, a planned root keeps the home group's
+    /// wakeup preference, as an overflow without admission.
+    #[test]
+    fn planned_root_ties_go_home() {
+        let groups = planned(&[2, 2]);
+        let mut roots = Vec::new();
+        for domain in [0, 0, 1, 1] {
+            Groups::fake_domain(Some(domain));
+            let (root, admitted) = groups.root();
+            assert!(admitted);
+            assert_eq!(root.group(), usize::from(domain));
+            roots.push(root);
+        }
+
+        // Both groups carry two claims and are full.
+        Groups::fake_domain(Some(1));
+        let (fifth, admitted) = groups.root();
+        assert!(!admitted);
+        assert_eq!(fifth.group(), 1);
+
+        // Without a known domain, the less loaded group takes it.
+        Groups::fake_domain(None);
+        let (sixth, admitted) = groups.root();
+        assert!(!admitted);
+        assert_eq!(sixth.group(), 0);
+        drop((roots, fifth, sixth));
+    }
+
+    /// A group too narrow for Local work admits no root, and a full home group sends the root to
+    /// another group with room, or else unadmitted to the least loaded group.
+    #[test]
+    fn planned_root_skips_groups_too_narrow_for_local_work() {
+        let groups = planned(&[2, 1, 2]);
+        assert!(!groups.groups[1].placeable());
+        Groups::fake_domain(Some(1));
+        let (first, admitted) = groups.root();
+        assert!(admitted);
+        assert_eq!(first.group(), 0);
+        Groups::fake_domain(Some(0));
+        let roots: Vec<_> = (0..3).map(|_| groups.root()).collect();
+        let placed: Vec<_> = roots
+            .iter()
+            .map(|(root, admitted)| (root.group(), *admitted))
+            .collect();
+        assert_eq!(placed, [(0, true), (2, true), (2, true)]);
+
+        // With every group that takes Local work full, the least loaded group takes the root
+        // unadmitted.
+        let (fifth, admitted) = groups.root();
+        assert!(!admitted);
+        assert_eq!(fifth.group(), 1);
+        drop((first, roots, fifth));
+        Groups::fake_domain(None);
+    }
+
+    /// Several groups homed in one domain share its roots and Local work by load, and Local work
+    /// from a domain whose only group is too narrow for it finds no home group.
+    #[test]
+    fn planned_groups_sharing_a_domain_split_its_work() {
+        let groups = planned_in(&[2, 2, 2], &[0, 1, 0]);
+        Groups::fake_domain(Some(0));
+        let roots: Vec<_> = (0..5).map(|_| groups.root()).collect();
+        let placed: Vec<_> = roots
+            .iter()
+            .map(|(root, admitted)| (root.group(), *admitted))
+            .collect();
+        assert_eq!(
+            placed,
+            [(0, true), (2, true), (0, true), (2, true), (1, true)]
+        );
+        drop(roots);
+        let first = groups.local().unwrap();
+        let second = groups.local().unwrap();
+        assert_eq!((first.group(), second.group()), (0, 2));
+        drop((first, second));
+
+        let narrow = planned(&[1, 3]);
+        Groups::fake_domain(Some(0));
+        assert!(narrow.local().is_none());
+        assert_eq!(narrow.least_loaded().group(), 1);
+        Groups::fake_domain(None);
+    }
+
+    /// A root that loses the group it chose in its domain to a concurrent root takes another
+    /// group with room in that domain before any group elsewhere.
+    #[test]
+    fn planned_root_rescans_its_domain_after_a_lost_admission() {
+        let groups = planned_in(&[2, 2, 2], &[0, 1, 0]);
+        Groups::fake_domain(Some(0));
+        let first = groups.root();
+        let second = groups.root();
+        assert_eq!((first.0.group(), second.0.group()), (0, 2));
+
+        // The next root chooses group 0, and another root fills it before the admission.
+        let filler = std::rc::Rc::new(std::cell::RefCell::new(None));
+        ADMISSION_PAUSE.set(Some(Box::new({
+            let (groups, filler) = (groups.clone(), filler.clone());
+            move || *filler.borrow_mut() = Some(groups.root())
+        })));
+        let (third, admitted) = groups.root();
+        let (fourth, filled) = filler.borrow_mut().take().unwrap();
+        assert_eq!((fourth.group(), filled), (0, true));
+        assert_eq!((third.group(), admitted), (2, true));
+        drop((first, second, third, fourth));
+        Groups::fake_domain(None);
+    }
+
+    /// Planned groups never take a home on demand, and a single planned group tracks no claims.
+    #[test]
+    fn planned_groups_never_home_on_demand() {
+        let groups = planned(&[2, 2]);
+
+        // A domain without a planned group gets no Local group and its root is not homed.
+        Groups::fake_domain(Some(5));
+        assert!(groups.local().is_none());
+        let (root, _) = groups.root();
+        assert!(
+            groups
+                .groups
+                .iter()
+                .all(|group| group.home.get() != Some(&5))
+        );
+        drop(root);
+
+        // One planned group: every claim is untracked, whatever the caller's domain.
+        let single = planned(&[2]);
+        Groups::fake_domain(Some(0));
+        let claims = [
+            single.local().unwrap(),
+            single.wide(),
+            single.lease(0),
+            single.least_loaded(),
+            single.root().0.into_wide(),
+        ];
+        assert!(claims.iter().all(|lease| matches!(lease, Lease::Untracked)));
+        assert!(!single.groups[0].has_leases());
+        Groups::fake_domain(None);
+    }
+
     #[cfg(target_os = "linux")]
     mod linux {
         use super::*;
-        use crate::Strategy as _;
+        use crate::{
+            Strategy as _,
+            placement::{Home, Plan},
+        };
 
         /// A mask allowing exactly `cpus`.
         fn cpu_set(cpus: impl IntoIterator<Item = usize>) -> CpuSet {
@@ -2419,6 +2987,205 @@ mod tests {
             assert_eq!(groups.pool().group_widths(), [width, 1]);
             assert!(groups.affinity.is_some());
             assert!(groups.groups()[0].placeable() && !groups.groups()[1].placeable());
+        }
+
+        /// Only domains where a mask allows two cores count as effective for a plan.
+        #[test]
+        fn effective_domains_need_two_cores() {
+            let topology = smt_topology();
+            assert_eq!(topology.effective_domains(&cpu_set(0..16)), 2);
+            assert_eq!(topology.effective_domains(&cpu_set(0..8)), 1);
+            assert_eq!(topology.effective_domains(&cpu_set((0..8).chain([8]))), 1);
+            assert_eq!(
+                topology.effective_domains(&cpu_set((0..8).chain([8, 12]))),
+                1
+            );
+            assert_eq!(
+                topology.effective_domains(&cpu_set((0..8).chain([8, 9]))),
+                2
+            );
+        }
+
+        /// A plan for a building thread that may use two cores in only one domain is one unhomed
+        /// group that tracks no claims and writes no mask, unless the plan forces its masks: its
+        /// groups then keep their widths and masks, without a home domain.
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn plan_in_one_effective_domain() {
+            let cpus = allowed_cpus();
+            let outside = (0..CPU_SETSIZE).rev().find(|cpu| !cpus.contains(cpu));
+            let (Some(outside), 4..) = (outside, cpus.len()) else {
+                eprintln!("skipped: needs four allowed CPUs and one other");
+                return;
+            };
+            let (a, extra) = cpus.split_at(cpus.len() - 1);
+            let lists: Vec<(usize, String)> = a
+                .iter()
+                .map(|&cpu| (cpu, "a".to_string()))
+                .chain([(extra[0], "b".to_string()), (outside, "b".to_string())])
+                .collect();
+            let topology: &'static Topology =
+                Box::leak(Box::new(Topology::from_lists(&lists).unwrap()));
+            let plan = Plan::new([
+                Home::new(NZUsize!(2), cpus[..2].iter().copied()),
+                Home::new(NZUsize!(2), cpus[2..4].iter().copied()),
+            ]);
+            let build = |plan: &Plan| {
+                Arc::new(
+                    Groups::build_planned_in(
+                        Some(topology),
+                        ThreadPoolBuilder::new(NZUsize!(4)),
+                        plan,
+                    )
+                    .unwrap(),
+                )
+            };
+
+            let groups = build(&plan);
+            assert_eq!(groups.pool().group_widths(), [4]);
+            assert!(groups.affinity.is_none());
+            let claims = [groups.root().0, groups.wide(), groups.least_loaded()];
+            assert!(claims.iter().all(|lease| matches!(lease, Lease::Untracked)));
+            drop(claims);
+            let masks = groups.pool().broadcast(|_| allowed_cpus());
+            assert!(masks.iter().all(|mask| *mask == cpus));
+
+            let forced = build(&plan.with_forced_masks(true));
+            assert_eq!(forced.pool().group_widths(), [2, 2]);
+            assert!(forced.affinity.is_none());
+            assert!(
+                forced
+                    .groups()
+                    .iter()
+                    .all(|group| group.home.get().is_none())
+            );
+            let masks = forced.pool().broadcast(|_| allowed_cpus());
+            assert!(masks[..2].iter().all(|mask| mask[..] == cpus[..2]));
+            assert!(masks[2..].iter().all(|mask| mask[..] == cpus[2..4]));
+        }
+
+        /// A plan gives each group its own width and fixed home, including uneven widths, and
+        /// its workers request the home's CPUs. Local work runs on the planned group alone.
+        #[test]
+        fn plan_builds_uneven_homed_groups() {
+            let Some((topology, a, b)) = split_topology() else {
+                return;
+            };
+            let plan = Plan::new([
+                Home::new(NZUsize!(1), a.iter().copied()),
+                Home::new(NZUsize!(3), b.iter().copied()),
+            ]);
+            let groups = Arc::new(
+                Groups::build_planned_in(
+                    Some(topology),
+                    ThreadPoolBuilder::new(NZUsize!(4)),
+                    &plan,
+                )
+                .unwrap(),
+            );
+            assert_eq!(groups.pool().group_widths(), [1, 3]);
+            let homes: Vec<_> = groups
+                .groups()
+                .iter()
+                .map(|group| group.home.get().copied())
+                .collect();
+            assert_eq!(homes, [topology.domain_of(a[0]), topology.domain_of(b[0])]);
+            assert!(
+                groups
+                    .groups()
+                    .iter()
+                    .all(|group| group.placeable() == (group.width() > 1))
+            );
+            let masks = groups.pool().broadcast(|_| allowed_cpus());
+            assert_eq!(masks[0], a);
+            assert!(masks[1..].iter().all(|mask| *mask == b));
+
+            // Local work on the wide group runs on its three workers, planning with its width.
+            let strategy = crate::Rayon::with_groups(Arc::clone(&groups));
+            assert_eq!(strategy.group_parallelism(1), 3);
+            let ran = groups
+                .pool()
+                .install_in(crate::rayon::Placement::Local(1), || {
+                    crate::rayon::current_thread_index()
+                });
+            assert!(matches!(ran, Some(1..=3)));
+
+            // Widths that do not sum to the worker count give one unhomed group.
+            let groups = Groups::build_planned_in(
+                Some(topology),
+                ThreadPoolBuilder::new(NZUsize!(5)),
+                &plan,
+            )
+            .unwrap();
+            assert_eq!(groups.pool().group_widths(), [5]);
+            assert!(groups.groups()[0].home.get().is_none());
+        }
+
+        /// A planned home ignores CPUs a mask cannot hold and those the building thread may not
+        /// use, and has a domain only when the CPUs left lie in one.
+        #[test]
+        fn plan_home_intersects_the_allowed_cpus() {
+            let lists: Vec<_> = (0..16).map(|cpu| (cpu, (cpu / 8).to_string())).collect();
+            let topology = Topology::from_lists(&lists).unwrap();
+            let allowed = cpu_set(0..12);
+            let home = |cpus: &[usize]| {
+                let (domain, mask) = topology.plan_home(&allowed, cpus);
+                (domain, mask.map(|mask| mask.cpus().collect::<Vec<_>>()))
+            };
+            assert_eq!(
+                home(&[1, 2, CPU_SETSIZE, usize::MAX]),
+                (topology.domain_of(1), Some(vec![1, 2]))
+            );
+            assert_eq!(home(&[7, 8, 13]), (None, Some(vec![7, 8])));
+            assert_eq!(home(&[12, 13, usize::MAX]), (None, None));
+        }
+
+        /// A plan with CPU masks cannot take over the building thread, whose mask it does not own,
+        /// while a plan without masks can.
+        #[test]
+        fn plan_rejects_masks_for_the_current_thread() {
+            let Some((topology, _, b)) = split_topology() else {
+                return;
+            };
+            let build = move |cpus: Vec<usize>| {
+                std::thread::spawn(move || {
+                    let plan = Plan::new([Home::new(NZUsize!(2), cpus)]);
+                    let builder = ThreadPoolBuilder::new(NZUsize!(2)).use_current_thread();
+                    Groups::build_planned_in(Some(topology), builder, &plan).is_ok()
+                })
+                .join()
+                .unwrap()
+            };
+            assert!(!build(b));
+            assert!(build(Vec::new()));
+        }
+
+        /// A planned group never moves a caller from outside the pool unless the plan allows it.
+        #[test]
+        fn plan_controls_nudges() {
+            let Some((topology, a, b)) = split_topology() else {
+                return;
+            };
+            let original = allowed_cpus();
+            for allow in [false, true] {
+                let plan = Plan::new([Home::new(NZUsize!(2), b.iter().copied())]).with_nudge(allow);
+                let groups = Arc::new(
+                    Groups::build_planned_in(
+                        Some(topology),
+                        ThreadPoolBuilder::new(NZUsize!(2)),
+                        &plan,
+                    )
+                    .unwrap(),
+                );
+                let masks = groups.pool().broadcast(|_| allowed_cpus());
+                assert!(masks.iter().all(|mask| *mask == b));
+                Groups::fake_domain(topology.domain_of(a[0]));
+                let nudge = groups.nudge(0);
+                Groups::fake_domain(None);
+                assert_eq!(nudge.is_some(), allow);
+                drop(nudge);
+                assert_eq!(allowed_cpus(), original);
+            }
         }
 
         /// Scattered CPU ids listed out of order. Domain 0 holds 9, 2, and 14, domain 1 holds 5,

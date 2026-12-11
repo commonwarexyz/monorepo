@@ -121,6 +121,84 @@ fn workers_form_consecutive_groups() {
     assert_eq!(default.group_widths(), [4]);
 }
 
+/// Explicit group widths split the workers into consecutive groups of those widths, in any order
+/// of sizes. Each worker knows its group and offset, a Local job runs only on its group's
+/// workers, and a group's width is its Local placement width. Widths that are zero or do not sum
+/// to the thread count fall back to one group.
+#[test]
+fn explicit_widths_form_uneven_groups() {
+    let named = Arc::new(Mutex::new(Vec::new()));
+    let name_seen = Arc::clone(&named);
+    let pool = ThreadPoolBuilder::new(NZUsize!(6))
+        .group_widths([1, 3, 2])
+        .thread_name(move |worker| {
+            name_seen.lock().push(worker);
+            format!("g{}-{}", worker.group, worker.offset)
+        })
+        .build()
+        .unwrap();
+    assert_eq!(pool.group_widths(), [1, 3, 2]);
+
+    // Worker positions follow the widths.
+    let mut positions = named.lock().clone();
+    positions.sort_by_key(|worker| worker.index);
+    let expected: Vec<_> = [(0, 0), (1, 0), (1, 1), (1, 2), (2, 0), (2, 1)]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (group, offset))| WorkerPosition {
+            index,
+            group,
+            offset,
+        })
+        .collect();
+    assert_eq!(positions, expected);
+    let mut seen: Vec<_> = (0..3)
+        .flat_map(|group| {
+            pool.broadcast_in(group, || {
+                pool.current_worker()
+                    .map(|worker| (worker.index, worker.group))
+            })
+        })
+        .collect();
+    seen.sort_unstable();
+    let groups = [0, 1, 1, 1, 2, 2];
+    let expected: Vec<_> = groups
+        .iter()
+        .enumerate()
+        .map(|(index, &group)| Some((index, group)))
+        .collect();
+    assert_eq!(seen, expected);
+
+    // Local jobs from outside the pool run only on their group's workers, and wake them.
+    let pool = Arc::new(pool);
+    for (group, range) in [(0, 0..1), (1, 1..4), (2, 4..6)] {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..64 {
+            let (tx, pool2) = (tx.clone(), Arc::clone(&pool));
+            pool.spawn_in(Placement::Local(group), move || {
+                let worker = pool2.current_worker().unwrap();
+                tx.send((worker.index, worker.width)).unwrap();
+            });
+        }
+        drop(tx);
+        let ran: Vec<_> = rx.iter().collect();
+        assert_eq!(ran.len(), 64);
+        assert!(
+            ran.iter()
+                .all(|&(index, width)| range.contains(&index) && width == range.len())
+        );
+    }
+
+    // Widths that do not cover the workers exactly fall back to one group.
+    for widths in [&[2, 3][..], &[0, 4][..], &[4, 1][..]] {
+        let pool = ThreadPoolBuilder::new(NZUsize!(4))
+            .group_widths(widths)
+            .build()
+            .unwrap();
+        assert_eq!(pool.group_widths(), [4]);
+    }
+}
+
 /// The thread name closure and the start handler receive each worker's index, group, and offset
 /// in its group, with the last group narrower when the width does not divide the thread count.
 #[test]
