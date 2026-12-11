@@ -208,7 +208,8 @@
 //! services I/O and timers, and applies a bounded batch of mailbox messages.
 //! Deferred callbacks run between these phases. A turn observes its worker's
 //! word after the polls and before it checks any source of work. A pool worker
-//! sizes its batches so that a turn lasts about [`pool::BATCH_TIME`]. While the
+//! sizes its batches so that a turn lasts about [`pool::BATCH_TIME`], and ends
+//! a batch early when its next sleep or request deadline comes due. While the
 //! latest service pass left due sleeps, request deadlines, cancellations, or
 //! kernel task work behind, it also ends its batch once it has polled for
 //! [`pool::BACKLOG_SLICE`] and its run queue has room. A pool worker's service
@@ -1363,8 +1364,8 @@ pub struct Worker {
     ///
     /// [`Wheel::bound`]: super::wheel::Wheel::bound
     backlog: bool,
-    /// The size of this worker's batches of task polls. A solo worker polls
-    /// only its root, so it never times or sizes a batch.
+    /// The size and limit of this worker's batches of task polls. A solo worker
+    /// polls only its root, so it never times, sizes or caps a batch.
     batches: pool::Batches,
     /// This worker's share of the pending-operations gauge as last reported:
     /// the requests its driver tracked after its latest service pass or its
@@ -1753,8 +1754,8 @@ impl Worker {
 
     /// Run a service pass (see [`Local::service`]), record whether it left a
     /// backlog, report the requests still pending, time the batch before it if
-    /// it polled its full size, and return whether kernel service was deferred
-    /// to an idle wait.
+    /// its limit ended it, and return whether kernel service was deferred to an
+    /// idle wait.
     fn service(&mut self, defer_kernel_service: bool) -> bool {
         let Service {
             kernel_deferred,
