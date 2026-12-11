@@ -7,7 +7,7 @@ use commonware_cryptography::{
 };
 use commonware_formatting::{from_hex, hex};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
-use std::{fs, net::SocketAddr, path::Path};
+use std::{fs, net::SocketAddr, num::NonZeroUsize, path::Path};
 
 /// Per-node config stored in `node.json`: signer and listen/dial addresses.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,7 +49,7 @@ impl NodeConfig {
 pub struct NetworkConfig {
     #[serde(with = "hex_public_keys")]
     pub participants: Vec<PublicKey>,
-    pub committee_size: usize,
+    pub committee_size: NonZeroUsize,
     pub peers: Vec<PeerConfig>,
 }
 
@@ -64,10 +64,7 @@ impl NetworkConfig {
         if self.participants.is_empty() {
             anyhow::bail!("participants must not be empty");
         }
-        if self.committee_size == 0 {
-            anyhow::bail!("committee size must not be zero");
-        }
-        if self.committee_size > self.participants.len() {
+        if self.committee_size.get() > self.participants.len() {
             anyhow::bail!("committee size exceeds participant count");
         }
         Ok(())
@@ -164,7 +161,7 @@ mod hex_public_keys {
 mod tests {
     use super::*;
     use commonware_math::algebra::Random;
-    use commonware_utils::test_rng;
+    use commonware_utils::{NZUsize, test_rng};
 
     #[test]
     fn config_roundtrip() {
@@ -174,7 +171,7 @@ mod tests {
         let node = NodeConfig::localhost(signer, 3000);
         let network = NetworkConfig {
             participants: vec![public_key.clone()],
-            committee_size: 1,
+            committee_size: NZUsize!(1),
             peers: vec![PeerConfig {
                 public_key,
                 dial: node.dial,

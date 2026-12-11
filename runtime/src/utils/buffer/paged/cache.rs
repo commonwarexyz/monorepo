@@ -3594,7 +3594,8 @@ mod tests {
     /// stops driving. The starter must still finish, with nothing outside the batch to wake it.
     #[test]
     fn test_reader_that_stops_driving_rewakes_waiting_reader_on_tokio() {
-        let runner = crate::tokio::Runner::new(crate::tokio::Config::new().with_worker_threads(4));
+        let runner =
+            crate::tokio::Runner::new(crate::tokio::Config::new().with_worker_threads(NZUsize!(4)));
         runner.start(|context| async move {
             for _ in 0..20 {
                 let (completions, receiver) = unbounded_channel();

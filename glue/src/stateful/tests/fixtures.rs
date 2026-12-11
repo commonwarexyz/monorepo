@@ -28,7 +28,7 @@ use commonware_storage::{
     translator::TwoCap,
 };
 use commonware_utils::{
-    NZU16, NZU64, NZUsize,
+    NZU8, NZU16, NZU32, NZU64, NZUsize,
     acknowledgement::{Acknowledgement as _, Exact},
     non_empty,
     sync::Mutex,
@@ -171,8 +171,8 @@ fn archive_config(page_cache: CacheRef, partition: &str) -> immutable::Config<()
         metadata_partition: format!("{partition}-metadata"),
         freezer_table_partition: format!("{partition}-freezer-table"),
         freezer_table_initial_size: 4,
-        freezer_table_resize_frequency: 2,
-        freezer_table_resize_chunk_size: 2,
+        freezer_table_resize_frequency: NZU8!(2),
+        freezer_table_resize_chunk_size: NZU32!(2),
         freezer_key_partition: format!("{partition}-freezer-key"),
         freezer_key_page_cache: page_cache,
         freezer_value_partition: format!("{partition}-freezer-value"),

@@ -35,7 +35,7 @@ use std::{
     cell::RefCell,
     marker::PhantomData,
     mem,
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     ptr,
     rc::Rc,
     sync::{Arc, Weak},
@@ -127,8 +127,8 @@ impl Local {
     /// run queue's owner is taken.
     pub fn new(
         parker: &Parker,
-        ring_size: u32,
-        storage_depth: usize,
+        ring_size: NonZeroU32,
+        storage_depth: NonZeroU32,
         seat: Option<(u32, Arc<Pool>, NonZeroU64)>,
     ) -> std::io::Result<Self> {
         let (mailbox, timers) = match &seat {

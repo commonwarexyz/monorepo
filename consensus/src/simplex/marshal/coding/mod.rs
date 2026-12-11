@@ -141,7 +141,7 @@ mod tests {
     };
     use commonware_storage::archive::{Archive as _, Identifier as ArchiveID, immutable};
     use commonware_utils::{
-        NZU16, NZU64, NZUsize,
+        NZU8, NZU16, NZU32, NZU64, NZUsize,
         channel::oneshot::{self, error::TryRecvError},
         sync::Mutex,
         vec::NonEmptyVec,
@@ -473,8 +473,8 @@ mod tests {
                     "{partition_prefix}-finalizations-by-height-freezer-table"
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!(
                     "{partition_prefix}-finalizations-by-height-freezer-key"
                 ),
@@ -504,8 +504,8 @@ mod tests {
                     "{partition_prefix}-finalized_blocks-freezer-table"
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!("{partition_prefix}-finalized_blocks-freezer-key"),
                 freezer_key_page_cache: config.page_cache.clone(),
                 freezer_value_partition: format!(

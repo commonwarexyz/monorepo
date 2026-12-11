@@ -584,6 +584,7 @@ mod tests {
         Sink as _, Spawner as _, Stream as _, Supervisor as _, iouring, network::tests,
     };
     use commonware_macros::{select, test_group};
+    use commonware_utils::NZU32;
     use futures::FutureExt as _;
     use std::{
         io::{self, Read, Write},
@@ -664,7 +665,8 @@ mod tests {
 
     #[test]
     fn test_cancel_accept_before_service_preserves_next_connection() {
-        iouring::Runner::new(iouring::Config::default().with_ring_size(1)).start(|_| async {
+        let config = iouring::Config::default().with_ring_size(NZU32!(1));
+        iouring::Runner::new(config).start(|_| async {
             let network = Network::new(Config::default());
             let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -738,7 +740,7 @@ mod tests {
     #[test_group("slow")]
     #[test]
     fn test_stress_trait() {
-        iouring::Runner::new(iouring::Config::default().with_ring_size(256)).start(
+        iouring::Runner::new(iouring::Config::default().with_ring_size(NZU32!(256))).start(
             |context| async move {
                 tests::stress_test_network_trait(context, || Network::new(Config::default())).await;
             },

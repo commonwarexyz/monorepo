@@ -5,7 +5,8 @@ use commonware_runtime::{
     Runner, Supervisor as _,
     tokio::{self, telemetry::Logs},
 };
-use std::path::PathBuf;
+use commonware_utils::NZUsize;
+use std::{num::NonZeroUsize, path::PathBuf};
 use tracing::Level;
 
 mod application;
@@ -22,8 +23,8 @@ struct Cli {
     log_level: Level,
 
     /// Number of Tokio worker threads.
-    #[arg(long, default_value_t = 3)]
-    worker_threads: usize,
+    #[arg(long, default_value_t = NZUsize!(3))]
+    worker_threads: NonZeroUsize,
 
     /// Command to run.
     #[command(subcommand)]

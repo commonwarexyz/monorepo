@@ -7,7 +7,7 @@ use commonware_runtime::{
     buffer::paged::CacheRef,
     conformance::{StorageConformance, StorageWorkload},
 };
-use commonware_utils::{NZU16, NZUsize, sequence::FixedBytes};
+use commonware_utils::{NZU8, NZU16, NZU32, NZUsize, sequence::FixedBytes};
 use core::num::{NonZeroU16, NonZeroUsize};
 use rand::RngExt as _;
 
@@ -35,8 +35,8 @@ impl StorageWorkload for FreezerWorkload {
             value_target_size: 128,
             table_partition: format!("freezer-table-conformance-{seed}"),
             table_initial_size: 4,
-            table_resize_frequency: 1,
-            table_resize_chunk_size: 4,
+            table_resize_frequency: NZU8!(1),
+            table_resize_chunk_size: NZU32!(4),
             table_replay_buffer: REPLAY_BUFFER,
             codec_config: (),
         };

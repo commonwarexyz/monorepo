@@ -227,7 +227,7 @@ mod tests {
         deterministic::{self, Context},
         telemetry::metrics::has_metric_value,
     };
-    use commonware_utils::{NZU16, NZU64, NZUsize, sequence::FixedBytes};
+    use commonware_utils::{NZU8, NZU16, NZU32, NZU64, NZUsize, sequence::FixedBytes};
     use rand::RngExt as _;
     use std::{
         collections::BTreeMap,
@@ -273,8 +273,8 @@ mod tests {
             metadata_partition: "test-metadata".into(),
             freezer_table_partition: "test-freezer-table".into(),
             freezer_table_initial_size: 64,
-            freezer_table_resize_frequency: 2,
-            freezer_table_resize_chunk_size: 32,
+            freezer_table_resize_frequency: NZU8!(2),
+            freezer_table_resize_chunk_size: NZU32!(32),
             freezer_key_partition: "test-freezer-key".into(),
             freezer_key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             freezer_value_partition: "test-freezer-value".into(),

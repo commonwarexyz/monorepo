@@ -110,14 +110,14 @@ pub struct SimplexConfig<L> {
     pub page_cache: CacheRef,
 
     /// Time to wait for a leader proposal in a view.
-    pub leader_timeout: Duration,
+    pub leader_timeout: NonZeroDuration,
 
     /// Time to wait for certification progress before attempting to skip a view.
     /// Must be greater than `leader_timeout`.
     pub certification_timeout: Duration,
 
     /// Time to wait before retrying a nullify broadcast while stuck in a view.
-    pub timeout_retry: Duration,
+    pub timeout_retry: NonZeroDuration,
 
     /// Time to wait for a peer to respond to a resolver request.
     pub fetch_timeout: NonZeroDuration,

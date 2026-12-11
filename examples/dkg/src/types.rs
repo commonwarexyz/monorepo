@@ -339,7 +339,7 @@ impl RegistrarTrait for Registrar {
 #[derive(Clone)]
 pub struct Participants {
     ordered: Arc<Vec<ed25519::PublicKey>>,
-    committee_size: usize,
+    committee_size: NonZeroUsize,
 }
 
 impl Participants {
@@ -356,7 +356,7 @@ impl Participants {
     /// at offset `epoch % participants.len()` with wraparound.
     pub fn get(&self, epoch: Epoch) -> Set<ed25519::PublicKey> {
         let offset = epoch.get() as usize % self.ordered.len();
-        let players = (0..self.committee_size)
+        let players = (0..self.committee_size.get())
             .map(|i| self.ordered[(offset + i) % self.ordered.len()].clone());
         Set::from_iter_dedup(players)
     }
@@ -759,7 +759,7 @@ mod tests {
         let participants = keys(4);
         let config = NetworkConfig {
             participants: participants.clone(),
-            committee_size: 3,
+            committee_size: NZUsize!(3),
             peers: Vec::new(),
         };
         let provider = Participants::new(&config).unwrap();
@@ -777,7 +777,7 @@ mod tests {
     fn invalid_committee_size_rejected() {
         let config = NetworkConfig {
             participants: keys(2),
-            committee_size: 3,
+            committee_size: NZUsize!(3),
             peers: Vec::new(),
         };
         assert!(Participants::new(&config).is_err());

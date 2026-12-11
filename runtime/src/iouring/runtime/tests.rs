@@ -34,7 +34,7 @@ use crate::{
     Resolver as _, Runner as _, Sink as _, Storage as _, Stream as _, WriteOptions,
     utils::{extract_panic_message, reschedule},
 };
-use commonware_utils::{channel::oneshot, sync::OwnedAsyncMutexGuard};
+use commonware_utils::{NZDuration, channel::oneshot, sync::OwnedAsyncMutexGuard};
 use futures::{
     FutureExt,
     executor::block_on,
@@ -334,7 +334,7 @@ fn run_startup_failure_case(case: &str) {
         // built.
         "pool_worker" => {
             POOL_FAIL_AT.set(Some((1, false)));
-            Runner::new(config().with_worker_threads(2)).start(|_| async {});
+            Runner::new(config().with_worker_threads(NZUsize!(2))).start(|_| async {});
         }
 
         // A dedicated or blocking worker fails on its own thread while the
@@ -379,7 +379,7 @@ fn run_startup_failure_case(case: &str) {
 /// place tasks deterministically and exercise the parking paths.
 fn config() -> Config {
     Config::new()
-        .with_worker_threads(1)
+        .with_worker_threads(NZUsize!(1))
         .with_idle_spinner(SpinnerConfig::disabled())
 }
 
@@ -890,7 +890,7 @@ fn root_destructor_after_an_unwind_at(point: ParkPoint) -> bool {
     let keeper = kept.clone();
     let result = catch_unwind(AssertUnwindSafe(|| {
         let progressed = progressed.clone();
-        Runner::new(config().with_worker_threads(2)).start(move |context| async move {
+        Runner::new(config().with_worker_threads(NZUsize!(2))).start(move |context| async move {
             keeper.keep(&context);
             let pool = context.shared.pool.clone();
             let woken = Recorded::spawn(&context, 2);
@@ -944,7 +944,7 @@ enum CatchUp {
 /// before worker one's catch-up reaches it. The callback then starts on worker
 /// two, and that run says nothing about the catch-up.
 fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
-    Runner::new(config().with_worker_threads(3)).start(|context| async move {
+    Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| async move {
         let pool = context.shared.pool.clone();
 
         // Two tasks the root wakes into its own run queue, and two the
@@ -1124,7 +1124,7 @@ fn hold_inbox(pool: &Arc<Pool>, index: u32) -> (mpsc::Sender<()>, thread::JoinHa
 /// worker one's inbox lock through the turn after the claim.
 fn claim_then_mail() -> [Turn; 2] {
     let (sender, turns) = mpsc::channel();
-    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
         let pool = context.shared.pool.clone();
         spin_until(|| is_waiting(&pool, 1), "worker one must start and park");
 
@@ -1216,48 +1216,43 @@ fn rescue_after(
 fn test_config_validation_before_startup() {
     // The documented defaults are valid.
     let mut defaults = Config::default();
-    assert_eq!(defaults.worker_threads(), 2);
-    assert_eq!(defaults.global_queue_interval(), 31);
-    assert_eq!(defaults.storage_queue_depth(), 1024);
+    assert_eq!(defaults.worker_threads(), NZUsize!(2));
+    assert_eq!(defaults.global_queue_interval(), NZU32!(31));
+    assert_eq!(defaults.storage_queue_depth(), NZU32!(1024));
     defaults.validate();
 
-    let mut rounded = config().with_ring_size(3);
+    let mut rounded = config().with_ring_size(NZU32!(3));
     rounded.validate();
-    assert_eq!(rounded.ring_size(), 4);
+    assert_eq!(rounded.ring_size(), NZU32!(4));
 
-    // Rounding must not admit zero or exceed the configured ring-size limit.
-    for size in [0, 32_769, u32::MAX] {
+    // Rounding must not exceed the configured ring-size limit.
+    for size in [NZU32!(32_769), NonZeroU32::MAX] {
         let mut invalid = config().with_ring_size(size);
 
         assert!(catch_unwind(AssertUnwindSafe(|| invalid.validate())).is_err());
     }
 
-    // Check both timeout settings at the unsupported ends of the range.
-    for timeout in [Duration::ZERO, MAX_TIMEOUT + Duration::from_nanos(1)] {
-        for mut invalid in [
-            config().with_connect_timeout(timeout),
-            config().with_read_write_timeout(timeout),
-        ] {
-            assert!(catch_unwind(AssertUnwindSafe(|| invalid.validate())).is_err());
-        }
+    // Check both timeout settings above the supported range.
+    let too_long = NZDuration!(MAX_TIMEOUT + Duration::from_nanos(1));
+    for mut invalid in [
+        config().with_connect_timeout(too_long),
+        config().with_read_write_timeout(too_long),
+    ] {
+        assert!(catch_unwind(AssertUnwindSafe(|| invalid.validate())).is_err());
     }
 
-    let invalid_timeouts = [Duration::ZERO, MAX_TIMEOUT + Duration::from_nanos(1)]
-        .map(|timeout| config().with_read_write_timeout(timeout));
     let invalid_spinner = config().with_idle_spinner(SpinnerConfig {
         budget_us: 2,
         max_budget_us: 1,
         ..SpinnerConfig::default()
     });
-    let invalid_workers = [0, MAX_WORKERS + 1].map(|workers| config().with_worker_threads(workers));
-    let invalid_interval = config().with_global_queue_interval(0);
-    let invalid_depth = config().with_storage_queue_depth(0);
+    let invalid_workers = config().with_worker_threads(NZUsize!(MAX_WORKERS + 1));
 
-    for invalid in invalid_timeouts
-        .into_iter()
-        .chain([invalid_spinner, invalid_interval, invalid_depth])
-        .chain(invalid_workers)
-    {
+    for invalid in [
+        config().with_read_write_timeout(too_long),
+        invalid_spinner,
+        invalid_workers,
+    ] {
         let directory = invalid.storage_directory().clone();
         let called = AtomicBool::new(false);
 
@@ -1280,8 +1275,8 @@ fn test_config_validation_before_startup() {
 
     // The maximum supported timeout remains valid.
     let mut boundary = config()
-        .with_connect_timeout(MAX_TIMEOUT)
-        .with_read_write_timeout(MAX_TIMEOUT);
+        .with_connect_timeout(NZDuration!(MAX_TIMEOUT))
+        .with_read_write_timeout(NZDuration!(MAX_TIMEOUT));
     boundary.validate();
 }
 
@@ -2725,7 +2720,8 @@ fn test_shutdown_cancels_tasks_before_destruction() {
             let drops = Arc::new(AtomicUsize::new(0));
             let cancelled = Arc::new(AtomicUsize::new(0));
             let gauge = raw::Gauge::default();
-            let handles = Runner::new(config().with_worker_threads(workers)).start(|context| {
+            let cfg = config().with_worker_threads(NZUsize!(workers));
+            let handles = Runner::new(cfg).start(|context| {
                 // Hold worker zero between the pool's close and the abort, so a
                 // worker that drained the set before the abort would be caught.
                 if workers > 1 {
@@ -3524,7 +3520,7 @@ fn test_cleanup_runs_released_wakers_before_waiting_for_retained_io() {
         file.gate().clone().try_lock_owned().unwrap(),
     )));
     let released = Arc::new(AtomicBool::new(false));
-    let waited = Runner::new(config().with_worker_threads(1)).start(|context| {
+    let waited = Runner::new(config().with_worker_threads(NZUsize!(1))).start(|context| {
         let shared = context.shared;
         async {
             // Two sleeps wait on worker zero's timers. Dropping the first
@@ -3848,8 +3844,8 @@ fn test_tasks_spread_across_workers_and_complete() {
     for count in [1, 2, 4] {
         let borrowed = Rc::new(Cell::new(0));
         let state = &borrowed;
-        let cfg = config().with_worker_threads(count);
-        assert_eq!(cfg.worker_threads(), count);
+        let cfg = config().with_worker_threads(NZUsize!(count));
+        assert_eq!(cfg.worker_threads().get(), count);
         Runner::new(cfg).start(|context| async move {
             let root = thread::current().id();
             let started = Arc::new(AtomicUsize::new(0));
@@ -3900,7 +3896,7 @@ fn test_tasks_spread_across_workers_and_complete() {
 /// queued runnable is not stolen, so the idle worker takes neither end.
 #[test]
 fn test_chatty_pair_converges_onto_one_worker() {
-    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
         let (request, mut requests) = commonware_utils::channel::mpsc::channel::<ThreadId>(1);
         let (response, mut responses) = commonware_utils::channel::mpsc::channel::<ThreadId>(1);
 
@@ -3972,7 +3968,7 @@ fn test_shutdown_destroys_tasks_on_a_worker() {
         let dropped = Arc::new(AtomicUsize::new(0));
         let observed = dropped.clone();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            Runner::new(config().with_worker_threads(4)).start(|context| async move {
+            Runner::new(config().with_worker_threads(NZUsize!(4))).start(|context| async move {
                 let mut ready = Vec::new();
                 for _ in 0..12 {
                     let (started, receiver) = oneshot::channel();
@@ -4007,8 +4003,11 @@ fn test_partial_startup_failure_releases_all_workers() {
         for catch in [false, true] {
             POOL_FAIL_AT.set(Some((2, launch)));
             let called = Cell::new(false);
+            let cfg = config()
+                .with_worker_threads(NZUsize!(4))
+                .with_catch_panics(catch);
             let result = catch_unwind(AssertUnwindSafe(|| {
-                Runner::new(config().with_worker_threads(4).with_catch_panics(catch)).start(|_| {
+                Runner::new(cfg).start(|_| {
                     called.set(true);
                     async {}
                 });
@@ -4028,7 +4027,7 @@ fn test_partial_startup_failure_releases_all_workers() {
 /// reads it back.
 #[test]
 fn test_network_and_storage_on_multiple_workers() {
-    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
         let mut listener = context.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = context.child("server").spawn(move |_| async move {
@@ -4065,22 +4064,23 @@ fn test_remote_task_panic_respects_policy() {
     for catch in [false, true] {
         let kept = KeptPool::default();
         let keeper = kept.clone();
+        let cfg = config()
+            .with_worker_threads(NZUsize!(2))
+            .with_catch_panics(catch);
         let result = catch_unwind(AssertUnwindSafe(|| {
-            Runner::new(config().with_worker_threads(2).with_catch_panics(catch)).start(
-                |context| async move {
-                    keeper.keep(&context);
-                    let (task, _) = spawn_elsewhere(&context, async {
-                        panic!("remote ordinary task failed");
-                    });
-                    if catch {
-                        assert!(matches!(task.await, Err(Error::Exited)));
-                        let survivor = context.child("survivor").spawn(|_| async { 7 });
-                        assert_eq!(survivor.await.unwrap(), 7);
-                    } else {
-                        pending::<()>().await;
-                    }
-                },
-            );
+            Runner::new(cfg).start(|context| async move {
+                keeper.keep(&context);
+                let (task, _) = spawn_elsewhere(&context, async {
+                    panic!("remote ordinary task failed");
+                });
+                if catch {
+                    assert!(matches!(task.await, Err(Error::Exited)));
+                    let survivor = context.child("survivor").spawn(|_| async { 7 });
+                    assert_eq!(survivor.await.unwrap(), 7);
+                } else {
+                    pending::<()>().await;
+                }
+            });
         }));
         assert_eq!(result.is_err(), !catch);
         kept.check();
@@ -4093,9 +4093,9 @@ fn test_remote_task_panic_respects_policy() {
 #[test]
 fn test_shutdown_drains_queued_writes_on_every_ring() {
     let cfg = config()
-        .with_worker_threads(2)
-        .with_ring_size(1)
-        .with_storage_queue_depth(1);
+        .with_worker_threads(NZUsize!(2))
+        .with_ring_size(NZU32!(1))
+        .with_storage_queue_depth(NZU32!(1));
     Runner::new(cfg.clone()).start(|context| async move {
         for actor in 0_u8..4 {
             let write = {
@@ -4154,30 +4154,31 @@ fn test_remote_driver_failure_interrupts_root_even_when_task_panics_are_caught()
     let resumed = &AtomicBool::new(false);
     let kept = KeptPool::default();
     let keeper = kept.clone();
+    let cfg = config()
+        .with_worker_threads(NZUsize!(2))
+        .with_catch_panics(true);
     let result = catch_unwind(AssertUnwindSafe(|| {
-        Runner::new(config().with_worker_threads(2).with_catch_panics(true)).start(
-            |context| async move {
-                keeper.keep(&context);
-                let _ = spawn_elsewhere(&context, async move {
-                    let _fault = fail_after_completion(Local::current().unwrap().borrow().driver());
-                    Operation::register(request).await.unwrap();
-                    pending::<()>().await;
-                });
+        Runner::new(cfg).start(|context| async move {
+            keeper.keep(&context);
+            let _ = spawn_elsewhere(&context, async move {
+                let _fault = fail_after_completion(Local::current().unwrap().borrow().driver());
+                Operation::register(request).await.unwrap();
+                pending::<()>().await;
+            });
 
-                // Nothing else wakes the root, so only the failure polls it
-                // again, and that poll must end it before its code resumes.
-                let mut yielded = false;
-                poll_fn(|_| {
-                    if mem::replace(&mut yielded, true) {
-                        Poll::Ready(())
-                    } else {
-                        Poll::Pending
-                    }
-                })
-                .await;
-                resumed.store(true, Ordering::SeqCst);
-            },
-        );
+            // Nothing else wakes the root, so only the failure polls it
+            // again, and that poll must end it before its code resumes.
+            let mut yielded = false;
+            poll_fn(|_| {
+                if mem::replace(&mut yielded, true) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            resumed.store(true, Ordering::SeqCst);
+        });
     }));
     let panic = result.expect_err("losing a pool worker must interrupt the root");
     assert!(extract_panic_message(&*panic).contains("injected service failure after completion"));
@@ -4200,7 +4201,7 @@ fn test_wake_from_another_runtime_stays_in_its_own_pool() {
     let (report, reports) = mpsc::channel::<(ThreadId, ThreadId)>();
     let (to_a, from_b) = mpsc::channel::<ThreadId>();
     let a = thread::spawn(move || {
-        Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
             let (wake, waiter) = oneshot::channel::<()>();
             let task = context.child("waiter").spawn(|_| async move {
                 let before = thread::current().id();
@@ -4216,7 +4217,8 @@ fn test_wake_from_another_runtime_stays_in_its_own_pool() {
             to_a.send(thread::current().id()).unwrap();
         });
     });
-    let sender = Runner::new(config().with_worker_threads(2)).start(|context| async move {
+    let cfg = config().with_worker_threads(NZUsize!(2));
+    let sender = Runner::new(cfg).start(|context| async move {
         let wake = from_a.recv().unwrap();
         context
             .child("sender")
@@ -4243,7 +4245,7 @@ fn test_wake_from_another_runtime_stays_in_its_own_pool() {
 #[test]
 fn test_wake_from_a_dedicated_worker_goes_to_the_pool() {
     for workers in [1, 2] {
-        Runner::new(config().with_worker_threads(workers)).start(|context| async move {
+        Runner::new(config().with_worker_threads(NZUsize!(workers))).start(|context| async move {
             let (wake, waiter) = oneshot::channel::<()>();
             let task = context.child("waiter").spawn(|_| async move {
                 let before = thread::current().id();
@@ -4277,7 +4279,7 @@ fn test_wake_from_a_dedicated_worker_goes_to_the_pool() {
 /// result arrives through its forward.
 #[test]
 fn test_operation_and_sleep_follow_their_task_to_another_worker() {
-    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
         let (socket, mut peer) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         let (move_task, moved) = oneshot::channel::<()>();
@@ -4335,7 +4337,7 @@ fn test_operation_and_sleep_follow_their_task_to_another_worker() {
 /// queued runnable is not stolen, so it waits there for the waker's poll.
 #[test]
 fn test_wake_on_a_pool_worker_keeps_the_task_there() {
-    Runner::new(config().with_worker_threads(3)).start(|context| async move {
+    Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| async move {
         let (wake, woken) = oneshot::channel::<()>();
         let polled_on = Arc::new(Mutex::new(None));
 
@@ -4373,7 +4375,7 @@ fn test_wake_on_a_pool_worker_keeps_the_task_there() {
 fn test_push_racing_a_park_reaches_the_worker() {
     for point in [ParkPoint::BeforeIdle, ParkPoint::BeforeWait] {
         for in_ring in [false, true] {
-            Runner::new(config().with_worker_threads(2)).start(|context| async move {
+            Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
                 let pool = context.shared.pool.clone();
                 let (other, _peer) = occupy_worker_one(&context, in_ring);
 
@@ -4415,7 +4417,7 @@ fn test_push_racing_a_park_reaches_the_worker() {
 #[test]
 fn test_push_ends_a_spin_through_its_notification() {
     let cfg = config()
-        .with_worker_threads(2)
+        .with_worker_threads(NZUsize!(2))
         .with_idle_spinner(endless_spinner());
     Runner::new(cfg).start(|context| async move {
         let (_, other) = spawn_elsewhere(&context, async {});
@@ -4432,7 +4434,7 @@ fn test_push_ends_a_spin_through_its_notification() {
 #[test]
 fn test_idle_worker_parks_instead_of_spinning_near_its_timer() {
     let cfg = config()
-        .with_worker_threads(1)
+        .with_worker_threads(NZUsize!(1))
         .with_idle_spinner(endless_spinner());
     Runner::new(cfg).start(|context| async move {
         // The root sleeps, leaving its worker idle with a deadline well within
@@ -4455,7 +4457,9 @@ fn test_spinning_worker_sleeps_after_a_notified_spin() {
         max_budget_us: 1_000,
         quick_wake_us: 1_000,
     };
-    let cfg = config().with_worker_threads(2).with_idle_spinner(spinner);
+    let cfg = config()
+        .with_worker_threads(NZUsize!(2))
+        .with_idle_spinner(spinner);
     Runner::new(cfg).start(|context| async move {
         let pool = context.shared.pool.clone();
         let (_, other) = spawn_elsewhere(&context, async {});
@@ -4487,8 +4491,8 @@ fn test_busy_worker_takes_a_share_of_the_global_queue_every_interval() {
     // The tasks requeuing themselves, the most polls they make before the
     // burst has run, and whether each take moves only one runnable.
     for (requeuers, most_polls, one_per_take) in [(1, 100_000, false), (200, 10_000_000, true)] {
-        for interval in [config().global_queue_interval(), 4] {
-            let cfg = config().with_global_queue_interval(interval);
+        for interval in [config().global_queue_interval().get(), 4] {
+            let cfg = config().with_global_queue_interval(NZU32!(interval));
             Runner::new(cfg).start(|context| async move {
                 // Idle tasks waiting for a wake from outside the pool, polled
                 // to pending before the requeuing tasks start.
@@ -4568,8 +4572,9 @@ fn test_busy_worker_takes_a_share_of_the_global_queue_every_interval() {
 fn test_busy_worker_checks_the_global_queue_every_interval() {
     /// Tasks in the chain of foreign spawns.
     const CHAIN: usize = 8;
-    for interval in [1, 2, 4, config().global_queue_interval()] {
-        Runner::new(config().with_global_queue_interval(interval)).start(|context| async move {
+    for interval in [1, 2, 4, config().global_queue_interval().get()] {
+        let cfg = config().with_global_queue_interval(NZU32!(interval));
+        Runner::new(cfg).start(|context| async move {
             // A task that requeues itself keeps this worker's run queue busy.
             let polls = Arc::new(AtomicUsize::new(0));
             let stop = Arc::new(AtomicBool::new(false));
@@ -4765,9 +4770,9 @@ fn test_deadline_backlog_keeps_pace_with_long_polls() {
         // one-entry SQ, so they time out without the kernel. Otherwise every
         // request reaches the kernel, and each timeout needs a cancellation.
         let (cfg, fillers) = if queued {
-            (config().with_ring_size(1), FILLERS)
+            (config().with_ring_size(NZU32!(1)), FILLERS)
         } else {
-            (config().with_ring_size(size), 0)
+            (config().with_ring_size(NZU32!(size)), 0)
         };
 
         Runner::new(cfg).start(move |context| async move {
@@ -4880,7 +4885,7 @@ fn test_deadline_backlog_keeps_pace_with_extra_completions() {
     const LEAD: Duration = Duration::from_millis(200);
 
     for size in [128, 1024] {
-        Runner::new(config().with_ring_size(size)).start(move |context| async move {
+        Runner::new(config().with_ring_size(NZU32!(size))).start(move |context| async move {
             // A task that requeues itself after polling for twice the slice.
             let polls = Arc::new(AtomicUsize::new(0));
             let stop = Arc::new(AtomicBool::new(false));
@@ -4988,7 +4993,7 @@ fn test_deadline_backlog_keeps_pace_with_extra_completions() {
 /// leaves the task set there.
 #[test]
 fn test_task_completing_away_from_its_spawner_retires() {
-    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
         let tasks = || context.shared.tasks.live();
         let baseline = tasks();
         let (finish, finished) = oneshot::channel::<()>();
@@ -5037,7 +5042,7 @@ fn test_shutdown_while_a_task_is_mid_poll_on_another_worker() {
     let polled = Arc::new(Mutex::new(None));
     let forwarded = Arc::new(Mutex::new(None::<(String, String)>));
     let (socket, peer) = UnixStream::pair().unwrap();
-    Runner::new(config().with_worker_threads(2)).start(|context| {
+    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| {
         let dropped = dropped.clone();
         let polled = polled.clone();
         let forwarded = forwarded.clone();
@@ -5143,7 +5148,7 @@ fn test_shutdown_while_a_task_is_mid_poll_on_another_worker() {
 fn test_shutdown_retains_a_taken_forward_until_polling_ends() {
     let forwarded = Arc::new(Mutex::new(None::<String>));
     let (socket, peer) = UnixStream::pair().unwrap();
-    Runner::new(config().with_worker_threads(2)).start(|context| {
+    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| {
         let forwarded = forwarded.clone();
         async move {
             // Registered on worker zero by this first poll. The silent peer
@@ -5242,7 +5247,7 @@ fn test_shutdown_retains_a_taken_forward_until_polling_ends() {
 #[test]
 fn test_batch_started_during_a_long_batch_is_taken_before_parking() {
     for in_ring in [false, true] {
-        Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
             let pool = context.shared.pool.clone();
             let (_, _peer) = occupy_worker_one(&context, in_ring);
             let stale = stale_waiter();
@@ -5414,7 +5419,7 @@ fn test_wake_from_a_destructor_during_teardown_leaves_no_runnable() {
         }
     }
     for workers in [1, 2] {
-        Runner::new(config().with_worker_threads(workers)).start(|context| async move {
+        Runner::new(config().with_worker_threads(NZUsize!(workers))).start(|context| async move {
             let slots = [(); 2].map(|_| Arc::new(Mutex::new(None::<Waker>)));
             for (own, other) in [(0, 1), (1, 0)] {
                 let own = slots[own].clone();
@@ -5451,7 +5456,7 @@ fn test_pool_worker_failure_during_shutdown_fails_the_runner() {
     let handle = Arc::new(Mutex::new(None));
     let result = catch_unwind(AssertUnwindSafe(|| {
         let slot = handle.clone();
-        Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
             keeper.keep(&context);
             let (faulty, _) = spawn_elsewhere(&context, {
                 let context = context.child("faulty");
@@ -5489,7 +5494,7 @@ fn test_unwind_before_shutdown_stops_the_pool() {
     let keeper = kept.clone();
     thread::spawn(move || {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            Runner::new(config().with_worker_threads(2)).start(|context| {
+            Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| {
                 keeper.keep(&context);
                 BEFORE_ABORT.with(|slot| {
                     *slot.borrow_mut() =
@@ -5519,7 +5524,7 @@ fn test_unwind_while_published_restores_the_idle_state() {
     let kept = KeptPool::default();
     let keeper = kept.clone();
     let result = catch_unwind(AssertUnwindSafe(|| {
-        Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
             keeper.keep(&context);
             let pool = context.shared.pool.clone();
 
@@ -5564,7 +5569,7 @@ fn test_task_panic_during_root_destruction_is_not_observed() {
         let result = catch_unwind(AssertUnwindSafe(|| {
             Runner::new(
                 config()
-                    .with_worker_threads(workers)
+                    .with_worker_threads(NZUsize!(workers))
                     .with_catch_panics(false),
             )
             .start(|context| PublishOnDrop(Some(context.shared.panicker.clone())))
@@ -5585,7 +5590,9 @@ fn test_failed_pool_worker_with_queued_runnables_shuts_down() {
         let kept = KeptPool::default();
         let keeper = kept.clone();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            let cfg = config().with_worker_threads(2).with_catch_panics(catch);
+            let cfg = config()
+                .with_worker_threads(NZUsize!(2))
+                .with_catch_panics(catch);
             Runner::new(cfg).start(|context| async move {
                 keeper.keep(&context);
                 let armed = Arc::new(AtomicBool::new(false));
@@ -5648,7 +5655,7 @@ fn test_failed_pool_worker_with_queued_runnables_shuts_down() {
 #[test]
 fn test_pending_operations_gauge_returns_to_zero_across_workers() {
     let mut peers = Vec::new();
-    let shared = Runner::new(config().with_worker_threads(4)).start(|context| {
+    let shared = Runner::new(config().with_worker_threads(NZUsize!(4))).start(|context| {
         let mut sockets = Vec::new();
         for _ in 0..6 {
             let (socket, peer) = UnixStream::pair().unwrap();
@@ -5707,7 +5714,7 @@ fn test_overflow_racing_a_thief_and_shutdown_accounts_for_every_runnable() {
     let ran = Arc::new(AtomicUsize::new(0));
     let retained = Arc::new(Mutex::new(None));
     let watcher = Arc::new(Mutex::new(None));
-    Runner::new(config().with_worker_threads(3)).start(|context| {
+    Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| {
         let drops = drops.clone();
         let polled = polled.clone();
         let ran = ran.clone();
@@ -5818,7 +5825,7 @@ fn test_overflow_racing_a_thief_and_shutdown_accounts_for_every_runnable() {
 #[test]
 fn test_tasks_queued_behind_a_long_poll_wake_a_parked_worker_to_steal() {
     for woken in [2, 8] {
-        Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
             let root = thread::current().id();
             let pool = context.shared.pool.clone();
             let elsewhere = Arc::new(AtomicUsize::new(0));
@@ -5881,7 +5888,7 @@ fn test_callback_waiting_for_a_stolen_task_makes_progress() {
         });
     }
 
-    Runner::new(config().with_worker_threads(3)).start(|context| async move {
+    Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| async move {
         let pool = context.shared.pool.clone();
 
         // Two tasks the callback wakes, and two the root wakes to kick.
@@ -5951,7 +5958,7 @@ fn test_callback_waiting_for_a_stolen_task_makes_progress() {
 /// worker zero.
 #[test]
 fn test_task_poll_returns_an_inherited_count() {
-    Runner::new(config().with_worker_threads(3)).start(|context| async move {
+    Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| async move {
         let pool = context.shared.pool.clone();
         let woken = Recorded::spawn(&context, 2);
 
@@ -5992,7 +5999,7 @@ fn test_task_poll_returns_an_inherited_count() {
 /// run one.
 #[test]
 fn test_root_poll_returns_an_inherited_count() {
-    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
         let pool = context.shared.pool.clone();
         let woken = Recorded::spawn(&context, 2);
 
@@ -6092,7 +6099,7 @@ fn test_root_destructor_after_an_unwind_while_searching_wakes_a_parked_worker() 
 /// drain that backlog before the last look's search.
 #[test]
 fn test_failed_search_after_the_last_look_publishes_again() {
-    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
         let pool = context.shared.pool.clone();
         let backlog = Recorded::spawn(&context, 2);
 

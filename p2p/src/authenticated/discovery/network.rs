@@ -113,7 +113,7 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
         );
         let info_verifier = Info::verifier(
             local,
-            cfg.peer_gossip_max_count,
+            cfg.peer_gossip_max_count.get(),
             cfg.synchrony_bound,
             ip_namespace,
         );
@@ -128,7 +128,7 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
                 max_peers_per_set: cfg.max_peers_per_set.get(),
                 tracked_peer_sets: cfg.tracked_peer_sets,
                 peer_connection_cooldown: cfg.peer_connection_cooldown,
-                peer_gossip_max_count: cfg.peer_gossip_max_count,
+                peer_gossip_max_count: cfg.peer_gossip_max_count.get(),
                 dial_fail_limit: cfg.dial_fail_limit,
                 block_duration: cfg.block_duration,
             },
@@ -247,10 +247,10 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
             spawner::Config {
                 mailbox_size: self.cfg.mailbox_size,
                 send_batch_size: self.cfg.send_batch_size,
-                gossip_bit_vec_frequency: self.cfg.gossip_bit_vec_frequency,
+                gossip_bit_vec_frequency: self.cfg.gossip_bit_vec_frequency.get(),
                 max_message_size: self.cfg.max_message_size,
                 max_peer_set_size: self.max_peer_set_size,
-                peer_gossip_max_count: self.cfg.peer_gossip_max_count,
+                peer_gossip_max_count: self.cfg.peer_gossip_max_count.get(),
                 info_verifier: self.info_verifier,
             },
         );
@@ -283,8 +283,8 @@ impl<E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics, U: Upgrader
             self.context.child("dialer"),
             dialer::Config {
                 stream,
-                dial_timeout: self.cfg.dial_timeout,
-                dial_frequency: self.cfg.dial_frequency,
+                dial_timeout: self.cfg.dial_timeout.get(),
+                dial_frequency: self.cfg.dial_frequency.get(),
                 peer_connection_cooldown: self.cfg.peer_connection_cooldown,
                 allow_private_ips: self.cfg.allow_private_ips,
             },

@@ -40,7 +40,7 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock, IoBuf, Runner, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
-use commonware_utils::{FuzzRng, NZDuration, NZU16, NZU32, NZUsize, probability};
+use commonware_utils::{FuzzRng, NZDuration, NZU16, NZU32, NZUsize, NonZeroDuration, probability};
 pub(super) use connected::ConnectedPlan;
 use futures::future::join_all;
 use schemes::{
@@ -394,7 +394,7 @@ fn spawn_honest_validator<
     scheme: P::Scheme,
     validator: Ed25519PublicKey,
     relay: Arc<relay::Relay<Sha256Digest, Ed25519PublicKey>>,
-    leader_timeout: Duration,
+    leader_timeout: NonZeroDuration,
     certification_timeout: Duration,
     pending: (PendingSender, PendingReceiver),
     recovered: (RecoveredSender, RecoveredReceiver),
@@ -444,7 +444,7 @@ where
         floor: Floor::Genesis(application::genesis::<Sha256>(Epoch::new(EPOCH))),
         leader_timeout,
         certification_timeout,
-        timeout_retry: Duration::from_secs(10),
+        timeout_retry: NZDuration!(Duration::from_secs(10)),
         fetch_timeout: NZDuration!(Duration::from_secs(1)),
         fetch_retry_delay: Duration::from_millis(100),
         view_retention: Delta::new(10),
@@ -504,7 +504,7 @@ fn run<P: Simplex>(input: FuzzInput) {
                 schemes[i].clone(),
                 validator.clone(),
                 relay.clone(),
-                Duration::from_secs(1),
+                NZDuration!(Duration::from_secs(1)),
                 Duration::from_secs(2),
                 pending,
                 recovered,
@@ -692,9 +692,9 @@ fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) {
                 mailbox_size: NZUsize!(1024),
                 epoch: Epoch::new(EPOCH),
                 floor: Floor::Genesis(application::genesis::<Sha256>(Epoch::new(EPOCH))),
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_millis(1_500),
-                timeout_retry: Duration::from_secs(10),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention: Delta::new(10),
@@ -745,7 +745,7 @@ fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) {
                 schemes[idx].clone(),
                 validator.clone(),
                 relay.clone(),
-                Duration::from_secs(1),
+                NZDuration!(Duration::from_secs(1)),
                 Duration::from_millis(1_500),
                 pending,
                 recovered,

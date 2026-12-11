@@ -1,6 +1,7 @@
 use crate::{IoBufMut, IoBufs};
 use bytes::BufMut;
 use commonware_codec::{EncodeSize, Write};
+use std::num::NonZeroUsize;
 
 /// Append-only buffering for the page-oriented writer.
 ///
@@ -24,8 +25,8 @@ pub(super) struct Buffer {
 
 impl Buffer {
     /// Creates a buffer seeded with less than one page of existing logical data.
-    pub(super) fn from(offset: u64, data: &[u8], capacity: usize, page_size: usize) -> Self {
-        assert!(page_size > 0, "page size must be non-zero");
+    pub(super) fn from(offset: u64, data: &[u8], capacity: usize, page_size: NonZeroUsize) -> Self {
+        let page_size = page_size.get();
         assert!(
             capacity.is_multiple_of(page_size),
             "buffer capacity must be page-aligned"
@@ -270,6 +271,7 @@ impl Buffer {
 mod tests {
     use super::*;
     use commonware_codec::FixedSize;
+    use commonware_utils::NZUsize;
 
     fn contents(buffer: &Buffer) -> Vec<u8> {
         let (prefix, tail) = buffer.parts();
@@ -281,7 +283,7 @@ mod tests {
     #[test]
     fn test_extension_preserves_prior_allocation_pointers() {
         // Each extension keeps earlier owners live, so their addresses must remain unchanged.
-        let mut buffer = Buffer::from(0, &[], 512, 8);
+        let mut buffer = Buffer::from(0, &[], 512, NZUsize!(8));
         let mut prior = Vec::new();
         for (len, byte) in [(8, 1), (8, 2), (16, 3), (32, 4), (64, 5)] {
             assert!(!buffer.append(&vec![byte; len]));
@@ -333,7 +335,7 @@ mod tests {
     fn test_typed_append_crosses_allocations_and_pages() {
         // The value fills the original tail and crosses page boundaries in the new allocation.
         // The original tail must join the prefix without a copy.
-        let mut buffer = Buffer::from(10, &[], 64, 8);
+        let mut buffer = Buffer::from(10, &[], 64, NZUsize!(8));
         assert!(!buffer.append(&[1; 7]));
         let tail_ptr = buffer.parts().1.as_ptr();
         assert_eq!(buffer.try_append_value(&Pattern::<18>(2)), Some(17));
@@ -354,7 +356,7 @@ mod tests {
 
     #[test]
     fn test_zero_size_typed_append_stays_detached() {
-        let mut buffer = Buffer::from(7, &[], 16, 8);
+        let mut buffer = Buffer::from(7, &[], 16, NZUsize!(8));
         assert_eq!(buffer.try_append_value(&Pattern::<0>(9)), Some(7));
         assert!(buffer.is_empty());
         assert_eq!(buffer.size(), 7);
@@ -380,7 +382,7 @@ mod tests {
     #[should_panic(expected = "encoded size must match EncodeSize")]
     fn test_typed_append_rejects_short_encoding(#[case] seed: &[u8]) {
         // An empty seed takes the growth path. A seeded byte leaves room in the existing tail.
-        let mut buffer = Buffer::from(0, seed, 32, 16);
+        let mut buffer = Buffer::from(0, seed, 32, NZUsize!(16));
         buffer.try_append_value(&IncorrectSize(7));
     }
 
@@ -391,14 +393,14 @@ mod tests {
     fn test_typed_append_rejects_long_encoding(#[case] seed: &[u8]) {
         // Both paths must reject an encoder that writes past its declared size, even when the
         // tail has spare capacity.
-        let mut buffer = Buffer::from(0, seed, 32, 16);
+        let mut buffer = Buffer::from(0, seed, 32, NZUsize!(16));
         buffer.try_append_value(&IncorrectSize(9));
     }
 
     #[test]
     fn test_drain_reuses_independent_partial_page() {
         // Draining the prefix can keep the already independent, page-sized tail in place.
-        let mut buffer = Buffer::from(0, &[], 16, 8);
+        let mut buffer = Buffer::from(0, &[], 16, NZUsize!(8));
         buffer.append(&[1; 8]);
         buffer.append(&[2]);
         let tail_ptr = buffer.tail.as_ref().as_ptr();
@@ -420,7 +422,7 @@ mod tests {
     fn test_drain_keeps_chunks_and_detaches_mutable_suffix() {
         // Geometric growth makes the tail much larger than one page. Its final partial page must
         // detach from that backing when full pages are drained.
-        let mut buffer = Buffer::from(0, &[], 512, 8);
+        let mut buffer = Buffer::from(0, &[], 512, NZUsize!(8));
         for len in [8, 8, 56, 8] {
             buffer.append(&vec![len as u8; len]);
         }
@@ -446,7 +448,7 @@ mod tests {
 
     #[test]
     fn test_replace_detaches_prior_owners() {
-        let mut buffer = Buffer::from(4, &[1, 2], 18, 3);
+        let mut buffer = Buffer::from(4, &[1, 2], 18, NZUsize!(3));
         buffer.append(&[3, 4, 5, 6]);
         let old = buffer.drain_full_pages();
         assert_eq!(old.len(), 6);
@@ -464,7 +466,7 @@ mod tests {
 
     #[test]
     fn test_page_geometry_handles_one_and_non_power_of_two() {
-        let mut single = Buffer::from(0, &[], 4, 1);
+        let mut single = Buffer::from(0, &[], 4, NZUsize!(1));
         single.append(&[1, 2, 3]);
         assert_eq!(single.drain_full_pages().len(), 3);
         assert!(single.is_empty());
@@ -472,40 +474,34 @@ mod tests {
         // A drain with no partial tail releases the tail's backing.
         assert_eq!(single.tail.capacity(), 0);
 
-        let mut odd = Buffer::from(0, &[1, 2], 309, 103);
+        let mut odd = Buffer::from(0, &[1, 2], 309, NZUsize!(103));
         odd.append(&vec![3; 205]);
         assert_eq!(odd.drain_full_pages().len(), 206);
         assert_eq!(odd.parts().1, &[3]);
 
         let max_page = u16::MAX as usize;
-        let mut max = Buffer::from(0, &[], max_page * 2, max_page);
+        let mut max = Buffer::from(0, &[], max_page * 2, NZUsize!(max_page));
         max.append(&[4, 5, 6]);
         assert_eq!(max.parts().1, &[4, 5, 6]);
         assert_eq!(max.tail.capacity(), max_page);
     }
 
     #[test]
-    #[should_panic(expected = "page size must be non-zero")]
-    fn test_zero_page_size_is_rejected() {
-        let _ = Buffer::from(0, &[], 0, 0);
-    }
-
-    #[test]
     #[should_panic(expected = "buffer capacity must be page-aligned")]
     fn test_misaligned_capacity_is_rejected() {
-        let _ = Buffer::from(0, &[], 17, 8);
+        let _ = Buffer::from(0, &[], 17, NZUsize!(8));
     }
 
     #[test]
     #[should_panic(expected = "seed data must be less than one page")]
     fn test_full_page_seed_is_rejected() {
-        let _ = Buffer::from(0, &[0; 8], 16, 8);
+        let _ = Buffer::from(0, &[0; 8], 16, NZUsize!(8));
     }
 
     #[test]
     #[should_panic(expected = "replacement data must be less than one page")]
     fn test_full_page_replacement_is_rejected() {
-        let mut buffer = Buffer::from(0, &[], 16, 8);
+        let mut buffer = Buffer::from(0, &[], 16, NZUsize!(8));
         buffer.replace(0, &[0; 8]);
     }
 }
