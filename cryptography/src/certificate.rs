@@ -717,6 +717,12 @@ impl<S: Scheme> Verifier for Scoped<S> {
     }
 }
 
+impl<S: Scheme + UnboundedCodec> UnboundedCodec for Scoped<S> {
+    fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
+        S::certificate_codec_config_unbounded()
+    }
+}
+
 /// Supplies the signing scheme for a given scope.
 ///
 /// This trait uses an associated `Scope` type, allowing implementations to work
@@ -1333,6 +1339,10 @@ mod tests {
                 <Ed25519Scheme as Verifier>::max_certificate_size(participants),
             );
         }
+        assert_eq!(
+            <Scoped<Ed25519Scheme> as UnboundedCodec>::certificate_codec_config_unbounded(),
+            <Ed25519Scheme as UnboundedCodec>::certificate_codec_config_unbounded(),
+        );
 
         // A verify-only scope never yields its scheme; a full scope always does.
         assert!(as_verifier.into_scheme().is_none());
