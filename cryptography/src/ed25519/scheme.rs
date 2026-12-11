@@ -3,7 +3,7 @@ use crate::{
     ed25519::core::{self as ed_core, VerificationKey},
 };
 #[cfg(not(feature = "std"))]
-use alloc::borrow::{Cow, ToOwned};
+use alloc::borrow::Cow;
 #[cfg(all(not(feature = "std"), feature = "arbitrary"))]
 use alloc::vec::Vec;
 use bytes::BufMut;
@@ -19,7 +19,7 @@ use core::{
 };
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
-use std::borrow::{Cow, ToOwned};
+use std::borrow::Cow;
 use zeroize::Zeroizing;
 
 const CURVE_NAME: &str = "ed25519";
@@ -45,7 +45,7 @@ impl crate::Signer for PrivateKey {
 
     fn public_key(&self) -> Self::PublicKey {
         self.key.expose(|key| Self::PublicKey {
-            key: key.verification_key().to_owned(),
+            key: key.verification_key(),
         })
     }
 }

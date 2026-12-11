@@ -337,7 +337,8 @@ impl crate::Storage for Storage {
                 // Reject anything that isn't canonical lowercase hex (no `0x`
                 // prefix, no whitespace) since `from_hex` is lenient and
                 // storage only ever writes the canonical form via `hex()`.
-                let decoded = from_hex(name).ok_or(Error::PartitionCorrupt(partition.into()))?;
+                let decoded =
+                    from_hex(name).ok_or_else(|| Error::PartitionCorrupt(partition.into()))?;
                 if hex(&decoded) != name {
                     return Err(Error::PartitionCorrupt(partition.into()));
                 }

@@ -2856,7 +2856,7 @@ pub(super) mod tests {
             keys.iter()
                 .map(|key| {
                     let mut locations: Vec<_> = db.index.get(key).collect();
-                    locations.sort();
+                    locations.sort_unstable();
                     locations
                 })
                 .collect::<Vec<_>>()

@@ -4693,7 +4693,7 @@ fn test_expiry_backlog_keeps_pace_with_long_polls() {
 
                     for sleep in sleeps {
                         sleep.await;
-                        first.get_or_insert(polls.load(Ordering::Relaxed));
+                        first.get_or_insert_with(|| polls.load(Ordering::Relaxed));
                     }
 
                     (first.unwrap(), polls.load(Ordering::Relaxed))
@@ -4836,7 +4836,7 @@ fn test_deadline_backlog_keeps_pace_with_long_polls() {
                             request.await,
                             Ok(RequestOutput::Recv(Err((_, Error::Timeout))))
                         ));
-                        first.get_or_insert(polls.load(Ordering::Relaxed));
+                        first.get_or_insert_with(|| polls.load(Ordering::Relaxed));
                     }
 
                     (first.unwrap(), polls.load(Ordering::Relaxed))

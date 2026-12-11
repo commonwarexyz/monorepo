@@ -3930,7 +3930,10 @@ mod tests {
                 }
                 .unwrap();
                 assert_eq!(journal.bounds(), 0..13);
-                assert_eq!(syncs.starts(), *baseline.get_or_insert(syncs.starts()));
+                assert_eq!(
+                    syncs.starts(),
+                    *baseline.get_or_insert_with(|| syncs.starts())
+                );
                 drop(journal);
             }
         });

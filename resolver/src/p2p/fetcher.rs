@@ -1424,7 +1424,7 @@ mod tests {
                         let (id, _) = send_next(&mut fetcher, &mut sender);
 
                         // Missing replies end the wait when they arrive. Silence lasts until expiry.
-                        let elapsed = response_time.unwrap_or(fetcher.fetch_timeout.get());
+                        let elapsed = response_time.unwrap_or_else(|| fetcher.fetch_timeout.get());
                         if !elapsed.is_zero() {
                             context.sleep(elapsed).await;
                         }

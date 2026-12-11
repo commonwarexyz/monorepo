@@ -1846,8 +1846,8 @@ mod tests {
                 .map(|_| rng.random_range(0..limit))
                 .collect::<Vec<_>>();
 
-            left.sort();
-            right.sort();
+            left.sort_unstable();
+            right.sort_unstable();
             check(&left, &right);
         }
     }
@@ -1886,7 +1886,7 @@ mod tests {
         let descending_pairs: Vec<(u32, u32)> = (0..len).map(|i| ((len - i) / 2, i)).collect();
         for input in [ascending, descending, descending_chunks] {
             let mut expected = input.clone();
-            expected.sort();
+            expected.sort_unstable();
             let mut sorted = input;
             sort_in_pool(&mut sorted, |a, b| a < b);
             assert_eq!(sorted, expected);
