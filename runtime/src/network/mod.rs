@@ -16,20 +16,27 @@ stability_scope!(ALPHA, cfg(target_os = "linux") {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Clock, IoBuf, IoBufs, Listener, Sink, Spawner, Stream};
+    use crate::{
+        Clock, IoBuf, IoBufs, Listener, RecvSome, Shutdown, Sink, SinkOf, Spawner, Stream, StreamOf,
+    };
     use commonware_macros::select;
-    use commonware_utils::{channel::oneshot, sync::Barrier};
+    use commonware_utils::{NZUsize, channel::oneshot, sync::Barrier};
     use futures::{FutureExt, StreamExt, join, stream::FuturesUnordered};
-    use std::{net::SocketAddr, sync::Arc, time::Duration};
+    use std::{future::Future, net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration};
 
     const CLIENT_SEND_DATA: &[u8] = b"client_send_data";
     const SERVER_SEND_DATA: &[u8] = b"server_send_data";
+
+    /// Bound on how long a test waits for bytes that are already in flight.
+    const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
     pub(super) async fn test_network_trait<C, N, F>(context: C, new_network: F)
     where
         C: Spawner + Clock,
         F: Fn() -> N,
         N: crate::Network,
+        SinkOf<N>: Shutdown,
+        StreamOf<N>: RecvSome,
     {
         test_network_bind_and_dial(context.child("case"), new_network()).await;
         test_network_vectored_send(context.child("case"), new_network()).await;
@@ -41,6 +48,506 @@ mod tests {
         test_network_canceled_send_poisons_sink(context.child("case"), new_network()).await;
         test_network_recv_error_poisons_stream(context.child("case"), new_network()).await;
         test_network_send_error_poisons_sink(context.child("case"), new_network()).await;
+        test_network_byte_stream_trait(context, new_network).await;
+    }
+
+    /// Test [RecvSome] and [Shutdown] on a network backend.
+    pub(super) async fn test_network_byte_stream_trait<C, N, F>(context: C, new_network: F)
+    where
+        C: Spawner + Clock,
+        F: Fn() -> N,
+        N: crate::Network,
+        SinkOf<N>: Shutdown,
+        StreamOf<N>: RecvSome,
+    {
+        test_network_recv_some_short_read(context.child("case"), new_network()).await;
+        test_network_recv_some_buffered_then_eof(context.child("case"), new_network()).await;
+        test_network_recv_some_canceled_poisons_stream(context.child("case"), new_network()).await;
+        test_network_shutdown_delivers_to_slow_reader(context.child("case"), new_network()).await;
+        test_network_shutdown_rejects_poisoned_sink(context.child("case"), new_network()).await;
+    }
+
+    /// Await `future`, failing the test if it takes longer than
+    /// [DELIVERY_TIMEOUT].
+    async fn within<C: Clock, T>(context: &C, future: impl Future<Output = T>) -> T {
+        select! {
+            value = future => value,
+            _ = context.sleep(DELIVERY_TIMEOUT) => panic!("bytes in flight did not arrive"),
+        }
+    }
+
+    /// Receive with [RecvSome::recv_some] until `len` bytes arrive, checking
+    /// that no call returns more than `max` bytes or reports end-of-stream.
+    async fn recv_some_exact<C: Clock, S: RecvSome>(
+        context: &C,
+        stream: &mut S,
+        len: usize,
+        max: NonZeroUsize,
+    ) -> Vec<u8> {
+        let mut received = Vec::with_capacity(len);
+        while received.len() < len {
+            let bufs = within(context, stream.recv_some(max))
+                .await
+                .expect("recv_some should succeed")
+                .expect("the peer has not closed its write half");
+            assert!(!bufs.is_empty() && bufs.len() <= max.get());
+            received.extend_from_slice(bufs.coalesce().as_ref());
+        }
+        assert_eq!(
+            received.len(),
+            len,
+            "recv_some returned more bytes than sent"
+        );
+        received
+    }
+
+    /// Receive with [RecvSome::recv_some] until end-of-stream, checking that no
+    /// call returns more than `max` bytes.
+    async fn recv_some_to_end<C: Clock, S: RecvSome>(
+        context: &C,
+        stream: &mut S,
+        max: NonZeroUsize,
+    ) -> Vec<u8> {
+        let mut received = Vec::new();
+        while let Some(bufs) = within(context, stream.recv_some(max))
+            .await
+            .expect("recv_some should succeed")
+        {
+            assert!(!bufs.is_empty() && bufs.len() <= max.get());
+            received.extend_from_slice(bufs.coalesce().as_ref());
+        }
+        received
+    }
+
+    // A short receive returns the bytes that arrived without waiting for more,
+    // and honors the caller's limit.
+    async fn test_network_recv_some_short_read<C: Spawner + Clock, N: crate::Network>(
+        context: C,
+        network: N,
+    ) where
+        StreamOf<N>: RecvSome,
+    {
+        let mut listener = network
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("Failed to bind");
+        let listener_addr = listener.local_addr().expect("Failed to get local address");
+        let (second_sender, second_receiver) = oneshot::channel();
+        let (third_sender, third_receiver) = oneshot::channel();
+        let (done_sender, done_receiver) = oneshot::channel();
+
+        // The server sends short messages and stays silent in between, with its
+        // write half open, until the client has read everything.
+        let server = context.child("server").spawn(move |_| async move {
+            let (_, mut sink, stream) = listener.accept().await.expect("Failed to accept");
+            for (message, next) in [
+                (b"hello".as_slice(), second_receiver),
+                (b"abcdefgh".as_slice(), third_receiver),
+            ] {
+                sink.send(IoBuf::from(message))
+                    .await
+                    .expect("Failed to send");
+                next.await.expect("client should request more");
+            }
+            sink.send(IoBuf::from(b"ijklmnop"))
+                .await
+                .expect("Failed to send");
+            done_receiver.await.expect("client should finish");
+            (sink, stream)
+        });
+
+        let client = context.child("client").spawn(move |context| async move {
+            let (sink, mut stream) = network
+                .dial(listener_addr)
+                .await
+                .expect("Failed to dial server");
+
+            // Fewer bytes than the limit are available and no more will come.
+            // The limit exceeds any buffer a receive can allocate.
+            let received = recv_some_exact(&context, &mut stream, 5, NZUsize!(usize::MAX)).await;
+            assert_eq!(received, b"hello");
+
+            // An exact receive continues where a short receive stopped,
+            // including from bytes the short receive retained beyond its limit.
+            second_sender.send(()).expect("server should be waiting");
+            let first = within(&context, stream.recv_some(NZUsize!(3)))
+                .await
+                .expect("recv_some should succeed")
+                .expect("the peer has not closed its write half")
+                .coalesce();
+            assert!(!first.is_empty() && first.len() <= 3);
+            let rest = within(&context, stream.recv(8 - first.len()))
+                .await
+                .expect("Failed to receive");
+            let mut received = first.as_ref().to_vec();
+            received.extend_from_slice(rest.coalesce().as_ref());
+            assert_eq!(received, b"abcdefgh");
+
+            // A smaller limit splits the next message across calls.
+            third_sender.send(()).expect("server should be waiting");
+            let received = recv_some_exact(&context, &mut stream, 8, NZUsize!(3)).await;
+            assert_eq!(received, b"ijklmnop");
+            assert!(stream.peek(1).is_empty());
+
+            done_sender.send(()).expect("server should be waiting");
+            (sink, stream)
+        });
+
+        let (server_result, client_result) = join!(server, client);
+        server_result.expect("Server task failed");
+        client_result.expect("Client task failed");
+    }
+
+    // Read-ahead bytes from an exact receive precede the end-of-stream, which
+    // repeats, leaves the local sink usable, and fails a later exact receive.
+    async fn test_network_recv_some_buffered_then_eof<C: Spawner + Clock, N: crate::Network>(
+        context: C,
+        network: N,
+    ) where
+        SinkOf<N>: Shutdown,
+        StreamOf<N>: RecvSome,
+    {
+        const DATA: &[u8] = b"hello world";
+
+        let mut listener = network
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("Failed to bind");
+        let listener_addr = listener.local_addr().expect("Failed to get local address");
+
+        // The server sends one message, closes its write half, and then still
+        // receives the client's reply.
+        let server = context.child("server").spawn(move |_| async move {
+            let (_, mut sink, mut stream) = listener.accept().await.expect("Failed to accept");
+            sink.send(IoBuf::from(DATA)).await.expect("Failed to send");
+            sink.shutdown().await.expect("Failed to shut down");
+            let reply = stream.recv(2).await.expect("Failed to receive reply");
+            assert_eq!(reply.coalesce(), b"ok");
+            stream
+        });
+
+        let client = context.child("client").spawn(move |context| async move {
+            let (mut sink, mut stream) = network
+                .dial(listener_addr)
+                .await
+                .expect("Failed to dial server");
+
+            // Exact and short receives interleave in order, whether bytes come
+            // from read-ahead or the connection. Short receives return the rest
+            // before the end-of-stream.
+            let first = stream.recv(3).await.expect("Failed to receive");
+            assert_eq!(first.coalesce(), &DATA[..3]);
+            let short = within(&context, stream.recv_some(NZUsize!(3)))
+                .await
+                .expect("recv_some should succeed")
+                .expect("bytes remain before the end-of-stream")
+                .coalesce();
+            let end = 3 + short.len();
+            assert_eq!(short, &DATA[3..end]);
+            let exact = stream.recv(2).await.expect("Failed to receive");
+            assert_eq!(exact.coalesce(), &DATA[end..end + 2]);
+            let rest = recv_some_to_end(&context, &mut stream, NZUsize!(4)).await;
+            assert_eq!(rest, &DATA[end + 2..]);
+
+            // The end-of-stream repeats without poisoning the stream.
+            for _ in 0..2 {
+                assert!(matches!(stream.recv_some(NZUsize!(4)).await, Ok(None)));
+            }
+
+            // The local sink remains usable after the peer's end-of-stream.
+            sink.send(IoBuf::from(b"ok"))
+                .await
+                .expect("sink should remain usable after end-of-stream");
+
+            // An exact receive past the end-of-stream fails and poisons.
+            assert!(matches!(
+                stream.recv(1).await,
+                Err(crate::Error::RecvFailed)
+            ));
+            assert!(matches!(
+                stream.recv_some(NZUsize!(4)).await,
+                Err(crate::Error::Closed)
+            ));
+            (sink, stream)
+        });
+
+        let (server_result, client_result) = join!(server, client);
+        server_result.expect("Server task failed");
+        client_result.expect("Client task failed");
+    }
+
+    // Dropping a short receive before it is polled has no effect. Dropping one
+    // that is pending poisons the stream, even once more bytes arrive, but leaves
+    // the sink usable.
+    async fn test_network_recv_some_canceled_poisons_stream<C: Spawner + Clock, N: crate::Network>(
+        context: C,
+        network: N,
+    ) where
+        StreamOf<N>: RecvSome,
+    {
+        let mut listener = network
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("Failed to bind");
+        let listener_addr = listener.local_addr().expect("Failed to get local address");
+        let (canceled_sender, canceled_receiver) = oneshot::channel();
+
+        let server = context.child("server").spawn(move |_| async move {
+            let (_, mut sink, mut stream) = listener.accept().await.expect("Failed to accept");
+            sink.send(IoBuf::from(b"a")).await.expect("Failed to send");
+
+            // Bytes sent after the cancellation are not observable.
+            canceled_receiver
+                .await
+                .expect("client should cancel a receive");
+            sink.send(IoBuf::from(b"late"))
+                .await
+                .expect("Failed to send");
+
+            let reply = stream.recv(2).await.expect("Failed to receive reply");
+            assert_eq!(reply.coalesce(), b"ok");
+            (sink, stream)
+        });
+
+        let client = context.child("client").spawn(move |context| async move {
+            let (mut sink, mut stream) = network
+                .dial(listener_addr)
+                .await
+                .expect("Failed to dial server");
+
+            // An unpolled receive does not affect the stream.
+            drop(stream.recv_some(NZUsize!(8)));
+            let received = recv_some_exact(&context, &mut stream, 1, NZUsize!(8)).await;
+            assert_eq!(received, b"a");
+
+            // Cancel a pending receive.
+            select! {
+                v = stream.recv_some(NZUsize!(8)) => {
+                    panic!("unexpected value: {v:?}");
+                },
+                _ = context.sleep(Duration::from_millis(5)) => {},
+            };
+            canceled_sender.send(()).expect("server should be waiting");
+
+            for _ in 0..2 {
+                assert!(matches!(
+                    stream.recv_some(NZUsize!(8)).await,
+                    Err(crate::Error::Closed)
+                ));
+            }
+            assert!(matches!(stream.recv(1).await, Err(crate::Error::Closed)));
+
+            sink.send(IoBuf::from(b"ok"))
+                .await
+                .expect("sink should remain usable after stream cancellation");
+            (sink, stream)
+        });
+
+        let (server_result, client_result) = join!(server, client);
+        server_result.expect("Server task failed");
+        client_result.expect("Client task failed");
+    }
+
+    // Shutting down the sink and closing the connection right away still
+    // delivers every byte to a slow reader, then the end-of-stream. Real
+    // backends default to zero linger, under which closing a socket with unsent
+    // bytes would reset the connection instead.
+    async fn test_network_shutdown_delivers_to_slow_reader<C: Spawner + Clock, N: crate::Network>(
+        context: C,
+        network: N,
+    ) where
+        SinkOf<N>: Shutdown,
+        StreamOf<N>: RecvSome,
+    {
+        const LEN: usize = 4 * 1024 * 1024;
+        let payload: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+
+        let mut listener = network
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("Failed to bind");
+        let listener_addr = listener.local_addr().expect("Failed to get local address");
+
+        let server = context.child("server").spawn(move |_| async move {
+            let (_, mut sink, stream) = listener.accept().await.expect("Failed to accept");
+            sink.send(payload).await.expect("Failed to send");
+            sink.shutdown().await.expect("Failed to shut down");
+            drop(stream);
+        });
+
+        let client = context.child("client").spawn(move |context| async move {
+            let (sink, mut stream) = network
+                .dial(listener_addr)
+                .await
+                .expect("Failed to dial server");
+
+            // Read slowly so bytes remain queued when the server closes.
+            let mut received = Vec::with_capacity(LEN);
+            loop {
+                context.sleep(Duration::from_millis(1)).await;
+                let next = within(&context, stream.recv_some(NZUsize!(64 * 1024)))
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("receive failed after {} bytes: {err:?}", received.len())
+                    });
+                let Some(bufs) = next else {
+                    break;
+                };
+                received.extend_from_slice(bufs.coalesce().as_ref());
+            }
+            assert_eq!(received.len(), expected.len());
+            assert!(
+                received == expected,
+                "received bytes differ from those sent"
+            );
+            (sink, stream)
+        });
+
+        let (server_result, client_result) = join!(server, client);
+        server_result.expect("Server task failed");
+        client_result.expect("Client task failed");
+    }
+
+    // A sink poisoned by a canceled send rejects an orderly shutdown.
+    async fn test_network_shutdown_rejects_poisoned_sink<C: Spawner + Clock, N: crate::Network>(
+        context: C,
+        network: N,
+    ) where
+        SinkOf<N>: Shutdown,
+    {
+        let mut listener = network
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("Failed to bind");
+        let listener_addr = listener.local_addr().expect("Failed to get local address");
+        let (canceled_sender, canceled_receiver) = oneshot::channel();
+
+        // The server never reads, so sends eventually block on backpressure.
+        let server = context.child("server").spawn(move |_| async move {
+            let (_, sink, stream) = listener.accept().await.expect("Failed to accept");
+            canceled_receiver
+                .await
+                .expect("client should cancel a send");
+            (sink, stream)
+        });
+
+        let client = context.child("client").spawn(move |_| async move {
+            let (mut sink, stream) = network
+                .dial(listener_addr)
+                .await
+                .expect("Failed to dial server");
+            let mut blocked = false;
+            for _ in 0..1024 {
+                match sink.send(vec![0u8; 128 * 1024]).now_or_never() {
+                    Some(Ok(())) => {}
+                    Some(Err(err)) => panic!("send failed before blocking: {err:?}"),
+                    None => {
+                        blocked = true;
+                        break;
+                    }
+                }
+            }
+            assert!(blocked, "send should have blocked on backpressure");
+            assert!(matches!(sink.shutdown().await, Err(crate::Error::Closed)));
+            canceled_sender.send(()).expect("server should be waiting");
+            stream
+        });
+
+        let (server_result, client_result) = join!(server, client);
+        server_result.expect("Server task failed");
+        client_result.expect("Client task failed");
+    }
+
+    /// Test that a real TCP peer's orderly close and reset are distinguishable
+    /// through [RecvSome::recv_some], using a standard library socket as the peer.
+    #[cfg(unix)]
+    pub(super) async fn test_network_recv_some_fin_and_reset<
+        C: Spawner + Clock,
+        N: crate::Network,
+    >(
+        context: C,
+        network: N,
+    ) where
+        SinkOf<N>: Shutdown,
+        StreamOf<N>: RecvSome,
+    {
+        use std::io::{Read as _, Write as _};
+
+        let mut listener = network
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("Failed to bind");
+        let listener_addr = listener.local_addr().expect("Failed to get local address");
+
+        // An orderly close after data reports the data, then a repeated
+        // end-of-stream, and the local sink still reaches the peer.
+        let mut peer = std::net::TcpStream::connect(listener_addr).expect("Failed to connect");
+        peer.set_read_timeout(Some(DELIVERY_TIMEOUT)).unwrap();
+        let (_, mut sink, mut stream) = listener.accept().await.expect("Failed to accept");
+        peer.write_all(b"abc").unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let received = recv_some_to_end(&context, &mut stream, NZUsize!(64)).await;
+        assert_eq!(received, b"abc");
+        assert!(matches!(stream.recv_some(NZUsize!(64)).await, Ok(None)));
+        sink.send(IoBuf::from(b"ok")).await.expect("Failed to send");
+        let mut reply = [0u8; 2];
+        peer.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"ok");
+
+        // An orderly shutdown reaches the peer as an end-of-stream.
+        sink.shutdown().await.expect("Failed to shut down");
+        assert_eq!(peer.read(&mut reply).unwrap(), 0);
+        drop((peer, stream));
+
+        // A reset after data reports the data, then a failure, never an
+        // end-of-stream, and leaves the stream poisoned.
+        let peer = std::net::TcpStream::connect(listener_addr).expect("Failed to connect");
+        let (_, sink, mut stream) = listener.accept().await.expect("Failed to accept");
+        (&peer).write_all(b"abc").unwrap();
+        let received = recv_some_exact(&context, &mut stream, 3, NZUsize!(64)).await;
+        assert_eq!(received, b"abc");
+        reset(peer);
+        let result = within(&context, stream.recv_some(NZUsize!(64))).await;
+        assert!(
+            matches!(result, Err(crate::Error::RecvFailed)),
+            "unexpected result: {result:?}"
+        );
+        assert!(matches!(
+            stream.recv_some(NZUsize!(64)).await,
+            Err(crate::Error::Closed)
+        ));
+        assert!(matches!(stream.recv(1).await, Err(crate::Error::Closed)));
+
+        // A reset connection has no write half left to close, which every
+        // backend reports as success.
+        sink.shutdown()
+            .await
+            .expect("shutdown of a reset connection should succeed");
+    }
+
+    /// Close a connected socket abortively, so the peer observes a reset.
+    #[cfg(unix)]
+    fn reset(socket: std::net::TcpStream) {
+        use std::os::fd::AsRawFd as _;
+
+        let value = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: `socket` owns the descriptor throughout this call, and
+        // setsockopt copies the initialized linger value synchronously.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                std::ptr::from_ref(&value).cast(),
+                size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        assert_eq!(result, 0, "failed to set SO_LINGER");
+        drop(socket);
     }
 
     // Basic network connectivity test

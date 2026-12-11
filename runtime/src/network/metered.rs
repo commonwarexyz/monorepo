@@ -2,6 +2,9 @@ use crate::{
     IoBufs, SinkOf, StreamOf,
     telemetry::metrics::{Counter, Register, raw},
 };
+use commonware_macros::stability;
+#[stability(ALPHA)]
+use std::num::NonZeroUsize;
 use std::{net::SocketAddr, sync::Arc};
 
 #[derive(Debug)]
@@ -60,6 +63,13 @@ impl<S: crate::Sink> crate::Sink for Sink<S> {
     }
 }
 
+#[stability(ALPHA)]
+impl<S: crate::Shutdown> crate::Shutdown for Sink<S> {
+    async fn shutdown(self) -> Result<(), crate::Error> {
+        self.inner.shutdown().await
+    }
+}
+
 /// Receives from the `inner` stream and tracks metrics for it.
 pub struct Stream<S: crate::Stream> {
     inner: S,
@@ -75,6 +85,18 @@ impl<S: crate::Stream> crate::Stream for Stream<S> {
 
     fn peek(&self, max_len: usize) -> &[u8] {
         self.inner.peek(max_len)
+    }
+}
+
+#[stability(ALPHA)]
+impl<S: crate::RecvSome> crate::RecvSome for Stream<S> {
+    async fn recv_some(&mut self, max: NonZeroUsize) -> Result<Option<IoBufs>, crate::Error> {
+        let bufs = self.inner.recv_some(max).await?;
+        if let Some(bufs) = &bufs {
+            // Count the bytes delivered, not the caller's limit.
+            self.metrics.inbound_bandwidth.inc_by(bufs.len() as u64);
+        }
+        Ok(bufs)
     }
 }
 
@@ -167,14 +189,15 @@ impl<N: crate::Network> crate::Network for Network<N> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Clock, Listener as _, Network as _, Runner, Sink as _, Spawner, Stream as _,
-        Supervisor as _,
+        Clock, Listener as _, Network as _, RecvSome as _, Runner, Shutdown as _, Sink as _,
+        Spawner, Stream as _, Supervisor as _,
         network::{
             deterministic::Network as DeterministicNetwork, metered::Network as MeteredNetwork,
             tests,
         },
     };
     use commonware_macros::test_group;
+    use commonware_utils::NZUsize;
     use rstest::rstest;
     use std::net::SocketAddr;
 
@@ -265,6 +288,43 @@ mod tests {
                 2 * MSG_SIZE as u64,
                 "client and server should both have sent MSG_SIZE"
             );
+        });
+    }
+
+    #[rstest]
+    #[case::tokio(crate::tokio::Runner::default())]
+    #[cfg_attr(target_os = "linux", case::iouring(crate::iouring::Runner::default()))]
+    fn test_recv_some_metrics<R: Runner>(#[case] runner: R)
+    where
+        R::Context: Spawner,
+    {
+        runner.start(|context| async move {
+            const MSG_SIZE: usize = 10;
+
+            let mut registry = crate::telemetry::metrics::Registry::default();
+            let network = MeteredNetwork::new(DeterministicNetwork::default(), &mut registry);
+            let addr = SocketAddr::from(([127, 0, 0, 1], 1234));
+            let mut listener = network.bind(addr).await.unwrap();
+
+            // The server sends one message and closes its write half.
+            let server = context.child("server").spawn(|_| async move {
+                let (_, mut sink, stream) = listener.accept().await.unwrap();
+                sink.send(vec![42u8; MSG_SIZE]).await.unwrap();
+                sink.shutdown().await.unwrap();
+                stream
+            });
+
+            // A limit larger than the message, then the end-of-stream.
+            let (sink, mut stream) = network.dial(addr).await.unwrap();
+            let received = stream.recv_some(NZUsize!(1024)).await.unwrap().unwrap();
+            assert_eq!(received.len(), MSG_SIZE);
+            assert!(stream.recv_some(NZUsize!(1024)).await.unwrap().is_none());
+            let _server_stream = server.await.unwrap();
+
+            // Only delivered bytes count, not the limit.
+            assert_eq!(network.metrics.inbound_bandwidth.get(), MSG_SIZE as u64);
+            assert_eq!(network.metrics.outbound_bandwidth.get(), MSG_SIZE as u64);
+            drop(sink);
         });
     }
 }

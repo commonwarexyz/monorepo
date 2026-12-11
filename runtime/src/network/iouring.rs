@@ -23,7 +23,7 @@
 //! It requires Linux kernel 7.0 or newer. See [crate::iouring] for details.
 
 use crate::{
-    Buf, BufMut as _, Error, IoBufMut, IoBufs,
+    Buf, BufMut as _, Error, IoBuf, IoBufMut, IoBufs,
     iouring::{
         engine::{
             request::{
@@ -38,6 +38,7 @@ use std::{
     io,
     mem::MaybeUninit,
     net::{SocketAddr, TcpListener},
+    num::NonZeroUsize,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::Arc,
     time::{Duration, Instant},
@@ -46,6 +47,10 @@ use tracing::warn;
 
 /// Default read buffer size (64 KB).
 const DEFAULT_READ_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Largest buffer allocated by one [crate::RecvSome::recv_some] call (64 KB),
+/// independent of the caller's limit.
+const MAX_RECV_SOME: usize = 64 * 1024;
 
 /// Configuration for the io_uring network backend.
 #[derive(Clone, Debug)]
@@ -114,6 +119,32 @@ impl Network {
     }
 }
 
+/// Set or clear a zero `SO_LINGER` on a socket without transferring ownership.
+///
+/// Enabling it makes a later close abortive (reset). Disabling it restores the
+/// default close, which delivers queued bytes and an end-of-stream.
+fn set_zero_linger(fd: &OwnedFd, enabled: bool) -> io::Result<()> {
+    let value = libc::linger {
+        l_onoff: enabled.into(),
+        l_linger: 0,
+    };
+    // SAFETY: `fd` remains owned and `value` is initialized, correctly aligned
+    // linger storage. setsockopt copies its bytes synchronously.
+    if unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            std::ptr::from_ref(&value).cast(),
+            size_of_val(&value) as libc::socklen_t,
+        )
+    } == -1
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Apply best-effort TCP policy to a socket without transferring ownership.
 fn configure_socket(fd: &OwnedFd, tcp_nodelay: Option<bool>, zero_linger: bool) {
     if let Some(enabled) = tcp_nodelay {
@@ -135,25 +166,8 @@ fn configure_socket(fd: &OwnedFd, tcp_nodelay: Option<bool>, zero_linger: bool) 
         }
     }
 
-    if zero_linger {
-        let value = libc::linger {
-            l_onoff: 1,
-            l_linger: 0,
-        };
-        // SAFETY: `fd` remains owned and `value` is initialized, correctly aligned
-        // linger storage. setsockopt copies its bytes synchronously.
-        if unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_LINGER,
-                std::ptr::from_ref(&value).cast(),
-                size_of_val(&value) as libc::socklen_t,
-            )
-        } == -1
-        {
-            warn!(err = ?io::Error::last_os_error(), "failed to set SO_LINGER");
-        }
+    if zero_linger && let Err(err) = set_zero_linger(fd, true) {
+        warn!(?err, "failed to set SO_LINGER");
     }
 }
 
@@ -425,6 +439,38 @@ impl crate::Sink for Sink {
     }
 }
 
+impl crate::Shutdown for Sink {
+    async fn shutdown(mut self) -> Result<(), Error> {
+        // A canceled or failed send leaves the sink unusable. Dropping it
+        // performs the best-effort close.
+        if !matches!(self.state, SinkState::Open) {
+            return Err(Error::Closed);
+        }
+
+        // Clear any zero linger first, so closing the shared descriptor later
+        // lets the kernel deliver queued bytes and the end-of-stream instead of
+        // resetting the connection.
+        set_zero_linger(&self.fd, false)?;
+
+        // Dropping the sink must not repeat the write-half shutdown, whether or
+        // not it succeeds.
+        self.state = SinkState::Closed;
+
+        // SAFETY: `self.fd` owns a live socket descriptor for the lifetime of
+        // the sink. `shutdown` does not take ownership of the descriptor.
+        let result = unsafe { libc::shutdown(self.fd.as_raw_fd(), libc::SHUT_WR) };
+        if result == -1 {
+            // A socket that is no longer connected, such as after a reset, has
+            // no write half left to close. Tokio reports this as success too.
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOTCONN) {
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Implementation of [crate::Stream] for an io-uring [Network].
 ///
 /// Uses an internal buffer to reduce syscall overhead. Multiple small reads
@@ -436,6 +482,8 @@ pub struct Stream {
     timeout: Duration,
     /// Tracks whether a previous recv failure has made this stream unusable.
     poisoned: bool,
+    /// Whether [crate::RecvSome::recv_some] observed the peer's end-of-stream.
+    eof: bool,
     /// Internal read buffer.
     buffer: IoBufMut,
     /// Current read position in the buffer.
@@ -449,6 +497,7 @@ impl Stream {
             fd,
             timeout,
             poisoned: false,
+            eof: false,
             buffer: IoBufMut::with_capacity(buffer_capacity),
             buffer_pos: 0,
         }
@@ -459,15 +508,18 @@ impl Stream {
     /// `offset` is the byte offset into `buffer` where received data should
     /// start. `len` is the number of bytes to read starting at that offset.
     ///
-    /// Returns the buffer and the number of bytes read by this invocation.
-    /// Failed requests discard their buffers because the stream is poisoned.
+    /// Returns the buffer and the number of bytes read by this invocation. A
+    /// non-exact request reads zero bytes once the peer has closed its write
+    /// half. Failed requests discard their buffers because the stream is
+    /// poisoned. The request owns the buffer until its completion retires,
+    /// even if this future is dropped first.
     async fn submit_recv(
         &self,
         buffer: IoBufMut,
         offset: usize,
         len: usize,
         exact: bool,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Result<(IoBufMut, usize), Error> {
         let output = Operation::register(Request::Recv(RecvRequest {
             fd: self.fd.clone(),
@@ -475,7 +527,7 @@ impl Stream {
             offset,
             len: offset + len,
             exact,
-            deadline: Some(deadline),
+            deadline,
         }))
         .await
         .map_err(|_| Error::RecvFailed)?;
@@ -491,18 +543,26 @@ impl Stream {
     }
 
     /// Fills the internal buffer by reading from the socket via io_uring.
+    ///
+    /// Fails with [`Error::RecvFailed`] if the peer has closed its write half,
+    /// so exact receives never retry at end-of-stream.
     async fn fill_buffer(&mut self, deadline: Instant) -> Result<(), Error> {
         self.buffer_pos = 0;
 
         let buffer = std::mem::take(&mut self.buffer);
         let len = buffer.capacity();
 
-        let (buffer, read) = self.submit_recv(buffer, 0, len, false, deadline).await?;
+        let (buffer, read) = self
+            .submit_recv(buffer, 0, len, false, Some(deadline))
+            .await?;
         self.buffer = buffer;
 
         // SAFETY: The successful receive initialized the first `read` bytes.
         unsafe { self.buffer.set_len(read) };
 
+        if read == 0 {
+            return Err(Error::RecvFailed);
+        }
         Ok(())
     }
 }
@@ -538,6 +598,12 @@ impl crate::Stream for Stream {
                     continue;
                 }
 
+                // A short receive already observed the end-of-stream, so no
+                // more bytes can arrive.
+                if self.eof {
+                    return Err(Error::RecvFailed);
+                }
+
                 let remaining = len - bytes_received;
 
                 // Skip internal buffer if disabled, or if the read is large enough
@@ -545,7 +611,7 @@ impl crate::Stream for Stream {
                 let buffer_capacity = self.buffer.capacity();
                 if buffer_capacity == 0 || remaining >= buffer_capacity {
                     let (buf, read) = self
-                        .submit_recv(owned_buf, bytes_received, remaining, true, deadline)
+                        .submit_recv(owned_buf, bytes_received, remaining, true, Some(deadline))
                         .await?;
                     owned_buf = buf;
                     bytes_received += read;
@@ -576,14 +642,60 @@ impl crate::Stream for Stream {
     }
 }
 
+impl crate::RecvSome for Stream {
+    async fn recv_some(&mut self, max: NonZeroUsize) -> Result<Option<IoBufs>, Error> {
+        if self.poisoned {
+            return Err(Error::Closed);
+        }
+
+        // Bytes read ahead by exact receives precede the end-of-stream and need
+        // no I/O.
+        let buffered = self.buffer.len() - self.buffer_pos;
+        if buffered > 0 {
+            let len = buffered.min(max.get());
+            let start = self.buffer_pos;
+            let bytes = IoBuf::copy_from_slice(&self.buffer.as_ref()[start..start + len]);
+            self.buffer_pos += len;
+            return Ok(Some(IoBufs::from(bytes)));
+        }
+        if self.eof {
+            return Ok(None);
+        }
+
+        // Pre-poison so that cancellation leaves the stream permanently closed.
+        // A dropped request keeps the buffer until its completion retires, and
+        // any bytes it received are lost with the stream.
+        self.poisoned = true;
+
+        // Receive directly into a bounded buffer with no deadline, completing
+        // on the first transfer or the end-of-stream.
+        let len = max.get().min(MAX_RECV_SOME);
+        let (mut buffer, read) = self
+            .submit_recv(IoBufMut::with_capacity(len), 0, len, false, None)
+            .await?;
+        self.poisoned = false;
+
+        if read == 0 {
+            self.eof = true;
+            return Ok(None);
+        }
+
+        // SAFETY: The successful receive initialized the first `read` bytes.
+        unsafe { buffer.set_len(read) };
+        Ok(Some(IoBufs::from(buffer.freeze())))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Config, Network, Sink, Stream, accept_nonblocking};
     use crate::{
-        Clock as _, Error, IoBuf, IoBufMut, IoBufs, Listener as _, Network as _, Runner as _,
-        Sink as _, Spawner as _, Stream as _, Supervisor as _, iouring, network::tests,
+        Clock as _, Error, IoBuf, IoBufMut, IoBufs, Listener as _, Network as _, RecvSome as _,
+        Runner as _, Shutdown as _, Sink as _, Spawner as _, Stream as _, Supervisor as _, iouring,
+        network::tests,
     };
     use commonware_macros::{select, test_group};
+    use commonware_utils::{NZUsize, channel::oneshot};
     use futures::FutureExt as _;
     use std::{
         io::{self, Read, Write},
@@ -719,6 +831,284 @@ mod tests {
                 })
             })
             .await;
+        });
+    }
+
+    #[test]
+    fn test_recv_some_fin_and_reset() {
+        iouring::Runner::default().start(|context| async move {
+            tests::test_network_recv_some_fin_and_reset(context, Network::new(Config::default()))
+                .await;
+        });
+    }
+
+    #[test]
+    fn test_recv_some_unbuffered() {
+        iouring::Runner::default().start(|context| async move {
+            // Short receives do not depend on the exact-read buffer.
+            tests::test_network_byte_stream_trait(context, || {
+                Network::new(Config {
+                    read_buffer_size: 0,
+                    read_write_timeout: Duration::from_secs(15),
+                    ..Default::default()
+                })
+            })
+            .await;
+        });
+    }
+
+    #[test]
+    fn test_exact_recv_fails_at_end_of_stream_without_retrying() {
+        iouring::Runner::default().start(|_| async {
+            for capacity in [0, 8] {
+                let (socket, mut peer) = UnixStream::pair().unwrap();
+                let timeout = Duration::from_secs(10);
+                let mut stream = Stream::new(Arc::new(socket.into()), timeout, capacity);
+                peer.write_all(b"ab").unwrap();
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+
+                // Both the buffered and the direct path fail at the
+                // end-of-stream instead of receiving zero bytes until the
+                // deadline.
+                let start = Instant::now();
+                assert!(matches!(stream.recv(3).await, Err(Error::RecvFailed)));
+                assert!(start.elapsed() < timeout / 2);
+                assert!(matches!(
+                    stream.recv_some(NZUsize!(8)).await,
+                    Err(Error::Closed)
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn test_recv_some_drains_read_ahead_before_end_of_stream() {
+        let mut stream = iouring::Runner::default().start(|_| async {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            let mut stream = Stream::new(Arc::new(socket.into()), Duration::from_secs(1), 8);
+            peer.write_all(b"abcdef").unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+
+            // The exact receive reads ahead into the internal buffer.
+            assert_eq!(stream.recv(2).await.unwrap().coalesce(), b"ab");
+            assert_eq!(stream.peek(8), b"cdef");
+            let some = stream.recv_some(NZUsize!(3)).await.unwrap().unwrap();
+            assert_eq!(some.coalesce(), b"cde");
+            let some = stream.recv_some(NZUsize!(3)).await.unwrap().unwrap();
+            assert_eq!(some.coalesce(), b"f");
+            assert!(matches!(stream.recv_some(NZUsize!(3)).await, Ok(None)));
+            stream
+        });
+
+        // The observed end-of-stream repeats and fails an exact receive without
+        // registering ring I/O, which would panic here with no current worker.
+        assert!(matches!(
+            futures::executor::block_on(stream.recv_some(NZUsize!(3))),
+            Ok(None)
+        ));
+        assert!(matches!(
+            futures::executor::block_on(stream.recv(1)),
+            Err(Error::RecvFailed)
+        ));
+        assert!(matches!(
+            futures::executor::block_on(stream.recv_some(NZUsize!(3))),
+            Err(Error::Closed)
+        ));
+    }
+
+    #[test]
+    fn test_recv_some_caps_allocation() {
+        iouring::Runner::default().start(|_| async {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            let mut stream = Stream::new(Arc::new(socket.into()), Duration::from_secs(1), 0);
+            let payload = vec![7u8; super::MAX_RECV_SOME + 1];
+            peer.write_all(&payload).unwrap();
+
+            // A limit beyond the cap receives at most the cap in one call.
+            let first = stream
+                .recv_some(NZUsize!(usize::MAX))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(first.len() <= super::MAX_RECV_SOME);
+            let mut received = first.len();
+            while received < payload.len() {
+                received += stream
+                    .recv_some(NZUsize!(usize::MAX))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .len();
+            }
+            assert_eq!(received, payload.len());
+        });
+    }
+
+    #[test]
+    fn test_canceled_recv_some_retains_resources_until_completion() {
+        iouring::Runner::default().start(|context| async move {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let fd: Arc<OwnedFd> = Arc::new(socket.into());
+            let mut stream = Stream::new(fd.clone(), Duration::from_secs(1), 0);
+            assert_eq!(Arc::strong_count(&fd), 2);
+
+            // A short receive has no deadline, so only cancellation ends it.
+            select! {
+                _ = stream.recv_some(NZUsize!(8)) => unreachable!("no data was sent"),
+                _ = context.sleep(Duration::from_millis(50)) => {},
+            }
+
+            // The dropped request still owns its descriptor and buffer until
+            // its completion retires, and the stream is poisoned.
+            assert_eq!(Arc::strong_count(&fd), 3);
+            assert!(matches!(
+                stream.recv_some(NZUsize!(8)).await,
+                Err(Error::Closed)
+            ));
+            assert!(matches!(stream.recv(1).await, Err(Error::Closed)));
+            drop(stream);
+            assert_eq!(Arc::strong_count(&fd), 2);
+
+            // Allow the worker to cancel and retire the request.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Arc::strong_count(&fd) > 1 {
+                assert!(Instant::now() < deadline, "canceled receive did not retire");
+                context.sleep(Duration::from_millis(1)).await;
+            }
+            drop(peer);
+        });
+    }
+
+    #[test]
+    fn test_pending_recv_some_observes_worker_closure() {
+        let (recv, peer) = iouring::Runner::default().start(|_| async {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let mut stream = Stream::new(Arc::new(socket.into()), Duration::from_secs(1), 0);
+            let mut recv = Box::pin(async move {
+                let result = stream.recv_some(NZUsize!(8)).await;
+                (result, stream)
+            });
+            assert!(futures::poll!(recv.as_mut()).is_pending());
+            (recv, peer)
+        });
+
+        // A worker that closes under a pending short receive fails it and
+        // poisons the stream.
+        let (result, mut stream) = futures::executor::block_on(recv);
+        assert!(matches!(result, Err(Error::RecvFailed)));
+        assert!(matches!(
+            futures::executor::block_on(stream.recv_some(NZUsize!(8))),
+            Err(Error::Closed)
+        ));
+        drop(peer);
+    }
+
+    #[test]
+    fn test_in_flight_recv_some_observes_owner_closure() {
+        iouring::Runner::default().start(|context| async move {
+            let (socket, peer) = UnixStream::pair().unwrap();
+            let fd: Arc<OwnedFd> = Arc::new(socket.into());
+            let stream = Stream::new(fd.clone(), Duration::from_secs(1), 0);
+            let (handoff, handed_off) = oneshot::channel();
+            let (observed, observing) = oneshot::channel();
+
+            // A dedicated worker registers the receive and services its ring
+            // while sleeping, so the receive is in the kernel when it moves.
+            let owner = context
+                .child("owner")
+                .dedicated()
+                .spawn(move |context| async move {
+                    let mut recv = Box::pin(async move {
+                        let mut stream = stream;
+                        let result = stream.recv_some(NZUsize!(8)).await;
+                        (result, stream)
+                    });
+                    assert!(futures::poll!(recv.as_mut()).is_pending());
+                    context.sleep(Duration::from_millis(10)).await;
+                    assert!(futures::poll!(recv.as_mut()).is_pending());
+                    assert!(handoff.send(recv).is_ok(), "root should be waiting");
+
+                    // Close this worker only once the root observes the
+                    // receive through forwarding.
+                    observing.await.expect("root should observe the receive");
+                });
+
+            // Observe the receive from a pool worker, then let its owner close
+            // with the receive still in flight.
+            let mut recv = handed_off.await.expect("owner should hand off");
+            assert!(futures::poll!(recv.as_mut()).is_pending());
+            observed.send(()).expect("owner should be waiting");
+            owner.await.expect("owner should finish");
+
+            // Closure cancels the receive, fails it, and poisons the stream.
+            let (result, mut stream) = recv.await;
+            assert!(matches!(result, Err(Error::RecvFailed)), "{result:?}");
+            assert!(matches!(
+                stream.recv_some(NZUsize!(8)).await,
+                Err(Error::Closed)
+            ));
+
+            // The closed worker retires the request and its resources.
+            drop(stream);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Arc::strong_count(&fd) > 1 {
+                assert!(Instant::now() < deadline, "closed worker kept the receive");
+                context.sleep(Duration::from_millis(1)).await;
+            }
+            drop(peer);
+        });
+    }
+
+    #[test]
+    fn test_shutdown_clears_zero_linger() {
+        iouring::Runner::default().start(|_| async {
+            let network = Network::new(Config::default());
+            let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (client_sink, _client_stream) = network.dial(address).await.unwrap();
+            let (_, _server_sink, mut server_stream) = listener.accept().await.unwrap();
+
+            // The default policy closes abortively until the sink shuts down.
+            let fd = client_sink.fd.clone();
+            assert_eq!(socket_options(&fd).1, Some(Duration::ZERO));
+            client_sink.shutdown().await.unwrap();
+            assert_eq!(socket_options(&fd).1, None);
+            assert!(matches!(
+                server_stream.recv_some(NZUsize!(8)).await,
+                Ok(None)
+            ));
+        });
+    }
+
+    #[test]
+    fn test_shutdown_reports_errors() {
+        iouring::Runner::default().start(|_| async {
+            // Clearing linger fails on a descriptor that is not a socket.
+            let file = std::fs::File::open("/dev/null").unwrap();
+            let sink = Sink::new(Arc::new(file.into()), Duration::from_secs(1));
+            assert!(matches!(sink.shutdown().await, Err(Error::Io(_))));
+
+            let socket = |domain, kind, protocol| {
+                // SAFETY: socket takes only integer arguments and returns a
+                // fresh descriptor or -1, which is checked before taking
+                // ownership.
+                let raw = unsafe { libc::socket(domain, kind, protocol) };
+                assert!(raw >= 0, "{}", io::Error::last_os_error());
+                // SAFETY: `raw` is the unique successful result of socket above.
+                let fd = unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) };
+                Sink::new(Arc::new(fd), Duration::from_secs(1))
+            };
+
+            // A socket that clears linger but cannot shut down reports why.
+            let sink = socket(libc::AF_NETLINK, libc::SOCK_RAW, libc::NETLINK_ROUTE);
+            assert!(matches!(
+                sink.shutdown().await,
+                Err(Error::Io(error)) if error.raw_os_error() == Some(libc::EOPNOTSUPP)
+            ));
+
+            // A socket that is not connected has no write half left to close.
+            let sink = socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            assert!(sink.shutdown().await.is_ok());
         });
     }
 
@@ -958,7 +1348,13 @@ mod tests {
             right.write_all(b"abc").unwrap();
             let buffer = IoBufMut::from(b"xy___");
             let result = stream
-                .submit_recv(buffer, 2, 3, true, Instant::now() + Duration::from_secs(1))
+                .submit_recv(
+                    buffer,
+                    2,
+                    3,
+                    true,
+                    Some(Instant::now() + Duration::from_secs(1)),
+                )
                 .await;
 
             // Report this call's progress while returning the whole buffer.

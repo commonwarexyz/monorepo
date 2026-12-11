@@ -241,8 +241,8 @@ use super::{
 #[cfg(feature = "external")]
 use crate::Pacer;
 use crate::{
-    BlobLayout, BlobVersion, Clock, Error, Execution, Handle, METRICS_PREFIX, Name, Removal,
-    SinkOf, Spawner as _, StreamOf, Supervisor as _, child_label,
+    BlobLayout, BlobVersion, Clock, Error, Execution, Handle, METRICS_PREFIX, MonotonicClock, Name,
+    Removal, SinkOf, Spawner as _, StreamOf, Supervisor as _, child_label,
     network::{
         iouring::{Config as NetworkConfig, Network},
         metered::Network as MeteredNetwork,
@@ -1008,6 +1008,13 @@ impl Clock for Context {
         deadline: SystemTime,
     ) -> impl Future<Output = ()> + Send + 'static + use<> {
         Sleep::until(deadline)
+    }
+}
+
+impl MonotonicClock for Context {
+    fn monotonic_now(&self) -> Instant {
+        // Sleeps measure their deadlines against the same monotonic clock.
+        Instant::now()
     }
 }
 

@@ -565,6 +565,10 @@ pub struct RecvRequest {
     /// Total recv target, including any existing filled prefix before `offset`.
     pub len: usize,
     /// Whether the recv must fill the full target before succeeding.
+    ///
+    /// An exact recv fails if the peer closes its write half first. A
+    /// non-exact recv completes after the first transfer, and reports zero
+    /// progress instead of failing when the peer has closed its write half.
     pub exact: bool,
     /// Absolute deadline for the whole logical request.
     pub deadline: Option<Instant>,
@@ -591,6 +595,9 @@ impl RecvRequest {
         match CqeResult::from_raw(result, state) {
             CqeResult::Retry => None,
             CqeResult::Cancelled => Some(Err(Error::Timeout)),
+            // End of stream completes a non-exact recv with zero progress, so
+            // its caller can tell an orderly close from a failure.
+            CqeResult::Zero if !self.exact => Some(Ok(())),
             CqeResult::Error(_) | CqeResult::Zero => Some(Err(Error::RecvFailed)),
             CqeResult::Positive(n) => {
                 let remaining = self.len - self.offset;
@@ -1678,6 +1685,27 @@ mod tests {
                 RequestOutput::Recv(Err((_, Error::RecvFailed)))
             ));
         }
+
+        // A non-exact receive reports end of stream as zero progress, but an
+        // error remains a failure.
+        let request = Request::Recv(make_recv_request(false));
+        assert!(matches!(
+            complete(request, ACTIVE, 0),
+            RequestOutput::Recv(Ok((_, 0)))
+        ));
+        let request = Request::Recv(make_recv_request(false));
+        assert!(matches!(
+            complete(request, ACTIVE, -libc::ECONNRESET),
+            RequestOutput::Recv(Err((_, Error::RecvFailed)))
+        ));
+
+        // An exact receive fails at end of stream even after partial progress.
+        let mut request = Request::Recv(make_recv_request(true));
+        assert!(request.on_cqe(ACTIVE, 2).is_none());
+        assert!(matches!(
+            complete(request, ACTIVE, 0),
+            RequestOutput::Recv(Err((_, Error::RecvFailed)))
+        ));
 
         // Cancellation wins only if the operation did not already finish.
         let request = Request::Recv(make_recv_request(true));
