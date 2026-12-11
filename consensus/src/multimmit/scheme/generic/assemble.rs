@@ -95,6 +95,11 @@ impl<S: Scheme> Generic<S> {
         if !<S::Da as certificate::Scheme>::is_attributable() {
             return Err(Error::Receipts);
         }
+        if let Some(vote) = votes.first()
+            && !self.parameters.payment_chain(vote.header().chain())
+        {
+            return Err(Error::Receipt);
+        }
         let receipt =
             self.assemble_da(rng, votes, self.receipt_quorum(), verification, strategy)?;
         if !self.is_receipt(receipt.certificate()) {
