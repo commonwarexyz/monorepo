@@ -401,40 +401,100 @@ impl<S: Scheme, D: Digest> VotePool<S, D> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryKind {
+    Certificate,
+    Receipt,
+}
+
 /// One completed recovery dispatch, correlated to its header digest.
 struct Recovery<S: Scheme, D: Digest> {
     header: D,
-    /// Whether the dispatch assembled a receipt rather than a certificate.
-    receipt: bool,
+    kind: RecoveryKind,
     block: BlockRef<D>,
     /// Signers of the shares the recovery assembled.
     signers: Vec<Participant>,
     started_at: SystemTime,
-    outcome: RecoveryOutcome<S, D>,
+    outcome: Result<DaCertificate<S, D>, RecoveryFailure>,
 }
 
-/// The outcome of one recovery dispatch.
-enum RecoveryOutcome<S: Scheme, D: Digest> {
-    /// The quorum assembled into a certificate.
-    Certificate(DaCertificate<S, D>),
-    /// The group check failed and attributed these signers' shares.
+/// Whether a failed recovery identified specific invalid shares.
+enum RecoveryFailure {
     Invalid(Vec<Participant>),
     /// The recovery could not attribute a culprit; the block re-arms and retries.
     Unattributed,
 }
 
+/// Shares retained for one kind of recovery. Readiness and failures obey the same
+/// rules for both kinds. Success has a different lifetime for each.
+struct RecoveryPools<S: Scheme, D: Digest> {
+    by_header: BTreeMap<D, VotePool<S, D>>,
+    ready: BTreeSet<D>,
+    pending: BTreeSet<D>,
+}
+
+impl<S: Scheme, D: Digest> RecoveryPools<S, D> {
+    const fn new() -> Self {
+        Self {
+            by_header: BTreeMap::new(),
+            ready: BTreeSet::new(),
+            pending: BTreeSet::new(),
+        }
+    }
+
+    fn refresh(&mut self, digest: D, quorum: usize) {
+        if !self.pending.contains(&digest)
+            && self
+                .by_header
+                .get(&digest)
+                .is_some_and(|pool| pool.armed(quorum))
+        {
+            self.ready.insert(digest);
+        } else {
+            self.ready.remove(&digest);
+        }
+    }
+
+    fn take_ready(&mut self, quorum: usize) -> Option<(D, &VotePool<S, D>)> {
+        while let Some(digest) = self.ready.pop_first() {
+            if let Some(pool) = self.by_header.get(&digest)
+                && pool.armed(quorum)
+                && self.pending.insert(digest)
+            {
+                return Some((digest, pool));
+            }
+        }
+        None
+    }
+
+    fn failed(
+        &mut self,
+        digest: D,
+        signers: &[Participant],
+        failure: RecoveryFailure,
+        quorum: usize,
+    ) {
+        self.pending.remove(&digest);
+        if let Some(pool) = self.by_header.get_mut(&digest) {
+            if let RecoveryFailure::Invalid(invalid) = failure {
+                for signer in invalid {
+                    pool.shares.remove(&signer);
+                    pool.rejected.insert(signer);
+                }
+            } else {
+                pool.unattributed(signers);
+            }
+            self.refresh(digest, quorum);
+        }
+    }
+}
+
 /// The task's volatile recovery state for the current process generation.
 struct RecoveryState<S: Scheme, D: Digest> {
-    /// Header digest -> accumulated shares.
-    pools: BTreeMap<D, VotePool<S, D>>,
-    /// Header digests whose pool reached quorum and awaits a recovery slot.
-    ready: BTreeSet<D>,
-    /// Header digests with a recovery in flight or already returned to the voter.
-    ///
-    /// A returned certificate stays here until the voter confirms it through an anchor advance, so
-    /// a later share for the same block never re-arms a redundant recovery. It is retired only by
-    /// anchor advance (the certificate landed) or by a failed attempt (which re-arms).
-    pending: BTreeSet<D>,
+    /// Headers above the anchor. Success stays pending until the anchor advances.
+    certificates: RecoveryPools<S, D>,
+    /// Locally certified headers still inside the receipt window.
+    receipts: RecoveryPools<S, D>,
     /// The greatest certified height of the chain the voter has reported.
     certified_through: Height,
     /// The process generation stamped on results.
@@ -442,13 +502,6 @@ struct RecoveryState<S: Scheme, D: Digest> {
     /// Certified heights below `certified_through` whose headers keep collecting toward a
     /// receipt; zero when the chain forms no receipts.
     receipt_window: u64,
-    /// Header digest -> shares of a header this task certified, at or below `certified_through`
-    /// and within the receipt window, that has no receipt yet.
-    receipts: BTreeMap<D, VotePool<S, D>>,
-    /// Receipt pools that hold a receipt quorum and await a recovery slot.
-    receipt_ready: BTreeSet<D>,
-    /// Receipt pools with an assembly in flight.
-    receipt_pending: BTreeSet<D>,
 }
 
 /// Where a pooled share landed.
@@ -465,15 +518,11 @@ impl<S: Scheme, D: Digest> RecoveryState<S, D> {
     /// certified headers' shares for `receipt_window` heights.
     const fn new(generation: Generation, certified: Height, receipt_window: u64) -> Self {
         Self {
-            pools: BTreeMap::new(),
-            ready: BTreeSet::new(),
-            pending: BTreeSet::new(),
+            certificates: RecoveryPools::new(),
             certified_through: certified,
             generation,
             receipt_window,
-            receipts: BTreeMap::new(),
-            receipt_ready: BTreeSet::new(),
-            receipt_pending: BTreeSet::new(),
+            receipts: RecoveryPools::new(),
         }
     }
 
@@ -493,15 +542,22 @@ impl<S: Scheme, D: Digest> RecoveryState<S, D> {
         }
         let digest = header.digest::<H>();
         let (pool, pooled) = if header.height() <= self.certified_through {
-            (self.receipts.get_mut(&digest)?, Pooled::Receipt(digest))
+            (
+                self.receipts.by_header.get_mut(&digest)?,
+                Pooled::Receipt(digest),
+            )
         } else {
-            let pool = self.pools.entry(digest).or_insert_with(|| VotePool {
-                header: header.clone(),
-                shares: BTreeMap::new(),
-                rejected: BTreeSet::new(),
-                tried: BTreeSet::new(),
-                certified: false,
-            });
+            let pool = self
+                .certificates
+                .by_header
+                .entry(digest)
+                .or_insert_with(|| VotePool {
+                    header: header.clone(),
+                    shares: BTreeMap::new(),
+                    rejected: BTreeSet::new(),
+                    tried: BTreeSet::new(),
+                    certified: false,
+                });
             (pool, Pooled::Certificate(digest))
         };
         if pool.header != *header {
@@ -528,29 +584,33 @@ impl<S: Scheme, D: Digest> RecoveryState<S, D> {
         self.certified_through = height;
         let floor = height.get().saturating_sub(self.receipt_window);
         let settled = self
-            .pools
+            .certificates
+            .by_header
             .iter()
             .filter(|(_, pool)| pool.header.height() <= height)
             .map(|(digest, _)| *digest)
             .collect::<Vec<_>>();
         for digest in settled {
-            self.ready.remove(&digest);
-            self.pending.remove(&digest);
-            let Some(mut pool) = self.pools.remove(&digest) else {
+            self.certificates.ready.remove(&digest);
+            self.certificates.pending.remove(&digest);
+            let Some(mut pool) = self.certificates.by_header.remove(&digest) else {
                 continue;
             };
             if pool.certified && pool.header.height().get() > floor {
                 // Failures of certificate attempts say nothing about the receipt's shares.
                 pool.tried.clear();
-                self.receipts.insert(digest, pool);
+                self.receipts.by_header.insert(digest, pool);
             }
         }
         self.receipts
+            .by_header
             .retain(|_, pool| pool.header.height().get() > floor);
-        let receipts = &self.receipts;
-        self.receipt_ready
+        let receipts = &self.receipts.by_header;
+        self.receipts
+            .ready
             .retain(|digest| receipts.contains_key(digest));
-        self.receipt_pending
+        self.receipts
+            .pending
             .retain(|digest| receipts.contains_key(digest));
         true
     }
@@ -692,8 +752,14 @@ where
         share: &Arc<DaVote<S, H::Digest>>,
     ) {
         match self.state.pool::<H>(self.config.chain, share) {
-            Some(Pooled::Certificate(digest)) => self.refresh(digest),
-            Some(Pooled::Receipt(digest)) => self.refresh_receipt(digest),
+            Some(Pooled::Certificate(digest)) => self
+                .state
+                .certificates
+                .refresh(digest, self.config.da_quorum),
+            Some(Pooled::Receipt(digest)) => self
+                .state
+                .receipts
+                .refresh(digest, self.config.scheme.receipt_quorum()),
             None => return,
         }
         self.drive(recoveries);
@@ -705,84 +771,43 @@ where
         height: Height,
     ) {
         if self.state.settle(height) {
-            let receipts = self.state.receipts.keys().copied().collect::<Vec<_>>();
+            let receipts = self
+                .state
+                .receipts
+                .by_header
+                .keys()
+                .copied()
+                .collect::<Vec<_>>();
             for digest in receipts {
-                self.refresh_receipt(digest);
+                self.state
+                    .receipts
+                    .refresh(digest, self.config.scheme.receipt_quorum());
             }
             self.drive(recoveries);
         }
     }
 
-    /// Recomputes one pool's recovery readiness.
-    fn refresh(&mut self, digest: H::Digest) {
-        let state = &mut self.state;
-        let ready = state.pools.get(&digest).is_some_and(|pool| {
-            pool.header.height() > state.certified_through
-                && !state.pending.contains(&digest)
-                && pool.armed(self.config.da_quorum)
-        });
-        if ready {
-            state.ready.insert(digest);
-        } else {
-            state.ready.remove(&digest);
-        }
-    }
-
-    /// Recomputes one receipt pool's readiness.
-    fn refresh_receipt(&mut self, digest: H::Digest) {
-        let state = &mut self.state;
-        let ready = self.config.scheme.receipt_quorum();
-        let ready = state
-            .receipts
-            .get(&digest)
-            .is_some_and(|pool| !state.receipt_pending.contains(&digest) && pool.armed(ready));
-        if ready {
-            state.receipt_ready.insert(digest);
-        } else {
-            state.receipt_ready.remove(&digest);
-        }
-    }
-
-    /// Dispatches ready recoveries up to the in-flight slot bound, certificates before receipts.
+    /// Fill slots in certificate-first order, then use spare capacity for receipts.
     fn drive(&mut self, recoveries: &mut Pool<'static, Recovery<S, H::Digest>>) {
-        while recoveries.len() < self.config.recovery_slots {
-            let state = &mut self.state;
-            let Some(digest) = state.ready.iter().next().copied() else {
-                break;
-            };
-            state.ready.remove(&digest);
-            let Some(pool) = state.pools.get(&digest) else {
-                continue;
-            };
-            if !pool.armed(self.config.da_quorum) {
-                continue;
+        for (kind, quorum) in [
+            (RecoveryKind::Certificate, self.config.da_quorum),
+            (RecoveryKind::Receipt, self.config.scheme.receipt_quorum()),
+        ] {
+            while recoveries.len() < self.config.recovery_slots {
+                let pools = match kind {
+                    RecoveryKind::Certificate => &mut self.state.certificates,
+                    RecoveryKind::Receipt => &mut self.state.receipts,
+                };
+                let Some((digest, pool)) = pools.take_ready(quorum) else {
+                    break;
+                };
+                let block = pool.header.block_ref::<H>();
+                let (signers, votes) = pool.select(quorum);
+                self.dispatch(recoveries, digest, block, signers, votes, kind);
             }
-            let block = pool.header.block_ref::<H>();
-            let (signers, votes) = pool.select(self.config.da_quorum);
-            state.pending.insert(digest);
-            self.dispatch(recoveries, digest, block, signers, votes, false);
-        }
-        let quorum = self.config.scheme.receipt_quorum();
-        while recoveries.len() < self.config.recovery_slots {
-            let state = &mut self.state;
-            let Some(digest) = state.receipt_ready.iter().next().copied() else {
-                break;
-            };
-            state.receipt_ready.remove(&digest);
-            let Some(pool) = state.receipts.get(&digest) else {
-                continue;
-            };
-            if !pool.armed(quorum) {
-                continue;
-            }
-            let block = pool.header.block_ref::<H>();
-            let (signers, votes) = pool.select(quorum);
-            state.receipt_pending.insert(digest);
-            self.dispatch(recoveries, digest, block, signers, votes, true);
         }
     }
 
-    /// Assembles `votes` into a certificate, or a receipt when `receipt` is set, on the strategy.
     fn dispatch(
         &mut self,
         recoveries: &mut Pool<'static, Recovery<S, H::Digest>>,
@@ -790,7 +815,7 @@ where
         block: BlockRef<H::Digest>,
         signers: Vec<Participant>,
         votes: Vec<DaVote<S, H::Digest>>,
-        receipt: bool,
+        kind: RecoveryKind,
     ) {
         let scheme = Arc::clone(&self.config.scheme);
         let strategy = self.config.strategy.clone();
@@ -801,7 +826,7 @@ where
             // unattributed failure rather than escaping the task.
             let weight = votes.len();
             let (_, outcome) = offload(strategy, weight, Span::none(), move |strategy| {
-                if receipt {
+                if kind == RecoveryKind::Receipt {
                     scheme.assemble_receipt_optimistic(&mut rng, &votes, &strategy)
                 } else {
                     scheme.assemble_da_certificate_optimistic(&mut rng, &votes, &strategy)
@@ -809,17 +834,17 @@ where
             })
             .await;
             let outcome = match outcome {
-                Ok(Ok(certificate)) => RecoveryOutcome::Certificate(certificate),
+                Ok(Ok(certificate)) => Ok(certificate),
                 Ok(Err(DaRecoveryError::InvalidShares(invalid))) => {
-                    RecoveryOutcome::Invalid(invalid)
+                    Err(RecoveryFailure::Invalid(invalid))
                 }
                 Ok(Err(DaRecoveryError::Scheme(_))) | Err(WorkerPanicked) => {
-                    RecoveryOutcome::Unattributed
+                    Err(RecoveryFailure::Unattributed)
                 }
             };
             Recovery {
                 header: digest,
-                receipt,
+                kind,
                 block,
                 signers,
                 started_at,
@@ -830,95 +855,58 @@ where
 
     /// Applies one recovery completion; breaks once the voter stopped receiving results.
     fn recovered(&mut self, done: Recovery<S, H::Digest>) -> ControlFlow<()> {
-        if done.receipt {
-            return self.receipted(done);
-        }
-        self.config
-            .latency
-            .observe_between(done.started_at, self.context.current());
-        match done.outcome {
-            RecoveryOutcome::Certificate(certificate) => {
-                // The block stays pending until the voter confirms the anchor, so a later share
-                // cannot re-arm a redundant recovery for a block already certified here. Its pool
-                // then keeps collecting toward a receipt, when the chain forms them.
+        let (pools, quorum) = match done.kind {
+            RecoveryKind::Certificate => {
+                self.config
+                    .latency
+                    .observe_between(done.started_at, self.context.current());
+                (&mut self.state.certificates, self.config.da_quorum)
+            }
+            RecoveryKind::Receipt => (
+                &mut self.state.receipts,
+                self.config.scheme.receipt_quorum(),
+            ),
+        };
+        let certificate = match done.outcome {
+            Ok(certificate) => certificate,
+            Err(failure) => {
+                self.config.fallbacks.inc();
+                pools.failed(done.header, &done.signers, failure, quorum);
+                return ControlFlow::Continue(());
+            }
+        };
+        let generation = self.state.generation;
+        let update = match done.kind {
+            RecoveryKind::Certificate => {
+                // Keep pending until the voter confirms the anchor, even as more shares land.
                 if self.state.receipt_window > 0
-                    && let Some(pool) = self.state.pools.get_mut(&done.header)
+                    && let Some(pool) = pools.by_header.get_mut(&done.header)
                 {
                     pool.certified = true;
                 }
-                let update = DaUpdate {
-                    generation: self.state.generation,
+                DaUpdate {
+                    generation,
                     block: done.block,
                     certificate,
-                };
-                if self.config.updates.enqueue(update.into()).accepted() {
-                    ControlFlow::Continue(())
-                } else {
-                    ControlFlow::Break(())
                 }
+                .into()
             }
-            RecoveryOutcome::Invalid(invalid) => {
-                self.config.fallbacks.inc();
-                if let Some(pool) = self.state.pools.get_mut(&done.header) {
-                    for signer in &invalid {
-                        pool.shares.remove(signer);
-                        pool.rejected.insert(*signer);
-                    }
+            RecoveryKind::Receipt => {
+                pools.pending.remove(&done.header);
+                pools.by_header.remove(&done.header);
+                pools.ready.remove(&done.header);
+                ReceiptUpdate {
+                    generation,
+                    receipt: certificate,
                 }
-                self.state.pending.remove(&done.header);
-                self.refresh(done.header);
-                ControlFlow::Continue(())
+                .into()
             }
-            RecoveryOutcome::Unattributed => {
-                self.config.fallbacks.inc();
-                if let Some(pool) = self.state.pools.get_mut(&done.header) {
-                    pool.unattributed(&done.signers);
-                }
-                self.state.pending.remove(&done.header);
-                self.refresh(done.header);
-                ControlFlow::Continue(())
-            }
+        };
+        if self.config.updates.enqueue(update).accepted() {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
         }
-    }
-
-    /// Applies one receipt assembly's completion; breaks once the voter stopped receiving
-    /// results.
-    fn receipted(&mut self, done: Recovery<S, H::Digest>) -> ControlFlow<()> {
-        let state = &mut self.state;
-        state.receipt_pending.remove(&done.header);
-        match done.outcome {
-            RecoveryOutcome::Certificate(receipt) => {
-                // A header receives one receipt; later shares for it are dropped.
-                state.receipts.remove(&done.header);
-                state.receipt_ready.remove(&done.header);
-                let update = ReceiptUpdate {
-                    generation: state.generation,
-                    receipt,
-                };
-                return if self.config.updates.enqueue(update.into()).accepted() {
-                    ControlFlow::Continue(())
-                } else {
-                    ControlFlow::Break(())
-                };
-            }
-            RecoveryOutcome::Invalid(invalid) => {
-                self.config.fallbacks.inc();
-                if let Some(pool) = state.receipts.get_mut(&done.header) {
-                    for signer in &invalid {
-                        pool.shares.remove(signer);
-                        pool.rejected.insert(*signer);
-                    }
-                }
-            }
-            RecoveryOutcome::Unattributed => {
-                self.config.fallbacks.inc();
-                if let Some(pool) = state.receipts.get_mut(&done.header) {
-                    pool.unattributed(&done.signers);
-                }
-            }
-        }
-        self.refresh_receipt(done.header);
-        ControlFlow::Continue(())
     }
 }
 
@@ -1069,8 +1057,12 @@ mod tests {
     /// Builds signers and a verifier with aggregate DA certificates for an epoch with payments.
     fn payment_fixture() -> (Vec<Generic<Payments>>, Generic<Payments>) {
         let protocol = config();
-        let parameters =
-            Arc::new(Arc::unwrap_or_clone(Arc::clone(protocol.parameters())).with_payments(true));
+        let parameters = Arc::new(
+            Arc::unwrap_or_clone(Arc::clone(protocol.parameters()))
+                .with_chain_limits(vec![PathLimits::new(0, 0); PARTICIPANTS as usize])
+                .unwrap()
+                .with_payments(true),
+        );
         let identities = Set::try_from(
             (0..PARTICIPANTS)
                 .map(|index| Ed25519PrivateKey::from_seed(u64::from(index) + 100).public_key())
@@ -1175,7 +1167,12 @@ mod tests {
             else {
                 panic!("a share above the anchor pools for a certificate");
             };
-            state.pools.get_mut(&digest).unwrap().certified = true;
+            state
+                .certificates
+                .by_header
+                .get_mut(&digest)
+                .unwrap()
+                .certified = true;
             assert!(state.settle(header.height()));
             let late = state.pool::<Sha256>(ChainId::new(0), &share(1));
             if window == 0 {
@@ -1183,11 +1180,11 @@ mod tests {
                 continue;
             }
             assert_eq!(late, Some(Pooled::Receipt(digest)));
-            assert_eq!(state.receipts[&digest].shares.len(), 2);
+            assert_eq!(state.receipts.by_header[&digest].shares.len(), 2);
 
             // A header past the window is dropped, and later shares for it with it.
             assert!(state.settle(header.height().next()));
-            assert!(state.receipts.is_empty());
+            assert!(state.receipts.by_header.is_empty());
             assert_eq!(state.pool::<Sha256>(ChainId::new(0), &share(2)), None);
         }
 
@@ -1196,7 +1193,7 @@ mod tests {
             RecoveryState::<Bls<MinPk>, Digest>::new(Generation::new(0), Height::zero(), 2);
         state.pool::<Sha256>(ChainId::new(0), &share(0));
         assert!(state.settle(header.height()));
-        assert!(state.receipts.is_empty());
+        assert!(state.receipts.by_header.is_empty());
         assert_eq!(state.pool::<Sha256>(ChainId::new(0), &share(1)), None);
     }
 
@@ -1377,7 +1374,8 @@ mod tests {
             generation: state.generation.get(),
             certified: state.certified_through.get(),
             signers: state
-                .pools
+                .certificates
+                .by_header
                 .iter()
                 .map(|(digest, pool)| (*digest, pool.shares.keys().copied().collect()))
                 .collect(),
@@ -1428,7 +1426,7 @@ mod tests {
             digest = Some(add(&mut state, index));
         }
         let digest = digest.unwrap();
-        let pool = &state.pools[&digest];
+        let pool = &state.certificates.by_header[&digest];
         assert!(pool.armed(quorum));
         let (first, _) = pool.select(quorum);
 
@@ -1436,7 +1434,7 @@ mod tests {
         // the new share was not used, so the pool stays armed and the retry includes it.
         let late = signers.len() - quorum - 1;
         add(&mut state, late);
-        let pool = state.pools.get_mut(&digest).unwrap();
+        let pool = state.certificates.by_header.get_mut(&digest).unwrap();
         pool.unattributed(&first);
         assert!(pool.armed(quorum));
         let (second, votes) = pool.select(quorum);
@@ -1448,7 +1446,7 @@ mod tests {
         assert!(!pool.armed(quorum));
         let lower = signers.len() - quorum - 2;
         add(&mut state, lower);
-        let pool = &state.pools[&digest];
+        let pool = &state.certificates.by_header[&digest];
         assert!(pool.armed(quorum));
         assert!(
             pool.select(quorum)
