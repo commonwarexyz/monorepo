@@ -218,6 +218,9 @@ struct Net {
     journal: Journal<Name, Suite>,
     /// Dials the upgraders hold before their handshake starts.
     gates: Gates<Name>,
+    /// Namespace and message limit the network runs handshakes with, once a node has dialed
+    /// or listened.
+    session: Session,
     /// Stage that every node currently broadcasts.
     stage: Arc<AtomicU8>,
     /// Deliveries as (stage, sender, recipient).
@@ -237,6 +240,7 @@ impl Net {
             context: context.child("net"),
             journal: Journal::default(),
             gates: Gates::default(),
+            session: Session::default(),
             stage: Arc::default(),
             delivered: Arc::default(),
             tracked: NonZeroUsize::new(tracked).unwrap(),
@@ -261,7 +265,7 @@ impl Net {
             inner: handshake.clone(),
             journal: self.journal.clone(),
             gates: self.gates.clone(),
-            session: Session::default(),
+            session: self.session.clone(),
         };
         let mut config = Config::local(
             upgrader,
@@ -857,12 +861,17 @@ impl Net {
         own: Suite,
     ) -> Result<(), String> {
         let handshake = self.nodes[local].as_ref().unwrap().handshake.clone();
+        let (namespace, limit) = self
+            .session
+            .lock()
+            .clone()
+            .expect("a node must have dialed or listened");
         let (sink, stream) = self.context.dial(socket(peer)).await.unwrap();
         handshake
             .dial(
                 self.context.child("probe"),
-                NAMESPACE,
-                MAX_MESSAGE_SIZE,
+                &namespace,
+                limit,
                 name(peer),
                 suite,
                 Some(own),
@@ -1536,14 +1545,65 @@ fn legacy_suites_alone_dial_once() {
         net.link(&link).await;
         net.quiet(0, 1).await;
 
-        // A redundant dial of node 1 is refused, and the link stays.
+        // A redundant dial of node 1 is refused before node 0 answers it, and the link stays.
         let since = net.mark();
         let suite = Kind::V1.suite(0, 0);
-        assert!(net.probe(1, 0, suite.clone(), suite).await.is_err());
+        let refused = net.probe(1, 0, suite.clone(), suite).await.unwrap_err();
+        assert!(refused.contains("RecvFailed"), "{refused}");
         assert_eq!(net.answers(since, 0, 1), [Admission::new(Vec::new())]);
+        let failures = net.failures(since, 0);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].4.contains("PeerRejected"), "{failures:?}");
         assert_eq!(net.opened(since, 0, 1), []);
         assert_eq!(net.closed(since, 0, 1), []);
         net.exchange(1, &[0, 1]).await;
+    });
+}
+
+/// Returns two nodes with a V0 link, of which node 0 has registered set 1, which gives both
+/// nodes V1, so only the V1 pair ranks ahead of the link. Node 0 names node 1 as secondary, so
+/// only node 1 dials. Returns the nodes, set 1, and the log position once they linked.
+async fn v0_link_with_v1_ahead(context: &deterministic::Context) -> (Net, Set, usize) {
+    let mut net = Net::new(context, 2, 4);
+    net.start_all();
+    let older = set(0, Kind::V0, &[(0, 0), (1, 0)]);
+    let newer = set(1, Kind::V1, &[(0, 0), (1, 0)]);
+    net.register(0, &older, &[1]);
+    net.register(1, &older, &[]);
+    net.link(&pair(Kind::V0, (0, 0), (1, 0))).await;
+    let linked = net.mark();
+    net.register(0, &newer, &[1]);
+    context.sleep(COOLDOWN * 2).await;
+    (net, newer, linked)
+}
+
+/// Checks that a dial from outside the network authenticates when the listener admits its
+/// pair, so a refusal the other tests see is about the pair that was dialed. Node 0 holds a V0
+/// link with node 1 and admits only the V1 pair. A V1 dial with node 1's handshake completes,
+/// and node 0 opens the connection under the V1 pair.
+#[test_traced]
+fn external_dial_under_the_admitted_pair_authenticates() {
+    run(|context| async move {
+        let (net, _, _) = v0_link_with_v1_ahead(&context).await;
+        let new = pair(Kind::V1, (0, 0), (1, 0));
+
+        // Node 0 answers the V1 dial with the V1 pair, and the handshake completes.
+        let since = net.mark();
+        let v1 = Kind::V1.suite(0, 0);
+        net.probe(1, 0, v1.clone(), v1.clone())
+            .await
+            .expect("a dial under the admitted pair must authenticate");
+        assert_eq!(
+            net.answers(since, 0, 1),
+            [Admission::new(vec![(v1.clone(), Some(v1))])]
+        );
+        assert_eq!(net.failures(since, 0), []);
+        net.wait("node 0 must open the connection under the V1 pair", |net| {
+            net.opened(since, 0, 1)
+                .iter()
+                .any(|link| node(&link.local) == 0 && new.runs(link))
+        })
+        .await;
     });
 }
 
@@ -1554,22 +1614,11 @@ fn legacy_suites_alone_dial_once() {
 #[test_traced]
 fn redundant_legacy_dial_is_refused_before_the_synack() {
     run(|context| async move {
-        let mut net = Net::new(&context, 2, 4);
-        net.start_all();
+        let (mut net, newer, linked) = v0_link_with_v1_ahead(&context).await;
         let (old, new) = (
             pair(Kind::V0, (0, 0), (1, 0)),
             pair(Kind::V1, (0, 0), (1, 0)),
         );
-        let older = set(0, Kind::V0, &[(0, 0), (1, 0)]);
-        let newer = set(1, Kind::V1, &[(0, 0), (1, 0)]);
-
-        // Node 0 names node 1 as secondary, so only node 1 dials.
-        net.register(0, &older, &[1]);
-        net.register(1, &older, &[]);
-        net.link(&old).await;
-        let linked = net.mark();
-        net.register(0, &newer, &[1]);
-        context.sleep(COOLDOWN * 2).await;
 
         // A V0 dial of node 1 is answered with the V1 pair alone. Node 0 fails to verify its Syn
         // under V1 and sends no SynAck.
@@ -1697,8 +1746,15 @@ async fn claims_do_not_stop_the_fallback(context: deterministic::Context, change
     for (attempt, gate) in gates.into_iter().enumerate() {
         net.dialed(0, 0, 1, attempt + 1).await;
         let since = net.mark();
-        assert!(net.probe(1, 0, old.suite(0), old.suite(1)).await.is_err());
+        let refused = net
+            .probe(1, 0, old.suite(0), old.suite(1))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("RecvFailed"), "{refused}");
         assert_eq!(net.answers(since, 0, 1), [Admission::new(Vec::new())]);
+        let failures = net.failures(since, 0);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].4.contains("PeerRejected"), "{failures:?}");
         gate.store(true, Ordering::Release);
     }
 
