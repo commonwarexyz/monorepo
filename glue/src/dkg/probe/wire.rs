@@ -7,7 +7,7 @@ use commonware_codec::{
 use commonware_consensus::{
     simplex::{
         marshal::core::{ExpectedCommitment, Variant},
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::Finalization,
     },
     types::Epoch,
@@ -78,7 +78,7 @@ pub(crate) enum Request {
 /// Response decoded from a peer.
 pub(crate) enum Response<S, V, R>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
 {
     /// Boundary finalization response.
@@ -98,7 +98,7 @@ where
 /// DKG probe protocol message.
 pub(crate) enum Message<S, V>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
 {
     /// Request for the finalization of `epoch`'s boundary block.
@@ -122,7 +122,7 @@ where
 
 impl<S, V> Write for Message<S, V>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
 {
     fn write(&self, writer: &mut impl BufMut) {
@@ -157,7 +157,7 @@ where
 
 impl<S, V> EncodeSize for Message<S, V>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
 {
     fn encode_size(&self) -> usize {
@@ -175,7 +175,7 @@ where
 
 impl<S, V> Message<S, V>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
 {
     /// Returns an upper bound on the encoded size of a message for committees of at most
@@ -193,7 +193,7 @@ where
 #[cfg(feature = "arbitrary")]
 impl<S, V> arbitrary::Arbitrary<'_> for Message<S, V>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
     V::Commitment: for<'a> arbitrary::Arbitrary<'a>,
@@ -233,7 +233,7 @@ pub(crate) fn read_response<S, V, R>(
     certificate_cfg: &<S::Certificate as Read>::Cfg,
 ) -> Result<Option<Response<S, V, R>>, Error>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
     R: Buf,
 {

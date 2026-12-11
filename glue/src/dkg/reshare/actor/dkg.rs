@@ -10,7 +10,7 @@ use commonware_consensus::{
     Heightable as _,
     simplex::{
         marshal::{Identifier, core::Variant as MarshalVariant},
-        scheme::Scheme as SimplexScheme,
+        scheme::CertificateVerifier,
     },
     types::{Epoch, Epocher, Height},
 };
@@ -39,7 +39,7 @@ where
     SS: SecretStore,
     T: Strategy,
     C::PublicKey: BatchVerifier,
-    S: SimplexScheme<MV::Commitment, Name = C::PublicKey>,
+    S: CertificateVerifier<MV::Commitment, Name = C::PublicKey>,
     MV: MarshalVariant<ApplicationBlock = B>,
     R: Registrar<Variant = V, PublicKey = C::PublicKey>,
     A: Acknowledgement,

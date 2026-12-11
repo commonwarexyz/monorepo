@@ -111,8 +111,8 @@ use crate::{
             },
             core,
         },
-        scheme::Scheme,
-        types::{Activity, Context},
+        scheme::CertificateVerifier,
+        types::{Activity, CertificateActivity, Context},
     },
     types::{Epoch, Epocher, Round, View, coding::Commitment},
 };
@@ -121,7 +121,7 @@ use commonware_codec::Codec;
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
 use commonware_cryptography::{
     Committable, Digested, Digestible, Hasher,
-    certificate::{Provider, Roster as _, Verifier},
+    certificate::{Provider, Roster, Scheme as CertificateScheme, Verifier},
 };
 use commonware_macros::select;
 use commonware_parallel::Strategy;
@@ -153,7 +153,7 @@ where
         + Codec,
     C: CodingScheme,
     H: Hasher,
-    Z: Provider<Scope = Epoch, Scheme: Scheme<Commitment<B, C, H>>>,
+    Z: Provider<Scope = Epoch, Scheme: CertificateVerifier<Commitment<B, C, H>> + Roster>,
     S: Strategy,
     ES: Epocher,
 {
@@ -163,7 +163,7 @@ where
     pub marshal: core::Mailbox<Z::Scheme, Coding<B, C, H, <Z::Scheme as Verifier>::Name>>,
     /// Mailbox for communicating with the shards engine.
     pub shards: shards::Mailbox<B, C, H>,
-    /// Provider for signing schemes scoped by epoch.
+    /// Provider of the verifier and roster of each epoch.
     pub scheme_provider: Z,
     /// Strategy for parallel operations.
     pub strategy: S,
@@ -184,7 +184,7 @@ where
         + Codec,
     C: CodingScheme,
     H: Hasher,
-    Z: Provider<Scope = Epoch, Scheme: Scheme<Commitment<B, C, H>>>,
+    Z: Provider<Scope = Epoch, Scheme: CertificateVerifier<Commitment<B, C, H>> + Roster>,
     S: Strategy,
     ES: Epocher,
 {
@@ -211,7 +211,7 @@ where
         + Codec,
     C: CodingScheme,
     H: Hasher,
-    Z: Provider<Scope = Epoch, Scheme: Scheme<Commitment<B, C, H>>>,
+    Z: Provider<Scope = Epoch, Scheme: CertificateVerifier<Commitment<B, C, H>> + Roster>,
     S: Strategy,
     ES: Epocher,
 {
@@ -247,7 +247,7 @@ where
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     C: CodingScheme,
     H: Hasher,
-    Z: Provider<Scope = Epoch, Scheme: Scheme<Commitment<B, C, H>>>,
+    Z: Provider<Scope = Epoch, Scheme: CertificateVerifier<Commitment<B, C, H>> + Roster>,
     S: Strategy,
     ES: Epocher,
 {
@@ -755,7 +755,7 @@ where
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     C: CodingScheme,
     H: Hasher,
-    Z: Provider<Scope = Epoch, Scheme: Scheme<Commitment<B, C, H>>>,
+    Z: Provider<Scope = Epoch, Scheme: CertificateVerifier<Commitment<B, C, H>> + Roster>,
     S: Strategy,
     ES: Epocher,
 {
@@ -1062,7 +1062,7 @@ where
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     C: CodingScheme,
     H: Hasher,
-    Z: Provider<Scope = Epoch, Scheme: Scheme<Commitment<B, C, H>>>,
+    Z: Provider<Scope = Epoch, Scheme: CertificateVerifier<Commitment<B, C, H>> + Roster>,
     S: Strategy,
     ES: Epocher,
 {
@@ -1145,7 +1145,7 @@ where
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     C: CodingScheme,
     H: Hasher,
-    Z: Provider<Scope = Epoch, Scheme: Scheme<Commitment<B, C, H>>>,
+    Z: Provider<Scope = Epoch, Scheme: CertificateVerifier<Commitment<B, C, H>> + Roster>,
     S: Strategy,
     ES: Epocher,
 {
@@ -1163,13 +1163,40 @@ where
     }
 }
 
-/// The wrapper is the consensus engine's reporter, as it is its automaton and relay: it forwards
-/// every activity to marshal and first releases the state it keeps per round (certification
-/// gates, staged proposals, and sent marks). A finalization releases its round and the rounds
-/// below it. Any activity of a later epoch releases every earlier epoch, whose engine has been
-/// retired, which covers finalized progress that marshal imported while no engine reported it.
-/// The voter reports from the same task that requests the lock-in broadcast and certification,
-/// so pruning is ordered with both.
+impl<E, A, B, C, H, Z, S, ES> Marshaled<E, A, B, C, H, Z, S, ES>
+where
+    E: Send + Sync + 'static,
+    A: Application<
+            E,
+            Block = B,
+            Context = Context<Commitment<B, C, H>, <Z::Scheme as Verifier>::Name>,
+        >,
+    B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
+    C: CodingScheme,
+    H: Hasher,
+    Z: Provider<Scope = Epoch, Scheme: CertificateVerifier<Commitment<B, C, H>> + Roster>,
+    S: Strategy,
+    ES: Epocher,
+{
+    /// Reports a certificate of consensus, as [Reporter::report] does for the activity of an
+    /// engine whose scheme signs.
+    pub fn report_certificate(
+        &mut self,
+        activity: CertificateActivity<Z::Scheme, Commitment<B, C, H>>,
+    ) -> Feedback {
+        relay::report(
+            &self.gates,
+            &mut self.marshal,
+            activity.epoch(),
+            Some(activity),
+        )
+    }
+}
+
+/// The wrapper is the consensus engine's reporter, as it is its automaton and relay. It reports
+/// through `relay::report`, which releases the state kept per round before it forwards to
+/// marshal. The voter reports from the same task that requests the lock-in broadcast and
+/// certification, so that release is ordered with both.
 impl<E, A, B, C, H, Z, S, ES> Reporter for Marshaled<E, A, B, C, H, Z, S, ES>
 where
     E: Send + Sync + 'static,
@@ -1181,19 +1208,23 @@ where
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     C: CodingScheme,
     H: Hasher,
-    Z: Provider<Scope = Epoch, Scheme: Scheme<Commitment<B, C, H>>>,
+    Z: Provider<
+            Scope = Epoch,
+            Scheme: CertificateVerifier<Commitment<B, C, H>> + CertificateScheme,
+        >,
     S: Strategy,
     ES: Epocher,
 {
     type Activity = Activity<Z::Scheme, Commitment<B, C, H>>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        let retired = match &activity {
-            Activity::Finalization(finalization) => finalization.round(),
-            activity => Round::new(activity.epoch(), View::zero()),
-        };
-        self.gates.retain_after(retired);
-        self.marshal.report(activity)
+        let epoch = activity.epoch();
+        relay::report(
+            &self.gates,
+            &mut self.marshal,
+            epoch,
+            activity.certificate(),
+        )
     }
 }
 

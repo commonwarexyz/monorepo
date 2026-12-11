@@ -6,12 +6,12 @@ use commonware_consensus::{
     Epochable,
     simplex::{
         marshal::core::Variant,
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::{Finalization, Proposal},
     },
     types::Epoch,
 };
-use commonware_cryptography::certificate::{Provider, Verifier};
+use commonware_cryptography::certificate::{Provider, Roster, Verifier};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Recipients, Sender};
 use commonware_parallel::Strategy;
@@ -32,7 +32,7 @@ use tracing::debug;
 pub(super) struct Discovery<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, Name = N>,
+    S: CertificateVerifier<V::Commitment, Name = N> + Roster,
     D: Provider<Scope = Epoch, Scheme = S>,
     V: Variant,
     T: Strategy,
@@ -52,7 +52,7 @@ where
 impl<E, S, D, V, T, N, B> Discovery<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, Name = N>,
+    S: CertificateVerifier<V::Commitment, Name = N> + Roster,
     D: Provider<Scope = Epoch, Scheme = S>,
     V: Variant,
     T: Strategy,

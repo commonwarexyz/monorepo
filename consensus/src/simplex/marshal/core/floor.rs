@@ -5,7 +5,7 @@ use crate::{
     },
     types::{Epoch, EpochDelta, Epocher, Height, HeightDelta, Round, ViewDelta},
 };
-use commonware_cryptography::{Digest, certificate::Scheme};
+use commonware_cryptography::{Digest, certificate::Verifier};
 use commonware_resolver::{Resolver, TargetedResolver};
 use commonware_utils::{futures::Aborter, vec::NonEmptyVec};
 use std::{
@@ -174,7 +174,7 @@ pub(super) fn retained_from<E: Epocher>(
 /// A floor finalization awaiting its anchor block.
 ///
 /// Dropping the pending floor aborts its buffer waiter, if one exists.
-struct Pending<S: Scheme, C: Digest> {
+struct Pending<S: Verifier, C: Digest> {
     finalization: Finalization<S, C>,
     _aborter: Option<Aborter>,
 }
@@ -185,7 +185,7 @@ struct Pending<S: Scheme, C: Digest> {
 /// The processed position and the round floor mirror the stream metadata. The arm that raises
 /// one syncs the stream before the actor handles its next event, so the value here is durable
 /// whenever another arm or a mailbox caller reads it.
-pub(super) struct State<S: Scheme, C: Digest> {
+pub(super) struct State<S: Verifier, C: Digest> {
     /// The durable processed position, if any.
     processed: Option<Processed>,
     /// The durable round floor. Start restores it from the stream metadata or derives a higher
@@ -202,7 +202,7 @@ pub(super) struct State<S: Scheme, C: Digest> {
     pending: Option<Pending<S, C>>,
 }
 
-impl<S: Scheme, C: Digest> State<S, C> {
+impl<S: Verifier, C: Digest> State<S, C> {
     /// Creates floor state from the configured floor, if any, the restored floor, and the newest
     /// finalization round recovered from the archives.
     pub(super) const fn new(

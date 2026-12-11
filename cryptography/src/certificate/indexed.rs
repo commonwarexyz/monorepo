@@ -1,10 +1,26 @@
-//! Combine multiple certificate [`Scheme`](crate::certificate::Scheme)s into one flat,
-//! static-dispatch verifier scheme without trait objects.
+//! Verify the certificates of multiple certificate [`Scheme`](crate::certificate::Scheme)s with
+//! one flat, static-dispatch type without trait objects.
 //!
 //! When a protocol changes certificate schemes across scopes (such as consensus epochs), consumers
 //! must hold certificates from every era in one archive and type. [`crate::impl_certificate_indexed!`]
 //! generates flat enums (`Kind`, `Scheme`, `Certificate`, `Config`, and `Provider`) for any number
 //! of scheme kinds. Each certificate encodes identically to its native scheme with no tag byte.
+//!
+//! # What the generated type is
+//!
+//! The generated `Scheme` verifies certificates and names the participants of its scope. It does
+//! not sign:
+//!
+//! ```text
+//!   trait      native scheme of an era   generated `Scheme`
+//!   Verifier   yes                       yes, by the native scheme of the scope
+//!   Roster     yes                       yes, that of the native scheme of the scope
+//!   Scheme     yes                       no
+//! ```
+//!
+//! It has no signature type, so no vote exists for it and a consumer that votes does not compile
+//! with it. The engine of a scope runs on the native scheme of that scope's era. Consumers that
+//! outlive an era, such as an archive of certificates, take the generated type.
 //!
 //! # Scope-driven decoding
 //!
@@ -22,8 +38,8 @@
 //!
 //! # Verification
 //!
-//! The scheme of a scope holds the native scheme of one variant, and every verification runs on
-//! that scheme. [`Verifier::verify_certificates_bisect`](crate::certificate::Verifier::verify_certificates_bisect)
+//! The generated `Scheme` of a scope holds the native scheme of one variant, and every
+//! verification runs on that scheme. [`Verifier::verify_certificates_bisect`](crate::certificate::Verifier::verify_certificates_bisect)
 //! hands the certificates of the variant to the native scheme's own implementation, so a scope
 //! whose scheme verifies a batch at once does so whatever the other variants are:
 //!
@@ -39,12 +55,9 @@
 //!   result                       [   r0,    r1,   false,   r2 ]
 //! ```
 //!
-//! A certificate of another variant is not valid in the scope. `is_batchable()` and
-//! `is_attributable()` have no scope to look at, so they answer for the type: `true` only if
-//! every variant's scheme answers `true`.
+//! A certificate of another variant is not valid in the scope. `is_batchable()` has no scope to
+//! look at, so it answers for the type: `true` only if every variant's scheme answers `true`.
 
-use bytes::BufMut;
-use commonware_codec::{Buf, Error, FixedSize, Read, Write};
 use commonware_utils::sync::RwLock;
 use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
 
@@ -52,12 +65,9 @@ use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
 /// imports.
 #[doc(hidden)]
 pub mod __private {
-    use crate::certificate::Scheme;
     pub use crate::{
         Digest,
-        certificate::{
-            self, AssemblyError, Attestation, Membership, ScopeCfg, Scoped, Verification, Verifier,
-        },
+        certificate::{self, Membership, Roster, ScopeCfg, Scoped, Verifier},
     };
     pub use bytes::BufMut;
     pub use commonware_codec::{Buf, EncodeSize, Error, Read, Write};
@@ -69,11 +79,11 @@ pub mod __private {
     /// Read configuration of a verifier's certificate.
     pub type CfgOf<S> = <<S as Verifier>::Certificate as Read>::Cfg;
 
-    /// Wraps a scope in an indexed scheme built from it, keeping whether the scope may sign.
+    /// Wraps a scope in an indexed verifier built from it, keeping whether the scope is full.
     ///
-    /// `build` receives the scope itself, never its scheme, so a verify-only scope stays
+    /// `build` receives the scope itself, never its value, so a verify-only scope stays
     /// verify-only.
-    pub fn wrap<S: Scheme, T: Scheme>(
+    pub fn wrap<S: Verifier, T: Verifier>(
         scoped: Scoped<S>,
         build: impl FnOnce(Scoped<S>) -> T,
     ) -> Scoped<T> {
@@ -84,13 +94,16 @@ pub mod __private {
         }
     }
 
-    /// Returns the [`Membership`] of the scope's scheme.
-    pub fn me<S: Scheme>(scoped: &Scoped<S>) -> Option<Membership> {
+    /// Returns the [`Membership`] of the value a scope holds.
+    ///
+    /// The indexed verifier is the only caller. Its provider gives it out bare only for a full
+    /// scope, so the roster of a verify-only scope stays behind [`Scoped`].
+    pub fn me<S: Roster>(scoped: &Scoped<S>) -> Option<Membership> {
         scoped.scheme.me()
     }
 
-    /// Returns the participants of the scope's scheme.
-    pub fn participants<S: Scheme>(scoped: &Scoped<S>) -> &Set<S::Name> {
+    /// Returns the participants of the value a scope holds. See [`me`].
+    pub fn participants<S: Roster>(scoped: &Scoped<S>) -> &Set<S::Name> {
         scoped.scheme.participants()
     }
 }
@@ -147,32 +160,7 @@ where
     }
 }
 
-/// Uninhabited signature type for verify-only indexed schemes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Signature {}
-
-impl Write for Signature {
-    fn write(&self, _: &mut impl BufMut) {
-        match *self {}
-    }
-}
-
-impl FixedSize for Signature {
-    const SIZE: usize = 0;
-}
-
-impl Read for Signature {
-    type Cfg = ();
-
-    fn read_cfg(_: &mut impl Buf, _: &Self::Cfg) -> Result<Self, Error> {
-        Err(Error::Invalid(
-            "cryptography::certificate::indexed::Signature",
-            "Scheme does not sign",
-        ))
-    }
-}
-
-/// Generates a flat, static-dispatch indexed certificate verifier scheme in the current module.
+/// Generates a flat, static-dispatch indexed certificate verifier in the current module.
 ///
 /// The first argument names the provider `Scope` type, followed by at least one
 /// `Variant => SchemeType` entry. All listed schemes must share the same `Subject`, `Faults`, and
@@ -196,15 +184,12 @@ macro_rules! impl_certificate_indexed {
             )+
         }
 
-        /// The verify-only scheme of one scope, backed by its era's native scheme.
+        /// The verifier of one scope, backed by its era's native scheme.
         ///
-        /// [`me`](commonware_cryptography::certificate::Roster::me) reports the native
-        /// scheme's [`Membership`](commonware_cryptography::certificate::Membership) so
-        /// callers can inspect the committee, while
-        /// [`sign`](commonware_cryptography::certificate::Scheme::sign) always returns `None`.
-        /// Its [`Signature`](commonware_cryptography::certificate::indexed::Signature) is
-        /// uninhabited, so it cannot drive an engine that votes. Certificates are verified by
-        /// the native scheme, with its batch verification if it has one.
+        /// It implements [`Verifier`](commonware_cryptography::certificate::Verifier) and
+        /// [`Roster`](commonware_cryptography::certificate::Roster) and nothing that signs, so
+        /// it cannot drive an engine that votes. Certificates are verified by the native scheme,
+        /// with its batch verification if it has one.
         #[derive(Clone, Debug)]
         pub enum Scheme {
             $(
@@ -258,7 +243,9 @@ macro_rules! impl_certificate_indexed {
         impl ::core::fmt::Debug for Config {
             fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
                 match self {
-                    $(Self::$variant(_) => f.write_str(::core::stringify!($variant)),)+
+                    $(Self::$variant(_) => {
+                        f.write_str(::core::stringify!($variant))
+                    })+
                     Self::Select(..) => f.write_str("Select"),
                 }
             }
@@ -312,10 +299,16 @@ macro_rules! impl_certificate_indexed {
             }
         }
 
-        // Quorums follow the first era's fault model, so every era must share it.
-        const _: fn() = || {
-            fn same_faults<S: $crate::certificate::indexed::__private::Verifier<Faults = F>, F>() {}
-            $(same_faults::<$scheme, <$first_scheme as $crate::certificate::indexed::__private::Verifier>::Faults>();)+
+        // Quorums follow the first era's fault model, so every era must share it. Naming the
+        // type below for an era with another fault model does not compile.
+        const _: () = {
+            #[allow(dead_code)]
+            struct SameFaults<S: $crate::certificate::indexed::__private::Verifier<Faults = F>, F>(
+                ::core::marker::PhantomData<(S, F)>,
+            );
+            $(const _: ::core::option::Option<
+                SameFaults<$scheme, <$first_scheme as $crate::certificate::indexed::__private::Verifier>::Faults>,
+            > = ::core::option::Option::None;)+
         };
 
         impl $crate::certificate::indexed::__private::Verifier for Scheme {
@@ -435,83 +428,21 @@ macro_rules! impl_certificate_indexed {
             }
         }
 
-        impl $crate::certificate::indexed::__private::certificate::Roster for Scheme {
-            /// Reports the native scheme's
-            /// [`Membership`](commonware_cryptography::certificate::Membership), although
-            /// [`Self::sign`] never signs.
+        impl $crate::certificate::indexed::__private::Roster for Scheme {
             fn me(&self) -> ::core::option::Option<$crate::certificate::indexed::__private::Membership> {
                 match self {
-                    $(Self::$variant(scheme) => $crate::certificate::indexed::__private::me(scheme),)+
+                    $(Self::$variant(scoped) => {
+                        $crate::certificate::indexed::__private::me(scoped)
+                    })+
                 }
             }
 
             fn participants(&self) -> &$crate::certificate::indexed::__private::Set<<Self as $crate::certificate::indexed::__private::Verifier>::Name> {
                 match self {
-                    $(Self::$variant(scheme) => $crate::certificate::indexed::__private::participants(scheme),)+
+                    $(Self::$variant(scoped) => {
+                        $crate::certificate::indexed::__private::participants(scoped)
+                    })+
                 }
-            }
-        }
-
-        impl $crate::certificate::indexed::__private::certificate::Scheme for Scheme {
-            type Signature = $crate::certificate::indexed::Signature;
-
-            fn sign<D: $crate::certificate::indexed::__private::Digest>(
-                &self,
-                _: <Self as $crate::certificate::indexed::__private::Verifier>::Subject<'_, D>,
-            ) -> ::core::option::Option<$crate::certificate::indexed::__private::Attestation<Self>> {
-                ::core::option::Option::None
-            }
-
-            fn verify_attestation<R, D>(
-                &self,
-                _: &mut R,
-                _: <Self as $crate::certificate::indexed::__private::Verifier>::Subject<'_, D>,
-                _: &$crate::certificate::indexed::__private::Attestation<Self>,
-                _: &impl $crate::certificate::indexed::__private::Strategy,
-            ) -> bool
-            where
-                R: $crate::certificate::indexed::__private::CryptoRng,
-                D: $crate::certificate::indexed::__private::Digest,
-            {
-                false
-            }
-
-            fn optimistic_assemble<'a, R, D, I, J>(
-                &self,
-                _: &mut R,
-                _: <Self as $crate::certificate::indexed::__private::Verifier>::Subject<'_, D>,
-                pending: I,
-                _: J,
-                _: &impl $crate::certificate::indexed::__private::Strategy,
-            ) -> ::core::result::Result<Certificate, $crate::certificate::indexed::__private::Verification<Self>>
-            where
-                R: $crate::certificate::indexed::__private::CryptoRng,
-                D: $crate::certificate::indexed::__private::Digest,
-                I: ::core::iter::IntoIterator<Item = $crate::certificate::indexed::__private::Attestation<Self>>,
-                I::IntoIter: ::core::iter::ExactSizeIterator + ::core::marker::Send,
-                J: ::core::iter::IntoIterator<Item = &'a $crate::certificate::indexed::__private::Attestation<Self>>,
-                J::IntoIter: ::core::marker::Send,
-            {
-                let invalid = pending
-                    .into_iter()
-                    .map(|attestation| attestation.signer)
-                    .collect();
-                ::core::result::Result::Err($crate::certificate::indexed::__private::Verification::new($crate::certificate::indexed::__private::Vec::new(), invalid))
-            }
-
-            fn assemble<I>(
-                &self,
-                _: $crate::certificate::indexed::__private::NonEmpty<I>,
-                _: &impl $crate::certificate::indexed::__private::Strategy,
-            ) -> ::core::result::Result<Certificate, $crate::certificate::indexed::__private::AssemblyError>
-            where
-                I: ::core::iter::Iterator<Item = $crate::certificate::indexed::__private::Attestation<Self>> + ::core::marker::Send,
-            {
-                ::core::result::Result::Err($crate::certificate::indexed::__private::AssemblyError::RecoveryFailed)
-            }
-
-            fn is_attributable() -> bool {
-                $(<$scheme as $crate::certificate::indexed::__private::certificate::Scheme>::is_attributable())&&+
             }
         }
 
@@ -610,15 +541,15 @@ mod tests {
     use crate::{
         Digest, Hasher as _, Sha256, Signer as _,
         certificate::{
-            AssemblyError, Attestation, ConstantProvider, Membership, Provider as _, Roster as _,
-            Scheme as _, ScopeCfg as _, Scoped, Subject, Verification, Verifier,
+            ConstantProvider, Membership, Provider as _, Roster, Scheme as _, ScopeCfg as _,
+            Scoped, Subject, Verifier,
         },
         ed25519::{self, PublicKey},
         secp256r1,
         sha256::Digest as Sha256Digest,
     };
     use bytes::Bytes;
-    use commonware_codec::{Decode, DecodeExt, Encode};
+    use commonware_codec::{Decode, Encode, Read};
     use commonware_parallel::{Sequential, Strategy};
     use commonware_utils::{
         Faults as _, N3f1,
@@ -755,7 +686,6 @@ mod tests {
 
         assert!(cfg.for_scope(2u64).is_err());
         assert!(two_kind::Certificate::decode_cfg(Bytes::new(), &cfg).is_err());
-        assert!(Signature::decode(Bytes::new()).is_err());
         assert_eq!(
             <two_kind::Scheme as Verifier>::Faults::quorum(4),
             N3f1::quorum(4)
@@ -827,15 +757,12 @@ mod tests {
         assert!(provider.scoped(0).unwrap().into_scheme().is_none());
         assert!(provider.scheme(0).is_none());
 
-        // A signing era yields an indexed scheme that reports the native membership but never
-        // signs.
+        // A signing era yields an indexed verifier that reports the native membership.
         assert!(provider.scoped(1).unwrap().into_scheme().is_some());
         let scheme = provider.scheme(1).unwrap();
         assert_eq!(scheme.me(), secp_signer.me());
         assert!(scheme.me().is_some());
         assert_eq!(scheme.participants(), secp_signer.participants());
-        let digest = Sha256::hash(&[b"hello"]);
-        assert!(scheme.sign::<Sha256Digest>(TestSubject(&digest)).is_none());
 
         // An undecided scope yields nothing.
         assert!(provider.scoped(2).is_none());
@@ -868,7 +795,7 @@ mod tests {
         }
     }
 
-    /// Verify-only scheme that counts the verifications it forwards to `S`.
+    /// Verifier that counts the verifications it forwards to `S`.
     #[derive(Clone, Debug)]
     pub struct Counted<S> {
         inner: S,
@@ -925,70 +852,13 @@ mod tests {
         }
     }
 
-    impl<S: crate::certificate::Scheme> crate::certificate::Roster for Counted<S> {
+    impl<S: crate::certificate::Scheme> Roster for Counted<S> {
         fn me(&self) -> Option<Membership> {
             self.inner.me()
         }
 
         fn participants(&self) -> &Set<Self::Name> {
             self.inner.participants()
-        }
-    }
-
-    impl<S: crate::certificate::Scheme> crate::certificate::Scheme for Counted<S> {
-        type Signature = S::Signature;
-
-        fn sign<D: Digest>(&self, _: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
-            None
-        }
-
-        fn verify_attestation<R, D>(
-            &self,
-            _: &mut R,
-            _: Self::Subject<'_, D>,
-            _: &Attestation<Self>,
-            _: &impl Strategy,
-        ) -> bool
-        where
-            R: CryptoRng,
-            D: Digest,
-        {
-            false
-        }
-
-        fn optimistic_assemble<'a, R, D, I, J>(
-            &self,
-            _: &mut R,
-            _: Self::Subject<'_, D>,
-            pending: I,
-            _: J,
-            _: &impl Strategy,
-        ) -> Result<Self::Certificate, Verification<Self>>
-        where
-            R: CryptoRng,
-            D: Digest,
-            I: IntoIterator<Item = Attestation<Self>>,
-            I::IntoIter: ExactSizeIterator + Send,
-            J: IntoIterator<Item = &'a Attestation<Self>>,
-            J::IntoIter: Send,
-        {
-            let invalid = pending.into_iter().map(|pending| pending.signer).collect();
-            Err(Verification::new(Vec::new(), invalid))
-        }
-
-        fn assemble<I>(
-            &self,
-            _: NonEmpty<I>,
-            _: &impl Strategy,
-        ) -> Result<Self::Certificate, AssemblyError>
-        where
-            I: Iterator<Item = Attestation<Self>> + Send,
-        {
-            Err(AssemblyError::RecoveryFailed)
-        }
-
-        fn is_attributable() -> bool {
-            S::is_attributable()
         }
     }
 

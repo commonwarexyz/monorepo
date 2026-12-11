@@ -14,7 +14,7 @@ use commonware_consensus::{
             Identifier,
             core::{Mailbox as MarshalMailbox, Variant},
         },
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::Finalization,
     },
     types::Epoch,
@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 /// usable (a reply becomes unjudgeable if its epoch's scheme is forgotten).
 pub(crate) struct Sample<S, D>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
 {
     minimum_epoch: Epoch,
@@ -47,7 +47,7 @@ where
 
 impl<S, D> Sample<S, D>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
 {
     /// Creates an empty sample that ignores replies below `minimum_epoch`.
@@ -143,7 +143,7 @@ pub(crate) async fn latest_finalization<S, V>(
     marshal: &MarshalMailbox<S, V>,
 ) -> Option<Finalization<S, V::Commitment>>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
 {
     let (height, _) = marshal.get_info(Identifier::Latest).await?;

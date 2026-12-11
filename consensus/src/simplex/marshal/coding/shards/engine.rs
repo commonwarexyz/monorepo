@@ -189,7 +189,7 @@ use commonware_codec::{Codec, Decode, EncodeSize, Error as CodecError};
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
 use commonware_cryptography::{
     Committable, Digested, Digestible, Hasher,
-    certificate::{Provider, Roster, Scheme as CertificateScheme},
+    certificate::{Provider, Roster},
 };
 use commonware_macros::select_loop;
 use commonware_p2p::{
@@ -605,7 +605,7 @@ pub struct Engine<E, S, X, D, C, H, B, N, T>
 where
     E: Rng + Spawner + Metrics + Clock,
     S: Provider<Scope = Epoch>,
-    S::Scheme: CertificateScheme<Name = N>,
+    S::Scheme: Roster<Name = N>,
     X: Blocker,
     D: PeerProvider<Name = N>,
     C: CodingScheme,
@@ -689,7 +689,7 @@ impl<E, S, X, D, C, H, B, N, T> Engine<E, S, X, D, C, H, B, N, T>
 where
     E: Rng + Spawner + Metrics + Clock,
     S: Provider<Scope = Epoch>,
-    S::Scheme: CertificateScheme<Name = N>,
+    S::Scheme: Roster<Name = N>,
     X: Blocker<Name = N>,
     D: PeerProvider<Name = N>,
     C: CodingScheme,
@@ -1667,7 +1667,7 @@ where
         strategy: &impl Strategy,
     ) -> bool
     where
-        Sch: CertificateScheme<Name = N>,
+        Sch: Roster<Name = N>,
         X: Blocker<Name = N>,
     {
         let Some(sender_index) = scheme.participants().index(&sender) else {

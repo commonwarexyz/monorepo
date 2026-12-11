@@ -6,7 +6,7 @@ use crate::{
             Identifier,
             ancestry::{AncestorStream, Ancestry, BlockProvider},
         },
-        types::{Activity, Finalization, Notarization},
+        types::{Activity, CertificateActivity, Finalization, Notarization},
     },
     types::{Height, Round},
 };
@@ -14,7 +14,10 @@ use commonware_actor::{
     Feedback,
     mailbox::{Overflow, Policy, Sender},
 };
-use commonware_cryptography::{Digestible, certificate::Scheme};
+use commonware_cryptography::{
+    Digestible,
+    certificate::{Scheme, Verifier},
+};
 use commonware_p2p::Recipients;
 use commonware_runtime::{
     Clock, Handle,
@@ -32,7 +35,7 @@ use tracing::{Span, info_span};
 ///
 /// These messages are sent from the consensus engine and other parts of the
 /// system to drive the state of the marshal.
-pub(crate) enum Message<S: Scheme, V: Variant> {
+pub(crate) enum Message<S: Verifier, V: Variant> {
     /// A request to retrieve the `(height, digest)` of a block by its identifier.
     /// The block must be finalized; returns `None` if the block is not finalized.
     GetInfo {
@@ -334,7 +337,7 @@ pub enum CommitmentFallback {
     },
 }
 
-impl<S: Scheme, V: Variant> Message<S, V> {
+impl<S: Verifier, V: Variant> Message<S, V> {
     /// Returns the span carried with this message.
     pub(crate) const fn span(&self) -> &Span {
         match self {
@@ -459,19 +462,19 @@ impl<S: Scheme, V: Variant> Message<S, V> {
     }
 }
 
-pub(crate) struct Pending<S: Scheme, V: Variant> {
+pub(crate) struct Pending<S: Verifier, V: Variant> {
     floor: Option<(Span, Finalization<S, V::Commitment>)>,
     prune: Option<(Span, Height)>,
     hints: BTreeMap<Height, (Span, NonEmptyVec<S::Name>)>,
     messages: VecDeque<PendingMessage<S, V>>,
 }
 
-enum PendingMessage<S: Scheme, V: Variant> {
+enum PendingMessage<S: Verifier, V: Variant> {
     Message(Message<S, V>),
     HintFinalized(Height),
 }
 
-impl<S: Scheme, V: Variant> Default for Pending<S, V> {
+impl<S: Verifier, V: Variant> Default for Pending<S, V> {
     fn default() -> Self {
         Self {
             floor: None,
@@ -482,7 +485,7 @@ impl<S: Scheme, V: Variant> Default for Pending<S, V> {
     }
 }
 
-impl<S: Scheme, V: Variant> Pending<S, V> {
+impl<S: Verifier, V: Variant> Pending<S, V> {
     // Only prune advances are usable for height staleness checks. A pending
     // floor finalization does not carry the block height until the block is decoded.
     fn height(&self) -> Option<Height> {
@@ -589,7 +592,7 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
     }
 }
 
-impl<S: Scheme, V: Variant> Overflow<Message<S, V>> for Pending<S, V> {
+impl<S: Verifier, V: Variant> Overflow<Message<S, V>> for Pending<S, V> {
     fn is_empty(&self) -> bool {
         self.floor.is_none()
             && self.prune.is_none()
@@ -645,7 +648,7 @@ impl<S: Scheme, V: Variant> Overflow<Message<S, V>> for Pending<S, V> {
 
 /// Coalesces `HintFinalized`, `SetFloor`, and `Prune`. Other overflowed messages
 /// retain FIFO order.
-impl<S: Scheme, V: Variant> Policy for Message<S, V> {
+impl<S: Verifier, V: Variant> Policy for Message<S, V> {
     type Overflow = Pending<S, V>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
@@ -684,12 +687,12 @@ impl<S: Scheme, V: Variant> Policy for Message<S, V> {
 
 /// A mailbox for sending messages to the marshal [Actor](super::Actor).
 #[derive(Clone)]
-pub struct Mailbox<S: Scheme, V: Variant> {
+pub struct Mailbox<S: Verifier, V: Variant> {
     sender: Sender<Message<S, V>>,
     max_pending_acks: usize,
 }
 
-impl<S: Scheme, V: Variant> Mailbox<S, V> {
+impl<S: Verifier, V: Variant> Mailbox<S, V> {
     /// Creates a new mailbox.
     pub(crate) const fn new(sender: Sender<Message<S, V>>, max_pending_acks: NonZeroUsize) -> Self {
         Self {
@@ -1122,28 +1125,42 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
             recipients,
         })
     }
+
+    /// Reports a certificate of consensus.
+    ///
+    /// A marshal on the scheme of its engine is that engine's [Reporter] and receives the
+    /// certificates through it. A marshal on a type that only verifies cannot name the activity
+    /// of an engine, so it takes the certificates here.
+    pub fn report_certificate(
+        &mut self,
+        activity: CertificateActivity<S, V::Commitment>,
+    ) -> Feedback {
+        let message = match activity {
+            CertificateActivity::Notarization(notarization) => Message::Notarization {
+                span: info_span!("marshal.mailbox.notarization", round = %notarization.round()),
+                notarization,
+            },
+            CertificateActivity::Finalization(finalization) => Message::Finalization {
+                span: info_span!("marshal.mailbox.finalization", round = %finalization.round()),
+                finalization,
+            },
+            CertificateActivity::Certification(notarization) => Message::Certification {
+                span: info_span!("marshal.mailbox.certification", round = %notarization.round()),
+                notarization,
+            },
+            CertificateActivity::Nullification(_) => return Feedback::Ok,
+        };
+        self.sender.enqueue(message)
+    }
 }
 
 impl<S: Scheme, V: Variant> Reporter for Mailbox<S, V> {
     type Activity = Activity<S, V::Commitment>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        let message = match activity {
-            Activity::Notarization(notarization) => Message::Notarization {
-                span: info_span!("marshal.mailbox.notarization", round = %notarization.round()),
-                notarization,
-            },
-            Activity::Finalization(finalization) => Message::Finalization {
-                span: info_span!("marshal.mailbox.finalization", round = %finalization.round()),
-                finalization,
-            },
-            Activity::Certification(notarization) => Message::Certification {
-                span: info_span!("marshal.mailbox.certification", round = %notarization.round()),
-                notarization,
-            },
-            _ => return Feedback::Ok,
-        };
-        self.sender.enqueue(message)
+        activity.certificate().map_or(Feedback::Ok, |certificate| {
+            self.report_certificate(certificate)
+        })
     }
 }
 

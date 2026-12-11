@@ -8,7 +8,7 @@ use crate::{
 use commonware_codec::{Codec, Read};
 use commonware_cryptography::{
     Digest, Digestible,
-    certificate::{Scheme, ScopeCfg},
+    certificate::{ScopeCfg, Verifier},
 };
 use commonware_runtime::{Clock, Handle, Metrics, Storage};
 use commonware_storage::{
@@ -28,8 +28,8 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     /// The type of [Digest] included in consensus certificates.
     type Commitment: Digest;
 
-    /// The type of signing [Scheme] used by consensus.
-    type Scheme: Scheme;
+    /// The verifier of the certificates consensus produces.
+    type Scheme: Verifier;
 
     /// The type of error returned when storing, retrieving, or pruning finalizations.
     type Error: Error + Send + Sync + 'static;
@@ -248,7 +248,7 @@ where
     E: Storage + Metrics + Clock,
     B: Digest,
     C: Digest,
-    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     type BlockDigest = B;
     type Commitment = C;
@@ -353,7 +353,7 @@ where
     E: Storage + Metrics + Clock,
     B: Digest,
     C: Digest,
-    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     type BlockDigest = B;
     type Commitment = C;

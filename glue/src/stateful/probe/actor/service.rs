@@ -3,7 +3,7 @@ use commonware_actor::mailbox::Receiver as ActorReceiver;
 use commonware_codec::{Encode, ReadExt as _};
 use commonware_consensus::simplex::{
     marshal::core::{Mailbox as MarshalMailbox, Variant},
-    scheme::Scheme,
+    scheme::CertificateVerifier,
     types::Finalization,
 };
 use commonware_macros::select_loop;
@@ -22,7 +22,7 @@ use tracing::debug;
 pub(super) struct Service<E, S, V, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
     N: Array,
     B: Blocker<Name = N>,
@@ -37,7 +37,7 @@ where
 impl<E, S, V, N, B> Service<E, S, V, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
     N: Array,
     B: Blocker<Name = N>,

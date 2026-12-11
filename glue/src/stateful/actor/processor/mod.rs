@@ -35,7 +35,7 @@ use commonware_consensus::{
     },
     types::{Height, Round},
 };
-use commonware_cryptography::{Digested, Digestible, certificate::Scheme};
+use commonware_cryptography::{Digested, Digestible, certificate::Verifier as CertificateVerifier};
 use commonware_macros::select;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
@@ -275,7 +275,7 @@ impl<T> Prune<T> {
     pub(super) async fn run<E, DBs, S, V>(self, databases: &DBs, marshal: &MarshalMailbox<S, V>)
     where
         DBs: DatabaseSet<E, SyncTargets = T>,
-        S: Scheme,
+        S: CertificateVerifier,
         V: MarshalVariant,
     {
         databases.prune(&self.qmdb_target).await;

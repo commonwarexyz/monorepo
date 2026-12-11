@@ -11,7 +11,7 @@ use commonware_codec::Encode as _;
 use commonware_consensus::{
     simplex::{
         marshal::core::{Mailbox as MarshalMailbox, Variant},
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::Finalization,
     },
     types::Epoch,
@@ -31,7 +31,7 @@ use tracing::debug;
 pub(super) struct Service<E, S, V, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     B: Blocker<Name = S::Name>,
@@ -47,7 +47,7 @@ where
 impl<E, S, V, B> Service<E, S, V, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     B: Blocker<Name = S::Name>,

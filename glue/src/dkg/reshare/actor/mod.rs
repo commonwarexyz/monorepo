@@ -34,7 +34,7 @@ use commonware_consensus::{
     Block as _, Heightable as _,
     simplex::{
         marshal::core::{Mailbox as MarshalMailbox, Variant as MarshalVariant},
-        scheme::Scheme as SimplexScheme,
+        scheme::CertificateVerifier,
     },
     types::{EpochPhase, FixedEpocher, Height},
 };
@@ -110,7 +110,7 @@ pub struct Config<C, M, X, P, SS, T, S, MV, R>
 where
     C: Signer,
     X: Blocker<Name = C::PublicKey>,
-    S: SimplexScheme<MV::Commitment, Name = C::PublicKey>,
+    S: CertificateVerifier<MV::Commitment, Name = C::PublicKey>,
     MV: MarshalVariant,
     MV::ApplicationBlock: ReshareBlock<PublicKey = C::PublicKey>,
     R: Registrar<PublicKey = C::PublicKey>,
@@ -198,7 +198,7 @@ where
     P: ParticipantsProvider<PublicKey = C::PublicKey, Directory = B::Directory>,
     SS: SecretStore,
     T: Strategy,
-    S: SimplexScheme<MV::Commitment, Name = C::PublicKey>,
+    S: CertificateVerifier<MV::Commitment, Name = C::PublicKey>,
     MV: MarshalVariant<ApplicationBlock = B>,
     R: Registrar<Variant = V, PublicKey = C::PublicKey>,
     A: Acknowledgement,
@@ -241,7 +241,7 @@ where
     SS: SecretStore,
     T: Strategy,
     C::PublicKey: BatchVerifier,
-    S: SimplexScheme<MV::Commitment, Name = C::PublicKey>,
+    S: CertificateVerifier<MV::Commitment, Name = C::PublicKey>,
     MV: MarshalVariant<ApplicationBlock = B>,
     R: Registrar<Variant = V, PublicKey = C::PublicKey>,
     A: Acknowledgement,

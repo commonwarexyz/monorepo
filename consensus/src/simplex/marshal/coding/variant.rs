@@ -9,14 +9,16 @@ use crate::{
             },
             core::{Buffer, CommitmentFallback, ExpectedCommitment, Mailbox, Variant},
         },
-        scheme::Scheme as SimplexScheme,
         types::Context,
     },
     types::{Round, coding::Commitment},
 };
 use commonware_codec::{Codec, Decode as _, Error as CodecError, Input, Read};
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
-use commonware_cryptography::{Committable, Digested, Digestible, Hasher, certificate::Scheme};
+use commonware_cryptography::{
+    Committable, Digested, Digestible, Hasher,
+    certificate::{Roster, Verifier},
+};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, telemetry::metrics::histogram::Timed};
@@ -88,7 +90,7 @@ where
 
     fn check_payload<S>(scheme: &S, payload: Self::Commitment) -> bool
     where
-        S: SimplexScheme<Self::Commitment>,
+        S: Roster,
     {
         let n_participants = u16::try_from(scheme.participants().len())
             .expect("scheme must have at most 2^16-1 participants");
@@ -210,7 +212,7 @@ where
 
 impl<S, B, C, H, N> BlockProvider for Mailbox<S, Coding<B, C, H, N>>
 where
-    S: Scheme,
+    S: Verifier,
     B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
@@ -245,7 +247,7 @@ where
 
 impl<S, B, C, H, N> Mailbox<S, Coding<B, C, H, N>>
 where
-    S: Scheme,
+    S: Verifier,
     B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,

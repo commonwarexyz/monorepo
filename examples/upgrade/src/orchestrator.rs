@@ -47,7 +47,7 @@ use crate::{
     config::{Dissemination, IO_BUFFER_SIZE, MAILBOX_SIZE},
     epochs::Epochs,
     keys::{Entries, Network, Schemes, Suite},
-    lift::Lift,
+    lift::{Certificates, Lift},
     types::{
         Block, Certificate, CodingBlock, CodingCommitment, CodingMarshal, CodingScheme, Committee,
         Digest, Provider, PublicKey, Scheme, StandardMarshal,
@@ -63,6 +63,7 @@ use commonware_consensus::{
         self, Floor, ForwardPolicy, Plan as RelayPlan, SkipBudget, SkipPolicy,
         elector::RoundRobin,
         marshal::{Update, coding::Marshaled, standard::Inline},
+        types::CertificateActivity,
     },
     types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
 };
@@ -101,6 +102,18 @@ pub type CodingAutomaton<E> = Marshaled<
     Sequential,
     FixedEpocher,
 >;
+
+impl<E: Clock> Certificates<Digest> for StandardAutomaton<E> {
+    fn certificate(&mut self, activity: CertificateActivity<Scheme, Digest>) -> Feedback {
+        self.report_certificate(activity)
+    }
+}
+
+impl<E: Clock> Certificates<CodingCommitment> for CodingAutomaton<E> {
+    fn certificate(&mut self, activity: CertificateActivity<Scheme, CodingCommitment>) -> Feedback {
+        self.report_certificate(activity)
+    }
+}
 
 /// Messages of unregistered subchannels, each with its subchannel.
 type Backup = mpsc::Receiver<(Channel, Message<PublicKey>)>;
@@ -717,7 +730,7 @@ where
         C: simplex::scheme::Scheme<D, Name = PublicKey>,
         A: CertifiableAutomaton<Digest = D, Context = simplex::types::Context<D, PublicKey>>
             + Relay<Digest = D, Name = PublicKey, Plan = RelayPlan<PublicKey>>
-            + Reporter<Activity = simplex::types::Activity<Scheme, D>>,
+            + Certificates<D>,
         S: Sender<Name = PublicKey>,
     {
         let vote = channels.vote.register(epoch.get()).await?;

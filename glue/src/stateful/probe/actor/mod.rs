@@ -4,10 +4,10 @@ use super::{
 };
 use commonware_actor::mailbox::Receiver as ActorReceiver;
 use commonware_consensus::{
-    simplex::{marshal::core::Variant, scheme::Scheme},
+    simplex::{marshal::core::Variant, scheme::CertificateVerifier},
     types::Epoch,
 };
-use commonware_cryptography::certificate::Provider;
+use commonware_cryptography::certificate::{Provider, Roster};
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell};
@@ -30,7 +30,7 @@ where
 {
     /// The runtime context.
     pub context: E,
-    /// Provider of epoch-specific certificate schemes for finalization verification.
+    /// Provider of the verifier and roster of each epoch, for finalization verification.
     pub provider: D,
     /// The strategy to use for signature verification.
     pub strategy: T,
@@ -53,7 +53,7 @@ where
 pub struct Probe<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, Name = N>,
+    S: CertificateVerifier<V::Commitment, Name = N> + Roster,
     D: Provider<Scope = Epoch, Scheme = S>,
     V: Variant,
     T: Strategy,
@@ -72,7 +72,7 @@ where
 impl<E, S, D, V, T, N, B> Probe<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, Name = N>,
+    S: CertificateVerifier<V::Commitment, Name = N> + Roster,
     D: Provider<Scope = Epoch, Scheme = S>,
     V: Variant,
     T: Strategy,

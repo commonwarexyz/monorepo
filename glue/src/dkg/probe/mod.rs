@@ -185,7 +185,9 @@ use crate::dkg::{
     types::{EpochInfo, Participants},
 };
 use commonware_consensus::{
-    simplex::{marshal::core::Variant as MarshalVariant, scheme::Scheme, types::Finalization},
+    simplex::{
+        marshal::core::Variant as MarshalVariant, scheme::CertificateVerifier, types::Finalization,
+    },
     types::Epoch,
 };
 use commonware_cryptography::{
@@ -236,7 +238,7 @@ pub(crate) type ActorArtifact<S, V> = Artifact<
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Artifact<S, D, V, Dir = Unit>
 where
-    S: Scheme<D, Name: PublicKey>,
+    S: CertificateVerifier<D, Name: PublicKey>,
     D: Digest,
     V: BlsVariant,
     Dir: Directory<S::Name>,

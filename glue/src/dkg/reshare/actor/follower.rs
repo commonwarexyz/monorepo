@@ -7,7 +7,7 @@ use crate::dkg::{
 use commonware_codec::Codec;
 use commonware_consensus::{
     Heightable as _,
-    simplex::{marshal::core::Variant as MarshalVariant, scheme::Scheme as SimplexScheme},
+    simplex::{marshal::core::Variant as MarshalVariant, scheme::CertificateVerifier},
     types::Epocher,
 };
 use commonware_cryptography::{
@@ -34,7 +34,7 @@ where
     SS: SecretStore,
     T: Strategy,
     C::PublicKey: BatchVerifier,
-    S: SimplexScheme<MV::Commitment, Name = C::PublicKey>,
+    S: CertificateVerifier<MV::Commitment, Name = C::PublicKey>,
     MV: MarshalVariant<ApplicationBlock = B>,
     R: Registrar<Variant = V, PublicKey = C::PublicKey>,
     A: Acknowledgement,

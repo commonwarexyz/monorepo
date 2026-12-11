@@ -14,7 +14,7 @@ use commonware_consensus::{
         core::{Mailbox as MarshalMailbox, Variant as MarshalVariant},
     },
 };
-use commonware_cryptography::{Digestible, certificate::Scheme};
+use commonware_cryptography::{Digestible, certificate::Verifier as CertificateVerifier};
 use commonware_runtime::{
     Clock, Supervisor,
     telemetry::{metrics::histogram::Timer, traces::TracedExt as _},
@@ -79,7 +79,7 @@ where
         verify: bool,
     ) -> impl Future<Output = Result<Prepared<A::Block>, PrepareBatchesError>> + Send + use<E, A, S, V>
     where
-        S: Scheme,
+        S: CertificateVerifier,
         V: MarshalVariant<ApplicationBlock = A::Block>,
         MarshalMailbox<S, V>: BlockProvider<Block = A::Block>,
     {

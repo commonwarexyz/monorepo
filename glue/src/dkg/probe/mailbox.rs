@@ -3,7 +3,7 @@ use crate::dkg::{ReshareBlock, state_sync::Plan};
 use commonware_actor::mailbox::{Policy, Sender};
 use commonware_consensus::simplex::{
     marshal::core::{Mailbox as MarshalMailbox, Variant},
-    scheme::Scheme,
+    scheme::CertificateVerifier,
 };
 use commonware_cryptography::PublicKey;
 use commonware_utils::channel::oneshot;
@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 /// Messages sent to the DKG probe actor.
 pub(crate) enum Message<S, V>
 where
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
@@ -32,7 +32,7 @@ where
 
 impl<S, V> Policy for Message<S, V>
 where
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
@@ -47,7 +47,7 @@ where
 #[derive(Clone)]
 pub struct Mailbox<S, V>
 where
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {
@@ -56,7 +56,7 @@ where
 
 impl<S, V> Mailbox<S, V>
 where
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
 {

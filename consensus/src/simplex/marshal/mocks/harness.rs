@@ -29,9 +29,13 @@ use crate::{
             store::{Blocks, Certificates},
         },
         scheme::{
-            Scheme, bls12381_threshold::vrf as bls12381_threshold_vrf, ed25519 as ed25519_scheme,
+            CertificateVerifier, Scheme, bls12381_threshold::vrf as bls12381_threshold_vrf,
+            ed25519 as ed25519_scheme,
         },
-        types::{Activity, Context, Finalization, Finalize, Notarization, Notarize, Proposal},
+        types::{
+            Activity, CertificateActivity, Context, Finalization, Finalize, Notarization, Notarize,
+            Proposal,
+        },
     },
     types::{Epoch, Epocher, FixedEpocher, Height, Round, View, ViewDelta, coding::Commitment},
 };
@@ -42,10 +46,7 @@ use commonware_coding::ReedSolomon;
 use commonware_cryptography::{
     Committable, Digest as DigestTrait, Digested, Digestible, Hasher, Signer,
     bls12381::primitives::variant::MinPk,
-    certificate::{
-        ConstantProvider, Provider, Scheme as CertificateScheme, Scoped, Verifier, indexed,
-        mocks::Fixture,
-    },
+    certificate::{ConstantProvider, Provider, Roster, Scoped, Verifier, indexed, mocks::Fixture},
     ed25519::{PrivateKey, PublicKey},
     sha256::{Digest as Sha256Digest, Sha256},
 };
@@ -306,17 +307,17 @@ pub async fn setup_network_links(
 
 /// A provider a harness can run marshal on.
 pub trait TestProvider<C: DigestTrait>:
-    Provider<Scope = Epoch, Scheme: Scheme<C> + Verifier<Name = K>>
+    Provider<Scope = Epoch, Scheme: CertificateVerifier<C> + Roster<Name = K>>
 {
 }
 
 impl<C: DigestTrait, Pr> TestProvider<C> for Pr where
-    Pr: Provider<Scope = Epoch, Scheme: Scheme<C> + Verifier<Name = K>>
+    Pr: Provider<Scope = Epoch, Scheme: CertificateVerifier<C> + Roster<Name = K>>
 {
 }
 
 /// Result of setting up a validator.
-pub struct ValidatorSetup<H: TestHarness, Sch: CertificateScheme = S> {
+pub struct ValidatorSetup<H: TestHarness, Sch: Verifier = S> {
     pub application: Application<H::ApplicationBlock>,
     pub mailbox: Mailbox<Sch, H::Variant>,
     pub extra: H::ValidatorExtra,
@@ -324,7 +325,7 @@ pub struct ValidatorSetup<H: TestHarness, Sch: CertificateScheme = S> {
     pub actor_handle: commonware_runtime::Handle<()>,
 }
 
-impl<H: TestHarness, Sch: CertificateScheme> ValidatorSetup<H, Sch> {
+impl<H: TestHarness, Sch: Verifier> ValidatorSetup<H, Sch> {
     /// Aborts the marshal actor and releases the validator's storage, as a crash would, so a
     /// later setup can reopen the same partition.
     pub async fn crash(self) {
@@ -334,12 +335,12 @@ impl<H: TestHarness, Sch: CertificateScheme> ValidatorSetup<H, Sch> {
 }
 
 /// Per-validator handle for test operations.
-pub struct ValidatorHandle<H: TestHarness, Sch: CertificateScheme = S> {
+pub struct ValidatorHandle<H: TestHarness, Sch: Verifier = S> {
     pub mailbox: Mailbox<Sch, H::Variant>,
     pub extra: H::ValidatorExtra,
 }
 
-impl<H: TestHarness, Sch: CertificateScheme> Clone for ValidatorHandle<H, Sch> {
+impl<H: TestHarness, Sch: Verifier> Clone for ValidatorHandle<H, Sch> {
     fn clone(&self) -> Self {
         Self {
             mailbox: self.mailbox.clone(),
@@ -427,7 +428,7 @@ pub trait TestHarness: 'static + Sized {
     /// certify-time flush of a staged proposal whose broadcast was never
     /// requested). Scenarios drive dissemination explicitly, so a proposal
     /// must not pre-seed peer buffers and mask delivery and backfill paths.
-    fn propose<Sch: CertificateScheme>(
+    fn propose<Sch: Verifier>(
         handle: &mut ValidatorHandle<Self, Sch>,
         round: Round,
         block: &Self::TestBlock,
@@ -8003,7 +8004,7 @@ impl<H: TestHarness> Chain<H> {
         signers: &[N],
         wrap: impl Fn(N::Certificate) -> Sch::Certificate,
     ) where
-        Sch: CertificateScheme,
+        Sch: Verifier,
         N: Scheme<H::Commitment>,
     {
         // Propose the next block.
@@ -8029,14 +8030,18 @@ impl<H: TestHarness> Chain<H> {
         self.finalizations.push(finalization.encode());
 
         // Report both certificates.
-        handle.mailbox.report(Activity::Notarization(Notarization {
-            proposal: notarization.proposal,
-            certificate: wrap(notarization.certificate),
-        }));
-        handle.mailbox.report(Activity::Finalization(Finalization {
-            proposal: finalization.proposal,
-            certificate: wrap(finalization.certificate),
-        }));
+        handle
+            .mailbox
+            .report_certificate(CertificateActivity::Notarization(Notarization {
+                proposal: notarization.proposal,
+                certificate: wrap(notarization.certificate),
+            }));
+        handle
+            .mailbox
+            .report_certificate(CertificateActivity::Finalization(Finalization {
+                proposal: finalization.proposal,
+                certificate: wrap(finalization.certificate),
+            }));
 
         self.parent = H::digest(&block);
         self.parent_commitment = H::commitment(&block);

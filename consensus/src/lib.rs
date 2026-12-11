@@ -136,7 +136,7 @@ stability_scope!(ALPHA, cfg(any(test, feature = "mocks")) {
 stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     use crate::simplex::marshal::ancestry::Ancestry;
     use commonware_actor::Feedback;
-    use commonware_cryptography::{Digest, certificate::Scheme};
+    use commonware_cryptography::{Digest, certificate::Verifier};
     use commonware_utils::{
         Array,
         channel::{fallible::OneshotExt, oneshot, ring},
@@ -443,8 +443,8 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     /// Application is a minimal interface for standard implementations that operate over a stream
     /// of epoched blocks.
     pub trait Application<E>: Clone + Send + 'static {
-        /// The signing scheme used by the application.
-        type SigningScheme: Scheme;
+        /// The verifier of the certificates that finalize the application's blocks.
+        type SigningScheme: Verifier;
 
         /// Context is metadata provided by the consensus engine associated with a given payload.
         ///

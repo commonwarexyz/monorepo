@@ -5,10 +5,19 @@ use crate::types::{Certificate, Scheme};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Reporter,
-    simplex::types::{Activity, Finalization, Notarization, Nullification},
+    simplex::types::{Activity, CertificateActivity, Finalization, Notarization, Nullification},
 };
 use commonware_cryptography::{Digest, certificate};
 use std::marker::PhantomData;
+
+/// A reporter of the certificates of every committee, such as a marshal application wrapper.
+///
+/// [Scheme] only verifies, so it has no vote and cannot name the activity of an engine. Its
+/// reporters take certificates alone.
+pub trait Certificates<D: Digest>: Clone + Send + 'static {
+    /// Reports a certificate on [Scheme].
+    fn certificate(&mut self, activity: CertificateActivity<Scheme, D>) -> Feedback;
+}
 
 /// Reporter of an engine on scheme `S` and payload `D`. It forwards the certificates marshal needs
 /// to a reporter on [Scheme], each wrapped as the variant of the committee its epoch uses.
@@ -26,7 +35,7 @@ use std::marker::PhantomData;
 /// [Committee::Rekeyed](crate::types::Committee::Rekeyed) run one scheme type, so only `wrap`
 /// tells their certificates apart.
 ///
-/// Votes are dropped because [Scheme] never signs and has no vote to carry. Marshal reads none.
+/// Votes are dropped because [Scheme] only verifies and has no vote type. Marshal reads none.
 /// Nullifications are forwarded because marshal's application wrapper releases the state of
 /// earlier epochs on any activity of a later one.
 pub struct Lift<S: certificate::Scheme, D, R> {
@@ -72,29 +81,33 @@ impl<S, D, R> Reporter for Lift<S, D, R>
 where
     S: certificate::Scheme,
     D: Digest,
-    R: Reporter<Activity = Activity<Scheme, D>>,
+    R: Certificates<D>,
 {
     type Activity = Activity<S, D>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         let activity = match activity {
             Activity::Notarization(notarization) => {
-                Activity::Notarization(self.notarization(notarization))
+                CertificateActivity::Notarization(self.notarization(notarization))
             }
             Activity::Certification(notarization) => {
-                Activity::Certification(self.notarization(notarization))
+                CertificateActivity::Certification(self.notarization(notarization))
             }
-            Activity::Nullification(nullification) => Activity::Nullification(Nullification {
-                round: nullification.round,
-                certificate: (self.wrap)(nullification.certificate),
-            }),
-            Activity::Finalization(finalization) => Activity::Finalization(Finalization {
-                proposal: finalization.proposal,
-                certificate: (self.wrap)(finalization.certificate),
-            }),
+            Activity::Nullification(nullification) => {
+                CertificateActivity::Nullification(Nullification {
+                    round: nullification.round,
+                    certificate: (self.wrap)(nullification.certificate),
+                })
+            }
+            Activity::Finalization(finalization) => {
+                CertificateActivity::Finalization(Finalization {
+                    proposal: finalization.proposal,
+                    certificate: (self.wrap)(finalization.certificate),
+                })
+            }
             _ => return Feedback::Ok,
         };
-        self.reporter.report(activity)
+        self.reporter.certificate(activity)
     }
 }
 
@@ -139,12 +152,10 @@ mod tests {
 
     /// Reporter that keeps what it receives.
     #[derive(Clone, Default)]
-    struct Recorder(Arc<Mutex<Vec<Activity<Scheme, Digest>>>>);
+    struct Recorder(Arc<Mutex<Vec<CertificateActivity<Scheme, Digest>>>>);
 
-    impl Reporter for Recorder {
-        type Activity = Activity<Scheme, Digest>;
-
-        fn report(&mut self, activity: Self::Activity) -> Feedback {
+    impl Certificates<Digest> for Recorder {
+        fn certificate(&mut self, activity: CertificateActivity<Scheme, Digest>) -> Feedback {
             self.0.lock().push(activity);
             Feedback::Ok
         }
@@ -198,7 +209,7 @@ mod tests {
         let _ = lift.report(Activity::Nullification(nullification.clone()));
 
         let reported = recorder.0.lock();
-        let [Activity::Nullification(lifted)] = reported.as_slice() else {
+        let [CertificateActivity::Nullification(lifted)] = reported.as_slice() else {
             panic!("only the nullification must be reported");
         };
         assert_eq!(lifted.round, nullification.round);
@@ -242,11 +253,11 @@ mod tests {
 
         let reported = recorder.0.lock();
         let [
-            Activity::Finalization(bls_fin),
-            Activity::Finalization(mldsa_fin),
-            Activity::Finalization(fn_dsa_fin),
-            Activity::Finalization(rekeyed_fin),
-            Activity::Finalization(ml_kem_1024_fin),
+            CertificateActivity::Finalization(bls_fin),
+            CertificateActivity::Finalization(mldsa_fin),
+            CertificateActivity::Finalization(fn_dsa_fin),
+            CertificateActivity::Finalization(rekeyed_fin),
+            CertificateActivity::Finalization(ml_kem_1024_fin),
         ] = reported.as_slice()
         else {
             panic!("all five finalizations must be reported");

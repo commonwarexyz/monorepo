@@ -12,9 +12,9 @@
 //! mechanisms, though it is required that the digest can be extracted from the commitment
 //! for lookup purposes.
 
-use crate::{Block, simplex::scheme::Scheme, types::Round};
+use crate::{Block, types::Round};
 use commonware_codec::{Codec, Error as CodecError, Input, Read};
-use commonware_cryptography::{Digest, Digested, Digestible};
+use commonware_cryptography::{Digest, Digested, Digestible, certificate::Roster};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, channel::oneshot};
@@ -86,10 +86,10 @@ pub trait Variant: Clone + Send + Sync + 'static {
     /// not restore each block's identity.
     fn stored_parent_commitment(block: &Self::StoredBlock) -> Self::Commitment;
 
-    /// Validates a certificate payload against the active consensus scheme.
+    /// Validates a certificate payload against the roster of its epoch.
     fn check_payload<S>(scheme: &S, payload: Self::Commitment) -> bool
     where
-        S: Scheme<Self::Commitment>;
+        S: Roster;
 
     /// Decodes a [`Self::Block`] received over the wire, failing unless [`Self::commitment`] of
     /// the result equals the commitment in `expected`.

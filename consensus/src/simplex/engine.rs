@@ -17,6 +17,69 @@ use rand_core::CryptoRng;
 use tracing::debug;
 
 /// Instance of `simplex` consensus engine.
+///
+/// The engine votes, so its scheme must sign. The scheme of one committee does:
+///
+/// ```
+/// # use commonware_consensus::{
+/// #     CertifiableAutomaton, Relay, Reporter,
+/// #     simplex::{Engine, Plan, elector, scheme::ed25519, types::{Activity, Context}},
+/// # };
+/// # use commonware_cryptography::{ed25519::PublicKey, sha256::Digest};
+/// # use commonware_p2p::Blocker;
+/// # use commonware_parallel::Strategy;
+/// # use commonware_runtime::{Clock, Metrics, Spawner, Storage};
+/// # use rand_core::CryptoRng;
+/// type S = ed25519::Scheme;
+///
+/// fn engine<E, L, B, A, R, F, T>(_: Engine<E, S, L, B, Digest, A, R, F, T>)
+/// where
+///     E: Clock + CryptoRng + Spawner + Storage + Metrics,
+///     L: elector::Config<S>,
+///     B: Blocker<Name = PublicKey>,
+///     A: CertifiableAutomaton<Context = Context<Digest, PublicKey>, Digest = Digest>,
+///     R: Relay<Digest = Digest, Name = PublicKey, Plan = Plan<PublicKey>>,
+///     F: Reporter<Activity = Activity<S, Digest>>,
+///     T: Strategy,
+/// {
+/// }
+/// ```
+///
+/// A scheme that only verifies is refused when the engine is named. The index over several
+/// schemes is one:
+///
+/// ```compile_fail,E0277
+/// # use commonware_consensus::{
+/// #     CertifiableAutomaton, Relay, Reporter,
+/// #     simplex::{Engine, Plan, elector, scheme::ed25519, types::{Activity, Context}},
+/// # };
+/// # use commonware_cryptography::{ed25519::PublicKey, sha256::Digest};
+/// # use commonware_p2p::Blocker;
+/// # use commonware_parallel::Strategy;
+/// # use commonware_runtime::{Clock, Metrics, Spawner, Storage};
+/// # use rand_core::CryptoRng;
+/// mod index {
+///     use commonware_consensus::{simplex::scheme::ed25519, types::Epoch};
+///
+///     commonware_cryptography::impl_certificate_indexed!(
+///         Epoch;
+///         Ed25519 => ed25519::Scheme,
+///     );
+/// }
+/// type S = index::Scheme;
+///
+/// fn engine<E, L, B, A, R, F, T>(_: Engine<E, S, L, B, Digest, A, R, F, T>)
+/// where
+///     E: Clock + CryptoRng + Spawner + Storage + Metrics,
+///     L: elector::Config<S>,
+///     B: Blocker<Name = PublicKey>,
+///     A: CertifiableAutomaton<Context = Context<Digest, PublicKey>, Digest = Digest>,
+///     R: Relay<Digest = Digest, Name = PublicKey, Plan = Plan<PublicKey>>,
+///     F: Reporter<Activity = Activity<S, Digest>>,
+///     T: Strategy,
+/// {
+/// }
+/// ```
 pub struct Engine<
     E: Clock + CryptoRng + Spawner + Storage + Metrics,
     S: Scheme<D>,

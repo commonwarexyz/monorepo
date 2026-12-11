@@ -12,7 +12,7 @@ use commonware_actor::mailbox::Receiver as ActorReceiver;
 use commonware_codec::{Buf, Encode as _, Read};
 use commonware_consensus::{
     Epochable, Heightable,
-    simplex::{marshal::core::Variant, scheme::Scheme, types::Finalization},
+    simplex::{marshal::core::Variant, scheme::CertificateVerifier, types::Finalization},
     types::{Epoch, Epocher, FixedEpocher, Height},
 };
 use commonware_cryptography::PublicKey;
@@ -34,7 +34,7 @@ use tracing::{debug, warn};
 
 struct Candidate<S, V>
 where
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
 {
     peer: S::Name,
@@ -43,7 +43,7 @@ where
 
 pub(super) struct Pending<S, V>
 where
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
 {
     height: Height,
@@ -59,7 +59,7 @@ where
 
 impl<S, V> Pending<S, V>
 where
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
 {
     fn epoch(&self) -> Epoch {
@@ -119,7 +119,7 @@ pub(super) struct Discovery<E, M, S, V, T, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
@@ -151,7 +151,7 @@ impl<E, M, S, V, T, B> Discovery<E, M, S, V, T, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
@@ -688,7 +688,7 @@ mod tests {
         verifier: &S,
     ) -> Finalization<S, V::Commitment>
     where
-        S: Scheme<V::Commitment, Name: PublicKey>,
+        S: CertificateVerifier<V::Commitment, Name: PublicKey>,
         V: Variant,
     {
         match wire::read_response::<S, V, _>(message, &verifier.certificate_codec_config())
@@ -704,7 +704,7 @@ mod tests {
 
     fn split_block_response<S, V>(message: Bytes, verifier: &S) -> (Epoch, Bytes)
     where
-        S: Scheme<V::Commitment, Name: PublicKey>,
+        S: CertificateVerifier<V::Commitment, Name: PublicKey>,
         V: Variant,
     {
         match wire::read_response::<S, V, _>(message, &verifier.certificate_codec_config())

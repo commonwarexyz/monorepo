@@ -4,15 +4,22 @@
 //! for producing signatures, validating them (individually or in batches), assembling
 //! certificates, and verifying recovered certificates.
 //!
-//! Each trait extends the one before it:
+//! Each trait extends the one before it, and a consumer asks for the first one that has what it
+//! uses:
 //!
 //! ```text
-//!   Verifier   verifies certificates
+//!   trait      adds                                   asked for by a consumer that
+//!   Verifier   verifies certificates                  stores, serves or checks certificates
 //!      ^
-//!   Roster     names the participants and the holder's own place among them
-//!      ^
-//!   Scheme     signs, verifies attestations and assembles certificates
+//!   Roster     names the participants and the         addresses the participants
+//!      ^       holder's own place among them
+//!   Scheme     signs, verifies attestations and       votes
+//!              assembles certificates
 //! ```
+//!
+//! A type implements only the traits it can honour. A verifier of the certificates of several
+//! schemes (see [`indexed`]) has no signature of its own, so it is not a [`Scheme`], and a
+//! consumer that votes does not compile with it.
 //!
 //! # Pluggable Cryptography
 //!
@@ -639,18 +646,27 @@ where
     Err(result)
 }
 
-/// A scheme handle returned by a [`Provider`] for one scope.
+/// A handle returned by a [`Provider`] for one scope.
 ///
-/// Always usable as a [`Verifier`] for certificate verification. The full signing scheme is
-/// recoverable with [`Scoped::into_scheme`] only when the scope was built with [`Scoped::scheme`].
-/// A scope built with [`Scoped::verifier`] yields `None`.
+/// It always verifies the certificates of the scope. It gives out the value it holds only when
+/// the scope was built with [`Scoped::scheme`]:
+///
+/// ```text
+///   built with          verifies certificates   into_scheme()
+///   Scoped::verifier    yes                     None
+///   Scoped::scheme      yes                     the value, with its Roster and all else it implements
+/// ```
+///
+/// A verify-only scope hides its value because the value may belong to another scope. A fixed
+/// group key verifies the certificates of every scope, but its participants are those of one.
+/// So a scope is never a [`Roster`] itself.
 #[derive(Clone, Debug)]
-pub struct Scoped<S: Scheme> {
+pub struct Scoped<S: Verifier> {
     scheme: Arc<S>,
     can_sign: bool,
 }
 
-impl<S: Scheme> Scoped<S> {
+impl<S: Verifier> Scoped<S> {
     /// Builds a verify-only scope.
     pub const fn verifier(scheme: Arc<S>) -> Self {
         Self {
@@ -659,7 +675,7 @@ impl<S: Scheme> Scoped<S> {
         }
     }
 
-    /// Builds a full signing scope.
+    /// Builds a full scope, which also gives out `scheme`.
     pub const fn scheme(scheme: Arc<S>) -> Self {
         Self {
             scheme,
@@ -667,13 +683,13 @@ impl<S: Scheme> Scoped<S> {
         }
     }
 
-    /// Returns the full signing scheme, or `None` for a verify-only scope.
+    /// Returns the value the scope holds, or `None` for a verify-only scope.
     pub fn into_scheme(self) -> Option<Arc<S>> {
         self.can_sign.then_some(self.scheme)
     }
 }
 
-impl<S: Scheme> Verifier for Scoped<S> {
+impl<S: Verifier> Verifier for Scoped<S> {
     type Subject<'a, D: Digest> = S::Subject<'a, D>;
     type Faults = S::Faults;
     type Name = S::Name;
@@ -736,35 +752,37 @@ impl<S: Scheme> Verifier for Scoped<S> {
     }
 }
 
-impl<S: Scheme + UnboundedCodec> UnboundedCodec for Scoped<S> {
+impl<S: UnboundedCodec> UnboundedCodec for Scoped<S> {
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
         S::certificate_codec_config_unbounded()
     }
 }
 
-/// Supplies the signing scheme for a given scope.
+/// Supplies the verifier of certificates for a given scope.
 ///
 /// This trait uses an associated `Scope` type, allowing implementations to work
 /// with any scope representation (e.g., epoch numbers, block heights, etc.).
 pub trait Provider: Clone + Send + Sync + 'static {
-    /// The scope type used to look up schemes.
+    /// The scope type used to look up verifiers.
     type Scope: Clone + Send + Sync + 'static;
-    /// The signing scheme to provide.
-    type Scheme: Scheme;
+    /// The type to provide. A consumer bounds it by what it uses: [`Verifier`] alone,
+    /// [`Roster`], or [`Scheme`] if it signs.
+    type Scheme: Verifier;
 
     /// Return a [`Scoped`] for `scope` capable of verifying certificates produced under it.
     ///
-    /// A scheme that can verify certificates from any scope without scope-specific state should
+    /// A verifier that can verify certificates from any scope without scope-specific state should
     /// return a verify-only [`Scoped`] (via [`Scoped::verifier`]) for every scope. A fixed group
-    /// public key that survives committee rotation is one such case. A scheme that needs
+    /// public key that survives committee rotation is one such case. A verifier that needs
     /// scope-specific verification state should return `None` once that state is unavailable.
     fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Scheme>>;
 
-    /// Return the full signing scheme that corresponds to `scope`, if available.
+    /// Return the value that belongs to `scope` itself, if available. Its roster is that of the
+    /// scope, and it signs for the scope if it is a [`Scheme`].
     ///
-    /// The default returns a scheme only when [`Provider::scoped`] yields a signing scope, so a
-    /// verify-only scope produces `None`. Override this when the signing scheme is available even
-    /// for scopes that [`Provider::scoped`] serves with a verify-only result.
+    /// The default returns it only when [`Provider::scoped`] yields a full scope, so a
+    /// verify-only scope produces `None`. Override this when the value is available even for
+    /// scopes that [`Provider::scoped`] serves with a verify-only result.
     fn scheme(&self, scope: Self::Scope) -> Option<Arc<Self::Scheme>> {
         self.scoped(scope).and_then(Scoped::into_scheme)
     }
@@ -909,15 +927,15 @@ impl arbitrary::Arbitrary<'_> for Signers {
     }
 }
 
-/// A scheme provider that always returns the same scheme regardless of scope.
+/// A provider that always returns the same value regardless of scope.
 #[derive(Clone, Debug)]
-pub struct ConstantProvider<S: Scheme, Sc = ()> {
+pub struct ConstantProvider<S: Verifier, Sc = ()> {
     scheme: Arc<S>,
     _scope: core::marker::PhantomData<Sc>,
 }
 
-impl<S: Scheme, Sc> ConstantProvider<S, Sc> {
-    /// Creates a new provider that always returns the given scheme.
+impl<S: Verifier, Sc> ConstantProvider<S, Sc> {
+    /// Creates a new provider that always returns the given value.
     pub fn new(scheme: S) -> Self {
         Self {
             scheme: Arc::new(scheme),
@@ -926,7 +944,7 @@ impl<S: Scheme, Sc> ConstantProvider<S, Sc> {
     }
 }
 
-impl<S: Scheme + UnboundedCodec, Sc: Clone + Send + Sync + 'static> crate::certificate::Provider
+impl<S: UnboundedCodec, Sc: Clone + Send + Sync + 'static> crate::certificate::Provider
     for ConstantProvider<S, Sc>
 {
     type Scope = Sc;
@@ -936,7 +954,7 @@ impl<S: Scheme + UnboundedCodec, Sc: Clone + Send + Sync + 'static> crate::certi
         Some(Scoped::scheme(self.scheme.clone()))
     }
 
-    /// Returns [`UnboundedCodec::certificate_codec_config_unbounded`] of the scheme, so storage
+    /// Returns [`UnboundedCodec::certificate_codec_config_unbounded`] of the value, so storage
     /// written under a larger committee stays readable.
     ///
     /// Deployments whose scheme changes across scopes over reused storage must use a scope-aware

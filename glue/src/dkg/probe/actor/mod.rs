@@ -7,7 +7,7 @@ use commonware_actor::mailbox::{self as actor_mailbox, Receiver as ActorReceiver
 use commonware_codec::Read;
 use commonware_consensus::{
     Epochable as _,
-    simplex::{marshal::core::Variant, scheme::Scheme, types::Finalization},
+    simplex::{marshal::core::Variant, scheme::CertificateVerifier, types::Finalization},
     types::FixedEpocher,
 };
 use commonware_cryptography::PublicKey;
@@ -27,7 +27,7 @@ pub struct Config<E, M, S, V, T, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
@@ -74,7 +74,7 @@ pub struct Actor<E, M, S, V, T, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
@@ -102,7 +102,7 @@ impl<E, M, S, V, T, B> Actor<E, M, S, V, T, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
-    S: Scheme<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,

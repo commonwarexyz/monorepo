@@ -149,7 +149,7 @@ where
 
 impl<S> Verifier for Scheme<S>
 where
-    S: CertificateScheme,
+    S: Verifier,
 {
     type Subject<'a, D: Digest> = S::Subject<'a, D>;
     type Faults = S::Faults;
@@ -186,7 +186,7 @@ where
 
 impl<S> Roster for Scheme<S>
 where
-    S: CertificateScheme,
+    S: Roster,
 {
     fn me(&self) -> Option<Membership> {
         self.inner.me()

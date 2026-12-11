@@ -5,7 +5,7 @@ use crate::{
 };
 use commonware_cryptography::{
     Digest,
-    certificate::{Provider, Verifier},
+    certificate::{Provider, Scheme, Verifier},
 };
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
@@ -15,7 +15,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 
 /// Configuration for the [super::Engine].
 pub struct Config<
-    P: Provider<Scope = Epoch>,
+    P: Provider<Scope = Epoch, Scheme: Scheme>,
     D: Digest,
     A: Automaton<Context = Height, Digest = D>,
     Z: Reporter<Activity = Activity<P::Scheme, D>>,

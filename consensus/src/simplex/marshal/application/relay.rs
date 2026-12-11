@@ -1,14 +1,18 @@
-//! Consensus-relay plumbing shared by the marshal application wrappers.
+//! Consensus relay and reporter plumbing shared by the marshal application wrappers.
 
-use crate::simplex::{
-    Plan,
-    marshal::{
-        application::gates::{Gates, Staged},
-        core::{Mailbox, Variant},
+use crate::{
+    simplex::{
+        Plan,
+        marshal::{
+            application::gates::{Gates, Staged},
+            core::{Mailbox, Variant},
+        },
+        types::CertificateActivity,
     },
+    types::{Epoch, Round, View},
 };
 use commonware_actor::Feedback;
-use commonware_cryptography::certificate::Scheme;
+use commonware_cryptography::certificate::Verifier;
 use commonware_p2p::Recipients;
 use tracing::debug;
 
@@ -32,7 +36,7 @@ pub(crate) fn broadcast<S, V>(
     plan: Plan<S::Name>,
 ) -> Feedback
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
 {
     match plan {
@@ -56,4 +60,30 @@ where
         }
         Plan::Forward { round, recipients } => marshal.forward(round, commitment, recipients),
     }
+}
+
+/// Reports an activity of consensus in `epoch` for a wrapper: releases the state kept per round
+/// in `gates`, then forwards the certificate to marshal if the activity carried one.
+///
+/// A finalization releases its round and the rounds below it. Any activity releases every epoch
+/// before its own, whose engine has been retired. That covers finalized progress that marshal
+/// imported while no engine reported it.
+pub(crate) fn report<S, V>(
+    gates: &Gates<V::Commitment, V::Block>,
+    marshal: &mut Mailbox<S, V>,
+    epoch: Epoch,
+    certificate: Option<CertificateActivity<S, V::Commitment>>,
+) -> Feedback
+where
+    S: Verifier,
+    V: Variant,
+{
+    let retired = match &certificate {
+        Some(CertificateActivity::Finalization(finalization)) => finalization.round(),
+        _ => Round::new(epoch, View::zero()),
+    };
+    gates.retain_after(retired);
+    certificate.map_or(Feedback::Ok, |certificate| {
+        marshal.report_certificate(certificate)
+    })
 }

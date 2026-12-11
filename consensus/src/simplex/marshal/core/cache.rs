@@ -8,7 +8,7 @@ use crate::{
 use commonware_codec::{CodecShared, Read};
 use commonware_cryptography::{
     Digestible,
-    certificate::{Scheme, ScopeCfg},
+    certificate::{ScopeCfg, Verifier},
 };
 use commonware_macros::boxed;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef};
@@ -57,7 +57,7 @@ struct Cache<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     /// Verified blocks stored by view
     verified_blocks: prunable::Archive<TwoCap, R, <V::Block as Digestible>::Digest, V::StoredBlock>,
@@ -89,7 +89,7 @@ impl<R, V, S> Cache<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     /// Prune view-indexed archives to the given view.
     async fn prune_by_view(mut self, min_view: View) -> Self {
@@ -125,7 +125,7 @@ pub(crate) struct Manager<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     /// Context
     context: R,
@@ -154,7 +154,7 @@ impl<R, V, S> Manager<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     /// Initialize the cache manager and its metadata store.
     #[boxed]

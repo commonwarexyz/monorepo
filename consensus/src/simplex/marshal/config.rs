@@ -6,7 +6,7 @@ use crate::{
 use commonware_codec::Codec;
 use commonware_cryptography::{
     Digest, Digestible,
-    certificate::{Provider, Scheme},
+    certificate::{Provider, Verifier},
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::buffer::paged::CacheRef;
@@ -19,7 +19,7 @@ use std::num::{NonZeroU64, NonZeroUsize};
 /// finalization round seen for a processed block or an installed floor anchor, and every round of
 /// an epoch that ends at or below such a block. A later start neither verifies nor fetches a floor
 /// whose round the processed round floor covers.
-pub enum Start<S: Scheme, C: Digest, B> {
+pub enum Start<S: Verifier, C: Digest, B> {
     /// Start from the height-zero genesis block.
     Genesis(B),
     /// Start from a locally trusted, already-processed anchor block.
@@ -61,7 +61,7 @@ where
     ES: Epocher,
     T: Strategy,
 {
-    /// Provider for epoch-specific signing schemes.
+    /// Provider of the verifier and roster of each epoch.
     ///
     /// Must cover every epoch that contains heights the marshal will sync.
     pub provider: P,

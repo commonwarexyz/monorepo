@@ -20,7 +20,7 @@ use crate::{
             resolver::handler::{self, Annotation, Key, Request},
             store::{Blocks, Certificates},
         },
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::{Finalization, Notarization, Subject, verify_certificates},
     },
     types::{Epoch, Epocher, Height, Round, ViewDelta},
@@ -30,7 +30,7 @@ use commonware_actor::mailbox;
 use commonware_codec::{Decode, Encode, Read};
 use commonware_cryptography::{
     Digested, Digestible,
-    certificate::{Provider, Scoped, Verifier},
+    certificate::{Provider, Roster, Scoped, Verifier},
 };
 use commonware_macros::{boxed, select_loop};
 use commonware_p2p::Recipients;
@@ -96,7 +96,7 @@ pub struct Actor<E, V, P, FC, FB, ES, T, A = Exact>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    P: Provider<Scope = Epoch, Scheme: Scheme<V::Commitment>>,
+    P: Provider<Scope = Epoch, Scheme: CertificateVerifier<V::Commitment> + Roster>,
     FC: Certificates<
             BlockDigest = <V::Block as Digestible>::Digest,
             Commitment = V::Commitment,
@@ -112,7 +112,7 @@ where
     // Mailbox
     mailbox: mailbox::Receiver<Message<P::Scheme, V>>,
 
-    // Provider for epoch-specific signing schemes
+    // Provider of the verifier and roster of each epoch
     provider: P,
     // Epoch configuration
     epocher: ES,
@@ -161,7 +161,7 @@ impl<E, V, P, FC, FB, ES, T, A> Actor<E, V, P, FC, FB, ES, T, A>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    P: Provider<Scope = Epoch, Scheme: Scheme<V::Commitment>>,
+    P: Provider<Scope = Epoch, Scheme: CertificateVerifier<V::Commitment> + Roster>,
     FC: Certificates<
             BlockDigest = <V::Block as Digestible>::Digest,
             Commitment = V::Commitment,

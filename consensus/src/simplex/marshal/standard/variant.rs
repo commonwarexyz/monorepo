@@ -5,18 +5,18 @@
 
 use crate::{
     Block, Heightable,
-    simplex::{
-        marshal::{
-            ancestry::BlockProvider,
-            core::{Buffer, CommitmentFallback, ExpectedCommitment, Mailbox, Variant},
-        },
-        scheme::Scheme as SimplexScheme,
+    simplex::marshal::{
+        ancestry::BlockProvider,
+        core::{Buffer, CommitmentFallback, ExpectedCommitment, Mailbox, Variant},
     },
     types::Round,
 };
 use commonware_broadcast::{Broadcaster as _, buffered};
 use commonware_codec::{Codec, Error as CodecError, Input, Read};
-use commonware_cryptography::{Digested, Digestible, certificate::Scheme};
+use commonware_cryptography::{
+    Digested, Digestible,
+    certificate::{Roster, Verifier},
+};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, channel::oneshot};
@@ -58,7 +58,7 @@ where
 
     fn check_payload<S>(_scheme: &S, _payload: Self::Commitment) -> bool
     where
-        S: SimplexScheme<Self::Commitment>,
+        S: Roster,
     {
         true
     }
@@ -150,7 +150,7 @@ where
 
 impl<S, B> BlockProvider for Mailbox<S, Standard<B>>
 where
-    S: Scheme,
+    S: Verifier,
     B: Block + Codec,
 {
     type Block = B;

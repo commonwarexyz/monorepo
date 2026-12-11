@@ -12,7 +12,7 @@ use crate::{
     types::{Epocher, Round},
 };
 use commonware_codec::Codec;
-use commonware_cryptography::{Digested, Digestible, certificate::Scheme};
+use commonware_cryptography::{Digested, Digestible, certificate::Verifier};
 use commonware_macros::select;
 use commonware_runtime::{
     Clock, Supervisor,
@@ -78,7 +78,7 @@ pub(super) async fn precheck_epoch_and_reproposal<ES, S, B>(
 ) -> Option<Decision<Digested<B>>>
 where
     ES: Epocher,
-    S: Scheme,
+    S: Verifier,
     B: Block + Codec,
 {
     // Block heights must map to the expected epoch.
@@ -181,7 +181,7 @@ where
 
 impl<S, B> Mailbox<S, Standard<B>>
 where
-    S: Scheme,
+    S: Verifier,
     B: Block + Codec,
 {
     /// Returns a stream over the ancestry of `initial` (see [`AncestorStream::new`]).
@@ -219,7 +219,7 @@ pub(super) async fn run_app_verify<E, S, A, B, T>(
 ) -> Option<bool>
 where
     E: Supervisor + Clock,
-    S: Scheme,
+    S: Verifier,
     A: Application<E, Block = B, SigningScheme = S, Context = Context<B::Digest, S::Name>>,
     B: Block + Codec,
 {
