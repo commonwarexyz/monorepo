@@ -142,7 +142,10 @@
 //!
 //! A change of a bootstrapper's suite costs no link. A link under the replaced suite carries
 //! traffic until a link under the new suite is up, and then closes, as for any other peer. The
-//! replaced suite admits no new connection, and it is forgotten once that link is gone:
+//! replaced suite admits no new connection once no tracked set registers it for the
+//! bootstrapper, and it is forgotten once that link is gone. While a tracked set registers it,
+//! it is admitted as for any other peer. A bootstrapper is special only while no tracked set
+//! names it:
 //!
 //! ```text
 //!   bootstrapper suite     links              dialed
@@ -177,21 +180,21 @@
 //! legacy records must keep the type of its names while nodes on older software remain, as that
 //! type is what reads and verifies their records.
 //!
-//! A record made under any suite with a scheme byte (including keyed SAKE V2 and named suites) is
-//! a named record (`NamedInfo`) carrying the suite's scheme byte ([`Records::scheme`]) and a
-//! length-prefixed signature over the peer name, address, timestamp, and scheme byte in a
-//! domain-separated namespace. The scheme byte names the registry entry (key type, KEM, and
-//! record protocol) the record was signed under, and the signature binds it. It does not identify a key: a later peer set may
-//! register a peer under the same byte with a new key. A greeting must match the connection's
-//! suite (legacy `Greeting` when the suite has no scheme byte, or `NamedGreeting` with the
-//! connection suite's scheme byte). For gossip, the self-delimited wire encoding lets a receiver
-//! decode named entries without consulting peer sets. A `NamedPeers` message carries the index
-//! of the peer set it answers and named records only, and the receiver verifies each one under the
-//! suite that set registers for the record's peer. A message for a set the receiver does not track
-//! is skipped as a whole, so peer-set skew closes nothing. A record whose peer that set does not
-//! register under a suite with a scheme byte is not covered by the set and closes the connection,
-//! as a bad signature does. A record is held under the suite it verified under, so two suites of
-//! one peer that share a byte and differ in key hold separate records.
+//! A record made under a suite with a scheme byte (a named SAKE V2 suite) is a named record
+//! (`NamedInfo`) carrying the suite's scheme byte ([`Records::scheme`]) and a length-prefixed
+//! signature over the peer name, address, timestamp, and scheme byte in a domain-separated
+//! namespace. The scheme byte names the registry entry (key type, KEM, and record protocol) the
+//! record was signed under, and the signature binds it. It does not identify a key: a later peer
+//! set may register a peer under the same byte with a new key. A greeting must match the
+//! connection's suite (legacy `Greeting` when the suite has no scheme byte, or `NamedGreeting`
+//! with the connection suite's scheme byte). For gossip, the self-delimited wire encoding lets a
+//! receiver decode named entries without consulting peer sets. A `NamedPeers` message carries the
+//! index of the peer set it answers and named records only, and the receiver verifies each one
+//! under the suite that set registers for the record's peer. A message for a set the receiver does
+//! not track is skipped as a whole, so peer-set skew closes nothing. A record whose peer that set
+//! does not register under a suite with a scheme byte is not covered by the set and closes the
+//! connection, as a bad signature does. A record is held under the suite it verified under, so two
+//! suites of one peer that share a byte and differ in key hold separate records.
 //!
 //! Peer sets may map several names to one key, and p2p does not check this. An application that
 //! needs one name per key, or that takes keys from parties it does not trust, must check that keys
@@ -319,8 +322,11 @@
 //!
 //! ## Known Limits
 //!
-//! - The limits of [lookup](crate::authenticated::lookup#known-limits) on legacy entries that
-//!   differ only in their record protocol, and on the size of the first frame, apply here too.
+//! - The limits of [lookup](crate::authenticated::lookup#known-limits) on legacy entries a
+//!   listener cannot tell apart, and on the size of the first frame, apply here too.
+//! - A legacy entry whose key type is not the type of the names is a wrong registration that
+//!   is not detected. Handshakes complete and every connection is then dropped, because the
+//!   node cannot sign its legacy record.
 //! - With only legacy suites registered, a peer that sends a `NamedPeers` message is not
 //!   disconnected for its message type. The message is checked like any other. It is skipped
 //!   for a set the receiver does not track, and it closes the connection for a tracked set,

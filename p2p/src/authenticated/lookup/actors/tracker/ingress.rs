@@ -117,10 +117,15 @@ pub enum Message<N: Array, S> {
 
     /// Request a reservation for a particular peer.
     ///
-    /// The tracker will respond with an [`Option<Reservation<N, S>>`], which will be `None` if  the
-    /// reservation cannot be granted (e.g., if the peer is already connected and the pair is not
-    /// preferred over the one it is connected under, blocked or already has an active
-    /// reservation).
+    /// The tracker reserves the connection under the decision the listener took for the claim
+    /// before the handshake ([Message::Acceptable]). It does not rank the pair again. The
+    /// connection becomes the peer's connection if the peer has none and none reserved, and a
+    /// replacement if the peer still has the connection the decision was taken against and no
+    /// replacement reserved.
+    ///
+    /// The tracker responds with `None` if the reservation cannot be granted: the decision does
+    /// not admit the pair, the peer is no longer eligible (e.g., blocked), its suite is no
+    /// longer accepted, its connections changed since the decision, or its cooldown runs.
     Listen {
         /// The name of the peer to reserve.
         name: N,

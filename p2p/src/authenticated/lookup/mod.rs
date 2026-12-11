@@ -263,13 +263,15 @@
 //! - A party on the network path can keep two peers on the old suite by dropping the handshakes
 //!   of the new one, which can differ in size. Once the old suite is evicted, the peers stay
 //!   apart while it drops them.
-//! - A node that is ahead reaches a node that is behind only under the pair of a set both track.
-//!   Once it evicts every such set, the two stay apart until the node behind tracks the newer
-//!   sets. So register the next suite in a newer set while the set that carries the current
-//!   suite is still tracked, and track enough sets to keep both until the nodes behind have
-//!   caught up. The network keeps no peer
-//!   set across a restart, so after a restart register the tracked sets again, including the one
-//!   that gives the peer the next suite.
+//! - A node that is ahead reaches a node that is behind only under a pair that one of them
+//!   dials and the other admits. A set both track always gives such a pair. Sets with different
+//!   indexes that register the same entry and keys give one too, as a handshake carries no set
+//!   index. Once the node ahead evicts every set that gives one, the two stay apart until the
+//!   node behind tracks the newer sets. So register the next suite in a newer set while the
+//!   set that carries the current suite is still tracked, and track enough sets to keep both
+//!   until the nodes behind have caught up. The network keeps no peer set across a restart, so
+//!   after a restart register the tracked sets again, including the one that gives the peer
+//!   the next suite.
 //!
 //! A suite carries what the two ends of a connection must run alike. With `SakeCups`, the
 //! cipher is fixed by the upgrader type and the suite carries the key type, KEM, SAKE version
@@ -293,9 +295,11 @@
 //!
 //! ## Known Limits
 //!
-//! - Two legacy entries (SAKE V0 or V1) that differ only in their record protocol cannot
-//!   coexist. Their handshakes are identical and their bytes are fixed, so a listener cannot tell
-//!   them apart. Such a change needs a SAKE V2 entry with its own scheme byte.
+//! - Two legacy entries of the same SAKE version (V0 or V1) and key type cannot coexist when
+//!   their KEMs have encapsulation keys of the same encoded length, so that their first
+//!   handshake frames have the same length, or when they differ only in their record protocol.
+//!   Their bytes are fixed and a listener cannot tell their handshakes apart. Such a change
+//!   needs a SAKE V2 entry with its own scheme byte.
 //! - A listener reads a first frame of up to the size of a SAKE V2 claim before it refuses one of
 //!   any other length, even when it accepts only legacy suites. Valid V0 and V1 peers see no
 //!   difference.

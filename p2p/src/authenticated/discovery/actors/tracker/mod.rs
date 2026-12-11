@@ -26,8 +26,9 @@ pub use reservation::Reservation;
 #[derive(Clone, Debug)]
 pub struct Config<N: Array, S> {
     pub myself: Myself<N, S>,
-    /// Shared map of tracked named suites per peer, read by peer actors when verifying
-    /// incoming named address records.
+    /// The suite each tracked peer set registers for each of its names, by set index, legacy
+    /// sets included. Shared with the peer actors, which read it to verify the records of a
+    /// named gossip message under the suites of its set.
     pub known: KnownSuites<N, S>,
     /// Each bootstrapper with its configured address and the suite it is reached under until a
     /// tracked peer set first names it.
