@@ -53,11 +53,14 @@ commonware-invariants.workspace = true
 commonware-parallel.workspace = true
 commonware-utils = { workspace = true, features = ["std"] }
 criterion.workspace = true
-# The tests run the ml-dsa crate on x86_64 and aarch64 too, through variants of their own, and
-# compare every variant with recorded answers.
-ml-dsa = { workspace = true, features = ["alloc", "zeroize"] }
 rstest.workspace = true
 sha3.workspace = true
+
+[dev-dependencies.ml-dsa]
+# The tests run the ml-dsa crate on x86_64 and aarch64 too, through variants of their own, and
+# compare every variant with recorded answers.
+workspace = true
+features = ["alloc", "zeroize"]
 
 [lib]
 bench = false
