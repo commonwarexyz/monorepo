@@ -213,14 +213,20 @@
 //! also expires the due timers of a peer stalled in a long poll (see
 //! [`super::sched::timers`]).
 //!
-//! A pool worker looks at the global queue first every
-//! [`Config::with_global_queue_interval`] picks. On other picks it tries the
-//! global queue if its run queue is empty and the global mirror is nonzero.
-//! Taking a share returns one runnable to poll next and queues the rest in the
-//! run queue, no more than it has room for and no more than would fill it to
-//! half. A pool worker that finds both queues empty after a service pass
-//! tries to steal before parking, or relies on workers already holding search
-//! counts when the search cap refuses it.
+//! A pool worker looks at the global queue first at most every
+//! [`Config::with_global_queue_interval`] picks, and about every
+//! [`GLOBAL_CHECK`] of polling when its polls are long. Such a forced look,
+//! when a measured rate of long polls has brought it forward, takes only one
+//! runnable if the worker has peers, its run queue holds at most one runnable,
+//! and its last take moved a share. On other picks it tries the global queue if
+//! its run queue is empty and the global mirror is nonzero. Taking a share
+//! returns one runnable to poll next and queues the rest in the run queue, no
+//! more than it has room for and no more than would fill it to half. A pool
+//! worker that finds both queues empty after a service pass tries to steal
+//! before parking, or relies on workers already holding search counts when the
+//! search cap refuses it.
+//!
+//! [`GLOBAL_CHECK`]: super::sched::pool::GLOBAL_CHECK
 //!
 //! Before parking, the worker checks readiness again because polls and
 //! callbacks can produce more work. Pool workers coordinate through
@@ -427,8 +433,8 @@ pub struct Config {
     /// How long a blocking thread beyond the minimum waits idle for another
     /// task before it exits, defaulting to 10 seconds.
     blocking_keep_alive: NonZeroDuration,
-    /// Every Nth poll of a busy pool worker looks at the global queue first,
-    /// defaulting to 31.
+    /// A busy pool worker looks at the global queue first at most every Nth
+    /// poll, defaulting to 31.
     global_queue_interval: NonZeroU32,
     /// SQ entries of each worker's ring, defaulting to 1024, or 128 in tests.
     ring_size: NonZeroU32,
@@ -552,8 +558,13 @@ impl Config {
         self
     }
 
-    /// Set how often a busy pool worker looks at the global queue first: every
-    /// `interval`th poll. Defaults to 31.
+    /// Set how often a busy pool worker looks at the global queue first: at
+    /// most every `interval`th poll. Defaults to 31.
+    ///
+    /// A worker whose polls are long looks sooner, about every 200 us of
+    /// polling but at most every other poll, so global work waits about as long
+    /// behind long polls as behind short ones. An interval of 2 or less is not
+    /// paced.
     ///
     /// A smaller interval starts tasks in the global queue sooner at the cost
     /// of more synchronization. At 1, a busy worker checks the global queue
@@ -722,7 +733,7 @@ impl Config {
     }
 
     /// Return how often a busy pool worker looks at the global queue first:
-    /// every Nth poll.
+    /// at most every Nth poll.
     pub const fn global_queue_interval(&self) -> NonZeroU32 {
         self.global_queue_interval
     }
@@ -2027,8 +2038,12 @@ impl Worker {
             // next service pass, so a first poll in between must not take a
             // sleep created before the wait to be ahead. Marking the service
             // time stale leaves the clock read to such a poll, so a turn that
-            // only repolls registered sleeps reads no clock for them.
+            // only repolls registered sleeps reads no clock for them. The pick
+            // cadence forgets the wait as well.
             self.local.borrow_mut().mark_clock_stale();
+            if let Some(shift) = &mut shift {
+                shift.rest();
+            }
         }
     }
 }
