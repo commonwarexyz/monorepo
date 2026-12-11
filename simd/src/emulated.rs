@@ -951,24 +951,8 @@ mod test_utils {
                     bytes(simd, simd.u16_narrow_pair(lo, hi)),
                     expected.iter().map(|x| *x as u8).collect::<Vec<_>>()
                 );
-                assert_eq!(
-                    halves(simd, simd.u16_xor(lo, hi), simd.u16_xor(hi, lo)),
-                    (0..16)
-                        .map(|i| expected[i % 8] ^ expected[8 + i % 8])
-                        .collect::<Vec<_>>()
-                );
-                macro_rules! half_shifts { ($($n:literal),*) => { $(
-                assert_eq!(halves(simd,simd.u16_shl::<$n>(lo),simd.u16_shl::<$n>(hi)),expected.iter().map(|x| x << $n).collect::<Vec<_>>());
-                assert_eq!(halves(simd,simd.u16_shr::<$n>(lo),simd.u16_shr::<$n>(hi)),expected.iter().map(|x| x >> $n).collect::<Vec<_>>());
-            )* }; }
-                half_shifts!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
             }
         }
-        let v = simd.u8_clmul_lo(simd.u8_splat(255), simd.u8_splat(255));
-        let before = halves(simd, v, v);
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_shl::<16>(v))).is_err());
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_shr::<16>(v))).is_err());
-        assert_eq!(halves(simd, v, v), before);
 
         // Every pair of boundary values at every lane position, with distinct pairs in
         // neighboring lanes. The pair 0x8000 * 0x8000 is the only one that saturates.

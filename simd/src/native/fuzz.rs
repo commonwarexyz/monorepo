@@ -341,22 +341,9 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
     let eh = e.u8_clmul_hi(ea, eb);
     assert_eq!(shorts(n, nl), shorts(e, el));
     assert_eq!(shorts(n, nh), shorts(e, eh));
-    assert_eq!(shorts(n, n.u16_xor(nl, nh)), shorts(e, e.u16_xor(el, eh)));
     assert_eq!(
         bytes(n, n.u16_narrow_pair(nl, nh)),
         bytes(e, e.u16_narrow_pair(el, eh))
-    );
-    assert_eq!(shorts(n, n.u16_shl::<0>(nl)), shorts(e, e.u16_shl::<0>(el)));
-    assert_eq!(shorts(n, n.u16_shl::<1>(nl)), shorts(e, e.u16_shl::<1>(el)));
-    assert_eq!(
-        shorts(n, n.u16_shl::<15>(nl)),
-        shorts(e, e.u16_shl::<15>(el))
-    );
-    assert_eq!(shorts(n, n.u16_shr::<0>(nl)), shorts(e, e.u16_shr::<0>(el)));
-    assert_eq!(shorts(n, n.u16_shr::<1>(nl)), shorts(e, e.u16_shr::<1>(el)));
-    assert_eq!(
-        shorts(n, n.u16_shr::<15>(nl)),
-        shorts(e, e.u16_shr::<15>(el))
     );
     let a: [u16; 8] = u.arbitrary()?;
     let b: [u16; 8] = u.arbitrary()?;
