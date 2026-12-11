@@ -629,7 +629,7 @@ where
     }
 
     fn sign(&self, own: &cups::Suite<H::Suite>, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        self.handshake.sign(&own.handshake, namespace, message)
+        self.handshake.sign(own.handshake(), namespace, message)
     }
 
     fn verify(
@@ -641,11 +641,11 @@ where
         signature: &[u8],
     ) -> bool {
         self.handshake
-            .verify(name, &suite.handshake, namespace, message, signature)
+            .verify(name, suite.handshake(), namespace, message, signature)
     }
 
     fn scheme(&self, suite: &cups::Suite<H::Suite>) -> Option<u8> {
-        self.handshake.scheme(&suite.handshake)
+        self.handshake.scheme(suite.handshake())
     }
 
     fn keyed_signature_size(&self) -> Option<usize> {

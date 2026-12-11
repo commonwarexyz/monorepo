@@ -281,29 +281,15 @@ impl World {
     /// handshake, key exchange, key, scheme byte, and record protocol the README lists.
     fn suite(&self, index: u64, era: Era) -> Suite {
         let identity = self.identities[index as usize].clone();
-        let (handshake, records) = match era {
-            Era::Classical => (
-                sake::Suite::keyed::<PublicKey, _>(sake::X25519, sake::Legacy::V0),
-                cups::Version::V0,
-            ),
-            Era::MlDsa => (
-                sake::Suite::named(identity.ml_dsa, MlKem768, 0),
-                cups::Version::V1,
-            ),
-            Era::FnDsa => (
-                sake::Suite::named(identity.fn_dsa, MlKem768, 1),
-                cups::Version::V1,
-            ),
-            Era::Rekeyed => (
-                sake::Suite::named(identity.rekeyed, MlKem768, 1),
-                cups::Version::V1,
-            ),
-            Era::MlKem1024 => (
-                sake::Suite::named(identity.rekeyed, MlKem1024, 2),
-                cups::Version::V1,
-            ),
-        };
-        cups::Suite::new(handshake, records)
+        match era {
+            Era::Classical => {
+                Suite::keyed::<PublicKey, _>(sake::X25519, sake::Legacy::V0, cups::Version::V0)
+            }
+            Era::MlDsa => Suite::named(identity.ml_dsa, MlKem768, 0, cups::Version::V1),
+            Era::FnDsa => Suite::named(identity.fn_dsa, MlKem768, 1, cups::Version::V1),
+            Era::Rekeyed => Suite::named(identity.rekeyed, MlKem768, 1, cups::Version::V1),
+            Era::MlKem1024 => Suite::named(identity.rekeyed, MlKem1024, 2, cups::Version::V1),
+        }
     }
 
     /// Returns the number of handshakes `local` completed with `peer` in `role` under the pair

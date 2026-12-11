@@ -460,7 +460,7 @@ mod tests {
                     Some(Era::ALL[index])
                 );
             }
-            let bytes = suites.map(|suite| suite.handshake.scheme());
+            let bytes = suites.map(|suite| suite.handshake().scheme());
             assert_eq!(bytes, [None, Some(0), Some(1), Some(1), Some(2)]);
         }
         for era in Era::ALL {

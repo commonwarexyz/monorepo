@@ -1311,7 +1311,7 @@ mod tests {
     ) -> Running {
         let ingress = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
         let timestamp = context.current().epoch_millis();
-        let greeting = suite.handshake.scheme().map_or_else(
+        let greeting = suite.handshake().scheme().map_or_else(
             || {
                 types::Signed::Keyed(types::Info::sign(
                     local.public_key(),

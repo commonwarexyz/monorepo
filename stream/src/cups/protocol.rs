@@ -149,19 +149,89 @@ impl From<Version> for Mode {
 }
 
 /// How to run [Cups] with one peer: the suite of its handshake and the record version.
+///
+/// Only an entry makes one ([Cups::entry]), from the suite its handshake entry makes for the
+/// peer and the record version the entry was created with. Both parts can be read and neither
+/// can be changed, so the handshake suite of one entry never runs the records of another.
+///
+/// ```
+/// use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+/// use commonware_stream::{Entry as _, SakeCups, cups, sake};
+/// use std::time::Duration;
+///
+/// let signer = ed25519::PrivateKey::from_seed(0);
+/// let key = signer.public_key();
+/// let upgrader: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
+///     sake::Sake::new(key.clone(), Duration::from_secs(5), Duration::from_secs(10))
+///         .with(signer, sake::X25519),
+/// );
+/// let entry = upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+/// let suite = entry.suite(&key);
+/// assert_eq!(suite.version(), cups::Version::V1);
+/// assert_eq!(suite.handshake().scheme(), Some(1));
+/// ```
+///
+/// The record version of a suite cannot be set:
+///
+/// ```compile_fail,E0616
+/// # use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+/// # use commonware_stream::{Entry as _, SakeCups, cups, sake};
+/// # use std::time::Duration;
+/// #
+/// # let signer = ed25519::PrivateKey::from_seed(0);
+/// # let key = signer.public_key();
+/// # let upgrader: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
+/// #     sake::Sake::new(key.clone(), Duration::from_secs(5), Duration::from_secs(10))
+/// #         .with(signer, sake::X25519),
+/// # );
+/// # let entry = upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+/// let mut suite = entry.suite(&key);
+/// suite.version = cups::Version::V0;
+/// ```
+///
+/// A suite cannot be built from the parts of another:
+///
+/// ```compile_fail,E0451
+/// # use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+/// # use commonware_stream::{Entry as _, SakeCups, cups, sake};
+/// # use std::time::Duration;
+/// #
+/// # let signer = ed25519::PrivateKey::from_seed(0);
+/// # let key = signer.public_key();
+/// # let upgrader: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
+/// #     sake::Sake::new(key.clone(), Duration::from_secs(5), Duration::from_secs(10))
+/// #         .with(signer, sake::X25519),
+/// # );
+/// # let entry = upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+/// let suite = entry.suite(&key);
+/// let _ = cups::Suite {
+///     handshake: suite.handshake().clone(),
+///     version: cups::Version::V0,
+/// };
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Suite<H> {
     /// Suite of the handshake to run with the peer.
-    pub handshake: H,
+    handshake: H,
 
     /// Record version to run with the peer.
-    pub version: Version,
+    version: Version,
 }
 
 impl<H> Suite<H> {
     /// Returns a suite that runs `handshake` with record `version`.
-    pub const fn new(handshake: H, version: Version) -> Self {
+    pub(crate) const fn new(handshake: H, version: Version) -> Self {
         Self { handshake, version }
+    }
+
+    /// Returns the suite of the handshake to run with the peer.
+    pub const fn handshake(&self) -> &H {
+        &self.handshake
+    }
+
+    /// Returns the record version to run with the peer.
+    pub const fn version(&self) -> Version {
+        self.version
     }
 }
 
@@ -850,6 +920,29 @@ mod test {
                     assert_eq!(dial_receiver.recv().await.unwrap().coalesce(), b"listen");
                 });
             }
+        }
+    }
+
+    /// Checks that a suite reports the handshake suite and the record version of the entry that
+    /// made it, here the entry of an application's own handshake.
+    #[test]
+    fn test_suite_reports_its_entry() {
+        #[derive(Clone)]
+        struct Own;
+
+        impl crate::Entry for Own {
+            type Suite = ();
+            type Key = u8;
+
+            fn suite(&self, _key: &u8) {}
+        }
+
+        let cups = Cups::<_, RecordCipher>::new(TestHandshake(None));
+        for version in [Version::V0, Version::V1] {
+            let suite = crate::Entry::suite(&cups.entry(Own, version), &7);
+            assert_eq!(suite.handshake(), &());
+            assert_eq!(suite.version(), version);
+            assert_eq!(suite, Suite::new((), version));
         }
     }
 
