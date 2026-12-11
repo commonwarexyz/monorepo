@@ -391,7 +391,7 @@ pub trait Mutable: Contiguous + Sized {
     /// Awaiting the returned [Handle] provides the same durability guarantee as [Self::commit]
     /// for the state present when the call begins (later appends need their own sync). Also
     /// tries to advance the recovery watermark to the previous proven durable size, bounding
-    /// startup recovery. Use [Self::sync] to guarantee no recovery is needed. Dropping the
+    /// startup recovery. See [Self::sync] for its stronger recovery guarantee. Dropping the
     /// handle does not cancel the sync or lose its failure, which resurfaces at latest on the
     /// next [Self::sync].
     fn start_sync(
@@ -400,7 +400,7 @@ pub trait Mutable: Contiguous + Sized {
 
     /// Durably persist the journal, guaranteeing the current state will survive a crash.
     ///
-    /// For a stronger guarantee that eliminates potential recovery, use [Self::sync] instead.
+    /// For a stronger recovery guarantee, see [Self::sync].
     fn commit(self) -> impl std::future::Future<Output = Result<Self, Error>> + Send;
 
     /// Durably persist the journal, guaranteeing the current state will survive a crash, and that

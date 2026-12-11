@@ -1572,7 +1572,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
     /// Record the completion of a deletion submitted together with another journal's. Only the
     /// composite's combined submission sets it, and that submission follows this journal's
     /// previous completion.
-    pub(super) fn set_removal(&mut self, removal: Option<Removal>) {
+    pub(super) fn set_removal(&mut self, removal: Removal) {
         self.blobs.set_removal(removal);
     }
 

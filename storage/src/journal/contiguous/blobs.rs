@@ -209,9 +209,10 @@ pub(super) struct Writable<E: Context> {
     /// Sync of the tail's predecessor.
     tail_predecessor_sync: Option<SyncCompletion>,
 
-    /// Completion of the latest deletion submitted for released blobs. Each deletion runs only
-    /// once the one submitted before it has succeeded, so this also covers earlier deletions.
-    removal: Option<Removal>,
+    /// Completion of the latest deletion submitted for released blobs, complete before any is
+    /// submitted. Each deletion runs only once the one submitted before it has succeeded, so this
+    /// also covers earlier deletions.
+    removal: Removal,
 }
 
 impl<E: Context> Writable<E> {
@@ -281,7 +282,7 @@ impl<E: Context> Writable<E> {
             sealed,
             sealed_snapshot: None,
             tail_predecessor_sync: None,
-            removal: None,
+            removal: Removal::ready(Ok(())),
         })
     }
 
@@ -426,13 +427,12 @@ impl<E: Context> Writable<E> {
         removals: Vec<(String, Vec<u8>)>,
     ) -> Result<(), Error> {
         self.check_removals()?;
-        let after = crate::journal::pending_after(self.removal.clone());
-        let removal = self
+        let after = crate::journal::pending_after(&self.removal);
+        self.removal = self
             .partition
             .context
             .start_remove_many(removals, after)
             .await;
-        self.removal = Some(removal);
         Ok(())
     }
 
@@ -441,32 +441,23 @@ impl<E: Context> Writable<E> {
     /// Only a composite's combined submission sets a component's completion, and that submission
     /// follows the component's previous completion. Recovery prunes delete synchronously, outside
     /// any lineage, before the journal is published.
-    pub(super) fn set_removal(&mut self, removal: Option<Removal>) {
+    pub(super) fn set_removal(&mut self, removal: Removal) {
         self.removal = removal;
-    }
-
-    /// The completion of the latest submitted deletion.
-    pub(super) fn removal(&self) -> Option<Removal> {
-        self.removal.clone()
     }
 
     /// A [Removal] that completes once every submitted deletion has.
     pub(super) fn removals(&self) -> Removal {
-        self.removal
-            .clone()
-            .unwrap_or_else(|| Removal::ready(Ok(())))
+        self.removal.clone()
     }
 
     /// Whether every submitted deletion has completed successfully. Never waits.
     pub(super) fn removals_settled(&self) -> bool {
-        self.removal
-            .as_ref()
-            .is_none_or(|removal| matches!(removal.peek(), Some(Ok(()))))
+        matches!(self.removal.peek(), Some(Ok(())))
     }
 
     /// Return the failure of a submitted deletion that already finished, without waiting.
     pub(super) fn check_removals(&self) -> Result<(), Error> {
-        match self.removal.as_ref().and_then(Removal::peek) {
+        match self.removal.peek() {
             Some(Err(err)) => Err(self.removal_failed(err)),
             _ => Ok(()),
         }
@@ -474,10 +465,10 @@ impl<E: Context> Writable<E> {
 
     /// Wait for every submitted deletion, surfacing its failure.
     pub(super) async fn wait_for_removals(&self) -> Result<(), Error> {
-        if let Some(removal) = self.removal.clone() {
-            removal.await.map_err(|err| self.removal_failed(err))?;
-        }
-        Ok(())
+        self.removal
+            .clone()
+            .await
+            .map_err(|err| self.removal_failed(err))
     }
 
     /// Log a failed deletion as it surfaces, since nothing observes the batch itself.

@@ -2199,7 +2199,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         // follows both journals' previous deletions. It becomes the completion of each.
         if !removals.is_empty() {
             self.blobs.submit_removals(removals).await?;
-            self.offsets.set_removal(self.blobs.removal());
+            self.offsets.set_removal(self.blobs.removals());
         }
         self.prune_below_boundary().await?;
         self.metrics.update(
