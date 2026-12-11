@@ -66,9 +66,10 @@
 //!
 //! # Delivery
 //!
-//! The engine attempts each request and each response once. A recipient over its rate limit is
-//! skipped and is not added to the collection, and a request sent to no recipient starts no
-//! collection. The application is not told which recipients were skipped.
+//! The engine attempts each request and each response once. The sender skips recipients that are
+//! over quota. Only the recipients that the sender reports enter the collection. A request
+//! submitted to no recipient starts no collection, and the application is not told which
+//! recipients were skipped.
 //!
 //! The channel's quota applies separately to what the engine sends a peer and to what it receives
 //! from that peer, and requests and responses count against it together. A response to a peer over

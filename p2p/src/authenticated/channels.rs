@@ -1,7 +1,6 @@
 use super::router::{Messenger, OwnedMessenger};
 use crate::{
-    Channel, Message as NetworkMessage, Recipients,
-    utils::limited::{CheckedSender, LimitedSender},
+    Channel, Message as NetworkMessage, Recipients, SendError, utils::limited::LimitedSender,
 };
 use commonware_actor::{
     Feedback, Unreliable,
@@ -14,7 +13,6 @@ use std::{
     fmt::Debug,
     num::NonZeroUsize,
     sync::Arc,
-    time::SystemTime,
 };
 use thiserror::Error;
 
@@ -71,9 +69,10 @@ impl<P: PublicKey> crate::UnlimitedSender for UnlimitedSender<P> {
 ///
 /// The channel's quota is shared across clones and enforced independently for each recipient.
 /// All registered channels share one outbound router mailbox. Each channel contributes one quota
-/// burst for every configured peer, but does not reserve that capacity exclusively.
+/// burst for every configured peer, but does not reserve that capacity exclusively. Sends follow
+/// the rules of [`LimitedSender`].
 pub struct Sender<P: PublicKey, C: Clock> {
-    limited_sender: LimitedSender<C, UnlimitedSender<P>, Messenger<P>>,
+    limited_sender: LimitedSender<C, UnlimitedSender<P>>,
 }
 
 impl<P: PublicKey, C: Clock> Clone for Sender<P, C> {
@@ -100,24 +99,31 @@ impl<P: PublicKey, C: Clock> Sender<P, C> {
         let limited_sender = LimitedSender::new(master_sender, quota, clock, messenger);
         Self { limited_sender }
     }
+
+    /// Returns the unique `recipients` that are not rate-limited, without charging them.
+    #[cfg(test)]
+    pub(crate) fn available(
+        &mut self,
+        recipients: Recipients<P>,
+    ) -> Result<Vec<P>, std::time::SystemTime> {
+        self.limited_sender.available(recipients)
+    }
 }
 
-impl<P, C> crate::LimitedSender for Sender<P, C>
+impl<P, C> crate::Sender for Sender<P, C>
 where
     P: PublicKey,
     C: Clock,
 {
     type PublicKey = P;
-    type Checked<'a>
-        = CheckedSender<'a, UnlimitedSender<P>>
-    where
-        Self: 'a;
 
-    fn check(
+    fn try_send(
         &mut self,
         recipients: Recipients<Self::PublicKey>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
-        self.limited_sender.check(recipients)
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> Result<Vec<Self::PublicKey>, SendError> {
+        self.limited_sender.try_send(recipients, message, priority)
     }
 }
 

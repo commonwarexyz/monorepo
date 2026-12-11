@@ -21,7 +21,7 @@
 //! responses.
 
 use arbitrary::{Arbitrary, Unstructured};
-use commonware_actor::{Feedback, Unreliable};
+use commonware_actor::Feedback;
 use commonware_codec::{
     Buf, Copying, Decode, Encode, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read,
     ReadExt, ReadRangeExt, Write,
@@ -36,7 +36,7 @@ use commonware_cryptography::{
     sha256::Digest,
 };
 use commonware_p2p::{
-    CheckedSender, LimitedSender, Receiver, Recipients, Sender,
+    Receiver, Recipients, SendError, Sender,
     simulated::{Config as NetworkConfig, Link, Network},
 };
 use commonware_runtime::{
@@ -55,7 +55,7 @@ use std::{
     collections::{HashMap, HashSet},
     num::NonZeroUsize,
     sync::Arc,
-    time::{Duration, SystemTime},
+    time::Duration,
 };
 
 /// Channel carrying requests and responses.
@@ -203,37 +203,20 @@ fn decode(bytes: &[u8]) -> Option<Message> {
 #[derive(Clone)]
 struct Muted<S>(S);
 
-impl<S: LimitedSender> LimitedSender for Muted<S> {
+impl<S: Sender> Sender for Muted<S> {
     type PublicKey = S::PublicKey;
-    type Checked<'a>
-        = CheckedMuted<S::Checked<'a>>
-    where
-        Self: 'a;
 
-    fn check(
+    fn try_send(
         &mut self,
         recipients: Recipients<Self::PublicKey>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
-        self.0.check(recipients).map(CheckedMuted)
-    }
-}
-
-/// The [CheckedSender] of a [Muted] sender.
-struct CheckedMuted<C>(C);
-
-impl<C: CheckedSender> CheckedSender for CheckedMuted<C> {
-    type PublicKey = C::PublicKey;
-
-    fn recipients(&self) -> Vec<Self::PublicKey> {
-        self.0.recipients()
-    }
-
-    fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> Result<Vec<Self::PublicKey>, SendError> {
         let message = message.into();
         if message.chunk_at(0).and_then(<[u8]>::first) == Some(&RESPONSE) {
-            return Unreliable::new(Feedback::Closed);
+            return Err(SendError::Rejected);
         }
-        self.0.send(message, priority)
+        self.0.try_send(recipients, message, priority)
     }
 }
 

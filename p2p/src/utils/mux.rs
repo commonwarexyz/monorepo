@@ -25,8 +25,7 @@
 //! largest payload through [prefixed] before sizing the network with
 //! [max_message_size](crate::max_message_size).
 
-use crate::{Channel, CheckedSender, LimitedSender, Message, Receiver, Recipients, Sender};
-use commonware_actor::{Feedback, Unreliable};
+use crate::{Channel, Message, Receiver, Recipients, SendError, Sender};
 use commonware_codec::{
     Encode, Error as CodecError, ReadExt,
     varint::{MAX_U64_VARINT_SIZE, UInt},
@@ -39,7 +38,7 @@ use commonware_utils::channel::{
     mpsc::{self, error::TrySendError},
     oneshot,
 };
-use std::{collections::HashMap, fmt::Debug, num::NonZeroUsize, time::SystemTime};
+use std::{collections::HashMap, fmt::Debug, num::NonZeroUsize};
 use thiserror::Error;
 use tracing::debug;
 
@@ -248,17 +247,17 @@ pub struct SubSender<S: Sender> {
     subchannel: Channel,
 }
 
-impl<S: Sender> LimitedSender for SubSender<S> {
+impl<S: Sender> Sender for SubSender<S> {
     type PublicKey = S::PublicKey;
-    type Checked<'a> = CheckedGlobalSender<'a, S>;
 
-    fn check(
+    fn try_send(
         &mut self,
         recipients: Recipients<Self::PublicKey>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> Result<Vec<Self::PublicKey>, SendError> {
         self.inner
-            .check(recipients)
-            .map(|checked| checked.with_subchannel(self.subchannel))
+            .try_send(self.subchannel, recipients, message, priority)
     }
 }
 
@@ -316,64 +315,17 @@ impl<S: Sender> GlobalSender<S> {
         Self { inner }
     }
 
-    /// Send a message over the given `subchannel`.
-    pub fn send(
+    /// Send a message over the given `subchannel`. See [`Sender::try_send`].
+    pub fn try_send(
         &mut self,
         subchannel: Channel,
         recipients: Recipients<S::PublicKey>,
         payload: impl Into<IoBufs> + Send,
         priority: bool,
-    ) -> Unreliable<Feedback> {
-        self.check(recipients).map_or_else(
-            |_| Unreliable::Rejected,
-            |checked| checked.with_subchannel(subchannel).send(payload, priority),
-        )
-    }
-}
-
-impl<S: Sender> LimitedSender for GlobalSender<S> {
-    type PublicKey = S::PublicKey;
-    type Checked<'a> = CheckedGlobalSender<'a, S>;
-
-    fn check(
-        &mut self,
-        recipients: Recipients<Self::PublicKey>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
-        self.inner
-            .check(recipients)
-            .map(|checked| CheckedGlobalSender {
-                subchannel: None,
-                inner: checked,
-            })
-    }
-}
-
-/// A checked sender for a [GlobalSender].
-pub struct CheckedGlobalSender<'a, S: Sender> {
-    subchannel: Option<Channel>,
-    inner: S::Checked<'a>,
-}
-
-impl<'a, S: Sender> CheckedGlobalSender<'a, S> {
-    /// Set the subchannel for this sender.
-    pub const fn with_subchannel(mut self, subchannel: Channel) -> Self {
-        self.subchannel = Some(subchannel);
-        self
-    }
-}
-
-impl<'a, S: Sender> CheckedSender for CheckedGlobalSender<'a, S> {
-    type PublicKey = S::PublicKey;
-
-    fn recipients(&self) -> Vec<Self::PublicKey> {
-        self.inner.recipients()
-    }
-
-    fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
-        let subchannel = UInt(self.subchannel.expect("subchannel not set"));
-        let mut message = message.into();
-        message.prepend(subchannel.encode().into());
-        self.inner.send(message, priority)
+    ) -> Result<Vec<S::PublicKey>, SendError> {
+        let mut message = payload.into();
+        message.prepend(UInt(subchannel).encode().into());
+        self.inner.try_send(recipients, message, priority)
     }
 }
 
@@ -714,38 +666,27 @@ mod tests {
     #[derive(Clone)]
     struct RateLimitedSender;
 
-    struct UnusedCheckedSender;
-
-    impl CheckedSender for UnusedCheckedSender {
+    impl Sender for RateLimitedSender {
         type PublicKey = PublicKey;
 
-        fn recipients(&self) -> Vec<Self::PublicKey> {
-            unreachable!("rate-limited sender should not produce a checked sender");
-        }
-
-        fn send(self, _: impl Into<IoBufs> + Send, _: bool) -> Unreliable<Feedback> {
-            unreachable!("rate-limited sender should not send");
-        }
-    }
-
-    impl LimitedSender for RateLimitedSender {
-        type PublicKey = PublicKey;
-        type Checked<'a> = UnusedCheckedSender;
-
-        fn check(
+        fn try_send(
             &mut self,
             _: Recipients<Self::PublicKey>,
-        ) -> Result<Self::Checked<'_>, SystemTime> {
-            Err(SystemTime::UNIX_EPOCH)
+            _: impl Into<IoBufs> + Send,
+            _: bool,
+        ) -> Result<Vec<Self::PublicKey>, SendError> {
+            Err(SendError::Limited(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+            ))
         }
     }
 
     #[test]
-    fn test_global_sender_rate_limited_send_rejected() {
+    fn test_global_sender_reports_rate_limit() {
         let mut sender = GlobalSender::new(RateLimitedSender);
-        let feedback = sender.send(0, Recipients::One(pk(0)), b"rate-limited", false);
-        assert_eq!(feedback, Unreliable::Rejected);
-        assert!(!feedback.accepted());
+        let result = sender.try_send(0, Recipients::One(pk(0)), b"rate-limited", false);
+        let retry = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        assert_eq!(result, Err(SendError::Limited(retry)));
     }
 
     #[test]
@@ -1003,9 +944,9 @@ mod tests {
             let (subchannel, (from, _)) = backup2.recv().await.unwrap();
             assert_eq!(subchannel, 1);
             assert_eq!(from, pk1);
-            let checked = global_sender2.check(Recipients::One(pk1.clone())).unwrap();
-            assert_eq!(checked.recipients(), vec![pk1]);
-            checked.with_subchannel(subchannel).send(b"TEST", true);
+            let sent =
+                global_sender2.try_send(subchannel, Recipients::One(pk1.clone()), b"TEST", true);
+            assert_eq!(sent, Ok(vec![pk1]));
 
             // Receive the response with pk1's receiver.
             let (from, bytes) = rx1.recv().await.unwrap();

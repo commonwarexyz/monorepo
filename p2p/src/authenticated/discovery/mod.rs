@@ -305,8 +305,7 @@ impl<H: Handshake, C: Cipher> Upgrader for Cups<H, C> {
 mod tests {
     use super::*;
     use crate::{
-        CheckedSender as _, Ingress, LimitedSender as _, Manager, Provider, Receiver, Recipients,
-        Sender,
+        Ingress, Manager, Provider, Receiver, Recipients, SendError, Sender,
         authenticated::{
             MAX_PAYLOAD_OVERHEAD, channels,
             relay::Relay,
@@ -379,11 +378,12 @@ mod tests {
             let (mut sender, _receiver) = network.register(0, Quota::per_second(NZU32!(100)));
             let recipient = ed25519::PrivateKey::from_seed(1).public_key();
 
-            let feedback = sender
-                .check(Recipients::One(recipient))
-                .unwrap()
-                .send(IoBuf::from(b"message"), false);
-            assert_eq!(feedback, Unreliable::new(Feedback::Ok));
+            let sent = sender.try_send(
+                Recipients::One(recipient.clone()),
+                IoBuf::from(b"message"),
+                false,
+            );
+            assert_eq!(sent, Ok(vec![recipient]));
         });
     }
 
@@ -410,11 +410,8 @@ mod tests {
             assert!(sent.is_empty());
 
             let recipient = ed25519::PrivateKey::from_seed(2).public_key();
-            let feedback = sender
-                .check(Recipients::One(recipient))
-                .unwrap()
-                .send(IoBuf::from(b"message"), false);
-            assert_eq!(feedback, Unreliable::new(Feedback::Closed));
+            let sent = sender.try_send(Recipients::One(recipient), IoBuf::from(b"message"), false);
+            assert_eq!(sent, Err(SendError::Closed));
 
             // Verify the receiver observes closure.
             assert!(matches!(
@@ -998,9 +995,7 @@ mod tests {
             let msg = vec![0u8; 1024]; // 1KB
             loop {
                 // Confirm message is sent to peer
-                let checked = sender0.check(Recipients::All).unwrap();
-                if !checked.recipients().is_empty() {
-                    checked.send(msg.clone(), true);
+                if !sender0.send(Recipients::All, msg.clone(), true).is_empty() {
                     break;
                 }
 
@@ -1492,9 +1487,8 @@ mod tests {
             context.sleep(Duration::from_secs(2)).await;
 
             // Verify peer 0 cannot send to peer 1 yet
-            let checked = sender0.check(Recipients::All).unwrap();
             assert!(
-                checked.recipients().is_empty(),
+                sender0.available(Recipients::All).unwrap().is_empty(),
                 "should not be connected yet"
             );
 
@@ -1716,9 +1710,8 @@ mod tests {
             context.sleep(Duration::from_secs(5)).await;
 
             // Sending from peer 1 should reach no one, since private IPs are blocked
-            let checked = sender1.check(Recipients::All).unwrap();
             assert!(
-                checked.recipients().is_empty(),
+                sender1.available(Recipients::All).unwrap().is_empty(),
                 "peer 1 should not have connected to peer 0 (private IP)"
             );
 
@@ -1805,10 +1798,11 @@ mod tests {
 
                 // Send until peers connect (may take multiple attempts due to random IP selection).
                 loop {
-                    let checked = sender1.check(Recipients::All).unwrap();
-                    if !checked.recipients().is_empty() {
-                        checked.send(signer1.public_key().as_ref().to_vec(), true);
-                    }
+                    sender1.send(
+                        Recipients::All,
+                        signer1.public_key().as_ref().to_vec(),
+                        true,
+                    );
 
                     select! {
                         result = receiver0.recv() => {
@@ -2374,8 +2368,7 @@ mod tests {
             context.sleep(Duration::from_secs(30)).await;
 
             // Peer 0 can't send to anyone yet.
-            let checked = sender0.check(Recipients::All).unwrap();
-            assert!(checked.recipients().is_empty());
+            assert!(sender0.available(Recipients::All).unwrap().is_empty());
 
             // Start peer 1 with a wrong bootstrapper address for peer 0 so peer 0 must dial peer 1.
             let config1 = Config::test(

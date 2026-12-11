@@ -202,8 +202,8 @@ pub use network::{
 mod tests {
     use super::*;
     use crate::{
-        Address, AddressableManager, AddressableTrackedPeers, Blocker as _, CheckedSender as _,
-        Ingress, LimitedSender as _, Manager, Provider, Receiver, Recipients, Sender, TrackedPeers,
+        Address, AddressableManager, AddressableTrackedPeers, Blocker as _, Ingress, Manager,
+        Provider, Receiver, Recipients, Sender, TrackedPeers,
     };
     use commonware_cryptography::{
         Signer as _,
@@ -2743,7 +2743,7 @@ mod tests {
             }
 
             // pk1 can broadcast to pk2, but not pk3 while pk3 is untracked.
-            let recipients = sender1.check(Recipients::All).unwrap().recipients();
+            let recipients = sender1.available(Recipients::All).unwrap();
             assert_eq!(recipients, vec![pk2.clone()]);
             assert!(!recipients.contains(&pk3));
 
@@ -2752,7 +2752,7 @@ mod tests {
             assert!(manager.peer_set(2).await.is_some());
 
             // Now pk3 is in a peer set and pk1 can broadcast to it.
-            let recipients = sender1.check(Recipients::All).unwrap().recipients();
+            let recipients = sender1.available(Recipients::All).unwrap();
             assert!(recipients.contains(&pk3));
 
             // Register third peer set with pk3 and pk4 (this will evict peer set 1)
@@ -2760,14 +2760,14 @@ mod tests {
             assert!(manager.peer_set(3).await.is_some());
 
             // pk1 should now be removed from all peer sets.
-            let recipients = sender2.check(Recipients::All).unwrap().recipients();
+            let recipients = sender2.available(Recipients::All).unwrap();
             assert!(!recipients.contains(&pk1));
 
             // pk3 should still be reachable (in sets 2 and 3).
             assert!(recipients.contains(&pk3));
 
             // pk4 should be reachable (in set 3).
-            let recipients = sender3.check(Recipients::All).unwrap().recipients();
+            let recipients = sender3.available(Recipients::All).unwrap();
             assert!(recipients.contains(&pk4));
 
             // Verify peer set contents
@@ -2807,22 +2807,13 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert!(
-                sender
-                    .check(Recipients::All)
-                    .unwrap()
-                    .recipients()
-                    .is_empty()
-            );
+            assert!(sender.available(Recipients::All).unwrap().is_empty());
 
             let mut manager = oracle.manager();
             manager.track(1, Set::try_from([pk1, pk2.clone()]).unwrap());
             assert!(manager.peer_set(1).await.is_some());
 
-            assert_eq!(
-                sender.check(Recipients::All).unwrap().recipients(),
-                vec![pk2]
-            );
+            assert_eq!(sender.available(Recipients::All).unwrap(), vec![pk2]);
         });
     }
 
@@ -2955,9 +2946,9 @@ mod tests {
 
     /// Returns the peers `sender` would reach with [`Recipients::All`].
     fn all_recipients(
-        sender: &mut impl crate::LimitedSender<PublicKey = PublicKey>,
+        sender: &mut super::Sender<PublicKey, deterministic::Context>,
     ) -> Vec<PublicKey> {
-        sender.check(Recipients::All).unwrap().recipients()
+        sender.available(Recipients::All).unwrap()
     }
 
     #[test]
