@@ -5,7 +5,7 @@ use commonware_cryptography::PublicKey;
 use commonware_p2p::{Recipients, SendError, Sender};
 use commonware_runtime::IoBufs;
 use commonware_utils::sync::Mutex;
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 /// A sender that always returns [SendError::Closed].
 #[derive(Clone, Debug)]
@@ -39,7 +39,7 @@ impl<P: PublicKey> Sender for Failing<P> {
 pub type Sent<P> = Arc<Mutex<Vec<(Recipients<P>, u8, bool)>>>;
 
 /// A sender that records the recipients, first payload byte, and priority of every send and
-/// reports each explicitly named recipient as sent to.
+/// reports each explicitly named recipient once as sent to.
 #[derive(Clone, Debug)]
 pub struct Recording<P: PublicKey> {
     sent: Sent<P>,
@@ -62,11 +62,13 @@ impl<P: PublicKey> Sender for Recording<P> {
         message: impl Into<IoBufs> + Send,
         priority: bool,
     ) -> Result<Vec<P>, SendError> {
-        let sent = match &recipients {
+        let mut sent = match &recipients {
             Recipients::All => Vec::new(),
             Recipients::Some(peers) => peers.clone(),
             Recipients::One(peer) => vec![peer.clone()],
         };
+        let mut seen = HashSet::new();
+        sent.retain(|peer| seen.insert(peer.clone()));
         let mut payload: IoBufs = message.into();
         let first = u8::read(&mut payload).expect("a payload must not be empty");
         self.sent.lock().push((recipients, first, priority));

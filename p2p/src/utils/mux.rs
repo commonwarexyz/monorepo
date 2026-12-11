@@ -675,7 +675,9 @@ mod tests {
             _: impl Into<IoBufs> + Send,
             _: bool,
         ) -> Result<Vec<Self::PublicKey>, SendError> {
-            Err(SendError::Limited(SystemTime::UNIX_EPOCH))
+            Err(SendError::Limited(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+            ))
         }
     }
 
@@ -683,7 +685,8 @@ mod tests {
     fn test_global_sender_reports_rate_limit() {
         let mut sender = GlobalSender::new(RateLimitedSender);
         let result = sender.try_send(0, Recipients::One(pk(0)), b"rate-limited", false);
-        assert_eq!(result, Err(SendError::Limited(SystemTime::UNIX_EPOCH)));
+        let retry = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        assert_eq!(result, Err(SendError::Limited(retry)));
     }
 
     #[test]

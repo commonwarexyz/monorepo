@@ -234,7 +234,7 @@ fn resolved<P: PublicKey>(recipients: &Recipients<P>) -> Vec<P> {
 }
 
 /// Returns `peers` without repeats, keeping the first occurrence of each peer.
-fn unique<P: PublicKey>(mut peers: Vec<P>) -> Vec<P> {
+pub(crate) fn unique<P: PublicKey>(mut peers: Vec<P>) -> Vec<P> {
     if peers.len() > 1 {
         let mut seen = HashSet::with_capacity(peers.len());
         peers.retain(|peer| seen.insert(peer.clone()));
@@ -695,10 +695,14 @@ mod tests {
             let peer1 = key(1);
             let peer2 = key(2);
 
-            // The peer source repeats a peer
-            let peers = MockPeers::with_peers(vec![peer1.clone(), peer2.clone(), peer1.clone()]);
+            // The peer source repeats a peer in its first snapshot and in an update
+            let (mut updates, receiver) = ring::channel(NZUsize!(1));
+            let peers = UpdatingPeers {
+                peers: vec![peer1.clone(), peer2.clone(), peer1.clone()],
+                receiver: Arc::new(Mutex::new(Some(receiver))),
+            };
             let mut limited =
-                LimitedSender::new(sender.clone(), quota_per_second(2), context, peers);
+                LimitedSender::new(sender.clone(), quota_per_second(3), context, peers);
 
             // A repeated recipient is sent to once
             let recipients = Recipients::Some(vec![peer1.clone(), peer2.clone(), peer1.clone()]);
@@ -708,14 +712,25 @@ mod tests {
             );
             assert_sent_to(&sender, 0, &[peer1.clone(), peer2.clone()]);
 
-            // A peer that the peer source repeats is sent to once
+            // A peer that the first snapshot repeats is sent to once
             assert_eq!(
                 limited.try_send(Recipients::All, IoBuf::from(b"second"), false),
                 Ok(vec![peer1.clone(), peer2.clone()])
             );
-            assert_sent_to(&sender, 1, &[peer1.clone(), peer2]);
+            assert_sent_to(&sender, 1, &[peer1.clone(), peer2.clone()]);
 
-            // Each send consumed one of the two messages in the burst
+            // A peer that an update repeats is sent to once, in first-occurrence order
+            updates
+                .send(vec![peer2.clone(), peer1.clone(), peer2.clone()])
+                .await
+                .unwrap();
+            assert_eq!(
+                limited.try_send(Recipients::All, IoBuf::from(b"third"), false),
+                Ok(vec![peer2.clone(), peer1.clone()])
+            );
+            assert_sent_to(&sender, 2, &[peer2, peer1.clone()]);
+
+            // Each send consumed one of the three messages in the burst
             assert!(limited.available(Recipients::One(peer1)).is_err());
         });
     }

@@ -2449,12 +2449,23 @@ mod tests {
                     SplitOrigin::Secondary => None,
                 });
 
-            // The forwarder broadcasts, which should charge only C: A already spent its quota.
-            let both = Recipients::Some(vec![peer_a, peer_b.clone()]);
-            let sent = crate::Sender::send(&mut primary, both.clone(), b"forwarded", false);
+            // The forwarder broadcasts, which should charge only C: A already spent its quota. The
+            // send is addressed to A alone, so only the forwarded recipients may be rate limited.
+            let sent = crate::Sender::send(
+                &mut primary,
+                Recipients::One(peer_a.clone()),
+                b"forwarded",
+                false,
+            );
             assert_eq!(sent, vec![peer_c.clone()]);
             assert!(primary.inner.available(Recipients::One(peer_c)).is_err());
-            assert!(primary.inner.available(Recipients::One(peer_b)).is_ok());
+            assert!(
+                primary
+                    .inner
+                    .available(Recipients::One(peer_b.clone()))
+                    .is_ok()
+            );
+            let both = Recipients::Some(vec![peer_a, peer_b]);
             let sent = crate::Sender::send(&mut secondary, both, b"dropped", false);
             assert!(sent.is_empty());
         });

@@ -799,6 +799,7 @@ mod tests {
     use super::*;
     use crate::p2p::mocks::Key as MockKey;
     use commonware_actor::{Feedback, Unreliable};
+    use commonware_codec::DecodeExt as _;
     use commonware_cryptography::{
         Signer,
         ed25519::{PrivateKey, PublicKey},
@@ -3180,8 +3181,8 @@ mod tests {
     struct SendState {
         /// Peers whose sends the mock accepts.
         ready: AHashSet<PublicKey>,
-        /// Every peer passed to send, in order, including failed sends.
-        attempts: Vec<PublicKey>,
+        /// Every requested key and the peer it was sent to, in order, including failed sends.
+        attempts: Vec<(MockKey, PublicKey)>,
         /// Whether unavailable peers report a closed sender instead of rejecting the send.
         closed: bool,
     }
@@ -3196,16 +3197,21 @@ mod tests {
         fn send(
             &mut self,
             recipients: Recipients<Self::PublicKey>,
-            _message: impl Into<IoBufs> + Send,
+            message: impl Into<IoBufs> + Send,
             _priority: bool,
         ) -> Unreliable<Feedback> {
             let Recipients::One(peer) = recipients else {
                 unreachable!()
             };
+            let message = wire::Message::<MockKey>::decode(message.into().coalesce())
+                .expect("request must decode");
+            let wire::Payload::Request(key) = message.payload else {
+                unreachable!()
+            };
 
             // Failed sends count as attempts too, making repeated visits to a peer observable.
             let mut state = self.0.write();
-            state.attempts.push(peer.clone());
+            state.attempts.push((key, peer.clone()));
             if state.ready.contains(&peer) {
                 Unreliable::new(Feedback::Ok)
             } else if state.closed {
@@ -3286,7 +3292,7 @@ mod tests {
                                 .read()
                                 .attempts
                                 .iter()
-                                .cloned()
+                                .map(|(_, peer)| peer.clone())
                                 .collect::<AHashSet<_>>(),
                             eligible.iter().cloned().collect()
                         );
@@ -3342,32 +3348,39 @@ mod tests {
             }
             fetcher.fetch(&mut sender);
             assert_eq!(fetcher.len_pending(), 3);
-            assert_eq!(state.read().attempts.len(), peers.len());
-            assert_eq!(
-                state
-                    .read()
-                    .attempts
+            let attempts = state.read().attempts.clone();
+            assert_eq!(attempts.len(), peers.len());
+            let tried = |key| {
+                attempts
                     .iter()
-                    .cloned()
-                    .collect::<AHashSet<_>>(),
-                peers.iter().cloned().collect()
-            );
+                    .filter(|(attempted, _)| *attempted == MockKey(key))
+                    .map(|(_, peer)| peer.clone())
+                    .collect::<AHashSet<_>>()
+            };
+            assert_eq!(tried(1), peers[..2].iter().cloned().collect());
+            assert_eq!(tried(2), [peers[2].clone()].into_iter().collect());
+            assert!(tried(3).is_empty());
         });
     }
 
     /// A key whose eligible peers all failed for an earlier key in the scan draws nothing.
     #[test]
     fn test_failed_scan_skips_keys_without_untried_peers() {
-        // Runs a scan in which every send fails and returns the next value of the random stream.
-        // The first key has no targets, so it tries every peer. Later keys have no targets or
-        // target two of the peers.
-        let scan = |later: Option<bool>| {
+        // Runs a scan in which every send fails. Key `i` targets the peers at the indices in
+        // `keys[i]`, or has no targets if it is `None`. Returns the number of send attempts and
+        // the next value of the random stream.
+        fn scan(keys: &[Option<&[usize]>]) -> (usize, u64) {
+            let keys: Vec<Option<Vec<usize>>> =
+                keys.iter().map(|key| key.map(<[usize]>::to_vec)).collect();
             Runner::seeded(0).start(|context| async move {
                 let mut fetcher = create_test_fetcher(context.child("fetcher"));
                 let peers: Vec<_> = (1..=3)
                     .map(|seed| PrivateKey::from_seed(seed).public_key())
                     .collect();
-                fetcher.reconcile(&peers);
+
+                // The local peer has zero weight, so the skip must count positive weights
+                let me = PrivateKey::from_seed(0).public_key();
+                fetcher.reconcile(&[peers.clone(), vec![me]].concat());
                 let state = Arc::new(RwLock::new(SendState {
                     ready: AHashSet::new(),
                     attempts: Vec::new(),
@@ -3375,25 +3388,39 @@ mod tests {
                 }));
                 let mut sender = WrappedSender::new(RecordingSender(state.clone()));
 
-                fetcher.add_ready(MockKey(0));
-                if let Some(targeted) = later {
-                    for key in 1..=3 {
-                        if targeted {
-                            fetcher.add_targets(MockKey(key), peers[..2].iter().cloned());
-                        }
-                        fetcher.add_ready(MockKey(key));
+                for (key, targets) in keys.into_iter().enumerate() {
+                    let key = MockKey(key as u8);
+                    if let Some(targets) = targets {
+                        fetcher.add_targets(key.clone(), targets.iter().map(|&i| peers[i].clone()));
                     }
+                    fetcher.add_ready(key);
                 }
                 fetcher.fetch(&mut sender);
-                assert_eq!(state.read().attempts.len(), peers.len());
-                fetcher.context.next_u64()
+                let attempts = state.read().attempts.len();
+                (attempts, fetcher.context.next_u64())
             })
-        };
+        }
 
-        // Later keys leave the random stream where the first key left it
-        let first_only = scan(None);
-        assert_eq!(scan(Some(false)), first_only);
-        assert_eq!(scan(Some(true)), first_only);
+        // A first key without targets tries every peer. Later keys without targets, or with
+        // targets that it tried, leave the random stream where the first key left it.
+        let (attempts, first_only) = scan(&[None]);
+        assert_eq!(attempts, 3);
+        assert_eq!(scan(&[None, None, None, None]), (3, first_only));
+        let both: &[usize] = &[0, 1];
+        assert_eq!(
+            scan(&[None, Some(both), Some(both), Some(both)]),
+            (3, first_only)
+        );
+
+        // A first key that targets A and B tries both. Later keys that target only A draw
+        // nothing, although C is eligible and untried.
+        let (attempts, first_only) = scan(&[Some(both)]);
+        assert_eq!(attempts, 2);
+        let first: &[usize] = &[0];
+        assert_eq!(
+            scan(&[Some(both), Some(first), Some(first)]),
+            (2, first_only)
+        );
     }
 
     // Mock sender that accepts every request and submits it to one fixed peer

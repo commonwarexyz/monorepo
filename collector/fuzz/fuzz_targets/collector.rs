@@ -214,7 +214,7 @@ impl<S: Sender> Sender for Muted<S> {
     ) -> Result<Vec<Self::PublicKey>, SendError> {
         let message = message.into();
         if message.chunk_at(0).and_then(<[u8]>::first) == Some(&RESPONSE) {
-            return Err(SendError::Closed);
+            return Err(SendError::Rejected);
         }
         self.0.try_send(recipients, message, priority)
     }

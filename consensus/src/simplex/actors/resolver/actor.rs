@@ -539,7 +539,7 @@ mod tests {
 
     #[derive(Clone)]
     struct RateLimitedSender {
-        checked: mpsc::UnboundedSender<PublicKey>,
+        attempts: mpsc::UnboundedSender<PublicKey>,
         ready_at: SystemTime,
     }
 
@@ -555,7 +555,7 @@ mod tests {
             let Recipients::One(peer) = recipients else {
                 panic!("resolver must send to one recipient at a time");
             };
-            self.checked
+            self.attempts
                 .send(peer)
                 .expect("candidate receiver must remain open");
             Err(SendError::Limited(self.ready_at))
@@ -974,9 +974,9 @@ mod tests {
             )
             .expect("requester must be a participant");
             let fetch_timeout = NZDuration!(Duration::from_secs(5));
-            let (checked_sender, mut checked_receiver) = mpsc::unbounded_channel();
+            let (attempts_tx, mut attempts_rx) = mpsc::unbounded_channel();
             let sender = RateLimitedSender {
-                checked: checked_sender,
+                attempts: attempts_tx,
                 ready_at: context.current() + fetch_timeout.get(),
             };
             let (_, receiver) = inert_channel(&participants);
@@ -1011,18 +1011,18 @@ mod tests {
                 EPOCH,
                 View::new(2),
             )));
-            let mut checked = vec![
-                checked_receiver
+            let mut attempts = vec![
+                attempts_rx
                     .recv()
                     .await
-                    .expect("background fetch must check a candidate"),
+                    .expect("background fetch must try a candidate"),
             ];
-            while let Ok(peer) = checked_receiver.try_recv() {
-                checked.push(peer);
+            while let Ok(peer) = attempts_rx.try_recv() {
+                attempts.push(peer);
             }
-            checked.sort();
+            attempts.sort();
             assert_eq!(
-                checked,
+                attempts,
                 participants.iter().skip(1).cloned().collect::<Vec<_>>()
             );
         });

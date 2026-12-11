@@ -1,6 +1,8 @@
 //! Mock implementations for testing.
 
-use crate::{BlockedSubscription, Blocker, Receiver, Recipients, SendError, Sender};
+use crate::{
+    BlockedSubscription, Blocker, Receiver, Recipients, SendError, Sender, utils::limited::unique,
+};
 use commonware_actor::Feedback;
 use commonware_cryptography::PublicKey;
 use commonware_runtime::{
@@ -70,7 +72,7 @@ impl<P: PublicKey> Sender for InertSender<P> {
     ) -> Result<Vec<Self::PublicKey>, SendError> {
         Ok(match recipients {
             Recipients::All => self.peers.iter().cloned().collect(),
-            Recipients::Some(recipients) => recipients,
+            Recipients::Some(recipients) => unique(recipients),
             Recipients::One(recipient) => vec![recipient],
         })
     }
@@ -93,7 +95,7 @@ impl<P: PublicKey> Receiver for InertReceiver<P> {
 pub fn inert_channel<P: PublicKey>(peers: impl AsRef<[P]>) -> (InertSender<P>, InertReceiver<P>) {
     (
         InertSender {
-            peers: Arc::from(peers.as_ref()),
+            peers: unique(peers.as_ref().to_vec()).into(),
         },
         InertReceiver {
             _phantom: PhantomData,
@@ -144,8 +146,12 @@ mod tests {
             PrivateKey::random(&mut rng).public_key(),
         ];
 
-        let (mut sender, _) = inert_channel(peers.as_slice());
+        // Repeated peers are returned once, in first-occurrence order
+        let (mut sender, _) = inert_channel([peers.clone(), peers.clone()].concat());
         let sent = sender.send(Recipients::All, b"hello".to_vec(), false);
         assert_eq!(sent, peers);
+        let repeated = vec![peers[1].clone(), peers[0].clone(), peers[1].clone()];
+        let sent = sender.send(Recipients::Some(repeated), b"hello".to_vec(), false);
+        assert_eq!(sent, vec![peers[1].clone(), peers[0].clone()]);
     }
 }
