@@ -49,6 +49,7 @@ bench = false
 name = "ml_kem"
 harness = false
 path = "src/benches/bench.rs"
+required-features = [ "std" ]
 
 [features]
 default = [ "std" ]
