@@ -2,7 +2,7 @@
 
 # /// script
 # requires-python = ">=3.9"
-# dependencies = ["tomlkit==0.13.3"]
+# dependencies = ["tomlkit==0.15.3"]
 # ///
 """
 Usage:
