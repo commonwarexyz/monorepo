@@ -97,8 +97,15 @@ fn certified_only_chain_proposes_only_its_highest_certificate() {
     // Even the endorsed policy, which appends the DA-voted suffix, names only the certificate.
     assert_eq!(machine.chain.proposal_policy, ProposalPolicy::Endorsed);
     let proposal = machine.chain.propose_chain(genesis).unwrap();
-    assert_eq!(proposal.anchor(), &Anchor::Certificate(certificate));
+    assert_eq!(proposal.anchor(), &Anchor::Certificate(certificate.clone()));
     assert!(proposal.payloads().is_empty());
+
+    // Under tip-anchored proposals, a d = 0 chain allows no payloads, so the tip path cannot
+    // reach the certified block and the proposal always falls back to the certificate.
+    machine.chain.proposal_policy = ProposalPolicy::TipAnchored;
+    let tip_anchored = machine.chain.propose_chain(genesis).unwrap();
+    assert_eq!(tip_anchored.anchor(), &Anchor::Certificate(certificate));
+    assert!(tip_anchored.payloads().is_empty());
 }
 
 #[test]

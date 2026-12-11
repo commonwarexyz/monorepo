@@ -462,6 +462,105 @@ fn proposal_includes_the_da_voted_frontier_by_default() {
     let certified = machine.chain.propose_chain(genesis).unwrap();
     assert_eq!(certified.anchor(), proposal.anchor());
     assert!(certified.payloads().is_empty());
+
+    machine.chain.proposal_policy = crate::multimmit::config::ProposalPolicy::TipAnchored;
+    let anchored = machine.chain.propose_chain(genesis).unwrap();
+    let Anchor::Certificate(held) = proposal.anchor() else {
+        unreachable!("the endorsed proposal anchors at the certificate");
+    };
+    assert_eq!(anchored.anchor(), &Anchor::Tip(genesis));
+    assert_eq!(
+        anchored.payloads(),
+        &[held.header().body_digest(), second.body_digest()],
+        "a tip-anchored proposal must reach the same block without the certificate",
+    );
+}
+
+#[test]
+fn tip_anchored_proposal_keeps_a_certificate_its_tip_path_cannot_reach() {
+    let mut machine = Machine::new(Harness::validator(0).participants(6).profile());
+    machine.chain.proposal_policy = crate::multimmit::config::ProposalPolicy::TipAnchored;
+    let start = machine.step(Input::Start).unwrap();
+    machine.persist(&start.persist_job(), Until::CursorAdvance);
+    let genesis = machine.profile().protocol().genesis().tips()[1];
+    let first = TransactionBlockHeader::new(
+        machine.profile().protocol().epoch(),
+        ChainId::new(1),
+        Height::new(1),
+        genesis.digest(),
+        digest(b"certified before voting"),
+    )
+    .unwrap();
+
+    // The certificate arrives before this node DA-votes the block it certifies, so no DA-voted
+    // path leads from the tip to the certified block.
+    let certificate = symbolic_da_certificate(first, 0);
+    let verification = observe(&mut machine, Artifact::DaCertificate(certificate.clone()));
+    let advanced = machine.verify(&verification, true, Until::CursorAdvance);
+    machine.persist(&advanced.persist_job(), Until::CursorAdvance);
+
+    let anchored = machine.chain.propose_chain(genesis).unwrap();
+    assert_eq!(anchored.anchor(), &Anchor::Certificate(certificate));
+    machine.chain.proposal_policy = crate::multimmit::config::ProposalPolicy::Endorsed;
+    assert_eq!(anchored, machine.chain.propose_chain(genesis).unwrap());
+}
+
+#[test]
+fn tip_anchored_proposal_falls_back_when_depth_bounds_the_tip_path() {
+    // Pipeline depth is d = 2, so with a certificate at tip + 1 and DA votes through tip + 3,
+    // the tip-anchored path stops at tip + 2 != tip + 3 and must fall back to the certificate.
+    let mut machine = Machine::new(Harness::validator(0).participants(6).profile());
+    assert_eq!(machine.profile().codec().pipeline_depth(), 2);
+    let start = machine.step(Input::Start).unwrap();
+    machine.persist(&start.persist_job(), Until::CursorAdvance);
+    let epoch = machine.profile().protocol().epoch();
+    let genesis = machine.profile().protocol().genesis().tips()[1];
+    let first = TransactionBlockHeader::new(
+        epoch,
+        ChainId::new(1),
+        Height::new(1),
+        genesis.digest(),
+        digest(b"depth fallback first"),
+    )
+    .unwrap();
+    let second = TransactionBlockHeader::new(
+        epoch,
+        ChainId::new(1),
+        Height::new(2),
+        first.block_ref::<Sha256>().digest(),
+        digest(b"depth fallback second"),
+    )
+    .unwrap();
+    let third = TransactionBlockHeader::new(
+        epoch,
+        ChainId::new(1),
+        Height::new(3),
+        second.block_ref::<Sha256>().digest(),
+        digest(b"depth fallback third"),
+    )
+    .unwrap();
+
+    let first_choice = validate_block(&mut machine, first.clone(), 1);
+    machine.persist(&first_choice.persist_job(), Until::CursorAdvance);
+    let certificate = symbolic_da_certificate(first, 0);
+    let verification = observe(&mut machine, Artifact::DaCertificate(certificate.clone()));
+    let advanced = machine.verify(&verification, true, Until::CursorAdvance);
+    machine.persist(&advanced.persist_job(), Until::CursorAdvance);
+    let routed = route_blocks(&mut machine, 1, &[second.clone(), third.clone()]);
+    let second_choice = offer_eligible(&mut machine, 1, &routed[..1]);
+    machine.persist(&second_choice.persist_job(), Until::CursorAdvance);
+    let third_choice = offer_eligible(&mut machine, 1, &routed);
+    machine.persist(&third_choice.persist_job(), Until::CursorAdvance);
+
+    machine.chain.proposal_policy = crate::multimmit::config::ProposalPolicy::TipAnchored;
+    let anchored = machine.chain.propose_chain(genesis).unwrap();
+    assert_eq!(anchored.anchor(), &Anchor::Certificate(certificate));
+    assert_eq!(
+        anchored.payloads(),
+        &[second.body_digest(), third.body_digest()],
+    );
+    machine.chain.proposal_policy = crate::multimmit::config::ProposalPolicy::Endorsed;
+    assert_eq!(anchored, machine.chain.propose_chain(genesis).unwrap());
 }
 
 #[test]
