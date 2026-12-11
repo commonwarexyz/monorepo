@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 442" role="img" aria-labelledby="title description">
+  <title id="title">Ed25519 vs. MACs at Peak Throughput</title>
+  <desc id="description">Paired bars comparing Ed25519 and MACs on a 50-validator Constantinople testnet. Throughput (tps): Ed25519 224,709, MACs 217,473, change -3.2%; Latency (ms per view): Ed25519 153, MACs 158, change +3.3%; Outbound (bytes per tx per validator): Ed25519 444, MACs 257, change -42.1%; Avg CPU (per validator): Ed25519 19.0%, MACs 9.7%, change -48.9%.</desc>
+  <rect width="800" height="442" fill="#fff"/>
+  <style>
+    text { font-family: monospace; }
+    .title { font-size: 20px; font-weight: 700; fill: #111; }
+    .legend { font-size: 14px; font-weight: 700; }
+    .head { font-size: 13px; fill: #888; }
+    .metric { font-size: 16px; font-weight: 700; fill: #111; }
+    .unit { font-size: 13px; fill: #888; }
+    .ed-value { font-size: 14px; fill: #777; }
+    .mac-value { font-size: 14px; font-weight: 700; fill: #111; }
+    .delta { font-size: 14px; text-anchor: middle; }
+    .delta-win { font-weight: 700; fill: #0e8f3e; }
+    .delta-flat { fill: #555; }
+    .rule { stroke: #222; stroke-width: 1; }
+    .sep { stroke: #e6e6e6; stroke-width: 1; }
+  </style>
+  <text class="title" x="20" y="34">Ed25519 vs. MACs at Peak Throughput</text>
+  <rect x="20" y="53" width="12" height="12" fill="#c4c4c4"/>
+  <text class="legend" x="38" y="64" fill="#777">Ed25519</text>
+  <rect x="130" y="53" width="12" height="12" fill="#2424d4"/>
+  <text class="legend" x="148" y="64" fill="#2424d4">MACs</text>
+  <text class="head" x="20" y="100">Metric</text>
+  <text class="head" x="780" y="100" text-anchor="end">Change</text>
+  <line class="rule" x1="20" y1="110" x2="780" y2="110"/>
+  <text class="metric" x="20" y="146.0">Throughput</text>
+  <text class="unit" x="20" y="166.0">tps</text>
+  <rect x="270" y="132.0" width="330.0" height="12" rx="1" fill="#c4c4c4"/>
+  <text class="ed-value" x="610.0" y="143.0">224,709</text>
+  <rect x="270" y="154.0" width="319.4" height="12" rx="1" fill="#2424d4"/>
+  <text class="mac-value" x="599.4" y="165.0">217,473</text>
+  <rect x="721.9" y="137.0" width="58.1" height="24" rx="3" fill="#eceef2"/>
+  <text class="delta delta-flat" x="750.9" y="154.0">−3.2%</text>
+  <line class="sep" x1="20" y1="188" x2="780" y2="188"/>
+  <text class="metric" x="20" y="224.0">Latency</text>
+  <text class="unit" x="20" y="244.0">ms per view</text>
+  <rect x="270" y="210.0" width="319.6" height="12" rx="1" fill="#c4c4c4"/>
+  <text class="ed-value" x="599.6" y="221.0">153</text>
+  <rect x="270" y="232.0" width="330.0" height="12" rx="1" fill="#2424d4"/>
+  <text class="mac-value" x="610.0" y="243.0">158</text>
+  <rect x="721.9" y="215.0" width="58.1" height="24" rx="3" fill="#eceef2"/>
+  <text class="delta delta-flat" x="750.9" y="232.0">+3.3%</text>
+  <line class="sep" x1="20" y1="266" x2="780" y2="266"/>
+  <text class="metric" x="20" y="302.0">Outbound</text>
+  <text class="unit" x="20" y="322.0">bytes per tx per validator</text>
+  <rect x="270" y="288.0" width="330.0" height="12" rx="1" fill="#c4c4c4"/>
+  <text class="ed-value" x="610.0" y="299.0">444</text>
+  <rect x="270" y="310.0" width="191.0" height="12" rx="1" fill="#2424d4"/>
+  <text class="mac-value" x="471.0" y="321.0">257</text>
+  <rect x="713.4" y="293.0" width="66.6" height="24" rx="3" fill="#e9f5ec"/>
+  <text class="delta delta-win" x="746.7" y="310.0">−42.1%</text>
+  <line class="sep" x1="20" y1="344" x2="780" y2="344"/>
+  <text class="metric" x="20" y="380.0">Avg CPU</text>
+  <text class="unit" x="20" y="400.0">per validator</text>
+  <rect x="270" y="366.0" width="330.0" height="12" rx="1" fill="#c4c4c4"/>
+  <text class="ed-value" x="610.0" y="377.0">19.0%</text>
+  <rect x="270" y="388.0" width="168.5" height="12" rx="1" fill="#2424d4"/>
+  <text class="mac-value" x="448.5" y="399.0">9.7%</text>
+  <rect x="713.4" y="371.0" width="66.6" height="24" rx="3" fill="#e9f5ec"/>
+  <text class="delta delta-win" x="746.7" y="388.0">−48.9%</text>
+  <line class="rule" x1="20" y1="422" x2="780" y2="422"/>
+</svg>

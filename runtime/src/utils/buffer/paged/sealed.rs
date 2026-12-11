@@ -13,7 +13,8 @@
 //! and the page cache.
 
 use super::{
-    CHECKSUM_SIZE, CacheRef, Replay,
+    CHECKSUM_SIZE, CacheRef, Replay, WarmError,
+    cache::PageLease,
     read::PageReader,
     view::{Tail, View},
 };
@@ -47,13 +48,11 @@ struct SealedInner<B: Blob> {
     /// blob (via the page cache).
     partial_page: Option<IoBuf>,
 
-    /// Reference to the page cache used for reads of full pages.
-    cache_ref: CacheRef,
-
-    /// Page-cache id. [`super::Writer::seal`] preserves the writer id so hot full pages remain
-    /// valid across the transition. Snapshots share this identity. Full pages stay immutable within
-    /// one writer incarnation, and each snapshot owns its frozen partial page.
-    id: u64,
+    /// Page-cache identity for reads of full pages. The writer that produced this handle and every
+    /// other handle it produced share it. Hot full pages remain valid across
+    /// [`super::Writer::seal`], and the blob is retired with the last handle. Full pages stay
+    /// immutable within one writer incarnation, and each snapshot owns its frozen partial page.
+    lease: Arc<PageLease>,
 }
 
 impl<B: Blob> Sealed<B> {
@@ -62,16 +61,14 @@ impl<B: Blob> Sealed<B> {
         blob: Arc<B>,
         size: u64,
         partial_page: Option<IoBuf>,
-        cache_ref: CacheRef,
-        id: u64,
+        lease: Arc<PageLease>,
     ) -> Self {
         Self {
             inner: Arc::new(SealedInner {
                 blob,
                 size,
                 partial_page,
-                cache_ref,
-                id,
+                lease,
             }),
         }
     }
@@ -79,6 +76,27 @@ impl<B: Blob> Sealed<B> {
     /// Returns the size of the blob.
     pub fn size(&self) -> u64 {
         self.inner.size
+    }
+
+    /// Returns the page cache the view reads through.
+    pub fn page_cache(&self) -> &CacheRef {
+        self.inner.lease.cache_ref()
+    }
+
+    /// Drop every page that lies entirely below logical `offset` (clamped to [Self::size]) from the
+    /// page cache, and never cache it again. This applies to every handle to the blob, not only
+    /// this one.
+    ///
+    /// The bytes are not deleted and stay readable, but reads of them bypass the cache. Only whole
+    /// pages are dropped, so a prune does nothing unless it covers a page no earlier prune covered.
+    /// A prune at or below an earlier offset, or to a higher offset in the same page, has no
+    /// effect. A prune can return while an earlier prune of the same blob is still removing lower
+    /// pages.
+    ///
+    /// The call is synchronous and performs no I/O. Its cost is bounded by the size of the cache.
+    pub fn prune(&self, offset: u64) {
+        let offset = offset.min(self.inner.size);
+        self.inner.lease.evict(offset);
     }
 
     /// Logical offset at which the partial-page bytes begin. Equal to `size` when there is no
@@ -96,8 +114,7 @@ impl<B: Blob> Sealed<B> {
     fn view(&self) -> View<'_, B> {
         View {
             blob: &self.inner.blob,
-            cache_ref: &self.inner.cache_ref,
-            id: self.inner.id,
+            lease: &self.inner.lease,
             size: self.inner.size,
             tail_offset: self.partial_offset(),
             tail: Tail::Sealed(
@@ -109,7 +126,8 @@ impl<B: Blob> Sealed<B> {
         }
     }
 
-    /// Read exactly `len` immutable bytes starting at `offset`.
+    /// Read exactly `len` immutable bytes starting at `offset`. A zero-length read succeeds at any
+    /// offset.
     pub async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
         self.view().read_at(offset, len).await
     }
@@ -121,15 +139,21 @@ impl<B: Blob> Sealed<B> {
         self.view().try_read_sync_into(buf, offset)
     }
 
-    /// Reads bytes starting at `offset` into `buf`.
+    /// Reads bytes starting at `offset` into `buf`. An empty `buf` succeeds at any offset.
     pub async fn read_into(&self, buf: &mut [u8], offset: u64) -> Result<(), Error> {
         self.view().read_into(buf, offset).await
     }
 
     /// Reads up to `len` bytes starting at `offset`, but only as many as are available.
     ///
-    /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. Returns
-    /// an error if no bytes are available at the given offset.
+    /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. A
+    /// zero-length read returns `Ok((bufs, 0))` at any offset. Otherwise returns an error if no
+    /// bytes are available at the given offset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bufs` has less capacity than the number of bytes read, the smaller of `len` and
+    /// the bytes available at `offset`.
     pub async fn read_up_to(
         &self,
         offset: u64,
@@ -159,7 +183,7 @@ impl<B: Blob> Sealed<B> {
     /// holds the ranges back to back.
     ///
     /// Returns how many ranges were served entirely from the in-memory tail and page cache before
-    /// any blob read. Empty ranges count as served.
+    /// any blob read. Empty ranges count as served, at any offset.
     ///
     /// # Panics
     ///
@@ -171,6 +195,29 @@ impl<B: Blob> Sealed<B> {
         ranges: &[(u64, usize)],
     ) -> Result<usize, Error> {
         self.view().read_ranges_into(buf, ranges).await
+    }
+
+    /// Read the pages covering the `(offset, len)` byte ranges (ascending by offset) into the page
+    /// cache ahead of their first read. Returns how many pages were read from the blob. The count
+    /// excludes pages already cached and pages joined from another reader's read of them.
+    ///
+    /// Each call considers at most half of the page cache's Main capacity (at least one page),
+    /// starting at the lowest offsets. This limit includes resident pages and pages already
+    /// being read. Pages entirely below the shared pruning bound are skipped before applying the
+    /// limit. Use a smaller total budget when warming multiple blobs together.
+    ///
+    /// Residency is best effort. Warmed pages are not pinned. They stay cached until their first
+    /// read only while the page cache's Main section, not the whole cache, has room for them
+    /// alongside the pages it admits in the meantime. A concurrent prune can keep pages out of
+    /// the cache after the warm has selected them.
+    ///
+    /// A page that fails validation, or that a failed read never supplies, is not cached. A
+    /// failed read does not stop the others. Once every read finishes, the error includes how
+    /// many valid pages the warm read. A read that joins a failed read of the warm's fails with it.
+    /// Dropping the future releases the reads it joined. A read it started still completes if
+    /// another reader joined it.
+    pub async fn warm(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
+        self.view().warm(ranges).await
     }
 
     /// Like [`Self::read_many_into`], but synchronous and cache-only. Returns the indices of
@@ -207,7 +254,7 @@ impl<B: Blob> Sealed<B> {
         buffer_size: NonZeroUsize,
         read_options: ReadOptions,
     ) -> Result<Replay<B>, Error> {
-        let page_size_nz = self.inner.cache_ref.page_size();
+        let page_size_nz = self.inner.lease.cache_ref().page_size();
         let page_size: u64 = page_size_nz.widen();
         let physical_page_size = page_size
             .checked_add(CHECKSUM_SIZE)
@@ -242,7 +289,7 @@ impl<B: Blob> Sealed<B> {
     /// [`super::Writer::seal`].
     #[cfg(test)]
     pub(super) fn cache_id(&self) -> u64 {
-        self.inner.id
+        self.inner.lease.id()
     }
 }
 
@@ -510,6 +557,37 @@ mod tests {
             let (sealed, sync) = append.seal().await.unwrap();
             sync.await.unwrap();
             assert_eq!(sealed.cache_id(), append_id);
+        });
+    }
+
+    /// Pruning a snapshot past its size bounds the blob at the snapshot's end, so pages the writer
+    /// appends afterward still enter the page cache.
+    #[test_traced("DEBUG")]
+    fn test_snapshot_prune_clamps_to_snapshot_size() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context: deterministic::Context| async move {
+            let (blob, blob_size) = context.open("test_partition", b"snap_prune").await.unwrap();
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(BUFFER_SIZE));
+            let mut writer = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref.clone())
+                .await
+                .unwrap();
+            let page_size: usize = PAGE_SIZE.widen();
+            let data: Vec<u8> = (0u8..=255).cycle().take(page_size * 2).collect();
+            (writer, _) = writer.append(&data).await.unwrap();
+            writer = writer.sync().await.unwrap();
+            let id = writer.cache_id();
+            assert!(cache_ref.is_cached(id, 0) && cache_ref.is_cached(id, 1));
+            let snapshot = writer.try_snapshot().unwrap();
+
+            // A prune past the snapshot's size drops its two pages and bounds the blob at page 2.
+            snapshot.prune(u64::MAX);
+            assert!(!cache_ref.is_cached(id, 0) && !cache_ref.is_cached(id, 1));
+
+            // Pages the writer appends beyond the snapshot still enter the cache.
+            (writer, _) = writer.append(&data).await.unwrap();
+            let _writer = writer.sync().await.unwrap();
+            assert!(cache_ref.is_cached(id, 2) && cache_ref.is_cached(id, 3));
+            assert!(!cache_ref.is_cached(id, 0));
         });
     }
 

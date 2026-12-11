@@ -12,7 +12,9 @@ use crate::{
     qmdb::{
         IndexBuild,
         any::{
-            BITMAP_CHUNK_BYTES, read_many_map,
+            BITMAP_CHUNK_BYTES,
+            batch::PendingRead,
+            read_many_map,
             unordered::{Update, variable::Operation},
         },
         bitmap::fill_from,
@@ -143,26 +145,31 @@ where
     ///
     /// Accepts slices of owned or borrowed keys and returns results in input order.
     pub async fn get_many(&self, keys: &[impl Borrow<K> + Sync]) -> Result<Vec<Option<V>>, Error> {
-        // Borrow and look up each key once, keeping the diff hit for the result mapping.
-        let mut lookups = Vec::with_capacity(keys.len());
-        let mut unmodified = Vec::new();
-        for key in keys {
-            let key = key.borrow();
-            let modified = self.diff.get(key);
-            if modified.is_none() {
-                unmodified.push(key);
-            }
-            lookups.push(modified);
+        if keys.is_empty() {
+            return Ok(Vec::new());
         }
-        let mut stored = self.db.get_many(&unmodified).await?.into_iter();
-        Ok(lookups
-            .into_iter()
-            .map(|modified| {
-                modified
-                    .cloned()
-                    .unwrap_or_else(|| stored.next().expect("one stored value per unmodified key"))
-            })
-            .collect())
+        if self.diff.is_empty() {
+            return self.db.get_many(keys).await;
+        }
+
+        // Borrow and look up each key once; unmodified slots fall through to the db in one batch.
+        let mut results = vec![None; keys.len()];
+        let mut unmodified = Vec::new();
+        for (slot, key) in keys.iter().enumerate() {
+            let key = key.borrow();
+            if let Some(modified) = self.diff.get(key) {
+                results[slot] = modified.clone();
+            } else {
+                unmodified.push(PendingRead { slot, key });
+            }
+        }
+        if !unmodified.is_empty() {
+            let stored = self.db.get_many(&unmodified).await?;
+            for (pending, value) in unmodified.into_iter().zip(stored) {
+                results[pending.slot] = value;
+            }
+        }
+        Ok(results)
     }
 
     /// Record a mutation. Use `Some(value)` for update/create, `None` for delete.
@@ -773,7 +780,9 @@ where
     ///
     /// Awaiting the returned [Handle] provides the same durability guarantee as [Self::commit],
     /// plus a best-effort attempt to bound the recovery needed on startup. Use [Self::sync] to
-    /// guarantee none is needed. A new sync waits for the prior sync before starting. Failures
+    /// guarantee none is needed. A new call waits for the current tail's prior data and offsets
+    /// syncs before starting its own (joining any pending rollover on the returned handle), and
+    /// for the prior watermark sync only if it starts a new one. Failures
     /// of the deferred durability work surface on the returned handle. A failed data sync also
     /// fails the next durability operation. A failed offsets or recovery-watermark sync is not
     /// observed by [Self::commit] and resurfaces on the next [Self::sync].
@@ -1707,8 +1716,8 @@ mod test {
     }
 
     /// `get_many` matches `get` for each key, in input order, across keys that share an index
-    /// bucket, deleted and absent keys, and repeated keys. A batch's `get_many` reads its own
-    /// writes first.
+    /// bucket, deleted and absent keys, and repeated keys. A batch that writes nothing reads the
+    /// same values, and a batch's `get_many` reads its own writes first.
     #[test_traced("DEBUG")]
     fn test_store_get_many() {
         let executor = deterministic::Runner::default();
@@ -1742,6 +1751,9 @@ mod test {
             for (key, value) in keys.iter().zip(&values) {
                 assert_eq!(&db.get(key).await.unwrap(), value);
             }
+
+            let clean = db.new_batch();
+            assert_eq!(clean.get_many(&keys).await.unwrap(), values);
 
             let batch = db.new_batch().write(k1, None).write(k4, Some(v4.clone()));
             let keys = [k1, k2, k4];

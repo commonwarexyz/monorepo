@@ -6,8 +6,9 @@
 //! back to a blob read. Each type exposes itself as a borrowed [`View`] so this algorithm lives in
 //! exactly one place.
 
-use super::{CacheRef, tip::Buffer};
+use super::{WarmError, cache::PageLease, tip::Buffer};
 use crate::{Blob, Error, IoBufMut, IoBufs};
+use bytes::{BufMut as _, buf::UninitSlice};
 use commonware_utils::Widen;
 use std::{num::NonZeroUsize, sync::Arc};
 
@@ -22,7 +23,7 @@ pub(super) enum Tail<'a> {
 
 impl<'a> Tail<'a> {
     /// Copy an in-bounds range relative to the start of the tail.
-    fn copy_into(self, mut offset: usize, dst: &mut [u8]) {
+    fn copy_into(self, mut offset: usize, dst: &mut UninitSlice) {
         let tail = match self {
             Self::Sealed(tail) => tail,
             Self::Buffered(buffer) => {
@@ -75,8 +76,8 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
     /// Copy a range at or beyond the previous range's end and advance past it.
     ///
     /// The range must fit within the tail. Empty destinations do not advance the cursor.
-    fn copy_into(&mut self, offset: usize, mut dst: &mut [u8]) {
-        if dst.is_empty() {
+    fn copy_into(&mut self, offset: usize, mut dst: &mut UninitSlice) {
+        if dst.len() == 0 {
             return;
         }
         let mut skip = offset
@@ -88,7 +89,7 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
         }
         self.chunk = &self.chunk[skip..];
         self.position = offset + dst.len();
-        while !dst.is_empty() {
+        while dst.len() != 0 {
             if self.chunk.is_empty() {
                 self.chunk = self.chunks.next().expect("tail read out of bounds");
                 continue;
@@ -105,10 +106,8 @@ impl<'a, I: Iterator<Item = &'a [u8]>> Cursor<'a, I> {
 pub struct View<'a, B: Blob> {
     /// Underlying blob, used for bytes below `tail_offset` not resident in the cache.
     pub(super) blob: &'a Arc<B>,
-    /// Page cache used for bytes below `tail_offset`.
-    pub(super) cache_ref: &'a CacheRef,
-    /// Page-cache id of the originating blob.
-    pub(super) id: u64,
+    /// Page-cache identity of the originating blob, used for bytes below `tail_offset`.
+    pub(super) lease: &'a PageLease,
     /// Size of the blob, in bytes.
     pub(super) size: u64,
     /// Offset at which the in-memory `tail` bytes begin.
@@ -126,13 +125,24 @@ impl<B: Blob> Clone for View<'_, B> {
 impl<B: Blob> Copy for View<'_, B> {}
 
 impl<B: Blob> View<'_, B> {
+    /// Returns the end of the `len` bytes at `offset`, or the error a read of them returns when
+    /// they do not all lie in the view. A zero-length read lies in the view at every offset.
+    fn checked_end(&self, offset: u64, len: usize) -> Result<u64, Error> {
+        let end = offset
+            .checked_add(Widen::widen(len))
+            .ok_or(Error::OffsetOverflow)?;
+        if len != 0 && end > self.size {
+            return Err(Error::BlobInsufficientLength);
+        }
+        Ok(end)
+    }
+
     /// Copy any in-memory tail overlap into `buf`, returning the remaining prefix length.
-    fn copy_tail_overlap(&self, buf: &mut [u8], offset: u64) -> usize {
+    fn copy_tail_overlap(&self, buf: &mut UninitSlice, offset: u64) -> usize {
         let tail_start = self.tail_offset.max(offset);
         let prefix_len = (tail_start - offset) as usize;
         let tail_offset = (tail_start - self.tail_offset) as usize;
-        let (_, tail_buf) = buf.split_at_mut(prefix_len);
-        self.tail.copy_into(tail_offset, tail_buf);
+        self.tail.copy_into(tail_offset, &mut buf[prefix_len..]);
         prefix_len
     }
 
@@ -140,18 +150,16 @@ impl<B: Blob> View<'_, B> {
     /// `buf.len()` bytes were satisfied from the page cache and/or the in-memory tail. When `false`
     /// is returned, the contents of `buf` are unspecified.
     pub fn try_read_sync_into(&self, buf: &mut [u8], offset: u64) -> bool {
-        let Some(end_offset) = offset.checked_add(buf.len() as u64) else {
+        let Ok(end_offset) = self.checked_end(offset, buf.len()) else {
             return false;
         };
-        if end_offset > self.size {
-            return false;
-        }
         if buf.is_empty() {
             return true;
         }
+        let buf = UninitSlice::new(buf);
 
         if end_offset <= self.tail_offset {
-            return self.cache_ref.read_cached(self.id, buf, offset) == buf.len();
+            return self.lease.read_cached(buf, offset) == buf.len();
         }
 
         // Copy the suffix overlapping the tail, then serve any prefix below `tail_offset` from the
@@ -162,18 +170,20 @@ impl<B: Blob> View<'_, B> {
             return true;
         }
 
-        self.cache_ref
-            .read_cached(self.id, &mut buf[..dst_start], offset)
-            == dst_start
+        self.lease.read_cached(&mut buf[..dst_start], offset) == dst_start
     }
 
-    /// Reads bytes starting at `offset` into `buf`.
+    /// Reads bytes starting at `offset` into `buf`. An empty `buf` succeeds at any offset.
     pub async fn read_into(&self, buf: &mut [u8], offset: u64) -> Result<(), Error> {
-        let end_offset = offset
-            .checked_add(buf.len() as u64)
-            .ok_or(Error::OffsetOverflow)?;
-        if end_offset > self.size {
-            return Err(Error::BlobInsufficientLength);
+        self.fill(UninitSlice::new(buf), offset).await
+    }
+
+    /// Writes the bytes starting at `offset` into `buf`, which may be uninitialized. On `Ok`,
+    /// every byte of `buf` was written.
+    async fn fill(&self, buf: &mut UninitSlice, offset: u64) -> Result<(), Error> {
+        let end_offset = self.checked_end(offset, buf.len())?;
+        if buf.len() == 0 {
+            return Ok(());
         }
 
         // Copy any suffix from the in-memory tail, leaving the prefix below `tail_offset` to be
@@ -188,38 +198,44 @@ impl<B: Blob> View<'_, B> {
             return Ok(());
         }
 
-        let cached = self
-            .cache_ref
-            .read_cached(self.id, &mut buf[..remaining], offset);
+        let cached = self.lease.read_cached(&mut buf[..remaining], offset);
         if cached == remaining {
             return Ok(());
         }
 
         let uncached_offset = offset + cached as u64;
         let uncached_len = remaining - cached;
-        self.cache_ref
+        self.lease
             .read_after_miss(
                 self.blob,
-                self.id,
                 &mut buf[cached..cached + uncached_len],
                 uncached_offset,
             )
             .await
     }
 
-    /// Read exactly `len` immutable bytes starting at `offset`.
+    /// Read exactly `len` immutable bytes starting at `offset`. A zero-length read succeeds at any
+    /// offset.
     pub async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
-        let mut buf = IoBufMut::with_capacity(len);
-        // SAFETY: read_into below initializes all `len` bytes.
-        unsafe { buf.set_len(len) };
-        self.read_into(buf.as_mut(), offset).await?;
+        self.checked_end(offset, len)?;
+        let mut buf =
+            IoBufMut::try_with_alignment(len, NonZeroUsize::MIN).ok_or(Error::OffsetOverflow)?;
+        self.fill(&mut buf.chunk_mut()[..len], offset).await?;
+        // SAFETY: fill returned Ok, so it wrote all `len` bytes.
+        unsafe { buf.advance_mut(len) };
         Ok(buf.into())
     }
 
     /// Reads up to `len` bytes starting at `offset`, but only as many as are available.
     ///
-    /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. Returns an
-    /// error if no bytes are available at the given offset.
+    /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. A
+    /// zero-length read returns `Ok((bufs, 0))` at any offset. Otherwise returns an error if no
+    /// bytes are available at the given offset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bufs` has less capacity than the number of bytes read, the smaller of `len` and
+    /// the bytes available at `offset`.
     pub async fn read_up_to(
         &self,
         offset: u64,
@@ -235,9 +251,11 @@ impl<B: Blob> View<'_, B> {
         if available == 0 {
             return Err(Error::BlobInsufficientLength);
         }
-        // SAFETY: read_into below fills all `available` bytes.
-        unsafe { bufs.set_len(available) };
-        self.read_into(bufs.as_mut(), offset).await?;
+        bufs.clear();
+        self.fill(&mut bufs.chunk_mut()[..available], offset)
+            .await?;
+        // SAFETY: fill returned Ok, so it wrote the first `available` bytes.
+        unsafe { bufs.advance_mut(available) };
         Ok((bufs, available))
     }
 
@@ -262,7 +280,7 @@ impl<B: Blob> View<'_, B> {
     /// holds the ranges back to back.
     ///
     /// Returns how many ranges were served entirely from the in-memory tail and page cache before
-    /// any blob read. Empty ranges count as served.
+    /// any blob read. Empty ranges count as served, at any offset.
     ///
     /// # Panics
     ///
@@ -292,7 +310,7 @@ impl<B: Blob> View<'_, B> {
         let mut cache_ranges = split_read_ranges(buf, ranges, self.tail_offset, self.tail);
 
         // Fast path: try the page cache for all ranges in a single lock acquisition.
-        self.cache_ref.read_cached_many(self.id, &mut cache_ranges);
+        self.lease.read_cached_many(&mut cache_ranges);
         let blob_reads = cache_ranges.len();
         if cache_ranges.is_empty() {
             return Ok(count);
@@ -300,10 +318,37 @@ impl<B: Blob> View<'_, B> {
 
         // Read the pages the misses need, batching those no other reader is fetching, and serve
         // the misses from them.
-        self.cache_ref
-            .read_after_misses(self.blob, self.id, cache_ranges)
+        self.lease
+            .read_after_misses(self.blob, cache_ranges)
             .await?;
         Ok(count - blob_reads)
+    }
+
+    /// Read the pages covering the `(offset, len)` byte ranges (ascending by offset) into the
+    /// page cache ahead of their first request, returning how many pages were read from the
+    /// blob. Ranges are clipped to `tail_offset`, since later bytes are already in memory. Ranges
+    /// may overlap, and a page covered by several is read once. A range out of offset order is
+    /// warmed only past the last page an earlier range covers. Pages below the blob's pruning
+    /// bound are skipped before selecting half of Main (at least one page). See
+    /// [super::CacheRef::warm].
+    pub async fn warm(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
+        let page_size: u64 = self.lease.cache_ref().page_size().widen();
+        let limit = (self.lease.cache_ref().main_capacity() / 2).max(1);
+        let bound = self.lease.pruning_bound();
+        let mut pages: Vec<u64> = Vec::with_capacity(ranges.len().min(limit));
+        for &(offset, len) in ranges {
+            let end = offset.saturating_add(len).min(self.tail_offset);
+            if offset >= end {
+                continue;
+            }
+            let next = pages.last().map_or(bound, |&last| last + 1);
+            let range = (offset / page_size).max(next)..=(end - 1) / page_size;
+            pages.extend(range.take(limit - pages.len()));
+            if pages.len() == limit {
+                break;
+            }
+        }
+        self.lease.warm(self.blob, &pages).await
     }
 
     /// Like [`Self::read_many_into`], but synchronous and cache-only.
@@ -329,7 +374,7 @@ impl<B: Blob> View<'_, B> {
         if cache_ranges.is_empty() {
             return Vec::new();
         }
-        self.cache_ref.read_cached_many(self.id, &mut cache_ranges);
+        self.lease.read_cached_many(&mut cache_ranges);
         map_misses(cache_ranges, |idx| (offsets[idx], item_size.get()))
     }
 
@@ -350,7 +395,7 @@ impl<B: Blob> View<'_, B> {
         if cache_ranges.is_empty() {
             return Vec::new();
         }
-        self.cache_ref.read_cached_many(self.id, &mut cache_ranges);
+        self.lease.read_cached_many(&mut cache_ranges);
         map_misses(cache_ranges, |idx| ranges[idx])
     }
 }
@@ -387,13 +432,13 @@ fn split_read_ranges<'a>(
         } else if offset >= tail_offset {
             // Entirely within the tail bytes.
             let src = (offset - tail_offset) as usize;
-            cursor.copy_into(src, slot);
+            cursor.copy_into(src, UninitSlice::new(slot));
         } else {
             // Straddles the boundary: copy the suffix from the tail bytes, record the prefix
             // for a cache/blob read.
             let prefix_len = (tail_offset - offset) as usize;
             let (prefix, suffix) = slot.split_at_mut(prefix_len);
-            cursor.copy_into(0, suffix);
+            cursor.copy_into(0, UninitSlice::new(suffix));
             cache_ranges.push((prefix, offset));
         }
     }
@@ -426,7 +471,11 @@ fn map_misses(
 #[cfg(test)]
 mod tests {
     use super::map_misses;
-    use crate::{Runner as _, Storage as _, buffer::paged::Writer, deterministic};
+    use crate::{
+        Runner as _, Storage as _,
+        buffer::paged::{CacheRef, Writer},
+        deterministic,
+    };
     use commonware_utils::{NZU16, NZUsize};
     use std::num::NonZeroU16;
 
@@ -434,9 +483,98 @@ mod tests {
     const BUFFER_SIZE: usize = PAGE_SIZE.get() as usize * 2;
 
     #[test]
+    fn test_read_at_checks_range_before_allocating() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(1));
+            let (blob, size) = context
+                .open("test_partition", b"read_bounds")
+                .await
+                .unwrap();
+            let writer = Writer::new(blob, size, BUFFER_SIZE, cache).await.unwrap();
+            assert!(matches!(
+                writer.read_at(0, usize::MAX).await,
+                Err(super::Error::BlobInsufficientLength)
+            ));
+            assert!(matches!(
+                writer.read_at(u64::MAX, 1).await,
+                Err(super::Error::OffsetOverflow)
+            ));
+
+            // A sealed snapshot reads through the same view.
+            let (_, sealed) = writer.snapshot().await.unwrap();
+            assert!(matches!(
+                sealed.read_at(0, usize::MAX).await,
+                Err(super::Error::BlobInsufficientLength)
+            ));
+            assert!(matches!(
+                sealed.read_at(u64::MAX, 1).await,
+                Err(super::Error::OffsetOverflow)
+            ));
+        });
+    }
+
+    #[test]
+    fn test_zero_length_reads_succeed_past_end() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(1));
+            let (blob, size) = context
+                .open("test_partition", b"zero_length")
+                .await
+                .unwrap();
+            let mut writer = Writer::new(blob, size, BUFFER_SIZE, cache).await.unwrap();
+            (writer, _) = writer.append(b"abc").await.unwrap();
+            let (writer, sealed) = writer.snapshot().await.unwrap();
+
+            // A zero-length read succeeds at the end, past it, past the largest file offset, and
+            // at the largest offset.
+            for offset in [3, 4, i64::MAX as u64 + 1, u64::MAX] {
+                let message = format!("offset={offset}");
+                assert!(
+                    writer.read_at(offset, 0).await.unwrap().is_empty(),
+                    "{message}"
+                );
+                assert!(
+                    sealed.read_at(offset, 0).await.unwrap().is_empty(),
+                    "{message}"
+                );
+                writer.read_into(&mut [], offset).await.expect(&message);
+                sealed.read_into(&mut [], offset).await.expect(&message);
+                assert!(writer.try_read_sync_into(&mut [], offset), "{message}");
+                assert!(sealed.try_read_sync_into(&mut [], offset), "{message}");
+                let (_, read) = writer
+                    .read_up_to(offset, 0, super::IoBufMut::default())
+                    .await
+                    .unwrap();
+                assert_eq!(read, 0, "{message}");
+
+                // An empty range is in bounds in a batch as well.
+                let mut buf = [0u8; 2];
+                let ranges = [(1, 2), (offset, 0)];
+                writer
+                    .read_ranges_into(&mut buf, &ranges)
+                    .await
+                    .expect(&message);
+                assert_eq!(&buf, b"bc", "{message}");
+                let misses = writer.try_read_ranges_sync_into(&mut buf, &ranges);
+                assert!(!misses.contains(&1), "{message}");
+            }
+
+            // A nonempty read past the end still fails.
+            assert!(matches!(
+                writer.read_at(3, 1).await,
+                Err(super::Error::BlobInsufficientLength)
+            ));
+            assert!(matches!(
+                writer.read_ranges_into(&mut [0], &[(3, 1)]).await,
+                Err(super::Error::BlobInsufficientLength)
+            ));
+        });
+    }
+
+    #[test]
     fn test_reads_cross_buffer_chunks_and_cache() {
         deterministic::Runner::default().start(|context| async move {
-            let cache = super::CacheRef::new(PAGE_SIZE, NZUsize!(4));
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(4));
             let (blob, size) = context
                 .open("test_partition", b"chunk_reads")
                 .await
@@ -545,7 +683,7 @@ mod tests {
     #[test]
     fn test_read_ranges_into_mixed_lengths_and_tail() {
         deterministic::Runner::default().start(|context| async move {
-            let cache = super::CacheRef::new(PAGE_SIZE, NZUsize!(1));
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(1));
             let (blob, size) = context.open("test_partition", b"ranges").await.unwrap();
             let page = PAGE_SIZE.get() as usize;
             let mut writer = Writer::new(blob, size, BUFFER_SIZE, cache.clone())
@@ -618,7 +756,7 @@ mod tests {
     fn test_view_try_read_sync_straddles_cache_and_tail() {
         let executor = deterministic::Runner::default();
         executor.start(|context: deterministic::Context| async move {
-            let cache_ref = super::CacheRef::new(PAGE_SIZE, NZUsize!(BUFFER_SIZE));
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(BUFFER_SIZE));
             let (blob, blob_size) = context
                 .open("test_partition", b"view_straddle")
                 .await
