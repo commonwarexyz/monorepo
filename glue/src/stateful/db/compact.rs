@@ -1,4 +1,4 @@
-//! [`Qmdb`] implementation for QMDB [`compact`](commonware_storage::qmdb::compact) databases.
+//! [`Qmdb`] implementation for QMDB [`compact`] databases.
 //!
 //! Compact databases retain only the current Merkle peaks. Batches support merkleization but no
 //! historical reads. Keyless batches add operations with `append` and immutable batches with
@@ -13,7 +13,7 @@ use commonware_storage::{
     merkle::{Family, Location},
     qmdb::{
         Error,
-        compact::{Db, MerkleizedBatch, Operation, UnmerkleizedBatch},
+        compact::{self, Db, MerkleizedBatch, Operation, UnmerkleizedBatch},
         sync,
     },
 };
@@ -55,6 +55,7 @@ where
 {
     type Batch = UnmerkleizedBatch<F, H, O, S>;
     type MerkleizedBatch = MerkleizedBatch<F, H::Digest, O, S>;
+    type Snapshot = Arc<compact::Snapshot<F, E, O, H, S>>;
 
     fn new_batch(&self) -> Self::Batch {
         self.new_batch()
@@ -74,6 +75,11 @@ where
 
     async fn start_sync(self) -> Result<(Self, Handle<()>), Error<F>> {
         self.start_sync().await
+    }
+
+    async fn snapshot(self) -> Result<(Self, Self::Snapshot), Error<F>> {
+        let (db, snapshot) = self.snapshot().await?;
+        Ok((db, Arc::new(snapshot)))
     }
 }
 
@@ -763,7 +769,7 @@ mod tests {
             let batch = UnmerkleizedTrait::merkleize(batch).await.unwrap();
             DatabaseSet::apply(&db, batch).await;
             let target = DatabaseSet::committed_targets(&db).await;
-            assert!(DatabaseSet::finalize(&db).await.durable().await);
+            assert!(DatabaseSet::finalize(&db).await.1.durable().await);
             drop(db);
             let db = <Shared<AdapterDb<O>> as DatabaseSet<_>>::init(
                 context.child("aligned_cap"),
