@@ -10,6 +10,7 @@ use crate::{
     aggregation::{scheme, types::Certificate},
     types::{Epoch, EpochDelta, Height, HeightDelta, Participant},
 };
+use commonware_codec::FixedSize as _;
 use commonware_cryptography::{
     Digest,
     certificate::{Provider, Scheme, Verifier},
@@ -158,7 +159,18 @@ impl<
 > Engine<E, P, D, A, Z, M, B, T>
 {
     /// Creates a new engine with the given context and configuration.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the signatures of the scheme are zero-sized.
     pub fn new(context: E, cfg: Config<P, D, A, Z, M, B, T>) -> Self {
+        // Acks carry signatures. A zero-sized signature, such as that of a verify-only indexed
+        // scheme, cannot authenticate one.
+        assert!(
+            <P::Scheme as Scheme>::Signature::SIZE > 0,
+            "scheme signatures must not be zero-sized"
+        );
+
         let metrics = metrics::Metrics::init(&context);
 
         Self {
@@ -991,7 +1003,11 @@ mod tests {
         simplex::mocks::wrapped::{Behavior, Scheme as WrappedScheme},
     };
     use commonware_actor::Feedback;
-    use commonware_cryptography::{Hasher as _, Sha256, certificate::mocks::Fixture, sha256};
+    use commonware_cryptography::{
+        Hasher as _, Sha256,
+        certificate::{Scoped, mocks::Fixture},
+        sha256,
+    };
     use commonware_p2p::utils::mocks::{NoopBlocker, inert_channel};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
@@ -1064,6 +1080,70 @@ mod tests {
         assert!(replay.next().await.is_none());
         engine.journal = Some(replay.finish().expect("replay failed"));
         engine
+    }
+
+    /// An index over one scheme. Its scheme verifies certificates. It signs nothing and no
+    /// acknowledgement decodes under it.
+    #[allow(dead_code)]
+    mod verify_only {
+        use crate::{aggregation::scheme::ed25519, types::Epoch};
+
+        commonware_cryptography::impl_certificate_indexed!(
+            Epoch;
+            Ed25519 => ed25519::Scheme,
+        );
+    }
+
+    /// Reporter that ignores what an engine on a [verify_only] scheme reports.
+    #[derive(Clone)]
+    struct Ignore;
+
+    impl Reporter for Ignore {
+        type Activity = Activity<verify_only::Scheme, sha256::Digest>;
+
+        fn report(&mut self, _: Self::Activity) -> Feedback {
+            Feedback::Ok
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "scheme signatures must not be zero-sized")]
+    fn verify_only_scheme_is_refused() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(10));
+        runner.start(|mut context| async move {
+            let epoch = Epoch::new(111);
+            let Fixture { verifier, .. } =
+                ed25519::fixture(&mut context, b"aggregation-verify-only", 4);
+            let provider = mocks::Provider::new(verify_only::Config::Ed25519(
+                ed25519::Scheme::certificate_codec_config_unbounded(),
+            ));
+            assert!(provider.register(
+                epoch,
+                verify_only::Scheme::Ed25519(Scoped::verifier(Arc::new(verifier))),
+            ));
+            let _ = Engine::new(
+                context.child("engine"),
+                Config {
+                    monitor: mocks::Monitor::new(epoch),
+                    provider,
+                    automaton: mocks::Application::new(mocks::Strategy::Correct),
+                    reporter: Ignore,
+                    blocker: NoopBlocker::<commonware_cryptography::ed25519::PublicKey>::default(),
+                    priority_acks: false,
+                    rebroadcast_timeout: NonZeroDuration::new_panic(Duration::from_secs(1)),
+                    epoch_bounds: (EpochDelta::new(1), EpochDelta::new(1)),
+                    window: NonZeroU64::new(1).unwrap(),
+                    activity_timeout: HeightDelta::new(10),
+                    journal_partition: "aggregation-verify-only".to_string(),
+                    journal_write_buffer: NZUsize!(4096),
+                    journal_replay_buffer: NZUsize!(4096),
+                    journal_heights_per_section: NonZeroU64::new(6).unwrap(),
+                    journal_compression: None,
+                    journal_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
+                    strategy: Sequential,
+                },
+            );
+        });
     }
 
     #[test]
