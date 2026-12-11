@@ -28,8 +28,6 @@ pub enum ProposalPolicy {
     /// Include the contiguous DA-voted frontier, bounded by the pipeline depth.
     #[default]
     Endorsed,
-    /// Include only the certified anchor.
-    Certified,
     /// Include the DA-voted frontier, anchored at the parent tip when it reaches the same block.
     TipAnchored,
 }
@@ -38,7 +36,6 @@ impl From<ProposalPolicy> for commonware_consensus::multimmit::config::ProposalP
     fn from(policy: ProposalPolicy) -> Self {
         match policy {
             ProposalPolicy::Endorsed => Self::Endorsed,
-            ProposalPolicy::Certified => Self::Certified,
             ProposalPolicy::TipAnchored => Self::TipAnchored,
         }
     }
