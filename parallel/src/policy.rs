@@ -219,6 +219,9 @@ pub(super) struct SpawnPlan {
     pub(super) placement: Option<Placement>,
     /// Whether the caller times the job and reports the samples.
     pub(super) measure: bool,
+    /// Whether the calling thread's inline burst budget spilled an inline choice to the pool.
+    /// Descendant placement may still time the worker job, and the caller skips the round trip.
+    pub(super) spilled: bool,
 }
 
 impl SpawnPlan {
@@ -229,6 +232,7 @@ impl SpawnPlan {
             spawner: Spawner::Outside,
             placement: None,
             measure: false,
+            spilled: false,
         }
     }
 }
@@ -394,7 +398,7 @@ impl Policy {
         // never changes when the callers that share the entry probe, and neither the clock nor
         // the thread-local is touched under the entry's lock.
         let mut entry = self.spawn_entries.entry(key).or_default();
-        let bounds = entry.outside_bounds();
+        let bound = entry.outside_bound();
         let cold;
         (plan.execution, plan.measure, cold) =
             entry.choose_with_seed(Spawner::Outside, SPAWN_INLINE_BUDGET_NS);
@@ -402,9 +406,7 @@ impl Policy {
 
         // A micro-job that is not measured stays inline without a clock read or a token. The
         // floor that every allowance keeps always covers it.
-        let micro = bounds
-            .map(|(bound, _)| bound)
-            .filter(|&bound| bound <= SPAWN_INLINE_FLOOR_NS);
+        let micro = bound.filter(|&bound| bound <= SPAWN_INLINE_FLOOR_NS);
         if let Some(bound) = micro
             && plan.execution == SpawnExecution::Inline
             && !plan.measure
@@ -421,12 +423,13 @@ impl Policy {
                 let mut budget = budget.borrow_mut();
                 budget.advance_to(now);
                 if plan.execution == SpawnExecution::Inline
-                    && bounds.is_some_and(|(_, spill_bound)| budget.spills(spill_bound))
+                    && bound.is_some_and(|bound| budget.spills(bound))
                 {
                     // The cadence asked for an inline sample, so do not record an overlapped
                     // round trip when the budget spills the call to the pool.
                     plan.execution = SpawnExecution::Offload;
                     plan.measure = false;
+                    plan.spilled = true;
                 }
                 match plan.execution {
                     SpawnExecution::Inline => {
@@ -477,12 +480,16 @@ impl Policy {
         plan: SpawnPlan,
         seed: bool,
     ) -> SpawnRecorder {
+        assert!(
+            !plan.spilled,
+            "a budget-spilled spawn must not record a round-trip sample"
+        );
         SpawnRecorder {
             policy: self.clone(),
             caller,
             len,
             parallelism,
-            plan,
+            spawner: plan.spawner,
             armed: seed,
         }
     }
@@ -607,6 +614,24 @@ impl Policy {
         self.spawn_entries
             .get(&key)
             .and_then(|entry| entry.job_ns.get())
+    }
+
+    /// The Wide and Local descendant-placement estimates, in nanoseconds, of the spawn entry for
+    /// this call site, or `None` when the entry does not exist.
+    #[cfg(test)]
+    pub(super) fn spawn_placement_estimates(
+        &self,
+        caller: &'static Location<'static>,
+        len: usize,
+        parallelism: usize,
+    ) -> Option<(Option<u64>, Option<u64>)> {
+        let key = Key::new(caller, len, len, parallelism);
+        self.spawn_entries.get(&key).map(|entry| {
+            (
+                entry.placement.wide_ns.get(),
+                entry.placement.local_ns.get(),
+            )
+        })
     }
 
     /// Whether descendant placement has been consulted or sampled for this call site.
@@ -782,7 +807,7 @@ pub(super) struct SpawnRecorder {
     caller: &'static Location<'static>,
     len: usize,
     parallelism: usize,
-    plan: SpawnPlan,
+    spawner: Spawner,
     armed: bool,
 }
 
@@ -792,12 +817,13 @@ impl SpawnRecorder {
     /// the job's own wall time feeds the hand-off overhead estimate, or the overhead estimate kept
     /// for workers when the job stayed in the submitter's own pool.
     ///
-    /// A seed claimed after an earlier one outlived its interval can land second, and its round
-    /// trip can hold the queueing of the burst it rode in. So a seed's sample is dropped when the
-    /// overhead is already seeded.
+    /// A second seed claimed after an earlier one outlived its interval can arrive in either
+    /// order. Once an overhead sample exists, a later seed is recorded only when it is strictly
+    /// lower, while any equal or slower duplicate seed is dropped.
     pub(super) fn record_round_trip(mut self, round_trip: Duration, job: Duration) {
         let seed = core::mem::take(&mut self.armed);
-        let spawner = self.plan.spawner;
+        let spawner = self.spawner;
+        let sample = nanos(round_trip.saturating_sub(job));
         self.policy
             .record_spawn(self.caller, self.len, self.parallelism, |entry| {
                 entry.seed_in_flight[spawner as usize] = 0;
@@ -805,10 +831,10 @@ impl SpawnRecorder {
                     Spawner::Worker => &mut entry.own_overhead_ns,
                     Spawner::Outside => &mut entry.overhead_ns,
                 };
-                if seed && overhead_ns.get().is_some() {
+                if seed && overhead_ns.get().is_some_and(|current| sample >= current) {
                     return;
                 }
-                overhead_ns.record(nanos(round_trip.saturating_sub(job)));
+                overhead_ns.record(sample);
             });
     }
 }
@@ -816,12 +842,8 @@ impl SpawnRecorder {
 impl Drop for SpawnRecorder {
     fn drop(&mut self) {
         if self.armed {
-            self.policy.cancel_spawn_seed(
-                self.caller,
-                self.len,
-                self.parallelism,
-                self.plan.spawner,
-            );
+            self.policy
+                .cancel_spawn_seed(self.caller, self.len, self.parallelism, self.spawner);
         }
     }
 }
@@ -1208,22 +1230,19 @@ struct SpawnEntry {
 }
 
 impl SpawnEntry {
-    /// Returns `(bound, spill_bound)` for a caller outside the pool, or `None` until both outside
-    /// offload estimates exist. `bound` is the job's estimated inline wall time. `spill_bound` is
-    /// the cost checked against [`OutsideBudget`] when the entry chooses inline: `bound` when
-    /// inline is preferred, or `job_ns` when offload is preferred and the inline choice is a
-    /// recovery probe.
-    fn outside_bounds(&self) -> Option<(u64, u64)> {
+    /// Returns the cost checked against [`OutsideBudget`] for a caller outside the pool, or `None`
+    /// until both outside offload estimates exist: the inline wall-time estimate when inline is
+    /// preferred, or `job_ns` when offload is preferred and an inline choice is a recovery probe.
+    fn outside_bound(&self) -> Option<u64> {
         let (Some(overhead_ns), Some(job_ns)) = (self.overhead_ns.get(), self.job_ns.get()) else {
             return None;
         };
         let bound = self.inline_ns.get().unwrap_or(job_ns);
-        let spill_bound = if bound > overhead_ns.min(SPAWN_INLINE_BUDGET_NS) {
-            job_ns
+        if bound > overhead_ns.min(SPAWN_INLINE_BUDGET_NS) {
+            Some(job_ns)
         } else {
-            bound
-        };
-        Some((bound, spill_bound))
+            Some(bound)
+        }
     }
 
     /// Decides, on `spawner`'s cadence, whether its call runs inline or offloaded and whether the
@@ -1562,6 +1581,7 @@ mod tests {
             spawner,
             placement: None,
             measure,
+            spilled: false,
         }
     }
 
@@ -4773,6 +4793,33 @@ mod tests {
             wrapped.spawn_overhead_estimates(location, 64, PARALLELISM),
             Some((Some(50_000), None))
         );
+
+        // If either seed lands first with transient queue wait, a strictly lower duplicate seed
+        // observed second still records downward.
+        for reverse in [true, false] {
+            let pair = Policy::default();
+            let (lead_plan, _) =
+                pair.choose_spawn_with_seed(location, 64, PARALLELISM, Spawner::Outside);
+            let lead_seed = pair.spawn_recorder(location, 64, PARALLELISM, lead_plan, true);
+            for _ in 1..RESAMPLE_INTERVAL {
+                let _ = pair.choose_spawn(location, 64, PARALLELISM, Spawner::Outside);
+            }
+            let (late_plan, late_cold) =
+                pair.choose_spawn_with_seed(location, 64, PARALLELISM, Spawner::Outside);
+            assert!(late_cold && late_plan.measure);
+            let late_seed = pair.spawn_recorder(location, 64, PARALLELISM, late_plan, true);
+            if reverse {
+                late_seed.record_round_trip(Duration::from_millis(25), Duration::from_micros(100));
+                lead_seed.record_round_trip(Duration::from_micros(150), Duration::from_micros(100));
+            } else {
+                lead_seed.record_round_trip(Duration::from_millis(25), Duration::from_micros(100));
+                late_seed.record_round_trip(Duration::from_micros(150), Duration::from_micros(100));
+            }
+            assert_eq!(
+                pair.spawn_overhead_estimates(location, 64, PARALLELISM),
+                Some((Some(50_000), None))
+            );
+        }
     }
 
     /// Exercises `Policy::choose_outside_spawn` across the single-worker path and the micro-job
@@ -4955,6 +5002,11 @@ mod tests {
                     probed_offload += 1;
                 }
                 assert_eq!(plan.measure, expected_measure, "call {call}");
+                assert_eq!(
+                    plan.spilled,
+                    expected.execution == SpawnExecution::Inline,
+                    "call {call}"
+                );
             } else {
                 assert_eq!(
                     shared.choose_spawn(location, 64, PARALLELISM, Spawner::Outside),
@@ -4993,7 +5045,8 @@ mod tests {
         let drain = Location::caller();
         let cold = Location::caller();
 
-        // Control: with nothing outstanding the boundary call probes inline.
+        // Control: with nothing outstanding the boundary call probes inline. Because the worker
+        // estimate fits the micro-job floor, the timed probe leaves no overlap token.
         let control = seeded(
             micro_site,
             Duration::from_micros(2),
@@ -5002,7 +5055,8 @@ mod tests {
         let (plan, _, inline, _) = control.choose_outside_spawn(micro_site, 64, PARALLELISM);
         assert_eq!(plan.execution, SpawnExecution::Inline);
         assert!(plan.measure);
-        drop(inline.unwrap().finish());
+        assert!(!plan.spilled);
+        assert!(inline.unwrap().finish().1.is_none());
 
         // With an offloaded spawn outstanding and a full allowance, a 200us worker job still fits
         // the allowance and probes inline despite the 15ms inline estimate.
@@ -5016,7 +5070,8 @@ mod tests {
         let (plan, _, inline, _) = undrained.choose_outside_spawn(medium_site, 64, PARALLELISM);
         assert_eq!(plan.execution, SpawnExecution::Inline);
         assert!(plan.measure);
-        drop(inline.unwrap().finish());
+        assert!(!plan.spilled);
+        assert!(inline.unwrap().finish().1.is_some());
         drop(held);
 
         // Drain this thread's allowance to the floor while keeping an offload token outstanding.
@@ -5047,11 +5102,13 @@ mod tests {
         let (_, _, _, held) = drained.choose_outside_spawn(cold, 64, PARALLELISM);
         assert!(held.is_some());
 
-        // The 2us worker job fits the floor allowance, so its recovery probe still runs inline.
+        // The 2us worker job fits the floor allowance, so its recovery probe still runs inline
+        // without leaving an overlap token.
         let (plan, _, inline, _) = drained.choose_outside_spawn(micro_site, 64, PARALLELISM);
         assert_eq!(plan.execution, SpawnExecution::Inline);
         assert!(plan.measure);
-        drop(inline.unwrap().finish());
+        assert!(!plan.spilled);
+        assert!(inline.unwrap().finish().1.is_none());
 
         // A 200us worker job exceeds the floor allowance, so its probe spills without measuring an
         // overlapped round trip.
@@ -5063,6 +5120,7 @@ mod tests {
         let (plan, _, inline, token) = spilled.choose_outside_spawn(medium_site, 64, PARALLELISM);
         assert_eq!(plan.execution, SpawnExecution::Offload);
         assert!(!plan.measure);
+        assert!(plan.spilled);
         assert!(inline.is_none());
         drop((token, held, draining));
     }

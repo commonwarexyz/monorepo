@@ -1993,9 +1993,9 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     //                             otherwise +--> Wide
                     //
                     // An unseeded entry takes its round-trip samples from the calls that claim
-                    // its cold seed. Its other calls take none, even when the descendant placement
-                    // below asks to time the job, so the followers of a cold burst do not add
-                    // their queue tail to the hand-off overhead.
+                    // its cold seed, and a call the caller's inline budget spilled takes none.
+                    // Descendant placement below may still ask the worker to time the job,
+                    // without adding cold-burst or spilled queue tail to the hand-off overhead.
                     let seed = cold && plan.measure;
                     let (queued, placement, lease) = match own {
                         Some(placement @ rayon::Placement::Local(group)) => {
@@ -2022,7 +2022,8 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                             (wide, placement, lease.into_wide())
                         }
                     };
-                    let measure_round_trip = if cold { seed } else { plan.measure };
+                    let measure_round_trip =
+                        !plan.spilled && if cold { seed } else { plan.measure };
                     let spawn_start = measure_round_trip.then(Instant::now);
                     let (tx, mut rx) = oneshot::channel();
                     let s = self.clone();
@@ -3316,6 +3317,7 @@ mod test {
                         spawner: crate::policy::Spawner::Outside,
                         placement: Some(placement),
                         measure: true,
+                        spilled: false,
                     },
                     Duration::from_millis(if preferred { 2 } else { 8 }),
                 );
@@ -3418,6 +3420,7 @@ mod test {
                     spawner: crate::policy::Spawner::Outside,
                     placement: Some(crate::policy::Placement::Wide),
                     measure: true,
+                    spilled: false,
                 },
                 Duration::from_millis(8),
             );
@@ -3887,6 +3890,7 @@ mod test {
                     spawner: crate::policy::Spawner::Outside,
                     placement: None,
                     measure: true,
+                    spilled: false,
                 }
             );
             policy.record_spawn_job(
@@ -4105,6 +4109,7 @@ mod test {
             spawner: crate::policy::Spawner::Outside,
             placement: None,
             measure: true,
+            spilled: false,
         };
         policy.record_spawn_job(caller, 64, threads, seed, Duration::from_millis(2));
         policy.record_spawn_round_trip(
@@ -4126,6 +4131,163 @@ mod test {
             policy.spawn_overhead_estimates(caller, 64, threads),
             seeded,
             "a placement probe on a seeded entry must record its round trip"
+        );
+    }
+
+    /// When an outside thread's inline budget spills an inline choice onto a grouped pool,
+    /// descendant-placement timing still records worker job samples for Wide and Local without
+    /// recording an overlapped hand-off round trip.
+    #[test]
+    #[track_caller]
+    fn spawn_budget_spill_on_grouped_pool_times_placement_without_round_trip() {
+        #[track_caller]
+        fn spawn_at(
+            strategy: &Rayon,
+            len: usize,
+            run: bool,
+        ) -> (
+            &'static Location<'static>,
+            Option<impl core::future::Future<Output = bool> + Send + 'static>,
+        ) {
+            let loc = Location::caller();
+            if !run {
+                return (loc, None);
+            }
+            (
+                loc,
+                Some(strategy.spawn(len, |_| crate::rayon::current_thread_index().is_some())),
+            )
+        }
+
+        fn target_site(
+            strategy: &Rayon,
+            len: usize,
+            run: bool,
+        ) -> (
+            &'static Location<'static>,
+            Option<impl core::future::Future<Output = bool> + Send + 'static>,
+        ) {
+            spawn_at(strategy, len, run)
+        }
+
+        let strategy = synthetic(&[2, 2]);
+        strategy.groups.pool().broadcast(|_| {});
+        let policy = strategy.policy.as_ref().unwrap();
+        let enclosing_caller = Location::caller();
+        let threads = strategy.groups.pool().current_num_threads();
+        let (target_loc, _) = target_site(&strategy, 64, false);
+
+        // Seed len 64, len 1 << 16, and len 1 << 20 to prefer inline without seeding Wide or
+        // Local descendant placements.
+        let seed = crate::policy::SpawnPlan {
+            execution: crate::policy::SpawnExecution::Offload,
+            spawner: crate::policy::Spawner::Outside,
+            placement: None,
+            measure: true,
+            spilled: false,
+        };
+        let job = Duration::from_micros(200);
+        let overhead = Duration::from_nanos(900_003);
+        let burst_len = 1 << 16;
+        let burst_overhead = Duration::from_nanos(3_000_003);
+        for (site, len, ovh) in [
+            (target_loc, 64, overhead),
+            (target_loc, burst_len, burst_overhead),
+            (enclosing_caller, 1 << 20, overhead),
+        ] {
+            policy.record_spawn_job(site, len, threads, seed, job);
+            policy.record_spawn_round_trip(site, len, threads, seed, job + ovh, job);
+            policy.record_spawn_inline(site, len, threads, job);
+        }
+        let seeded = Some((Some(900_003), None));
+        let burst_seeded = Some((Some(3_000_003), None));
+        assert_eq!(
+            policy.spawn_overhead_estimates(target_loc, 64, threads),
+            seeded
+        );
+        assert_eq!(
+            policy.spawn_placement_estimates(target_loc, 64, threads),
+            Some((None, None))
+        );
+
+        // Run both phases inside an enclosing inline job on this thread so the allowance stays
+        // pinned at the floor without refilling while workers sleep. Thirteen sequential slots
+        // cover the Wide seed (0), the Local seed (1), the immediate loser probe (2), and the
+        // tenth preferred-path placement sample (12). After dropping the held token, two unpolled
+        // 16-job bursts each run item 0 inline and spill items 1..16 onto pool workers.
+        crate::topology::Groups::fake_domain(Some(0));
+        let enclosing_on_worker =
+            futures::executor::block_on(strategy.spawn(1 << 20, move |inner| {
+                let on_worker = crate::rayon::current_thread_index().is_some();
+                std::thread::sleep(Duration::from_millis(2));
+                let held = inner.spawn(1 << 22, |_| ());
+                assert!(crate::policy::outside_has_in_flight());
+                for call in 0..13 {
+                    let (_, fut) = target_site(&inner, 64, true);
+                    assert!(
+                        futures::executor::block_on(fut.unwrap()),
+                        "call {call} must spill onto a pool worker"
+                    );
+                    wait_until_asleep(inner.groups.pool());
+                    let inner_policy = inner.policy.as_ref().unwrap();
+                    if call == 0 {
+                        assert!(
+                            matches!(
+                                inner_policy.spawn_placement_estimates(target_loc, 64, threads),
+                                Some((Some(_), None))
+                            ),
+                            "first admitted spill must seed Wide placement"
+                        );
+                    } else if call == 1 {
+                        assert!(
+                            matches!(
+                                inner_policy.spawn_placement_estimates(target_loc, 64, threads),
+                                Some((Some(_), Some(_)))
+                            ),
+                            "second admitted spill must seed Local placement"
+                        );
+                    }
+                    assert_eq!(
+                        inner_policy.spawn_overhead_estimates(target_loc, 64, threads),
+                        seeded,
+                        "spilled call {call} must not record a hand-off round trip"
+                    );
+                }
+                drop(held);
+                wait_until_asleep(inner.groups.pool());
+                assert!(!crate::policy::outside_has_in_flight());
+
+                for round in 0..2 {
+                    let burst: Vec<_> = (0..16)
+                        .map(|_| target_site(&inner, burst_len, true).1.unwrap())
+                        .collect();
+                    let outcomes = futures::executor::block_on(futures::future::join_all(burst));
+                    wait_until_asleep(inner.groups.pool());
+                    assert!(
+                        !outcomes[0],
+                        "burst {round} lead item must run inline before a token is live"
+                    );
+                    let offloaded = outcomes.into_iter().filter(|&w| w).count();
+                    assert_eq!(
+                        offloaded, 15,
+                        "burst {round} items 1..16 must spill from the floor-pinned allowance"
+                    );
+                }
+                on_worker
+            }));
+        crate::topology::Groups::fake_domain(None);
+        assert!(!enclosing_on_worker);
+        assert!(
+            matches!(
+                policy.spawn_placement_estimates(target_loc, burst_len, threads),
+                Some((Some(_), Some(_)))
+            ),
+            "spilled bursts must seed both Wide and Local descendant placements"
+        );
+        assert_eq!(
+            policy.spawn_overhead_estimates(target_loc, burst_len, threads),
+            burst_seeded,
+            "spilled bursts on grouped pool must not move hand-off overhead"
         );
     }
 
