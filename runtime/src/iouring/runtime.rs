@@ -149,7 +149,8 @@
 //! services I/O and timers, and applies a bounded batch of mailbox messages.
 //! Deferred callbacks run between these phases. A turn observes its worker's
 //! word after the polls and before it checks any source of work. A pool worker
-//! sizes its batches so that a turn lasts about [`BATCH_TIME`]. While the
+//! sizes its batches so that a turn lasts about [`BATCH_TIME`], and ends a
+//! batch early when its next sleep or request deadline comes due. While the
 //! latest service pass left due sleeps, request deadlines, cancellations, or
 //! kernel task work behind, it also ends its batch once it has polled for
 //! [`BACKLOG_SLICE`] and its run queue has room. A pool worker's service also
@@ -314,21 +315,36 @@ const BATCH_SIZE: usize = 64;
 /// and I/O completions, served by those passes, wait about as long behind long
 /// polls as behind short ones.
 ///
-/// A batch that polls its full size is timed from the service pass before it
-/// to the pass after it, by the time samples those passes take anyway, so it
-/// reads no clock of its own. Its time therefore includes the turn's service
-/// pass, root poll, messages and callbacks. The next batch's size is scaled so
-/// that a turn lasts about this long: it shrinks at once, grows at most
-/// twofold, and stays between one poll and [`BATCH_SIZE`]. Polls short enough
-/// to fill a batch within this time keep [`BATCH_SIZE`]. The size cannot tell
-/// the turn's other work from its polls, so while a turn's service pass or
-/// callbacks alone take about this long or more, the batch shrinks to a few
-/// polls, and to one once they take twice as long, which keeps the passes as
-/// close as that work allows. A batch that ends before its full size because
-/// the run queue emptied or the backlog slice ran out is not timed and leaves
-/// the size, while one whose last poll also used up the slice is timed. Nor is
-/// the first batch after an idle wait, which follows no pass: the wait leaves
-/// the time unread until the next pass, as it does for sleeps.
+/// A batch that its limit ends, its paced size or the deadline cap below, is
+/// timed from the service pass before it to the pass after it, by the time
+/// samples those passes take anyway, so it reads no clock of its own. The time
+/// per poll it gives therefore includes the turn's service pass, root poll,
+/// messages and callbacks. The size is set so that the next turn lasts about
+/// this long, and stays between one poll and [`BATCH_SIZE`]: any timed batch
+/// can shrink it at once, and only one that polled its full size can grow it,
+/// at most twofold. Polls short enough to fill a batch within this time keep
+/// [`BATCH_SIZE`]. The size cannot tell the turn's other work from its polls,
+/// so while a turn's service pass or callbacks alone take about this long or
+/// more, the batch shrinks to a few polls, and to one once they take twice as
+/// long, which keeps the passes as close as that work allows. A batch that
+/// ends before its limit because the run queue emptied or the backlog slice
+/// ran out is not timed and changes nothing, while one whose last poll also
+/// used up the slice is timed. Nor is the first batch after an idle wait,
+/// which follows no pass: the wait leaves the time unread until the next pass,
+/// as it does for sleeps.
+///
+/// Only a service pass fires a sleep, so a batch also ends about when the
+/// worker's earliest sleep or request deadline comes due: its polls are capped
+/// at those that fit between the latest pass and that deadline, at the time per
+/// poll of the latest timed batch, capped or not, so a worker whose every batch
+/// the cap ends still follows its polls' length. Without the cap a sleep that
+/// comes due just after a pass waits a whole batch, and a task that sleeps
+/// again right after each wake, for a period that is a multiple of the turn's
+/// length, comes due just after a pass every time. The cap reads no clock. It
+/// takes the cached deadline bounds at the batch's start, which can be early,
+/// costing an extra pass, and do not see a sleep or request registered during
+/// the batch. It stays off until a batch has been timed, and for the first
+/// batch after an idle wait.
 const BATCH_TIME: Duration = Duration::from_micros(500);
 
 /// Polling time after which a pool worker whose latest service pass left work
@@ -358,7 +374,8 @@ const BATCH_TIME: Duration = Duration::from_micros(500);
 /// callbacks of the turn. A pass into a full run queue could fire only one
 /// sleep, whose wake would overflow the queue. A budget's pass is short next to
 /// the slice, so tasks keep most of the worker while a backlog drains. A batch
-/// still ends earlier at its paced size or at an empty queue.
+/// still ends earlier at its paced size, at the deadline cap or at an empty
+/// queue.
 ///
 /// [`BUDGET`]: super::wheel::BUDGET
 const BACKLOG_SLICE: Duration = Duration::from_micros(50);
@@ -1212,7 +1229,7 @@ pub struct Worker {
     ///
     /// [`Wheel::bound`]: super::wheel::Wheel::bound
     backlog: bool,
-    /// The size of this worker's batches of task polls.
+    /// The size and limit of this worker's batches of task polls.
     batches: Batches,
     /// This worker's share of the pending-operations gauge as last reported:
     /// the requests its driver tracked after its latest service pass or its
@@ -1628,8 +1645,8 @@ impl Worker {
 
     /// Run a service pass (see [`Local::service`]), record whether it left a
     /// backlog, report the requests still pending, time the batch before it if
-    /// it polled its full size, and return whether kernel service was deferred
-    /// to an idle wait.
+    /// its limit ended it, and return whether kernel service was deferred to an
+    /// idle wait.
     fn service(&mut self, defer_kernel_service: bool) -> bool {
         let Service {
             kernel_deferred,
@@ -1791,7 +1808,7 @@ impl Worker {
                 // budgeted passes keep pace however long each poll runs.
                 let slice_end = self.backlog.then(|| Instant::now() + BACKLOG_SLICE);
 
-                let limit = self.batches.limit();
+                let limit = self.batches.limit(|| self.local.borrow().next_deadline());
                 let mut polled = 0;
                 while polled < limit {
                     let Some(runnable) = self.next_runnable(shift) else {
@@ -2035,7 +2052,7 @@ impl Worker {
             // time stale leaves the clock read to such a poll, so a turn that
             // only repolls registered sleeps reads no clock for them. The pick
             // cadence forgets the wait as well, and the wait leaves the next
-            // batch untimed.
+            // batch untimed and uncapped.
             self.local.borrow_mut().mark_clock_stale();
             if let Some(shift) = &mut shift {
                 shift.rest();
@@ -2045,17 +2062,21 @@ impl Worker {
     }
 }
 
-/// The size of a pool worker's batches of task polls, paced so that a turn
-/// lasts about [`BATCH_TIME`].
+/// The size and limit of a pool worker's batches of task polls, paced so that
+/// a turn lasts about [`BATCH_TIME`] and capped at the worker's next deadline.
 struct Batches {
-    /// Task polls in the next batch.
+    /// Task polls in the next batch unless a deadline caps it.
     size: usize,
     /// When the latest service pass sampled the time, unless the worker waited
     /// idle since, which would make the next batch read as long.
     last_pass: Option<Instant>,
-    /// Whether a batch polled its full size since the latest pass, for the
-    /// next pass to time.
-    ended: bool,
+    /// The polls of a batch that its limit ended since the latest pass, and
+    /// whether that limit was the paced size, for the next pass to time.
+    ended: Option<(usize, bool)>,
+    /// The polls of the latest timed batch and the nanoseconds from the pass
+    /// before it to the pass after it, which give the time per poll that caps
+    /// a batch at the worker's next deadline. No polls before the first.
+    timed: (u64, u64),
 }
 
 impl Batches {
@@ -2064,14 +2085,41 @@ impl Batches {
         Self {
             size: BATCH_SIZE,
             last_pass: None,
-            ended: false,
+            ended: None,
+            timed: (0, 0),
         }
     }
 
-    /// Polls the next batch may make: its paced size.
+    /// Polls the next batch may make: its paced size, capped so that the batch
+    /// ends about when the earliest sleep or request deadline after the latest
+    /// pass, from `next_deadline`, comes due, at the time per poll of the
+    /// latest timed batch. Without a timed batch or after an idle wait, it is
+    /// the paced size and `next_deadline` is not called. At least one.
     #[inline]
-    const fn limit(&self) -> usize {
-        self.size
+    fn limit(&self, next_deadline: impl FnOnce() -> Option<Instant>) -> usize {
+        let Some(start) = self.last_pass else {
+            return self.size;
+        };
+        let (polls, elapsed) = self.timed;
+        if polls == 0 {
+            return self.size;
+        }
+
+        // The deadline caps the batch when fewer than its paced size of polls,
+        // each taking elapsed / polls, fit before it, which needs a division
+        // only then. A cap that ends the batch just before the deadline leaves
+        // the next batch one poll, after which a pass fires it.
+        match next_deadline() {
+            Some(deadline) if deadline > start => {
+                let fit = deadline.nanos_since(start).saturating_mul(polls);
+                if fit < (self.size as u64).saturating_mul(elapsed) {
+                    fit.div_ceil(elapsed) as usize
+                } else {
+                    self.size
+                }
+            }
+            _ => self.size,
+        }
     }
 
     /// Record a batch that made `polled` polls of its `limit`. Only a batch
@@ -2080,42 +2128,54 @@ impl Batches {
     #[inline]
     const fn end(&mut self, polled: usize, limit: usize) {
         if polled == limit {
-            self.ended = true;
+            self.ended = Some((polled, limit == self.size));
         }
     }
 
     /// Record a service pass that sampled `now`, and time the batch before it
-    /// from the pass before that, if it polled its full size.
+    /// from the pass before that, if its limit ended it.
     #[inline]
     fn pass(&mut self, now: Instant) {
-        if mem::take(&mut self.ended)
+        if let Some((polled, full)) = self.ended.take()
             && let Some(start) = self.last_pass
         {
-            self.pace(now.nanos_since(start).max(1));
+            self.pace(polled, full, now.nanos_since(start).max(1));
         }
         self.last_pass = Some(now);
     }
 
-    /// Forget the latest pass after an idle wait, so the next batch is not
-    /// timed.
+    /// Forget the latest pass after an idle wait, so the next batch is neither
+    /// timed nor capped.
     #[inline]
     const fn rest(&mut self) {
         self.last_pass = None;
     }
 
-    /// Size the next batch from a full batch that took `elapsed` nanoseconds
-    /// from pass to pass, so that a turn lasts about [`BATCH_TIME`].
+    /// Take the time per poll from a batch of `polled` polls that took
+    /// `elapsed` nanoseconds from pass to pass, and size the next batch so that
+    /// a turn lasts about [`BATCH_TIME`]. Any timed batch can shrink the size,
+    /// and only one that polled the full paced size, `full`, can grow it.
     #[inline(never)]
-    fn pace(&mut self, elapsed: u64) {
-        // The size changes if the batch took longer than the target, or if it
-        // may grow. Otherwise it stays, without a division.
+    fn pace(&mut self, polled: usize, full: bool, elapsed: u64) {
+        let polls = polled as u64;
+        self.timed = (polls, elapsed);
+
+        // The size changes if the paced size would take longer than the target
+        // at this time per poll, or if a full batch below the maximum may grow.
+        // Otherwise it stays, without a division.
         let target = BATCH_TIME.as_nanos() as u64;
-        if elapsed > target || self.size < BATCH_SIZE {
-            // Shrink at once, grow at most twofold, so a few short polls do
-            // not send a worker of long polls back to a full batch.
-            let polls = self.size as u64;
+        let size = self.size as u64;
+        if size.saturating_mul(elapsed) > polls * target || (full && size < BATCH_SIZE as u64) {
+            // Shrink at once after any timed batch, so a worker whose batches
+            // a deadline caps still follows polls that turn long. Grow at most
+            // twofold, after a full batch only, so a few short polls do not
+            // send a worker of long polls back to a full batch.
             let next = ((polls * target + elapsed / 2) / elapsed).clamp(1, BATCH_SIZE as u64);
-            self.size = next.min(2 * polls) as usize;
+            self.size = if full {
+                next.min(2 * polls)
+            } else {
+                next.min(size)
+            } as usize;
         }
     }
 }

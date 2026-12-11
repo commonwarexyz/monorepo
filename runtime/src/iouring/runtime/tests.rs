@@ -5263,9 +5263,16 @@ fn test_slow_callbacks_shrink_the_batch_until_they_end() {
 }
 
 /// Run a batch on `batches` that makes `polled` polls, or its limit if that is
-/// fewer, followed by a pass `took` after the latest one, at `at`.
-fn run_batch(batches: &mut Batches, at: &mut Instant, polled: usize, took: Duration) {
-    let limit = batches.limit();
+/// fewer, with `deadline` as the worker's next deadline, followed by a pass
+/// `took` after the latest one, at `at`.
+fn run_batch(
+    batches: &mut Batches,
+    at: &mut Instant,
+    polled: usize,
+    took: Duration,
+    deadline: Option<Instant>,
+) {
+    let limit = batches.limit(|| deadline);
     batches.end(polled.min(limit), limit);
     *at += took;
     batches.pass(*at);
@@ -5286,32 +5293,177 @@ fn test_batches_pace_full_batches_by_time() {
 
     // Short polls keep full batches.
     let short = Duration::from_micros(1);
-    run_batch(&mut batches, &mut at, usize::MAX, BATCH_SIZE as u32 * short);
+    run_batch(
+        &mut batches,
+        &mut at,
+        usize::MAX,
+        BATCH_SIZE as u32 * short,
+        None,
+    );
     assert_eq!(batches.size, BATCH_SIZE);
 
     // A full batch of long polls shrinks the size at once to those that fit.
-    run_batch(&mut batches, &mut at, usize::MAX, BATCH_SIZE as u32 * POLL);
+    run_batch(
+        &mut batches,
+        &mut at,
+        usize::MAX,
+        BATCH_SIZE as u32 * POLL,
+        None,
+    );
     let paced = (BATCH_TIME.as_micros() / POLL.as_micros()) as usize;
     assert_eq!(batches.size, paced);
 
     // A batch that ends before its limit, however long it took, and the first
     // batch after an idle wait leave the size.
-    run_batch(&mut batches, &mut at, 2, 100 * POLL);
+    run_batch(&mut batches, &mut at, 2, 100 * POLL, None);
     assert_eq!(batches.size, paced);
     batches.rest();
-    run_batch(&mut batches, &mut at, usize::MAX, 100 * POLL);
+    run_batch(&mut batches, &mut at, usize::MAX, 100 * POLL, None);
     assert_eq!(batches.size, paced);
 
     // Polls far longer than the target leave one poll.
-    run_batch(&mut batches, &mut at, usize::MAX, 100 * POLL);
+    run_batch(&mut batches, &mut at, usize::MAX, 100 * POLL, None);
     assert_eq!(batches.size, 1);
 
     // Short polls grow the size at most twofold per full batch, up to the
     // maximum.
     for size in [2, 4, 8, 16, 32, 64, 64] {
-        run_batch(&mut batches, &mut at, usize::MAX, short);
+        run_batch(&mut batches, &mut at, usize::MAX, short, None);
         assert_eq!(batches.size, size);
     }
+}
+
+/// A deadline caps a batch at the polls that fit before it after the latest
+/// pass, at the time per poll of the latest timed batch, once a batch has been
+/// timed. A batch that the cap ends is timed too: it shrinks the size when its
+/// polls turned long, so a worker whose every batch a deadline caps does not
+/// keep a size that long polls stretch over milliseconds, but it never grows
+/// the size.
+#[test]
+fn test_batches_cap_at_the_next_deadline() {
+    let mut batches = Batches::new();
+    let mut at = Instant::now();
+    batches.pass(at);
+
+    // Before any batch is timed, a near deadline leaves the paced size.
+    let us = Duration::from_micros(1);
+    assert_eq!(batches.limit(|| Some(at + us)), BATCH_SIZE);
+
+    // After a full batch of 1 us polls, a deadline 10 us after the pass fits
+    // 10 polls. One at the pass, or beyond the batch, leaves the size.
+    run_batch(
+        &mut batches,
+        &mut at,
+        usize::MAX,
+        BATCH_SIZE as u32 * us,
+        None,
+    );
+    assert_eq!(batches.size, BATCH_SIZE);
+    assert_eq!(batches.limit(|| Some(at + 10 * us)), 10);
+    assert_eq!(batches.limit(|| Some(at)), BATCH_SIZE);
+    assert_eq!(batches.limit(|| Some(at + 1000 * us)), BATCH_SIZE);
+
+    // The polls turn long in a batch that the cap ends: its 10 polls of
+    // 500 us shrink the size to one.
+    let deadline = at + 10 * us;
+    run_batch(
+        &mut batches,
+        &mut at,
+        usize::MAX,
+        10 * 500 * us,
+        Some(deadline),
+    );
+    assert_eq!(batches.size, 1);
+    assert_eq!(batches.limit(|| Some(at + 2000 * us)), 1);
+
+    // Once full batches of short polls have grown the size again, a batch the
+    // cap ends early never grows it, however short its polls.
+    run_batch(&mut batches, &mut at, usize::MAX, us, None);
+    run_batch(&mut batches, &mut at, usize::MAX, us, None);
+    assert_eq!(batches.size, 4);
+    let deadline = at + us;
+    run_batch(
+        &mut batches,
+        &mut at,
+        usize::MAX,
+        Duration::from_nanos(2),
+        Some(deadline),
+    );
+    assert_eq!(batches.timed.0, 2);
+    assert_eq!(batches.size, 4);
+
+    // After an idle wait, the batch is neither capped nor timed.
+    batches.rest();
+    assert_eq!(batches.limit(|| Some(at + us)), 4);
+}
+
+/// A task that sleeps again right after each wake, for a period of two paced
+/// turns, beside a task that requeues itself after short polls, wakes within
+/// a few of those polls of each deadline. Its sleep comes due within a batch,
+/// and the batch ends at the deadline rather than at its paced size. Otherwise
+/// each deadline would fall just after a pass, a few polls after the one that
+/// fired the previous sleep, and every wake would wait a whole batch, about
+/// `BATCH_TIME / POLL` polls.
+///
+/// Lateness is counted in the requeuing task's polls that start at or after
+/// the deadline before the wake, not in time, so a slow or preempted host,
+/// which stretches the polls and the batch alike, leaves the count alone.
+#[test]
+fn test_periodic_sleep_ends_the_batch_at_its_deadline() {
+    /// Time each poll of the requeuing task spins.
+    const POLL: Duration = Duration::from_micros(20);
+
+    /// Sleeps measured, after as many that let the batch size settle.
+    const SLEEPS: usize = 40;
+
+    Runner::new(config()).start(|context| async move {
+        // When each poll of the requeuing task started, in order, since the
+        // only worker runs it and the sleeper alike.
+        let starts = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let spinner = context.child("spinner").spawn({
+            let (starts, stop) = (starts.clone(), stop.clone());
+            move |_| async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let began = Instant::now();
+                    starts.lock().push(began);
+
+                    while began.elapsed() < POLL {
+                        std::hint::spin_loop();
+                    }
+
+                    reschedule().await;
+                }
+            }
+        });
+
+        let period = 2 * BATCH_TIME;
+        let sleeper = context.child("sleeper").spawn({
+            let starts = starts.clone();
+            move |context| async move {
+                let mut late = Vec::new();
+
+                for _ in 0..2 * SLEEPS {
+                    let deadline = Instant::now() + period;
+                    context.sleep(period).await;
+                    let starts = starts.lock();
+                    let before = starts.partition_point(|start| *start < deadline);
+                    late.push(starts.len() - before);
+                }
+
+                late
+            }
+        });
+
+        let mut late = sleeper.await.unwrap().split_off(SLEEPS);
+        stop.store(true, Ordering::Relaxed);
+        spinner.await.unwrap();
+
+        // Behind a whole batch, the median would be about 25 polls.
+        late.sort_unstable();
+        let median = late[SLEEPS / 2];
+        assert!(median <= 6, "median lateness of {median} polls");
+    });
 }
 
 /// A storm of sleeps due at once beside a task whose every poll outlasts the
