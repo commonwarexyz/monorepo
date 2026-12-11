@@ -24,7 +24,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    task::{Context, Waker},
+    task::{Context, Poll, Waker},
 };
 
 /// Replay `range` of `journal` and flatten the batches into one `(position, item)` entry per item,
@@ -2409,6 +2409,27 @@ impl Roll for variable::Journal<RollContext, u64> {
     }
 }
 
+/// Poll `future` until it completes or stalls, returning its output if it completed.
+///
+/// Deterministic storage defers a pending write or resize by waking the future that awaits it, so
+/// a poll that leaves the waker unwoken stalls on something else, such as a parked creation or
+/// sync.
+fn poll_until_stalled<F: Future>(future: F) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let waker = Waker::from(woken.clone());
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        woken.0.store(false, Ordering::Relaxed);
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return Some(output);
+        }
+        if !woken.0.load(Ordering::Relaxed) {
+            return None;
+        }
+    }
+}
+
 /// The storage controls of one rollover test run.
 struct Rig {
     /// The runtime's own context. It reaches storage behind the wrappers.
@@ -2462,9 +2483,7 @@ impl Rig {
             self.opens.defer(partition);
         }
         for i in 0..ROLL {
-            (journal, _) = journal
-                .append(&i)
-                .now_or_never()
+            (journal, _) = poll_until_stalled(journal.append(&i))
                 .expect("an append must not create the successor")
                 .unwrap();
         }
@@ -2485,7 +2504,7 @@ impl Rig {
         let mut future = std::pin::pin!(future);
         let mut stalls = 0;
         loop {
-            if let Some(output) = future.as_mut().now_or_never() {
+            if let Some(output) = poll_until_stalled(future.as_mut()) {
                 return (output, stalls);
             }
             stalls += 1;
@@ -2506,7 +2525,7 @@ impl Rig {
     fn drive_syncs<T>(&self, failing: &[String], future: impl Future<Output = T>) -> Option<T> {
         let mut future = std::pin::pin!(future);
         loop {
-            if let Some(output) = future.as_mut().now_or_never() {
+            if let Some(output) = poll_until_stalled(future.as_mut()) {
                 return Some(output);
             }
             let failed: usize = failing
@@ -2615,7 +2634,7 @@ fn test_rollover_leaves_successor_pending<J: Roll>(partition: &'static str) {
 
         // Polling the handle starts every creation, and the handle waits for them while the
         // journal keeps serving reads.
-        assert!((&mut handle).now_or_never().is_none());
+        assert!(poll_until_stalled(&mut handle).is_none());
         for partition in &partitions {
             assert_eq!(rig.opens.parked(partition), 1);
             assert_eq!(rig.blobs(partition).await, [0]);
@@ -2629,9 +2648,7 @@ fn test_rollover_leaves_successor_pending<J: Roll>(partition: &'static str) {
 
         // With the successor created, the next append does not wait.
         let position;
-        (journal, position) = journal
-            .append(&ROLL)
-            .now_or_never()
+        (journal, position) = poll_until_stalled(journal.append(&ROLL))
             .expect("an append after a completed sync handle must not wait")
             .unwrap();
         assert_eq!(position, ROLL);
@@ -2826,7 +2843,7 @@ fn test_variable_crash_after_data_successor_written() {
             // The append creates the data successor, writes the item to it, and stalls on the
             // offsets successor.
             let mut append = std::pin::pin!(journal.append(&large));
-            assert!(append.as_mut().now_or_never().is_none());
+            assert!(poll_until_stalled(append.as_mut()).is_none());
             assert_eq!(rig.opens.parked(&offsets), 1);
             assert_eq!(rig.blobs(&data).await, [0, 1]);
             assert_eq!(rig.blobs(&offsets).await, [0]);
@@ -2915,7 +2932,7 @@ fn test_failed_successor_creation_surfaces<J: Roll>(partition: &'static str) {
 
             // The handle starts every creation and completes once they have failed, without
             // reporting the failure.
-            assert!((&mut handle).now_or_never().is_none());
+            assert!(poll_until_stalled(&mut handle).is_none());
             for partition in &partitions {
                 rig.opens.resume(partition);
                 rig.opens.fail(partition);
@@ -2955,7 +2972,10 @@ fn test_removal_waits_for_successor<J: Roll>(partition: &'static str) {
 
             // The removal starts the creation and waits for it with every blob in place.
             let mut removal = tail_use.run(journal);
-            assert!(removal.as_mut().now_or_never().is_none(), "{tail_use:?}");
+            assert!(
+                poll_until_stalled(removal.as_mut()).is_none(),
+                "{tail_use:?}"
+            );
             for partition in &partitions {
                 assert_eq!(rig.blobs(partition).await, [0], "{tail_use:?}");
             }
@@ -3011,9 +3031,7 @@ fn test_failed_seal_sync_surfaces_before_successor<J: Roll>(partition: &'static 
             if appends {
                 rig.release(&partitions);
             }
-            let result = tail_use
-                .run(journal)
-                .now_or_never()
+            let result = poll_until_stalled(tail_use.run(journal))
                 .expect("the failed sync must surface without waiting for the successor");
             assert!(matches!(result, Err(Error::Runtime(_))), "{tail_use:?}");
             let expected: &[u64] = if appends { &[0, 1] } else { &[0] };
@@ -3176,7 +3194,7 @@ fn test_dropped_sync_handle_leaves_creation<J: Roll>(partition: &'static str) {
         rig.syncs.unblock();
         let partitions = J::blob_partitions(partition);
         let (journal, mut handle) = rig.roll::<J>(partition).await.start_sync().await.unwrap();
-        assert!((&mut handle).now_or_never().is_none());
+        assert!(poll_until_stalled(&mut handle).is_none());
         drop(handle);
         for partition in &partitions {
             assert_eq!(rig.opens.parked(partition), 1);
