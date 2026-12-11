@@ -304,6 +304,9 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
     /// on failure to efficiently identify invalid certificates. For
     /// non-batchable schemes, verifies each certificate individually.
     /// Empty input returns an empty result.
+    ///
+    /// A verifier that wraps another forwards this call, so the wrapped verifier decides how a
+    /// batch is verified.
     fn verify_certificates_bisect<'a, R, D>(
         &self,
         rng: &mut R,
@@ -684,6 +687,21 @@ impl<S: Scheme> Verifier for Scoped<S> {
         I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
     {
         self.scheme.verify_certificates(rng, certificates, strategy)
+    }
+
+    fn verify_certificates_bisect<'a, R, D>(
+        &self,
+        rng: &mut R,
+        certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
+        strategy: &impl Strategy,
+    ) -> Vec<bool>
+    where
+        R: CryptoRng,
+        D: Digest,
+        Self::Subject<'a, D>: Copy,
+    {
+        self.scheme
+            .verify_certificates_bisect(rng, certificates, strategy)
     }
 
     fn is_batchable() -> bool {

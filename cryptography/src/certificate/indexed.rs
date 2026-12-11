@@ -19,6 +19,29 @@
 //!
 //! Callers obtain storage codec configurations from the `Provider` via
 //! [`Provider::certificate_codec_config_unbounded`](crate::certificate::Provider::certificate_codec_config_unbounded).
+//!
+//! # Verification
+//!
+//! The scheme of a scope holds the native scheme of one variant, and every verification runs on
+//! that scheme. [`Verifier::verify_certificates_bisect`](crate::certificate::Verifier::verify_certificates_bisect)
+//! hands the certificates of the variant to the native scheme's own implementation, so a scope
+//! whose scheme verifies a batch at once does so whatever the other variants are:
+//!
+//! ```text
+//!   scope --> Scheme::A(native scheme of A)
+//!
+//!   verify_certificates_bisect   [ A(a0), A(a1), B(b0), A(a2) ]
+//!                                    |      |              |
+//!                                    v      v              v
+//!   native bisect of A           [   a0,    a1,            a2 ]   one batch if A batches,
+//!                                    |      |              |      else one by one
+//!                                    v      v              v
+//!   result                       [   r0,    r1,   false,   r2 ]
+//! ```
+//!
+//! A certificate of another variant is not valid in the scope. `is_batchable()` and
+//! `is_attributable()` have no scope to look at, so they answer for the type: `true` only if
+//! every variant's scheme answers `true`.
 
 use bytes::BufMut;
 use commonware_codec::{Buf, Error, FixedSize, Read, Write};
@@ -180,7 +203,8 @@ macro_rules! impl_certificate_indexed {
         /// callers can inspect the committee, while
         /// [`sign`](commonware_cryptography::certificate::Scheme::sign) always returns `None`.
         /// Its [`Signature`](commonware_cryptography::certificate::indexed::Signature) is
-        /// uninhabited, so it cannot drive an engine that votes.
+        /// uninhabited, so it cannot drive an engine that votes. Certificates are verified by
+        /// the native scheme, with its batch verification if it has one.
         #[derive(Clone, Debug)]
         pub enum Scheme {
             $(
@@ -348,6 +372,52 @@ macro_rules! impl_certificate_indexed {
                 }
             }
 
+            fn verify_certificates_bisect<'a, R, D>(
+                &self,
+                rng: &mut R,
+                certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
+                strategy: &impl $crate::certificate::indexed::__private::Strategy,
+            ) -> $crate::certificate::indexed::__private::Vec<bool>
+            where
+                R: $crate::certificate::indexed::__private::CryptoRng,
+                D: $crate::certificate::indexed::__private::Digest,
+                Self::Subject<'a, D>: ::core::marker::Copy,
+            {
+                match self {
+                    $(Self::$variant(scheme) => {
+                        // Collect the certificates of this era as native certificates.
+                        let mut native = $crate::certificate::indexed::__private::Vec::with_capacity(certificates.len());
+                        for &(subject, certificate) in certificates {
+                            #[allow(irrefutable_let_patterns)]
+                            if let Certificate::$variant(certificate) = certificate {
+                                native.push((subject, certificate));
+                            }
+                        }
+
+                        // The scheme of the era verifies them its own way.
+                        let verified = scheme.verify_certificates_bisect(rng, &native, strategy);
+                        if verified.len() == certificates.len() {
+                            return verified;
+                        }
+
+                        // A certificate of another era is not valid in this scope.
+                        let mut verified = verified.into_iter();
+                        certificates
+                            .iter()
+                            .map(|(_, certificate)| match certificate {
+                                Certificate::$variant(_) => verified
+                                    .next()
+                                    .expect("scheme must return one result per certificate"),
+                                #[allow(unreachable_patterns)]
+                                _ => false,
+                            })
+                            .collect()
+                    })+
+                }
+            }
+
+            /// Returns whether every era's scheme benefits from batch verification. An era
+            /// verifies with its own scheme whatever this returns.
             fn is_batchable() -> bool {
                 $(<$scheme as $crate::certificate::indexed::__private::Verifier>::is_batchable())&&+
             }
@@ -538,7 +608,8 @@ mod tests {
     use crate::{
         Digest, Hasher as _, Sha256, Signer as _,
         certificate::{
-            ConstantProvider, Provider as _, Scheme as _, ScopeCfg as _, Scoped, Subject, Verifier,
+            AssemblyError, Attestation, ConstantProvider, Membership, Provider as _, Scheme as _,
+            ScopeCfg as _, Scoped, Subject, Verification, Verifier,
         },
         ed25519::{self, PublicKey},
         secp256r1,
@@ -546,14 +617,18 @@ mod tests {
     };
     use bytes::Bytes;
     use commonware_codec::{Decode, DecodeExt, Encode};
-    use commonware_parallel::Sequential;
+    use commonware_parallel::{Sequential, Strategy};
     use commonware_utils::{
-        Faults as _, N3f1, non_empty,
+        Faults as _, N3f1,
+        iter::NonEmpty,
+        non_empty,
         ordered::{BiMap, Set},
         test_rng,
     };
+    use rand_core::CryptoRng;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Copy, Debug)]
     pub struct TestSubject<'a, D: Digest>(&'a D);
 
     impl<D: Digest> Subject for TestSubject<'_, D> {
@@ -639,7 +714,7 @@ mod tests {
             .collect();
         let ed_atts: Vec<_> = ed_schemes
             .iter()
-            .map(|s| s.sign::<Sha256Digest>(subject.clone()).unwrap())
+            .map(|s| s.sign::<Sha256Digest>(subject).unwrap())
             .collect();
         let ed_cert = ed_schemes[0]
             .assemble(non_empty![@ed_atts], &Sequential)
@@ -659,7 +734,7 @@ mod tests {
             .collect();
         let secp_atts: Vec<_> = secp_schemes
             .iter()
-            .map(|s| s.sign::<Sha256Digest>(subject.clone()).unwrap())
+            .map(|s| s.sign::<Sha256Digest>(subject).unwrap())
             .collect();
         let secp_cert = secp_schemes[0]
             .assemble(non_empty![@secp_atts], &Sequential)
@@ -671,9 +746,9 @@ mod tests {
             let decoded = two_kind::Certificate::decode_cfg(raw.clone(), &scoped_cfg).unwrap();
             assert_eq!(decoded.encode(), raw);
             let verifier = provider.scoped(scope).unwrap();
-            assert!(verifier.verify_certificate(&mut rng, subject.clone(), &decoded, &Sequential));
+            assert!(verifier.verify_certificate(&mut rng, subject, &decoded, &Sequential));
             let wrong = provider.scoped(1 - scope).unwrap();
-            assert!(!wrong.verify_certificate(&mut rng, subject.clone(), &decoded, &Sequential));
+            assert!(!wrong.verify_certificate(&mut rng, subject, &decoded, &Sequential));
         }
 
         assert!(cfg.for_scope(2u64).is_err());
@@ -772,5 +847,363 @@ mod tests {
         index.set(1u64, two_kind::Kind::Ed25519);
         index.set(1u64, two_kind::Kind::Ed25519);
         index.set(1u64, two_kind::Kind::Secp256r1);
+    }
+
+    /// How often a [Counted] scheme was asked to verify one certificate, and how often a batch.
+    #[derive(Debug, Default)]
+    struct Calls {
+        single: AtomicUsize,
+        batch: AtomicUsize,
+    }
+
+    impl Calls {
+        /// Returns the number of single verifications and of batch verifications so far.
+        fn get(&self) -> (usize, usize) {
+            (
+                self.single.load(Ordering::Relaxed),
+                self.batch.load(Ordering::Relaxed),
+            )
+        }
+    }
+
+    /// Verify-only scheme that counts the verifications it forwards to `S`.
+    #[derive(Clone, Debug)]
+    pub struct Counted<S> {
+        inner: S,
+        calls: Arc<Calls>,
+    }
+
+    impl<S: crate::certificate::Scheme> Verifier for Counted<S> {
+        type Subject<'a, D: Digest> = S::Subject<'a, D>;
+        type Faults = S::Faults;
+        type Name = S::Name;
+        type Certificate = S::Certificate;
+
+        fn verify_certificate<R, D>(
+            &self,
+            rng: &mut R,
+            subject: Self::Subject<'_, D>,
+            certificate: &Self::Certificate,
+            strategy: &impl Strategy,
+        ) -> bool
+        where
+            R: CryptoRng,
+            D: Digest,
+        {
+            self.calls.single.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .verify_certificate(rng, subject, certificate, strategy)
+        }
+
+        fn verify_certificates<'a, R, D, I>(
+            &self,
+            rng: &mut R,
+            certificates: NonEmpty<I>,
+            strategy: &impl Strategy,
+        ) -> bool
+        where
+            R: CryptoRng,
+            D: Digest,
+            I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
+        {
+            self.calls.batch.fetch_add(1, Ordering::Relaxed);
+            self.inner.verify_certificates(rng, certificates, strategy)
+        }
+
+        fn is_batchable() -> bool {
+            S::is_batchable()
+        }
+
+        fn max_certificate_size(participants: u32) -> usize {
+            S::max_certificate_size(participants)
+        }
+
+        fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
+            self.inner.certificate_codec_config()
+        }
+    }
+
+    impl<S: crate::certificate::Scheme> crate::certificate::Scheme for Counted<S> {
+        type Signature = S::Signature;
+
+        fn me(&self) -> Option<Membership> {
+            self.inner.me()
+        }
+
+        fn participants(&self) -> &Set<Self::Name> {
+            self.inner.participants()
+        }
+
+        fn sign<D: Digest>(&self, _: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
+            None
+        }
+
+        fn verify_attestation<R, D>(
+            &self,
+            _: &mut R,
+            _: Self::Subject<'_, D>,
+            _: &Attestation<Self>,
+            _: &impl Strategy,
+        ) -> bool
+        where
+            R: CryptoRng,
+            D: Digest,
+        {
+            false
+        }
+
+        fn optimistic_assemble<'a, R, D, I, J>(
+            &self,
+            _: &mut R,
+            _: Self::Subject<'_, D>,
+            pending: I,
+            _: J,
+            _: &impl Strategy,
+        ) -> Result<Self::Certificate, Verification<Self>>
+        where
+            R: CryptoRng,
+            D: Digest,
+            I: IntoIterator<Item = Attestation<Self>>,
+            I::IntoIter: ExactSizeIterator + Send,
+            J: IntoIterator<Item = &'a Attestation<Self>>,
+            J::IntoIter: Send,
+        {
+            let invalid = pending.into_iter().map(|pending| pending.signer).collect();
+            Err(Verification::new(Vec::new(), invalid))
+        }
+
+        fn assemble<I>(
+            &self,
+            _: NonEmpty<I>,
+            _: &impl Strategy,
+        ) -> Result<Self::Certificate, AssemblyError>
+        where
+            I: Iterator<Item = Attestation<Self>> + Send,
+        {
+            Err(AssemblyError::RecoveryFailed)
+        }
+
+        fn is_attributable() -> bool {
+            S::is_attributable()
+        }
+    }
+
+    /// An index over ed25519, which verifies a batch at once, and secp256r1, which does not.
+    #[allow(dead_code)]
+    mod counted {
+        use super::{Counted, PublicKey, ed, secp};
+
+        crate::impl_certificate_indexed!(
+            u64;
+            Ed25519 => Counted<ed::Scheme>,
+            Secp256r1 => Counted<secp::Scheme<PublicKey>>,
+        );
+    }
+
+    /// A committee that signs with ed25519 and with secp256r1, behind one counted scheme each.
+    struct Committee {
+        ed: Vec<ed::Scheme>,
+        secp: Vec<secp::Scheme<PublicKey>>,
+        ed_calls: Arc<Calls>,
+        secp_calls: Arc<Calls>,
+    }
+
+    impl Committee {
+        fn new() -> Self {
+            let ed_keys: Vec<_> = (0..4).map(ed25519::PrivateKey::from_seed).collect();
+            let names: Vec<_> = ed_keys
+                .iter()
+                .map(ed25519::PrivateKey::public_key)
+                .collect();
+            let secp_keys: Vec<_> = (0..4)
+                .map(secp256r1::standard::PrivateKey::from_seed)
+                .collect();
+            let secp_participants: BiMap<PublicKey, secp256r1::standard::PublicKey> =
+                BiMap::try_from(
+                    names
+                        .iter()
+                        .cloned()
+                        .zip(secp_keys.iter().map(|key| key.public_key()))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let names = Set::try_from(names).unwrap();
+            Self {
+                ed: ed_keys
+                    .into_iter()
+                    .map(|key| ed::Scheme::signer(b"counted-ed", names.clone(), key).unwrap())
+                    .collect(),
+                secp: secp_keys
+                    .into_iter()
+                    .map(|key| {
+                        secp::Scheme::signer(b"counted-p256", secp_participants.clone(), key)
+                            .unwrap()
+                    })
+                    .collect(),
+                ed_calls: Arc::default(),
+                secp_calls: Arc::default(),
+            }
+        }
+
+        /// Returns a certificate of every member over `digest` in the ed25519 era.
+        fn ed_certificate(&self, digest: &Sha256Digest) -> counted::Certificate {
+            let attestations: Vec<_> = self
+                .ed
+                .iter()
+                .map(|scheme| scheme.sign(TestSubject(digest)).unwrap())
+                .collect();
+            let certificate = self.ed[0].assemble(non_empty![@attestations], &Sequential);
+            counted::Certificate::Ed25519(certificate.unwrap())
+        }
+
+        /// Returns a certificate of every member over `digest` in the secp256r1 era.
+        fn secp_certificate(&self, digest: &Sha256Digest) -> counted::Certificate {
+            let attestations: Vec<_> = self
+                .secp
+                .iter()
+                .map(|scheme| scheme.sign(TestSubject(digest)).unwrap())
+                .collect();
+            let certificate = self.secp[0].assemble(non_empty![@attestations], &Sequential);
+            counted::Certificate::Secp256r1(certificate.unwrap())
+        }
+
+        /// Returns the indexed scheme of a scope in the ed25519 era.
+        fn ed_scheme(&self) -> counted::Scheme {
+            counted::Scheme::Ed25519(Scoped::verifier(Arc::new(Counted {
+                inner: self.ed[0].clone(),
+                calls: self.ed_calls.clone(),
+            })))
+        }
+
+        /// Returns the indexed scheme of a scope in the secp256r1 era.
+        fn secp_scheme(&self) -> counted::Scheme {
+            counted::Scheme::Secp256r1(Scoped::verifier(Arc::new(Counted {
+                inner: self.secp[0].clone(),
+                calls: self.secp_calls.clone(),
+            })))
+        }
+    }
+
+    /// Returns `count` distinct digests.
+    fn digests(count: u8) -> Vec<Sha256Digest> {
+        (0..count).map(|i| Sha256::hash(&[&[i]])).collect()
+    }
+
+    /// Pairs each digest with the certificate at the same position.
+    fn pairs<'a>(
+        digests: &'a [Sha256Digest],
+        certificates: &'a [counted::Certificate],
+    ) -> Vec<(TestSubject<'a, Sha256Digest>, &'a counted::Certificate)> {
+        digests.iter().map(TestSubject).zip(certificates).collect()
+    }
+
+    #[test]
+    fn bisect_verifies_a_batch_with_the_scheme_of_the_scope() {
+        let committee = Committee::new();
+        let digests = digests(4);
+        let certificates: Vec<_> = digests
+            .iter()
+            .map(|digest| committee.ed_certificate(digest))
+            .collect();
+        let batch = pairs(&digests, &certificates);
+        let mut rng = test_rng();
+
+        // The indexed scheme is not batchable as a type, because secp256r1 is not.
+        assert!(!counted::Scheme::is_batchable());
+        assert!(ed::Scheme::is_batchable());
+
+        // Four valid certificates of the ed25519 era take one batch verification.
+        let scheme = committee.ed_scheme();
+        let verified = scheme.verify_certificates_bisect(&mut rng, &batch, &Sequential);
+        assert_eq!(verified, [true; 4]);
+        assert_eq!(committee.ed_calls.get(), (0, 1));
+
+        // A scope a provider hands out verifies the same way.
+        let scoped = Scoped::verifier(Arc::new(scheme));
+        let verified = scoped.verify_certificates_bisect(&mut rng, &batch, &Sequential);
+        assert_eq!(verified, [true; 4]);
+        assert_eq!(committee.ed_calls.get(), (0, 2));
+        assert_eq!(committee.secp_calls.get(), (0, 0));
+    }
+
+    #[test]
+    fn bisect_finds_the_invalid_certificate_of_a_batch() {
+        let committee = Committee::new();
+        let digests = digests(4);
+        let mut certificates: Vec<_> = digests
+            .iter()
+            .map(|digest| committee.ed_certificate(digest))
+            .collect();
+
+        // The third certificate signs another digest than its subject.
+        certificates[2] = committee.ed_certificate(&Sha256::hash(&[b"other"]));
+        let batch = pairs(&digests, &certificates);
+
+        // Bisection verifies batches only: the whole, both halves, and the two of the bad half.
+        let scoped = Scoped::verifier(Arc::new(committee.ed_scheme()));
+        let verified = scoped.verify_certificates_bisect(&mut test_rng(), &batch, &Sequential);
+        assert_eq!(verified, [true, true, false, true]);
+        assert_eq!(committee.ed_calls.get(), (0, 5));
+    }
+
+    #[test]
+    fn bisect_rejects_a_certificate_of_another_variant() {
+        let committee = Committee::new();
+        let digests = digests(3);
+        let certificates = [
+            committee.ed_certificate(&digests[0]),
+            committee.secp_certificate(&digests[1]),
+            committee.ed_certificate(&digests[2]),
+        ];
+        let batch = pairs(&digests, &certificates);
+
+        // The secp256r1 certificate is not valid in an ed25519 scope. The other two still
+        // verify, in one batch.
+        let scoped = Scoped::verifier(Arc::new(committee.ed_scheme()));
+        let verified = scoped.verify_certificates_bisect(&mut test_rng(), &batch, &Sequential);
+        assert_eq!(verified, [true, false, true]);
+        assert_eq!(committee.ed_calls.get(), (0, 1));
+        assert_eq!(committee.secp_calls.get(), (0, 0));
+
+        // A batch of another variant only verifies nothing.
+        let verified =
+            scoped.verify_certificates_bisect(&mut test_rng(), &batch[1..2], &Sequential);
+        assert_eq!(verified, [false]);
+        assert_eq!(committee.ed_calls.get(), (0, 1));
+    }
+
+    #[test]
+    fn bisect_verifies_one_by_one_without_batching() {
+        let committee = Committee::new();
+        let digests = digests(4);
+        let mut certificates: Vec<_> = digests
+            .iter()
+            .map(|digest| committee.secp_certificate(digest))
+            .collect();
+        certificates[1] = committee.secp_certificate(&Sha256::hash(&[b"other"]));
+        let batch = pairs(&digests, &certificates);
+
+        // secp256r1 gains nothing from a batch, so each certificate is verified alone.
+        let scoped = Scoped::verifier(Arc::new(committee.secp_scheme()));
+        let verified = scoped.verify_certificates_bisect(&mut test_rng(), &batch, &Sequential);
+        assert_eq!(verified, [true, false, true, true]);
+        assert_eq!(committee.secp_calls.get(), (4, 0));
+        assert_eq!(committee.ed_calls.get(), (0, 0));
+    }
+
+    #[test]
+    fn bisect_of_no_certificates_is_empty() {
+        let committee = Committee::new();
+        for scheme in [committee.ed_scheme(), committee.secp_scheme()] {
+            let scoped = Scoped::verifier(Arc::new(scheme));
+            let verified = scoped.verify_certificates_bisect::<_, Sha256Digest>(
+                &mut test_rng(),
+                &[],
+                &Sequential,
+            );
+            assert!(verified.is_empty());
+        }
+        assert_eq!(committee.ed_calls.get(), (0, 0));
+        assert_eq!(committee.secp_calls.get(), (0, 0));
     }
 }
