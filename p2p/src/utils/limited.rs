@@ -20,7 +20,8 @@ pub trait Connected: Clone + Send + Sync + 'static {
     ///
     /// The receiver yields the current set of known peers whenever it changes.
     /// New subscriptions should publish the current set promptly so callers do
-    /// not have to wait for the next membership change.
+    /// not have to wait for the next membership change. The receiver must keep
+    /// yielding updates after this source is dropped.
     fn subscribe(&self) -> ring::Receiver<Vec<Self::PublicKey>>;
 }
 
@@ -38,10 +39,12 @@ pub trait Connected: Clone + Send + Sync + 'static {
 /// Clones share one rate limiter. A send holds the lock that all clones share from the rate-limit
 /// test to the charge, so no clone can spend the quota of a recipient in between.
 ///
-/// The wrapped sender's send method, and a payload destructor that runs during the submission,
-/// must not call into a clone of this sender, because a send holds the lock while it submits. This
-/// includes the destructor of a payload from an earlier submission. The wrapped sender's send
-/// method must return without blocking.
+/// A send holds the lock while it submits, and the wrapped sender can drop a payload there: the
+/// submitted one, or one from an earlier submission. The wrapped sender's send method and a
+/// payload destructor must therefore not send through any [`crate::Sender`]. A send through a
+/// clone of this sender waits for the lock that is already held, and sends through two senders
+/// can wait for each other's locks. The wrapped sender's send method must return without
+/// blocking.
 pub struct LimitedSender<E, S>
 where
     E: Clock,
@@ -157,6 +160,8 @@ where
     S: UnlimitedSender,
 {
     /// Create a new [`LimitedSender`] with the given sender, [`Quota`], and peer source.
+    ///
+    /// It takes the first snapshot and the subscription from `peers` and does not keep `peers`.
     pub fn new(
         sender: S,
         quota: Quota,

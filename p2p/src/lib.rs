@@ -112,14 +112,17 @@ stability_scope!(BETA {
     }
 
     /// Reason that [`Sender::try_send`] submitted nothing.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
     pub enum SendError {
         /// Every recipient is rate-limited. The time is the earliest at which all recipients are
         /// available.
+        #[error("all recipients are rate-limited until {0:?}")]
         Limited(SystemTime),
         /// The submission was rejected under backpressure.
+        #[error("submission rejected")]
         Rejected,
         /// The sender has closed.
+        #[error("sender closed")]
         Closed,
     }
 
@@ -136,9 +139,9 @@ stability_scope!(BETA {
         /// submission charges each of its recipients one message. A submission that is not
         /// accepted charges nothing.
         ///
-        /// A payload destructor that runs during submission, including one from an earlier
-        /// submission, must not call into the sender or its clones. An implementation can hold a
-        /// lock while it submits.
+        /// A payload destructor must not send through any [`Sender`]. An implementation can run
+        /// the destructor, including that of a payload from an earlier submission, while it holds
+        /// a lock.
         ///
         /// # Offline Recipients
         ///
