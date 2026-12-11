@@ -1,5 +1,5 @@
 use crate::{
-    BlobVersion, Buf, Error, Handle, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
+    BlobVersion, Buf, Error, Handle, IoBufs, IoBufsMut, ReadOptions, Removal, WriteOptions,
     telemetry::{
         metrics::{Counter, Gauge, Register, raw},
         traces::TracedExt as _,
@@ -17,6 +17,10 @@ pub struct Metrics {
     pub storage_write_bytes: Counter,
     pub storage_syncs: Counter,
     pub storage_resizes: Counter,
+    /// Removal batches submitted through this storage's [crate::Storage::start_remove_many]. A
+    /// context that runs a batch through its own [crate::Storage::remove], as the deterministic
+    /// runtime does, counts no batches here.
+    pub storage_removals_submitted: Counter,
 }
 
 impl Metrics {
@@ -58,6 +62,11 @@ impl Metrics {
                 "Total number of storage resizes",
                 raw::Counter::default(),
             ),
+            storage_removals_submitted: registry.register(
+                "storage_removals_submitted",
+                "Total number of removal batches submitted",
+                raw::Counter::default(),
+            ),
         }
     }
 }
@@ -81,19 +90,14 @@ impl<S> Storage<S> {
     pub const fn inner(&self) -> &S {
         &self.inner
     }
-}
 
-impl<S: crate::Storage> crate::Storage for Storage<S> {
-    type Blob = Blob<S::Blob>;
-
-    async fn open_versioned(
+    /// Forward an open transaction while metering the resulting blob.
+    pub(crate) async fn open_versioned_with<B>(
         &self,
         partition: &str,
-        name: &[u8],
-        versions: RangeInclusive<BlobVersion>,
-    ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        let (inner, len, blob_version) =
-            self.inner.open_versioned(partition, name, versions).await?;
+        open: impl std::future::Future<Output = Result<(B, u64, BlobVersion), Error>> + Send,
+    ) -> Result<(Blob<B>, u64, BlobVersion), Error> {
+        let (inner, len, blob_version) = open.await?;
         self.metrics.open_blobs.inc();
         Ok((
             Blob {
@@ -105,9 +109,36 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
             blob_version,
         ))
     }
+}
+
+impl<S: crate::Storage> crate::Storage for Storage<S> {
+    type Blob = Blob<S::Blob>;
+
+    async fn open_versioned(
+        &self,
+        partition: &str,
+        name: &[u8],
+        versions: RangeInclusive<BlobVersion>,
+    ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        self.open_versioned_with(
+            partition,
+            self.inner.open_versioned(partition, name, versions),
+        )
+        .await
+    }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         self.inner.remove(partition, name).await
+    }
+
+    async fn start_remove_many(
+        &self,
+        removals: Vec<(String, Vec<u8>)>,
+        after: Option<Removal>,
+    ) -> Removal {
+        let removal = self.inner.start_remove_many(removals, after).await;
+        self.metrics.storage_removals_submitted.inc();
+        removal
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
