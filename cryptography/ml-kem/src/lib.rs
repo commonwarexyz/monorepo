@@ -60,13 +60,18 @@
 //!
 //! # Timing
 //!
-//! In the implementation of this crate, key generation, encapsulation, and decapsulation take
-//! time that does not depend on the seeds, on the decapsulation key, or on anything derived from
-//! them, with one exception. Key generation and encapsulation expand the matrix of a key from the
-//! seed `rho` in the encapsulation key, by drawing candidates until 256 for each polynomial are
-//! below `q`, so their time depends on `rho`. Key generation derives `rho` from the secret seed
-//! `d` and publishes it in the encapsulation key. Decapsulation takes the same time whether it
-//! returns the secret of the sender or the hash for a ciphertext that it rejects.
+//! On x86_64 and AArch64, key generation, encapsulation, and decapsulation in the implementation
+//! of this crate take time that does not depend on the seeds, on the decapsulation key, or on
+//! anything derived from them, with one exception. Key generation and encapsulation expand the
+//! matrix of a key from the seed `rho` in the encapsulation key, by drawing candidates until 256
+//! for each polynomial are below `q`, so their time depends on `rho`. Key generation derives
+//! `rho` from the secret seed `d` and publishes it in the encapsulation key. Decapsulation takes
+//! the same time whether it returns the secret of the sender or the hash for a ciphertext that it
+//! rejects.
+//!
+//! On other targets, such as 32-bit RISC-V and microcontrollers, the compiler may implement a
+//! minimum or a comparison of secret values with a branch, so the time of these operations may
+//! depend on secrets there.
 //!
 //! The aws-lc variants have the timing of aws-lc.
 //!
