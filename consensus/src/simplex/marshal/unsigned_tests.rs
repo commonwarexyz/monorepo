@@ -19,7 +19,7 @@ use crate::{
                     setup_network_links, setup_network_with_participants,
                 },
             },
-            resolver::p2p as marshal_resolver,
+            resolver::{handler, p2p as marshal_resolver},
             standard::{Inline, Standard},
         },
         types::{Activity, Finalization, Notarization, Proposal},
@@ -45,10 +45,13 @@ use commonware_p2p::{
     simulated::{Link, Oracle},
 };
 use commonware_parallel::Sequential;
+use commonware_resolver::{Fetch, Resolver, TargetedResolver};
 use commonware_runtime::{
     Clock, Handle, Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
-use commonware_utils::{NZDuration, NZU64, NZUsize, channel::oneshot, probability, sync::Mutex};
+use commonware_utils::{
+    NZDuration, NZU64, NZUsize, channel::oneshot, probability, sync::Mutex, vec::NonEmptyVec,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -265,11 +268,13 @@ impl AppTrait<deterministic::Context> for ChainApp {
 }
 
 /// Thin reporter wrapper around `Inline` that records notarized payloads per view while
-/// forwarding every activity unchanged to `Inline`.
+/// forwarding every activity unchanged to `Inline`. It also records each propose call: the view,
+/// the parent view, and whether a notarization of the parent view was reported before the call.
 #[derive(Clone)]
 struct ObservingInline {
     inner: ChainInline,
     notarizations: Arc<Mutex<BTreeMap<View, BTreeSet<D>>>>,
+    proposals: Arc<Mutex<Vec<(View, View, bool)>>>,
 }
 
 type ChainInline = Inline<deterministic::Context, UScheme, ChainApp, B, FixedEpocher>;
@@ -279,7 +284,12 @@ impl ObservingInline {
         Self {
             inner,
             notarizations: Arc::default(),
+            proposals: Arc::default(),
         }
+    }
+
+    fn proposals(&self) -> Vec<(View, View, bool)> {
+        self.proposals.lock().clone()
     }
 
     fn notarized_payloads(&self, view: View) -> BTreeSet<D> {
@@ -296,6 +306,11 @@ impl crate::Automaton for ObservingInline {
     type Context = Ctx;
 
     async fn propose(&mut self, context: Self::Context) -> oneshot::Receiver<Self::Digest> {
+        let parent = context.parent.0;
+        let reported = self.notarizations.lock().contains_key(&parent);
+        self.proposals
+            .lock()
+            .push((context.round.view(), parent, reported));
         self.inner.propose(context).await
     }
 
@@ -339,10 +354,97 @@ impl Reporter for ObservingInline {
     }
 }
 
+/// The key and the subscriber of each fetch that Marshal issued, in order.
+type Fetches = Arc<Mutex<Vec<(handler::Key<D>, handler::Annotation)>>>;
+
+/// Records the key and the subscriber of each fetch that Marshal issues, and forwards it.
+#[derive(Clone)]
+struct FetchLog<R> {
+    inner: R,
+    fetches: Fetches,
+}
+
+impl<R> FetchLog<R> {
+    fn record(&self, fetch: &Fetch<handler::Key<D>, handler::Annotation>) {
+        self.fetches.lock().push((fetch.key, fetch.subscriber));
+    }
+}
+
+impl<R> Resolver for FetchLog<R>
+where
+    R: Resolver<Key = handler::Key<D>, Subscriber = handler::Annotation>,
+{
+    type Key = handler::Key<D>;
+    type Subscriber = handler::Annotation;
+
+    fn fetch<F>(&mut self, fetch: F) -> commonware_actor::Feedback
+    where
+        F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
+    {
+        let fetch = fetch.into();
+        self.record(&fetch);
+        self.inner.fetch(fetch)
+    }
+
+    fn fetch_all<F>(&mut self, fetches: impl IntoIterator<Item = F>) -> commonware_actor::Feedback
+    where
+        F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
+    {
+        let fetches: Vec<Fetch<Self::Key, Self::Subscriber>> =
+            fetches.into_iter().map(Into::into).collect();
+        for fetch in &fetches {
+            self.record(fetch);
+        }
+        self.inner.fetch_all(fetches)
+    }
+
+    fn retain(
+        &mut self,
+        predicate: impl Fn(&Self::Key, &Self::Subscriber) -> bool + Send + 'static,
+    ) -> commonware_actor::Feedback {
+        self.inner.retain(predicate)
+    }
+}
+
+impl<R> TargetedResolver for FetchLog<R>
+where
+    R: TargetedResolver<Key = handler::Key<D>, Subscriber = handler::Annotation>,
+{
+    type PublicKey = R::PublicKey;
+
+    fn fetch_targeted(
+        &mut self,
+        fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
+        targets: NonEmptyVec<Self::PublicKey>,
+    ) -> commonware_actor::Feedback {
+        let fetch = fetch.into();
+        self.record(&fetch);
+        self.inner.fetch_targeted(fetch, targets)
+    }
+
+    fn fetch_all_targeted<F>(
+        &mut self,
+        fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::PublicKey>)>,
+    ) -> commonware_actor::Feedback
+    where
+        F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
+    {
+        let fetches: Vec<_> = fetches
+            .into_iter()
+            .map(|(fetch, targets)| (fetch.into(), targets))
+            .collect();
+        for (fetch, _) in &fetches {
+            self.record(fetch);
+        }
+        self.inner.fetch_all_targeted(fetches)
+    }
+}
+
 struct E2eNode {
     delivery: MockDeliveryApp<B>,
     mailbox: Mailbox<UScheme, UStandard>,
     observer: ObservingInline,
+    fetches: Fetches,
     _handles: Vec<Handle<()>>,
 }
 
@@ -431,7 +533,14 @@ async fn spawn_e2e_validator_with_epoch_length(
         priority_requests: false,
         priority_responses: false,
     };
-    let resolver = marshal_resolver::init(vctx.child("resolver"), resolver_cfg, backfill_ch);
+    let (resolver_rx, resolver) =
+        marshal_resolver::init(vctx.child("resolver"), resolver_cfg, backfill_ch);
+    let resolver = FetchLog {
+        inner: resolver,
+        fetches: Arc::default(),
+    };
+    let fetches = resolver.fetches.clone();
+    let resolver = (resolver_rx, resolver);
 
     let broadcast_cfg = buffered::Config {
         public_key: me.clone(),
@@ -478,6 +587,7 @@ async fn spawn_e2e_validator_with_epoch_length(
         delivery,
         mailbox: marshal_mailbox,
         observer,
+        fetches,
         _handles: vec![broadcast_handle, marshal_handle, engine_handle],
     }
 }
@@ -1079,6 +1189,129 @@ fn test_e2e_unsigned_epoch_boundary_catchup_from_summaries() {
             assert_eq!(max_delivered, Height::new(last_height));
         }
 
+        let blocked = oracle.blocked().await.unwrap();
+        assert!(blocked.is_empty(), "unexpected blocked peers: {blocked:?}");
+    });
+}
+
+/// Early proposals of the next leader through the Inline wrapper and Marshal. Each leader makes at
+/// most one propose call for each view, and the leader L makes at least one before it reports the
+/// notarization of the parent view: it builds on a parent that it certified and has not reported
+/// as notarized. The link from L to the follower X is cut while the others advance, so X receives
+/// no payload that L relays. The others decide the views of L. Before the link returns, X fetches
+/// the block of such a view by its commitment, bound to the round of that view. X fetches no
+/// notarization and no finalization. After the link returns, every validator delivers the same
+/// blocks.
+#[test_traced("WARN")]
+fn test_e2e_unsigned_engine_early_payload_at_a_lagging_follower() {
+    let runner = deterministic::Runner::timed(Duration::from_secs(300));
+    runner.start(|mut context| async move {
+        let fx = unsigned_fixture(&mut context, NUM_VALIDATORS);
+        let max_msg = max_message_size([unsigned_max_payload_size::<Sha256Digest>(), 1024 * 1024]);
+        let mut oracle = setup_network_with_participants(
+            context.child("network"),
+            NZUsize!(1),
+            fx.participants.clone(),
+            max_msg,
+        )
+        .await;
+        let link = Link {
+            latency: Duration::from_millis(20),
+            jitter: Duration::from_millis(2),
+            success_rate: probability!(1.0),
+        };
+        setup_network_links(&mut oracle, &fx.participants, link.clone()).await;
+        // The link from L to X is cut before any validator starts.
+        let (l, x) = (1usize, 0usize);
+        oracle
+            .remove_link(fx.participants[l].clone(), fx.participants[x].clone())
+            .await
+            .unwrap();
+        let genesis = genesis_block();
+        let mut nodes = Vec::new();
+        for (idx, pk) in fx.participants.iter().enumerate() {
+            let node = spawn_e2e_validator(
+                &context,
+                &mut oracle,
+                pk.clone(),
+                fx.schemes[idx].clone(),
+                Epoch::zero(),
+                genesis.clone(),
+                ChainApp,
+                &format!("early-lagging-{idx}"),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_millis(300),
+            )
+            .await;
+            nodes.push(node);
+        }
+
+        let cut_target = Height::new(12);
+        while nodes
+            .iter()
+            .enumerate()
+            .any(|(i, node)| i != x && !node.delivery.blocks().contains_key(&cut_target))
+        {
+            context.sleep(Duration::from_millis(20)).await;
+        }
+        let cut_fetches = nodes[x].fetches.lock().clone();
+        oracle
+            .add_link(fx.participants[l].clone(), fx.participants[x].clone(), link)
+            .await
+            .unwrap();
+        let target = Height::new(20);
+        while nodes
+            .iter()
+            .any(|node| !node.delivery.blocks().contains_key(&target))
+        {
+            context.sleep(Duration::from_millis(20)).await;
+        }
+
+        for h in 0..=target.get() {
+            let expected = nodes[l].delivery.blocks()[&Height::new(h)].digest();
+            for node in &nodes {
+                assert_eq!(node.delivery.blocks()[&Height::new(h)].digest(), expected);
+            }
+        }
+        for node in &nodes {
+            let proposals = node.observer.proposals();
+            let views: BTreeSet<View> = proposals.iter().map(|(v, _, _)| *v).collect();
+            assert_eq!(
+                views.len(),
+                proposals.len(),
+                "two calls for one view: {proposals:?}"
+            );
+        }
+        assert!(
+            nodes[l]
+                .observer
+                .proposals()
+                .iter()
+                .any(|(_, parent, reported)| !parent.is_zero() && !reported),
+            "L never asked before it reported the notarization of the parent view"
+        );
+        // The blocks of the views of L that the others decided during the cut.
+        let blocks = nodes[l].delivery.blocks();
+        let cut_blocks: Vec<_> = (1..=cut_target.get())
+            .map(|h| &blocks[&Height::new(h)])
+            .filter(|block| block.context.leader == fx.participants[l])
+            .collect();
+        assert!(!cut_blocks.is_empty());
+        assert!(
+            cut_blocks.iter().any(|block| cut_fetches.contains(&(
+                handler::Key::Block(block.digest()),
+                handler::Annotation::Notarization {
+                    round: block.context.round
+                },
+            ))),
+            "X fetched no block of L by commitment bound to its round: {cut_fetches:?}"
+        );
+        let fetches = nodes[x].fetches.lock().clone();
+        assert!(!fetches.iter().any(|(key, _)| matches!(
+            key,
+            handler::Key::Notarized { .. } | handler::Key::Finalized { .. }
+        )));
         let blocked = oracle.blocked().await.unwrap();
         assert!(blocked.is_empty(), "unexpected blocked peers: {blocked:?}");
     });

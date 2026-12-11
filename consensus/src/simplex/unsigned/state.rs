@@ -455,6 +455,14 @@ fn union2_len(a: &BTreeSet<Participant>, b: &BTreeSet<Participant>) -> usize {
     a.len() + b.iter().filter(|p| !a.contains(p)).count()
 }
 
+/// Returns whether `c` sits directly on `floor`: in the view after the floor view, with the floor
+/// as its parent by view and id.
+fn on_floor<D: Digest>(c: &Candidate<D>, floor: &Candidate<D>) -> bool {
+    floor.view().get().checked_add(1) == Some(c.view().get())
+        && c.parent_view == floor.view()
+        && c.parent_id == floor.id()
+}
+
 /// Position in the rotating tail of bounded periodic summaries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SummaryCursor {
@@ -552,7 +560,8 @@ where
     /// other replayed facts are also kept at or above the replay floor only.
     replayed_finalizations: BTreeMap<View, (Candidate<D>, Certificate)>,
     cv: View,
-    /// True after a timer deadline passed in `cv` or after restarting into `cv`.
+    /// True after a timer deadline passed in `cv` and after restarting into `cv`. Entering a view
+    /// with a replayed own `Notarize` marks that view stuck.
     cv_stuck: bool,
     /// Monotone counter incremented at the end of every summary emission to omit recent votes.
     tick_seq: u64,
@@ -588,9 +597,18 @@ where
     /// Position of the rotating statement owed to batch 0. It names the first rotating statement
     /// at or after it, and only the run that batch 0 takes from that statement moves it.
     summary_b0_cursor: SummaryCursor,
+    /// Pending propose request: the target view (`cv` under R1, `cv + 1` under EARLY) and the
+    /// parent. One request is live at a time, so the view names it.
     pending_propose: Option<(View, Candidate<D>)>,
+    /// View `cv + 1` whose early request the application declined. It is a local timeout trigger
+    /// at the entry into that view (R5). A mark for a view below `cv` never matches again.
+    early_declined: Option<View>,
     pending_verify: Option<(View, Id, Candidate<D>)>,
     verified_rejected: Option<(View, Id)>,
+    /// The target view, the parent id and the `Notarize` senders of the parent of each early
+    /// request, in order, until a test takes them. Test builds only.
+    #[cfg(test)]
+    early_snapshots: Vec<(View, Id, BTreeSet<Participant>)>,
     // Step counters for the work-bound tests. Test builds only.
     #[cfg(test)]
     statement_walk_steps: usize,
@@ -697,8 +715,11 @@ where
             summary_cursor: SummaryCursor::AboveWStar(None, 0),
             summary_b0_cursor: SummaryCursor::AboveWStar(None, 0),
             pending_propose: None,
+            early_declined: None,
             pending_verify: None,
             verified_rejected: None,
+            #[cfg(test)]
+            early_snapshots: Vec::new(),
             #[cfg(test)]
             statement_walk_steps: 0,
             #[cfg(test)]
@@ -808,6 +829,13 @@ where
     #[cfg(test)]
     pub fn tracked_view_count(&self) -> usize {
         self.views.len()
+    }
+
+    /// Takes the target view, the parent id and the `Notarize` senders of the parent that each
+    /// early request read when it asked, in order.
+    #[cfg(test)]
+    pub fn take_early_snapshots(&mut self) -> Vec<(View, Id, BTreeSet<Participant>)> {
+        std::mem::take(&mut self.early_snapshots)
     }
 
     /// Replays one durable journal [`Record`] during restart recovery.
@@ -1478,12 +1506,13 @@ where
         let newest_bm = nullified_bms.pop();
         let older_bms = nullified_bms;
 
-        // Fixed priority prefix (at most 34 statements while the per-view bounds hold; capped at
+        // Fixed priority prefix (at most 35 statements while the per-view bounds hold; capped at
         // 61, and an excess continues in batch 1):
         // 1. Finalized(c*) for highest finalized candidate (when above genesis).
         // 2. Newest NullifiedBitmap chunk.
         // 3. Own Notarized and Finalize votes of w*.
-        // 4. Own votes of cv if stuck (t_l or t_a passed, or restarted into cv).
+        // 4. Own votes of cv if stuck (t_l or t_a passed, or restarted into cv), then the own
+        //    Notarize of cv + 1.
         // 5. Own Notarized and Finalize votes of cv - 1.
         let mut fixed_priority: Vec<Statement<D>> = Vec::new();
         if !floor_view.is_zero() {
@@ -1520,6 +1549,15 @@ where
             {
                 fixed_priority.push(Statement::Finalize(c.clone()));
             }
+        }
+        // The own Notarize of cv + 1 (an early vote) follows the own votes of cv.
+        if include_cv_all
+            && let Some(next) = cv.get().checked_add(1)
+            && let Some(vs) = self.views.get(&View::new(next))
+            && let Some((_, c, t)) = &vs.own.notarize
+            && include(*t)
+        {
+            fixed_priority.push(Statement::Notarize(c.clone()));
         }
         if let Some(prev) = prev_cv
             && prev != w_star
@@ -1694,7 +1732,8 @@ where
     /// Handles the application response to an [`Output::Propose`] request.
     ///
     /// Passing `None` indicates the application failed to build a proposal, which is a timeout
-    /// trigger for `view` (R5). An answer on a parent that the floor has passed is one too.
+    /// trigger for `view` (R5). An answer on a parent that the floor has passed is one too. For an
+    /// early request (`view = cv + 1`), the trigger takes effect at the entry into `view`.
     pub fn proposed(&mut self, view: View, payload: Option<D>) -> Vec<Output<P, D>> {
         if !self.started {
             return Vec::new();
@@ -1704,7 +1743,8 @@ where
         let Some((req_view, parent)) = self.pending_propose.as_ref() else {
             return outputs;
         };
-        if *req_view != view || view != self.cv {
+        let early = self.cv.get().checked_add(1) == Some(view.get());
+        if *req_view != view || (view != self.cv && !early) {
             return outputs;
         }
         let parent = parent.clone();
@@ -1729,9 +1769,15 @@ where
         let parent_id = parent.id();
         let passed = self.floor_passed(parent.view(), parent_id);
         let Some(payload) = payload.filter(|_| !passed) else {
-            self.trigger_timeout_nullify(view, &mut outputs);
+            if early {
+                // A declined early request is a timeout trigger at the entry into `view`.
+                self.early_declined = Some(view);
+            } else {
+                self.trigger_timeout_nullify(view, &mut outputs);
+            }
             return outputs;
         };
+        debug_assert!(!early || self.holds_early_parent(&parent));
 
         let round = Round::new(self.epoch, view);
         let candidate = Candidate::new(round, parent.view(), parent_id, payload);
@@ -3011,8 +3057,22 @@ where
         let old_cv = self.cv;
         let new_cv = View::new(next_raw);
         self.cv = new_cv;
-        self.cv_stuck = false;
-        self.pending_propose = None;
+        // A process that replayed a record stamps restored votes with tick 0 and live votes with a
+        // later tick, so the node is stuck from the entry into a view of its restored Notarize.
+        self.cv_stuck = self.replayed_any
+            && self
+                .views
+                .get(&new_cv)
+                .and_then(|vs| vs.own.notarize.as_ref())
+                .is_some_and(|(_, _, tick)| *tick == 0);
+        // A request for the entered view stays. Every other one ends.
+        if self
+            .pending_propose
+            .as_ref()
+            .is_some_and(|(v, _)| *v != new_cv)
+        {
+            self.pending_propose = None;
+        }
         self.pending_verify = None;
         self.verified_rejected = None;
 
@@ -3057,6 +3117,13 @@ where
         if view.get() == u64::MAX {
             return;
         }
+        // A cast Nullify evaluates the view again through after_view_updated.
+        if self.early_declined == Some(view) {
+            self.early_declined = None;
+            self.trigger_timeout_nullify(view, outputs);
+            return;
+        }
+        self.evaluate_early(me, outputs);
         let leader = self.leader(view);
         if self
             .views
@@ -3071,6 +3138,73 @@ where
         } else {
             self.evaluate_r2(view, leader, outputs);
         }
+    }
+
+    /// EARLY: the leader of `cv + 1` asks the application for a payload of `cv + 1` while it is in
+    /// `cv`. It asks when no request is pending and none for `cv + 1` was declined (E1), it holds
+    /// no own `Notarize` of `cv + 1` and no own `Nullified` of `cv` (E2), and it cast `Finalize(c)`
+    /// for a candidate `c` of `cv` that holds `Q1(c)` and sits directly on the finalized floor (E3).
+    fn evaluate_early(&mut self, me: Participant, outputs: &mut Vec<Output<P, D>>) {
+        let view = self.cv;
+        let Some(next) = view.get().checked_add(1).filter(|&u| u < u64::MAX) else {
+            return;
+        };
+        let next = View::new(next);
+        if self.leader(next) != me
+            || self.pending_propose.is_some()
+            || self.early_declined == Some(next)
+        {
+            return;
+        }
+        if self
+            .views
+            .get(&next)
+            .is_some_and(|vs| vs.own.notarize.is_some())
+        {
+            return;
+        }
+        let Some(vs) = self.views.get(&view) else {
+            return;
+        };
+        if vs.own.nullified.is_some() {
+            return;
+        }
+        let Some((_, parent, _)) = &vs.own.finalize else {
+            return;
+        };
+        if !self.holds_early_parent(parent) {
+            return;
+        }
+        let parent = parent.clone();
+        #[cfg(test)]
+        {
+            let senders = vs.candidates[&parent.id()].notarize.clone();
+            self.early_snapshots.push((next, parent.id(), senders));
+        }
+        let leader_key = self
+            .scheme
+            .participants()
+            .key(me)
+            .expect("signer is in committee")
+            .clone();
+        let context = Context {
+            round: Round::new(self.epoch, next),
+            leader: leader_key,
+            parent: (view, parent.payload),
+        };
+        self.pending_propose = Some((next, parent));
+        outputs.push(Output::Propose(context));
+    }
+
+    /// Returns whether `parent`, a candidate of `cv`, holds `Q1`, sits directly on the
+    /// finalized floor, and carries the own `Finalize` vote of `cv` (E3).
+    fn holds_early_parent(&self, parent: &Candidate<D>) -> bool {
+        let id = parent.id();
+        on_floor(parent, &self.highest_finalized)
+            && self.views.get(&self.cv).is_some_and(|vs| {
+                vs.own.finalize.as_ref().is_some_and(|(f, ..)| *f == id)
+                    && vs.candidates.get(&id).is_some_and(|cs| cs.q1(self.quorum))
+            })
     }
 
     /// R1 PROPOSE: picks the highest eligible parent `p` in `w < cv` with `nullified(y)` for
@@ -8336,4 +8470,7 @@ mod tests {
             )));
         }
     }
+
+    /// Tests of the early proposal of the next leader.
+    mod early;
 }

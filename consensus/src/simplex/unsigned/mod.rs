@@ -12,7 +12,8 @@
 //!   are never trusted.
 //! - Partial synchrony over authenticated, lossy channels with no synchronized clocks.
 //! - Fixed rotating leader schedule (`RoundRobin`, one view per leader term, no optimistic
-//!   validation, no pipelined handoff).
+//!   validation). The only handoff before the public exit of a view is the early proposal of the
+//!   next leader (EARLY).
 //! - The application answers `verify` and `certify` from the payload and from blocks it fetches
 //!   by commitment from any peer that holds them. It never waits for this engine to report an
 //!   ancestor as notarized or finalized at this node, so a lagging node can leave its view by
@@ -114,15 +115,32 @@
 //!   such `u`). Every entry starts `t_l` and `t_a` afresh, runs R1 if leader, evaluates all
 //!   rules across jumped or restored views (including R7 and prior `certify = false` triggers),
 //!   and evaluates R1 and R2 on state already held for `cv`. `t_a` is never cancelled by a
-//!   proposal or `Finalize`. A node enters view `u64::MAX` like any other view but starts no
-//!   proposal, verification, or timeout vote in it, so it journals and sends nothing for that
-//!   view while it still decides lower views and sends summaries.
-//! - **R1 PROPOSE**: Leader of `cv` with no own `Notarize` or `Nullify` in `cv` picks the
-//!   highest `w < cv` with an eligible parent (finalized, notarized and certified, or floor)
-//!   where every `w < y < cv` is nullified, requiring the finalized candidate if `w` is the
-//!   highest finalized view. It asks the application for a payload, re-checks guards, relays the
-//!   payload, and casts `Notarize(c)`. It asks once for a view in one process: an answer on a
-//!   parent that the floor has passed meanwhile counts as a decline (R5).
+//!   proposal or `Finalize`. A propose request for the entered view stays pending, whatever its
+//!   parent. The node drops a request for any other view. A node enters view `u64::MAX` like any
+//!   other view but starts no proposal, verification, or timeout vote in it, so it journals and
+//!   sends nothing for that view while it still decides lower views and sends summaries.
+//! - **R1 PROPOSE**: Leader of `cv` with no own `Notarize` or `Nullify` in `cv` (also one cast
+//!   under EARLY or restored by replay) and no pending request for `cv` picks the highest `w < cv`
+//!   with an eligible parent (finalized, notarized and certified, or floor) where every
+//!   `w < y < cv` is nullified, requiring the finalized candidate if `w` is the highest finalized
+//!   view. It asks the application for a payload, re-checks guards, relays the payload, and casts
+//!   `Notarize(c)`. It asks once for a view in one process: an answer on a parent that the floor
+//!   has passed meanwhile counts as a decline (R5).
+//! - **EARLY [signer, cv = v, u = v + 1 < u64::MAX]**: The leader of `u` asks the application
+//!   for a payload of `u` while it is in `v` when all of these hold: no request is pending and none
+//!   for `u` was declined; the node holds no own `Notarize` of `u` and no own `Nullified(v)`; and
+//!   it cast `Finalize(c)` for a candidate `c` of `v` that holds `Q1(c)` and sits directly on the
+//!   floor (`view(c) = floor.view + 1`, and the parent of `c` is the floor by view and id). The
+//!   request names the parent `(v, c.payload)`. The node tests these conditions when it asks, not
+//!   when the answer comes. An answer while the node is in `v` or `u` and holds no own `Notarize`
+//!   or `Nullify` of `u` is relayed, journaled as the node's `Notarize` of `u` on `c`, and then
+//!   sent. A decline, or an answer on a parent that the floor has passed, marks `u` as declined
+//!   while the node is in `v` (R5 at the entry into `u`) and is R5 in `u`. The node asks once for
+//!   `u` in one process. On `Q1(c)` every node can request `certify` and cast `Finalize(c)`
+//!   (CERTIFY, R7). Only the leader of `u` proposes on it, and no node enters a view on it. A
+//!   follower casts `Notarize` for the early proposal only when `c` is an eligible parent at it
+//!   (R2). Its `Echo`, `Notarized` and `Finalize` for the early proposal need no eligible parent
+//!   (R3, R4, R7).
 //! - **R2 NOTARIZE**: Follower in `cv` takes the leader's first `Notarize(c)`, checks no own
 //!   `Notarize` or `Nullify` in `cv`, `my_finalize(cv)` is unset or `c`, certification has not
 //!   been requested or recorded for any payload of `cv`, `highest_finalized.view <= w < cv`,
@@ -138,9 +156,9 @@
 //!   `Notarized(c)` (no lock check).
 //! - **R5 NULLIFY [current view only]**: Upon a local timeout trigger in `cv` (`t_l` with no
 //!   leader proposal, `t_a`, dropped or failed `propose`, a `propose` answer on a parent that the
-//!   floor has passed, leader proposal failing R2 static checks or `verify`, or `certify`
-//!   returning `false` in `cv`), send `Nullify(v)` if unlocked and not already sent. Peer votes
-//!   never trigger `Nullify`.
+//!   floor has passed, a declined early request of `cv` at the entry into `cv`, leader proposal
+//!   failing R2 static checks or `verify`, or `certify` returning `false` in `cv`), send
+//!   `Nullify(v)` if unlocked and not already sent. Peer votes never trigger `Nullify`.
 //! - **R6 NULLIFIED**: Upon `|Nullify(v)| >= Q` in `cv`, or `|Nullified(v)| >= W` in any
 //!   tracked view, send `Nullified(v)` (no lock check).
 //! - **R7 FINALIZE [any tracked view <= cv]**: Upon `(Q1(c) OR notarized(c))` and
@@ -165,8 +183,9 @@
 //!   emission (at most `3 * B = 12` batches within one `t_s` window if `t_s`, `t_l`, and `t_a` all
 //!   fire in one view). Batch 0 begins with a fixed-order priority prefix (`Finalized(c*)` when
 //!   `c*` is above genesis, newest `NullifiedBitmap` chunk, own votes of `w*`, own votes of `cv`
-//!   when stuck or restarted, and own votes of `cv - 1`, capped at 61 items). All remaining own
-//!   statements rotate in one order (other views `>= w*` highest-view-first, older
+//!   when stuck or restarted followed by the own `Notarize` of `cv + 1`, and own votes of `cv - 1`,
+//!   capped at 61 items). All remaining own statements rotate in one order (other views `>= w*`
+//!   highest-view-first, older
 //!   `NullifiedBitmap` chunks, and views below `w*`). Each own chunk spans at most 2048 views
 //!   and a batch carries at most two chunks, so the newest chunk and any older chunk fit in batch 0
 //!   together. Each emission sends the eligible rotating statements that follow those of the
@@ -181,7 +200,7 @@
 //!   taken over both orders, and both bounds hold again from the first emission after the move.
 //!   Own `Notarized` votes whose certification returned `false` are omitted. Periodic ticks omit
 //!   votes cast since the previous summary emission. Timeout summaries include recent eligible
-//!   votes in the rotation.
+//!   votes in the rotation. Entering a view with a replayed own `Notarize` marks that view stuck.
 //! - **CERTIFY**: Request `certify(round, payload)` the first time `Q1(c)` or `notarized(c)`
 //!   holds for a non-finalized candidate. After a restart, request certification again when the
 //!   node restores or receives the required evidence and has no recorded verdict.
@@ -207,6 +226,20 @@
 //! - **`Finalize` also on `notarized(c)` without own `Notarize(c)`**: Prevents fast grade-3
 //!   votes from moving a voter out of a view before the leader's proposal reaches it and
 //!   blocking finalization. Safety holds because the lock guards R2, R3, and R5.
+//! - **Early proposal of the next leader**: The leader of `v + 1` builds on `c` when it holds
+//!   `Q1(c)` and its own `Finalize(c)`. Its `Notarize` must be safe alone: with the votes of `f`
+//!   faulty nodes it reaches `W`, and honest nodes can then cast `Echo`, `Notarized` and `Finalize`
+//!   with no parent check. No rival of `c` can collect a quorum of `Finalize` votes in `v`: that
+//!   quorum would share an honest voter with `Q1(c)`, and an honest node casts no `Notarize` for
+//!   one candidate and `Finalize` for another in one view. `c` sits on the leader's floor, so it
+//!   extends every final candidate below, and all final candidates stay on one chain. The cost can
+//!   be a lost view: if `c` is never notarized at the followers, they cannot cast `Notarize` for
+//!   the early proposal, and view `v + 1` can end at `t_a`. Delays cause this before the network is
+//!   synchronous. After that, a faulty leader of `v` causes it with a late proposal when
+//!   `t_a - t_l` is less than the view-entry spread plus `Delta` with no local work, or, with a
+//!   second faulty node, with a split proposal and any timers. With an honest leader of `v` and
+//!   timely delivery, no view is lost. A lost view `v + 1` needs the floor at view `v - 1`, so at
+//!   most one view is lost for each floor view.
 //! - **`Nullify` is never amplified**: Only a local R5 trigger in the current view sends
 //!   `Nullify`. Receiving another participant's `Nullify` never makes the node send its own.
 //! - **`Echo` counts only `Notarize` in `cv`**: Bounds honest nodes to at most 3 `Echo` and 8
@@ -220,9 +253,14 @@
 //!
 //! # Differences from the [simplex](crate::simplex) Engine
 //!
-//! - In the good case a view advances after three message hops (leader `Notarize`, voter
-//!   `Notarize`, then `Notarized`) instead of two. Each node casts `Notarize`, `Notarized` and
-//!   `Finalize`. No certificate travels on the wire.
+//! - In the good case a node enters the next view three message hops after the leader's proposal
+//!   (leader `Notarize`, voter `Notarize`, then `Notarized`), where simplex takes two. The
+//!   leader of the next view proposes one hop before the others enter its view (EARLY) when it
+//!   holds `Q1(c)` and its own `Finalize(c)` for a candidate `c` directly on its finalized floor.
+//!   Then proposals are two hops apart, as in simplex. With every node up this holds from view 2
+//!   on. After a view `x` with no proposal, the leaders of `x + 1` and `x + 2` propose at their
+//!   entry: `x` holds no candidate, and `x + 1` is not the view directly after the floor. Each node
+//!   casts `Notarize`, `Notarized` and `Finalize`. No certificate travels on the wire.
 //! - One p2p channel carrying bounded statement batches and periodic summaries, with no certificate
 //!   channel and no request/response resolver.
 //! - Certificates reported via [`crate::simplex::types::Activity`] are local signer bitmaps, and
@@ -236,10 +274,12 @@
 //! - Finalization has no per-view totality: `Activity::Finalization` fires only for each newly
 //!   decided tip (not skipped ancestor views), `Proposal` carries `(round, parent_view, payload)`
 //!   without `parent_id`, and `CertifiableAutomaton::prepare` is never called. Applications needing
-//!   every block walk payload parent links (as Marshal does).
+//!   every block walk payload parent links (as Marshal does). A final candidate can have a parent
+//!   that no node reported as notarized, in a view that every node reported as nullified (EARLY).
 //! - Lost `Notarize`, `Echo`, and `Nullify` votes are re-broadcast in summaries only while the
-//!   sender remains stuck in `cv`. `Scheme::member` and `Scheme::verifier` instances track
-//!   quorums and emit reports without casting votes or sending summaries.
+//!   sender remains stuck in `cv`, together with an early `Notarize` of `cv + 1`. `Scheme::member`
+//!   and `Scheme::verifier` instances track quorums and emit reports without casting votes or
+//!   sending summaries.
 //!
 //! # Epoch Boundaries
 //!

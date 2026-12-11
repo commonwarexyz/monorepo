@@ -11,7 +11,8 @@
 //! after a fair suffix. Each process of a node has at most one live `propose` call and calls
 //! `propose` at most once for each view, counted after the view filter of the actor.
 //! Every step also checks that each candidate with `Q - f` honest `Finalize` votes lies on one
-//! chain with every honest decision, and that each honest floor above genesis has its record in the
+//! chain with every honest decision and that no honest `Notarize` of the next view names another
+//! candidate of its view as parent, and that each honest floor above genesis has its record in the
 //! node's surviving journal.
 
 use super::{
@@ -39,6 +40,8 @@ use commonware_utils::{Faults, N3f1};
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod early;
 
 type SimOutput = Output<PublicKey, Sha256Digest>;
 
@@ -299,6 +302,9 @@ struct Sim {
     /// Honest nodes that cast or replayed an own `Finalize` vote, by candidate. These votes
     /// are never pruned from this record.
     lockers: BTreeMap<(View, Id), BTreeSet<usize>>,
+    /// Parents of the honest `Notarize` votes whose parent sits in the view directly below,
+    /// by parent view.
+    vote_parents: BTreeMap<View, BTreeSet<Id>>,
 }
 
 impl Sim {
@@ -423,6 +429,7 @@ impl Sim {
             removing_prunes: 0,
             configured_floor,
             lockers: BTreeMap::new(),
+            vote_parents: BTreeMap::new(),
         };
 
         // Every honest node holds the block of a floor above genesis.
@@ -577,6 +584,14 @@ impl Sim {
                                     .or_default()
                                     .insert(idx);
                             }
+                            if let Vote::Notarize(d) = v
+                                && d.parent_view.get() + 1 == d.view().get()
+                            {
+                                self.vote_parents
+                                    .entry(d.parent_view)
+                                    .or_default()
+                                    .insert(d.parent_id);
+                            }
                             recorded_votes.push(v.clone());
                         }
                         Record::Echo { candidate, .. } => {
@@ -678,11 +693,11 @@ impl Sim {
                 // The producer holds the block from the moment it returned the payload.
                 Output::Relay { .. } => {}
                 Output::Propose(ctx) => {
-                    // The actor calls the application only for a request in its view at the end
-                    // of the turn. A process has one live request and asks once for a view.
+                    // The actor calls the application only for a request at or above its view at
+                    // the end of the turn. A process has one live request and asks once for a view.
                     let view = ctx.round.view();
                     let node = &mut self.nodes[idx];
-                    if view == node.state.current_view() {
+                    if view >= node.state.current_view() {
                         let live = node.live_request.replace(view);
                         let repeated = !node.requested_views.insert(view);
                         if let Some(live) = live {
@@ -713,7 +728,14 @@ impl Sim {
                     }
                 }
                 Output::Entered { view, leader } => {
-                    self.nodes[idx].pending_propose = None;
+                    // The application keeps a request for the entered view (an early request).
+                    if self.nodes[idx]
+                        .pending_propose
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.round.view() != view)
+                    {
+                        self.nodes[idx].pending_propose = None;
+                    }
                     // The actor drops a request below the entered view.
                     if self.nodes[idx].live_request.is_some_and(|live| live < view) {
                         self.nodes[idx].live_request = None;
@@ -1028,7 +1050,8 @@ impl Sim {
 
         // 4. Locks: a candidate c with Q - f honest Finalize(c) votes can reach a quorum with
         //    the votes of f faulty nodes, also privately. No honest node nullifies its view or
-        //    notarizes another candidate there, and c lies on one chain with every honest
+        //    notarizes another candidate there, no honest Notarize of the next view names
+        //    another candidate of its view as parent, and c lies on one chain with every honest
         //    decision.
         let min_honest_lockers = self.nodes[0].state.quorum().saturating_sub(self.f);
         let locked: Vec<&Candidate<Sha256Digest>> = self
@@ -1040,6 +1063,16 @@ impl Sim {
         for c in locked {
             let v = c.view();
             let id = c.id();
+            if let Some(rival) = self
+                .vote_parents
+                .get(&v)
+                .and_then(|ids| ids.iter().find(|x| **x != id))
+            {
+                self.fail(&format!(
+                    "LOCK SAFETY VIOLATION in v{v}: an honest Notarize of v{} names {rival} != locked {id}",
+                    v.get() + 1
+                ));
+            }
             for node in &self.nodes {
                 if node.nullified.contains(&v) || node.state.is_nullified(v) {
                     self.fail(&format!(
