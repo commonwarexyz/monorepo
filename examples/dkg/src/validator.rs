@@ -3,7 +3,7 @@
 use crate::{
     application::App,
     bootstrap,
-    config::{DiscoveryManager, NetworkConfig, NodeConfig},
+    config::{NetworkConfig, NodeConfig, Oracle},
     types::{
         self, BACKFILL_CHANNEL, BLOCKS_PER_EPOCH, BROADCAST_CHANNEL, Block, CERTIFICATE_CHANNEL,
         DKG_CHANNEL, DKG_PROBE_CHANNEL, DynamicProvider, IO_BUFFER_SIZE, ITEMS_PER_SECTION,
@@ -118,7 +118,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
     );
 
     let (mut p2p, oracle) = discovery::Network::new(context.child("network"), p2p_config);
-    let oracle = DiscoveryManager::new(oracle, entry);
+    let oracle = Oracle::new(oracle, entry);
 
     // Channel rates are enforced independently per peer. The network derives each shared inbound
     // mailbox capacity from the retained-peer bound and quota burst size.
@@ -418,10 +418,10 @@ pub async fn run(context: tokio::Context, args: Validator) {
 /// Configure the DKG probe with `plan`'s persisted state sync floor.
 fn probe_config<E>(
     context: E,
-    oracle: DiscoveryManager,
+    oracle: Oracle,
     genesis: &EpochInfo<MinSig, ed25519::PublicKey>,
     plan: &SyncPlan<E, Scheme, Standard<Block>>,
-) -> probe::Config<E, DiscoveryManager, Scheme, Standard<Block>, Sequential, DiscoveryManager>
+) -> probe::Config<E, Oracle, Scheme, Standard<Block>, Sequential, Oracle>
 where
     E: Spawner + CryptoRng + commonware_storage::Context,
 {
@@ -611,7 +611,7 @@ mod tests {
             let (_, oracle) = discovery::Network::new(context.child("network"), p2p_config);
             let config = probe_config(
                 context.child("probe"),
-                DiscoveryManager::new(oracle, entry),
+                Oracle::new(oracle, entry),
                 &genesis,
                 &plan,
             );

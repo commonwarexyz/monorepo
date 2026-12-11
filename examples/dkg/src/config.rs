@@ -103,75 +103,11 @@ impl NetworkConfig {
 /// Registry entry every peer runs: peers named by their Ed25519 keys at SAKE V1 and CUPS V1.
 pub type Legacy = cups::Entry<sake::Keyed<PublicKey, sake::X25519>>;
 
-/// DKG peer manager that registers every epoch peer on a discovery oracle under
-/// [`NetworkConfig::entry`].
-#[derive(Clone, Debug)]
-pub struct DiscoveryManager {
-    oracle: commonware_p2p::authenticated::discovery::Oracle<
-        PublicKey,
-        commonware_stream::SakeCupsSuite,
-    >,
-    entry: Legacy,
-}
-
-impl DiscoveryManager {
-    pub const fn new(
-        oracle: commonware_p2p::authenticated::discovery::Oracle<
-            PublicKey,
-            commonware_stream::SakeCupsSuite,
-        >,
-        entry: Legacy,
-    ) -> Self {
-        Self { oracle, entry }
-    }
-}
-
-impl commonware_p2p::Provider for DiscoveryManager {
-    type Name = PublicKey;
-
-    async fn peer_set(
-        &mut self,
-        id: u64,
-    ) -> Option<commonware_p2p::TrackedPeers<commonware_utils::ordered::Set<Self::Name>>> {
-        self.oracle.peer_set(id).await
-    }
-
-    async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::Name> {
-        self.oracle.subscribe().await
-    }
-}
-
-impl commonware_p2p::Blocker for DiscoveryManager {
-    type Name = PublicKey;
-
-    fn block(&mut self, public_key: Self::Name) -> commonware_actor::Feedback {
-        #[allow(
-            clippy::disallowed_methods,
-            reason = "forwards a block the caller already logged through block!"
-        )]
-        self.oracle.block(public_key)
-    }
-
-    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::Name> {
-        self.oracle.blocked()
-    }
-}
-
-impl commonware_glue::dkg::network::Manager for DiscoveryManager {
-    type Directory = commonware_utils::sequence::Unit;
-    type Error = std::convert::Infallible;
-
-    fn track(
-        &mut self,
-        epoch: commonware_consensus::types::Epoch,
-        peers: commonware_p2p::TrackedPeers<commonware_utils::ordered::Set<Self::Name>>,
-        _directory: &Self::Directory,
-    ) -> Result<(), Self::Error> {
-        use commonware_p2p::Manager as _;
-        let _ = self.oracle.track(epoch.get(), self.entry.peers(peers));
-        Ok(())
-    }
-}
+/// Discovery oracle that registers every epoch peer under [`NetworkConfig::entry`].
+pub type Oracle = commonware_p2p::FixedEntry<
+    commonware_p2p::authenticated::discovery::Oracle<PublicKey, commonware_stream::SakeCupsSuite>,
+    Legacy,
+>;
 
 /// Dial address for one participant.
 #[derive(Clone, Debug, Serialize, Deserialize)]

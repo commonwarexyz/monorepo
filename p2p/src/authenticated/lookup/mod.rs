@@ -503,8 +503,8 @@ pub use network::Network;
 mod tests {
     use super::*;
     use crate::{
-        Address, AddressableManager, CheckedSender as _, Ingress, LimitedSender as _, Provider,
-        Receiver, Recipients, Sender, TrackedPeers,
+        Address, AddressableManager, CheckedSender as _, FixedEntry, Ingress, LimitedSender as _,
+        Provider, Receiver, Recipients, Sender, TrackedPeers,
         authenticated::{
             MAX_PAYLOAD_OVERHEAD, channels,
             relay::Relay,
@@ -1315,6 +1315,49 @@ mod tests {
                     "{name} should be stopped"
                 );
             }
+        });
+    }
+
+    /// Checks that a set tracked through [FixedEntry] reaches the oracle under the entry with
+    /// its primary and secondary peers.
+    #[test_traced]
+    fn test_fixed_entry_tracks_both_roles() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let address = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            let signer = ed25519::PrivateKey::from_seed(0);
+            let config = Config::test(signer, address(3000), 1_024 * 1_024);
+            let entry: Legacy =
+                config
+                    .handshake
+                    .keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+            let (network, oracle) = Network::new(context.child("network"), config);
+            network.start();
+            let mut fixed = FixedEntry::new(oracle, entry);
+            let mut subscription = fixed.subscribe().await;
+
+            // Track one primary and one secondary peer as a network without suites takes them.
+            let primary = ed25519::PrivateKey::from_seed(1).public_key();
+            let secondary = ed25519::PrivateKey::from_seed(2).public_key();
+            let peers: TrackedPeers<Map<_, Address>> = TrackedPeers::new(
+                [(primary.clone(), address(3001).into())]
+                    .try_into()
+                    .unwrap(),
+                [(secondary.clone(), address(3002).into())]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert!(AddressableManager::track(&mut fixed, 1, peers).accepted());
+
+            // The oracle reports the set with both roles.
+            let expected = TrackedPeers::new(
+                Set::from_iter_dedup([primary]),
+                Set::from_iter_dedup([secondary]),
+            );
+            let update = subscription.recv().await.unwrap();
+            assert_eq!(update.index, 1);
+            assert_eq!(update.latest, expected);
+            assert_eq!(fixed.peer_set(1).await, Some(expected));
         });
     }
 

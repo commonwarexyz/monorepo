@@ -158,9 +158,10 @@ pub trait Manager: Provider {
 
 /// Key-only peer managers ignore the directory and never fail.
 ///
-/// Only managers whose `Suite` is the unit type are covered. A network with
-/// real suites implements [`Manager`] itself and registers each peer set under
-/// one entry.
+/// Only managers whose `Suite` is the unit type are covered. A network whose
+/// peers all run one keyed entry is such a manager through
+/// [`commonware_p2p::FixedEntry`]. Any other network with suites implements
+/// [`Manager`] itself and registers each peer set under one entry.
 impl<M: P2pManager<Suite = ()>> Manager for M {
     type Directory = Unit;
     type Error = Infallible;
@@ -183,9 +184,10 @@ impl<M: P2pManager<Suite = ()>> Manager for M {
 /// [`MissingAddress`] without activating any peer if the directory omits a
 /// tracked peer.
 ///
-/// It wraps managers whose `Suite` is the unit type, so a network with real
-/// suites implements [`Manager`] itself and registers each peer set under one
-/// entry.
+/// It wraps managers whose `Suite` is the unit type. A network whose peers all
+/// run one keyed entry is such a manager through
+/// [`commonware_p2p::FixedEntry`]. Any other network with suites implements
+/// [`Manager`] itself and registers each peer set under one entry.
 #[derive(Clone)]
 pub struct AddressableManager<M> {
     manager: M,
@@ -270,14 +272,14 @@ mod tests {
     use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
     use commonware_macros::test_traced;
     use commonware_p2p::{
-        AddressedPeerSet, PeerSet, PeerSetSubscription, Receiver as _, Recipients, Sender as _,
-        authenticated::lookup,
+        AddressedPeerSet, FixedEntry, PeerSet, PeerSetSubscription, Receiver as _, Recipients,
+        Sender as _, authenticated::lookup,
     };
     use commonware_runtime::{
         Clock as _, Quota, Runner as _, Spawner as _, Supervisor as _, deterministic,
     };
     use commonware_stream::{
-        Entry as _, SakeCups,
+        SakeCups,
         cups::{self, Cups},
         sake::{self, Sake},
     };
@@ -567,46 +569,10 @@ mod tests {
             let (mut participant_sender, mut participant_receiver) =
                 participant_network.register(0, Quota::per_second(NZU32!(100)));
 
-            #[derive(Clone, Debug)]
-            struct FixedSuiteLookup {
-                oracle: lookup::Oracle<PublicKey, commonware_stream::SakeCupsSuite>,
-                entry: Legacy,
-            }
-            impl Provider for FixedSuiteLookup {
-                type Name = PublicKey;
-                async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
-                    self.oracle.peer_set(id).await
-                }
-                async fn subscribe(&mut self) -> PeerSetSubscription<Self::Name> {
-                    self.oracle.subscribe().await
-                }
-            }
-            impl P2pAddressableManager for FixedSuiteLookup {
-                type Suite = ();
-                fn track<R>(&mut self, id: u64, peers: R) -> Feedback
-                where
-                    R: Into<AddressedPeerSet<Self::Name, ()>> + Send,
-                {
-                    let peers = peers.into().into_inner();
-                    let peers = TrackedPeers::new(
-                        peers.primary.map_values_into(|_, (addr, ())| addr),
-                        peers.secondary.map_values_into(|_, (addr, ())| addr),
-                    );
-                    self.oracle.track(id, self.entry.peers(peers))
-                }
-                fn overwrite(&mut self, peers: Map<Self::Name, Address>) -> Feedback {
-                    self.oracle.overwrite(peers)
-                }
-            }
-
-            let mut dealer_manager = AddressableManager::new(FixedSuiteLookup {
-                oracle: dealer_oracle,
-                entry: dealer_entry,
-            });
-            let mut participant_manager = AddressableManager::new(FixedSuiteLookup {
-                oracle: participant_oracle,
-                entry: participant_entry,
-            });
+            let mut dealer_manager =
+                AddressableManager::new(FixedEntry::new(dealer_oracle, dealer_entry));
+            let mut participant_manager =
+                AddressableManager::new(FixedEntry::new(participant_oracle, participant_entry));
             Manager::track(
                 &mut dealer_manager,
                 Epoch::new(3),

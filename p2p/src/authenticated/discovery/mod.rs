@@ -668,8 +668,8 @@ where
 mod tests {
     use super::*;
     use crate::{
-        CheckedSender as _, Ingress, LimitedSender as _, Manager, PeerSet, Provider, Receiver,
-        Recipients, Sender, TrackedPeers,
+        CheckedSender as _, FixedEntry, Ingress, LimitedSender as _, Manager, PeerSet, Provider,
+        Receiver, Recipients, Sender, TrackedPeers,
         authenticated::{
             MAX_PAYLOAD_OVERHEAD, channels,
             relay::Relay,
@@ -1637,6 +1637,38 @@ mod tests {
                     "{name} should be stopped"
                 );
             }
+        });
+    }
+
+    /// Checks that a set tracked through [FixedEntry] reaches the oracle under the entry with
+    /// its primary and secondary peers.
+    #[test_traced]
+    fn test_fixed_entry_tracks_both_roles() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let signer = ed25519::PrivateKey::from_seed(0);
+            let config = Config::test(signer, local_address(3000), Vec::new(), 1_024 * 1_024);
+            let entry: Legacy =
+                config
+                    .handshake
+                    .keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+            let (network, oracle) = Network::new(context.child("network"), config);
+            network.start();
+            let mut fixed = FixedEntry::new(oracle, entry);
+            let mut subscription = fixed.subscribe().await;
+
+            // Track one primary and one secondary peer as a network without suites takes them.
+            let expected = TrackedPeers::new(
+                Set::from_iter_dedup([ed25519::PrivateKey::from_seed(1).public_key()]),
+                Set::from_iter_dedup([ed25519::PrivateKey::from_seed(2).public_key()]),
+            );
+            assert!(Manager::track(&mut fixed, 1, expected.clone()).accepted());
+
+            // The oracle reports the set with both roles.
+            let update = subscription.recv().await.unwrap();
+            assert_eq!(update.index, 1);
+            assert_eq!(update.latest, expected);
+            assert_eq!(fixed.peer_set(1).await, Some(expected));
         });
     }
 

@@ -706,6 +706,14 @@ stability_scope!(BETA {
         ///   oracle.track(9, fn_dsa.peers(keys));     // keys: Map<Name, Key>
         /// ```
         ///
+        /// A component written for a network without suites drives a network whose peers all
+        /// run one keyed entry through [`FixedEntry`]:
+        ///
+        /// ```text
+        ///   let mut fixed = FixedEntry::new(oracle, legacy);
+        ///   fixed.track(7, names);                   // oracle.track(7, legacy.peers(names))
+        /// ```
+        ///
         /// The types make every set use one entry and give each peer one key. A node holds all of
         /// its keys from the start, and a key serves every entry of its key type and KEM. Caller
         /// errors that remain:
@@ -771,6 +779,14 @@ stability_scope!(BETA {
         ///   oracle.track(9, fn_dsa.peers(keys));     // keys: Map<Name, (Address, Key)>
         /// ```
         ///
+        /// A component written for a network without suites drives a network whose peers all
+        /// run one keyed entry through [`FixedEntry`]:
+        ///
+        /// ```text
+        ///   let mut fixed = FixedEntry::new(oracle, legacy);
+        ///   fixed.track(7, addresses);               // oracle.track(7, legacy.peers(addresses))
+        /// ```
+        ///
         /// The types make every set use one entry and give each peer one key. A node holds all of
         /// its keys from the start, and a key serves every entry of its key type and KEM. Caller
         /// errors that remain:
@@ -827,6 +843,132 @@ stability_scope!(BETA {
         /// then a new set whenever a peer is blocked or unblocked. An unread set is
         /// replaced by the next one, so a reader always sees the latest state.
         fn blocked(&mut self) -> BlockedSubscription<Self::Name>;
+    }
+
+    /// A peer manager that registers every peer set under one registry entry.
+    ///
+    /// It holds the oracle of a network with suites and an [Entry] under which the name of a
+    /// peer is its key (`Key = ()`). It is a [Manager] and an [AddressableManager] without
+    /// suites (`Suite = ()`), so a component written for a network without suites drives a
+    /// network whose peers all run that entry:
+    ///
+    /// ```text
+    ///   fixed.track(id, peers)   =   oracle.track(id, entry.peers(peers))
+    /// ```
+    ///
+    /// Primary and secondary peers keep their roles. Every other call goes to the oracle
+    /// unchanged. An entry that gives each peer a key needs that key with every set, so it does
+    /// not fit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use commonware_cryptography::{ChaCha20Poly1305, ed25519};
+    /// use commonware_p2p::{FixedEntry, Manager, authenticated::discovery};
+    /// use commonware_stream::{SakeCups, SakeCupsSuite, cups, sake};
+    /// use commonware_utils::ordered::Set;
+    ///
+    /// type Name = ed25519::PublicKey;
+    ///
+    /// // A component that knows no suites.
+    /// fn activate<M: Manager<Name = Name, Suite = ()>>(manager: &mut M, names: Set<Name>) {
+    ///     manager.track(7, names);
+    /// }
+    ///
+    /// fn run(
+    ///     oracle: discovery::Oracle<Name, SakeCupsSuite>,
+    ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
+    ///     names: Set<Name>,
+    /// ) {
+    ///     let legacy = handshake.keyed::<ed25519::PublicKey, _>(
+    ///         sake::X25519,
+    ///         sake::Legacy::V1,
+    ///         cups::Version::V1,
+    ///     );
+    ///     activate(&mut FixedEntry::new(oracle, legacy), names);
+    /// }
+    /// ```
+    #[derive(Clone, Debug)]
+    pub struct FixedEntry<M, E> {
+        manager: M,
+        entry: E,
+    }
+
+    impl<M, E> FixedEntry<M, E> {
+        /// Returns a manager that registers every peer set of `manager` under `entry`.
+        pub const fn new(manager: M, entry: E) -> Self {
+            Self { manager, entry }
+        }
+    }
+
+    impl<M: Provider, E: Entry + Debug> Provider for FixedEntry<M, E> {
+        type Name = M::Name;
+
+        fn peer_set(
+            &mut self,
+            id: u64,
+        ) -> impl Future<Output = Option<TrackedPeers<Set<Self::Name>>>> + Send {
+            self.manager.peer_set(id)
+        }
+
+        fn subscribe(
+            &mut self,
+        ) -> impl Future<Output = PeerSetSubscription<Self::Name>> + Send {
+            self.manager.subscribe()
+        }
+    }
+
+    impl<M: Blocker, E: Entry> Blocker for FixedEntry<M, E> {
+        type Name = M::Name;
+
+        fn block(&mut self, peer: Self::Name) -> Feedback {
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "forwards a block the caller already logged through block!"
+            )]
+            self.manager.block(peer)
+        }
+
+        fn blocked(&mut self) -> BlockedSubscription<Self::Name> {
+            self.manager.blocked()
+        }
+    }
+
+    impl<M, E> Manager for FixedEntry<M, E>
+    where
+        M: Manager<Suite = E::Suite>,
+        E: Entry<Key = ()> + Debug,
+    {
+        type Suite = ();
+
+        fn track<R>(&mut self, id: u64, peers: R) -> Feedback
+        where
+            R: Into<PeerSet<Self::Name, Self::Suite>> + Send,
+        {
+            let peers = peers.into().into_inner();
+            let peers = TrackedPeers::new(peers.primary.into_keys(), peers.secondary.into_keys());
+            self.manager.track(id, self.entry.peers(peers))
+        }
+    }
+
+    impl<M, E> AddressableManager for FixedEntry<M, E>
+    where
+        M: AddressableManager<Suite = E::Suite>,
+        E: Entry<Key = ()> + Debug,
+    {
+        type Suite = ();
+
+        fn track<R>(&mut self, id: u64, peers: R) -> Feedback
+        where
+            R: Into<AddressedPeerSet<Self::Name, Self::Suite>> + Send,
+        {
+            let peers = peers.into().into_inner().map(|_, (address, ())| address);
+            self.manager.track(id, self.entry.peers(peers))
+        }
+
+        fn overwrite(&mut self, peers: Map<Self::Name, Address>) -> Feedback {
+            self.manager.overwrite(peers)
+        }
     }
 });
 
