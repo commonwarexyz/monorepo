@@ -51,11 +51,16 @@
 //!
 //! # Timing
 //!
-//! In the implementation of this crate, key generation and signing compute on a private key and on the masks of a signature with
-//! arithmetic whose time does not depend on their values. Key generation samples the private
-//! vectors by rejection, and its time depends on how many candidates it rejects, not on the ones it
-//! keeps. Signing draws masks until one passes the checks of FIPS 204, and its time depends on how
-//! many masks it rejects, on which check rejects each, and on the challenge of each attempt.
+//! On x86_64 and AArch64, key generation and signing in the implementation of this crate compute on
+//! a private key and on the masks of a signature with arithmetic whose time does not depend on
+//! their values. Key generation samples the private vectors by rejection, and its time depends on
+//! how many candidates it rejects, not on the ones it keeps. Signing draws masks until one passes
+//! the checks of FIPS 204, and its time depends on how many masks it rejects, on which check
+//! rejects each, and on the challenge of each attempt.
+//!
+//! On other targets, such as 32-bit RISC-V and microcontrollers, the compiler may implement a
+//! minimum or a comparison of secret values with a branch, so the time of key generation and
+//! signing may depend on secrets there.
 //!
 //! Verification reads only public values, and its time depends on them.
 //!
