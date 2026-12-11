@@ -48,7 +48,12 @@ use std::{num::NonZeroUsize, time::Duration};
 ///   three good-case votes and the decision. A follower can also send `Echo` before its
 ///   verification completes, and the actor can batch live statements. Add up to `B` batches per
 ///   view timeout and allow up to 15 live messages in an equivocated view. Allow bursts of
-///   `3 * B + 15` (27) messages and extra capacity for decisions of older views.
+///   `3 * B + 15` (27) messages and extra capacity for decisions of older views. The leader of the
+///   next view sends its `Notarize` for that view in the view in which the answer comes (EARLY),
+///   which is the view before its own when the build is fast. That view then carries one more live
+///   message of that leader and its own view one fewer. The count for each view stays four. Views
+///   start two message hops apart in the good case, so the budget per second is that of a view of
+///   two hops.
 ///
 /// # Timer Sizing Recipe
 ///
@@ -67,6 +72,21 @@ use std::{num::NonZeroUsize, time::Duration};
 /// one `t_s` summary tick. Set `t_a >= 4 * Delta + 3 * C + P + V + t_s` so an honest leader's view
 /// can complete certification and finalization before `Nullify` fires. Configuration validation
 /// enforces `0 < t_s < t_l < t_a`.
+///
+/// With EARLY, the leader of view `v + 1` asks for its payload while it is in `v`. `V` counts the
+/// sync of its proposal in the view in which the answer comes. The recipe covers `v + 1` when the
+/// network delivers the early proposal in time and every honest node leaves `v` through the
+/// candidate `c` that the proposal names. If the network loses the early proposal, the followers
+/// can cast `Nullify` at `t_l`: the leader first restates it at its own timeout. If an honest node
+/// leaves `v` through another exit, `c` may never be notarized at it, and `v + 1` can end at `t_a`.
+///
+/// One faulty leader of `v` can also end `v + 1` at `t_a`. It sends its proposal late, so that the
+/// honest nodes leave `v` through `nullified(v)` before the `Notarize(c)` of the leader of `v + 1`
+/// reaches them. That vote leaves after the leader of `v + 1` verifies `c` and syncs its vote, so
+/// this can work when `t_a - t_l` is less than the view-entry spread plus `Delta + C + V`. To close
+/// this case, set `t_a >= t_l + 3 * Delta + C + V` as well: each honest voter of `c` then receives
+/// that vote while it is in `v` and casts `Notarized(c)`, and `c` becomes notarized at every honest
+/// node, even if `v` is nullified. Two faulty nodes can still end `v + 1` at `t_a` with any timers.
 pub struct Config<P, L, B, D, A, R, Rep>
 where
     P: PublicKey,
@@ -93,6 +113,11 @@ where
     /// fetches by commitment from any peer that holds them. They must not wait for this engine to
     /// report an ancestor as notarized or finalized at this node. Payload digests must commit to
     /// their parent payload so `verify` rejects forged parent links.
+    ///
+    /// `propose` can name the view after the current one, on a parent that this node certified and
+    /// may not have reported as notarized. If the application closes the response, the node casts
+    /// `Nullify` in that view, at once or at its entry. A restart before that entry clears the
+    /// decline.
     pub automaton: A,
 
     /// Relay used to broadcast locally built proposal payloads.

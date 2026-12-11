@@ -564,8 +564,10 @@ where
         for req in deferred_app {
             match req {
                 DeferredApp::Propose(context) => {
+                    // A request for the next view (EARLY) goes out. One for a lower view was
+                    // dropped by an entry in this turn.
                     let view = context.round.view();
-                    if view != self.state.current_view() {
+                    if view < self.state.current_view() {
                         continue;
                     }
                     let rx = self.automaton.propose(context).await;

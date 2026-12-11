@@ -57,6 +57,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+mod early;
+
 const PAGE_SIZE: NonZeroU16 = NZU16!(4096);
 const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(1024);
 const TEST_QUOTA: Quota = Quota::per_second(NZU32!(1000));
