@@ -433,9 +433,8 @@ where
             // If sending fails, try another eligible peer until one accepts the request.
             let mut selection = candidates.select(&mut self.participants.weights);
             while let Some(index) = selection.next(&mut self.context, retries) {
-                // A peer tried for an earlier key was rate-limited or its submission failed,
-                // because a submission that includes the selected peer ends the scan.
-                if !tried.insert(index) {
+                // Skip a peer that was rate-limited or failed a submission for an earlier key
+                if tried.contains(&index) {
                     continue;
                 }
                 let peer = self.participants.peers[index].0.clone();
@@ -445,6 +444,7 @@ where
                     Ok(checked) => checked,
                     Err(not_until) => {
                         // Peer is rate-limited, track earliest retry time
+                        tried.insert(index);
                         next_deadline =
                             Some(next_deadline.map_or(not_until, |next| next.min(not_until)));
                         continue;
@@ -470,6 +470,7 @@ where
                 }
 
                 // The submission failed or did not include the peer, so try the next peer
+                tried.insert(index);
                 self.requests_sent.inc(Status::Dropped);
                 failed_submission = true;
                 debug!(?peer, feedback = ?receipt.feedback(), "request not submitted to peer");
