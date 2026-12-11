@@ -144,6 +144,21 @@ type CodecResults<S, D> = Pool<'static, CodecResult<S, D>>;
 /// Jobs a retained proof completes, awaiting submission of its copy, with their issuing span.
 type PendingLocal<S, D> = BTreeMap<ResolutionJob, (Arc<ViewProof<S, D>>, Span)>;
 
+/// A panic while decoding peer input rejects that delivery. Local encoding failures
+/// propagate to the service instead.
+async fn decode_peer<T: Send + 'static>(
+    strategy: impl Strategy,
+    span: Span,
+    decode: impl FnOnce() -> Option<T> + Send + 'static,
+) -> (Span, Option<T>) {
+    let (span, result) = offload(strategy, 1, span, move |_| decode()).await;
+    let decoded = result.unwrap_or_else(|WorkerPanicked| {
+        span.in_scope(|| error!("resolver decode worker panicked"));
+        None
+    });
+    (span, decoded)
+}
+
 /// Decodes an untrusted delivery on `strategy`, counting a worker panic as an invalid response so
 /// a codec defect cannot stop the actor.
 pub(super) async fn decode_delivery<St, S, D>(
@@ -157,11 +172,7 @@ where
     S: Scheme,
     D: Digest,
 {
-    let (span, proofs) = offload(strategy, 1, span, move |_| decode()).await;
-    let proofs = proofs.unwrap_or_else(|WorkerPanicked| {
-        span.in_scope(|| error!("resolver decode worker panicked"));
-        None
-    });
+    let (span, proofs) = decode_peer(strategy, span, decode).await;
     (span, CodecCompletion::Decoded { proofs, response })
 }
 
@@ -178,11 +189,7 @@ where
     S: Scheme,
     D: Digest,
 {
-    let (span, certificates) = offload(strategy, 1, span, move |_| decode()).await;
-    let certificates = certificates.unwrap_or_else(|WorkerPanicked| {
-        span.in_scope(|| error!("resolver decode worker panicked"));
-        None
-    });
+    let (span, certificates) = decode_peer(strategy, span, decode).await;
     (
         span,
         CodecCompletion::DecodedCertificate {
@@ -427,7 +434,7 @@ where
             certificates: BTreeMap::new(),
             outstanding: BTreeMap::new(),
             pending_local: PendingLocal::new(),
-            verdicts: Vec::new(),
+            verdicts: Verdicts::default(),
             codecs: CodecResults::default(),
             metrics,
             _hasher: PhantomData::<H>,
@@ -461,7 +468,7 @@ where
     certificates: BTreeMap<ChainId, StoredCertificate<S, H::Digest>>,
     outstanding: BTreeMap<Subscriber, Origin>,
     pending_local: PendingLocal<S, H::Digest>,
-    verdicts: Vec<Verdict>,
+    verdicts: Verdicts,
     codecs: CodecResults<S, H::Digest>,
     metrics: ActorMetrics,
     _hasher: PhantomData<H>,
@@ -531,58 +538,47 @@ where
         }
     }
 
+    /// Complete the subscribers that are still live after decoding. A replacement job
+    /// for the same key has a different identity and cannot inherit this delivery.
+    fn finish_delivery<J: Copy, V>(
+        &mut self,
+        values: Option<Vec<(J, V)>>,
+        response: oneshot::Sender<bool>,
+        subscriber: impl Fn(J) -> Subscriber,
+        complete: impl Fn(&Self, J, &Origin, V),
+    ) {
+        let Some(values) = values else {
+            self.metrics.mismatched.inc();
+            response.send_lossy(false);
+            return;
+        };
+        let mut jobs = BTreeSet::new();
+        for (job, value) in values {
+            let key = subscriber(job);
+            if let Some(origin) = self.outstanding.get(&key) {
+                jobs.insert(key);
+                complete(self, job, origin, value);
+            }
+        }
+        self.verdicts.register(jobs, response);
+    }
+
     /// Applies one finished codec job.
     fn on_codec(&mut self, completion: CodecCompletion<S, H::Digest>) {
         match completion {
-            CodecCompletion::Decoded {
-                proofs: None,
-                response,
-            } => {
-                self.metrics.mismatched.inc();
-                response.send_lossy(false);
-            }
-            CodecCompletion::Decoded {
-                proofs: Some(proofs),
-                response,
-            } => {
-                let mut jobs = BTreeSet::new();
-                for (job, proof) in proofs {
-                    let Some(origin) = self.outstanding.get(&Subscriber::View(job)) else {
-                        continue;
-                    };
-                    jobs.insert(Subscriber::View(job));
-                    self.complete(job, origin, proof);
-                }
-                if jobs.is_empty() {
-                    response.send_lossy(true);
-                } else {
-                    self.verdicts.push(Verdict { jobs, response });
-                }
+            CodecCompletion::Decoded { proofs, response } => {
+                self.finish_delivery(proofs, response, Subscriber::View, Self::complete);
             }
             CodecCompletion::DecodedCertificate {
-                certificates: None,
+                certificates,
                 response,
             } => {
-                self.metrics.mismatched.inc();
-                response.send_lossy(false);
-            }
-            CodecCompletion::DecodedCertificate {
-                certificates: Some(certificates),
-                response,
-            } => {
-                let mut jobs = BTreeSet::new();
-                for (job, certificate) in certificates {
-                    let Some(origin) = self.outstanding.get(&Subscriber::Certificate(job)) else {
-                        continue;
-                    };
-                    jobs.insert(Subscriber::Certificate(job));
-                    self.complete_certificate(job, origin, certificate);
-                }
-                if jobs.is_empty() {
-                    response.send_lossy(true);
-                } else {
-                    self.verdicts.push(Verdict { jobs, response });
-                }
+                self.finish_delivery(
+                    certificates,
+                    response,
+                    Subscriber::Certificate,
+                    Self::complete_certificate,
+                );
             }
             CodecCompletion::EncodedCertificate {
                 certificate,
@@ -931,20 +927,32 @@ where
         if let Subscriber::View(view_job) = job {
             self.pending_local.remove(&view_job);
         }
-        settle(&mut self.verdicts, job, outcome);
+        self.verdicts.settle(job, outcome);
         let _ = self.fetcher.retain(move |_, candidate| *candidate != job);
     }
 }
 
-/// Answers every delivery whose verdict `job` decides.
-///
-/// A rejection settles each delivery carrying `job` as invalid. A cancellation settles a delivery
-/// as valid once none of its jobs remain.
-fn settle(verdicts: &mut Vec<Verdict>, job: Subscriber, outcome: Outcome) {
-    let settled = verdicts.extract_if(.., |verdict| {
-        verdict.jobs.remove(&job) && (outcome == Outcome::Rejected || verdict.jobs.is_empty())
-    });
-    for verdict in settled {
-        verdict.response.send_lossy(outcome == Outcome::Cancelled);
+/// Owns peer replies from registration through the final subscriber's decision.
+#[derive(Default)]
+struct Verdicts(Vec<Verdict>);
+
+impl Verdicts {
+    fn register(&mut self, jobs: BTreeSet<Subscriber>, response: oneshot::Sender<bool>) {
+        if jobs.is_empty() {
+            response.send_lossy(true);
+        } else {
+            self.0.push(Verdict { jobs, response });
+        }
+    }
+
+    /// A rejection invalidates every delivery carrying this job. Cancellation
+    /// succeeds only when no other job can reject the delivery.
+    fn settle(&mut self, job: Subscriber, outcome: Outcome) {
+        let settled = self.0.extract_if(.., |verdict| {
+            verdict.jobs.remove(&job) && (outcome == Outcome::Rejected || verdict.jobs.is_empty())
+        });
+        for verdict in settled {
+            verdict.response.send_lossy(outcome == Outcome::Cancelled);
+        }
     }
 }
