@@ -5746,16 +5746,13 @@ mod tests {
         });
     }
 
-    /// A prune that needs no offset succeeds on a cold cache while every storage read fails.
-    #[rstest::rstest]
-    // A prune that releases no blob and leaves the boundary where it was reads nothing.
-    #[case::moves_nothing(0, false)]
-    // A prune to the first item of a blob finds that item at byte 0 of its data blob.
-    #[case::blob_aligned(16, true)]
+    /// A prune to the first item of a blob finds that item at byte 0 of its data blob, so it
+    /// succeeds on a cold cache while every storage read fails.
     #[test_traced]
-    fn test_variable_prune_reads_nothing(#[case] target: u64, #[case] removed: bool) {
+    fn test_variable_prune_reads_nothing() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
+            let target = 16;
             let config = || Config {
                 partition: "prune-reads-nothing".into(),
                 items_per_section: NZU64!(16),
@@ -5784,9 +5781,66 @@ mod tests {
             context.storage_fault_config().write().read_rate = Some(probability!(1.0));
             let (journal, pruned) = journal.prune(target).await.unwrap();
             *context.storage_fault_config().write() = deterministic::FaultConfig::default();
-            assert_eq!(pruned, removed);
+            assert!(pruned);
             assert_eq!(journal.bounds(), target..37);
             assert_eq!(journal.read(target).await.unwrap(), items[target as usize]);
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// A prune that releases no blob and leaves the boundary where it was reads nothing, so it
+    /// succeeds while every storage read fails even when the boundary's offset is not cached.
+    #[test_traced]
+    fn test_variable_prune_keeping_boundary_reads_nothing() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let config = || Config {
+                partition: "prune-keeping-boundary".into(),
+                items_per_section: NZU64!(16),
+                compression: None,
+                codec_config: (),
+                page_cache: CacheRef::new(PAGE_SIZE, NZUsize!(PAGE_CACHE_SIZE)),
+                write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            };
+            let items = (0..37)
+                .map(|i| FixedBytes::new([i as u8; 300]))
+                .collect::<Vec<_>>();
+            let mut journal = Journal::<_, FixedBytes<300>>::init(context.child("seed"), config())
+                .await
+                .unwrap();
+            (journal, _) = journal.append_many(Many::Flat(&items)).await.unwrap();
+            journal = journal.sync().await.unwrap();
+            drop(journal);
+
+            // Reopen with a cold cache and prune inside the second blob, which reads the
+            // boundary's offset from storage. Reading later items then evicts that offset's page
+            // from the small cache.
+            let mut journal =
+                Journal::<_, FixedBytes<300>>::init(context.child("reopen"), config())
+                    .await
+                    .unwrap();
+            let pruned;
+            (journal, pruned) = journal.prune(20).await.unwrap();
+            assert!(pruned);
+            for position in 28..37 {
+                assert_eq!(
+                    journal.read(position).await.unwrap(),
+                    items[position as usize]
+                );
+            }
+            assert!(journal.0.offsets.reader().try_read_sync(20).is_none());
+
+            // Pruning to the boundary again, or below it, moves nothing.
+            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
+            for target in [20, 5] {
+                let pruned;
+                (journal, pruned) = journal.prune(target).await.unwrap();
+                assert!(!pruned);
+                assert_eq!(journal.bounds(), 20..37);
+            }
+            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            assert_eq!(journal.read(20).await.unwrap(), items[20]);
             journal.destroy().await.unwrap();
         });
     }

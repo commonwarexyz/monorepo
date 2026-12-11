@@ -396,8 +396,8 @@ pub(super) struct Inner<E: Context, A> {
     /// The durable recovery checkpoint.
     checkpoint: Checkpoint<E>,
 
-    /// The retained positions, from the first position of the oldest retained blob.
-    /// `retained.end` is the next append position.
+    /// The retained positions, from the first item still stored. `retained.end` is the next append
+    /// position.
     retained: Range<u64>,
 
     /// The first readable position, at least `retained.start`. A prune raises it to the requested
@@ -1488,7 +1488,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         self.boundary
     }
 
-    /// Return the first position of the oldest retained blob, at most the pruning boundary.
+    /// Return the position of the first item still stored, at most the pruning boundary.
     pub(super) const fn retained_start(&self) -> u64 {
         self.retained.start
     }

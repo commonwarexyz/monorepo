@@ -5,9 +5,10 @@
 //! the first one that is missing or too short, since everything after a gap is unreachable.
 //! The [Checkpoint] records the three facts that blob state alone cannot provide:
 //!
-//! - The pruning boundary, when it falls mid-blob (from
+//! - The retained start, the first position still stored, when it falls mid-blob (from
 //!   [Journal::init_at_size](super::fixed::Journal::init_at_size)): recovery needs the exact
-//!   position where the oldest blob's items begin.
+//!   position where the oldest blob's items begin. The pruning boundary is not recorded, and a
+//!   reopened journal starts at the retained start.
 //! - The recovery watermark records a durable floor on the journal size. Items below it must
 //!   survive a crash unless an initialization bound discards them. Items above it may be replayed
 //!   or discarded. Initialization durably selects a retained prefix before returning a writer.
@@ -33,9 +34,9 @@ use crate::{
 use commonware_runtime::Handle;
 use commonware_utils::sequence::VecU64;
 
-/// Key for the mid-blob pruning boundary. Absent when the boundary is blob-aligned (it is then
+/// Key for the mid-blob retained start. Absent when the retained start is blob-aligned (it is then
 /// derived from the oldest blob).
-const PRUNING_BOUNDARY_KEY: u64 = 1;
+const RETAINED_START_KEY: u64 = 1;
 
 /// Key for the target of an in-progress clear.
 const CLEAR_TARGET_KEY: u64 = 2;
@@ -72,9 +73,9 @@ impl<E: Context> Checkpoint<E> {
         self.get(RECOVERY_WATERMARK_KEY)
     }
 
-    /// The recorded mid-blob pruning boundary, if any.
+    /// The recorded mid-blob retained start, if any.
     pub(super) fn boundary_hint(&self) -> Option<u64> {
-        self.get(PRUNING_BOUNDARY_KEY)
+        self.get(RETAINED_START_KEY)
     }
 
     /// The target of an in-progress clear, if one was staged.
@@ -82,21 +83,21 @@ impl<E: Context> Checkpoint<E> {
         self.get(CLEAR_TARGET_KEY)
     }
 
-    /// Durably record the boundary and watermark, writing only entries that changed.
+    /// Durably record the retained start and watermark, writing only entries that changed.
     pub(super) async fn persist(
         mut self,
         items_per_blob: u64,
-        boundary: u64,
+        retained_start: u64,
         watermark: u64,
     ) -> Result<Self, Error> {
-        // A blob-aligned boundary is derived from the oldest blob, so the entry is only kept
-        // while the boundary is mid-blob.
-        if boundary.is_multiple_of(items_per_blob) {
+        // A blob-aligned retained start is derived from the oldest blob, so the entry is only kept
+        // while the retained start is mid-blob.
+        if retained_start.is_multiple_of(items_per_blob) {
             if self.boundary_hint().is_some() {
-                self.metadata.remove(&PRUNING_BOUNDARY_KEY);
+                self.metadata.remove(&RETAINED_START_KEY);
             }
-        } else if self.boundary_hint() != Some(boundary) {
-            self.metadata.put(PRUNING_BOUNDARY_KEY, boundary.into());
+        } else if self.boundary_hint() != Some(retained_start) {
+            self.metadata.put(RETAINED_START_KEY, retained_start.into());
         }
         if self.watermark() != Some(watermark) {
             self.metadata.put(RECOVERY_WATERMARK_KEY, watermark.into());
@@ -147,7 +148,7 @@ impl<E: Context> Checkpoint<E> {
     }
 
     /// Durably complete a clear to `target`: drop the intent and record `target` as both the
-    /// boundary and the watermark.
+    /// retained start and the watermark.
     pub(super) async fn finish_clear(
         mut self,
         items_per_blob: u64,
@@ -192,9 +193,9 @@ mod tests {
             }
         }
 
-        /// Set the mid-blob pruning boundary directly.
-        pub(crate) fn set_boundary_hint(&mut self, boundary: u64) {
-            self.metadata.put(PRUNING_BOUNDARY_KEY, boundary.into());
+        /// Set the mid-blob retained start directly.
+        pub(crate) fn set_boundary_hint(&mut self, retained_start: u64) {
+            self.metadata.put(RETAINED_START_KEY, retained_start.into());
         }
 
         /// Stage a clear intent directly.

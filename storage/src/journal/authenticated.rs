@@ -751,8 +751,8 @@ where
     /// provable, though the backing journal may keep some of them for blob alignment.
     ///
     /// The frontier moves only when the prune releases a blob, to the first item the backing
-    /// journal still stores. A reopened journal starts at the frontier, so it may expose items
-    /// before `prune_loc` again until the next prune.
+    /// journal still stores. A reopened journal starts at the frontier, so items before `prune_loc`
+    /// can be readable again until a later prune covers them.
     ///
     /// # Returns
     /// The earliest readable item. It is `prune_loc` capped at the journal's end, or the existing

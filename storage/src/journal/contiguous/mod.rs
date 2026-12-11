@@ -212,8 +212,8 @@ pub trait Contiguous: Send + Sync {
     type Item: Send + Sync;
 
     /// Returns the readable positions [start, end). `start` is the pruning boundary.
-    /// [Mutable::prune] raises it to the requested position, at most `end`, and a reopened journal
-    /// may relax it to its oldest retained item until the next prune.
+    /// [Mutable::prune] raises it to the requested position, at most `end`. A reopened journal
+    /// starts at its oldest retained item, which can be below the last prune position.
     fn bounds(&self) -> Range<u64>;
 
     /// Read the item at the given position.
@@ -345,7 +345,7 @@ pub trait Mutable: Contiguous + Sized {
     /// - Some items with positions less than `min_position` may be retained due to
     ///   section/blob alignment
     /// - Retained items below `min_position` read as pruned, though a reopened journal may expose
-    ///   them until the next prune
+    ///   them until a later prune covers them
     /// - This operation is not atomic, but implementations guarantee the journal is left in a
     ///   recoverable state if a crash occurs during pruning
     ///
