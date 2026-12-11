@@ -51,7 +51,7 @@ const _: () = {
 
 /// An FN-DSA parameter set.
 ///
-/// The trait is sealed, so [FnDsa512] and [FnDsa1024] are its only implementations.
+/// The trait is sealed and implemented only by this crate's FN-DSA parameter sets.
 pub trait Variant: Clone + Send + Sync + Hash + Ord + Debug + 'static + private::Sealed {
     /// Encoded public key.
     type PublicKey: Array;
@@ -511,6 +511,67 @@ macro_rules! impl_fixed_array {
 
 impl_fixed_array!(fallible: PublicKey<FnDsa512>, PublicKey<FnDsa1024>);
 impl_fixed_array!(infallible: Signature<FnDsa512>, Signature<FnDsa1024>);
+
+commonware_macros::stability_scope!(WIP {
+    pub(crate) mod native {
+        use super::{
+            FN_DSA_LOGN_512, FN_DSA_LOGN_1024, FixedBytes, Variant, private, signature_size,
+            vrfy_key_size,
+        };
+        use crate::native::{
+            kgen::{NativeKeyPairGenerator512, NativeKeyPairGenerator1024},
+            sign::{NativeSigningKey512, NativeSigningKey1024},
+            vrfy::{NativeVerifyingKey512, NativeVerifyingKey1024},
+        };
+        use commonware_codec::FixedSize;
+
+        const _: () = {
+            assert!(<FnDsa512 as Variant>::PublicKey::SIZE == vrfy_key_size(FN_DSA_LOGN_512));
+            assert!(<FnDsa512 as Variant>::Signature::SIZE == signature_size(FN_DSA_LOGN_512));
+            assert!(<FnDsa1024 as Variant>::PublicKey::SIZE == vrfy_key_size(FN_DSA_LOGN_1024));
+            assert!(<FnDsa1024 as Variant>::Signature::SIZE == signature_size(FN_DSA_LOGN_1024));
+        };
+
+        /// FN-DSA-512 backed by integer-only `commonware-simd` kernels, NIST security category 1.
+        #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct FnDsa512 {}
+
+        impl Variant for FnDsa512 {
+            type PublicKey = FixedBytes<897>;
+            type Signature = FixedBytes<666>;
+        }
+
+        impl private::Sealed for FnDsa512 {
+            const LOGN: u32 = FN_DSA_LOGN_512;
+            type Generator = NativeKeyPairGenerator512;
+            type SigningKey = NativeSigningKey512;
+            type VerifyingKey = NativeVerifyingKey512;
+        }
+
+        /// FN-DSA-1024 backed by integer-only `commonware-simd` kernels, NIST security category 5.
+        #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct FnDsa1024 {}
+
+        impl Variant for FnDsa1024 {
+            type PublicKey = FixedBytes<1793>;
+            type Signature = FixedBytes<1280>;
+        }
+
+        impl private::Sealed for FnDsa1024 {
+            const LOGN: u32 = FN_DSA_LOGN_1024;
+            type Generator = NativeKeyPairGenerator1024;
+            type SigningKey = NativeSigningKey1024;
+            type VerifyingKey = NativeVerifyingKey1024;
+        }
+    }
+
+    impl_fixed_array!(
+        fallible: PublicKey<native::FnDsa512>, PublicKey<native::FnDsa1024>
+    );
+    impl_fixed_array!(
+        infallible: Signature<native::FnDsa512>, Signature<native::FnDsa1024>
+    );
+});
 
 #[cfg(test)]
 mod tests {
@@ -1002,4 +1063,84 @@ mod tests {
             assert_eq!(compute_union_mu(&hashed_key, ns, msg), expected);
         }
     }
+
+    commonware_macros::stability_scope!(WIP {
+        impl Vectors for native::FnDsa512 {
+            const DEGREE: usize = 512;
+            const PUBLIC_KEY_HEADER: u8 = 0x09;
+            const KEY_GEN: &'static str = include_str!("test_vectors/512/key_gen.txt");
+            const SIGN: &'static str = include_str!("test_vectors/512/sign.txt");
+        }
+
+        impl Vectors for native::FnDsa1024 {
+            const DEGREE: usize = 1024;
+            const PUBLIC_KEY_HEADER: u8 = 0x0A;
+            const KEY_GEN: &'static str = include_str!("test_vectors/1024/key_gen.txt");
+            const SIGN: &'static str = include_str!("test_vectors/1024/sign.txt");
+        }
+
+        #[rstest]
+        #[case::native_512(PhantomData::<native::FnDsa512>)]
+        #[case::native_1024(PhantomData::<native::FnDsa1024>)]
+        fn native_known_vectors<V: Vectors>(#[case] _variant: PhantomData<V>) {
+            known_key_gen::<V>(PhantomData);
+            known_sign::<V>(PhantomData);
+            sign_verify::<V>(PhantomData);
+            rejects_negative_zero::<V>(PhantomData);
+            rejects_nonzero_padding_bit::<V>(PhantomData);
+            rejects_malformed_public_key::<V>(PhantomData);
+            deterministic::<V>(PhantomData);
+            codec::<V>(PhantomData);
+        }
+
+        fn assert_backends_bit_identical<Ref: Variant, Nat: Variant>() {
+            for seed_idx in 0u8..4 {
+                let seed = [seed_idx.wrapping_mul(37).wrapping_add(1); SEED_LENGTH];
+                let ref_sk = PrivateKey::<Ref>::decode(Copying(seed.as_slice())).unwrap();
+                let nat_sk = PrivateKey::<Nat>::decode(Copying(seed.as_slice())).unwrap();
+
+                let ref_pk = ref_sk.public_key();
+                let nat_pk = nat_sk.public_key();
+                assert_eq!(
+                    ref_pk.as_ref(),
+                    nat_pk.as_ref(),
+                    "public key mismatch for seed {seed_idx}"
+                );
+
+                for msg_idx in 0u8..3 {
+                    let msg = [msg_idx.wrapping_mul(19).wrapping_add(seed_idx); 48];
+                    let ref_sig = ref_sk.sign(NAMESPACE, &msg);
+                    let nat_sig = nat_sk.sign(NAMESPACE, &msg);
+                    assert_eq!(
+                        ref_sig.as_ref(),
+                        nat_sig.as_ref(),
+                        "signature mismatch for seed {seed_idx} msg {msg_idx}"
+                    );
+                    assert!(ref_pk.verify(NAMESPACE, &msg, &ref_sig));
+                    assert!(nat_pk.verify(NAMESPACE, &msg, &nat_sig));
+
+                    // Cross-decode and verify
+                    let nat_pk_from_ref = PublicKey::<Nat>::decode(ref_pk.encode()).unwrap();
+                    let nat_sig_from_ref = Signature::<Nat>::decode(ref_sig.encode()).unwrap();
+                    assert!(nat_pk_from_ref.verify(NAMESPACE, &msg, &nat_sig_from_ref));
+
+                    // Single-bit corruption rejected by native verifier
+                    let mut bad = nat_sig.to_vec();
+                    bad[S2_OFFSET] ^= 1;
+                    let bad_sig = Signature::<Nat>::decode(bad).unwrap();
+                    assert!(!nat_pk.verify(NAMESPACE, &msg, &bad_sig));
+                }
+            }
+        }
+
+        #[test]
+        fn native_512_bit_identical_to_portable() {
+            assert_backends_bit_identical::<FnDsa512, native::FnDsa512>();
+        }
+
+        #[test]
+        fn native_1024_bit_identical_to_portable() {
+            assert_backends_bit_identical::<FnDsa1024, native::FnDsa1024>();
+        }
+    });
 }

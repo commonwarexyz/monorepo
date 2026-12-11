@@ -109,6 +109,7 @@
 )))] // ALPHA
 pub mod certificate;
 commonware_macros::stability_mod!(ALPHA, mod fn_dsa);
+commonware_macros::stability_mod!(WIP, pub mod native);
 commonware_macros::stability_mod!(ALPHA, mod scheme);
 
 commonware_macros::stability_scope!(ALPHA {

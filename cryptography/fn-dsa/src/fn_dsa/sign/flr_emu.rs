@@ -9,7 +9,7 @@
 // operations and strives to be constant-time.
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FLR(u64);
+pub(crate) struct FLR(pub(crate) u64);
 
 // lzcnt_nz(x) returns the number of leading zeros in the value x, assuming
 // that it is non-zero.
