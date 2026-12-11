@@ -1,0 +1,15 @@
+# Requires checkout of PR #6098 (patrick/slh-dsa, commit 9b74d94ea) at MONOREPO_DIR.
+[package]
+name = "slh_bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+commonware-cryptography = { path = "../../../../cryptography" }
+commonware-cryptography-slh-dsa = { path = "../../../../cryptography/slh-dsa" }
+commonware-math = { path = "../../../../math" }
+commonware-utils = { path = "../../../../utils" }
+slh-dsa = "0.2.0"
+signature = "3.0.0-pre.5"
+rand_core_06 = { package = "rand_core", version = "0.6" }
+serde_json = "1"

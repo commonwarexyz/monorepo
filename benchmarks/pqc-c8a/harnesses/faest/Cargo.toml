@@ -1,0 +1,11 @@
+[package]
+name = "cw_faest"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+commonware-cryptography = { path = "../../../../cryptography" }
+commonware-cryptography-faest = { path = "../../../../cryptography/faest" }
+commonware-math = { path = "../../../../math" }
+commonware-utils = { path = "../../../../utils" }
+serde_json = "1"

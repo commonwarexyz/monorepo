@@ -1,0 +1,13 @@
+[package]
+name = "fndsa_bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+commonware-cryptography = { path = "../../../../cryptography" }
+commonware-cryptography-fn-dsa = { path = "../../../../cryptography/fn-dsa" }
+commonware-math = { path = "../../../../math" }
+commonware-utils = { path = "../../../../utils" }
+fn-dsa = "0.4.0"
+rand_core_06 = { package = "rand_core", version = "0.6" }
+serde_json = "1"
