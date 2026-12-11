@@ -23,12 +23,19 @@
 //! A one-time calibration at construction converts user-facing microsecond
 //! configuration into iteration counts. The caller provides a probe function
 //! with the same cost profile as the real spin condition so calibration
-//! accounts for per-iteration condition overhead.
+//! accounts for per-iteration condition overhead. The measurement keeps the
+//! fastest of a few rounds, so a thread preempted during one round does not
+//! shorten the spins of every clone. A clone keeps the calibration and the
+//! adaptive state, so cloning an unused spinner gives another worker the same
+//! rate and the initial budget without calibrating again.
 
 use std::time::{Duration, Instant};
 
-/// Number of iterations used by the calibration loop.
-const CALIBRATION_ITERATIONS: usize = 100_000;
+/// Number of iterations in each round of the calibration loop.
+const CALIBRATION_ROUND_ITERATIONS: usize = 25_000;
+
+/// Number of rounds of the calibration loop. The fastest gives the rate.
+const CALIBRATION_ROUNDS: usize = 4;
 
 /// Spinner configuration. Values are in microseconds.
 #[derive(Clone, Debug)]
@@ -73,6 +80,11 @@ impl Default for Config {
 /// Call [`Spinner::spin`] with a condition to busy-wait up to the current
 /// budget. On a miss, call [`Spinner::on_wake`] after the fallback park
 /// returns, the spinner uses the park duration to adjust its budget.
+///
+/// The rate comes from the fastest calibration round on the calibrating
+/// thread, so a clone that spins on a slower or busier core spins longer than
+/// its configured microseconds, still bounded by its iteration count.
+#[derive(Clone)]
 pub struct Spinner {
     /// Current spin budget, in iterations.
     budget: usize,
@@ -94,9 +106,10 @@ pub struct Spinner {
 }
 
 impl Spinner {
-    /// Create a new spinner. Runs a one-time calibration loop using `probe`
-    /// to measure the per-iteration cost of the real spin condition. The probe
-    /// should have the same cost as the condition passed to [`Spinner::spin`].
+    /// Create a new spinner. An enabled spinner runs a one-time calibration
+    /// loop using `probe` to measure the per-iteration cost of the real spin
+    /// condition, and a disabled one skips it. The probe should have the same
+    /// cost as the condition passed to [`Spinner::spin`].
     ///
     /// Panics if `budget_us > max_budget_us`.
     pub fn new(cfg: &Config, probe: impl Fn() -> bool) -> Self {
@@ -182,20 +195,27 @@ impl Spinner {
 }
 
 /// Measure iterations per microsecond by running `probe` + `spin_loop()`
-/// in a tight loop. The probe should match the real spin condition's cost.
+/// in a tight loop, keeping the fastest round. The probe should match the
+/// real spin condition's cost. The rate is at least one, so an enabled
+/// spinner keeps spinning on a thread that ran every round slowly.
 fn calibrate(probe: impl Fn() -> bool) -> usize {
-    let start = Instant::now();
-    for _ in 0..CALIBRATION_ITERATIONS {
-        std::hint::black_box(probe());
-        core::hint::spin_loop();
-    }
-    let elapsed_us = start.elapsed().as_micros() as usize;
-    CALIBRATION_ITERATIONS / elapsed_us.max(1)
+    (0..CALIBRATION_ROUNDS)
+        .map(|_| {
+            let start = Instant::now();
+            for _ in 0..CALIBRATION_ROUND_ITERATIONS {
+                std::hint::black_box(probe());
+                core::hint::spin_loop();
+            }
+            let elapsed_ns = start.elapsed().as_nanos().max(1);
+            (CALIBRATION_ROUND_ITERATIONS as u128 * 1_000 / elapsed_ns) as usize
+        })
+        .fold(1, usize::max)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, thread};
 
     fn cfg() -> Config {
         Config {
@@ -205,26 +225,71 @@ mod tests {
         }
     }
 
+    /// A calibrated spinner with `cfg`.
+    fn spinner() -> Spinner {
+        Spinner::new(&cfg(), || false)
+    }
+
     #[test]
     fn test_calibration_returns_nonzero() {
         assert!(calibrate(|| false) > 0);
     }
 
     #[test]
+    fn test_calibration_ignores_a_stalled_round() {
+        // Stall the first round for longer than the whole loop takes, as a
+        // preemption would.
+        let probes = Cell::new(0);
+        let stalled = calibrate(|| {
+            if probes.get() == 0 {
+                thread::sleep(Duration::from_millis(200));
+            }
+            probes.set(probes.get() + 1);
+            false
+        });
+        let undisturbed = calibrate(|| false);
+        assert!(stalled * 2 >= undisturbed);
+    }
+
+    #[test]
+    fn test_clones_of_an_unused_spinner_skip_calibration_and_start_afresh() {
+        let calibration = CALIBRATION_ROUNDS * CALIBRATION_ROUND_ITERATIONS;
+        let probes = Cell::new(0);
+        let unused = Spinner::new(&cfg(), || {
+            probes.set(probes.get() + 1);
+            false
+        });
+        assert_eq!(probes.get(), calibration);
+
+        // One clone adapts without affecting the spinner it came from.
+        let mut first = unused.clone();
+        first.spin(|| true);
+        assert!(first.budget > unused.budget);
+
+        // Another starts from the initial budget with the same rate, and no
+        // clone ran the calibration loop again.
+        let second = unused.clone();
+        assert_eq!(second.budget, unused.min_budget);
+        assert_eq!(second.near_miss_floor, unused.min_budget);
+        assert_eq!(second.iters_per_us, unused.iters_per_us);
+        assert_eq!(probes.get(), calibration);
+    }
+
+    #[test]
     fn test_spin_immediate_hit() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         assert!(s.spin(|| true));
     }
 
     #[test]
     fn test_spin_miss() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         assert!(!s.spin(|| false));
     }
 
     #[test]
     fn test_spin_delayed_hit() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         let mut count = 0usize;
         let hit = s.spin(|| {
             count += 1;
@@ -236,7 +301,7 @@ mod tests {
 
     #[test]
     fn test_hit_grows_budget() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         let initial = s.budget;
         s.spin(|| true);
         assert!(s.budget > initial);
@@ -244,7 +309,7 @@ mod tests {
 
     #[test]
     fn test_miss_shrinks_budget() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         s.spin(|| true);
         let after_hit = s.budget;
         s.spin(|| false);
@@ -253,7 +318,7 @@ mod tests {
 
     #[test]
     fn test_budget_does_not_go_below_min() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         for _ in 0..1000 {
             s.spin(|| false);
         }
@@ -262,7 +327,7 @@ mod tests {
 
     #[test]
     fn test_budget_does_not_exceed_max() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         for _ in 0..1000 {
             s.spin(|| true);
         }
@@ -271,7 +336,7 @@ mod tests {
 
     #[test]
     fn test_quick_wake_grows_budget_and_floor() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         assert_eq!(s.near_miss_floor, s.min_budget);
         let before = s.near_miss_floor;
         // Large quick-wake sample pushes the floor above min_budget.
@@ -281,7 +346,7 @@ mod tests {
 
     #[test]
     fn test_slow_block_does_not_grow() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         let before = s.budget;
         s.on_wake(Duration::from_nanos(100_000));
         assert_eq!(s.budget, before);
@@ -289,7 +354,7 @@ mod tests {
 
     #[test]
     fn test_near_miss_floor_decays_on_miss() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         s.on_wake(Duration::from_nanos(10_000));
         let floor_after_wake = s.near_miss_floor;
         assert!(floor_after_wake > 0);
@@ -301,7 +366,7 @@ mod tests {
 
     #[test]
     fn test_near_miss_floor_clamped_to_max() {
-        let mut s = Spinner::new(&cfg(), || false);
+        let mut s = spinner();
         s.on_wake(Duration::from_nanos(40_000));
         assert!(s.near_miss_floor <= s.max_budget);
     }

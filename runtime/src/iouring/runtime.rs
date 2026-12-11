@@ -22,7 +22,8 @@
 //! In production the scheduler depends on the engine. Both use the
 //! [slab](super::slab) and [wheel](super::wheel) containers and the panic
 //! boundary in [panics](super::panics). [spinner](super::spinner) sets the spin
-//! policy of an idle worker.
+//! policy of an idle worker. The runner calibrates one spinner at startup, and
+//! each worker drives with a clone.
 //!
 //! ## State and ownership
 //!
@@ -30,6 +31,7 @@
 //! Context
 //!   +-- Shared (Arc) <-------------------------- Worker.shared
 //!   |     +-- Config, metrics, stop/panic signals
+//!   |     +-- Spinner (calibrated at startup, cloned by each worker)
 //!   |     +-- Network, Storage
 //!   |     +-- Pool <--------------------------- task headers (Weak)
 //!   |     |     +-- each pool worker's mailbox and timers
@@ -783,6 +785,10 @@ pub struct Shared {
     storage: MeteredStorage<Storage>,
     /// Metered native socket adapter.
     network: MeteredNetwork<Network>,
+    /// Idle spin policy, calibrated once at startup. It never spins itself, so
+    /// each worker, dedicated ones included, drives with a clone that starts
+    /// from the initial budget.
+    spinner: Spinner,
 }
 
 /// Task and runtime ownership transferred to a dedicated worker's thread.
@@ -1689,9 +1695,9 @@ impl Worker {
         // and returns a held search count before the caller destroys the root.
         let mut searcher = index.map(|index| shared.pool.searcher(index));
 
-        // Calibrate with the spin's own condition: a spin ends once any
-        // notification moves the worker's word.
-        let mut spinner = Spinner::new(&spinner_cfg, || self.parker.moved(self.seen_seq));
+        // The runner calibrated its spinner at startup, so a clone spins at
+        // once.
+        let mut spinner = shared.spinner.clone();
         let max_spin =
             Duration::from_micros(spinner_cfg.max_budget_us.try_into().unwrap_or(u64::MAX));
 
@@ -2239,6 +2245,14 @@ impl crate::Runner for Runner {
         let mut parkers = parkers.into_iter();
         let parker = parkers.next().expect("the pool must have worker zero");
 
+        // With spinning enabled, calibrate once, with the spin's own
+        // condition: a spin ends once a notification moves the worker's word.
+        // Every worker drives with a clone.
+        let spinner = {
+            let seen = parker.observe();
+            Spinner::new(&self.cfg.idle_spinner, || parker.moved(seen))
+        };
+
         let shared = Arc::new(Shared {
             cfg: self.cfg,
             pool: Arc::new(pool),
@@ -2251,6 +2265,7 @@ impl crate::Runner for Runner {
             tasks: Tasks::new(workers),
             storage,
             network,
+            spinner,
         });
 
         let label = Label::root();
