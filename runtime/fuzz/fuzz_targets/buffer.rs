@@ -66,6 +66,8 @@ enum FuzzOperation {
     PageCache {
         data: Vec<u8>,
         offset: u16,
+        read_offset: u16,
+        read_len: u16,
     },
     ReadPosition,
     ReadBufferRemaining,
@@ -301,10 +303,17 @@ fn fuzz(input: FuzzInput) {
                     }
                 }
 
-                FuzzOperation::PageCache { data, offset } => {
+                FuzzOperation::PageCache {
+                    data,
+                    offset,
+                    read_offset,
+                    read_len,
+                } => {
                     // Use a second blob to compete for space in the shared page cache. Its pages
-                    // can evict pages cached by the writer in `append_buffer`. Dropping the second
-                    // writer retires its pages for later reclamation.
+                    // can evict pages cached by the writer in `append_buffer`. Check a range chosen
+                    // independently of the prune offset before and after pruning, so reads can
+                    // fall below, above, or across the bound while pruned pages stay out of cache.
+                    // Dropping the second writer retires its pages for later reclamation.
                     if let Some(ref cache) = cache_ref {
                         let Ok((blob, size)) =
                             context.open("test_partition", b"page_cache_blob").await
@@ -322,6 +331,7 @@ fn fuzz(input: FuzzInput) {
                         let Ok(writer) = writer.sync().await else {
                             return;
                         };
+                        let bound = u64::from(offset);
                         let offset = usize::from(offset) % data.len().max(1);
                         let len = (data.len() - offset).min(MAX_SIZE);
                         let read = writer
@@ -329,6 +339,13 @@ fn fuzz(input: FuzzInput) {
                             .await
                             .unwrap();
                         assert_eq!(read.coalesce().as_ref(), &data[offset..offset + len]);
+
+                        let read_offset = u64::from(read_offset) % writer.size().max(1);
+                        let len = (writer.size() - read_offset).min(u64::from(read_len)) as usize;
+                        let expected = writer.read_at(read_offset, len).await.unwrap().coalesce();
+                        writer.prune(bound);
+                        let read = writer.read_at(read_offset, len).await.unwrap().coalesce();
+                        assert_eq!(read, expected);
                     }
                 }
 
