@@ -468,6 +468,17 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
         fixed(e, e.sha256_su1(ea, eb, ec))
     );
 
+    let s: [u8; 16] = u.arbitrary()?;
+    let k: [u8; 16] = u.arbitrary()?;
+    assert_eq!(
+        bytes(n, n.aes_enc(n.u8_load(&s), n.u8_load(&k))),
+        bytes(e, e.aes_enc(e.u8_load(&s), e.u8_load(&k)))
+    );
+    assert_eq!(
+        bytes(n, n.aes_mix_columns(n.u8_load(&s))),
+        bytes(e, e.aes_mix_columns(e.u8_load(&s)))
+    );
+
     Ok(())
 }
 
@@ -616,6 +627,11 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
         words(n, n.u32_compress(na, nb)),
         words(e, e.u32_compress(ea, eb))
     );
+    let q: [u32; 4] = u.arbitrary()?;
+    assert_eq!(
+        words(n, n.u32_broadcast_u32x4(n.u32x4_load(&q))),
+        words(e, e.u32_broadcast_u32x4(e.u32x4_load(&q)))
+    );
     let c: [u32; 16] = u.arbitrary()?;
     let nc = n.u32_load(&c);
     let ec = e.u32_load(&c);
@@ -638,6 +654,20 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
         assert_eq!(words(n, n.u32_shuffle_groups::<$m>(na, nb)), words(e, e.u32_shuffle_groups::<$m>(ea, eb)));
     )* }; }
     groups!(0, 255, 0x44, 0xee, 0x88, 0xdd);
+    {
+        let st: [u8; 64] = u.arbitrary()?;
+        let rk: [u8; 64] = u.arbitrary()?;
+        let (nst, nrk) = (n.u8_load(&st), n.u8_load(&rk));
+        let (est, erk) = (e.u8_load(&st), e.u8_load(&rk));
+        assert_eq!(
+            bytes(n, n.aes_enc_round(nst, nrk)),
+            bytes(e, e.aes_enc_round(est, erk))
+        );
+        assert_eq!(
+            bytes(n, n.aes_enc_last(nst, nrk)),
+            bytes(e, e.aes_enc_last(est, erk))
+        );
+    }
     Ok(())
 }
 

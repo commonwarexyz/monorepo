@@ -650,7 +650,7 @@ pub trait ClMul: Simd {
 /// or eight `u64` lanes.
 ///
 /// Native execution requires SSE4.2, AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, SHA-NI,
-/// PCLMULQDQ, and VPCLMULQDQ.
+/// PCLMULQDQ, VAES, and VPCLMULQDQ.
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
 pub trait X86V4C: ClMul {
@@ -758,6 +758,19 @@ pub trait X86V4C: ClMul {
     /// Let `k_0 < k_1 < ... < k_(n-1)` be the indices `i` with `bit(mask[i], 31) = 1`.
     /// `r[j] = value[k_j]` for `j < n`, and `r[j] = 0` for `n <= j < 16` (VPCOMPRESSD).
     fn u32_compress(self, value: Self::U32, mask: Self::U32) -> Self::U32;
+
+    /// `r[i] = value[i mod 4]` for `0 <= i < 16`.
+    fn u32_broadcast_u32x4(self, value: Self::U32x4) -> Self::U32;
+
+    /// One AES encryption round (`ShiftRows`, `SubBytes`, `MixColumns`, `AddRoundKey`)
+    /// independently on each of the four 128-bit groups `16*g..16*g+16` (VAESENC).
+    /// Within each 16-byte group, byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
+    fn aes_enc_round(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
+
+    /// Final AES encryption round (`ShiftRows`, `SubBytes`, `AddRoundKey`, without
+    /// `MixColumns`) independently on each of the four 128-bit groups `16*g..16*g+16` (VAESENCLAST).
+    /// Within each 16-byte group, byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
+    fn aes_enc_last(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
 }
 
 /// The Armv9 profile requires the NEON profile plus SVE and SVE2. Vectors retain NEON's
@@ -875,6 +888,14 @@ pub trait Neon: ClMul {
     ///
     /// For `a[i], b[i] < 2^31`, `r[i] = floor(a[i] * b[i] / 2^31)`.
     fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// Single-round AES encryption step without MixColumns: `SubBytes(ShiftRows(state ^ round_key))`
+    /// (AESE). Byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
+    fn aes_enc(self, state: Self::U8, round_key: Self::U8) -> Self::U8;
+
+    /// Applies AES MixColumns to the four columns of a 128-bit state (AESMC).
+    /// Byte `4*c + r` holds row `r`, column `c` of the FIPS 197 state.
+    fn aes_mix_columns(self, state: Self::U8) -> Self::U8;
 }
 
 /// Equivalent algorithm paths selected by a concrete backend token.

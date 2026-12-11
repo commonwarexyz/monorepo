@@ -114,6 +114,16 @@ impl Neon for EmulatedArmV9 {
     fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         super::neon::EmulatedNeon.u32_doubling_mul_high(a, b)
     }
+
+    #[inline]
+    fn aes_enc(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
+        super::neon::EmulatedNeon.aes_enc(state, round_key)
+    }
+
+    #[inline]
+    fn aes_mix_columns(self, state: Self::U8) -> Self::U8 {
+        super::neon::EmulatedNeon.aes_mix_columns(state)
+    }
 }
 
 #[cfg(test)]

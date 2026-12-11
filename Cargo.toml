@@ -17,9 +17,12 @@ members = [
     "conformance/macros",
     "consensus",
     "cryptography",
+    "cryptography/aes",
     "cryptography/crc",
     "cryptography/curve25519",
+    "cryptography/faest",
     "cryptography/fn-dsa",
+    "cryptography/keccak",
     "cryptography/ml-dsa",
     "cryptography/ml-kem",
     "deployer",
@@ -148,9 +151,12 @@ commonware-conformance = { version = "2026.11.0", path = "conformance" }
 commonware-conformance-macros = { version = "2026.11.0", path = "conformance/macros" }
 commonware-consensus = { version = "2026.11.0", path = "consensus" }
 commonware-cryptography = { version = "2026.11.0", path = "cryptography", default-features = false }
+commonware-cryptography-aes = { version = "2026.11.0", path = "cryptography/aes", default-features = false }
 commonware-cryptography-crc = { version = "2026.11.0", path = "cryptography/crc", default-features = false }
 commonware-cryptography-curve25519 = { version = "2026.11.0", path = "cryptography/curve25519", default-features = false }
+commonware-cryptography-faest = { version = "2026.11.0", path = "cryptography/faest", default-features = false }
 commonware-cryptography-fn-dsa = { version = "2026.11.0", path = "cryptography/fn-dsa", default-features = false }
+commonware-cryptography-keccak = { version = "2026.11.0", path = "cryptography/keccak", default-features = false }
 commonware-cryptography-ml-dsa = { version = "2026.11.0", path = "cryptography/ml-dsa", default-features = false }
 commonware-cryptography-ml-kem = { version = "2026.11.0", path = "cryptography/ml-kem", default-features = false }
 commonware-deployer = { version = "2026.11.0", path = "deployer", default-features = false }
@@ -330,7 +336,16 @@ opt-level = 3
 [profile.test.package.commonware-cryptography-fn-dsa]
 opt-level = 3
 
+[profile.test.package.commonware-cryptography-keccak]
+opt-level = 3
+
 [profile.test.package.commonware-cryptography-ml-dsa]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-aes]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-faest]
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-ml-kem]

@@ -131,11 +131,23 @@ impl Neon for EmulatedNeon {
             (product.saturating_mul(2) >> 32) as u32
         })
     }
+
+    #[inline]
+    fn aes_enc(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
+        let xored = core::array::from_fn(|i| state[i] ^ round_key[i]);
+        super::common::aes_sub_shift(&xored)
+    }
+
+    #[inline]
+    fn aes_mix_columns(self, state: Self::U8) -> Self::U8 {
+        super::common::aes_mix_columns(state)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{super::test_utils, EmulatedNeon};
+    use crate::{Neon, Simd};
 
     #[test]
     fn common_contracts() {
@@ -148,6 +160,46 @@ mod tests {
         test_utils::neon(EmulatedNeon);
         test_utils::widening(EmulatedNeon);
         test_utils::doubling(EmulatedNeon);
+    }
+
+    #[test]
+    fn aes_contracts() {
+        // FIPS 197 Appendix C.1 AES-128 test vector.
+        let pt: [u8; 16] = core::array::from_fn(|i| (i as u8) * 0x11);
+        let key: [u8; 16] = core::array::from_fn(|i| i as u8);
+        let expected = [
+            0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4,
+            0xc5, 0x5a,
+        ];
+        let rcon = [0x01u8, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36];
+        let mut rks = [[0u8; 16]; 11];
+        rks[0] = key;
+        for r in 0..10 {
+            let p = rks[r];
+            let mut next = [0u8; 16];
+            next[0] = p[0] ^ super::super::common::AES_SBOX[p[13] as usize] ^ rcon[r];
+            next[1] = p[1] ^ super::super::common::AES_SBOX[p[14] as usize];
+            next[2] = p[2] ^ super::super::common::AES_SBOX[p[15] as usize];
+            next[3] = p[3] ^ super::super::common::AES_SBOX[p[12] as usize];
+            for i in 4..16 {
+                next[i] = p[i] ^ next[i - 4];
+            }
+            rks[r + 1] = next;
+        }
+        let check = |simd: EmulatedNeon| {
+            let mut st = simd.u8_load(&pt);
+            for rk in &rks[..9] {
+                st = simd.aes_mix_columns(simd.aes_enc(st, simd.u8_load(rk)));
+            }
+            st = simd.u8_xor(
+                simd.aes_enc(st, simd.u8_load(&rks[9])),
+                simd.u8_load(&rks[10]),
+            );
+            let mut out = [0u8; 16];
+            simd.u8_store(st, &mut out);
+            assert_eq!(out, expected);
+        };
+        check(EmulatedNeon);
     }
 }
 
