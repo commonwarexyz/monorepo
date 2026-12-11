@@ -139,10 +139,9 @@
 //! that runs mostly on the pool. [`Shape::Cells`] gives every domain workers
 //! in proportion to its cores, when each gets at least four, and a strategy
 //! group on the cores they leave, so a strategy job can run in the domain of
-//! the task that submits it. It suits work that offloads much of its CPU time.
-//! A pool wake, though, claims the lowest parked worker, which may sit in
-//! another domain than the task that pushed the work. [`Shape::Auto`] packs
-//! while some domain can hold every worker and otherwise uses cells.
+//! the task that submits it. It suits work that offloads much of its CPU
+//! time, with the near-first wakes below. [`Shape::Auto`] packs while some
+//! domain can hold every worker and otherwise uses cells.
 //!
 //! [`Placement::Manual`] takes worker homes and strategy groups as given, at
 //! their widths, one worker included, in one domain or without a known
@@ -175,6 +174,16 @@
 //! [`std::thread::available_parallelism`] there reports only the home's CPUs.
 //! Create such pools before [`crate::Runner::start`] or from a dedicated task,
 //! or use [`crate::Strategizer::strategy`].
+//!
+//! When the workers' homes lie in two or more domains, each within one, and
+//! the host topology is known, a task pushed to the global queue wakes a
+//! parked worker homed in the pusher's domain first, unless that worker's word
+//! shows an armed blocking wait while the lowest parked worker's does not, a
+//! hint that can be stale. A worker's backlog wakes the lowest parked worker,
+//! as without homes. Each worker samples its CPU after every blocking wait,
+//! and the preference holds only while every worker's last sample lies in its
+//! home's domain: a refused home turns it off for good, and a sample outside a
+//! worker's home turns it off until that worker's next sample inside.
 //!
 //! Every planned runner plans all the cores of its starting mask. Runners in
 //! one process only order domains by the workers the others planned there,

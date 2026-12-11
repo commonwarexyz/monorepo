@@ -83,7 +83,7 @@
 //!
 //! A worker with unfinished requests waits in its ring
 //! ([`Driver::park`](driver::Driver::park)), and one without in a thread futex
-//! wait ([`Parker::park`](park::Parker::park)), both against the sequence it
+//! wait ([`Parker::wait`](park::Parker::wait)), both against the sequence it
 //! observed on its word before it last checked for work. Another thread makes a
 //! condition visible and then unparks that word: a mailbox batch, a durability
 //! permit granted to the driver, or, from the scheduler, the claim of an idle

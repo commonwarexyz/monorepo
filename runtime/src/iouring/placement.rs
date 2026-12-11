@@ -8,9 +8,12 @@
 //! the starting thread's mask, which the threads and strategy pools the
 //! runtime creates start with ([`widened`]). [`Homes`] moves each worker to
 //! its home, falling back to the starting mask, and restores it on worker
-//! zero. [`RayonPlan`] turns the strategy groups into a `commonware_parallel`
-//! plan for each strategy the runner builds. A [`Charge`] records the plan in
-//! a process-wide occupancy table until the runner's workers have joined, so
+//! zero. [`Planned::resolve`] also builds a [`WorkerMap`] of which workers
+//! share a domain, by which the pool prefers to wake a worker near the thread
+//! that pushes work.
+//! [`RayonPlan`] turns the strategy groups into a `commonware_parallel` plan
+//! for each strategy the runner builds. A [`Charge`] records the plan in a
+//! process-wide occupancy table until the runner's workers have joined, so
 //! runners starting later prefer other domains. The module documentation of
 //! [`crate::iouring`] describes the behavior users see.
 //!
@@ -20,7 +23,14 @@
 
 use super::sched::idle::MAX_WORKERS;
 use commonware_parallel::placement::{Home, Plan};
-use std::{cmp::Reverse, fmt, marker::PhantomData, num::NonZeroUsize};
+use std::{
+    cmp::Reverse,
+    fmt,
+    marker::PhantomData,
+    num::NonZeroUsize,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use tracing::debug;
 
 /// How the runner divides its allowed cores between its pool workers and the
 /// strategies [`crate::Strategizer::strategy`] builds.
@@ -292,9 +302,184 @@ impl fmt::Debug for CpuSet {
 /// The CPU the calling thread runs on, or `None` when the query fails. The
 /// answer is advisory, since the thread may migrate right after.
 fn current_cpu() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(cpu) = CPU.with(std::cell::Cell::get) {
+        return Some(cpu);
+    }
+
     // SAFETY: sched_getcpu takes no arguments and only returns a value (-1
     // on error).
     usize::try_from(unsafe { libc::sched_getcpu() }).ok()
+}
+
+/// Which pool workers share a cache domain, built once from the planned homes
+/// when each home lies within one domain and the homes span at least two.
+///
+/// It only orders which idle worker a push into the global queue claims, and
+/// never removes a worker from any set. It is used only while every worker is
+/// known to run in its home's domain, as each samples its CPU after every
+/// blocking wait: a refused home, or a sample outside the home's domain, sets
+/// the worker's bit in `misplaced`, and a later sample inside clears it
+/// again. A refused home keeps its bit, and no worker samples after one.
+pub struct WorkerMap {
+    /// For each worker, the idle-set bits of the workers homed in its domain,
+    /// its own included.
+    peers: Box<[u64]>,
+    /// For each CPU below `CPU_SETSIZE`, the peers of the workers homed in the
+    /// cache domain containing it, or zero outside every used domain.
+    by_cpu: Box<[u64]>,
+    /// One bit per worker whose home was refused or which last woke outside
+    /// its home's domain. The map is used only while this is zero.
+    misplaced: AtomicU64,
+    /// One bit per worker whose home was refused at start, which keeps its
+    /// `misplaced` bit.
+    refused: AtomicU64,
+}
+
+impl WorkerMap {
+    /// The map of workers homed at `homes`, in worker order, over the cache
+    /// `domains`: workers whose homes lie in one domain are peers. Returns
+    /// `None` when a home lies in no single domain, when the homes lie in fewer
+    /// than two domains, or when there are more workers than idle-set bits.
+    fn new(homes: &[CpuSet], domains: &[CpuSet]) -> Option<Self> {
+        if homes.len() > u64::BITS as usize {
+            return None;
+        }
+        let mut used: Vec<(CpuSet, u64)> = Vec::new();
+        for (index, home) in homes.iter().enumerate() {
+            let domain = *domains.iter().find(|domain| home.is_subset(domain))?;
+            match used.iter_mut().find(|(mask, _)| *mask == domain) {
+                Some((_, peers)) => *peers |= 1 << index,
+                None => used.push((domain, 1 << index)),
+            }
+        }
+        if used.len() < 2 {
+            return None;
+        }
+        let mut peers = vec![0u64; homes.len()].into_boxed_slice();
+        let mut by_cpu = vec![0u64; CPU_SETSIZE].into_boxed_slice();
+        for &(domain, members) in &used {
+            for (index, peers) in peers.iter_mut().enumerate() {
+                if members & (1 << index) != 0 {
+                    *peers = members;
+                }
+            }
+            for cpu in domain.cpus() {
+                by_cpu[cpu] |= members;
+            }
+        }
+        Some(Self {
+            peers,
+            by_cpu,
+            misplaced: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
+        })
+    }
+
+    /// The workers homed in worker `index`'s domain, itself included.
+    #[inline]
+    pub fn peers(&self, index: u32) -> u64 {
+        self.peers.get(index as usize).copied().unwrap_or(0)
+    }
+
+    /// The workers homed in the domain of `cpu`, or zero.
+    #[inline]
+    pub fn by_cpu(&self, cpu: usize) -> u64 {
+        self.by_cpu.get(cpu).copied().unwrap_or(0)
+    }
+
+    /// The workers homed in the domain of the CPU the calling thread runs on,
+    /// or zero when it is unknown or outside every used domain.
+    #[inline]
+    pub fn current(&self) -> u64 {
+        // Loom replays executions, so every caller is in CPU one's domain.
+        if cfg!(feature = "loom") {
+            return self.by_cpu(1);
+        }
+        current_cpu().map_or(0, |cpu| self.by_cpu(cpu))
+    }
+
+    /// Whether every worker is known to run in its home's domain.
+    #[inline]
+    pub fn is_enabled(&self) -> bool {
+        self.misplaced.load(Ordering::Relaxed) == 0
+    }
+
+    /// Marks worker `index`'s home as refused, which disables the map for
+    /// good.
+    pub fn refuse(&self, index: u32) {
+        let bit = 1u64.checked_shl(index).unwrap_or(0);
+        self.refused.fetch_or(bit, Ordering::Relaxed);
+        self.misplaced.fetch_or(bit, Ordering::Relaxed);
+    }
+
+    /// Records whether worker `index`, now on `cpu`, runs in its home's
+    /// domain. Unknown CPUs and workers whose home was refused change nothing.
+    /// Writes only when the worker's state changes.
+    pub fn check(&self, index: u32, cpu: Option<usize>) {
+        let Some(cpu) = cpu else {
+            return;
+        };
+        let bit = 1u64.checked_shl(index).unwrap_or(0);
+        if bit == 0 || self.refused.load(Ordering::Relaxed) & bit != 0 {
+            return;
+        }
+        let away = self.by_cpu(cpu) & bit == 0;
+        let marked = self.misplaced.load(Ordering::Relaxed) & bit != 0;
+        if away && !marked {
+            self.misplaced.fetch_or(bit, Ordering::Relaxed);
+            debug!(
+                worker = index,
+                cpu, "pool worker left its home's cache domain"
+            );
+        } else if !away && marked {
+            self.misplaced.fetch_and(!bit, Ordering::Relaxed);
+            debug!(
+                worker = index,
+                cpu, "pool worker is back in its home's cache domain"
+            );
+        }
+    }
+
+    /// [`Self::check`] on the CPU the calling thread runs on. Does nothing
+    /// once a home was refused, which disables the map for good, and under
+    /// Loom, which has no CPUs.
+    pub fn check_current(&self, index: u32) {
+        if cfg!(feature = "loom") || self.refused.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        self.check(index, current_cpu());
+    }
+
+    /// A map of fake homes: block `b` of `blocks` (sizes in worker order) is
+    /// homed at CPU `b` alone, a domain of its own.
+    #[cfg(test)]
+    pub fn fake(blocks: &[usize]) -> Option<Self> {
+        let domains: Vec<CpuSet> = (0..blocks.len()).map(|block| tests::set([block])).collect();
+        let homes: Vec<CpuSet> = blocks
+            .iter()
+            .zip(&domains)
+            .flat_map(|(&count, &domain)| std::iter::repeat_n(domain, count))
+            .collect();
+        Self::new(&homes, &domains)
+    }
+}
+
+impl fmt::Debug for WorkerMap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let by_cpu: Vec<(usize, u64)> = self
+            .by_cpu
+            .iter()
+            .enumerate()
+            .filter(|&(_, &peers)| peers != 0)
+            .map(|(cpu, &peers)| (cpu, peers))
+            .collect();
+        f.debug_struct("WorkerMap")
+            .field("peers", &self.peers)
+            .field("by_cpu", &by_cpu)
+            .field("misplaced", &self.misplaced.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 /// The host's last-level cache domains and SMT cores.
@@ -1060,6 +1245,9 @@ std::thread_local! {
     /// Whether the kernel seems to report failure for this thread's affinity
     /// writes that it makes, as a test requested.
     static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// The CPU this thread reports running on, as a test requested.
+    static CPU: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// The CPUs a cgroup quota lets the process use at once, from `reported`, the
@@ -1109,6 +1297,9 @@ pub struct Planned {
     pub start: Option<CpuSet>,
     /// The pool workers' homes, or `None` when no worker mask is written.
     pub homes: Option<Homes>,
+    /// Which workers share a cache domain, or `None` without a host topology,
+    /// when the homes lie in fewer than two domains, or when a home spans two.
+    pub map: Option<WorkerMap>,
     /// The strategy groups.
     pub rayon: RayonPlan,
     /// The runner's charges in the occupancy table, held until its workers
@@ -1179,11 +1370,15 @@ impl Planned {
             .as_ref()
             .zip(allowed)
             .map(|(homes, allowed)| Homes::new(allowed, homes.clone()));
+        let map = plan.homes.as_ref().and_then(|homes| {
+            with_topology(|topology| WorkerMap::new(homes, &topology.domains)).flatten()
+        });
         let rayon = RayonPlan::new(plan.rayon.clone(), manual);
         Self {
             plan,
             start: allowed,
             homes,
+            map,
             rayon,
             charge,
         }
@@ -1522,6 +1717,18 @@ pub mod tests {
         }
         QUOTA.with(|quota| quota.set(Some(cpus)));
         Quota
+    }
+
+    /// Makes the calling thread report running on `cpu` until the guard drops.
+    pub fn on_cpu(cpu: usize) -> impl Drop {
+        struct Cpu;
+        impl Drop for Cpu {
+            fn drop(&mut self) {
+                CPU.with(|reported| reported.set(None));
+            }
+        }
+        CPU.with(|reported| reported.set(Some(cpu)));
+        Cpu
     }
 
     /// The calling thread's kernel thread id.
@@ -2359,6 +2566,115 @@ pub mod tests {
                 .forced_masks()
         );
         assert!(!cells.plan(NZUsize!(8)).forced_masks());
+    }
+
+    /// A pool packed into one domain has no map. Over two domains, each
+    /// worker's peers are its block, and every CPU of a used domain maps to
+    /// the block homed there, even where the home is narrower than the domain.
+    #[test]
+    fn test_worker_map_needs_two_homes() {
+        let (topology, _, _) = two_domains();
+        let allowed = set(16..32);
+        let homes = |allowed: &CpuSet, caller, workers| {
+            let request = Request {
+                workers: Some(workers),
+                share: None,
+                shape: Shape::Packed,
+                quota: None,
+            };
+            plan_cores(
+                Some(&topology),
+                Some(allowed),
+                Some(caller),
+                request,
+                1,
+                |_| (0, 0),
+            )
+            .homes
+            .unwrap()
+        };
+        assert!(WorkerMap::new(&homes(&allowed, 18, 8), &topology.domains).is_none());
+
+        let map = WorkerMap::new(&homes(&allowed, 27, 12), &topology.domains).unwrap();
+        for index in 0..8 {
+            assert_eq!(map.peers(index), 0x0ff);
+        }
+        for index in 8..12 {
+            assert_eq!(map.peers(index), 0xf00);
+        }
+        for cpu in 24..32 {
+            assert_eq!(map.by_cpu(cpu), 0x0ff);
+        }
+        for cpu in 16..24 {
+            assert_eq!(map.by_cpu(cpu), 0xf00);
+        }
+        assert_eq!(map.by_cpu(0), 0);
+        assert_eq!(map.by_cpu(CPU_SETSIZE), 0);
+        assert_eq!(map.peers(12), 0);
+        assert!(map.is_enabled());
+        map.refuse(3);
+        assert!(!map.is_enabled());
+
+        let narrow = set((16..20).chain(24..32));
+        let map = WorkerMap::new(&homes(&narrow, 24, 12), &topology.domains).unwrap();
+        assert_eq!(map.by_cpu(23), 0xf00);
+        assert_eq!(map.by_cpu(24), 0x0ff);
+
+        // Manual homes on parts of one domain are peers, and a home that
+        // spans two domains leaves no map.
+        let parts = [set(16..20), set(20..24), set(24..32)];
+        let map = WorkerMap::new(&parts, &topology.domains).unwrap();
+        assert_eq!(
+            (0..3).map(|index| map.peers(index)).collect::<Vec<_>>(),
+            [0b011, 0b011, 0b100]
+        );
+        assert_eq!(map.by_cpu(22), 0b011);
+        let spanning = [set(20..28), set(28..32)];
+        assert!(WorkerMap::new(&spanning, &topology.domains).is_none());
+
+        // Fake maps for scheduler tests.
+        let map = WorkerMap::fake(&[2, 2]).unwrap();
+        assert_eq!(
+            (0..4).map(|index| map.peers(index)).collect::<Vec<_>>(),
+            [0b0011, 0b0011, 0b1100, 0b1100]
+        );
+        assert_eq!(map.by_cpu(1), 0b1100);
+        assert!(WorkerMap::fake(&[4]).is_none());
+    }
+
+    /// A worker that wakes outside its home's domain disables the map until it
+    /// wakes back inside. A refused home disables it for good, and an unknown
+    /// CPU changes nothing.
+    #[test]
+    fn test_worker_map_drift_is_reversible() {
+        // Workers 0 and 1 are homed at CPU 0, workers 2 and 3 at CPU 1.
+        let map = WorkerMap::fake(&[2, 2]).unwrap();
+        map.check(0, Some(0));
+        assert!(map.is_enabled());
+
+        // Worker 0 wakes on CPU 1, then returns.
+        map.check(0, Some(1));
+        assert!(!map.is_enabled());
+        map.check(0, None);
+        assert!(!map.is_enabled());
+        map.check(1, Some(0));
+        assert!(!map.is_enabled());
+        map.check(0, Some(0));
+        assert!(map.is_enabled());
+
+        // Two workers away: the map waits for both.
+        map.check(0, Some(5));
+        map.check(3, Some(0));
+        map.check(0, Some(0));
+        assert!(!map.is_enabled());
+        map.check(3, Some(1));
+        assert!(map.is_enabled());
+
+        // A refused worker keeps its bit, wherever it wakes.
+        map.refuse(2);
+        assert!(!map.is_enabled());
+        map.check(2, Some(1));
+        assert!(!map.is_enabled());
     }
 
     #[cfg_attr(miri, ignore)]

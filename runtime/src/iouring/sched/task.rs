@@ -1112,21 +1112,23 @@ impl Runnable {
         // its wakes go to the global queue. Another worker runs them from
         // there, and once the queue has closed they are discarded.
         let owner = self.0.owner;
-        let placed =
+        let (placed, from) =
             Local::with_current(
                 |local| match local.and_then(|local| local.seat_for(owner)) {
-                    Some((ready, pool)) => pool.place(ready, origin, self),
-                    None => Placed::Global(self),
+                    Some((ready, pool, index)) => {
+                        (pool.place(ready, index, origin, self), Some(index))
+                    }
+                    None => (Placed::Global(self), None),
                 },
             );
 
         // Outside the borrow.
         match placed {
             Placed::Local => {}
-            Placed::Global(runnable) => runnable.push_global(),
+            Placed::Global(runnable) => runnable.push_global(from),
             Placed::GlobalPair(first, second) => {
                 if let Some(pool) = second.0.pool.upgrade() {
-                    pool.inject_pair(first, second);
+                    pool.inject_pair(first, second, from);
                 } else {
                     first.discard();
                     second.discard();
@@ -1152,17 +1154,18 @@ impl Runnable {
         self.start();
     }
 
-    /// Push the runnable into its pool's global queue.
+    /// Push the runnable into its pool's global queue, from pool worker
+    /// `from` or, for `None`, a thread outside the pool.
     ///
     /// A closed queue, or a pool that is gone, discards it. The pool closes
     /// its queue only after the task set, so teardown clears the task or
     /// already has.
-    fn push_global(self) {
+    fn push_global(self, from: Option<u32>) {
         let Some(pool) = self.0.pool.upgrade() else {
             self.discard();
             return;
         };
-        pool.inject(self);
+        pool.inject(self, from);
     }
 
     /// Poll the task, containing panics.
@@ -2571,6 +2574,13 @@ mod loom_tests {
         (std::sync::Arc::new(pool), parkers)
     }
 
+    /// [`pool`], over fake cache domains of `blocks` workers each, in worker
+    /// order (see [`Pool::mapped`]).
+    fn pool_mapped(blocks: &[usize]) -> (std::sync::Arc<Pool>, Vec<Parker>) {
+        let (pool, parkers) = Pool::mapped(blocks);
+        (std::sync::Arc::new(pool), parkers)
+    }
+
     /// The parkers of a pool of `N` workers, in worker order.
     fn parker_array<const N: usize>(parkers: Vec<Parker>) -> [Parker; N] {
         parkers
@@ -2779,12 +2789,24 @@ mod loom_tests {
     /// workers run and park, exploring schedules with at most `bound`
     /// preemptions when given. The pusher never takes from the queue, so a push
     /// that no worker finds and no worker is woken for leaves every worker
-    /// parked, and loom reports that as a deadlock.
-    fn foreign_pushes(workers: usize, tasks: usize, spin: bool, bound: Option<usize>) {
+    /// parked, and loom reports that as a deadlock. When `mapped`, each worker
+    /// is homed alone in a fake cache domain (see [`Pool::mapped`]), so a push
+    /// prefers worker one rather than the lowest published worker.
+    fn foreign_pushes(
+        workers: usize,
+        tasks: usize,
+        spin: bool,
+        bound: Option<usize>,
+        mapped: bool,
+    ) {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = bound;
         builder.check(move || {
-            let (pool, mut parkers) = pool(workers);
+            let (pool, mut parkers) = if mapped {
+                pool_mapped(&vec![1; workers])
+            } else {
+                pool(workers)
+            };
             let set = Arc::new(Tasks::new(workers));
             let signal = Arc::new(AtomicBool::new(false));
             let drops = Arc::new(AtomicUsize::new(0));
@@ -2862,9 +2884,15 @@ mod loom_tests {
         }
     }
 
-    /// Queues a runnable in a worker's run queue, as [`Pool::enqueue`] or
-    /// [`spawn_or_enqueue`] does.
-    type Enqueue = fn(&Pool, &mut Ready, Runnable);
+    /// Queues a runnable in the run queue of the worker of the given index, as
+    /// [`Pool::enqueue`] or [`spawn_or_enqueue`] does.
+    type Enqueue = fn(&Pool, &mut Ready, u32, Runnable);
+
+    /// Queue `runnable` in `ready`, worker `index`'s run queue, as
+    /// [`Pool::enqueue`] does.
+    fn plain_enqueue(pool: &Pool, ready: &mut Ready, index: u32, runnable: Runnable) {
+        pool.enqueue(ready, index, runnable);
+    }
 
     /// Queue `runnable` in `ready` as a local spawn if `ready` is empty and as
     /// a local wake otherwise.
@@ -2875,11 +2903,11 @@ mod loom_tests {
     /// run queue goes to the global queue when the pool has more than one
     /// worker, so the helper simplifies such a spawn to a wake, which keeps the
     /// backlog in the run queue for the kicks and steals the models explore.
-    fn spawn_or_enqueue(pool: &Pool, ready: &mut Ready, runnable: Runnable) {
+    fn spawn_or_enqueue(pool: &Pool, ready: &mut Ready, index: u32, runnable: Runnable) {
         if ready.is_empty() {
-            pool.enqueue_spawned(ready, runnable);
+            pool.enqueue_spawned(ready, index, runnable);
         } else {
-            pool.enqueue(ready, runnable);
+            pool.enqueue(ready, index, runnable);
         }
     }
 
@@ -2887,13 +2915,13 @@ mod loom_tests {
     /// polled.
     ///
     /// Each runnable goes into `ready` through `enqueue`, and every push that
-    /// leaves [`KICK`] or more queued kicks. `ready` must own a run queue of
-    /// `pool`. Returns the tasks so the model can check their references at
-    /// the end.
+    /// leaves [`KICK`] or more queued kicks. `ready` must own the run queue of
+    /// `pool`'s worker of the index it comes with. Returns the tasks so the
+    /// model can check their references at the end.
     fn enqueue_raising(
         pool: &std::sync::Arc<Pool>,
         set: &Tasks,
-        ready: &mut Ready,
+        (ready, index): (&mut Ready, u32),
         ran: &Ran,
         tasks: usize,
         enqueue: Enqueue,
@@ -2903,7 +2931,7 @@ mod loom_tests {
                 let (task, runnable) =
                     Task::new(raising(ran), set, std::sync::Arc::downgrade(pool));
                 assert!(set.insert(task.clone()).is_ok());
-                enqueue(pool, ready, runnable);
+                enqueue(pool, ready, index, runnable);
                 task
             })
             .collect()
@@ -2966,7 +2994,7 @@ mod loom_tests {
                 });
                 let (task, runnable) = Task::new(future, set, std::sync::Arc::downgrade(pool));
                 assert!(set.insert(task.clone()).is_ok());
-                pool.enqueue(ready, runnable);
+                pool.enqueue(ready, 0, runnable);
                 task
             })
             .collect()
@@ -3002,7 +3030,7 @@ mod loom_tests {
             // Worker zero queues the tasks in its own run queue, then blocks as
             // in a long poll until one of them has run, then runs what is left.
             let mut ready = pool.queue(0).owner();
-            let handles = enqueue_raising(&pool, &set, &mut ready, &ran, KICK, enqueue);
+            let handles = enqueue_raising(&pool, &set, (&mut ready, 0), &ran, KICK, enqueue);
             wait_ran(&ran);
 
             // A peer has already run a task. The owner drains its remainder
@@ -3058,10 +3086,10 @@ mod loom_tests {
             let mut ready = pool.queue(0).owner();
             let mut searcher = Searcher::new(&pool, 0);
             assert!(!searcher.search(&mut ready));
-            let handles = enqueue_raising(&pool, &set, &mut ready, &ran, 1, Pool::enqueue);
+            let handles = enqueue_raising(&pool, &set, (&mut ready, 0), &ran, 1, plain_enqueue);
             ready.treat_queued_as_stolen();
             searcher.leave_search();
-            pool.offer(&mut ready);
+            pool.offer(&mut ready, 0);
             wait_ran(&ran);
 
             stop_peer(&pool, 1, &stop);
@@ -3133,7 +3161,7 @@ mod loom_tests {
                 })
                 .collect();
 
-            pool.offer(&mut ready);
+            pool.offer(&mut ready, 0);
             wait_ran_count(&ran, 3);
 
             stop_peer(&pool, 1, &stop);
@@ -3196,7 +3224,7 @@ mod loom_tests {
             // the peer's publication, then blocks as in a long poll until one
             // of them has run.
             let mut ready = pool.queue(0).owner();
-            let handles = enqueue_raising(&pool, &set, &mut ready, &ran, KICK, enqueue);
+            let handles = enqueue_raising(&pool, &set, (&mut ready, 0), &ran, KICK, enqueue);
             wait_ran(&ran);
 
             // It then resumes its own worker loop until both tasks complete.
@@ -3360,29 +3388,42 @@ mod loom_tests {
     #[test]
     fn test_foreign_push_racing_a_park_is_never_lost() {
         for spin in [false, true] {
-            foreign_pushes(1, 1, spin, None);
+            foreign_pushes(1, 1, spin, None, false);
         }
     }
 
     /// A push from outside the pool racing two workers' parks is never lost,
-    /// whichever worker it wakes and whichever takes it.
+    /// whichever worker it wakes and whichever takes it. With a worker map,
+    /// the push prefers worker one, unless its word shows an armed wait while
+    /// worker zero's does not, and claims worker zero when worker one is not
+    /// published.
     #[rstest]
     #[case::waiting(false)]
     #[case::spinning(true)]
-    fn test_foreign_push_racing_two_parks_is_never_lost(#[case] spin: bool) {
-        foreign_pushes(2, 1, spin, Some(3));
+    fn test_foreign_push_racing_two_parks_is_never_lost(
+        #[case] spin: bool,
+        #[values(false, true)] mapped: bool,
+    ) {
+        foreign_pushes(2, 1, spin, Some(3), mapped);
     }
 
     /// A pair pushed from outside the pool racing two workers' parks is never
     /// lost, and each runnable runs once. The pusher runs neither, so a lost
     /// wake leaves both workers parked with work queued, which loom reports
-    /// as a deadlock.
-    #[test]
-    fn test_pair_racing_two_parks_is_never_lost() {
+    /// as a deadlock. With a worker map that homes worker two alone in the
+    /// pusher's domain, the pair prefers worker two over worker one, unless
+    /// worker two's word shows an armed wait while worker one's does not, and
+    /// a wake that finds worker two unpublished claims worker one.
+    #[rstest]
+    fn test_pair_racing_two_parks_is_never_lost(#[values(false, true)] mapped: bool) {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
-        builder.check(|| {
-            let (pool, mut parkers) = pool(3);
+        builder.check(move || {
+            let (pool, mut parkers) = if mapped {
+                pool_mapped(&[2, 1])
+            } else {
+                pool(3)
+            };
             parkers.remove(0);
             let set = Arc::new(Tasks::new(3));
             let completed = Arc::new(AtomicUsize::new(0));
@@ -3404,7 +3445,7 @@ mod loom_tests {
             let (second_task, second) = Task::new(async {}, &set, std::sync::Arc::downgrade(&pool));
             assert!(set.insert(first_task.clone()).is_ok());
             assert!(set.insert(second_task.clone()).is_ok());
-            pool.inject_pair(first, second);
+            pool.inject_pair(first, second, None);
 
             for peer in peers {
                 peer.join().unwrap();
@@ -3421,7 +3462,7 @@ mod loom_tests {
     /// are never lost. A take never hides a later push from the worker.
     #[test]
     fn test_successive_foreign_pushes_racing_a_take_are_never_lost() {
-        foreign_pushes(1, 2, false, Some(3));
+        foreign_pushes(1, 2, false, Some(3), false);
     }
 
     /// The backlog model with the backlog queued as wakes queue it, at three
@@ -3430,7 +3471,7 @@ mod loom_tests {
     /// Worker zero resumes its own worker loop once a peer ran a task.
     #[test]
     fn test_backlog_behind_a_busy_worker_is_stolen() {
-        backlog_behind_a_busy_worker(Pool::enqueue, 3, false);
+        backlog_behind_a_busy_worker(plain_enqueue, 3, false);
     }
 
     /// The backlog model with the backlog queued through [`spawn_or_enqueue`],
@@ -3489,7 +3530,7 @@ mod loom_tests {
 
             // Both pushes race the searches and the peer's publication.
             let mut ready = pool.queue(0).owner();
-            let handles = enqueue_raising(&pool, &set, &mut ready, &ran, KICK, Pool::enqueue);
+            let handles = enqueue_raising(&pool, &set, (&mut ready, 0), &ran, KICK, plain_enqueue);
             wait_ran(&ran);
 
             // It then ends its peer and runs what is left.
@@ -3522,7 +3563,7 @@ mod loom_tests {
     /// at two preemptions.
     #[test]
     fn test_kick_left_to_a_searcher_is_handed_on_through_quiescence() {
-        kick_left_to_a_searcher(Pool::enqueue, 1);
+        kick_left_to_a_searcher(plain_enqueue, 1);
     }
 
     /// The claim model with a backlog of [`KICK`] runnables, queued unmarked.
@@ -3611,7 +3652,7 @@ mod loom_tests {
 
             // Worker three overflows. Its kicks see worker two's count, and
             // the overflow's push claims only worker zero.
-            let handles = enqueue_raising(&pool, &set, &mut r3, &ran, TASKS, spawn_or_enqueue);
+            let handles = enqueue_raising(&pool, &set, (&mut r3, 3), &ran, TASKS, spawn_or_enqueue);
 
             // Worker zero resumes with the claim's count, takes one runnable,
             // and returns the count. Worker two still holds one, so it is not

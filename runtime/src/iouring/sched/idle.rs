@@ -10,9 +10,12 @@
 //!
 //! [`Idle`] decides whether to wake a pool worker, and which one, on a kick
 //! through [`Idle::kick`] and on a push into the global queue through
-//! [`Idle::notify_global`] or [`Idle::notify_global_n`]. A successful claim
-//! clears that worker's idle bit and transfers a reserved search count, then
-//! unparks the worker through the [`Unparker`] of its word that [`Idle`] holds.
+//! [`Idle::notify_global`] or [`Idle::notify_global_n`]. A kick claims the
+//! lowest published worker, and a push the one its [`Choose`] picks: the
+//! lowest ([`Lowest`]), or in a pool with a worker map, one near the pusher
+//! ([`Near`]). A successful claim clears that worker's idle bit and transfers
+//! a reserved search count, then unparks the worker through the [`Unparker`]
+//! of its word that [`Idle`] holds.
 //!
 //! The unpark advances the sequence of the worker's futex word, which its next
 //! wait compares against, and wakes an armed worker unless another
@@ -24,7 +27,7 @@
 //! publication stays live until withdrawal, even if a claim clears the bit.
 //!
 //! With unfinished I/O requests, [`Driver::park`] arms the worker's word
-//! before waiting on it in the io_uring ring. Otherwise, [`Parker::park`] arms
+//! before waiting on it in the io_uring ring. Otherwise, [`Parker::wait`] arms
 //! it after any unsuccessful spin and waits with a thread futex wait. Both
 //! paths block only while the armed word still carries the sequence that the
 //! worker's [`Parker`] observed before its last look, so an early unpark can
@@ -34,7 +37,7 @@
 //!
 //! [`Driver::park`]: crate::iouring::engine::driver::Driver::park
 //! [`Parker`]: crate::iouring::engine::park::Parker
-//! [`Parker::park`]: crate::iouring::engine::park::Parker::park
+//! [`Parker::wait`]: crate::iouring::engine::park::Parker::wait
 //! [`Unparker`]: crate::iouring::engine::park::Unparker
 //!
 //! # Waking a parked worker
@@ -54,16 +57,27 @@
 //! transfers the count, not the notification. A late notification from an
 //! earlier claim cannot transfer another count.
 //!
-//! A push into the global queue fences and claims the lowest published worker,
-//! even while another worker searches, so a burst of spawns wakes a worker per
-//! push while idle bits remain. A pair of spawns claims up to two workers
+//! A push into the global queue fences and claims a published worker, even
+//! while another worker searches, so a burst of spawns wakes a worker per push
+//! while idle bits remain. When every worker's home lies within one cache
+//! domain and the homes span at least two, the claim takes the lowest
+//! published worker in the pusher's domain ([`Near`]) if there is one, unless
+//! that worker's word shows an armed blocking wait while the lowest published
+//! worker's does not, since a worker still spinning is reached without a futex
+//! wake. The waiter bits are a hint that can be stale as soon as they are read.
+//! Without a worker in the pusher's domain, the claim takes the lowest
+//! published worker. A failed exchange recomputes both from the current set.
+//! The preference holds only while every worker's last sampled CPU, read after
+//! each blocking wait, lies in its home's domain
+//! ([`super::pool::Pool::map`]). A pair of spawns claims up to two workers
 //! behind one fence ([`Idle::notify_global_n`]). A kick is a push into a
 //! worker's own run queue that leaves it holding [`KICK`] or more runnables. A
-//! kick tries to wake a worker only while the search count is zero. A lone
-//! runnable kicks no one, though a worker that searches, or looks before it
-//! parks, can steal it if a spawn queued it (see [`super::pool`]). A look
-//! treats any other lone runnable as no work, so it takes no count for it, and
-//! the worker parks as if nothing were queued.
+//! kick tries to wake a worker only while the search count is zero, and claims
+//! the lowest published worker whatever the homes, as does a searcher that
+//! hands on its last count. A lone runnable kicks no one, though a worker that
+//! searches, or looks before it parks, can steal it if a spawn queued it (see
+//! [`super::pool`]). A look treats any other lone runnable as no work, so it
+//! takes no count for it, and the worker parks as if nothing were queued.
 //!
 //! The holder of a count finds the backlog or hands the duty on when it returns
 //! the count, and further kicks are suppressed while that count is held. A wake
@@ -99,12 +113,15 @@
 //!   no idle bit: return                      last count returned, unclaimed: kick
 //!   reserve a count                          run
 //!     kick: only if still zero             a count held: wait
-//!   claim lowest bit                       stealable backlog: take the count
-//!     success: unpark its worker             if zero, withdraw
-//!     failure: return the reserved count       claimed: run, otherwise search
-//!       last return: fence and retry       otherwise: wait
-//!                                          wait: spin, or arm and attempt a wait,
-//!                                            then withdraw, keeping a claim's count
+//!   claim a bit from the current set       stealable backlog: take the count
+//!     push with a map: lowest near bit,      if zero, withdraw
+//!       or lowest bit if that one spins        claimed: run, otherwise search
+//!       while the near one waits, or       otherwise: wait
+//!       lowest bit with none near          wait: spin, or arm and attempt a wait,
+//!     kick or no map: lowest bit             then withdraw, keeping a claim's count
+//!     success: unpark its worker
+//!     failure: return the reserved count
+//!       last return: fence and retry
 //! ```
 //!
 //! Each side fences between its store and its loads, so one of them sees the
@@ -162,7 +179,7 @@
 //! without this cap, so the search count can exceed half the worker count.
 
 use super::queues::{Queues, Ready};
-use crate::iouring::engine::park::Unparker;
+use crate::iouring::{engine::park::Unparker, placement::WorkerMap};
 use std::{mem, thread};
 
 cfg_if::cfg_if! {
@@ -270,7 +287,7 @@ impl Idle {
 
             // A claimed worker wakes holding the reserved count, so the search
             // for the backlog becomes its duty.
-            if self.claim(idle, targets) {
+            if self.claim(idle, targets, &mut Lowest) {
                 return;
             }
 
@@ -284,17 +301,18 @@ impl Idle {
 
     /// Wake a parked worker for a push into the global queue, even while
     /// another worker searches. Each push can wake one while idle bits remain.
-    /// The claimed worker inherits a count, as with [`Self::kick`]. The caller
-    /// has published the push.
-    pub fn notify_global(&self) {
-        self.notify_global_n(1);
+    /// `choose` picks the worker among the published ones, and the claimed
+    /// worker inherits a count, as with [`Self::kick`]. The caller has
+    /// published the push.
+    pub fn notify_global(&self, choose: impl Choose) {
+        self.notify_global_n(1, choose);
     }
 
     /// Wake up to `count` parked workers for a push into the global queue,
     /// as [`Self::notify_global`] wakes one, behind a single fence. Stops at
     /// the first attempt that finds no idle bit to claim. Each claimed worker
     /// inherits a count. The caller has published the push.
-    pub fn notify_global_n(&self, count: usize) {
+    pub fn notify_global_n(&self, count: usize, mut choose: impl Choose) {
         // Pairs with the fence in `Searcher::prepare_park`, which a worker puts
         // between publishing its bit and its last look. Either the loads in
         // `Self::notify_global_fenced` see the bit, or that look sees the
@@ -303,16 +321,17 @@ impl Idle {
         // own.
         fence(Ordering::SeqCst);
         for _ in 0..count {
-            if !self.notify_global_fenced(&self.unparkers) {
+            if !self.notify_global_fenced(&self.unparkers, &mut choose) {
                 break;
             }
         }
     }
 
     /// One wake of [`Self::notify_global_n`] after its fence, through
-    /// `targets`, the workers' unparkers in worker order. The caller has
-    /// published the push and fenced. Returns whether it claimed a worker.
-    fn notify_global_fenced(&self, targets: &[Unparker]) -> bool {
+    /// `targets`, the workers' unparkers in worker order, claiming the worker
+    /// `choose` picks. The caller has published the push and fenced. Returns
+    /// whether it claimed a worker.
+    fn notify_global_fenced(&self, targets: &[Unparker], choose: &mut impl Choose) -> bool {
         loop {
             // The caller's fence orders this load, and the reservation reaches
             // the claimed worker through the claim's release, so both are
@@ -329,7 +348,7 @@ impl Idle {
             self.searching.fetch_add(1, Ordering::Relaxed);
 
             // A claimed worker wakes holding the reserved count.
-            if self.claim(idle, targets) {
+            if self.claim(idle, targets, choose) {
                 return true;
             }
 
@@ -370,12 +389,12 @@ impl Idle {
         true
     }
 
-    /// Claim the lowest worker in the idle set, starting from `idle`, and wake
-    /// it through its unparker in `targets`, which are in worker order. The
-    /// caller has reserved one search count. Success transfers it to the
-    /// claimed worker, while failure leaves the caller obliged to return it
+    /// Claim the worker `choose` picks in the idle set, starting from `idle`,
+    /// and wake it through its unparker in `targets`, which are in worker
+    /// order. The caller has reserved one search count. Success transfers it to
+    /// the claimed worker, while failure leaves the caller obliged to return it
     /// through [`Self::undo_claim`].
-    fn claim(&self, mut idle: u64, targets: &[Unparker]) -> bool {
+    fn claim(&self, mut idle: u64, targets: &[Unparker], choose: &mut impl Choose) -> bool {
         #[cfg(test)]
         tests::at_wake_point(tests::WakePoint::BeforeClaim);
 
@@ -392,8 +411,10 @@ impl Idle {
         // unparks it. A failed exchange only yields the set to retry with, so
         // it is relaxed.
         while idle != 0 {
-            // Claim the lowest published worker.
-            let index = idle.trailing_zeros();
+            // The choice is among the bits in `idle`, which the exchange
+            // arbitrates, so a retry chooses again from the current set.
+            let index = choose.choose(idle, targets);
+            debug_assert!(index < u64::BITS && idle & (1 << index) != 0);
             match self.set.compare_exchange_weak(
                 idle,
                 idle & !(1 << index),
@@ -416,6 +437,94 @@ impl Idle {
 
         // Every bit went to another wake or was withdrawn.
         false
+    }
+}
+
+/// How a claim picks a worker among the published ones.
+pub trait Choose {
+    /// The worker to claim from the nonempty idle set `idle`, given the
+    /// workers' unparkers in worker order. It must return a worker whose bit
+    /// is set in `idle`. A claim whose exchange fails asks again with the
+    /// current set.
+    fn choose(&mut self, idle: u64, targets: &[Unparker]) -> u32;
+}
+
+/// Picks the lowest published worker, as kicks and pools without a worker
+/// map do.
+#[derive(Clone, Copy, Debug)]
+pub struct Lowest;
+
+impl Choose for Lowest {
+    #[inline(always)]
+    fn choose(&mut self, idle: u64, _targets: &[Unparker]) -> u32 {
+        idle.trailing_zeros()
+    }
+}
+
+/// Which workers a wake prefers to claim.
+#[derive(Clone, Copy, Debug)]
+pub enum Near<'a> {
+    /// Prefer these workers, or none when zero: a pool worker's peers, or a
+    /// lookup already made.
+    Mask(u64),
+    /// A thread outside the pool, whose CPU decides through the map, looked up
+    /// at most once per push and only when the idle set holds workers of two
+    /// or more domains.
+    Cpu(&'a WorkerMap),
+}
+
+impl<'a> Near<'a> {
+    /// The preference of a push by pool worker `from`, its peers in `map`, or
+    /// for `None`, by a thread outside the pool, whose CPU decides.
+    #[inline]
+    pub fn of(map: &'a WorkerMap, from: Option<u32>) -> Self {
+        from.map_or(Self::Cpu(map), |index| Self::Mask(map.peers(index)))
+    }
+
+    /// The preferred workers for a claim from the idle set `idle`.
+    #[inline]
+    pub fn resolve(&mut self, idle: u64) -> u64 {
+        match *self {
+            Self::Mask(near) => near,
+            Self::Cpu(map) => {
+                // One idle worker, or idle workers all homed together, leave
+                // nothing to choose, so no lookup.
+                if idle & idle.wrapping_sub(1) == 0 || idle & !map.peers(idle.trailing_zeros()) == 0
+                {
+                    return 0;
+                }
+                let near = map.current();
+                *self = Self::Mask(near);
+                near
+            }
+        }
+    }
+}
+
+impl Choose for Near<'_> {
+    /// The lowest published worker the preference names, unless that
+    /// worker's word shows an armed blocking wait while the lowest published
+    /// worker's does not, and then that one, since a worker still spinning is
+    /// reached without a futex wake. Without a preferred worker in `idle`, the
+    /// lowest published worker. The waiter bits are a hint that can be stale
+    /// as soon as they are read, and up to two of them are read, only when the
+    /// two workers differ.
+    #[inline(always)]
+    fn choose(&mut self, idle: u64, targets: &[Unparker]) -> u32 {
+        let lowest = idle.trailing_zeros();
+        let preferred = idle & self.resolve(idle);
+        if preferred == 0 {
+            return lowest;
+        }
+        let near = preferred.trailing_zeros();
+        if near != lowest
+            && targets[near as usize].is_waiting()
+            && !targets[lowest as usize].is_waiting()
+        {
+            lowest
+        } else {
+            near
+        }
     }
 }
 
@@ -780,10 +889,11 @@ pub mod tests {
     use super::*;
     use crate::iouring::{
         engine::park::{Parker, tests::notifications},
+        placement::tests as placement_tests,
         sched::{
             pool::{
                 KICK, Pool,
-                tests::{pool, push, ready, task},
+                tests::{pool, push, ready, stage_stolen, task},
             },
             queue::CAPACITY,
             queues::HALF,
@@ -886,7 +996,7 @@ pub mod tests {
         (0..count)
             .map(|_| {
                 let (task, runnable) = task(set);
-                pool.enqueue(ready, runnable);
+                pool.enqueue(ready, 0, runnable);
                 task
             })
             .collect()
@@ -950,7 +1060,7 @@ pub mod tests {
 
         let (first_task, first) = task(&set);
         let (second_task, second) = task(&set);
-        pool.inject_pair(first, second);
+        pool.inject_pair(first, second, None);
         assert_eq!(pool.idle().search_count(), 2);
         assert!(notified(&pool, 1));
         assert!(notified(&pool, 2));
@@ -991,9 +1101,9 @@ pub mod tests {
         // Worker zero queues two tasks, waking worker one, which steals the
         // oldest, alone and unmarked in its run queue.
         let (first, runnable) = task(&set);
-        pool.enqueue(&mut zero, runnable);
+        pool.enqueue(&mut zero, 0, runnable);
         let (remaining, runnable) = task(&set);
-        pool.enqueue(&mut zero, runnable);
+        pool.enqueue(&mut zero, 0, runnable);
         assert_eq!(notifications(&pool.mailbox(1).unparker), 1);
         b.finish_park();
         assert!(b.search(&mut one));
@@ -1119,7 +1229,7 @@ pub mod tests {
         // A lone runnable that a spawn queued is stealable, but its push does
         // not kick.
         let (spawned, runnable) = task(&set);
-        pool.enqueue_spawned(&mut zero, runnable);
+        pool.enqueue_spawned(&mut zero, 0, runnable);
         let mut tasks = vec![spawned];
         assert!(pool.queue(0).is_stealable());
         assert!(pool.idle().is_idle(1));
@@ -1730,7 +1840,8 @@ pub mod tests {
 
         // A push's wake claims worker one and runs the hook before it notifies.
         let before = notifications(unparker);
-        pool.idle().notify_global_fenced(&pool.idle().unparkers);
+        pool.idle()
+            .notify_global_fenced(&pool.idle().unparkers, &mut Lowest);
 
         // The push's notification follows the hook's independent wake and
         // reaches the new publication, which no wake claimed.
@@ -1748,7 +1859,8 @@ pub mod tests {
 
         // A fresh claim notifies once and brings one count.
         let before = notifications(unparker);
-        pool.idle().notify_global_fenced(&pool.idle().unparkers);
+        pool.idle()
+            .notify_global_fenced(&pool.idle().unparkers, &mut Lowest);
         assert_eq!(notifications(unparker), before + 1);
         let (searcher, _, _) = &mut *parts[1].borrow_mut();
         searcher.finish_park();
@@ -1758,6 +1870,278 @@ pub mod tests {
         searcher.leave_search();
         assert_eq!(pool.idle().search_count(), 0);
         assert!((0..2).all(|index| !pool.idle().is_idle(index)));
+    }
+
+    /// The workers that successive pushes from a waker preferring `near`
+    /// claim, one per push, from a pool of four workers in two fake domains
+    /// (workers 0-1 and 2-3) with every worker parked.
+    fn claim_order(near: u64) -> Vec<u32> {
+        let (pool, _parkers) = Pool::with_map(4, WorkerMap::fake(&[2, 2]));
+        let readies: Vec<Ready> = (0..4).map(|index| ready(&pool, index)).collect();
+        let mut parked: Vec<Searcher<'_>> =
+            (0..4).map(|index| Searcher::new(&pool, index)).collect();
+        for (searcher, ready) in parked.iter_mut().zip(&readies) {
+            assert_eq!(searcher.prepare_park(ready), Park::Wait);
+        }
+        let order = (0..4)
+            .map(|_| {
+                let before = pool.idle().set.load(Ordering::Relaxed);
+                assert!(
+                    pool.idle()
+                        .notify_global_fenced(&pool.idle().unparkers, &mut Near::Mask(near))
+                );
+                let claimed = before & !pool.idle().set.load(Ordering::Relaxed);
+                assert_eq!(claimed.count_ones(), 1);
+                assert!(notified(&pool, claimed.trailing_zeros()));
+                claimed.trailing_zeros()
+            })
+            .collect();
+        for searcher in &mut parked {
+            searcher.finish_park();
+            searcher.leave_search();
+        }
+        assert_eq!(pool.idle().search_count(), 0);
+        order
+    }
+
+    /// Claims take the lowest worker in the preferred domain, then the lowest
+    /// of the rest. Without a preference they take the lowest worker.
+    #[test]
+    fn test_claims_prefer_near_workers() {
+        assert_eq!(claim_order(0b1100), [2, 3, 0, 1]);
+        assert_eq!(claim_order(0b0011), [0, 1, 2, 3]);
+        assert_eq!(claim_order(0b1000), [3, 0, 1, 2]);
+        assert_eq!(claim_order(0), [0, 1, 2, 3]);
+    }
+
+    /// A claim whose exchange fails recomputes its tiers from the current
+    /// set: the preferred tier while it holds a worker, then the whole set.
+    #[test]
+    fn test_claim_retries_with_the_current_tiers() {
+        let parkers: Vec<Parker> = (0..4).map(|_| Parker::new()).collect();
+        let idle = Idle::new(parkers.iter().map(Parker::unparker).collect());
+
+        // Worker three withdrew since the stale snapshot, so the first
+        // exchange fails and the retry takes worker two, still preferred.
+        idle.set.store(0b0111, Ordering::Relaxed);
+        assert!(idle.claim(0b1111, &idle.unparkers, &mut Near::Mask(0b1100)));
+        assert_eq!(idle.set.load(Ordering::Relaxed), 0b0011);
+        assert_eq!(notifications(&idle.unparkers[2]), 1);
+
+        // No preferred worker remains, so the retry takes the lowest of all.
+        assert!(idle.claim(0b1111, &idle.unparkers, &mut Near::Mask(0b1100)));
+        assert_eq!(idle.set.load(Ordering::Relaxed), 0b0010);
+        assert_eq!(notifications(&idle.unparkers[0]), 1);
+
+        // The last tier is the whole set, so a claim fails only when it is
+        // empty.
+        assert!(idle.claim(0b0010, &idle.unparkers, &mut Near::Mask(0b1100)));
+        assert!(!idle.claim(0b0010, &idle.unparkers, &mut Near::Mask(0b1100)));
+        assert_eq!(idle.set.load(Ordering::Relaxed), 0);
+    }
+
+    /// A preferred worker in a blocking wait gives way to the lowest published
+    /// worker when that one does not wait. Otherwise the preferred one wins.
+    #[test]
+    fn test_claim_prefers_a_spinning_lowest_worker_over_a_waiting_near_one() {
+        let parkers: Vec<Parker> = (0..4).map(|_| Parker::new()).collect();
+        let idle = Idle::new(parkers.iter().map(Parker::unparker).collect());
+        let claim = |near: u64| {
+            idle.set.store(0b1111, Ordering::Relaxed);
+            assert!(idle.claim(0b1111, &idle.unparkers, &mut Near::Mask(near)));
+            let claimed = !idle.set.load(Ordering::Relaxed) & 0b1111;
+            idle.set.store(0, Ordering::Relaxed);
+            claimed.trailing_zeros()
+        };
+
+        // Nobody waits: the preferred worker.
+        assert_eq!(claim(0b1100), 2);
+
+        // The preferred worker waits and the lowest spins: the lowest.
+        let two = parkers[2].arm_ring(parkers[2].observe());
+        assert!(idle.unparkers[2].is_waiting());
+        assert_eq!(claim(0b1100), 0);
+
+        // Both wait: the preferred worker, whose wake clears its waiter bit.
+        let zero = parkers[0].arm_ring(parkers[0].observe());
+        assert_eq!(claim(0b1100), 2);
+        assert!(!idle.unparkers[2].is_waiting());
+        drop(two);
+
+        // The lowest is itself preferred, or nothing is: the lowest.
+        assert_eq!(claim(0b0011), 0);
+        assert_eq!(claim(0), 0);
+        drop(zero);
+    }
+
+    /// A thread outside the pool looks up its CPU only when the idle set
+    /// holds two or more workers that are not all homed together, and at
+    /// most once per push.
+    #[test]
+    fn test_foreign_preference_looks_up_only_when_it_matters() {
+        // The thread runs on CPU 1, which homes workers 2 and 3.
+        let _cpu = placement_tests::on_cpu(1);
+        let map = WorkerMap::fake(&[2, 2]).unwrap();
+        let mut near = Near::Cpu(&map);
+        assert_eq!(near.resolve(0b0100), 0);
+        assert_eq!(near.resolve(0b0011), 0);
+        assert_eq!(near.resolve(0b1100), 0);
+        assert!(matches!(near, Near::Cpu(_)));
+        assert_eq!(near.resolve(0b0101), 0b1100);
+        assert!(matches!(near, Near::Mask(0b1100)));
+
+        // The lookup is cached for the rest of the push.
+        let _elsewhere = placement_tests::on_cpu(0);
+        assert_eq!(near.resolve(0b0101), 0b1100);
+    }
+
+    /// A claim from outside the pool that skipped the lookup on a stale idle
+    /// set of one home looks its CPU up on the retry, once the current set
+    /// holds workers of two homes.
+    #[test]
+    fn test_foreign_claim_looks_up_on_retry() {
+        // The thread runs on CPU 1, which homes workers 2 and 3.
+        let _cpu = placement_tests::on_cpu(1);
+        let (pool, _parkers) = Pool::with_map(4, WorkerMap::fake(&[2, 2]));
+        let idle = pool.idle();
+        idle.set.store(0b0111, Ordering::Relaxed);
+        let mut near = Near::of(pool.map().unwrap(), None);
+        assert!(idle.claim(0b0011, &idle.unparkers, &mut near));
+        assert!(matches!(near, Near::Mask(0b1100)));
+        assert_eq!(idle.set.load(Ordering::Relaxed), 0b0011);
+        idle.set.store(0, Ordering::Relaxed);
+    }
+
+    /// A pool worker's push prefers its peers, a foreign push its CPU, and a
+    /// pool whose map a refused home disabled has no map to prefer by.
+    #[test]
+    fn test_disabled_map_prefers_no_worker() {
+        let (pool, _parkers) = Pool::with_map(4, WorkerMap::fake(&[2, 2]));
+        let map = pool.map().unwrap();
+        assert!(matches!(Near::of(map, Some(3)), Near::Mask(0b1100)));
+        assert!(matches!(Near::of(map, None), Near::Cpu(_)));
+        pool.refuse_home(0);
+        assert!(pool.map().is_none());
+    }
+
+    /// A push into the global queue of a pool with a map carries its pusher's
+    /// preference to the claim: a pool worker's push, offer, overflow, or push
+    /// past a thief's claim claims its parked peer ahead of the lower workers,
+    /// and a pair claims both of its peers.
+    #[test]
+    fn test_global_pushes_claim_the_pushers_peers() {
+        /// End every park of `parked` and return the counts their claims
+        /// brought.
+        fn settle(pool: &Pool, parked: &mut [Searcher<'_>]) {
+            pool.close();
+            for searcher in parked.iter_mut() {
+                searcher.finish_park();
+            }
+            for searcher in parked.iter_mut() {
+                searcher.leave_search();
+            }
+            assert_eq!(pool.idle().search_count(), 0);
+        }
+
+        /// Run `push` as worker three of a pool whose workers 0-1 and 2-3
+        /// share a domain, with the others parked, and check that it claims
+        /// worker two alone. The thread runs on CPU 0, in the other domain,
+        /// so a push that dropped its pusher would prefer worker zero. `push`
+        /// gets worker zero's and worker three's run queues and returns its
+        /// tasks.
+        fn claims_worker_two(
+            push: impl FnOnce(&Pool, &mut Ready, &mut Ready, &Tasks) -> Vec<Task>,
+        ) {
+            let _cpu = placement_tests::on_cpu(0);
+            let set = Tasks::new(1);
+            let (pool, _parkers) = Pool::with_map(4, WorkerMap::fake(&[2, 2]));
+            let mut readies: Vec<Ready> = (0..4).map(|index| ready(&pool, index)).collect();
+            let mut parked: Vec<Searcher<'_>> =
+                (0..3).map(|index| Searcher::new(&pool, index)).collect();
+            for (searcher, ready) in parked.iter_mut().zip(&readies) {
+                assert_eq!(searcher.prepare_park(ready), Park::Wait);
+            }
+            let (low, high) = readies.split_at_mut(3);
+            let tasks = push(&pool, &mut low[0], &mut high[0], &set);
+            assert!(notified(&pool, 2));
+            assert!(!notified(&pool, 0) && !notified(&pool, 1));
+            assert!(pool.idle().is_idle(0) && pool.idle().is_idle(1));
+            settle(&pool, &mut parked);
+            for ready in &mut readies {
+                ready.discard();
+            }
+            for task in tasks {
+                task.clear();
+            }
+        }
+
+        /// Fill worker three's run queue `ready`, and return the tasks.
+        fn fill(ready: &mut Ready, set: &Tasks) -> Vec<Task> {
+            (0..CAPACITY)
+                .map(|_| {
+                    let (task, runnable) = task(set);
+                    queue(ready, runnable);
+                    task
+                })
+                .collect()
+        }
+
+        // A push into the global queue.
+        claims_worker_two(|pool, _, _, set| {
+            let (single, runnable) = task(set);
+            pool.inject(runnable, Some(3));
+            vec![single]
+        });
+
+        // An offer of the runnables worker three stole from worker zero.
+        claims_worker_two(|pool, zero, three, set| {
+            let tasks = stage_stolen(pool, set, zero, 3, three, 8);
+            pool.offer(three, 3);
+            assert_eq!(three.stolen(), 0);
+            tasks
+        });
+
+        // A push into worker three's full run queue moves half of it.
+        claims_worker_two(|pool, _, three, set| {
+            let mut tasks = fill(three, set);
+            let (last, runnable) = task(set);
+            pool.enqueue(three, 3, runnable);
+            assert_eq!(three.len(), CAPACITY - HALF);
+            tasks.push(last);
+            tasks
+        });
+
+        // A push into worker three's full run queue while a thief holds a
+        // claim on it moves only the new runnable.
+        claims_worker_two(|pool, _, three, set| {
+            let mut tasks = fill(three, set);
+            let claim = pool.queue(3).hold_claim(HALF as u32);
+            let (last, runnable) = task(set);
+            pool.enqueue(three, 3, runnable);
+            for runnable in pool.queue(3).finish_claim(claim) {
+                runnable.discard();
+            }
+            tasks.push(last);
+            tasks
+        });
+
+        // Workers 0-1 and 2-4 share a domain. Worker four pushes a pair.
+        let set = Tasks::new(1);
+        let (pool, _parkers) = Pool::with_map(5, WorkerMap::fake(&[2, 3]));
+        let readies: Vec<Ready> = (0..4).map(|index| ready(&pool, index)).collect();
+        let mut parked: Vec<Searcher<'_>> =
+            (0..4).map(|index| Searcher::new(&pool, index)).collect();
+        for (searcher, ready) in parked.iter_mut().zip(&readies) {
+            assert_eq!(searcher.prepare_park(ready), Park::Wait);
+        }
+        let (first_task, first) = task(&set);
+        let (second_task, second) = task(&set);
+        pool.inject_pair(first, second, Some(4));
+        assert!(notified(&pool, 2) && notified(&pool, 3));
+        assert!(pool.idle().is_idle(0) && pool.idle().is_idle(1));
+        settle(&pool, &mut parked);
+        first_task.clear();
+        second_task.clear();
     }
 }
 
@@ -1862,9 +2246,9 @@ mod loom_tests {
                 let (task, runnable) = Task::new(future, set, Arc::downgrade(pool));
                 assert!(set.insert(task.clone()).is_ok());
                 if spawned {
-                    pool.enqueue_spawned(ready, runnable);
+                    pool.enqueue_spawned(ready, 0, runnable);
                 } else {
-                    pool.enqueue(ready, runnable);
+                    pool.enqueue(ready, 0, runnable);
                 }
                 task
             })
@@ -1965,7 +2349,7 @@ mod loom_tests {
                         &set,
                         std::sync::Arc::downgrade(&pool),
                     );
-                    pool.enqueue(&mut owner, runnable);
+                    pool.enqueue(&mut owner, 0, runnable);
                     task
                 })
                 .collect();
@@ -2041,7 +2425,7 @@ mod loom_tests {
             );
 
             // A lone push kicks no worker.
-            pool.enqueue_spawned(&mut owner, runnable);
+            pool.enqueue_spawned(&mut owner, 0, runnable);
 
             let parker = thread::spawn({
                 let pool = pool.clone();
@@ -2568,6 +2952,36 @@ mod loom_tests {
             pool.pop().expect("the push is queued").discard();
             assert_eq!(refs(&pushed), 1);
             pushed.clear();
+        });
+    }
+
+    /// Two wakes that prefer the same worker claim distinct workers. One takes
+    /// the preferred worker, and the other's exchange fails and retries with
+    /// the set that remains, falling back to the lowest published worker,
+    /// while the preferred worker's word may show a wait that a claim ends.
+    #[test]
+    fn test_preferred_claim_races_with_another_wake() {
+        loom::model(|| {
+            let parkers: Vec<Parker> = (0..3).map(|_| Parker::new()).collect();
+            let idle = Arc::new(Idle::new(parkers.iter().map(Parker::unparker).collect()));
+            idle.set.store(0b111, Ordering::Relaxed);
+            idle.searching.store(2, Ordering::Relaxed);
+            let other = thread::spawn({
+                let idle = idle.clone();
+                move || assert!(idle.claim(0b111, &idle.unparkers, &mut Near::Mask(0b100)))
+            });
+            let armed = parkers[2].arm_ring(parkers[2].observe());
+            assert!(idle.claim(0b111, &idle.unparkers, &mut Near::Mask(0b100)));
+            other.join().unwrap();
+            drop(armed);
+
+            // Exactly two distinct workers were claimed, and the counts stay
+            // with them.
+            let left = idle.set.load(Ordering::Relaxed);
+            assert_eq!(left.count_ones(), 1);
+            assert_eq!(idle.searching.load(Ordering::Relaxed), 2);
+            idle.set.store(0, Ordering::Relaxed);
+            idle.searching.store(0, Ordering::Relaxed);
         });
     }
 }

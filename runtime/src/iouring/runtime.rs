@@ -245,7 +245,7 @@ use super::{
     engine::{
         deferred::Deferred,
         mailbox::{Mailbox, Message},
-        park::Parker,
+        park::{Parker, Wait},
     },
     panics::{Panic, Panics},
     placement::{
@@ -1439,8 +1439,8 @@ impl Worker {
     /// Create a worker and drive a stack-pinned root, retaining the worker for cleanup.
     ///
     /// The worker waits through `parker`, the only handle that can wait on its
-    /// word. A pool worker must receive the parker [`Pool::new`] created for
-    /// its index, and a dedicated worker can take a fresh one.
+    /// word. A pool worker must receive the parker [`Pool::with_map`] created
+    /// for its index, and a dedicated worker can take a fresh one.
     ///
     /// The optional service task runs alongside the root. Only worker zero,
     /// which owns the runner, closes runner-wide reservations when its root
@@ -1970,7 +1970,9 @@ impl Worker {
             // Bound task polling so a self-waking task cannot starve the root,
             // mailbox, or io_uring service. A dedicated worker polls only its
             // root.
-            if let (Some(pool), Some(searcher), Some(shift)) = (pool, &mut searcher, &mut shift) {
+            if let (Some(pool), Some(index), Some(searcher), Some(shift)) =
+                (pool, index, &mut searcher, &mut shift)
+            {
                 // While the latest pass left work behind (see
                 // `Worker::backlog`), a slice of polling ends the batch, so
                 // budgeted passes keep pace however long each poll runs.
@@ -1997,7 +1999,7 @@ impl Worker {
                         // of this worker's run queue. A full queue or a thief's
                         // claim can send it to the global queue.
                         AfterPoll::Requeue(runnable) => {
-                            pool.enqueue(self.local.borrow_mut().ready_mut(), runnable);
+                            pool.enqueue(self.local.borrow_mut().ready_mut(), index, runnable);
                         }
 
                         // The future is gone, so releasing the set's reference and
@@ -2186,6 +2188,14 @@ impl Worker {
                     searcher.finish_park();
                 }
 
+                // After a wait in the kernel, a pool with a worker map checks
+                // that this worker still runs in its home's domain.
+                if matches!(result, Ok(true))
+                    && let (Some(pool), Some(index)) = (pool, index)
+                {
+                    pool.check_home(index);
+                }
+
                 if !result.expect("io_uring kernel wait failed") {
                     // A rejected wait may not have entered the kernel. Complete
                     // its deferred service obligation before another polling turn.
@@ -2201,9 +2211,9 @@ impl Worker {
                 // the same observation. A spin that saw the word move skips the
                 // park, which would refuse to block anyway.
                 let seen = self.seen_seq;
-                if (near_deadline || !spinner.spin(|| self.parker.moved(seen)))
-                    && let Some(duration) = self.parker.park(seen, deadline)
-                {
+                let wait = (near_deadline || !spinner.spin(|| self.parker.moved(seen)))
+                    .then(|| self.parker.wait(seen, deadline));
+                if let Some(duration) = wait.and_then(Wait::woken) {
                     spinner.on_wake(duration);
                 }
 
@@ -2211,6 +2221,14 @@ impl Worker {
                 // avoided blocking. The next park needs a fresh publication.
                 if let Some(searcher) = &mut searcher {
                     searcher.finish_park();
+                }
+
+                // As after a wait in the kernel above, whether a wake, a
+                // timeout or an interruption ended it.
+                if wait.is_some_and(Wait::blocked)
+                    && let (Some(pool), Some(index)) = (pool, index)
+                {
+                    pool.check_home(index);
                 }
             }
 
@@ -2424,7 +2442,7 @@ pub struct Threads {
 }
 
 impl Threads {
-    /// Start pool worker `index` with `parker`, the parker [`Pool::new`]
+    /// Start pool worker `index` with `parker`, the parker [`Pool::with_map`]
     /// returned for it, and wait until it has created its io_uring ring. Every
     /// failure of a started worker is sent to `failures`, which interrupts the
     /// root while it runs. The runner collects a later one after joining the
@@ -2492,9 +2510,11 @@ impl Drop for Threads {
 }
 
 /// Reports that the kernel refused pool worker `index`'s home, with the mask
-/// the worker runs on instead. Panics under [`Placement::Manual`], whose homes
+/// the worker runs on instead, and stops the pool's use of its worker map,
+/// which no longer matches. Panics under [`Placement::Manual`], whose homes
 /// are explicit.
 fn refused(shared: &Shared, index: u32) {
+    shared.pool.refuse_home(index);
     let mask = CpuSet::current();
     assert!(
         !matches!(shared.cfg.placement, Placement::Manual { .. }),
@@ -2527,7 +2547,8 @@ fn run_pool_worker(
     let result = catch_unwind(AssertUnwindSafe(|| {
         // Home the worker before it creates its ring and calibrates its
         // spinner. A refused home fails a manual runner, and otherwise
-        // leaves the worker on the runner's starting mask.
+        // leaves the worker on the runner's starting mask and the pool
+        // without its worker map.
         if let Some(placement) = &shared.placement
             && placement.enter(index as usize) == Entry::Refused
         {
@@ -2629,8 +2650,8 @@ impl crate::Runner for Runner {
         // any worker, with the worker count unless configured, and charges them
         // in the process-wide occupancy table. The charge is held until the
         // workers have joined, also on unwind, so it is declared before them.
-        let (start, placement, rayon, _charge) = match &self.cfg.placement {
-            Placement::Inherit => (None, None, None, None),
+        let (start, placement, map, rayon, _charge) = match &self.cfg.placement {
+            Placement::Inherit => (None, None, None, None, None),
             placement => {
                 let workers = self
                     .cfg
@@ -2646,6 +2667,7 @@ impl crate::Runner for Runner {
                 (
                     planned.start,
                     planned.homes,
+                    planned.map,
                     Some(planned.rayon),
                     Some(planned.charge),
                 )
@@ -2708,11 +2730,12 @@ impl crate::Runner for Runner {
         );
         let (panicker, tasks) = Panicker::new(self.cfg.catch_panics);
 
-        // Pool::new creates every pool worker's parker, its mailbox, and the
-        // unparker the idle state wakes it through before any worker starts, so
-        // a push can wake any of them from the first spawn on. Each worker
-        // starts with the parker the pool created for it.
-        let (pool, parkers) = Pool::new(self.cfg.worker_threads);
+        // Pool::with_map creates every pool worker's parker, its mailbox, and
+        // the unparker the idle state wakes it through before any worker
+        // starts, so a push can wake any of them from the first spawn on. Each
+        // worker starts with the parker the pool created for it. The pool takes
+        // the map of which workers share a domain, if the homes span domains.
+        let (pool, parkers) = Pool::with_map(self.cfg.worker_threads, map);
         let workers = pool.workers();
         let mut parkers = parkers.into_iter();
         let parker = parkers.next().expect("the pool must have worker zero");
@@ -2741,6 +2764,10 @@ impl crate::Runner for Runner {
             .placement
             .as_ref()
             .map_or((true, None), Homes::enter_runner);
+
+        // A refused home fails a manual runner. Otherwise it leaves the worker
+        // map wrong, so the pool stops using it. Every pool worker homes itself
+        // before it reports ready, so the map is settled before the root runs.
         if !homed {
             refused(&shared, 0);
         }
