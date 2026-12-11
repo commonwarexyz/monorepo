@@ -41,13 +41,14 @@ pub trait Variant:
 pub(super) mod private {
     use super::{ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH};
     use commonware_cryptography::Secret;
+    use zeroize::ZeroizeOnDrop;
 
     /// An implementation of FIPS 203 for the parameter set `V`.
     ///
     /// The methods take encapsulation keys and ciphertexts as encodings of the sizes of `V`.
     pub trait Backend<V> {
-        /// Decapsulation key as the implementation holds it, zeroized on drop.
-        type DecapsulationKey: Send + 'static;
+        /// Decapsulation key as the implementation holds it.
+        type DecapsulationKey: ZeroizeOnDrop + Send + Sync + 'static;
 
         /// Derives a key pair from the seed `d || z` with `ML-KEM.KeyGen_internal`. Writes the
         /// encapsulation key to `ek` and returns the decapsulation key.
