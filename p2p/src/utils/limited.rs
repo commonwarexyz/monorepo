@@ -43,8 +43,8 @@ pub trait Connected: Clone + Send + Sync + 'static {
 /// While the lock is held, the wrapped sender runs and can drop the submitted payload or one from
 /// an earlier submission. The wrapped sender's send method and a payload destructor must not call
 /// into any [`LimitedSender`] or [`crate::Sender`], directly or indirectly, and must not wait for
-/// a send to finish. A call into a clone waits for the held lock, and two senders can wait for
-/// each other's locks. The wrapped sender's send method must return without blocking.
+/// a send to finish. A send through a clone waits for the held lock, and sends through two senders
+/// can wait for each other's locks. The wrapped sender's send method must return without blocking.
 pub struct LimitedSender<E, S>
 where
     E: Clock,

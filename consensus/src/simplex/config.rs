@@ -257,7 +257,7 @@ where
 
     /// Delay after an unresolved attempt before retrying its fetch. Zero retries at once. When the
     /// resolver can send no request and at least one submission failed, it tries again after this
-    /// delay, or after 1ms if the delay is zero, because a failed submission spends no quota. It
+    /// delay, or after 1ms if the delay is zero, because a rejected submission spends no quota. It
     /// tries sooner if a peer's quota refills or another fetch becomes due first.
     pub fetch_retry_delay: Duration,
 
