@@ -220,7 +220,7 @@ pub(super) async fn run_app_verify<E, S, A, B, T>(
 where
     E: Supervisor + Clock,
     S: Verifier,
-    A: Application<E, Block = B, SigningScheme = S, Context = Context<B::Digest, S::Name>>,
+    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, S::Name>>,
     B: Block + Codec,
 {
     let (parent_view, parent_commitment) = context.parent;

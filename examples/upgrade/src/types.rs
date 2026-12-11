@@ -49,7 +49,7 @@ pub type FnDsa = FnDsaScheme<PublicKey>;
 ///
 /// `FnDsa` and `Rekeyed` are one scheme type over two sets of keys. Their certificates encode
 /// alike, so only the epoch tells them apart.
-pub mod indexed_scheme {
+pub mod committees {
     use super::{Bls, Epoch, FnDsa, MlDsa};
     use commonware_cryptography::impl_certificate_indexed;
 
@@ -75,7 +75,7 @@ pub mod indexed_scheme {
 /// The epoch of a certificate selects its committee ([Era::committee]). The bytes of the
 /// certificate never do: an `FnDsa` and a `Rekeyed` certificate decode alike, and each verifies
 /// only under the keys of its own committee.
-pub use indexed_scheme::{Certificate, Kind as Committee, Scheme};
+pub use committees::{Certificate, Kind as Committee, Verifier};
 
 /// Cryptography of an epoch.
 ///
@@ -194,9 +194,9 @@ impl Dissemination {
     }
 }
 
-/// Supplies marshal with the scheme of each epoch: one constant scheme for each [Committee],
-/// selected by the committee the schedule names for the epoch.
-pub type Provider = indexed_scheme::Provider<
+/// Supplies marshal with the verifier of each epoch: one constant provider for each
+/// [Committee], selected by the committee the schedule names for the epoch.
+pub type Provider = committees::Provider<
     ConstantProvider<Bls, Epoch>,
     ConstantProvider<MlDsa, Epoch>,
     ConstantProvider<FnDsa, Epoch>,
@@ -219,10 +219,10 @@ pub type CodingVariant = Coding<CodingBlock, CodingScheme, Sha256, PublicKey>;
 pub type EncodedCodingBlock = CodedBlock<CodingBlock, CodingScheme, Sha256>;
 
 /// Mailbox of the standard marshal.
-pub type StandardMarshal = Mailbox<Scheme, Standard<Block>>;
+pub type StandardMarshal = Mailbox<Verifier, Standard<Block>>;
 
 /// Mailbox of the coding marshal.
-pub type CodingMarshal = Mailbox<Scheme, CodingVariant>;
+pub type CodingMarshal = Mailbox<Verifier, CodingVariant>;
 
 /// Block of a `marshal::standard` epoch. It carries no transactions.
 #[derive(Clone, Debug, PartialEq, Eq)]

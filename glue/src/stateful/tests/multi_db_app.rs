@@ -295,7 +295,7 @@ impl App {
 }
 
 impl<E: Spawner + StorageContext> Application<E> for App {
-    type SigningScheme = MockScheme<ed25519::PublicKey>;
+    type Verifier = MockScheme<ed25519::PublicKey>;
     type Context = Context<sha256::Digest, ed25519::PublicKey>;
     type Block = Block;
     type Databases = MultiDatabaseSet<E>;

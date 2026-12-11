@@ -88,12 +88,12 @@ where
         block.context().parent.1
     }
 
-    fn check_payload<S>(scheme: &S, payload: Self::Commitment) -> bool
+    fn check_payload<S>(roster: &S, payload: Self::Commitment) -> bool
     where
         S: Roster,
     {
-        let n_participants = u16::try_from(scheme.participants().len())
-            .expect("scheme must have at most 2^16-1 participants");
+        let n_participants = u16::try_from(roster.participants().len())
+            .expect("roster must have at most 2^16-1 participants");
         payload.config() == coding_config_for_participants(n_participants)
     }
 

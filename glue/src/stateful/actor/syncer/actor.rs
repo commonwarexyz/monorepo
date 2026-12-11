@@ -41,10 +41,10 @@ where
     pub resolvers: R,
 
     /// Selected state sync floor.
-    pub finalization: Finalization<A::SigningScheme, V::Commitment>,
+    pub finalization: Finalization<A::Verifier, V::Commitment>,
 
     /// Marshal mailbox and the durable floor returned with it during initialization.
-    pub marshal: (MarshalMailbox<A::SigningScheme, V>, Floor),
+    pub marshal: (MarshalMailbox<A::Verifier, V>, Floor),
 
     /// Delivers the converged [`Artifact`] to [`Stateful`](crate::stateful::Stateful).
     pub completion: oneshot::Sender<Artifact<E, A>>,
@@ -70,9 +70,9 @@ where
     /// Per-database resolvers used to fetch state from peers.
     resolvers: R,
     /// Requested state sync floor used to select the starting block.
-    finalization: Finalization<A::SigningScheme, V::Commitment>,
+    finalization: Finalization<A::Verifier, V::Commitment>,
     /// Marshal mailbox and the durable floor returned during initialization.
-    marshal: (MarshalMailbox<A::SigningScheme, V>, Floor),
+    marshal: (MarshalMailbox<A::Verifier, V>, Floor),
     completion: Option<oneshot::Sender<Artifact<E, A>>>,
 }
 
@@ -334,7 +334,7 @@ mod tests {
     struct WedgeApp;
 
     impl Application<deterministic::Context> for WedgeApp {
-        type SigningScheme = TestScheme;
+        type Verifier = TestScheme;
         type Context = SimplexContext<Sha256Digest, ed25519::PublicKey>;
         type Block = TestBlock;
         type Databases = WedgeSet;

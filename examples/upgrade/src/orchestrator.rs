@@ -24,7 +24,7 @@
 //!
 //! Acknowledging the boundary block on the standard marshal before naming `e + 1` in the coding
 //! marshal's schedule keeps delivery to the application in height order across the switch: the
-//! standard marshal has no scheme for `e + 1`, and the coding marshal cannot verify or deliver
+//! standard marshal has no verifier for `e + 1`, and the coding marshal cannot verify or deliver
 //! `e + 1` until `e` is durable on disk. Across a crash, each marshal delivers a block at least
 //! once, so a restart may deliver again a block whose acknowledgement was not yet durable.
 //!
@@ -50,7 +50,7 @@ use crate::{
     lift::{Certificates, Lift},
     types::{
         Block, Certificate, CodingBlock, CodingCommitment, CodingMarshal, CodingScheme, Committee,
-        Digest, Provider, PublicKey, Scheme, StandardMarshal,
+        Digest, Provider, PublicKey, StandardMarshal, Verifier,
     },
 };
 use commonware_actor::{
@@ -67,9 +67,7 @@ use commonware_consensus::{
     },
     types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
 };
-use commonware_cryptography::{
-    Committable as _, Digest as DigestTrait, Digestible as _, Sha256, certificate::Verifier,
-};
+use commonware_cryptography::{Committable as _, Digest as DigestTrait, Digestible as _, Sha256};
 use commonware_macros::select_loop;
 use commonware_p2p::{
     AddressableManager as _, Channel, Message, Receiver, Sender,
@@ -89,7 +87,7 @@ use std::{collections::VecDeque, time::Duration};
 use tracing::{debug, info, warn};
 
 /// Application wrapper for `marshal::standard` epochs.
-pub type StandardAutomaton<E> = Inline<E, Scheme, Application, Block, FixedEpocher>;
+pub type StandardAutomaton<E> = Inline<E, Verifier, Application, Block, FixedEpocher>;
 
 /// Application wrapper for `marshal::coding` epochs.
 pub type CodingAutomaton<E> = Marshaled<
@@ -104,13 +102,16 @@ pub type CodingAutomaton<E> = Marshaled<
 >;
 
 impl<E: Clock> Certificates<Digest> for StandardAutomaton<E> {
-    fn certificate(&mut self, activity: CertificateActivity<Scheme, Digest>) -> Feedback {
+    fn certificate(&mut self, activity: CertificateActivity<Verifier, Digest>) -> Feedback {
         self.report_certificate(activity)
     }
 }
 
 impl<E: Clock> Certificates<CodingCommitment> for CodingAutomaton<E> {
-    fn certificate(&mut self, activity: CertificateActivity<Scheme, CodingCommitment>) -> Feedback {
+    fn certificate(
+        &mut self,
+        activity: CertificateActivity<Verifier, CodingCommitment>,
+    ) -> Feedback {
         self.report_certificate(activity)
     }
 }
@@ -721,7 +722,7 @@ where
         epoch: Epoch,
         floor: D,
         scheme: C,
-        wrap: fn(<C as Verifier>::Certificate) -> Certificate,
+        wrap: fn(C::Certificate) -> Certificate,
         application: A,
         channels: &mut Channels<S>,
     ) -> Result<Handle<()>, mux::Error>

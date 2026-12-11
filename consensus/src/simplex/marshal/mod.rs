@@ -46,7 +46,7 @@
 //!
 //! Marshal sends requests, responses, and errors through its resolver on the backfill network, and
 //! its buffer ([`commonware_broadcast::buffered`] or [`coding::shards::Engine`]) disseminates
-//! blocks or their shards. `V` and `S` are the variant and certificate scheme given to
+//! blocks or their shards. `V` and `S` are the variant and certificate verifier given to
 //! [`max_payload_size`]:
 //!
 //! ```text
@@ -180,10 +180,12 @@
 //!
 //! ## Scheme Changes
 //!
-//! Marshal uses one certificate scheme type. With [`commonware_cryptography::impl_certificate_indexed!`], an application
-//! generates a flat, zero-`dyn` multi-era verifier scheme whose provider selects the active era by
+//! Marshal uses one certificate verifier type. With [`commonware_cryptography::impl_certificate_indexed!`], an application
+//! generates a flat, zero-`dyn` multi-era verifier whose provider selects the active era by
 //! epoch. The wrapper preserves each scheme's native certificate encoding with no tag byte, so
-//! marshal can read certificates stored or served by peers running the original schemes.
+//! marshal can read certificates stored or served by peers running the original schemes. It
+//! never signs, so each era's engine runs on its own scheme and marshal takes the engine's
+//! certificates through `report_certificate`.
 //!
 //! ```text
 //!   epochs         0..5                5..9                9..
@@ -192,7 +194,7 @@
 //!             Certificate::A      Certificate::B      Certificate::C
 //!                    +-------------------+-------------------+
 //!                                        v
-//!                         marshal on indexed Scheme
+//!                         marshal on indexed Verifier
 //! ```
 //!
 //! One provider configuration decodes stored certificates from every epoch. The application

@@ -192,13 +192,7 @@ impl<E, S, A, B, ES> Inline<E, S, A, B, ES>
 where
     E: Metrics + Clock,
     S: Verifier,
-    A: Application<
-            E,
-            Block = B,
-            SigningScheme = S,
-            Context = Context<B::Digest, S::Name>,
-            Input = (),
-        >,
+    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, S::Name>, Input = ()>,
     B: Block + Codec,
     ES: Epocher,
 {
@@ -304,13 +298,7 @@ impl<E, S, A, B, ES> Automaton for Inline<E, S, A, B, ES>
 where
     E: Spawner + Metrics + Clock,
     S: Verifier,
-    A: Application<
-            E,
-            Block = B,
-            SigningScheme = S,
-            Context = Context<B::Digest, S::Name>,
-            Input = (),
-        >,
+    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, S::Name>, Input = ()>,
     B: Block + Codec,
     ES: Epocher,
 {
@@ -534,13 +522,7 @@ impl<E, S, A, B, ES> CertifiableAutomaton for Inline<E, S, A, B, ES>
 where
     E: Spawner + Metrics + Clock,
     S: Verifier,
-    A: Application<
-            E,
-            Block = B,
-            SigningScheme = S,
-            Context = Context<B::Digest, S::Name>,
-            Input = (),
-        >,
+    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, S::Name>, Input = ()>,
     B: Block + Codec,
     ES: Epocher,
 {
@@ -765,7 +747,7 @@ mod tests {
         A: Application<
                 E,
                 Block = B,
-                SigningScheme = S,
+                Verifier = S,
                 Context = Context<B::Digest, S::Name>,
                 Input = (),
             >,

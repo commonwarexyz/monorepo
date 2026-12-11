@@ -54,7 +54,7 @@ pub struct Probe<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     S: CertificateVerifier<V::Commitment, Name = N> + Roster,
-    D: Provider<Scope = Epoch, Scheme = S>,
+    D: Provider<Scope = Epoch, Verifier = S>,
     V: Variant,
     T: Strategy,
     N: Array,
@@ -73,7 +73,7 @@ impl<E, S, D, V, T, N, B> Probe<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     S: CertificateVerifier<V::Commitment, Name = N> + Roster,
-    D: Provider<Scope = Epoch, Scheme = S>,
+    D: Provider<Scope = Epoch, Verifier = S>,
     V: Variant,
     T: Strategy,
     N: Array,

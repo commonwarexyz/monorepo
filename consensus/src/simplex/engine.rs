@@ -66,7 +66,7 @@ use tracing::debug;
 ///         Ed25519 => ed25519::Scheme,
 ///     );
 /// }
-/// type S = index::Scheme;
+/// type S = index::Verifier;
 ///
 /// fn engine<E, L, B, A, R, F, T>(_: Engine<E, S, L, B, Digest, A, R, F, T>)
 /// where

@@ -18,9 +18,9 @@
 //!    the leader, while non-participants reconstruct from shards gossiped
 //!    by participants. All participants gossip their validated shard to peers.
 //!
-//! The engine treats a node as a participant in an epoch when its scheme for
+//! The engine treats a node as a participant in an epoch when its roster for
 //! that epoch reports the node's membership through [`Roster::me`].
-//! Signer and member schemes report it, and verifier schemes do not. A
+//! Signer and member instances report it, and instances without an identity do not. A
 //! participant's assigned shard is the one at its index. A non-participant has
 //! no assigned shard.
 //!
@@ -371,13 +371,13 @@ where
     B: CertifiableBlock + Codec,
     T: Strategy,
 {
-    /// The scheme provider.
+    /// The provider of each epoch's roster.
     ///
-    /// A scheme registered for an epoch in which this node is a committee member must report
+    /// A value registered for an epoch in which this node is a committee member must report
     /// the node's membership ([`Roster::me`]) even when it cannot sign. The leader
     /// sends each committee member the shard at its index, and the engine needs that index to
     /// accept the shard, gossip it once verified, and disperse the node's own proposals.
-    pub scheme_provider: S,
+    pub verifier_provider: S,
 
     /// The peer blocker.
     pub blocker: X,
@@ -453,7 +453,7 @@ where
 /// The single lifecycle owner for a consensus commitment.
 ///
 /// The observation round determines both the eviction order and the epoch whose
-/// participant scheme classifies shards. Keeping it outside the phase prevents
+/// roster classifies shards. Keeping it outside the phase prevents
 /// cached and reconstructing views of the same commitment from diverging.
 struct CommitmentRecord<B, C, H, N>
 where
@@ -605,7 +605,7 @@ pub struct Engine<E, S, X, D, C, H, B, N, T>
 where
     E: Rng + Spawner + Metrics + Clock,
     S: Provider<Scope = Epoch>,
-    S::Scheme: Roster<Name = N>,
+    S::Verifier: Roster<Name = N>,
     X: Blocker,
     D: PeerProvider<Name = N>,
     C: CodingScheme,
@@ -620,8 +620,8 @@ where
     /// Receiver for incoming messages to the actor.
     mailbox: mailbox::Receiver<Message<B, C, H>>,
 
-    /// The scheme provider.
-    scheme_provider: S,
+    /// The provider of each epoch's roster.
+    verifier_provider: S,
 
     /// The peer blocker.
     blocker: X,
@@ -689,7 +689,7 @@ impl<E, S, X, D, C, H, B, N, T> Engine<E, S, X, D, C, H, B, N, T>
 where
     E: Rng + Spawner + Metrics + Clock,
     S: Provider<Scope = Epoch>,
-    S::Scheme: Roster<Name = N>,
+    S::Verifier: Roster<Name = N>,
     X: Blocker<Name = N>,
     D: PeerProvider<Name = N>,
     C: CodingScheme,
@@ -706,7 +706,7 @@ where
             Self {
                 context: ContextCell::new(context),
                 mailbox,
-                scheme_provider: config.scheme_provider,
+                verifier_provider: config.verifier_provider,
                 blocker: config.blocker,
                 block_codec_config: config.block_codec_config,
                 strategy: config.strategy,
@@ -866,8 +866,8 @@ where
             && record.reconstruction().is_some()
         {
             let round = record.round();
-            let Some(scheme) = self.scheme_provider.scheme(round.epoch()) else {
-                debug!(%commitment, "no scheme for epoch, ignoring shard");
+            let Some(verifier) = self.verifier_provider.verifier(round.epoch()) else {
+                debug!(%commitment, "no verifier for epoch, ignoring shard");
                 return;
             };
             let state = self
@@ -878,7 +878,7 @@ where
             let progressed = state.on_network_shard(
                 peer,
                 shard,
-                scheme.as_ref(),
+                verifier.as_ref(),
                 &mut self.blocker,
                 &self.strategy,
             );
@@ -903,8 +903,8 @@ where
                 .reconstruction()
                 .is_some_and(|s| !s.is_assigned_shard_verified())
                 && self
-                    .scheme_provider
-                    .scheme(record.round().epoch())
+                    .verifier_provider
+                    .verifier(record.round().epoch())
                     .is_some_and(|scheme| scheme.me().is_some());
         }
         true
@@ -1047,8 +1047,8 @@ where
             }
             return;
         }
-        let Some(scheme) = self.scheme_provider.scheme(round.epoch()) else {
-            warn!(%commitment, "no scheme for epoch, ignoring gather call");
+        let Some(verifier) = self.verifier_provider.verifier(round.epoch()) else {
+            warn!(%commitment, "no verifier for epoch, ignoring gather call");
             return;
         };
 
@@ -1062,7 +1062,7 @@ where
             return;
         }
         self.insert_reconstruction_record(commitment, round, ReconstructionState::new());
-        let buffered_progress = self.ingest_buffered_shards(commitment, scheme.as_ref());
+        let buffered_progress = self.ingest_buffered_shards(commitment, verifier.as_ref());
         if buffered_progress {
             self.try_advance(sender, commitment);
         }
@@ -1092,11 +1092,11 @@ where
 
     /// Ingest every shard buffered for a commitment into its new reconstruction state.
     ///
-    /// `scheme` belongs to the record's epoch and classifies the shards.
+    /// `roster` belongs to the record's epoch and classifies the shards.
     fn ingest_buffered_shards(
         &mut self,
         commitment: Commitment<B, C, H>,
-        scheme: &S::Scheme,
+        roster: &S::Verifier,
     ) -> bool {
         let mut buffered = Vec::new();
         for (peer, queue) in self.peer_buffers.iter_mut() {
@@ -1121,7 +1121,7 @@ where
         let mut progressed = false;
         for (peer, shard) in buffered {
             progressed |=
-                state.on_network_shard(peer, shard, scheme, &mut self.blocker, &self.strategy);
+                state.on_network_shard(peer, shard, roster, &mut self.blocker, &self.strategy);
         }
         progressed
     }
@@ -1230,12 +1230,12 @@ where
             return;
         }
 
-        let Some(scheme) = self.scheme_provider.scheme(round.epoch()) else {
-            warn!(%commitment, "no scheme available, cannot disperse shards");
+        let Some(verifier) = self.verifier_provider.verifier(round.epoch()) else {
+            warn!(%commitment, "no verifier available, cannot disperse shards");
             return;
         };
-        let participants = scheme.participants();
-        let Some(my_index) = scheme.me().map(|m| Widen::widen(m.index().get())) else {
+        let participants = verifier.participants();
+        let Some(my_index) = verifier.me().map(|m| Widen::widen(m.index().get())) else {
             warn!(
                 %commitment,
                 "cannot disperse shards: local proposer is not a participant"
@@ -1631,7 +1631,7 @@ where
     /// - MUST be sent by a participant in the current epoch. Non-participant
     ///   senders are blocked.
     /// - Any participant may deliver the shard at the local node's index when
-    ///   the local scheme reports its membership.
+    ///   the local roster reports its membership.
     /// - Other shards MUST match the sender's participant index. Any other
     ///   shard index results in blocking.
     /// - Each shard index may only contribute ONE shard per commitment.
@@ -1658,19 +1658,19 @@ where
     /// - Before a reconstruction state exists, shards are buffered at the
     ///   engine level in bounded per-peer queues until [`Mailbox::gather`]
     ///   creates state for this commitment.
-    fn on_network_shard<Sch, X>(
+    fn on_network_shard<R, X>(
         &mut self,
         sender: N,
         shard: Shard<B, C, H>,
-        scheme: &Sch,
+        roster: &R,
         blocker: &mut X,
         strategy: &impl Strategy,
     ) -> bool
     where
-        Sch: Roster<Name = N>,
+        R: Roster<Name = N>,
         X: Blocker<Name = N>,
     {
-        let Some(sender_index) = scheme.participants().index(&sender) else {
+        let Some(sender_index) = roster.participants().index(&sender) else {
             commonware_p2p::block!(blocker, sender, "shard sent by non-participant");
             return false;
         };
@@ -1687,7 +1687,7 @@ where
             .get()
             .try_into()
             .expect("participant index impossibly out of bounds");
-        let assigned_index: Option<u16> = scheme.me().map(|m| {
+        let assigned_index: Option<u16> = roster.me().map(|m| {
             m.index()
                 .get()
                 .try_into()
@@ -1863,15 +1863,15 @@ mod tests {
 
     impl Provider for MultiEpochProvider {
         type Scope = Epoch;
-        type Scheme = Scheme;
+        type Verifier = Scheme;
 
         fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme>> {
-            self.schemes.get(&scope).cloned().map(Scoped::scheme)
+            self.schemes.get(&scope).cloned().map(Scoped::full)
         }
 
         fn certificate_codec_config_unbounded(
             &self,
-        ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+        ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
             Scheme::certificate_codec_config_unbounded()
         }
     }
@@ -1895,7 +1895,7 @@ mod tests {
 
     impl Provider for ChurningProvider {
         type Scope = Epoch;
-        type Scheme = Scheme;
+        type Verifier = Scheme;
 
         fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme>> {
             if scope != Epoch::zero() {
@@ -1904,12 +1904,12 @@ mod tests {
             if self.remaining_successes.fetch_sub(1, Ordering::AcqRel) <= 0 {
                 return None;
             }
-            Some(Scoped::scheme(Arc::clone(&self.scheme)))
+            Some(Scoped::full(Arc::clone(&self.scheme)))
         }
 
         fn certificate_codec_config_unbounded(
             &self,
-        ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+        ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
             Scheme::certificate_codec_config_unbounded()
         }
     }
@@ -2316,7 +2316,7 @@ mod tests {
                         )
                         .expect("signer scheme must be created")
                     };
-                    let mut scheme_provider = MultiEpochProvider::single(scheme);
+                    let mut verifier_provider = MultiEpochProvider::single(scheme);
                     for epoch in self.additional_scheme_epochs.iter().copied() {
                         let scheme = Scheme::signer(
                             SCHEME_NAMESPACE,
@@ -2324,11 +2324,11 @@ mod tests {
                             private_keys[idx].clone(),
                         )
                         .expect("signer scheme must be created");
-                        scheme_provider = scheme_provider.with_epoch(epoch, scheme);
+                        verifier_provider = verifier_provider.with_epoch(epoch, scheme);
                     }
 
                     let config = Config {
-                        scheme_provider,
+                        verifier_provider,
                         blocker: control,
                         block_codec_config: (),
                         strategy: STRATEGY,
@@ -2361,16 +2361,16 @@ mod tests {
                         .with_attribute("index", idx);
 
                     let scheme = Scheme::verifier(SCHEME_NAMESPACE, participants.clone());
-                    let mut scheme_provider = MultiEpochProvider::single(scheme);
+                    let mut verifier_provider = MultiEpochProvider::single(scheme);
                     for epoch in self.additional_scheme_epochs.iter().copied() {
-                        scheme_provider = scheme_provider.with_epoch(
+                        verifier_provider = verifier_provider.with_epoch(
                             epoch,
                             Scheme::verifier(SCHEME_NAMESPACE, participants.clone()),
                         );
                     }
 
                     let config = Config {
-                        scheme_provider,
+                        verifier_provider,
                         blocker: control,
                         block_codec_config: (),
                         strategy: STRATEGY,
@@ -2452,7 +2452,7 @@ mod tests {
             .await
             .expect("registration should succeed");
         let config: Config<_, _, _, _, _, _> = Config {
-            scheme_provider: MultiEpochProvider::single(scheme),
+            verifier_provider: MultiEpochProvider::single(scheme),
             blocker: control,
             block_codec_config: (),
             strategy,
@@ -3372,7 +3372,7 @@ mod tests {
             // Install the member's scheme before the engine handles any message, so every
             // handler observes the same role.
             if member {
-                engine.scheme_provider = MultiEpochProvider::single(
+                engine.verifier_provider = MultiEpochProvider::single(
                     Scheme::member(SCHEME_NAMESPACE, participants.clone(), &peer_keys[0])
                         .expect("local key must be a participant"),
                 );
@@ -3386,8 +3386,8 @@ mod tests {
                 Membership::Signer(index)
             };
             let scheme = engine
-                .scheme_provider
-                .scheme(Epoch::zero())
+                .verifier_provider
+                .verifier(Epoch::zero())
                 .expect("epoch zero scheme must exist");
             assert_eq!(scheme.me(), Some(role));
 
@@ -5869,11 +5869,11 @@ mod tests {
             let scheme_epoch1 =
                 Scheme::signer(SCHEME_NAMESPACE, epoch1_set.clone(), receiver_key.clone())
                     .expect("signer scheme must be created");
-            let scheme_provider =
+            let verifier_provider =
                 MultiEpochProvider::single(scheme_epoch0).with_epoch(Epoch::new(1), scheme_epoch1);
 
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider,
+                verifier_provider,
                 blocker: receiver_control.clone(),
                 block_codec_config: (),
                 strategy: STRATEGY,
@@ -5997,7 +5997,7 @@ mod tests {
             // second. Any additional lookup for epoch 0 churns to `None`.
             let broadcaster_provider = ChurningProvider::new(broadcaster_scheme, 2);
             let broadcaster_config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: broadcaster_provider,
+                verifier_provider: broadcaster_provider,
                 blocker: broadcaster_control.clone(),
                 block_codec_config: (),
                 strategy: STRATEGY,
@@ -6017,7 +6017,7 @@ mod tests {
             )
             .expect("signer scheme must be created");
             let receiver_config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(receiver_scheme),
+                verifier_provider: MultiEpochProvider::single(receiver_scheme),
                 blocker: receiver_control.clone(),
                 block_codec_config: (),
                 strategy: STRATEGY,
@@ -6122,7 +6122,7 @@ mod tests {
             )
             .expect("signer scheme must be created");
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(scheme),
+                verifier_provider: MultiEpochProvider::single(scheme),
                 blocker: control,
                 block_codec_config: (),
                 strategy: Explorer::parallel(
@@ -6209,7 +6209,7 @@ mod tests {
             )
             .expect("signer scheme must be created");
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(scheme.clone()),
+                verifier_provider: MultiEpochProvider::single(scheme.clone()),
                 blocker: oracle.control(peer_keys[0].clone()),
                 block_codec_config: (),
                 strategy: STRATEGY,
@@ -7438,7 +7438,7 @@ mod tests {
             .expect("signer scheme must be created");
 
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(scheme),
+                verifier_provider: MultiEpochProvider::single(scheme),
                 blocker: receiver_control.clone(),
                 block_codec_config: (),
                 strategy: STRATEGY,
@@ -7594,7 +7594,7 @@ mod tests {
             .expect("signer scheme must be created");
 
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(scheme),
+                verifier_provider: MultiEpochProvider::single(scheme),
                 blocker: receiver_control,
                 block_codec_config: (),
                 strategy: STRATEGY,
@@ -7703,7 +7703,7 @@ mod tests {
                     .expect("epoch 1 signer scheme must be created");
 
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(scheme_epoch0)
+                verifier_provider: MultiEpochProvider::single(scheme_epoch0)
                     .with_epoch(Epoch::new(1), scheme_epoch1),
                 blocker: receiver_control.clone(),
                 block_codec_config: (),
@@ -7844,7 +7844,7 @@ mod tests {
             .expect("signer scheme must be created");
 
             let config: Config<_, _, _, _, _, _> = Config {
-                scheme_provider: MultiEpochProvider::single(scheme),
+                verifier_provider: MultiEpochProvider::single(scheme),
                 blocker: receiver_control.clone(),
                 block_codec_config: (),
                 strategy: STRATEGY,

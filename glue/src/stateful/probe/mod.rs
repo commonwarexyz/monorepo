@@ -40,7 +40,7 @@
 //!                    +-- Request --> peer 4
 //! ```
 //!
-//! If the minimum epoch has no known scheme, nothing is sent and no reply is recorded.
+//! If the minimum epoch has no known verifier, nothing is sent and no reply is recorded.
 //!
 //! ## Collect and select
 //!
@@ -48,12 +48,12 @@
 //! message from a peer that has not replied in the current round, while no floor is selected:
 //!
 //! * Ignore a `Request`. Ignore a finalization below the minimum epoch, or in an epoch with no
-//!   known scheme, without decoding its certificate.
+//!   known verifier, without decoding its certificate.
 //! * Block the peer if the message cannot be decoded, if the peer is not a participant of the
-//!   solicited committee, or if the finalization does not verify under its own epoch's scheme.
+//!   solicited committee, or if the finalization does not verify under its own epoch's verifier.
 //! * Otherwise, record the finalization as the peer's reply for the round.
 //!
-//! Once `f + 1` distinct peers have recorded replies whose epochs still have a known scheme, the
+//! Once `f + 1` distinct peers have recorded replies whose epochs still have a known verifier, the
 //! highest of those replies becomes the floor and is delivered to every waiting subscriber.
 //! With four peers (`f = 1`), two verified `(epoch, view)` replies suffice:
 //!
@@ -85,7 +85,7 @@
 //!
 //! A finalization is self-certifying: it carries a quorum certificate. Provided the committee of
 //! the finalization's epoch stays within its `3f + 1` fault budget, a finalization that verifies
-//! under that epoch's scheme names a block the network finalized. Under that assumption, accepting
+//! under that epoch's verifier names a block the network finalized. Under that assumption, accepting
 //! any single verified reply is _safe_, but the reply is not necessarily _recent_. A Byzantine peer
 //! can replay an old, still valid finalization to drag a joining node's floor far behind the tip,
 //! forcing it to sync from a stale point.
@@ -112,7 +112,7 @@
 //! transition is delivered within the network-delay bound (`delta`).
 //!
 //! The solicited committee is the minimum epoch's committee: it received the request, so it sets
-//! `f`. Replies are still verified under their own epoch's scheme, so a participant of an older
+//! `f`. Replies are still verified under their own epoch's verifier, so a participant of an older
 //! committee may report a finalization from a later epoch in which it no longer participates. If
 //! fewer than `f + 1` solicited participants can answer, the request round cannot complete and is
 //! retried. This costs liveness, not recency: every completed sample still includes an honest
@@ -130,7 +130,7 @@
 //! # Message Sizes
 //!
 //! The [`Probe`] sends every request and response below on the channel given to [`Probe::start`].
-//! `S` and `V` are the scheme and marshal variant given to [`max_payload_size`]:
+//! `S` and `V` are the verifier and marshal variant given to [`max_payload_size`]:
 //!
 //! ```text
 //! On a Muxer subchannel, every message is prefixed by:
@@ -351,15 +351,15 @@ mod test {
 
     impl Provider for EpochProvider {
         type Scope = Epoch;
-        type Scheme = Scheme;
+        type Verifier = Scheme;
 
         fn scoped(&self, scope: Epoch) -> Option<Scoped<Scheme>> {
-            self.0.lock().get(&scope).cloned().map(Scoped::scheme)
+            self.0.lock().get(&scope).cloned().map(Scoped::full)
         }
 
         fn certificate_codec_config_unbounded(
             &self,
-        ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+        ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
             Scheme::certificate_codec_config_unbounded()
         }
     }
@@ -576,19 +576,19 @@ mod test {
 
     impl Provider for ParticipantlessAllProvider {
         type Scope = Epoch;
-        type Scheme = MaybeEnumerableScheme;
+        type Verifier = MaybeEnumerableScheme;
 
         fn scoped(&self, _: Epoch) -> Option<Scoped<MaybeEnumerableScheme>> {
             Some(Scoped::verifier(self.verifier.clone()))
         }
 
-        fn scheme(&self, _: Epoch) -> Option<Arc<MaybeEnumerableScheme>> {
+        fn verifier(&self, _: Epoch) -> Option<Arc<MaybeEnumerableScheme>> {
             Some(self.scheme.clone())
         }
 
         fn certificate_codec_config_unbounded(
             &self,
-        ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+        ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
             MaybeEnumerableScheme::certificate_codec_config_unbounded()
         }
     }
@@ -644,7 +644,7 @@ mod test {
             make_provider: F,
         ) -> Self
         where
-            D: Provider<Scope = Epoch, Scheme = Scheme>,
+            D: Provider<Scope = Epoch, Verifier = Scheme>,
             F: Fn(&Scheme) -> D,
         {
             let mut rng = test_rng();

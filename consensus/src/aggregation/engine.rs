@@ -87,7 +87,7 @@ struct DigestRequest<D: Digest> {
 /// fn engine<E, P, A, Z, M, B, T>(_: Engine<E, P, Digest, A, Z, M, B, T>)
 /// where
 ///     E: Clock + Spawner + Storage + Metrics + CryptoRng,
-///     P: Provider<Scope = Epoch, Scheme = S>,
+///     P: Provider<Scope = Epoch, Verifier = S>,
 ///     A: Automaton<Context = Height, Digest = Digest>,
 ///     Z: Reporter<Activity = Activity<S, Digest>>,
 ///     M: Monitor<Index = Epoch>,
@@ -119,12 +119,12 @@ struct DigestRequest<D: Digest> {
 ///         Ed25519 => ed25519::Scheme,
 ///     );
 /// }
-/// type S = index::Scheme;
+/// type S = index::Verifier;
 ///
 /// fn engine<E, P, A, Z, M, B, T>(_: Engine<E, P, Digest, A, Z, M, B, T>)
 /// where
 ///     E: Clock + Spawner + Storage + Metrics + CryptoRng,
-///     P: Provider<Scope = Epoch, Scheme = S>,
+///     P: Provider<Scope = Epoch, Verifier = S>,
 ///     A: Automaton<Context = Height, Digest = Digest>,
 ///     Z: Reporter<Activity = Activity<S, Digest>>,
 ///     M: Monitor<Index = Epoch>,
@@ -135,12 +135,12 @@ struct DigestRequest<D: Digest> {
 /// ```
 pub struct Engine<
     E: Clock + Spawner + Storage + Metrics + CryptoRng,
-    P: Provider<Scope = Epoch, Scheme: Scheme>,
+    P: Provider<Scope = Epoch, Verifier: Scheme>,
     D: Digest,
     A: Automaton<Context = Height, Digest = D>,
-    Z: Reporter<Activity = Activity<P::Scheme, D>>,
+    Z: Reporter<Activity = Activity<P::Verifier, D>>,
     M: Monitor<Index = Epoch>,
-    B: Blocker<Name = <P::Scheme as Verifier>::Name>,
+    B: Blocker<Name = <P::Verifier as Verifier>::Name>,
     T: Strategy,
 > {
     context: ContextCell<E>,
@@ -179,15 +179,15 @@ pub struct Engine<
     tip: Height,
 
     /// Tracks the tips of all validators.
-    safe_tip: SafeTip<<P::Scheme as Verifier>::Name>,
+    safe_tip: SafeTip<<P::Verifier as Verifier>::Name>,
 
     /// The keys represent the set of all `Height` values for which we are attempting to form a
     /// certificate, but do not yet have one. Values may be [Pending::Unverified] or [Pending::Verified],
     /// depending on whether the automaton has verified the digest or not.
-    pending: BTreeMap<Height, Pending<P::Scheme, D>>,
+    pending: BTreeMap<Height, Pending<P::Verifier, D>>,
 
     /// A map of heights with a certificate. Cached in memory if needed to send to other peers.
-    confirmed: BTreeMap<Height, Certificate<P::Scheme, D>>,
+    confirmed: BTreeMap<Height, Certificate<P::Verifier, D>>,
 
     /// The frequency at which to rebroadcast pending heights.
     rebroadcast_timeout: Duration,
@@ -196,7 +196,7 @@ pub struct Engine<
     rebroadcast_deadlines: PrioritySet<Height, SystemTime>,
 
     /// Journal for storing acks signed by this node.
-    journal: Option<Journal<E, Activity<P::Scheme, D>>>,
+    journal: Option<Journal<E, Activity<P::Verifier, D>>>,
     journal_partition: String,
     journal_write_buffer: NonZeroUsize,
     journal_replay_buffer: NonZeroUsize,
@@ -213,12 +213,12 @@ pub struct Engine<
 
 impl<
     E: Clock + Spawner + Storage + Metrics + CryptoRng,
-    P: Provider<Scope = Epoch, Scheme: scheme::Scheme<D>>,
+    P: Provider<Scope = Epoch, Verifier: scheme::Scheme<D>>,
     D: Digest,
     A: Automaton<Context = Height, Digest = D>,
-    Z: Reporter<Activity = Activity<P::Scheme, D>>,
+    Z: Reporter<Activity = Activity<P::Verifier, D>>,
     M: Monitor<Index = Epoch>,
-    B: Blocker<Name = <P::Scheme as Verifier>::Name>,
+    B: Blocker<Name = <P::Verifier as Verifier>::Name>,
     T: Strategy,
 > Engine<E, P, D, A, Z, M, B, T>
 {
@@ -258,9 +258,9 @@ impl<
     }
 
     /// Gets the scheme for a given epoch, returning an error if unavailable.
-    fn scheme(&self, epoch: Epoch) -> Result<Arc<P::Scheme>, Error> {
+    fn scheme(&self, epoch: Epoch) -> Result<Arc<P::Verifier>, Error> {
         self.provider
-            .scheme(epoch)
+            .verifier(epoch)
             .ok_or(Error::UnknownEpoch(epoch))
     }
 
@@ -276,8 +276,8 @@ impl<
     pub fn start(
         mut self,
         network: (
-            impl Sender<Name = <P::Scheme as Verifier>::Name>,
-            impl Receiver<Name = <P::Scheme as Verifier>::Name>,
+            impl Sender<Name = <P::Verifier as Verifier>::Name>,
+            impl Receiver<Name = <P::Verifier as Verifier>::Name>,
         ),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(network))
@@ -287,8 +287,8 @@ impl<
     async fn run(
         mut self,
         network: (
-            impl Sender<Name = <P::Scheme as Verifier>::Name>,
-            impl Receiver<Name = <P::Scheme as Verifier>::Name>,
+            impl Sender<Name = <P::Verifier as Verifier>::Name>,
+            impl Receiver<Name = <P::Verifier as Verifier>::Name>,
         ),
     ) {
         let (mut sender, mut receiver) = wrap((), network.0, network.1);
@@ -487,8 +487,8 @@ impl<
         height: Height,
         digest: D,
         sender: &mut WrappedSender<
-            impl Sender<Name = <P::Scheme as Verifier>::Name>,
-            TipAck<P::Scheme, D>,
+            impl Sender<Name = <P::Verifier as Verifier>::Name>,
+            TipAck<P::Verifier, D>,
         >,
     ) -> Self {
         // Entry must be `Pending::Unverified`, or return early
@@ -550,7 +550,7 @@ impl<
     /// Returns whether the ack was accepted. An ack is rejected if it is invalid or
     /// inapplicable (e.g. unknown scheme, non-pending height, digest mismatch).
     /// Duplicate acks are accepted as no-ops.
-    async fn handle_ack(mut self, ack: &Ack<P::Scheme, D>) -> (Self, bool) {
+    async fn handle_ack(mut self, ack: &Ack<P::Verifier, D>) -> (Self, bool) {
         // Get the quorum (from scheme participants for the ack's epoch)
         let scheme = match self.scheme(ack.epoch) {
             Ok(scheme) => scheme,
@@ -606,7 +606,7 @@ impl<
     }
 
     /// Handles a certificate.
-    async fn handle_certificate(mut self, certificate: Certificate<P::Scheme, D>) -> Self {
+    async fn handle_certificate(mut self, certificate: Certificate<P::Verifier, D>) -> Self {
         // Check if we already have the certificate
         let height = certificate.item.height;
         let Entry::Vacant(slot) = self.confirmed.entry(height) else {
@@ -643,8 +643,8 @@ impl<
         mut self,
         height: Height,
         sender: &mut WrappedSender<
-            impl Sender<Name = <P::Scheme as Verifier>::Name>,
-            TipAck<P::Scheme, D>,
+            impl Sender<Name = <P::Verifier as Verifier>::Name>,
+            TipAck<P::Verifier, D>,
         >,
     ) -> Self {
         let Some(Pending::Verified(digest, acks)) = self.pending.get(&height) else {
@@ -697,8 +697,8 @@ impl<
     /// Returns an error if the ack is invalid.
     fn validate_ack(
         &mut self,
-        ack: &Ack<P::Scheme, D>,
-        sender: &<P::Scheme as Verifier>::Name,
+        ack: &Ack<P::Verifier, D>,
+        sender: &<P::Verifier as Verifier>::Name,
     ) -> Result<(), Error> {
         // Validate epoch
         {
@@ -788,7 +788,7 @@ impl<
 
     /// Signs an ack for the given height, and digest. Stores the ack in the journal and returns it.
     /// Returns `None` if this node cannot sign at the current epoch.
-    async fn sign_ack(mut self, height: Height, digest: D) -> (Self, Option<Ack<P::Scheme, D>>) {
+    async fn sign_ack(mut self, height: Height, digest: D) -> (Self, Option<Ack<P::Verifier, D>>) {
         let epoch = self.epoch;
         let scheme = match self.scheme(epoch) {
             Ok(scheme) => scheme,
@@ -818,10 +818,10 @@ impl<
     /// Broadcasts an ack to all peers with the appropriate priority.
     fn broadcast(
         &self,
-        ack: Ack<P::Scheme, D>,
+        ack: Ack<P::Verifier, D>,
         sender: &mut WrappedSender<
-            impl Sender<Name = <P::Scheme as Verifier>::Name>,
-            TipAck<P::Scheme, D>,
+            impl Sender<Name = <P::Verifier as Verifier>::Name>,
+            TipAck<P::Verifier, D>,
         >,
     ) {
         sender.send(
@@ -888,8 +888,8 @@ impl<
     /// Returns the journal and a list of unverified pending heights that need digest requests.
     async fn replay(
         &mut self,
-        mut replay: Recovery<E, Activity<P::Scheme, D>>,
-    ) -> (Journal<E, Activity<P::Scheme, D>>, Vec<Height>) {
+        mut replay: Recovery<E, Activity<P::Verifier, D>>,
+    ) -> (Journal<E, Activity<P::Verifier, D>>, Vec<Height>) {
         let mut tip = Height::default();
         let mut certified = Vec::new();
         let mut acks = Vec::new();
@@ -924,7 +924,7 @@ impl<
             });
 
         // Group acks by height
-        let mut acks_by_height: BTreeMap<Height, Vec<Ack<P::Scheme, D>>> = BTreeMap::new();
+        let mut acks_by_height: BTreeMap<Height, Vec<Ack<P::Verifier, D>>> = BTreeMap::new();
         for ack in acks {
             if ack.item.height >= activity_threshold
                 && !self.confirmed.contains_key(&ack.item.height)
@@ -1005,7 +1005,7 @@ impl<
     }
 
     /// Opens the engine's activity journal and returns the recovery that replays it.
-    async fn open_journal(&mut self) -> Recovery<E, Activity<P::Scheme, D>> {
+    async fn open_journal(&mut self) -> Recovery<E, Activity<P::Verifier, D>> {
         let cfg = JConfig {
             partition: self.journal_partition.clone(),
             compression: self.journal_compression,
@@ -1023,7 +1023,7 @@ impl<
     }
 
     /// Appends an activity to the journal.
-    async fn record(mut self, activity: &Activity<P::Scheme, D>) -> Self {
+    async fn record(mut self, activity: &Activity<P::Verifier, D>) -> Self {
         let height = match activity {
             Activity::Ack(ack) => ack.item.height,
             Activity::Certified(certificate) => certificate.item.height,

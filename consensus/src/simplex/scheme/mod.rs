@@ -351,7 +351,7 @@ mod indexed_tests {
         let mut rng = test_rng();
         for (epoch, raw) in bytes {
             let decoded =
-                Finalization::<three_era::Scheme, Sha256Digest>::decode_cfg(raw.clone(), &cfg)
+                Finalization::<three_era::Verifier, Sha256Digest>::decode_cfg(raw.clone(), &cfg)
                     .unwrap();
             assert_eq!(decoded.encode(), raw);
 
@@ -366,7 +366,7 @@ mod indexed_tests {
         // Notarization and nullification also decode by epoch.
         let n = notarization(&ms.schemes, 1, 4, b"n");
         let dn =
-            Notarization::<three_era::Scheme, Sha256Digest>::decode_cfg(n.clone(), &cfg).unwrap();
+            Notarization::<three_era::Verifier, Sha256Digest>::decode_cfg(n.clone(), &cfg).unwrap();
         assert_eq!(dn.encode(), n);
         assert!(dn.verify(
             &mut rng,
@@ -375,7 +375,7 @@ mod indexed_tests {
         ));
 
         let nu = nullification(&th.schemes, 2, 5);
-        let dnu = Nullification::<three_era::Scheme>::decode_cfg(nu.clone(), &cfg).unwrap();
+        let dnu = Nullification::<three_era::Verifier>::decode_cfg(nu.clone(), &cfg).unwrap();
         assert_eq!(dnu.encode(), nu);
         assert!(dnu.verify::<_, Sha256Digest>(
             &mut rng,
@@ -393,7 +393,8 @@ mod indexed_tests {
 
         let raw = finalization(&ed.schemes, 0, 1, b"unknown");
         assert!(
-            Finalization::<three_era::Scheme, Sha256Digest>::decode_cfg(raw.clone(), &cfg).is_err()
+            Finalization::<three_era::Verifier, Sha256Digest>::decode_cfg(raw.clone(), &cfg)
+                .is_err()
         );
 
         // Decoding a bare Certificate directly with Config::Select fails.
@@ -401,7 +402,7 @@ mod indexed_tests {
 
         // Once the epoch is recorded, decoding succeeds.
         schedule.set(Epoch::new(0), three_era::Kind::Ed25519);
-        assert!(Finalization::<three_era::Scheme, Sha256Digest>::decode_cfg(raw, &cfg).is_ok());
+        assert!(Finalization::<three_era::Verifier, Sha256Digest>::decode_cfg(raw, &cfg).is_ok());
     }
 
     #[test]
@@ -413,12 +414,12 @@ mod indexed_tests {
         let provider = make_provider(schedule, &ed, &ms, &th);
         let cfg = provider.certificate_codec_config_unbounded();
 
-        let f0 = Finalization::<three_era::Scheme, Sha256Digest>::decode_cfg(
+        let f0 = Finalization::<three_era::Verifier, Sha256Digest>::decode_cfg(
             finalization(&ed.schemes, 0, 1, b"0"),
             &cfg,
         )
         .unwrap();
-        let f1 = Finalization::<three_era::Scheme, Sha256Digest>::decode_cfg(
+        let f1 = Finalization::<three_era::Verifier, Sha256Digest>::decode_cfg(
             finalization(&ms.schemes, 1, 2, b"1"),
             &cfg,
         )
@@ -450,13 +451,13 @@ mod indexed_tests {
     #[test]
     fn static_properties_and_non_signing_contract() {
         assert_eq!(
-            three_era::Scheme::is_batchable(),
+            three_era::Verifier::is_batchable(),
             ed25519::Scheme::is_batchable()
                 && bls12381_multisig::Scheme::<PublicKey, MinPk>::is_batchable()
                 && bls12381_threshold_vrf::Scheme::<PublicKey, MinPk>::is_batchable()
         );
         assert_eq!(
-            three_era::Scheme::max_certificate_size(10),
+            three_era::Verifier::max_certificate_size(10),
             ed25519::Scheme::max_certificate_size(10)
                 .max(bls12381_multisig::Scheme::<PublicKey, MinPk>::max_certificate_size(10))
                 .max(bls12381_threshold_vrf::Scheme::<PublicKey, MinPk>::max_certificate_size(10))

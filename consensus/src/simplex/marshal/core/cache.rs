@@ -177,7 +177,7 @@ where
 
         // We don't eagerly initialize any epoch caches here, they will be
         // initialized on demand, otherwise there could be coordination issues
-        // around the scheme provider.
+        // around the verifier provider.
         Self {
             context,
             cfg,

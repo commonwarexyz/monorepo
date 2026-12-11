@@ -205,7 +205,7 @@ pub struct EmptyProvider;
 
 impl Provider for EmptyProvider {
     type Scope = Epoch;
-    type Scheme = S;
+    type Verifier = S;
 
     fn scoped(&self, _scope: Epoch) -> Option<Scoped<S>> {
         None
@@ -213,7 +213,7 @@ impl Provider for EmptyProvider {
 
     fn certificate_codec_config_unbounded(
         &self,
-    ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+    ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
         S::certificate_codec_config_unbounded()
     }
 }
@@ -307,25 +307,25 @@ pub async fn setup_network_links(
 
 /// A provider a harness can run marshal on.
 pub trait TestProvider<C: DigestTrait>:
-    Provider<Scope = Epoch, Scheme: CertificateVerifier<C> + Roster<Name = K>>
+    Provider<Scope = Epoch, Verifier: CertificateVerifier<C> + Roster<Name = K>>
 {
 }
 
 impl<C: DigestTrait, Pr> TestProvider<C> for Pr where
-    Pr: Provider<Scope = Epoch, Scheme: CertificateVerifier<C> + Roster<Name = K>>
+    Pr: Provider<Scope = Epoch, Verifier: CertificateVerifier<C> + Roster<Name = K>>
 {
 }
 
 /// Result of setting up a validator.
-pub struct ValidatorSetup<H: TestHarness, Sch: Verifier = S> {
+pub struct ValidatorSetup<H: TestHarness, Ver: Verifier = S> {
     pub application: Application<H::ApplicationBlock>,
-    pub mailbox: Mailbox<Sch, H::Variant>,
+    pub mailbox: Mailbox<Ver, H::Variant>,
     pub extra: H::ValidatorExtra,
     pub height: Option<Height>,
     pub actor_handle: commonware_runtime::Handle<()>,
 }
 
-impl<H: TestHarness, Sch: Verifier> ValidatorSetup<H, Sch> {
+impl<H: TestHarness, Ver: Verifier> ValidatorSetup<H, Ver> {
     /// Aborts the marshal actor and releases the validator's storage, as a crash would, so a
     /// later setup can reopen the same partition.
     pub async fn crash(self) {
@@ -335,12 +335,12 @@ impl<H: TestHarness, Sch: Verifier> ValidatorSetup<H, Sch> {
 }
 
 /// Per-validator handle for test operations.
-pub struct ValidatorHandle<H: TestHarness, Sch: Verifier = S> {
-    pub mailbox: Mailbox<Sch, H::Variant>,
+pub struct ValidatorHandle<H: TestHarness, Ver: Verifier = S> {
+    pub mailbox: Mailbox<Ver, H::Variant>,
     pub extra: H::ValidatorExtra,
 }
 
-impl<H: TestHarness, Sch: Verifier> Clone for ValidatorHandle<H, Sch> {
+impl<H: TestHarness, Ver: Verifier> Clone for ValidatorHandle<H, Ver> {
     fn clone(&self) -> Self {
         Self {
             mailbox: self.mailbox.clone(),
@@ -379,7 +379,7 @@ pub trait TestHarness: 'static + Sized {
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
         provider: Pr,
-    ) -> impl Future<Output = ValidatorSetup<Self, Pr::Scheme>> + Send;
+    ) -> impl Future<Output = ValidatorSetup<Self, Pr::Verifier>> + Send;
 
     /// Setup a single validator with custom acknowledgement pipeline settings.
     fn setup_validator_with<Pr: TestProvider<Self::Commitment>>(
@@ -389,7 +389,7 @@ pub trait TestHarness: 'static + Sized {
         provider: Pr,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> impl Future<Output = ValidatorSetup<Self, Pr::Scheme>> + Send;
+    ) -> impl Future<Output = ValidatorSetup<Self, Pr::Verifier>> + Send;
 
     /// Create a test block from parent and height.
     fn genesis_parent_commitment(num_participants: u16) -> Self::Commitment;
@@ -428,8 +428,8 @@ pub trait TestHarness: 'static + Sized {
     /// certify-time flush of a staged proposal whose broadcast was never
     /// requested). Scenarios drive dissemination explicitly, so a proposal
     /// must not pre-seed peer buffers and mask delivery and backfill paths.
-    fn propose<Sch: Verifier>(
-        handle: &mut ValidatorHandle<Self, Sch>,
+    fn propose<Ver: Verifier>(
+        handle: &mut ValidatorHandle<Self, Ver>,
         round: Round,
         block: &Self::TestBlock,
     ) -> impl Future<Output = ()> + Send {
@@ -1964,7 +1964,7 @@ impl TestHarness for StandardHarness {
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
         provider: Pr,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+    ) -> ValidatorSetup<Self, Pr::Verifier> {
         Self::setup_validator_with(
             context,
             oracle,
@@ -1983,7 +1983,7 @@ impl TestHarness for StandardHarness {
         provider: Pr,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+    ) -> ValidatorSetup<Self, Pr::Verifier> {
         let config = Config {
             provider,
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
@@ -2328,7 +2328,7 @@ impl TestHarness for InlineHarness {
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
         provider: Pr,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+    ) -> ValidatorSetup<Self, Pr::Verifier> {
         let setup = StandardHarness::setup_validator(context, oracle, validator, provider).await;
         ValidatorSetup {
             application: setup.application,
@@ -2346,7 +2346,7 @@ impl TestHarness for InlineHarness {
         provider: Pr,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+    ) -> ValidatorSetup<Self, Pr::Verifier> {
         let setup = StandardHarness::setup_validator_with(
             context,
             oracle,
@@ -2504,7 +2504,7 @@ impl TestHarness for DeferredHarness {
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
         provider: Pr,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+    ) -> ValidatorSetup<Self, Pr::Verifier> {
         let setup = InlineHarness::setup_validator(context, oracle, validator, provider).await;
         ValidatorSetup {
             application: setup.application,
@@ -2522,7 +2522,7 @@ impl TestHarness for DeferredHarness {
         provider: Pr,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+    ) -> ValidatorSetup<Self, Pr::Verifier> {
         let setup = InlineHarness::setup_validator_with(
             context,
             oracle,
@@ -2714,7 +2714,7 @@ impl TestHarness for CodingHarness {
         oracle: &mut Oracle<K, deterministic::Context>,
         validator: K,
         provider: Pr,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+    ) -> ValidatorSetup<Self, Pr::Verifier> {
         Self::setup_validator_with(
             context,
             oracle,
@@ -2733,7 +2733,7 @@ impl TestHarness for CodingHarness {
         provider: Pr,
         max_pending_acks: NonZeroUsize,
         application: Application<Self::ApplicationBlock>,
-    ) -> ValidatorSetup<Self, Pr::Scheme> {
+    ) -> ValidatorSetup<Self, Pr::Verifier> {
         let config = Config {
             provider: provider.clone(),
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
@@ -2848,7 +2848,7 @@ impl TestHarness for CodingHarness {
         info!(elapsed = ?start.elapsed(), "restored finalized blocks archive");
 
         let shard_config: shards::Config<_, _, _, _, _, _> = shards::Config {
-            scheme_provider: provider.clone(),
+            verifier_provider: provider.clone(),
             blocker: oracle.control(validator.clone()),
             block_codec_config: (),
             strategy: Sequential,
@@ -3010,7 +3010,7 @@ impl TestHarness for CodingHarness {
         let resolver = resolver::init(context.child("resolver"), resolver_cfg, backfill);
 
         let shard_config: shards::Config<_, _, _, _, _, _> = shards::Config {
-            scheme_provider: provider.clone(),
+            verifier_provider: provider.clone(),
             blocker: oracle.control(validator.clone()),
             block_codec_config: (),
             strategy: Sequential,
@@ -5737,7 +5737,7 @@ pub type ActorConfig<H> = Config<
 /// it needs to hold or observe their calls, and passes them to [`start_actor`].
 pub trait Stores<H: TestHarness> {
     /// The store of finalizations by height.
-    type Certificates: Certificates<BlockDigest = D, Commitment = H::Commitment, Scheme = S>;
+    type Certificates: Certificates<BlockDigest = D, Commitment = H::Commitment, Verifier = S>;
 
     /// The store of finalized blocks.
     type Blocks: Blocks<Block = StoredBlock<H>>;
@@ -5937,7 +5937,7 @@ pub async fn start_actor<H, E, FC, FB>(
 where
     H: TestHarness,
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
-    FC: Certificates<BlockDigest = D, Commitment = H::Commitment, Scheme = S>,
+    FC: Certificates<BlockDigest = D, Commitment = H::Commitment, Verifier = S>,
     FB: Blocks<Block = StoredBlock<H>>,
 {
     let (actor, mailbox, floor) = Actor::<_, H::Variant, _, _, _, _, _>::init(
@@ -7950,7 +7950,7 @@ pub mod both {
 }
 
 /// Holds the certificates of [S] and [S2].
-pub type Both = both::Scheme;
+pub type Both = both::Verifier;
 
 /// Longest a scheme change case waits for marshal to deliver the blocks below an announced tip.
 ///
@@ -7998,13 +7998,13 @@ impl<H: TestHarness> Chain<H> {
     /// Proposes the next block to `handle`, then reports its notarization and its finalization
     /// as `signers` certify them. `wrap` turns a certificate of the signers into one of the
     /// scheme `handle` runs on.
-    async fn extend<Sch, N>(
+    async fn extend<Ver, N>(
         &mut self,
-        handle: &mut ValidatorHandle<H, Sch>,
+        handle: &mut ValidatorHandle<H, Ver>,
         signers: &[N],
-        wrap: impl Fn(N::Certificate) -> Sch::Certificate,
+        wrap: impl Fn(N::Certificate) -> Ver::Certificate,
     ) where
-        Sch: Verifier,
+        Ver: Verifier,
         N: Scheme<H::Commitment>,
     {
         // Propose the next block.

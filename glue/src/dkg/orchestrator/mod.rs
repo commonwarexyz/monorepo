@@ -37,7 +37,7 @@
 //!              Gate(N) -> activate peers
 //!                         |
 //!                         v
-//!              Provider::scheme(N)
+//!              Provider::verifier(N)
 //!                         |
 //!                         v
 //!              Simplex engine for epoch N

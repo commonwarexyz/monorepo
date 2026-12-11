@@ -486,7 +486,7 @@ where
     FC: marshal::store::Certificates<
             BlockDigest = Sha256Digest,
             Commitment = Sha256Digest,
-            Scheme = TestScheme,
+            Verifier = TestScheme,
         >,
     FB: marshal::store::Blocks<Block = Arc<TestBlock>>,
     R: Reporter<Activity = Update<TestBlock>>,

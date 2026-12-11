@@ -43,7 +43,7 @@ where
     /// Loads the state sync metadata stored under `partition_prefix`, creating it if needed.
     ///
     /// `certificate_codec_config` must decode any persisted floor in local storage (for example
-    /// `provider.certificate_codec_config_unbounded()`). For multi-era schemes, the schedule must
+    /// `provider.certificate_codec_config_unbounded()`). For multi-era verifiers, the schedule must
     /// already cover the persisted floor's epoch before calling `init`.
     ///
     /// # Panics

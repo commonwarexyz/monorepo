@@ -1514,7 +1514,7 @@ mod tests {
     }
 
     impl Application<deterministic::Context> for ExecutionApp {
-        type SigningScheme = MockScheme<ed25519::PublicKey>;
+        type Verifier = MockScheme<ed25519::PublicKey>;
         type Context = TestContext;
         type Block = Block;
         type Databases = DbSet<deterministic::Context>;

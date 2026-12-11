@@ -1,7 +1,7 @@
-//! Report the certificates of one epoch's engine to a reporter that holds every committee's
-//! scheme.
+//! Report the certificates of one epoch's engine to a reporter on the verifier of every
+//! committee.
 
-use crate::types::{Certificate, Scheme};
+use crate::types::{Certificate, Verifier};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Reporter,
@@ -12,18 +12,18 @@ use std::marker::PhantomData;
 
 /// A reporter of the certificates of every committee, such as a marshal application wrapper.
 ///
-/// [Scheme] only verifies, so it has no vote and cannot name the activity of an engine. Its
+/// [Verifier] only verifies, so it has no vote and cannot name the activity of an engine. Its
 /// reporters take certificates alone.
 pub trait Certificates<D: Digest>: Clone + Send + 'static {
-    /// Reports a certificate on [Scheme].
-    fn certificate(&mut self, activity: CertificateActivity<Scheme, D>) -> Feedback;
+    /// Reports a certificate on [Verifier].
+    fn certificate(&mut self, activity: CertificateActivity<Verifier, D>) -> Feedback;
 }
 
 /// Reporter of an engine on scheme `S` and payload `D`. It forwards the certificates marshal needs
-/// to a reporter on [Scheme], each wrapped as the variant of the committee its epoch uses.
+/// to a reporter on [Verifier], each wrapped as the variant of the committee its epoch uses.
 ///
 /// ```text
-///   engine on S                                        reporter on Scheme
+///   engine on S                                        reporter on Verifier
 ///   Notarization  { proposal, certificate }  --wrap-->  Notarization  { proposal, variant }
 ///   Certification { proposal, certificate }  --wrap-->  Certification { proposal, variant }
 ///   Nullification { round, certificate }     --wrap-->  Nullification { round, variant }
@@ -35,7 +35,7 @@ pub trait Certificates<D: Digest>: Clone + Send + 'static {
 /// [Committee::Rekeyed](crate::types::Committee::Rekeyed) run one scheme type, so only `wrap`
 /// tells their certificates apart.
 ///
-/// Votes are dropped because [Scheme] only verifies and has no vote type. Marshal reads none.
+/// Votes are dropped because [Verifier] only verifies and has no vote type. Marshal reads none.
 /// Nullifications are forwarded because marshal's application wrapper releases the state of
 /// earlier epochs on any activity of a later one.
 pub struct Lift<S: certificate::Scheme, D, R> {
@@ -66,7 +66,7 @@ impl<S: certificate::Scheme, D, R> Lift<S, D, R> {
     }
 
     /// Returns `notarization` with its certificate wrapped.
-    fn notarization(&self, notarization: Notarization<S, D>) -> Notarization<Scheme, D>
+    fn notarization(&self, notarization: Notarization<S, D>) -> Notarization<Verifier, D>
     where
         D: Digest,
     {
@@ -152,10 +152,10 @@ mod tests {
 
     /// Reporter that keeps what it receives.
     #[derive(Clone, Default)]
-    struct Recorder(Arc<Mutex<Vec<CertificateActivity<Scheme, Digest>>>>);
+    struct Recorder(Arc<Mutex<Vec<CertificateActivity<Verifier, Digest>>>>);
 
     impl Certificates<Digest> for Recorder {
-        fn certificate(&mut self, activity: CertificateActivity<Scheme, Digest>) -> Feedback {
+        fn certificate(&mut self, activity: CertificateActivity<Verifier, Digest>) -> Feedback {
             self.0.lock().push(activity);
             Feedback::Ok
         }
@@ -276,7 +276,7 @@ mod tests {
         let finalizations = [bls_fin, mldsa_fin, fn_dsa_fin, rekeyed_fin, ml_kem_1024_fin];
         for finalization in finalizations {
             let scheme = provider
-                .scheme(finalization.epoch())
+                .verifier(finalization.epoch())
                 .expect("schedule must name the epoch");
             assert!(finalization.verify(&mut rng, scheme.as_ref(), &Sequential));
         }
@@ -287,7 +287,7 @@ mod tests {
             (4, [mldsa_fin, fn_dsa_fin]),
         ] {
             let scheme = provider
-                .scheme(Epoch::new(epoch))
+                .verifier(Epoch::new(epoch))
                 .expect("schedule must name the epoch");
             for finalization in foreign {
                 assert!(!finalization.verify(&mut rng, scheme.as_ref(), &Sequential));
@@ -331,7 +331,7 @@ mod tests {
             // Decode with the storage configuration of marshal, which knows only the schedule.
             let provider = network.provider(&Keys::from_seed(0), schedule());
             let cfg = provider.certificate_codec_config_unbounded();
-            let decoded = Finalization::<Scheme, Digest>::decode_cfg(bytes, &cfg)
+            let decoded = Finalization::<Verifier, Digest>::decode_cfg(bytes, &cfg)
                 .expect("an FN-DSA certificate must decode in an FN-DSA epoch");
             match epoch {
                 3 => assert!(matches!(decoded.certificate, Certificate::FnDsa(_))),
@@ -340,7 +340,7 @@ mod tests {
 
             // Verify under the scheme of the epoch.
             let scheme = provider
-                .scheme(Epoch::new(epoch))
+                .verifier(Epoch::new(epoch))
                 .expect("schedule must name the epoch");
             assert_eq!(
                 decoded.verify(&mut rng, scheme.as_ref(), &Sequential),

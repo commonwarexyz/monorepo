@@ -1085,7 +1085,7 @@ struct GatedMultiApp {
 }
 
 impl Application<deterministic::Context> for GatedMultiApp {
-    type SigningScheme = <MultiApp as Application<deterministic::Context>>::SigningScheme;
+    type Verifier = <MultiApp as Application<deterministic::Context>>::Verifier;
     type Context = <MultiApp as Application<deterministic::Context>>::Context;
     type Block = MultiBlock;
     type Databases = MultiDatabaseSet<deterministic::Context>;

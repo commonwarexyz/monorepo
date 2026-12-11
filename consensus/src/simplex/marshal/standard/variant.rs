@@ -56,7 +56,7 @@ where
         block.parent()
     }
 
-    fn check_payload<S>(_scheme: &S, _payload: Self::Commitment) -> bool
+    fn check_payload<S>(_roster: &S, _payload: Self::Commitment) -> bool
     where
         S: Roster,
     {

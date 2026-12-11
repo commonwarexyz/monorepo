@@ -434,7 +434,7 @@ impl App {
 }
 
 impl<E: Spawner + Metrics + Clock + Storage> Application<E> for App {
-    type SigningScheme = Scheme;
+    type Verifier = Scheme;
     type Context = Context<sha256::Digest, ed25519::PublicKey>;
     type Block = Block;
     type Databases = Database<E>;
@@ -537,19 +537,19 @@ impl DynamicProvider {
 
 impl CertificateProvider for DynamicProvider {
     type Scope = Epoch;
-    type Scheme = Scheme;
+    type Verifier = Scheme;
 
-    fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Scheme>> {
-        self.schemes.lock().get(&scope).cloned().map(Scoped::scheme)
+    fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Verifier>> {
+        self.schemes.lock().get(&scope).cloned().map(Scoped::full)
     }
 
-    fn scheme(&self, scope: Self::Scope) -> Option<Arc<Self::Scheme>> {
+    fn verifier(&self, scope: Self::Scope) -> Option<Arc<Self::Verifier>> {
         self.schemes.lock().get(&scope).cloned()
     }
 
     fn certificate_codec_config_unbounded(
         &self,
-    ) -> <<Self::Scheme as commonware_cryptography::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
+    ) -> <<Self::Verifier as commonware_cryptography::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
 {
         Scheme::certificate_codec_config_unbounded()
     }
@@ -594,7 +594,7 @@ impl Registrar for TestRegistrar {
 /// Returns the membership reported by the scheme `provider` serves for `epoch`.
 fn installed_membership(provider: &DynamicProvider, epoch: Epoch) -> Option<Membership> {
     provider
-        .scheme(epoch)
+        .verifier(epoch)
         .expect("registered epoch must have a scheme")
         .me()
 }

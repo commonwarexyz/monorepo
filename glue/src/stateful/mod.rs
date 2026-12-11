@@ -181,7 +181,7 @@ pub struct Input<Upstream, Provider> {
 pub trait Application<E>: Clone + Send + 'static {
     /// The verifier of consensus certificates, shared with the marshal supplied through
     /// [`Config::marshal`](crate::stateful::Config::marshal).
-    type SigningScheme: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>;
+    type Verifier: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>;
 
     /// Consensus metadata for a block (for example its proposer, epoch, and view).
     type Context: Clone + Epochable + Viewable + Send;

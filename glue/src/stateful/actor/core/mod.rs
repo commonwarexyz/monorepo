@@ -96,7 +96,7 @@ where
     pub provider: A::Provider,
 
     /// Marshal mailbox and the durable floor returned with it during initialization.
-    pub marshal: (MarshalMailbox<A::SigningScheme, V>, Floor),
+    pub marshal: (MarshalMailbox<A::Verifier, V>, Floor),
 
     /// Capacity of the actor's mailbox.
     pub mailbox_size: NonZeroUsize,
@@ -105,7 +105,7 @@ where
     /// selected).
     ///
     /// Marshal must start from [`SyncPlan::marshal_start`] of the same plan.
-    pub plan: SyncPlan<E, A::SigningScheme, V>,
+    pub plan: SyncPlan<E, A::Verifier, V>,
 
     /// Resolvers that fetch state sync data from peers and serve the local databases to them.
     pub resolvers: R,
@@ -144,11 +144,11 @@ where
     /// Provider cloned into each proposal.
     provider: A::Provider,
     /// Marshal mailbox and the durable floor returned during initialization.
-    marshal: (MarshalMailbox<A::SigningScheme, V>, Floor),
+    marshal: (MarshalMailbox<A::Verifier, V>, Floor),
     /// Configuration used to initialize the database set at startup.
     db_config: <A::Databases as DatabaseSet<E>>::Config,
     /// Startup plan carrying the metadata handle and floor decision.
-    plan: SyncPlan<E, A::SigningScheme, V>,
+    plan: SyncPlan<E, A::Verifier, V>,
     /// Resolvers for state sync fetches and post-bootstrap serving.
     resolvers: R,
     /// Sync engine settings.
@@ -166,7 +166,7 @@ where
     A::Databases: StateSyncSet<E, R>,
     V: Variant<ApplicationBlock = A::Block>,
     R: AttachableResolverSet<A::Databases>,
-    MarshalMailbox<A::SigningScheme, V>: BlockProvider<Block = A::Block>,
+    MarshalMailbox<A::Verifier, V>: BlockProvider<Block = A::Block>,
     T: Strategy,
 {
     /// Creates a [`Stateful`] actor and its [`Mailbox`].
@@ -222,7 +222,7 @@ where
     }
 
     /// Runs state sync toward `finalization`, then processing.
-    async fn sync(self, finalization: Finalization<A::SigningScheme, V::Commitment>) {
+    async fn sync(self, finalization: Finalization<A::Verifier, V::Commitment>) {
         let (marshal, floor) = self.marshal;
         let metrics = StatefulMetrics::new(self.context.as_present());
         let (sender, receiver) = oneshot::channel();

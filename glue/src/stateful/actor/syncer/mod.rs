@@ -196,7 +196,7 @@ where
 /// be opened at its target (for example, because corruption or excessive pruning lost it).
 pub(crate) async fn open<E, A, V>(
     context: E,
-    marshal: &MarshalMailbox<A::SigningScheme, V>,
+    marshal: &MarshalMailbox<A::Verifier, V>,
     db_config: <A::Databases as DatabaseSet<E>>::Config,
     completed: Option<Height>,
 ) -> Artifact<E, A>

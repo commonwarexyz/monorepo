@@ -382,7 +382,7 @@ mod tests {
                 .unwrap();
         let encoded = finalization.encode();
         let decoded =
-            Finalization::<Scheme<both::Scheme>, Sha256Digest>::decode_cfg(encoded.clone(), &cfg)
+            Finalization::<Scheme<both::Verifier>, Sha256Digest>::decode_cfg(encoded.clone(), &cfg)
                 .unwrap();
         assert_eq!(decoded.encode(), encoded);
     }

@@ -20,7 +20,7 @@ use crate::{
     config::{Dissemination, Era, Plan},
     handshake::{Completed, Connections, Role},
     keys::{Identity, Keys, Network, Suite},
-    types::{Certificate, Committee, Digest, Provider, PublicKey, Scheme},
+    types::{Certificate, Committee, Digest, Provider, PublicKey, Verifier},
     validator::{self, Started},
 };
 use commonware_consensus::{
@@ -360,7 +360,7 @@ impl World {
     fn check_certificate<D: DigestTrait>(
         &self,
         index: u64,
-        finalization: &Finalization<Scheme, D>,
+        finalization: &Finalization<Verifier, D>,
     ) -> Committee {
         let epoch = finalization.epoch();
         let committee = self.plan.era(epoch).committee();
@@ -368,7 +368,7 @@ impl World {
         self.schedule.set(epoch, committee);
         let scheme = self
             .provider
-            .scheme(epoch)
+            .verifier(epoch)
             .expect("schedule must name the epoch");
         assert!(
             matches!(

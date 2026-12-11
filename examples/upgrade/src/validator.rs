@@ -13,8 +13,8 @@ use crate::{
     keys::{Entries, Keys, Network},
     orchestrator,
     types::{
-        Block, Bls, CodingCommitment, CodingMarshal, CodingVariant, Digest, FnDsa, MlDsa, Scheme,
-        StandardMarshal,
+        Block, Bls, CodingCommitment, CodingMarshal, CodingVariant, Digest, FnDsa, MlDsa,
+        StandardMarshal, Verifier,
     },
 };
 use commonware_broadcast::buffered;
@@ -103,8 +103,8 @@ fn max_message_size(participants: u32) -> u32 {
         prefixed(simplex::max_payload_size::<FnDsa, CodingCommitment>(
             participants,
         )),
-        marshal::max_payload_size::<Standard<Block>, Scheme>(participants, &()),
-        marshal::max_payload_size::<CodingVariant, Scheme>(participants, &()),
+        marshal::max_payload_size::<Standard<Block>, Verifier>(participants, &()),
+        marshal::max_payload_size::<CodingVariant, Verifier>(participants, &()),
     ])
 }
 
@@ -241,7 +241,7 @@ where
     let (shards_engine, shards_mailbox) = shards::Engine::new(
         context.child("shards"),
         shards::Config {
-            scheme_provider: coding_provider.clone(),
+            verifier_provider: coding_provider.clone(),
             blocker: oracle.clone(),
             block_codec_config: (),
             strategy: Sequential,
@@ -357,7 +357,7 @@ where
             application: application.coding(),
             marshal: coding_marshal.clone(),
             shards: shards_mailbox.clone(),
-            scheme_provider: coding_provider,
+            verifier_provider: coding_provider,
             strategy: Sequential,
             epocher,
         },

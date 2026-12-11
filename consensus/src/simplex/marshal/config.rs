@@ -72,7 +72,7 @@ where
     pub epocher: ES,
 
     /// Startup anchor for marshal's processed floor.
-    pub start: Start<P::Scheme, C, B>,
+    pub start: Start<P::Verifier, C, B>,
 
     /// The prefix to use for all partitions.
     ///

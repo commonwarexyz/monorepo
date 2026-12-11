@@ -7,7 +7,7 @@ use crate::{
     },
     types::{
         Bls, CodingBlock, Committee, Digest, EncodedCodingBlock, FnDsa, MlDsa, Provider, PublicKey,
-        indexed_scheme,
+        committees,
     },
 };
 use commonware_consensus::types::{Epoch, Height};
@@ -337,7 +337,7 @@ impl Network {
 
     /// Returns the provider marshal and the shard engine verify certificates and resolve local
     /// committee membership with. `schedule` names the committee of each epoch the node has
-    /// entered, and the provider serves the scheme of that committee:
+    /// entered, and the provider serves the verifier of that committee:
     ///
     /// ```text
     ///   certificate of epoch e --> schedule[e] --> Committee --> scheme and keys
@@ -352,7 +352,7 @@ impl Network {
     /// nothing in a later epoch.
     pub fn provider(&self, keys: &Keys, schedule: indexed::Index<Epoch, Committee>) -> Provider {
         let schemes = self.schemes(keys);
-        indexed_scheme::Provider::new(
+        committees::Provider::new(
             schedule,
             ConstantProvider::new(schemes.classical),
             ConstantProvider::new(schemes.ml_dsa),

@@ -96,11 +96,11 @@ pub struct Actor<E, V, P, FC, FB, ES, T, A = Exact>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    P: Provider<Scope = Epoch, Scheme: CertificateVerifier<V::Commitment> + Roster>,
+    P: Provider<Scope = Epoch, Verifier: CertificateVerifier<V::Commitment> + Roster>,
     FC: Certificates<
             BlockDigest = <V::Block as Digestible>::Digest,
             Commitment = V::Commitment,
-            Scheme = P::Scheme,
+            Verifier = P::Verifier,
         >,
     FB: Blocks<Block = V::StoredBlock>,
     ES: Epocher,
@@ -110,7 +110,7 @@ where
     context: ContextCell<E>,
 
     // Mailbox
-    mailbox: mailbox::Receiver<Message<P::Scheme, V>>,
+    mailbox: mailbox::Receiver<Message<P::Verifier, V>>,
 
     // Provider of the verifier and roster of each epoch
     provider: P,
@@ -126,7 +126,7 @@ where
     strategy: T,
 
     // Durable floor and floor updates not yet applied
-    floor: FloorState<P::Scheme, V::Commitment>,
+    floor: FloorState<P::Verifier, V::Commitment>,
     // Application delivery cursor
     stream: Stream<E>,
     // Pending application acknowledgements
@@ -145,7 +145,7 @@ where
     staged: Staged<V::Block>,
 
     // Prunable cache
-    cache: cache::Manager<E, V, P::Scheme>,
+    cache: cache::Manager<E, V, P::Verifier>,
     // Finalizations stored by height
     finalizations_by_height: FC,
     // Finalized blocks stored by height
@@ -161,11 +161,11 @@ impl<E, V, P, FC, FB, ES, T, A> Actor<E, V, P, FC, FB, ES, T, A>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    P: Provider<Scope = Epoch, Scheme: CertificateVerifier<V::Commitment> + Roster>,
+    P: Provider<Scope = Epoch, Verifier: CertificateVerifier<V::Commitment> + Roster>,
     FC: Certificates<
             BlockDigest = <V::Block as Digestible>::Digest,
             Commitment = V::Commitment,
-            Scheme = P::Scheme,
+            Verifier = P::Verifier,
         >,
     FB: Blocks<Block = V::StoredBlock>,
     ES: Epocher,
@@ -190,7 +190,7 @@ where
         finalizations_by_height: FC,
         mut finalized_blocks: FB,
         config: Config<P, ES, T, V::ApplicationBlock, V::Block, V::Commitment>,
-    ) -> (Self, Mailbox<P::Scheme, V>, Floor) {
+    ) -> (Self, Mailbox<P::Verifier, V>, Floor) {
         // Initialize cache
         let prunable_config = cache::Config {
             partition_prefix: format!("{}-cache", config.partition_prefix),
@@ -442,9 +442,9 @@ where
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                Name = <P::Scheme as Verifier>::Name,
+                Name = <P::Verifier as Verifier>::Name,
             >,
-        Buf: Buffer<V, Name = <P::Scheme as Verifier>::Name>,
+        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
     {
         let mut actor = Box::new(self);
         spawn_cell!(actor.context, actor.run(application, buffer, resolver))
@@ -460,12 +460,12 @@ where
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                Name = <P::Scheme as Verifier>::Name,
+                Name = <P::Verifier as Verifier>::Name,
             >,
     {
         self.start(
             application,
-            NoBuffer::<<P::Scheme as Verifier>::Name>::new(),
+            NoBuffer::<<P::Verifier as Verifier>::Name>::new(),
             resolver,
         )
     }
@@ -480,9 +480,9 @@ where
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                Name = <P::Scheme as Verifier>::Name,
+                Name = <P::Verifier as Verifier>::Name,
             >,
-        Buf: Buffer<V, Name = <P::Scheme as Verifier>::Name>,
+        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
     {
         // Create a local pool for waiter futures.
         let mut waiters = AbortablePool::<Result<V::Block, SubscriptionKeyFor<V>>>::default();
@@ -705,7 +705,7 @@ where
     /// Handles a single mailbox message from local consensus/application callers.
     async fn handle_mailbox_message<Buf, R>(
         mut self: Box<Self>,
-        message: Message<P::Scheme, V>,
+        message: Message<P::Verifier, V>,
         resolver: &mut R,
         waiters: &mut AbortablePool<'_, Result<V::Block, SubscriptionKeyFor<V>>>,
         syncs: &mut Pool<'_, PooledSync>,
@@ -713,11 +713,11 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, Name = <P::Scheme as Verifier>::Name>,
+        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                Name = <P::Scheme as Verifier>::Name,
+                Name = <P::Verifier as Verifier>::Name,
             >,
     {
         if message.response_closed() {
@@ -1098,7 +1098,7 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, Name = <P::Scheme as Verifier>::Name>,
+        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
         R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     {
         let mut handled = false;
@@ -1343,7 +1343,7 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, Name = <P::Scheme as Verifier>::Name>,
+        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
         R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     {
         let height = anchor.height();
@@ -1417,14 +1417,14 @@ where
     /// Verifies and installs a floor, awaiting the anchor block from the buffer or peers if needed.
     async fn install_floor<Buf, R>(
         mut self: Box<Self>,
-        finalization: Finalization<P::Scheme, V::Commitment>,
+        finalization: Finalization<P::Verifier, V::Commitment>,
         resolver: &mut R,
         buffer: &mut Buf,
         waiters: &mut AbortablePool<'_, Result<V::Block, SubscriptionKeyFor<V>>>,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, Name = <P::Scheme as Verifier>::Name>,
+        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
         R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     {
         let round = finalization.round();
@@ -1551,7 +1551,7 @@ where
     /// Applies the floor transition that `finalization` announces using its anchor block.
     async fn apply_floor<Buf: Buffer<V>>(
         mut self: Box<Self>,
-        finalization: Finalization<P::Scheme, V::Commitment>,
+        finalization: Finalization<P::Verifier, V::Commitment>,
         block: V::Block,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
@@ -1659,7 +1659,7 @@ where
     async fn handle_deliver<Buf: Buffer<V>>(
         mut self: Box<Self>,
         message: ResolverDelivery<V>,
-        delivers: &mut Vec<PendingVerification<P::Scheme, V>>,
+        delivers: &mut Vec<PendingVerification<P::Verifier, V>>,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
@@ -1821,9 +1821,9 @@ where
             }
             Key::Notarized { round } => {
                 // The payload check below needs the epoch's participant set, so a
-                // scope without the full scheme counts as unavailable and the key is
+                // verify-only scope counts as unavailable and the key is
                 // retired without crediting or blaming its source.
-                let Some(scheme) = self.provider.scheme(round.epoch()) else {
+                let Some(verifier) = self.provider.verifier(round.epoch()) else {
                     debug!(
                         ?round,
                         floor = %self.floor.processed_height(),
@@ -1832,7 +1832,7 @@ where
                     response.send_lossy(Outcome::Ignored);
                     return self;
                 };
-                let certificate_codec_config = scheme.certificate_codec_config();
+                let certificate_codec_config = verifier.certificate_codec_config();
                 let Ok(notarization) =
                     Notarization::read_cfg(&mut value, &certificate_codec_config)
                 else {
@@ -1847,13 +1847,13 @@ where
                     return self;
                 }
 
-                // The payload must be valid under the epoch's scheme.
-                if !V::check_payload(scheme.as_ref(), notarization.proposal.payload) {
+                // The payload must be valid under the epoch's verifier.
+                if !V::check_payload(verifier.as_ref(), notarization.proposal.payload) {
                     response.send_lossy(Outcome::Invalid);
                     return self;
                 }
                 delivers.push(PendingVerification::Notarized {
-                    scoped: Scoped::scheme(scheme),
+                    scoped: Scoped::full(verifier),
                     notarization,
                     block: value,
                     response,
@@ -1867,7 +1867,7 @@ where
     #[tracing::instrument(name = "marshal.actor.verify_delivered", level = "info", skip_all, fields(count = delivers.len().traced()))]
     async fn verify_delivered<Buf: Buffer<V>>(
         mut self: Box<Self>,
-        mut delivers: Vec<PendingVerification<P::Scheme, V>>,
+        mut delivers: Vec<PendingVerification<P::Verifier, V>>,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
@@ -2054,7 +2054,7 @@ where
     }
 
     /// Returns the epoch containing `height` and the scope that verifies its certificates.
-    fn scoped_for_height(&self, height: Height) -> Option<(Epoch, Scoped<P::Scheme>)> {
+    fn scoped_for_height(&self, height: Height) -> Option<(Epoch, Scoped<P::Verifier>)> {
         let epoch = self.epocher.containing(height)?.epoch();
         let scoped = self.provider.scoped(epoch)?;
         Some((epoch, scoped))
@@ -2275,7 +2275,7 @@ where
     async fn get_finalization_by_height(
         &self,
         height: Height,
-    ) -> Option<Finalization<P::Scheme, V::Commitment>> {
+    ) -> Option<Finalization<P::Verifier, V::Commitment>> {
         match self
             .finalizations_by_height
             .get(ArchiveID::Index(height.get()))
@@ -2299,7 +2299,7 @@ where
     async fn find_finalization(
         &self,
         height: Height,
-    ) -> Option<Finalization<P::Scheme, V::Commitment>> {
+    ) -> Option<Finalization<P::Verifier, V::Commitment>> {
         if let Some(proof) = self.get_finalization_by_height(height).await {
             return Some(proof);
         }
@@ -2360,7 +2360,7 @@ where
         mut self: Box<Self>,
         height: Height,
         block: &V::Block,
-        finalization: Option<Finalization<P::Scheme, V::Commitment>>,
+        finalization: Option<Finalization<P::Verifier, V::Commitment>>,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> (Box<Self>, bool) {
         let digest = block.digest();

@@ -444,7 +444,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     /// of epoched blocks.
     pub trait Application<E>: Clone + Send + 'static {
         /// The verifier of the certificates that finalize the application's blocks.
-        type SigningScheme: Verifier;
+        type Verifier: Verifier;
 
         /// Context is metadata provided by the consensus engine associated with a given payload.
         ///

@@ -338,7 +338,7 @@ mod tests {
 
     impl Provider for VerifierProvider {
         type Scope = Epoch;
-        type Scheme = S;
+        type Verifier = S;
 
         fn scoped(&self, _: Epoch) -> Option<Scoped<S>> {
             Some(Scoped::verifier(self.scheme.clone()))
@@ -346,7 +346,7 @@ mod tests {
 
         fn certificate_codec_config_unbounded(
             &self,
-        ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+        ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
             S::certificate_codec_config_unbounded()
         }
     }
@@ -377,19 +377,19 @@ mod tests {
 
     impl Provider for RetiringProvider {
         type Scope = Epoch;
-        type Scheme = S;
+        type Verifier = S;
 
         fn scoped(&self, epoch: Epoch) -> Option<Scoped<S>> {
             let (scheme, remaining) = self.scopes.get(&epoch)?;
             remaining
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                 .ok()?;
-            Some(Scoped::scheme(Arc::clone(scheme)))
+            Some(Scoped::full(Arc::clone(scheme)))
         }
 
         fn certificate_codec_config_unbounded(
             &self,
-        ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+        ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
             S::certificate_codec_config_unbounded()
         }
     }
@@ -7138,7 +7138,7 @@ mod tests {
     )
     where
         R: Reporter<Activity = Update<B>>,
-        P: Provider<Scope = Epoch, Scheme = S>,
+        P: Provider<Scope = Epoch, Verifier = S>,
         Buf: crate::simplex::marshal::core::Buffer<Standard<B>, Name = PublicKey>,
     {
         let config = Config {
@@ -10945,7 +10945,7 @@ mod tests {
     }
 
     /// Builds a marshal actor configuration for tests.
-    fn test_config<P: Provider<Scope = Epoch, Scheme = S>>(
+    fn test_config<P: Provider<Scope = Epoch, Verifier = S>>(
         partition_prefix: &str,
         provider: P,
         max_pending_acks: NonZeroUsize,
@@ -13058,7 +13058,7 @@ mod tests {
     impl ConsensusApplication<Runtime> for PipelineApp {
         type Block = B;
         type Context = Ctx;
-        type SigningScheme = S;
+        type Verifier = S;
         type Input = ();
 
         async fn prepare(
@@ -13471,7 +13471,7 @@ mod tests {
     }
 
     /// Builds a configuration that starts from `floor` with every test height in epoch zero.
-    fn configured_floor_config<P: Provider<Scope = Epoch, Scheme = S>>(
+    fn configured_floor_config<P: Provider<Scope = Epoch, Verifier = S>>(
         partition_prefix: &str,
         provider: P,
         floor: Finalization<S, D>,
@@ -13585,7 +13585,7 @@ mod tests {
     const REPROPOSAL_EPOCH_LENGTH: NonZeroU64 = NZU64!(11);
 
     /// Builds a configuration that starts from `floor` with [`REPROPOSAL_EPOCH_LENGTH`] epochs.
-    fn reproposal_floor_config<P: Provider<Scope = Epoch, Scheme = S>>(
+    fn reproposal_floor_config<P: Provider<Scope = Epoch, Verifier = S>>(
         partition_prefix: &str,
         provider: P,
         floor: Finalization<S, D>,
@@ -13653,7 +13653,7 @@ mod tests {
     }
 
     /// Rebuilds `config` with `epocher` in place of its fixed-length epocher.
-    fn with_epocher<P: Provider<Scope = Epoch, Scheme = S>, ES: Epocher>(
+    fn with_epocher<P: Provider<Scope = Epoch, Verifier = S>, ES: Epocher>(
         config: Config<P, FixedEpocher, Sequential, B, Digested<B>, D>,
         epocher: ES,
     ) -> Config<P, ES, Sequential, B, Digested<B>, D> {

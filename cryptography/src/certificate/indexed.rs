@@ -3,16 +3,16 @@
 //!
 //! When a protocol changes certificate schemes across scopes (such as consensus epochs), consumers
 //! must hold certificates from every era in one archive and type. [`crate::impl_certificate_indexed!`]
-//! generates flat enums (`Kind`, `Scheme`, `Certificate`, `Config`, and `Provider`) for any number
+//! generates flat enums (`Kind`, `Verifier`, `Certificate`, `Config`, and `Provider`) for any number
 //! of scheme kinds. Each certificate encodes identically to its native scheme with no tag byte.
 //!
 //! # What the generated type is
 //!
-//! The generated `Scheme` verifies certificates and names the participants of its scope. It does
-//! not sign:
+//! The generated `Verifier` verifies certificates and names the participants of its scope. It
+//! does not sign:
 //!
 //! ```text
-//!   trait      native scheme of an era   generated `Scheme`
+//!   trait      native scheme of an era   generated `Verifier`
 //!   Verifier   yes                       yes, by the native scheme of the scope
 //!   Roster     yes                       yes, that of the native scheme of the scope
 //!   Scheme     yes                       no
@@ -38,13 +38,13 @@
 //!
 //! # Verification
 //!
-//! The generated `Scheme` of a scope holds the native scheme of one variant, and every
+//! The generated `Verifier` of a scope holds the native scheme of one variant, and every
 //! verification runs on that scheme. [`Verifier::verify_certificates_bisect`](crate::certificate::Verifier::verify_certificates_bisect)
 //! hands the certificates of the variant to the native scheme's own implementation, so a scope
 //! whose scheme verifies a batch at once does so whatever the other variants are:
 //!
 //! ```text
-//!   scope --> Scheme::A(native scheme of A)
+//!   scope --> Verifier::A(native scheme of A)
 //!
 //!   verify_certificates_bisect   [ A(a0), A(a1), B(b0), A(a2) ]
 //!                                    |      |              |
@@ -87,10 +87,10 @@ pub mod __private {
         scoped: Scoped<S>,
         build: impl FnOnce(Scoped<S>) -> T,
     ) -> Scoped<T> {
-        let can_sign = scoped.can_sign;
+        let full = scoped.full;
         Scoped {
-            scheme: Arc::new(build(scoped)),
-            can_sign,
+            verifier: Arc::new(build(scoped)),
+            full,
         }
     }
 
@@ -99,12 +99,12 @@ pub mod __private {
     /// The indexed verifier is the only caller. Its provider gives it out bare only for a full
     /// scope, so the roster of a verify-only scope stays behind [`Scoped`].
     pub fn me<S: Roster>(scoped: &Scoped<S>) -> Option<Membership> {
-        scoped.scheme.me()
+        scoped.verifier.me()
     }
 
     /// Returns the participants of the value a scope holds. See [`me`].
     pub fn participants<S: Roster>(scoped: &Scoped<S>) -> &Set<S::Name> {
-        scoped.scheme.participants()
+        scoped.verifier.participants()
     }
 }
 
@@ -167,7 +167,7 @@ where
 /// `Name` types, and their certificate codec configurations must implement
 /// [`ScopeCfg`](crate::certificate::ScopeCfg) for the chosen scope type.
 ///
-/// Generates `Kind`, `Scheme`, `Certificate`, `Config`, and `Provider`.
+/// Generates `Kind`, `Verifier`, `Certificate`, `Config`, and `Provider`.
 #[macro_export]
 macro_rules! impl_certificate_indexed {
     (
@@ -191,7 +191,7 @@ macro_rules! impl_certificate_indexed {
         /// it cannot drive an engine that votes. Certificates are verified by the native scheme,
         /// with its batch verification if it has one.
         #[derive(Clone, Debug)]
-        pub enum Scheme {
+        pub enum Verifier {
             $(
                 /// Configured era.
                 $variant($crate::certificate::indexed::__private::Scoped<$scheme>),
@@ -311,7 +311,7 @@ macro_rules! impl_certificate_indexed {
             > = ::core::option::Option::None;)+
         };
 
-        impl $crate::certificate::indexed::__private::Verifier for Scheme {
+        impl $crate::certificate::indexed::__private::Verifier for Verifier {
             type Subject<'a, D: $crate::certificate::indexed::__private::Digest> = <$first_scheme as $crate::certificate::indexed::__private::Verifier>::Subject<'a, D>;
             type Faults = <$first_scheme as $crate::certificate::indexed::__private::Verifier>::Faults;
             type Name = <$first_scheme as $crate::certificate::indexed::__private::Verifier>::Name;
@@ -428,7 +428,7 @@ macro_rules! impl_certificate_indexed {
             }
         }
 
-        impl $crate::certificate::indexed::__private::Roster for Scheme {
+        impl $crate::certificate::indexed::__private::Roster for Verifier {
             fn me(&self) -> ::core::option::Option<$crate::certificate::indexed::__private::Membership> {
                 match self {
                     $(Self::$variant(scoped) => {
@@ -446,7 +446,7 @@ macro_rules! impl_certificate_indexed {
             }
         }
 
-        /// Supplies each scope's [`Scheme`] by delegating to the era provider selected for that
+        /// Supplies each scope's [`Verifier`] by delegating to the era provider selected for that
         /// scope.
         #[derive(Clone, Debug)]
         pub struct Provider<$($variant),+>(
@@ -479,26 +479,26 @@ macro_rules! impl_certificate_indexed {
             where
                 $($variant: $crate::certificate::indexed::__private::certificate::Provider<
                     Scope = $scope,
-                    Scheme = <Schemes as KindSchemes>::$variant,
+                    Verifier = <Schemes as KindSchemes>::$variant,
                 >,)+
             {
                 type Scope = $scope;
-                type Scheme = Scheme;
+                type Verifier = Verifier;
 
-                fn scoped(&self, scope: $scope) -> ::core::option::Option<$crate::certificate::indexed::__private::Scoped<Scheme>> {
+                fn scoped(&self, scope: $scope) -> ::core::option::Option<$crate::certificate::indexed::__private::Scoped<Verifier>> {
                     #[allow(non_snake_case)]
                     let Self(index, $($variant),+) = self;
                     ::core::option::Option::Some(match index.get(scope)? {
-                        $(Kind::$variant => $crate::certificate::indexed::__private::wrap($variant.scoped(scope)?, Scheme::$variant),)+
+                        $(Kind::$variant => $crate::certificate::indexed::__private::wrap($variant.scoped(scope)?, Verifier::$variant),)+
                     })
                 }
 
-                fn scheme(&self, scope: $scope) -> ::core::option::Option<$crate::certificate::indexed::__private::Arc<Scheme>> {
+                fn verifier(&self, scope: $scope) -> ::core::option::Option<$crate::certificate::indexed::__private::Arc<Verifier>> {
                     #[allow(non_snake_case)]
                     let Self(index, $($variant),+) = self;
                     ::core::option::Option::Some($crate::certificate::indexed::__private::Arc::new(match index.get(scope)? {
                         $(Kind::$variant => {
-                            Scheme::$variant($crate::certificate::indexed::__private::Scoped::scheme($variant.scheme(scope)?))
+                            Verifier::$variant($crate::certificate::indexed::__private::Scoped::full($variant.verifier(scope)?))
                         })+
                     }))
                 }
@@ -641,15 +641,15 @@ mod tests {
         let digest = Sha256::hash(&[b"hello"]);
         let subject = TestSubject(&digest);
 
-        let ed_schemes: Vec<_> = ed_keys
+        let ed_verifiers: Vec<_> = ed_keys
             .iter()
             .map(|k| ed::Scheme::signer(b"multi-ed", names.clone(), k.clone()).unwrap())
             .collect();
-        let ed_atts: Vec<_> = ed_schemes
+        let ed_atts: Vec<_> = ed_verifiers
             .iter()
             .map(|s| s.sign::<Sha256Digest>(subject).unwrap())
             .collect();
-        let ed_cert = ed_schemes[0]
+        let ed_cert = ed_verifiers[0]
             .assemble(non_empty![@ed_atts], &Sequential)
             .unwrap()
             .encode();
@@ -687,11 +687,11 @@ mod tests {
         assert!(cfg.for_scope(2u64).is_err());
         assert!(two_kind::Certificate::decode_cfg(Bytes::new(), &cfg).is_err());
         assert_eq!(
-            <two_kind::Scheme as Verifier>::Faults::quorum(4),
+            <two_kind::Verifier as Verifier>::Faults::quorum(4),
             N3f1::quorum(4)
         );
         assert_eq!(
-            two_kind::Scheme::max_certificate_size(10),
+            two_kind::Verifier::max_certificate_size(10),
             ed::Scheme::max_certificate_size(10)
                 .max(secp::Scheme::<PublicKey>::max_certificate_size(10))
         );
@@ -703,7 +703,7 @@ mod tests {
 
     impl<S: crate::certificate::Scheme> crate::certificate::Provider for VerifierOnly<S> {
         type Scope = u64;
-        type Scheme = S;
+        type Verifier = S;
 
         fn scoped(&self, _: u64) -> Option<Scoped<S>> {
             Some(Scoped::verifier(self.0.clone()))
@@ -715,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_keeps_whether_each_scope_may_sign() {
+    fn provider_keeps_whether_each_scope_is_full() {
         let ed_keys: Vec<_> = (0..4).map(ed25519::PrivateKey::from_seed).collect();
         let names: Set<PublicKey> = Set::try_from(
             ed_keys
@@ -736,7 +736,7 @@ mod tests {
         )
         .unwrap();
 
-        // Era zero serves a signer only as a verify-only scope. Era one serves a signer.
+        // Era zero serves a signer only as a verify-only scope. Era one serves a full scope.
         let ed_signer = ed::Scheme::signer(b"multi-ed", names, ed_keys[1].clone()).unwrap();
         let secp_signer = secp::Scheme::<PublicKey>::signer(
             b"multi-p256",
@@ -753,20 +753,20 @@ mod tests {
             ConstantProvider::<_, u64>::new(secp_signer.clone()),
         );
 
-        // A verify-only era yields no scheme, from either entry point.
-        assert!(provider.scoped(0).unwrap().into_scheme().is_none());
-        assert!(provider.scheme(0).is_none());
+        // A verify-only era gives out no value, from either entry point.
+        assert!(provider.scoped(0).unwrap().into_verifier().is_none());
+        assert!(provider.verifier(0).is_none());
 
         // A signing era yields an indexed verifier that reports the native membership.
-        assert!(provider.scoped(1).unwrap().into_scheme().is_some());
-        let scheme = provider.scheme(1).unwrap();
-        assert_eq!(scheme.me(), secp_signer.me());
-        assert!(scheme.me().is_some());
-        assert_eq!(scheme.participants(), secp_signer.participants());
+        assert!(provider.scoped(1).unwrap().into_verifier().is_some());
+        let verifier = provider.verifier(1).unwrap();
+        assert_eq!(verifier.me(), secp_signer.me());
+        assert!(verifier.me().is_some());
+        assert_eq!(verifier.participants(), secp_signer.participants());
 
         // An undecided scope yields nothing.
         assert!(provider.scoped(2).is_none());
-        assert!(provider.scheme(2).is_none());
+        assert!(provider.verifier(2).is_none());
     }
 
     #[test]
@@ -941,17 +941,17 @@ mod tests {
             counted::Certificate::Secp256r1(certificate.unwrap())
         }
 
-        /// Returns the indexed scheme of a scope in the ed25519 era.
-        fn ed_scheme(&self) -> counted::Scheme {
-            counted::Scheme::Ed25519(Scoped::verifier(Arc::new(Counted {
+        /// Returns the indexed verifier of a scope in the ed25519 era.
+        fn ed_verifier(&self) -> counted::Verifier {
+            counted::Verifier::Ed25519(Scoped::verifier(Arc::new(Counted {
                 inner: self.ed[0].clone(),
                 calls: self.ed_calls.clone(),
             })))
         }
 
-        /// Returns the indexed scheme of a scope in the secp256r1 era.
-        fn secp_scheme(&self) -> counted::Scheme {
-            counted::Scheme::Secp256r1(Scoped::verifier(Arc::new(Counted {
+        /// Returns the indexed verifier of a scope in the secp256r1 era.
+        fn secp_verifier(&self) -> counted::Verifier {
+            counted::Verifier::Secp256r1(Scoped::verifier(Arc::new(Counted {
                 inner: self.secp[0].clone(),
                 calls: self.secp_calls.clone(),
             })))
@@ -982,18 +982,18 @@ mod tests {
         let batch = pairs(&digests, &certificates);
         let mut rng = test_rng();
 
-        // The indexed scheme is not batchable as a type, because secp256r1 is not.
-        assert!(!counted::Scheme::is_batchable());
+        // The indexed verifier is not batchable as a type, because secp256r1 is not.
+        assert!(!counted::Verifier::is_batchable());
         assert!(ed::Scheme::is_batchable());
 
         // Four valid certificates of the ed25519 era take one batch verification.
-        let scheme = committee.ed_scheme();
-        let verified = scheme.verify_certificates_bisect(&mut rng, &batch, &Sequential);
+        let verifier = committee.ed_verifier();
+        let verified = verifier.verify_certificates_bisect(&mut rng, &batch, &Sequential);
         assert_eq!(verified, [true; 4]);
         assert_eq!(committee.ed_calls.get(), (0, 1));
 
         // A scope a provider hands out verifies the same way.
-        let scoped = Scoped::verifier(Arc::new(scheme));
+        let scoped = Scoped::verifier(Arc::new(verifier));
         let verified = scoped.verify_certificates_bisect(&mut rng, &batch, &Sequential);
         assert_eq!(verified, [true; 4]);
         assert_eq!(committee.ed_calls.get(), (0, 2));
@@ -1014,7 +1014,7 @@ mod tests {
         let batch = pairs(&digests, &certificates);
 
         // Bisection verifies batches only: the whole, both halves, and the two of the bad half.
-        let scoped = Scoped::verifier(Arc::new(committee.ed_scheme()));
+        let scoped = Scoped::verifier(Arc::new(committee.ed_verifier()));
         let verified = scoped.verify_certificates_bisect(&mut test_rng(), &batch, &Sequential);
         assert_eq!(verified, [true, true, false, true]);
         assert_eq!(committee.ed_calls.get(), (0, 5));
@@ -1033,7 +1033,7 @@ mod tests {
 
         // The secp256r1 certificate is not valid in an ed25519 scope. The other two still
         // verify, in one batch.
-        let scoped = Scoped::verifier(Arc::new(committee.ed_scheme()));
+        let scoped = Scoped::verifier(Arc::new(committee.ed_verifier()));
         let verified = scoped.verify_certificates_bisect(&mut test_rng(), &batch, &Sequential);
         assert_eq!(verified, [true, false, true]);
         assert_eq!(committee.ed_calls.get(), (0, 1));
@@ -1058,7 +1058,7 @@ mod tests {
         let batch = pairs(&digests, &certificates);
 
         // secp256r1 gains nothing from a batch, so each certificate is verified alone.
-        let scoped = Scoped::verifier(Arc::new(committee.secp_scheme()));
+        let scoped = Scoped::verifier(Arc::new(committee.secp_verifier()));
         let verified = scoped.verify_certificates_bisect(&mut test_rng(), &batch, &Sequential);
         assert_eq!(verified, [true, false, true, true]);
         assert_eq!(committee.secp_calls.get(), (4, 0));
@@ -1068,8 +1068,8 @@ mod tests {
     #[test]
     fn bisect_of_no_certificates_is_empty() {
         let committee = Committee::new();
-        for scheme in [committee.ed_scheme(), committee.secp_scheme()] {
-            let scoped = Scoped::verifier(Arc::new(scheme));
+        for verifier in [committee.ed_verifier(), committee.secp_verifier()] {
+            let scoped = Scoped::verifier(Arc::new(verifier));
             let verified = scoped.verify_certificates_bisect::<_, Sha256Digest>(
                 &mut test_rng(),
                 &[],

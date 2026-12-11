@@ -34,7 +34,7 @@ use std::collections::BTreeMap;
 ///
 /// Callers must verify replies and enforce committee membership before
 /// recording them, and judge at selection time which recorded replies are
-/// usable (a reply becomes unjudgeable if its epoch's scheme is forgotten).
+/// usable (a reply becomes unjudgeable if its epoch's verifier is forgotten).
 pub(crate) struct Sample<S, D>
 where
     S: CertificateVerifier<D>,

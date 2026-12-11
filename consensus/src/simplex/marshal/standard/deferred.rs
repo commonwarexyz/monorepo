@@ -214,13 +214,7 @@ impl<E, S, A, B, ES> Deferred<E, S, A, B, ES>
 where
     E: Spawner + Metrics + Clock,
     S: Verifier,
-    A: Application<
-            E,
-            Block = B,
-            SigningScheme = S,
-            Context = Context<B::Digest, S::Name>,
-            Input = (),
-        >,
+    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, S::Name>, Input = ()>,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     ES: Epocher,
 {
@@ -558,13 +552,7 @@ impl<E, S, A, B, ES> Automaton for Deferred<E, S, A, B, ES>
 where
     E: Spawner + Metrics + Clock,
     S: Verifier,
-    A: Application<
-            E,
-            Block = B,
-            SigningScheme = S,
-            Context = Context<B::Digest, S::Name>,
-            Input = (),
-        >,
+    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, S::Name>, Input = ()>,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     ES: Epocher,
 {
@@ -800,13 +788,7 @@ impl<E, S, A, B, ES> CertifiableAutomaton for Deferred<E, S, A, B, ES>
 where
     E: Spawner + Metrics + Clock,
     S: Verifier,
-    A: Application<
-            E,
-            Block = B,
-            SigningScheme = S,
-            Context = Context<B::Digest, S::Name>,
-            Input = (),
-        >,
+    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, S::Name>, Input = ()>,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     ES: Epocher,
 {

@@ -1,7 +1,7 @@
 //! Propose and verify blocks, and follow the finalized chain across standard and coding
 //! epochs.
 
-use crate::types::{Block, CodingBlock, CodingContext, Digest, PublicKey, Scheme};
+use crate::types::{Block, CodingBlock, CodingContext, Digest, PublicKey, Verifier};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Application as ConsensusApplication, Heightable as _, Reporter,
@@ -132,7 +132,7 @@ impl Application {
 }
 
 impl<E: Clock> ConsensusApplication<E> for Application {
-    type SigningScheme = Scheme;
+    type Verifier = Verifier;
     type Context = Context<Digest, PublicKey>;
     type Block = Block;
     type Input = ();
@@ -181,7 +181,7 @@ impl Reporter for Application {
 pub struct CodingApplication(Application);
 
 impl<E: Clock> ConsensusApplication<E> for CodingApplication {
-    type SigningScheme = Scheme;
+    type Verifier = Verifier;
     type Context = CodingContext;
     type Block = CodingBlock;
     type Input = ();

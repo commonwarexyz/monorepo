@@ -280,19 +280,19 @@ impl DynamicProvider {
 
 impl CertificateProvider for DynamicProvider {
     type Scope = Epoch;
-    type Scheme = Scheme;
+    type Verifier = Scheme;
 
-    fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Scheme>> {
-        self.schemes.lock().get(&scope).cloned().map(Scoped::scheme)
+    fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Verifier>> {
+        self.schemes.lock().get(&scope).cloned().map(Scoped::full)
     }
 
-    fn scheme(&self, scope: Self::Scope) -> Option<Arc<Self::Scheme>> {
+    fn verifier(&self, scope: Self::Scope) -> Option<Arc<Self::Verifier>> {
         self.schemes.lock().get(&scope).cloned()
     }
 
     fn certificate_codec_config_unbounded(
         &self,
-    ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+    ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
         Scheme::certificate_codec_config_unbounded()
     }
 }

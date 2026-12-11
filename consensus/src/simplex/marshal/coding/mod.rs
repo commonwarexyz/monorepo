@@ -571,7 +571,7 @@ mod tests {
         .await;
         let control = oracle.control(me.clone());
         let shard_config: shards::Config<_, _, _, _, _, _> = shards::Config {
-            scheme_provider: provider,
+            verifier_provider: provider,
             blocker: control.clone(),
             block_codec_config: (),
             strategy: Sequential,
@@ -888,7 +888,7 @@ mod tests {
                         application: application.clone(),
                         marshal: mailbox,
                         shards,
-                        scheme_provider: provider,
+                        verifier_provider: provider,
                         epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                         strategy: Sequential,
                     },
@@ -954,7 +954,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal,
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -1021,7 +1021,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal,
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -1076,7 +1076,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal,
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -1145,7 +1145,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal,
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -1214,7 +1214,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal,
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -1288,7 +1288,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal: marshal.clone(),
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -1887,7 +1887,7 @@ mod tests {
                 application: mock_app,
                 marshal,
                 shards,
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2049,7 +2049,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2176,7 +2176,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2438,7 +2438,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2533,7 +2533,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2732,7 +2732,7 @@ mod tests {
                 application: mock_app,
                 marshal: v1_marshal.clone(),
                 shards: v1_shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[1].clone()),
+                verifier_provider: ConstantProvider::new(schemes[1].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2792,7 +2792,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2879,7 +2879,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -2989,7 +2989,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -3276,7 +3276,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: limited_epocher,
                 strategy: Sequential,
             };
@@ -3378,7 +3378,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -3544,7 +3544,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -3637,7 +3637,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -3748,7 +3748,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -3899,7 +3899,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -4087,7 +4087,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -4181,7 +4181,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -4835,7 +4835,7 @@ mod tests {
                     application: application.clone(),
                     marshal: mailbox.clone(),
                     shards,
-                    scheme_provider: provider,
+                    verifier_provider: provider,
                     epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                     strategy: Sequential,
                 },
@@ -4997,7 +4997,7 @@ mod tests {
                     application: application.clone(),
                     marshal: mailbox.clone(),
                     shards,
-                    scheme_provider: provider,
+                    verifier_provider: provider,
                     epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                     strategy: Sequential,
                 },
@@ -5648,7 +5648,7 @@ mod tests {
                 application: WalkingVerifyingApp::default(),
                 marshal,
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -5710,7 +5710,7 @@ mod tests {
                 application: mock_app,
                 marshal: setup.mailbox,
                 shards: setup.extra,
-                scheme_provider: EmptyProvider,
+                verifier_provider: EmptyProvider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -5816,7 +5816,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -5938,7 +5938,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6061,7 +6061,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6155,7 +6155,7 @@ mod tests {
                     application: mock_app,
                     marshal: marshal.clone(),
                     shards: shards.clone(),
-                    scheme_provider: provider.clone(),
+                    verifier_provider: provider.clone(),
                     epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                     strategy: Sequential,
                 };
@@ -6256,7 +6256,7 @@ mod tests {
                     .with_propose_result(candidate.inner().clone()),
                 marshal: marshal.clone(),
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6353,7 +6353,7 @@ mod tests {
                     .with_propose_result(child),
                 marshal: marshal.clone(),
                 shards,
-                scheme_provider: provider,
+                verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6464,7 +6464,7 @@ mod tests {
                         .with_propose_result(child),
                     marshal: setup.mailbox.clone(),
                     shards: setup.extra.clone(),
-                    scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                    verifier_provider: ConstantProvider::new(schemes[0].clone()),
                     epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                     strategy: Sequential,
                 };
@@ -6549,7 +6549,7 @@ mod tests {
                     .with_propose_result(child),
                 marshal: setup.mailbox.clone(),
                 shards: setup.extra.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher,
                 strategy: Sequential,
             };
@@ -6674,7 +6674,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: setup.extra.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6727,7 +6727,7 @@ mod tests {
                 application: MockVerifyingApp::<CodingB, S>::new(),
                 marshal: setup.mailbox.clone(),
                 shards: setup.extra.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6818,7 +6818,7 @@ mod tests {
                 application: mock_app,
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6927,7 +6927,7 @@ mod tests {
                 application: application.clone(),
                 marshal: marshal.clone(),
                 shards: shards.clone(),
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };
@@ -6999,7 +6999,7 @@ mod tests {
                 application,
                 marshal: setup.mailbox,
                 shards: setup.extra,
-                scheme_provider: ConstantProvider::new(schemes[0].clone()),
+                verifier_provider: ConstantProvider::new(schemes[0].clone()),
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                 strategy: Sequential,
             };

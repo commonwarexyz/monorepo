@@ -29,7 +29,7 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     type Commitment: Digest;
 
     /// The verifier of the certificates consensus produces.
-    type Scheme: Verifier;
+    type Verifier: Verifier;
 
     /// The type of error returned when storing, retrieving, or pruning finalizations.
     type Error: Error + Send + Sync + 'static;
@@ -54,7 +54,7 @@ pub trait Certificates: Send + Sync + Sized + 'static {
         self,
         height: Height,
         digest: Self::BlockDigest,
-        finalization: &Finalization<Self::Scheme, Self::Commitment>,
+        finalization: &Finalization<Self::Verifier, Self::Commitment>,
     ) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// Flush all buffered writes to durable storage.
@@ -92,7 +92,7 @@ pub trait Certificates: Send + Sync + Sized + 'static {
         &self,
         id: Identifier<'_, Self::BlockDigest>,
     ) -> impl Future<
-        Output = Result<Option<Finalization<Self::Scheme, Self::Commitment>>, Self::Error>,
+        Output = Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error>,
     > + Send;
 
     /// Check whether a finalization is stored at `height` without fetching it.
@@ -252,7 +252,7 @@ where
 {
     type BlockDigest = B;
     type Commitment = C;
-    type Scheme = S;
+    type Verifier = S;
     type Error = archive::Error;
 
     async fn put(
@@ -275,7 +275,7 @@ where
     async fn get(
         &self,
         id: Identifier<'_, Self::BlockDigest>,
-    ) -> Result<Option<Finalization<Self::Scheme, Self::Commitment>>, Self::Error> {
+    ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
         <Self as Archive>::get(self, id).await
     }
 
@@ -357,7 +357,7 @@ where
 {
     type BlockDigest = B;
     type Commitment = C;
-    type Scheme = S;
+    type Verifier = S;
     type Error = archive::Error;
 
     async fn put(
@@ -380,7 +380,7 @@ where
     async fn get(
         &self,
         id: Identifier<'_, Self::BlockDigest>,
-    ) -> Result<Option<Finalization<Self::Scheme, Self::Commitment>>, Self::Error> {
+    ) -> Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error> {
         <Self as Archive>::get(self, id).await
     }
 

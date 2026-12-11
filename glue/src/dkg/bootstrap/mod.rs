@@ -729,7 +729,7 @@ where
     D: Directory<ed25519::PublicKey>,
     T: Strategy,
 {
-    type SigningScheme = ConsensusScheme;
+    type Verifier = ConsensusScheme;
     type Context = Context<sha256::Digest, ed25519::PublicKey>;
     type Block = Block<V, D>;
     type Input = reshare::Input<(), V, ed25519::PrivateKey, D>;

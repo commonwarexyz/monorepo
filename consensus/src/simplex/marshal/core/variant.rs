@@ -87,7 +87,7 @@ pub trait Variant: Clone + Send + Sync + 'static {
     fn stored_parent_commitment(block: &Self::StoredBlock) -> Self::Commitment;
 
     /// Validates a certificate payload against the roster of its epoch.
-    fn check_payload<S>(scheme: &S, payload: Self::Commitment) -> bool
+    fn check_payload<S>(roster: &S, payload: Self::Commitment) -> bool
     where
         S: Roster;
 

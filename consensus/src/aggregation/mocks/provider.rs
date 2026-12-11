@@ -38,16 +38,16 @@ impl<S: Scheme> Provider<S> {
 
 impl<S: Scheme> CertificateProvider for Provider<S> {
     type Scope = Epoch;
-    type Scheme = S;
+    type Verifier = S;
 
     fn scoped(&self, epoch: Epoch) -> Option<Scoped<S>> {
         let schemes = self.schemes.lock();
-        schemes.get(&epoch).cloned().map(Scoped::scheme)
+        schemes.get(&epoch).cloned().map(Scoped::full)
     }
 
     fn certificate_codec_config_unbounded(
         &self,
-    ) -> <<Self::Scheme as Verifier>::Certificate as Read>::Cfg {
+    ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
         self.codec_config.clone()
     }
 }
