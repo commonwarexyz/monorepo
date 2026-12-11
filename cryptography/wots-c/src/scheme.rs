@@ -370,6 +370,25 @@ impl private::SealedHash for Sha3 {
 }
 impl HashFamily for Sha3 {}
 
+/// 128-bit top-of-the-hypercube compact profile (`n=16, w=512, l=14, S=4,900`, 240 B sig).
+///
+/// Packs 14 nine-bit digits into bits 0..126 and requires bits 126..128 to be zero during salt
+/// grinding, shrinking signatures to 240 B while cutting verification work to 14 chains averaging
+/// 161 steps each.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct W512;
+
+impl private::SealedParams for W512 {}
+impl Parameters for W512 {
+    const N: usize = 16;
+    const W: usize = 512;
+    const L: usize = 14;
+    const TARGET_SUM: u32 = 4900;
+    type PublicKey = FixedBytes<16>;
+    type Signature = FixedBytes<240>;
+    type ChainedSignature = FixedBytes<256>;
+}
+
 /// 128-bit asymmetric verify-optimized profile (`n=16, w=256, l=16, S=2,585`, 272 B sig).
 ///
 /// Raises the target digit sum from the midpoint (2,040) to 2,585, cutting average
@@ -464,6 +483,8 @@ impl<H: HashFamily, P: Parameters> Variant for WotsC<H, P> {
     type ChainedSignature = P::ChainedSignature;
 }
 
+/// BLAKE3 WOTS+C 128-bit top-of-the-hypercube (`w=512, l=14, S=4900`, 240 B sig).
+pub type WotsCBlake3W512 = WotsC<Blake3, W512>;
 /// BLAKE3 WOTS+C 128-bit asymmetric (`w=256, S=2585`, 272 B sig).
 pub type WotsCBlake3W256 = WotsC<Blake3, W256>;
 /// BLAKE3 WOTS+C 128-bit balanced (`w=256, S=2040`, 272 B sig).
@@ -475,6 +496,8 @@ pub type WotsCBlake3_192 = WotsC<Blake3, W256_192>;
 /// BLAKE3 WOTS+C 256-bit (`w=256, l=32, S=4080`, 1,056 B sig).
 pub type WotsCBlake3_256 = WotsC<Blake3, W256_256>;
 
+/// SHA-256 WOTS+C 128-bit top-of-the-hypercube (`w=512, l=14, S=4900`, 240 B sig).
+pub type WotsCSha256W512 = WotsC<Sha256, W512>;
 /// SHA-256 WOTS+C 128-bit asymmetric (`w=256, S=2585`, 272 B sig).
 pub type WotsCSha256W256 = WotsC<Sha256, W256>;
 /// SHA-256 WOTS+C 128-bit balanced (`w=256, S=2040`, 272 B sig).
@@ -486,6 +509,8 @@ pub type WotsCSha256_192 = WotsC<Sha256, W256_192>;
 /// SHA-256 WOTS+C 256-bit (`w=256, l=32, S=4080`, 1,056 B sig).
 pub type WotsCSha256_256 = WotsC<Sha256, W256_256>;
 
+/// SHA3-256 WOTS+C 128-bit top-of-the-hypercube (`w=512, l=14, S=4900`, 240 B sig).
+pub type WotsCSha3W512 = WotsC<Sha3, W512>;
 /// SHA3-256 WOTS+C 128-bit asymmetric (`w=256, S=2585`, 272 B sig).
 pub type WotsCSha3W256 = WotsC<Sha3, W256>;
 /// SHA3-256 WOTS+C 128-bit balanced (`w=256, S=2040`, 272 B sig).
@@ -581,6 +606,13 @@ pub struct PublicKey<V: Variant> {
 }
 
 impl<V: Variant> PublicKey<V> {
+    /// Returns an all-zero placeholder key used internally when initializing fixed-size buffers.
+    #[inline]
+    pub(crate) fn zero() -> Self {
+        Self::decode(Copying(&[0u8; MAX_N][..V::N]))
+            .expect("zero bytes must match variant public key size")
+    }
+
     /// Verifies a one-time WOTS+C signature for `(label, counter, namespace, msg)`.
     pub fn verify(
         &self,
@@ -686,7 +718,7 @@ impl<V: Variant> Signature<V> {
         let base_key = compute_base_key::<V::Suite>(&label, counter, msg_digest);
         let digest = <V::Suite as private::HashSuite>::salt_hash(&base_key, salt, n);
         let mut digits = [0u16; MAX_L];
-        if extract_digits(&digest, n, w, &mut digits[..l]) != V::TARGET_SUM {
+        if extract_digits(&digest, n, w, &mut digits[..l]) != Some(V::TARGET_SUM) {
             return None;
         }
 
@@ -1027,7 +1059,7 @@ impl<V: Variant> PreparedKey<V> {
 
         let mut digits = [0u16; MAX_L];
         let sum = extract_digits(&digest, n, w, &mut digits[..l]);
-        debug_assert_eq!(sum, V::TARGET_SUM);
+        debug_assert_eq!(sum, Some(V::TARGET_SUM));
 
         let mut sig_bytes = [0u8; (MAX_L + 1) * MAX_N];
         let sig_len = V::Signature::SIZE;
@@ -1083,7 +1115,7 @@ impl<V: Variant> PreparedKey<V> {
 
         let mut digits = [0u16; MAX_L];
         let sum = extract_digits(&digest, n, w, &mut digits[..l]);
-        debug_assert_eq!(sum, V::TARGET_SUM);
+        debug_assert_eq!(sum, Some(V::TARGET_SUM));
 
         let key = derive_key_tweak::<V::Suite>(&label, counter);
         let mut starts = [[0u8; MAX_N]; MAX_L];
@@ -1149,7 +1181,7 @@ pub(crate) fn recover_public_keys_batch_digests<V: Variant>(
         let base_key = compute_base_key::<V::Suite>(label, *counter, msg_digest);
         let digest = <V::Suite as private::HashSuite>::salt_hash(&base_key, salt, n);
         let mut digits = [0u16; MAX_L];
-        if extract_digits(&digest, n, w, &mut digits[..l]) != V::TARGET_SUM {
+        if extract_digits(&digest, n, w, &mut digits[..l]) != Some(V::TARGET_SUM) {
             continue;
         }
         valid_indices.push(idx);
@@ -1431,6 +1463,12 @@ macro_rules! impl_fixed_array {
 }
 
 impl_fixed_array!(
+    PublicKey<WotsCBlake3W512>,
+    Signature<WotsCBlake3W512>,
+    PublicKey<WotsCSha256W512>,
+    Signature<WotsCSha256W512>,
+    PublicKey<WotsCSha3W512>,
+    Signature<WotsCSha3W512>,
     PublicKey<WotsCBlake3W256>,
     Signature<WotsCBlake3W256>,
     PublicKey<WotsCBlake3W256Balanced>,
@@ -1476,6 +1514,9 @@ mod tests {
     const MSG: &[u8] = b"hello post-quantum world";
 
     #[rstest]
+    #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
+    #[case::sha256_w512(PhantomData::<WotsCSha256W512>)]
+    #[case::sha3_w512(PhantomData::<WotsCSha3W512>)]
     #[case::blake3_w256(PhantomData::<WotsCBlake3W256>)]
     #[case::blake3_w256_bal(PhantomData::<WotsCBlake3W256Balanced>)]
     #[case::blake3_w16(PhantomData::<WotsCBlake3W16>)]
@@ -1515,6 +1556,9 @@ mod tests {
     }
 
     #[rstest]
+    #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
+    #[case::sha256_w512(PhantomData::<WotsCSha256W512>)]
+    #[case::sha3_w512(PhantomData::<WotsCSha3W512>)]
     #[case::blake3_w256(PhantomData::<WotsCBlake3W256>)]
     #[case::blake3_w16(PhantomData::<WotsCBlake3W16>)]
     #[case::sha256_w256(PhantomData::<WotsCSha256W256>)]
@@ -1660,6 +1704,9 @@ mod tests {
         use commonware_codec::conformance::CodecConformance;
 
         commonware_conformance::conformance_tests! {
+            CodecConformance<PublicKey<WotsCBlake3W512>> => 64,
+            CodecConformance<Signature<WotsCBlake3W512>> => 64,
+            CodecConformance<ChainedSignature<WotsCBlake3W512>> => 64,
             CodecConformance<PublicKey<WotsCBlake3W256>> => 64,
             CodecConformance<Signature<WotsCBlake3W256>> => 64,
             CodecConformance<ChainedSignature<WotsCBlake3W256>> => 64,

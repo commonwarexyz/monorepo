@@ -315,6 +315,14 @@ where
         result
     }
 
+    fn recover_signature(&self, signature: &Self::Signature) {
+        self.inner.recover_signature(signature);
+    }
+
+    fn recover_certificate(&self, certificate: &Self::Certificate) {
+        self.inner.recover_certificate(certificate);
+    }
+
     fn is_attributable() -> bool {
         S::is_attributable()
     }

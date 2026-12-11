@@ -68,7 +68,7 @@ mod tests {
     use commonware_cryptography::{
         Committable, Sha256 as Sha256Hasher,
         bls12381::primitives::variant::{MinPk, MinSig},
-        certificate::{Scheme as _, Scoped, Verifier as _, mocks::Fixture},
+        certificate::{Scoped, Verifier as _, mocks::Fixture},
         ed25519::PublicKey,
         sha256::Digest as Sha256,
     };
@@ -221,54 +221,10 @@ mod tests {
             slh_dsa::fixture::<SlhDsaBlake3_128f, _>(&mut rng, NAMESPACE, 4),
             0,
         );
-        // Epoch-bounded WOTS+C trees cover a fixed view window, so check small views and
-        // u64::MAX with trees rooted at their respective view windows.
-        for (start_view, view) in [(0u64, 1u64), (0, 127), (0, 128), (u64::MAX - 15, u64::MAX)] {
-            let fixture = if start_view == 0 {
-                wots_c::fixture::<WotsCBlake3W16, Epoch2p8Root1, _>(&mut rng, NAMESPACE, 4)
-            } else {
-                wots_c::fixture_at::<WotsCBlake3W16, Epoch2p8Root1, _>(
-                    &mut rng,
-                    NAMESPACE,
-                    4,
-                    start_view - (256 - 16),
-                )
-            };
-            let max_cert = <wots_c::Scheme<
-                commonware_cryptography::ed25519::PublicKey,
-                WotsCBlake3W16,
-                Epoch2p8Root1,
-            > as commonware_cryptography::certificate::Verifier>::max_certificate_size(
-                4
-            );
-            let proposal = Proposal::new(
-                Round::new(Epoch::new(view), View::new(view)),
-                View::new(view - 1),
-                <StandardVariant as Variant>::Commitment::random(test_rng()),
-            );
-            let atts: Vec<_> = fixture
-                .schemes
-                .iter()
-                .map(|s| {
-                    s.sign::<<StandardVariant as Variant>::Commitment>(Subject::Notarize {
-                        proposal: &proposal,
-                    })
-                    .unwrap()
-                })
-                .collect();
-            let cert = fixture.schemes[0]
-                .assemble(non_empty![@atts], &Sequential)
-                .unwrap();
-            let encoded = cert.encode();
-            assert!(encoded.len() <= max_cert);
-            assert!(
-                commonware_cryptography_wots_c::consensus::Certificate::<
-                    WotsCBlake3W16,
-                    Epoch2p8Root1,
-                >::decode_cfg(encoded, &fixture.verifier.certificate_codec_config())
-                .is_ok()
-            );
-        }
+        check_encoding::<StandardVariant, _>(
+            wots_c::fixture::<WotsCBlake3W16, Epoch2p8Root1, _>(&mut rng, NAMESPACE, 4),
+            0,
+        );
         check_encoding::<StandardVariant, _>(
             bls12381_multisig::fixture::<MinSig, _>(&mut rng, NAMESPACE, 4),
             0,
