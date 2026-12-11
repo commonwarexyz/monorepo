@@ -1309,6 +1309,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         let (blobs, handle) = self.blobs.start_sync().await?;
         self.blobs = blobs;
         self.drive_tail(handle).await?;
+        self.blobs = self.blobs.wait_for_sync().await?;
         self.barrier.mark_durable(size);
         Ok(self)
     }
@@ -1323,6 +1324,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         let (blobs, handle) = self.blobs.start_sync().await?;
         self.blobs = blobs;
         self.drive_tail(handle).await?;
+        self.blobs = self.blobs.wait_for_sync().await?;
         self.barrier.mark_durable(size);
 
         // Publish the durable prefix as the recovery watermark. A mid-blob boundary hint locates
@@ -1808,8 +1810,8 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
     /// Does not advance the recovery watermark, so reopen may replay entries above it. Use
     /// `sync()` to advance the watermark so that a reopen after a crash replays no entry.
     ///
-    /// After an append fills a blob, this also waits for the next blob's creation and does not
-    /// report its failure. The next operation that needs that blob, such as an append, returns it.
+    /// After an append fills a blob, this also waits for the next blob's creation and returns its
+    /// failure.
     pub async fn commit(mut self) -> Result<Self, Error> {
         self.0 = self.0.commit().await?;
         Ok(self)
@@ -1853,9 +1855,8 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
     ///
     /// Advances the recovery watermark to the current size.
     ///
-    /// After an append fills a blob, this also waits for the next blob's creation and does not
-    /// report its failure. The next operation that needs that blob, such as an append, returns it,
-    /// and a reopen creates the blob.
+    /// After an append fills a blob, this also waits for the next blob's creation and returns its
+    /// failure.
     pub async fn sync(mut self) -> Result<Self, Error> {
         self.0 = self.0.sync().await?;
         Ok(self)

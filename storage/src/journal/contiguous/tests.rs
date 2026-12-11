@@ -2669,8 +2669,8 @@ fn test_rollover_leaves_successor_pending<J: Roll>(partition: &'static str) {
 enum Sealed {
     /// A `start_sync` handle made the sealed blob durable and still waits for the successor.
     Synced,
-    /// The successor's creation failed, and `sync` recorded the blob's end as the recovery
-    /// watermark.
+    /// A later `start_sync` recorded the blob's end as the recovery watermark while the
+    /// successor's creation still waits.
     Acknowledged,
     /// The sealed blob's sync never ran, and its unsynced page survives the crash.
     Retained,
@@ -2728,10 +2728,13 @@ fn test_crash_before_successor_exists<J: Roll>(partition: &'static str) {
                             assert!(rig.drive_syncs(&[], handle).is_none());
                         }
                         Sealed::Acknowledged => {
-                            journal = rig
-                                .drive_syncs(&partitions, journal.sync())
-                                .expect("a sync must complete once the creation has failed")
-                                .unwrap();
+                            // The first handle makes the sealed blob durable, and the second
+                            // records its end as the watermark. Both wait for the creation.
+                            for _ in 0..2 {
+                                let handle;
+                                (journal, handle) = journal.start_sync().await.unwrap();
+                                assert!(rig.drive_syncs(&[], handle).is_none());
+                            }
                         }
                         Sealed::Retained | Sealed::Lost => {}
                     }
@@ -2887,6 +2890,8 @@ fn test_variable_crash_after_data_successor_written() {
 #[derive(Clone, Copy, Debug)]
 enum TailUse {
     Append,
+    Commit,
+    Sync,
     Prune,
     Clear,
     Destroy,
@@ -2902,6 +2907,8 @@ impl TailUse {
                 Ok(Some(journal))
             }
             .boxed(),
+            Self::Commit => journal.commit().map(|result| result.map(Some)).boxed(),
+            Self::Sync => journal.sync().map(|result| result.map(Some)).boxed(),
             Self::Prune => journal
                 .prune(ROLL)
                 .map(|result| result.map(|(journal, _)| Some(journal)))
@@ -2915,11 +2922,14 @@ impl TailUse {
     }
 }
 
-/// A successor creation that fails surfaces from the next operation that needs the tail, not
-/// from the sync handle that started it, and that operation creates and removes nothing.
+/// A successor creation that fails surfaces from the next operation that needs the tail, including
+/// `commit` and `sync`, not from the sync handle that started it, and that operation creates and
+/// removes nothing.
 fn test_failed_successor_creation_surfaces<J: Roll>(partition: &'static str) {
     for tail_use in [
         TailUse::Append,
+        TailUse::Commit,
+        TailUse::Sync,
         TailUse::Prune,
         TailUse::Clear,
         TailUse::Destroy,

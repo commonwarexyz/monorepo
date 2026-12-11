@@ -2272,6 +2272,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         self.blobs = blobs;
         let sync = self.offsets.drive_tail(handle);
         self.blobs.drive_tail(sync).await?;
+        self.blobs = self.blobs.wait_for_sync().await?;
         Ok(self)
     }
 
@@ -2285,6 +2286,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         let (blobs, handle) = self.blobs.start_sync().await?;
         self.blobs = blobs;
         self.blobs.drive_tail(handle).await?;
+        self.blobs = self.blobs.wait_for_sync().await?;
         self.offsets = self.offsets.sync().await?;
         self.barrier.mark_durable(size);
         Ok(self)
@@ -2847,8 +2849,7 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
     /// Does not advance the recovery watermark, so reopen may replay entries above it.
     ///
     /// After an append fills a blob, this also waits for the next data and offsets blobs'
-    /// creation and does not report its failure. The next operation that needs those blobs, such
-    /// as an append, returns it.
+    /// creation and returns a failure to create the data blob.
     pub async fn commit(mut self) -> Result<Self, Error> {
         self.0 = self.0.commit().await?;
         Ok(self)
@@ -2891,8 +2892,7 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
     /// Persist data blobs and all metadata for both the data and offsets journals.
     ///
     /// After an append fills a blob, this also waits for the next data and offsets blobs'
-    /// creation and does not report its failure. The next operation that needs those blobs, such
-    /// as an append, returns it, and a reopen creates the blobs.
+    /// creation and returns its failure.
     pub async fn sync(mut self) -> Result<Self, Error> {
         self.0 = self.0.sync().await?;
         Ok(self)
