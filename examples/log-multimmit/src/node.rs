@@ -15,6 +15,7 @@ use commonware_consensus::{
     types::Participant,
 };
 use commonware_cryptography::{ChaCha20Poly1305, Sha256, Signer as _};
+use commonware_macros::select;
 use commonware_p2p::{
     Manager as _,
     authenticated::{self, discovery},
@@ -230,7 +231,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
         Mode::Headless => None,
         Mode::Terminal(gui) => Some(gui.reporter()),
     };
-    let (marshal, relay, marshal_services) = marshal::start(
+    let (marshal, relay, mut marshal_services) = marshal::start(
         &context,
         &committee,
         identity,
@@ -286,13 +287,17 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
         certificates,
         resolver: engine_resolver,
     });
-    running.ready().await.expect("engine becomes ready");
-    let inspector = running.inspector().clone();
-
-    match mode {
-        Mode::Headless => progress::log(&context, inspector).await,
-        Mode::Terminal(gui) => gui.run(inspector).await,
-    }
+    let stopped = select! {
+        result = marshal_services.marshal.wait() => Some(result),
+        _ = async {
+            running.ready().await.expect("engine becomes ready");
+            let inspector = running.inspector().clone();
+            match mode {
+                Mode::Headless => progress::log(&context, inspector).await,
+                Mode::Terminal(gui) => gui.run(inspector).await,
+            }
+        } => None,
+    };
 
     // Stop consumers before the services they depend on. The engine was aborted, so its join
     // reports the abort.
@@ -300,9 +305,9 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
     let _ = running.join().await;
     application_handle.abort();
     let _ = application_handle.await;
-    marshal_services.stop().await;
     network_handle.abort();
     let _ = network_handle.await;
+    marshal_services.stop(stopped).await;
     drop(trace_guard);
 }
 

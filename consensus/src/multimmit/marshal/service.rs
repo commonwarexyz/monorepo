@@ -18,7 +18,7 @@ use super::{
 use crate::{
     Reporter,
     multimmit::{
-        config::max_outbox_effects,
+        config::{Protocol, max_outbox_effects},
         order::Lanes,
         scheme::Scheme,
         types::{Body, ChainId, CodecConfig, TransactionBlock, genesis_history},
@@ -33,6 +33,32 @@ use commonware_storage::Context;
 use commonware_utils::{channel::mpsc, sync::Mutex};
 use std::{num::NonZeroUsize, sync::Arc};
 
+/// Binds the indexed stream to the genesis and chain order, including per-chain bounds.
+/// Bump the version when the traversal rule changes.
+fn ordering_commitment<H: Hasher>(protocol: &Protocol<H::Digest>, history: H::Digest) -> H::Digest {
+    const DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MARSHAL_ORDER";
+    const VERSION: u8 = 1;
+    let mut hasher = H::default();
+    hasher
+        .update(DOMAIN)
+        .update(&[VERSION])
+        .update(history.as_ref());
+    let codec = protocol.codec_config();
+    hasher.update(&(codec.participants() as u64).to_be_bytes());
+    hasher.update(&(codec.chains() as u64).to_be_bytes());
+    for chain in codec.chain_ids() {
+        let limits = protocol.chain_limits().get(chain).expect("validated chain");
+        let producer = protocol.producer(chain).expect("validated producer");
+        hasher
+            .update(&producer.get().to_be_bytes())
+            .update(&limits.pipeline_depth().to_be_bytes())
+            .update(&limits.pipeline_window().to_be_bytes())
+            .update(&limits.extension_bound().to_be_bytes())
+            .update(&[u8::from(protocol.payment_chain(chain))]);
+    }
+    hasher.finalize().1
+}
+
 /// Opening marshal failed.
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
@@ -45,6 +71,9 @@ pub enum OpenError {
     /// Stored progress belongs to another epoch.
     #[error("stored progress belongs to another epoch")]
     Epoch,
+    /// The stored stream used a different genesis, chain configuration or ordering rule.
+    #[error("stored progress belongs to another ordering configuration")]
+    Ordering,
 }
 
 impl From<StoreError> for OpenError {
@@ -97,15 +126,15 @@ where
 {
     config.validate()?;
     let Config {
-        genesis,
+        protocol,
         partition_prefix: prefix,
         page_cache,
-        codec_config: codec,
         body_codec_config: body_codec,
         limits,
-        payment_chains,
     } = config;
-    let lanes = Lanes::new(payment_chains);
+    let genesis = protocol.genesis();
+    let codec = protocol.codec_config();
+    let lanes = Lanes::from_parameters(protocol.parameters());
     let chains = codec.chains();
     let buffers = Buffers {
         page_cache,
@@ -113,8 +142,10 @@ where
         value_write_buffer: limits.write_buffer,
         replay_buffer: limits.replay_buffer,
     };
-    let history = genesis_history::<H>(&genesis);
+    let history = genesis_history::<H>(genesis);
+    let ordering = ordering_commitment::<H>(&protocol, history);
     let initial = State {
+        ordering,
         epoch: genesis.epoch(),
         ack: Ack {
             history,
@@ -138,6 +169,9 @@ where
     let state = meta.durable().clone();
     if state.epoch != genesis.epoch() {
         return Err(OpenError::Epoch);
+    }
+    if state.ordering != ordering {
+        return Err(OpenError::Ordering);
     }
     // Segments are named in their manifests; generous bounds keep a manifest decodable even
     // when retention lags far behind.
@@ -294,8 +328,14 @@ impl ServiceHandle {
     }
 
     /// Waits until marshal stops and returns the failure that stopped it, if any.
-    pub async fn join(self) -> Result<(), Error> {
-        match self.task.await {
+    pub async fn join(mut self) -> Result<(), Error> {
+        self.wait().await
+    }
+
+    /// Waits for termination while retaining the ability to abort if another task finishes first.
+    /// After this resolves the result has been consumed.
+    pub async fn wait(&mut self) -> Result<(), Error> {
+        match (&mut self.task).await {
             Ok(result) => result,
             Err(commonware_runtime::Error::Closed | commonware_runtime::Error::Aborted)
                 if self.stopping =>
