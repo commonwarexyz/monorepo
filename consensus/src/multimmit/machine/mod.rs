@@ -107,8 +107,7 @@ pub(crate) use durability::{
 };
 pub use durability::{BatchId, Cursor, EffectId, ReplayError, SnapshotReason, TransitionReason};
 pub(crate) use eligibility::{
-    BlockValidity, ChainEligibility, EligibleRun, ValidationCompletion, ValidationId,
-    ValidationOutcome,
+    BlockValidity, ChainEligibility, ValidationCompletion, ValidationId, ValidationOutcome,
 };
 pub(crate) use finality::{LqcAggregateCompletion, LqcAggregateJob};
 pub(crate) use input::{
@@ -116,8 +115,8 @@ pub(crate) use input::{
     StepStatus,
 };
 pub use job::Generation;
-pub(crate) use placement::PlacementHalts;
 pub(crate) use job::Issued;
+pub(crate) use placement::PlacementHalts;
 pub use producer::ProducerProgress;
 pub(crate) use producer::{
     BuildCompletion, BuildId, BuildJob, CustodyCancellation, CustodyCompletion, CustodyJob,
