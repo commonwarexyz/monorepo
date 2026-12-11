@@ -1,6 +1,6 @@
-use commonware_cryptography_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, PrivateKey, Variant};
 #[cfg(commonware_stability_WIP)]
-use commonware_cryptography_ml_dsa::{MlDsa44Simd, MlDsa65Simd, MlDsa87Simd};
+use commonware_cryptography_ml_dsa::native;
+use commonware_cryptography_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, PrivateKey, Variant};
 use commonware_math::algebra::Random as _;
 use commonware_utils::test_rng;
 use criterion::{Criterion, criterion_group};
@@ -20,9 +20,9 @@ fn bench_all(c: &mut Criterion) {
     bench_key_generation::<MlDsa87>("MlDsa87", c);
     #[cfg(commonware_stability_WIP)]
     {
-        bench_key_generation::<MlDsa44Simd>("MlDsa44Simd", c);
-        bench_key_generation::<MlDsa65Simd>("MlDsa65Simd", c);
-        bench_key_generation::<MlDsa87Simd>("MlDsa87Simd", c);
+        bench_key_generation::<native::MlDsa44>("native::MlDsa44", c);
+        bench_key_generation::<native::MlDsa65>("native::MlDsa65", c);
+        bench_key_generation::<native::MlDsa87>("native::MlDsa87", c);
     }
 }
 

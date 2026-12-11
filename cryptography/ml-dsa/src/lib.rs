@@ -7,11 +7,11 @@
 //! parameter set.
 //!
 //! ```text
-//!   variants                                target              implementation     builds
-//!   -------------------------------------   -----------------   ----------------   -----------------
-//!   MlDsa44, MlDsa65, MlDsa87               x86_64 or aarch64   aws-lc             ALPHA, with std
-//!   MlDsa44, MlDsa65, MlDsa87               any other           the ml-dsa crate   ALPHA, with alloc
-//!   MlDsa44Simd, MlDsa65Simd, MlDsa87Simd   any                 this crate         WIP, with alloc
+//!   variants                                            target              implementation     builds
+//!   -------------------------------------------------   -----------------   ----------------   -----------------
+//!   MlDsa44, MlDsa65, MlDsa87                           x86_64 or aarch64   aws-lc             ALPHA, with std
+//!   MlDsa44, MlDsa65, MlDsa87                           any other           the ml-dsa crate   ALPHA, with alloc
+//!   native::MlDsa44, native::MlDsa65, native::MlDsa87   any                 this crate         WIP, with alloc
 //! ```
 //!
 //! The `ml-dsa` crate is the pure Rust implementation of RustCrypto. Builds inside this repository
@@ -137,9 +137,9 @@ extern crate alloc;
 // `ALPHA` scope, which excludes the levels above `ALPHA`, that is
 // `all(commonware_stability_WIP, not(commonware_stability_ALPHA))`.
 
-// The implementation of this crate, which the `Simd` variants run.
+// The implementation of this crate, and the variants that run it.
 commonware_macros::stability_scope!(WIP {
-    mod native;
+    pub mod native;
 
     #[cfg(feature = "fuzz")]
     pub mod fuzz;
@@ -196,8 +196,4 @@ commonware_macros::stability_scope!(ALPHA, cfg(any(
     not(any(target_arch = "x86_64", target_arch = "aarch64"))
 )) {
     pub use scheme::{MlDsa44, MlDsa65, MlDsa87};
-});
-
-commonware_macros::stability_scope!(WIP {
-    pub use scheme::{MlDsa44Simd, MlDsa65Simd, MlDsa87Simd};
 });

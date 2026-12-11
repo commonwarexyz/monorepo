@@ -1,5 +1,7 @@
 //! Implementation of FIPS 204 in this crate, on the vector instructions of [commonware_simd].
 //!
+//! The variants [MlDsa44], [MlDsa65], and [MlDsa87] run it.
+//!
 //! [Native] runs key generation, signing, and verification, each as one [Operation] that [dispatch]
 //! runs on the backend of the CPU. The three share the kernels of these modules:
 //!
@@ -50,10 +52,10 @@
 //!
 //! The tests of a module run its plans from a fixed seed, and the fuzz target of the crate runs
 //! them on the inputs of the fuzzer.
-use crate::{
-    MlDsa44Simd, MlDsa65Simd, MlDsa87Simd,
-    scheme::{SEED_LENGTH, private::Backend},
-};
+// The documentation above describes the internals, so it links to the modules of the kernels.
+#![allow(rustdoc::private_intra_doc_links)]
+pub use crate::scheme::native::{MlDsa44, MlDsa65, MlDsa87};
+use crate::scheme::{SEED_LENGTH, private::Backend};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_simd::{Operation, Simd, dispatch};
@@ -61,21 +63,26 @@ use core::marker::PhantomData;
 use dsa::SigningKey;
 use params::Parameters;
 
-pub mod dsa;
-pub mod encode;
+pub(crate) mod dsa;
+pub(crate) mod encode;
 mod field;
-pub mod keccak;
-pub mod ntt;
+pub(crate) mod keccak;
+pub(crate) mod ntt;
 mod params;
-pub mod poly;
-pub mod round;
-pub mod sample;
+pub(crate) mod poly;
+pub(crate) mod round;
+pub(crate) mod sample;
 
 #[cfg(any(test, feature = "fuzz"))]
 mod backends;
 
-/// Backend that signs and verifies with the implementation of this crate.
-pub struct Native;
+// The variants name [Native] as their backend, so it must be public, and the private module keeps
+// it out of the API.
+mod implementation {
+    /// Backend that signs and verifies with the implementation of this crate.
+    pub struct Native;
+}
+pub(crate) use implementation::Native;
 
 /// [dsa::generate] as an operation that [dispatch] runs on the backend of the CPU.
 struct Generate<'a, P, const K: usize, const L: usize>(&'a [u8; SEED_LENGTH], PhantomData<P>);
@@ -185,6 +192,6 @@ macro_rules! impl_backend {
     };
 }
 
-impl_backend!(MlDsa44Simd, 4, 4);
-impl_backend!(MlDsa65Simd, 6, 5);
-impl_backend!(MlDsa87Simd, 8, 7);
+impl_backend!(MlDsa44, 4, 4);
+impl_backend!(MlDsa65, 6, 5);
+impl_backend!(MlDsa87, 8, 7);

@@ -1,7 +1,6 @@
 //! The parameter sets of FIPS 204 (Table 1).
 
-use super::field::Q;
-use crate::{MlDsa44Simd, MlDsa65Simd, MlDsa87Simd};
+use super::{MlDsa44, MlDsa65, MlDsa87, field::Q};
 
 /// Number of low bits that key generation drops from each coefficient of `t` (`d`).
 pub const D: u32 = 13;
@@ -57,7 +56,7 @@ pub trait Parameters: 'static {
         Self::CHALLENGE + 32 * Self::Z_BITS as usize * Self::L + Self::OMEGA + Self::K;
 }
 
-impl Parameters for MlDsa44Simd {
+impl Parameters for MlDsa44 {
     const K: usize = 4;
     const L: usize = 4;
     const ETA: u32 = 2;
@@ -68,7 +67,7 @@ impl Parameters for MlDsa44Simd {
     const OMEGA: usize = 80;
 }
 
-impl Parameters for MlDsa65Simd {
+impl Parameters for MlDsa65 {
     const K: usize = 6;
     const L: usize = 5;
     const ETA: u32 = 4;
@@ -79,7 +78,7 @@ impl Parameters for MlDsa65Simd {
     const OMEGA: usize = 55;
 }
 
-impl Parameters for MlDsa87Simd {
+impl Parameters for MlDsa87 {
     const K: usize = 8;
     const L: usize = 7;
     const ETA: u32 = 2;
@@ -100,22 +99,18 @@ mod tests {
     /// against Table 1 of FIPS 204.
     #[test]
     fn derived() {
-        assert_eq!(MlDsa44Simd::PUBLIC_KEY, PublicKey::<MlDsa44Simd>::SIZE);
-        assert_eq!(MlDsa65Simd::PUBLIC_KEY, PublicKey::<MlDsa65Simd>::SIZE);
-        assert_eq!(MlDsa87Simd::PUBLIC_KEY, PublicKey::<MlDsa87Simd>::SIZE);
-        assert_eq!(MlDsa44Simd::SIGNATURE, Signature::<MlDsa44Simd>::SIZE);
-        assert_eq!(MlDsa65Simd::SIGNATURE, Signature::<MlDsa65Simd>::SIZE);
-        assert_eq!(MlDsa87Simd::SIGNATURE, Signature::<MlDsa87Simd>::SIZE);
+        assert_eq!(MlDsa44::PUBLIC_KEY, PublicKey::<MlDsa44>::SIZE);
+        assert_eq!(MlDsa65::PUBLIC_KEY, PublicKey::<MlDsa65>::SIZE);
+        assert_eq!(MlDsa87::PUBLIC_KEY, PublicKey::<MlDsa87>::SIZE);
+        assert_eq!(MlDsa44::SIGNATURE, Signature::<MlDsa44>::SIZE);
+        assert_eq!(MlDsa65::SIGNATURE, Signature::<MlDsa65>::SIZE);
+        assert_eq!(MlDsa87::SIGNATURE, Signature::<MlDsa87>::SIZE);
         assert_eq!(
-            [MlDsa44Simd::BETA, MlDsa65Simd::BETA, MlDsa87Simd::BETA],
+            [MlDsa44::BETA, MlDsa65::BETA, MlDsa87::BETA],
             [78, 196, 120]
         );
         assert_eq!(
-            [
-                MlDsa44Simd::W1_BITS,
-                MlDsa65Simd::W1_BITS,
-                MlDsa87Simd::W1_BITS
-            ],
+            [MlDsa44::W1_BITS, MlDsa65::W1_BITS, MlDsa87::W1_BITS],
             [6, 4, 4]
         );
     }

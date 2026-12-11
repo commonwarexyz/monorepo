@@ -476,7 +476,7 @@ pub mod fuzz {
     //! Checks that every backend generates the same keys and signatures and accepts them.
 
     use super::*;
-    use crate::{MlDsa44Simd, MlDsa65Simd, MlDsa87Simd, native::backends};
+    use crate::native::{MlDsa44, MlDsa65, MlDsa87, backends};
     use arbitrary::{Arbitrary, Unstructured};
     use commonware_simd::Operation;
     use core::marker::PhantomData;
@@ -557,9 +557,9 @@ pub mod fuzz {
         /// Runs the check on inputs drawn from `u`.
         pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
             match self {
-                Self::MlDsa44 => Scheme::<MlDsa44Simd, 4, 4>::arbitrary(u)?.check(),
-                Self::MlDsa65 => Scheme::<MlDsa65Simd, 6, 5>::arbitrary(u)?.check(),
-                Self::MlDsa87 => Scheme::<MlDsa87Simd, 8, 7>::arbitrary(u)?.check(),
+                Self::MlDsa44 => Scheme::<MlDsa44, 4, 4>::arbitrary(u)?.check(),
+                Self::MlDsa65 => Scheme::<MlDsa65, 6, 5>::arbitrary(u)?.check(),
+                Self::MlDsa87 => Scheme::<MlDsa87, 8, 7>::arbitrary(u)?.check(),
             }
             Ok(())
         }
@@ -623,17 +623,17 @@ pub mod fuzz {
 
         #[test]
         fn verifies_z_below_bound_ml_dsa_44() {
-            verifies_z_below_bound::<MlDsa44Simd, 4, 4>();
+            verifies_z_below_bound::<MlDsa44, 4, 4>();
         }
 
         #[test]
         fn verifies_z_below_bound_ml_dsa_65() {
-            verifies_z_below_bound::<MlDsa65Simd, 6, 5>();
+            verifies_z_below_bound::<MlDsa65, 6, 5>();
         }
 
         #[test]
         fn verifies_z_below_bound_ml_dsa_87() {
-            verifies_z_below_bound::<MlDsa87Simd, 8, 7>();
+            verifies_z_below_bound::<MlDsa87, 8, 7>();
         }
 
         #[test]

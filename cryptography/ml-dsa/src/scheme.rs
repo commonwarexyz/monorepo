@@ -450,30 +450,35 @@ variant!(
     4627
 );
 
+// The variants on the implementation of this crate, which `native` exports.
 commonware_macros::stability_scope!(WIP {
-    variant!(
-        /// ML-DSA-44, NIST security category 2, on the implementation of this crate.
-        MlDsa44Simd,
-        crate::native::Native,
-        1312,
-        2420
-    );
+    pub(crate) mod native {
+        use super::*;
 
-    variant!(
-        /// ML-DSA-65, NIST security category 3, on the implementation of this crate.
-        MlDsa65Simd,
-        crate::native::Native,
-        1952,
-        3309
-    );
+        variant!(
+            /// ML-DSA-44, NIST security category 2, on the implementation of this crate.
+            MlDsa44,
+            crate::native::Native,
+            1312,
+            2420
+        );
 
-    variant!(
-        /// ML-DSA-87, NIST security category 5, on the implementation of this crate.
-        MlDsa87Simd,
-        crate::native::Native,
-        2592,
-        4627
-    );
+        variant!(
+            /// ML-DSA-65, NIST security category 3, on the implementation of this crate.
+            MlDsa65,
+            crate::native::Native,
+            1952,
+            3309
+        );
+
+        variant!(
+            /// ML-DSA-87, NIST security category 5, on the implementation of this crate.
+            MlDsa87,
+            crate::native::Native,
+            2592,
+            4627
+        );
+    }
 });
 
 // The tests run the `ml-dsa` crate through these variants on targets where the variants of the
@@ -995,7 +1000,7 @@ mod tests {
     /// Runs every test of this module on the variants `$v44`, `$v65`, and `$v87`, of ML-DSA-44,
     /// ML-DSA-65, and ML-DSA-87.
     macro_rules! variant_tests {
-        ($name:ident, $v44:ident, $v65:ident, $v87:ident) => {
+        ($name:ident, $v44:path, $v65:path, $v87:path) => {
             mod $name {
                 use super::*;
 
@@ -1176,7 +1181,12 @@ mod tests {
         MlDsa87RustCrypto
     );
     commonware_macros::stability_scope!(WIP {
-        variant_tests!(simd, MlDsa44Simd, MlDsa65Simd, MlDsa87Simd);
+        variant_tests!(
+            native,
+            crate::native::MlDsa44,
+            crate::native::MlDsa65,
+            crate::native::MlDsa87
+        );
     });
 
     #[cfg(all(
