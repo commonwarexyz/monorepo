@@ -299,8 +299,9 @@ where
         self.active_keys == 0
     }
 
-    /// Return the readable operation range `[start, end)`. `start` is the log's pruning boundary,
-    /// which a reopen relaxes to the oldest retained operation until the next prune.
+    /// Return the readable operation range `[start, end)`. `start` is the log's pruning boundary.
+    /// A reopened log starts at its oldest retained operation, which can be below the last prune
+    /// location.
     pub fn bounds(&self) -> std::ops::Range<Location> {
         let bounds = self.log.bounds();
         Location::new(bounds.start)..Location::new(bounds.end)

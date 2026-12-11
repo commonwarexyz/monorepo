@@ -1,5 +1,6 @@
 //! The frontier, the one record an authenticated journal persists besides its operations. It holds
-//! the pruning boundary and the digests pinned there. A journal without one was never pruned.
+//! the durable boundary and the digests pinned there. A journal without one has its durable
+//! boundary at genesis.
 
 use crate::{
     Context,
@@ -14,7 +15,7 @@ use commonware_utils::sequence::prefixed_u64::U64;
 /// format.
 const FRONTIER_KEY: U64 = U64::new(0, 0);
 
-/// A pruning boundary and the digests pinned there, in [`Family::nodes_to_pin`] order.
+/// A durable boundary and the digests pinned there, in [`Family::nodes_to_pin`] order.
 type Boundary<F, D> = (Location<F>, Vec<D>);
 
 /// An authenticated journal's frontier, kept in a metadata partition.
@@ -36,7 +37,7 @@ impl<F: Family, E: Context, D: Digest> Frontier<F, E, D> {
         Ok(Self { metadata })
     }
 
-    /// The pruning boundary and the digests pinned there, or genesis if none was recorded.
+    /// The durable boundary and the digests pinned there, or genesis if none was recorded.
     pub(crate) fn boundary(&self) -> Boundary<F, D> {
         self.metadata
             .get(&FRONTIER_KEY)
@@ -44,7 +45,7 @@ impl<F: Family, E: Context, D: Digest> Frontier<F, E, D> {
             .unwrap_or_default()
     }
 
-    /// The recorded pruning boundary without its pins, or genesis if none was recorded.
+    /// The durable boundary without its pins, or genesis if none was recorded.
     pub(crate) fn location(&self) -> Location<F> {
         self.metadata
             .get(&FRONTIER_KEY)
@@ -59,7 +60,7 @@ impl<F: Family, E: Context, D: Digest> Frontier<F, E, D> {
         Ok(self)
     }
 
-    /// Durably discard the pruning boundary and its pins.
+    /// Durably discard the boundary and its pins.
     pub(crate) async fn reset(self) -> Result<Self, Error> {
         if self
             .metadata
