@@ -1,0 +1,13 @@
+# Requires checkout of PR #6090 (ck/ml-dsa-simd, commit 3b7b54de9) at MONOREPO_DIR.
+[package]
+name = "mldsa_bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+commonware-cryptography = { path = "../../../../cryptography" }
+commonware-cryptography-ml-dsa = { path = "../../../../cryptography/ml-dsa" }
+commonware-math = { path = "../../../../math" }
+commonware-utils = { path = "../../../../utils" }
+ml-dsa = "0.1.0-rc.7"
+serde_json = "1"
