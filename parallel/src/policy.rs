@@ -4691,7 +4691,7 @@ mod tests {
 
     /// Unseeded bursts measure one in-flight seed per resample interval for each spawner, wrap
     /// back after a full interval if a future is leaked without dropping, re-arm immediately when
-    /// a cancelled seed drops its recorder, and keep only the first seed's round trip.
+    /// a cancelled seed drops its recorder, and keep a later seed's round trip only when lower.
     #[test]
     fn cold_spawn_burst_measures_single_seed_and_rearms_on_drop_or_interval() {
         let policy = Policy::default();
