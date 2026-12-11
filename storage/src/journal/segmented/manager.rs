@@ -3,7 +3,7 @@
 //! This module provides `Manager`, a reusable component that handles
 //! section-based blob storage, pruning, syncing, and metrics.
 
-use crate::journal::Error;
+use crate::journal::{Error, removals::Removals};
 use commonware_formatting::hex;
 use commonware_runtime::{
     Blob, Error as RError, Handle, Metrics, Removal, Storage,
@@ -21,7 +21,7 @@ use std::{
     num::{NonZeroU16, NonZeroUsize},
     sync::Arc,
 };
-use tracing::{debug, warn};
+use tracing::debug;
 
 /// List stored blob names, treating a missing partition as an empty journal.
 pub(super) async fn stored_names<E: Storage>(
@@ -260,9 +260,8 @@ pub struct Manager<E: Storage + Metrics, F: BufferFactory<E::Blob>> {
     /// the current execution. Not persisted across restarts.
     oldest_retained_section: u64,
 
-    /// Completion of the latest deletion submitted for released sections. Each deletion runs only
-    /// once the one submitted before it has succeeded, so this also covers earlier deletions.
-    removal: Option<Removal>,
+    /// Deletions submitted for released sections.
+    removals: Removals,
 
     tracked: Gauge,
     synced: Counter,
@@ -313,6 +312,7 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         let pruned = context.counter("pruned", "Number of blobs pruned");
         let _ = tracked.try_set(blobs.len());
 
+        let removals = Removals::new(cfg.partition.clone());
         Ok(Self {
             context,
             partition: cfg.partition,
@@ -321,7 +321,7 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
             ceiling,
             discarded,
             oldest_retained_section: 0,
-            removal: None,
+            removals,
             tracked,
             synced,
             pruned,
@@ -525,44 +525,25 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         Ok((self, removals))
     }
 
-    /// Submit `removals` to storage and record their completion. Storage runs them only once
-    /// the deletion submitted before them has succeeded, so a failure stops the deletions of every
-    /// later prune of this manager.
+    /// Submit `removals` to storage behind the latest deletion and record their completion, so a
+    /// failure stops the deletions of every later prune of this manager.
     pub async fn submit_removals(&mut self, removals: Vec<(String, Vec<u8>)>) -> Result<(), Error> {
-        self.check_removals()?;
-        let after = self.removal.as_ref().and_then(crate::journal::pending_after);
-        let removal = self.context.start_remove_many(removals, after).await;
-        self.removal = Some(removal);
-        Ok(())
+        self.removals.submit(&self.context, removals).await
     }
 
     /// A [Removal] that completes once every submitted deletion has.
     pub fn removals(&self) -> Removal {
-        self.removal
-            .clone()
-            .unwrap_or_else(|| Removal::ready(Ok(())))
+        self.removals.completion()
     }
 
     /// Return the failure of a submitted deletion that already finished, without waiting.
     pub fn check_removals(&self) -> Result<(), Error> {
-        match self.removal.as_ref().and_then(Removal::peek) {
-            Some(Err(err)) => Err(self.removal_failed(err)),
-            _ => Ok(()),
-        }
+        self.removals.check()
     }
 
     /// Wait for every submitted deletion, surfacing its failure.
     pub async fn wait_for_removals(&self) -> Result<(), Error> {
-        if let Some(removal) = self.removal.clone() {
-            removal.await.map_err(|err| self.removal_failed(err))?;
-        }
-        Ok(())
-    }
-
-    /// Log a failed deletion as it surfaces, since nothing observes the batch itself.
-    fn removal_failed(&self, err: RError) -> Error {
-        warn!(partition = %self.partition, %err, "removal of pruned sections failed");
-        Error::Removal(err)
+        self.removals.wait().await
     }
 
     /// Returns true when `section` is below the prune floor.

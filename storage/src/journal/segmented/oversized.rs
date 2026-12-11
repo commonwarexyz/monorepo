@@ -870,7 +870,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     /// sections may continue after this call returns, on the terms of
     /// [Mutable::prune](crate::journal::contiguous::Mutable::prune). A deletion failure
     /// surfaces from [Self::removals] and from the next prune, [Self::sync], [Self::start_sync],
-    /// [Self::sync_all], or [Self::destroy].
+    /// [Self::sync_all], [Self::value_snapshot], or [Self::destroy].
     ///
     /// A journal opened with [Self::init_with_checkpoint] waits for the deletion before this call
     /// returns. A restore from a checkpoint checks every stored section against it and cannot

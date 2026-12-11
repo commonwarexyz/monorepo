@@ -6,7 +6,6 @@
 //! complex construction that prescribes some meaning to items in the log.
 
 use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _};
-use commonware_runtime::Removal;
 use commonware_utils::Cached;
 use thiserror::Error;
 
@@ -14,15 +13,11 @@ pub mod authenticated;
 pub mod contiguous;
 pub(crate) mod durability;
 mod frame;
+pub(crate) mod removals;
 pub mod segmented;
 
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;
-
-/// The `removal` for a deletion to wait on, or `None` when it already succeeded.
-pub(crate) fn pending_after(removal: &Removal) -> Option<Removal> {
-    (!matches!(removal.peek(), Some(Ok(())))).then(|| removal.clone())
-}
 
 /// Errors that can occur when interacting with `Journal`.
 #[derive(Debug, Error)]

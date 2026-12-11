@@ -6,6 +6,7 @@ use crate::{
     journal::{
         Error,
         frame::{FrameReader, Limited, decode_item, decode_length_prefix},
+        removals::Removals,
     },
 };
 use bytes::Bytes;
@@ -209,10 +210,8 @@ pub(super) struct Writable<E: Context> {
     /// Sync of the tail's predecessor.
     tail_predecessor_sync: Option<SyncCompletion>,
 
-    /// Completion of the latest deletion submitted for released blobs, complete before any is
-    /// submitted. Each deletion runs only once the one submitted before it has succeeded, so this
-    /// also covers earlier deletions.
-    removal: Removal,
+    /// Deletions submitted for released blobs.
+    removals: Removals,
 }
 
 impl<E: Context> Writable<E> {
@@ -274,6 +273,7 @@ impl<E: Context> Writable<E> {
 
         let metrics = Metrics::new(&partition.context);
         let _ = metrics.tracked.try_set(sealed.len() + 1);
+        let removals = Removals::new(partition.name.clone());
         Ok(Self {
             partition,
             metrics,
@@ -282,7 +282,7 @@ impl<E: Context> Writable<E> {
             sealed,
             sealed_snapshot: None,
             tail_predecessor_sync: None,
-            removal: Removal::ready(Ok(())),
+            removals,
         })
     }
 
@@ -419,21 +419,15 @@ impl<E: Context> Writable<E> {
         Ok((self, removals))
     }
 
-    /// Submit `removals` to storage and record their completion. Storage runs them only once
-    /// the deletion submitted before them has succeeded, so a failure stops the deletions of every
-    /// later prune of this journal.
+    /// Submit `removals` to storage behind the latest deletion and record their completion, so a
+    /// failure stops the deletions of every later prune of this journal.
     pub(super) async fn submit_removals(
         &mut self,
         removals: Vec<(String, Vec<u8>)>,
     ) -> Result<(), Error> {
-        self.check_removals()?;
-        let after = crate::journal::pending_after(&self.removal);
-        self.removal = self
-            .partition
-            .context
-            .start_remove_many(removals, after)
-            .await;
-        Ok(())
+        self.removals
+            .submit(&self.partition.context, removals)
+            .await
     }
 
     /// Record the completion of a deletion another journal submitted together with this one's.
@@ -442,39 +436,27 @@ impl<E: Context> Writable<E> {
     /// follows the component's previous completion. Recovery prunes delete synchronously, outside
     /// any lineage, before the journal is published.
     pub(super) fn set_removal(&mut self, removal: Removal) {
-        self.removal = removal;
+        self.removals.set(removal);
     }
 
     /// A [Removal] that completes once every submitted deletion has.
     pub(super) fn removals(&self) -> Removal {
-        self.removal.clone()
+        self.removals.completion()
     }
 
     /// Whether every submitted deletion has completed successfully. Never waits.
     pub(super) fn removals_settled(&self) -> bool {
-        matches!(self.removal.peek(), Some(Ok(())))
+        self.removals.settled()
     }
 
     /// Return the failure of a submitted deletion that already finished, without waiting.
     pub(super) fn check_removals(&self) -> Result<(), Error> {
-        match self.removal.peek() {
-            Some(Err(err)) => Err(self.removal_failed(err)),
-            _ => Ok(()),
-        }
+        self.removals.check()
     }
 
     /// Wait for every submitted deletion, surfacing its failure.
     pub(super) async fn wait_for_removals(&self) -> Result<(), Error> {
-        self.removal
-            .clone()
-            .await
-            .map_err(|err| self.removal_failed(err))
-    }
-
-    /// Log a failed deletion as it surfaces, since nothing observes the batch itself.
-    fn removal_failed(&self, err: RError) -> Error {
-        warn!(partition = %self.partition.name, %err, "removal of pruned blobs failed");
-        Error::Removal(err)
+        self.removals.wait().await
     }
 
     /// Prune the oldest retained blob below logical `offset`. A sealed blob prunes through
