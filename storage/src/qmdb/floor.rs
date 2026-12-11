@@ -60,6 +60,14 @@ pub trait Policy<F: Family, K, V> {
     /// break once the walk ends.
     fn evicts(&self) -> bool;
 
+    /// Whether [`decide`](Self::decide) always returns [`Entry::keep`] without inspecting or
+    /// mutating policy state.
+    ///
+    /// Returning `true` allows the walk to relocate accepted floor updates in parallel.
+    fn always_keeps(&self) -> bool {
+        false
+    }
+
     /// How far the floor advances when the batch's writes made `made_inactive` operations
     /// inactive: one for each update they supersede and two for each delete.
     ///
@@ -328,6 +336,10 @@ impl<F: Family, K, V> Policy<F, K, V> for Proportional {
         false
     }
 
+    fn always_keeps(&self) -> bool {
+        true
+    }
+
     /// One entry per operation the batch made inactive and one for its previous commit, with
     /// unlimited skips, so the walk ends at the tip of the batch's writes unless the entries run
     /// out first.
@@ -379,6 +391,10 @@ pub struct Bounded {
 impl<F: Family, K, V> Policy<F, K, V> for Bounded {
     fn evicts(&self) -> bool {
         false
+    }
+
+    fn always_keeps(&self) -> bool {
+        true
     }
 
     fn limits(&self, _: usize) -> Limits {
