@@ -1783,8 +1783,8 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
     /// Durably persists the current state of the structure.
     ///
     /// Does not advance the recovery watermark, so reopen may replay entries above it. Use
-    /// `sync()` to advance the watermark and to ensure that a crash after this call doesn't
-    /// require any recovery.
+    /// `sync()` to advance the watermark and to ensure that a crash after this call needs no
+    /// recovery, except for storage an earlier prune released whose deletion the crash interrupts.
     pub async fn commit(mut self) -> Result<Self, Error> {
         self.0 = self.0.commit().await?;
         Ok(self)
@@ -1818,7 +1818,8 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
     }
 
     /// Durably persist the current state of the structure, ensuring no recovery is required in the
-    /// event of a crash following this call.
+    /// event of a crash following this call, except for storage an earlier prune released whose
+    /// deletion the crash interrupts (see [Self::prune]).
     ///
     /// Advances the recovery watermark to the current size.
     pub async fn sync(mut self) -> Result<Self, Error> {
