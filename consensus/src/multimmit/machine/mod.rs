@@ -116,6 +116,7 @@ pub(crate) use input::{
     StepStatus,
 };
 pub use job::Generation;
+pub(crate) use placement::PlacementHalts;
 pub(crate) use job::Issued;
 pub use producer::ProducerProgress;
 pub(crate) use producer::{

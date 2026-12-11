@@ -171,6 +171,7 @@ pub(in crate::multimmit::machine) trait Drive<S: Scheme, D: Digest> {
             Until::Quiesce => NonZeroUsize::MAX,
         };
         let status = step.status().clone();
+        let mut halts = step.placement_halts();
         let (mut effects, mut activities) = step.into_parts();
         for _ in 0..MAX_DRAIN_TURNS {
             if until != Until::Quiesce
@@ -178,13 +179,16 @@ pub(in crate::multimmit::machine) trait Drive<S: Scheme, D: Digest> {
                     .iter()
                     .any(|effect| matches!(effect, Capability::Journal(_)))
             {
-                return Step::for_tests(status, effects, activities);
+                let mut merged = Step::for_tests(status, effects, activities);
+                merged.placement_halts = halts;
+                return merged;
             }
             let cursor = self.applied_cursor();
             let result = self
                 .poll_with(budget)
                 .unwrap_or_else(|error| panic!("machine poll failed: {error}"));
             let work_remaining = self.work_remaining();
+            halts.merge(result.placement_halts);
             let (emitted, accepted) = result.into_parts();
             let quiesced = if until == Until::Quiesce {
                 !work_remaining
@@ -194,7 +198,9 @@ pub(in crate::multimmit::machine) trait Drive<S: Scheme, D: Digest> {
             effects.extend(emitted);
             activities.extend(accepted);
             if quiesced || (until == Until::CursorAdvance && self.applied_cursor() != cursor) {
-                return Step::for_tests(status, effects, activities);
+                let mut merged = Step::for_tests(status, effects, activities);
+                merged.placement_halts = halts;
+                return merged;
             }
         }
         panic!("the machine did not settle within {MAX_DRAIN_TURNS} polls ({until:?})");

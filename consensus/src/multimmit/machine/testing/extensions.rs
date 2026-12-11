@@ -9,6 +9,7 @@ use crate::multimmit::{
         },
         finality::LqcAggregateJob,
         input::{PollResult, Step, StepError, StepStatus},
+        placement::PlacementHalts,
         producer::{BuildJob, CustodyJob},
         reducer::machine::Machine,
         verification::VerifyJob,
@@ -154,6 +155,7 @@ impl<S: Scheme, D: Digest> StepExt<S, D> for Step<S, D> {
             status,
             capabilities: capabilities.into(),
             activities,
+            placement_halts: PlacementHalts::default(),
         }
     }
 }

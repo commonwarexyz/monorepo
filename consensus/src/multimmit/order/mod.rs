@@ -26,4 +26,4 @@ pub(crate) use error::Error;
 pub(crate) use lanes::Lanes;
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) use sweep::Slot;
-pub(crate) use sweep::{FinalSweep, SlotStream};
+pub(crate) use sweep::{FinalSweep, PlacedSweep, SlotStream, SweepHalt};
