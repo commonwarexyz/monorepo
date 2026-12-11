@@ -30,8 +30,8 @@ use crate::{
     Automaton,
     multimmit::{
         machine::{
-            BlockValidity, ChainEligibility, DaChoice, DaVotesOffer, EligibleRun, Generation,
-            ObservedBlock, ValidationCompletion, ValidationId, ValidationOutcome, ValidatorCommand,
+            BlockValidity, ChainEligibility, DaChoice, Generation, ObservedBlock,
+            ValidationCompletion, ValidationId, ValidationOutcome, ValidatorCommand,
         },
         scheme::Scheme,
         types::{BlockRef, ChainId, Context},
@@ -588,21 +588,11 @@ where
     /// Offers the voter this chain's current eligible run, unless it matches the last offer.
     /// Breaks once the voter stopped receiving offers.
     fn offer(&mut self) -> ControlFlow<()> {
-        let EligibleRun { run, ready_through } =
-            self.eligibility.eligible_run(self.config.pipeline_window);
-        let refs = run
-            .iter()
-            .map(|block| block.header().block_ref::<H>())
-            .collect::<Vec<_>>();
-        if refs == self.last_offer {
+        let Some(update) = self
+            .eligibility
+            .offer(self.config.pipeline_window, &mut self.last_offer)
+        else {
             return ControlFlow::Continue(());
-        }
-        self.last_offer = refs;
-        let update = DaVotesOffer {
-            generation: self.eligibility.generation(),
-            chain: self.config.chain,
-            candidates: run,
-            ready_through,
         };
         if self.config.updates.enqueue(update.into()).accepted() {
             ControlFlow::Continue(())

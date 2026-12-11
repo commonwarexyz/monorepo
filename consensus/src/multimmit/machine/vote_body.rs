@@ -23,7 +23,7 @@ use crate::{
     types::{Height, Round},
 };
 use commonware_cryptography::{Digest, Hasher};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, mem::take};
 
 /// A resumable vote-body construction for one leader block.
 pub(crate) struct VoteBodyPass<S: Scheme, D: Digest> {
@@ -218,14 +218,14 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
         pass: &mut VoteBodyPass<S, D>,
     ) -> Result<VoteBodyProgress<D>, ChainError> {
         if pass.chain == pass.leader.proposals().len() {
+            let stats = self.vote_build_stats(pass);
             let body = VoteBody::for_leader(
                 DigestedLeader::new::<H>(&pass.leader),
-                pass.positions.clone(),
-                pass.extensions.clone(),
+                take(&mut pass.positions),
+                take(&mut pass.extensions),
                 self.config,
             )
             .map_err(|_| ChainError::Context)?;
-            let stats = self.vote_build_stats(pass);
             return Ok(VoteBodyProgress::Complete { body, stats });
         }
 
