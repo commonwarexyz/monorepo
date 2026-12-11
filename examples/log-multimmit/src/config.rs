@@ -21,7 +21,7 @@ use std::{
 use thiserror::Error;
 use tracing::Level;
 
-/// Blocks a leader includes above its certified proposal anchor.
+/// How a leader selects anchors and blocks for each chain in its proposal.
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProposalPolicy {
@@ -30,6 +30,8 @@ pub enum ProposalPolicy {
     Endorsed,
     /// Include only the certified anchor.
     Certified,
+    /// Include the DA-voted frontier, anchored at the parent tip when it reaches the same block.
+    TipAnchored,
 }
 
 impl From<ProposalPolicy> for commonware_consensus::multimmit::config::ProposalPolicy {
@@ -37,6 +39,7 @@ impl From<ProposalPolicy> for commonware_consensus::multimmit::config::ProposalP
         match policy {
             ProposalPolicy::Endorsed => Self::Endorsed,
             ProposalPolicy::Certified => Self::Certified,
+            ProposalPolicy::TipAnchored => Self::TipAnchored,
         }
     }
 }
