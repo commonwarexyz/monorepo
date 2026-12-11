@@ -20,7 +20,7 @@ use crate::{
             wire::{self, Key, MAX_RECORDS, Records},
         },
         scheme::Scheme,
-        types::{Artifact, Body, CertificateId, TipRecord, TransactionBlock},
+        types::{Artifact, BlockRef, Body, CertificateId, TipRecord, TransactionBlock},
     },
 };
 use bytes::Bytes;
@@ -29,7 +29,16 @@ use commonware_cryptography::{Hasher, PublicKey, crc32};
 use commonware_resolver::Resolver;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use std::sync::Arc;
+use futures::future::BoxFuture;
+use std::{num::NonZeroU16, sync::Arc};
+
+/// The owner keeps the reply channel until it knows how to answer.
+enum Plan {
+    Drop,
+    Park,
+    Reply(Bytes),
+    Read(BoxFuture<'static, Option<Bytes>>),
+}
 
 /// Where one served value comes from.
 enum Source<E: Context, V: commonware_codec::CodecShared> {
@@ -68,144 +77,21 @@ where
             return;
         }
         let Request { key, reply } = request;
-        let budget = self.limits.max_response_bytes.get() as u64;
-        let job = match key {
-            Key::Blocks { head, len } => {
-                let mut sources = Vec::new();
-                let mut bytes = 0u64;
-                let mut cursor = head;
-                for _ in 0..len.get() {
-                    let Some(held) = self.blocks.index().get(cursor) else {
-                        break;
-                    };
-                    let size = held.encoded_len();
-                    if !sources.is_empty() && bytes + size > budget {
-                        break;
-                    }
-                    let parent = held.header.parent_ref();
-                    let Some(source) = self.block_source(cursor) else {
-                        break;
-                    };
-                    bytes += size;
-                    sources.push(source);
-                    cursor = parent;
-                }
-                if sources.is_empty() {
-                    if self.blocks.index().get(head).is_some() {
-                        self.park(Request { key, reply });
-                    }
-                    return;
-                }
-                Box::pin(async move {
-                    let mut blocks: Vec<Block<H, B>> = Vec::with_capacity(sources.len());
-                    for source in sources {
-                        blocks.push(source.get().await.ok()?);
-                    }
-                    Some(wire::encode_blocks::<H, B>(&blocks))
-                }) as futures::future::BoxFuture<'static, Option<Bytes>>
+        let plan = match key {
+            Key::Blocks { head, len } => self.plan_blocks(head, len),
+            Key::Records { before } => self.plan_records(before),
+            Key::Proofs { after } => self.plan_proof(after),
+            Key::Lqc { id } => self.plan_lqc(id),
+        };
+        let job = match plan {
+            Plan::Drop => return,
+            Plan::Park => return self.park(Request { key, reply }),
+            Plan::Reply(bytes) => {
+                let _ = reply.send(bytes);
+                self.metrics.served.inc();
+                return;
             }
-            Key::Records { before } => {
-                let index = self.proofs.index();
-                if index.record(&before).is_none() {
-                    // A server that pruned or installed a floor no longer holds older history.
-                    if self.meta.durable().floor.is_some() && index.ordinal(&before).is_none() {
-                        let pruned = wire::encode(&Records::<H::Digest>::Pruned);
-                        let _ = reply.send(pruned);
-                        self.metrics.served.inc();
-                    }
-                    return;
-                }
-                let mut sources = Vec::new();
-                let mut bytes = 0u64;
-                let mut cursor = before;
-                while sources.len() < MAX_RECORDS {
-                    let Some(entry) = self.proofs.index().record(&cursor).copied() else {
-                        break;
-                    };
-                    let size = u64::from(entry.stored.location.1).saturating_sub(CHECKSUM);
-                    if !sources.is_empty() && bytes + size > budget {
-                        break;
-                    }
-                    let source = match self.records.get(&cursor) {
-                        Some(record) => Source::Held(Part::Record(Arc::clone(record))),
-                        None => match self.part_source(entry.stored) {
-                            Some(source) => source,
-                            None => break,
-                        },
-                    };
-                    bytes += size;
-                    sources.push(source);
-                    cursor = entry.parent;
-                }
-                if sources.is_empty() {
-                    self.park(Request { key, reply });
-                    return;
-                }
-                Box::pin(async move {
-                    let mut records: Vec<Arc<TipRecord<H::Digest>>> =
-                        Vec::with_capacity(sources.len());
-                    for source in sources {
-                        match source.get().await.ok()? {
-                            Part::Record(record) => records.push(record),
-                            _ => return None,
-                        }
-                    }
-                    Some(wire::encode(&Records::Records(records)))
-                })
-            }
-            Key::Proofs { after } => {
-                let Some((id, history)) = self.served_proof(after) else {
-                    return;
-                };
-                let Some(lqc) = self.lqc_source(id) else {
-                    self.park(Request { key, reply });
-                    return;
-                };
-                let record = match self.records.get(&history) {
-                    Some(record) => Source::Held(Part::Record(Arc::clone(record))),
-                    None => {
-                        let Some(entry) = self.proofs.index().record(&history).copied() else {
-                            return;
-                        };
-                        let Some(source) = self.part_source(entry.stored) else {
-                            self.park(Request { key, reply });
-                            return;
-                        };
-                        source
-                    }
-                };
-                Box::pin(async move {
-                    let (Part::Lqc(artifact), Part::Record(record)) =
-                        (lqc.get().await.ok()?, record.get().await.ok()?)
-                    else {
-                        return None;
-                    };
-                    let Artifact::Lqc(lqc) = artifact.as_ref() else {
-                        return None;
-                    };
-                    let mut buf = Vec::with_capacity(lqc.encode_size() + record.encode_size());
-                    commonware_codec::Write::write(lqc, &mut buf);
-                    commonware_codec::Write::write(record.as_ref(), &mut buf);
-                    Some(Bytes::from(buf))
-                })
-            }
-            Key::Lqc { id } => {
-                let Some(lqc) = self.lqc_source(id) else {
-                    if self.proofs.index().lqc(&id).is_some() {
-                        self.park(Request { key, reply });
-                    }
-                    return;
-                };
-                Box::pin(async move {
-                    let Part::Lqc(artifact) = lqc.get().await.ok()? else {
-                        return None;
-                    };
-                    let Artifact::Lqc(lqc) = artifact.as_ref() else {
-                        return None;
-                    };
-                    Some(wire::encode(lqc))
-                })
-            }
+            Plan::Read(job) => job,
         };
         self.serving += 1;
         self.metrics.served.inc();
@@ -218,6 +104,143 @@ where
             },
             |()| Event::Served,
         );
+    }
+
+    fn plan_blocks(&mut self, head: BlockRef<H::Digest>, len: NonZeroU16) -> Plan {
+        let budget = self.limits.max_response_bytes.get() as u64;
+        let mut sources = Vec::new();
+        let mut bytes = 0u64;
+        let mut cursor = head;
+        for _ in 0..len.get() {
+            let Some(held) = self.blocks.index().get(cursor) else {
+                break;
+            };
+            let size = held.encoded_len();
+            if !sources.is_empty() && bytes + size > budget {
+                break;
+            }
+            let parent = held.header.parent_ref();
+            let Some(source) = self.block_source(cursor) else {
+                break;
+            };
+            bytes += size;
+            sources.push(source);
+            cursor = parent;
+        }
+        if sources.is_empty() {
+            if self.blocks.index().get(head).is_some() {
+                return Plan::Park;
+            }
+            return Plan::Drop;
+        }
+        Plan::Read(Box::pin(async move {
+            let mut blocks: Vec<Block<H, B>> = Vec::with_capacity(sources.len());
+            for source in sources {
+                blocks.push(source.get().await.ok()?);
+            }
+            Some(wire::encode_blocks::<H, B>(&blocks))
+        }))
+    }
+
+    fn plan_records(&mut self, before: H::Digest) -> Plan {
+        let budget = self.limits.max_response_bytes.get() as u64;
+        let index = self.proofs.index();
+        if index.record(&before).is_none() {
+            // A server that pruned or installed a floor no longer holds older history.
+            if self.meta.durable().floor.is_some() && index.ordinal(&before).is_none() {
+                let pruned = wire::encode(&Records::<H::Digest>::Pruned);
+                return Plan::Reply(pruned);
+            }
+            return Plan::Drop;
+        }
+        let mut sources = Vec::new();
+        let mut bytes = 0u64;
+        let mut cursor = before;
+        while sources.len() < MAX_RECORDS {
+            let Some(entry) = self.proofs.index().record(&cursor).copied() else {
+                break;
+            };
+            let size = u64::from(entry.stored.location.1).saturating_sub(CHECKSUM);
+            if !sources.is_empty() && bytes + size > budget {
+                break;
+            }
+            let source = match self.records.get(&cursor) {
+                Some(record) => Source::Held(Part::Record(Arc::clone(record))),
+                None => match self.part_source(entry.stored) {
+                    Some(source) => source,
+                    None => break,
+                },
+            };
+            bytes += size;
+            sources.push(source);
+            cursor = entry.parent;
+        }
+        if sources.is_empty() {
+            return Plan::Park;
+        }
+        Plan::Read(Box::pin(async move {
+            let mut records: Vec<Arc<TipRecord<H::Digest>>> = Vec::with_capacity(sources.len());
+            for source in sources {
+                match source.get().await.ok()? {
+                    Part::Record(record) => records.push(record),
+                    _ => return None,
+                }
+            }
+            Some(wire::encode(&Records::Records(records)))
+        }))
+    }
+
+    fn plan_proof(&mut self, after: Option<H::Digest>) -> Plan {
+        let Some((id, history)) = self.served_proof(after) else {
+            return Plan::Drop;
+        };
+        let Some(lqc) = self.lqc_source(id) else {
+            return Plan::Park;
+        };
+        let record = match self.records.get(&history) {
+            Some(record) => Source::Held(Part::Record(Arc::clone(record))),
+            None => {
+                let Some(entry) = self.proofs.index().record(&history).copied() else {
+                    return Plan::Drop;
+                };
+                let Some(source) = self.part_source(entry.stored) else {
+                    return Plan::Park;
+                };
+                source
+            }
+        };
+        Plan::Read(Box::pin(async move {
+            let (Part::Lqc(artifact), Part::Record(record)) =
+                (lqc.get().await.ok()?, record.get().await.ok()?)
+            else {
+                return None;
+            };
+            let Artifact::Lqc(lqc) = artifact.as_ref() else {
+                return None;
+            };
+            let mut buf = Vec::with_capacity(lqc.encode_size() + record.encode_size());
+            commonware_codec::Write::write(lqc, &mut buf);
+            commonware_codec::Write::write(record.as_ref(), &mut buf);
+            Some(Bytes::from(buf))
+        }))
+    }
+
+    fn plan_lqc(&mut self, id: CertificateId<H::Digest>) -> Plan {
+        let Some(lqc) = self.lqc_source(id) else {
+            if self.proofs.index().lqc(&id).is_some() {
+                return Plan::Park;
+            }
+            return Plan::Drop;
+        };
+        Plan::Read(Box::pin(async move {
+            let Part::Lqc(artifact) = lqc.get().await.ok()? else {
+                return None;
+            };
+            let Artifact::Lqc(lqc) = artifact.as_ref() else {
+                return None;
+            };
+            Some(wire::encode(lqc))
+        }))
     }
 
     /// Returns the L-QC a `Proofs` request is answered with, and its leader history.
