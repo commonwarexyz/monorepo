@@ -6686,7 +6686,7 @@ pub(crate) mod tests {
 
     /// Holds the floor and drops the handles it owns when merkleization asks for its limits. By
     /// then the batch has collected its ancestors, and it has yet to merkleize its journal batch.
-    struct ReleaseAtLimits<T>(Cell<Vec<T>>);
+    pub(crate) struct ReleaseAtLimits<T>(pub(crate) Cell<Vec<T>>);
 
     impl<F: Family, K, V, T> Policy<F, K, V> for ReleaseAtLimits<T> {
         fn evicts(&self) -> bool {
