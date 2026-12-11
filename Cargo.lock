@@ -2343,6 +2343,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-http"
+version = "2026.11.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "commonware-macros",
+ "commonware-runtime",
+ "commonware-utils",
+ "futures",
+ "futures-timer",
+ "http 1.4.2",
+ "http-body 1.1.0",
+ "http-body-util",
+ "httpdate",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "opentelemetry",
+ "opentelemetry-http",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
+ "rustls",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-rustls",
+ "tower-service",
+ "tracing",
+ "tracing-opentelemetry",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "commonware-invariants"
 version = "2026.11.0"
 dependencies = [
@@ -6633,6 +6666,7 @@ checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
