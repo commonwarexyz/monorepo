@@ -213,7 +213,7 @@ impl<N: Array, V: Variant> Scheme<N, V> {
     /// Produces a committee member that verifies like [`Self::verifier`] but also knows its
     /// own place in the participant set.
     ///
-    /// The instance cannot sign, and [`certificate::Scheme::me`] returns [`Membership::Member`] at
+    /// The instance cannot sign, and [`certificate::Roster::me`] returns [`Membership::Member`] at
     /// the position of `name` in `participants`. Returns `None` if `name` is not a
     /// participant.
     ///
@@ -765,9 +765,7 @@ impl<N: Array, V: Variant> certificate::Verifier for Scheme<N, V> {
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {}
 }
 
-impl<N: Array, V: Variant> certificate::Scheme for Scheme<N, V> {
-    type Signature = Signature<V>;
-
+impl<N: Array, V: Variant> certificate::Roster for Scheme<N, V> {
     fn me(&self) -> Option<Membership> {
         match &self.role {
             Role::Signer { share, .. } => Some(Membership::Signer(share.index)),
@@ -779,6 +777,10 @@ impl<N: Array, V: Variant> certificate::Scheme for Scheme<N, V> {
     fn participants(&self) -> &Set<Self::Name> {
         self.participants()
     }
+}
+
+impl<N: Array, V: Variant> certificate::Scheme for Scheme<N, V> {
+    type Signature = Signature<V>;
 
     fn sign<D: Digest>(&self, subject: Subject<'_, D>) -> Option<Attestation<Self>> {
         let share = self.share()?;
@@ -1041,7 +1043,7 @@ mod tests {
                 variant::{MinPk, MinSig, Variant},
             },
         },
-        certificate::{Scheme as _, Verifier as _, mocks::Fixture},
+        certificate::{Roster as _, Scheme as _, Verifier as _, mocks::Fixture},
         ed25519,
         ed25519::certificate::mocks::participants as ed25519_participants,
         sha256::Digest as Sha256Digest,

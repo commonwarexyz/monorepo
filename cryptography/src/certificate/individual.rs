@@ -441,11 +441,11 @@ macro_rules! impl_certificate_individual {
             /// Builds a committee member that verifies like [`Self::verifier`] but also knows
             /// its own place in the participant set.
             ///
-            /// The instance cannot sign, and [`Scheme::me`] returns [`Membership::Member`] at
+            /// The instance cannot sign, and [`Roster::me`] returns [`Membership::Member`] at
             /// the position of `name` in the participant set. Returns `None` if `name` is not a
             /// participant.
             ///
-            /// [`Scheme::me`]: commonware_cryptography::certificate::Scheme::me
+            /// [`Roster::me`]: commonware_cryptography::certificate::Roster::me
             /// [`Membership::Member`]: commonware_cryptography::certificate::Membership::Member
             pub fn member(
                 namespace: &[u8],
@@ -544,11 +544,9 @@ macro_rules! impl_certificate_individual {
             }
         }
 
-        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Scheme
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Roster
             for Scheme<N $(, $param)?>
         {
-            type Signature = <$private_key as $crate::Signer>::Signature;
-
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
                     .signer_index()
@@ -559,6 +557,12 @@ macro_rules! impl_certificate_individual {
             fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
                 self.generic.participants()
             }
+        }
+
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Scheme
+            for Scheme<N $(, $param)?>
+        {
+            type Signature = <$private_key as $crate::Signer>::Signature;
 
             fn sign<D: $crate::Digest>(
                 &self,
@@ -660,7 +664,7 @@ macro_rules! certificate_tests {
         use $crate::{
             Signer as _,
             certificate::{
-                AssemblyError, Attestation, Membership, Scheme as _, Signers, Subject,
+                AssemblyError, Attestation, Membership, Roster as _, Scheme as _, Signers, Subject,
                 Verifier as _, individual::Generic,
             },
             sha256::Digest as Sha256Digest,

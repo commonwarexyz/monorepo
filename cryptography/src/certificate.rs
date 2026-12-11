@@ -1,8 +1,18 @@
 //! Cryptographic primitives for generating and verifying certificates.
 //!
-//! This module provides the [`Verifier`] and [`Scheme`] traits and implementations for
-//! producing signatures, validating them (individually or in batches), assembling certificates, and
-//! verifying recovered certificates.
+//! This module provides the [`Verifier`], [`Roster`] and [`Scheme`] traits and implementations
+//! for producing signatures, validating them (individually or in batches), assembling
+//! certificates, and verifying recovered certificates.
+//!
+//! Each trait extends the one before it:
+//!
+//! ```text
+//!   Verifier   verifies certificates
+//!      ^
+//!   Roster     names the participants and the holder's own place among them
+//!      ^
+//!   Scheme     signs, verifies attestations and assembles certificates
+//! ```
 //!
 //! # Pluggable Cryptography
 //!
@@ -396,21 +406,26 @@ pub trait UnboundedCodec: Verifier {
     fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg;
 }
 
-/// Cryptographic surface for multi-party certificate schemes.
+/// A [`Verifier`] that knows the committee whose certificates it verifies.
 ///
-/// A `Scheme` extends [`Verifier`] with the signing surface: it produces attestations, validates
-/// them (individually or in batches), and assembles certificates. Implementations may override the
-/// provided defaults to take advantage of scheme-specific batching strategies.
-pub trait Scheme: Verifier {
-    /// Signature emitted by individual participants.
-    type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
-
-    /// Returns the scheme's own [`Membership`] in [`Self::participants`], or `None` if it
-    /// holds no participant identity.
+/// The roster is the ordered set of participants and the holder's own place in it.
+pub trait Roster: Verifier {
+    /// Returns the holder's own [`Membership`] in [`Self::participants`], or `None` if it holds
+    /// no participant identity.
     fn me(&self) -> Option<Membership>;
 
-    /// Returns the ordered set of participant names managed by the scheme.
+    /// Returns the ordered set of participant names.
     fn participants(&self) -> &Set<Self::Name>;
+}
+
+/// Cryptographic surface for multi-party certificate schemes.
+///
+/// A `Scheme` extends [`Roster`] with the signing surface: it produces attestations, validates
+/// them (individually or in batches), and assembles certificates. Implementations may override the
+/// provided defaults to take advantage of scheme-specific batching strategies.
+pub trait Scheme: Roster {
+    /// Signature emitted by individual participants.
+    type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
 
     /// Signs a subject, or returns `None` if the scheme cannot sign (a verifier or member
     /// instance).
@@ -1893,9 +1908,7 @@ mod tests {
     }
 
     #[cfg(feature = "bls12381")]
-    impl<S: Scheme> Scheme for Recording<S> {
-        type Signature = S::Signature;
-
+    impl<S: Scheme> Roster for Recording<S> {
         fn me(&self) -> Option<Membership> {
             self.inner.me()
         }
@@ -1903,6 +1916,10 @@ mod tests {
         fn participants(&self) -> &Set<Self::Name> {
             self.inner.participants()
         }
+    }
+
+    impl<S: Scheme> Scheme for Recording<S> {
+        type Signature = S::Signature;
 
         fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
             self.inner.sign(subject).map(Self::outer)

@@ -122,7 +122,7 @@ mod tests {
     use commonware_coding::{Config as CodingConfig, ReedSolomon, Scheme as _};
     use commonware_cryptography::{
         Committable, Digested, Digestible, Hasher,
-        certificate::{ConstantProvider, Membership, Scheme as _, mocks::Fixture},
+        certificate::{ConstantProvider, Membership, Roster as _, mocks::Fixture},
         sha256::Sha256,
     };
     use commonware_macros::{select, test_group, test_traced};

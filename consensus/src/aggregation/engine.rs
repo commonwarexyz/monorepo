@@ -13,7 +13,7 @@ use crate::{
 use commonware_codec::FixedSize as _;
 use commonware_cryptography::{
     Digest,
-    certificate::{Provider, Scheme, Verifier},
+    certificate::{Provider, Roster as _, Scheme, Verifier},
 };
 use commonware_macros::select_loop;
 use commonware_p2p::{

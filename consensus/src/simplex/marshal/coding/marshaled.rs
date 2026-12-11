@@ -121,7 +121,7 @@ use commonware_codec::Codec;
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
 use commonware_cryptography::{
     Committable, Digested, Digestible, Hasher,
-    certificate::{Provider, Scheme as _, Verifier},
+    certificate::{Provider, Roster as _, Verifier},
 };
 use commonware_macros::select;
 use commonware_parallel::Strategy;

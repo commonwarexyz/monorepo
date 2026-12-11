@@ -60,7 +60,7 @@ use commonware_cryptography::{
         primitives::{group::Share, sharing::Mode, variant::MinPk},
     },
     certificate::{
-        ConstantProvider, Membership, Provider as CertificateProvider, Scheme as _, Scoped,
+        ConstantProvider, Membership, Provider as CertificateProvider, Roster as _, Scoped,
     },
     ed25519,
     sha256::{self, Digest as Sha256Digest},

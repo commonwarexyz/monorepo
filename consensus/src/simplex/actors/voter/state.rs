@@ -1949,7 +1949,7 @@ mod tests {
     use commonware_codec::Encode as _;
     use commonware_cryptography::{
         Hasher as _,
-        certificate::{Scheme as _, mocks::Fixture},
+        certificate::{Roster as _, mocks::Fixture},
         sha256::{Digest as Sha256Digest, Sha256},
     };
     use commonware_macros::test_traced;

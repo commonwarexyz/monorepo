@@ -455,9 +455,7 @@ mod test {
         }
     }
 
-    impl certificate::Scheme for MaybeEnumerableScheme {
-        type Signature = <Scheme as certificate::Scheme>::Signature;
-
+    impl certificate::Roster for MaybeEnumerableScheme {
         fn me(&self) -> Option<certificate::Membership> {
             self.inner.me()
         }
@@ -469,6 +467,10 @@ mod test {
             );
             self.inner.participants()
         }
+    }
+
+    impl certificate::Scheme for MaybeEnumerableScheme {
+        type Signature = <Scheme as certificate::Scheme>::Signature;
 
         fn sign<D: commonware_cryptography::Digest>(
             &self,

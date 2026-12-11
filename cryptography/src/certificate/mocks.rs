@@ -681,10 +681,8 @@ macro_rules! impl_certificate_mock {
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
             const ALLOW_INVALID: bool,
-        > $crate::certificate::Scheme for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        > $crate::certificate::Roster for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
         {
-            type Signature = commonware_utils::sequence::U64;
-
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic.me()
             }
@@ -692,6 +690,16 @@ macro_rules! impl_certificate_mock {
             fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
                 self.generic.participants()
             }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            const ATTRIBUTABLE: bool,
+            const BATCHABLE: bool,
+            const ALLOW_INVALID: bool,
+        > $crate::certificate::Scheme for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        {
+            type Signature = commonware_utils::sequence::U64;
 
             fn sign<D: $crate::Digest>(
                 &self,
@@ -778,7 +786,9 @@ macro_rules! impl_certificate_mock {
 mod tests {
     use super::{Certificates, Shared, Signatures};
     use crate::{
-        certificate::{AssemblyError, Attestation, Lazy, Membership, Scheme as _, Verifier as _},
+        certificate::{
+            AssemblyError, Attestation, Lazy, Membership, Roster as _, Scheme as _, Verifier as _,
+        },
         ed25519::PublicKey as Ed25519PublicKey,
         sha256::Digest as Sha256Digest,
     };

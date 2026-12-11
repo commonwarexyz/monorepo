@@ -505,7 +505,7 @@ mod tests {
     use commonware_codec::Encode;
     use commonware_cryptography::{
         Sha256,
-        certificate::{Scheme as _, mocks::Fixture},
+        certificate::{Roster as _, mocks::Fixture},
         ed25519::PublicKey,
         sha256::Digest as Sha256Digest,
     };

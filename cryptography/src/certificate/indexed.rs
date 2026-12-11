@@ -198,7 +198,7 @@ macro_rules! impl_certificate_indexed {
 
         /// The verify-only scheme of one scope, backed by its era's native scheme.
         ///
-        /// [`me`](commonware_cryptography::certificate::Scheme::me) reports the native
+        /// [`me`](commonware_cryptography::certificate::Roster::me) reports the native
         /// scheme's [`Membership`](commonware_cryptography::certificate::Membership) so
         /// callers can inspect the committee, while
         /// [`sign`](commonware_cryptography::certificate::Scheme::sign) always returns `None`.
@@ -435,9 +435,7 @@ macro_rules! impl_certificate_indexed {
             }
         }
 
-        impl $crate::certificate::indexed::__private::certificate::Scheme for Scheme {
-            type Signature = $crate::certificate::indexed::Signature;
-
+        impl $crate::certificate::indexed::__private::certificate::Roster for Scheme {
             /// Reports the native scheme's
             /// [`Membership`](commonware_cryptography::certificate::Membership), although
             /// [`Self::sign`] never signs.
@@ -452,6 +450,10 @@ macro_rules! impl_certificate_indexed {
                     $(Self::$variant(scheme) => $crate::certificate::indexed::__private::participants(scheme),)+
                 }
             }
+        }
+
+        impl $crate::certificate::indexed::__private::certificate::Scheme for Scheme {
+            type Signature = $crate::certificate::indexed::Signature;
 
             fn sign<D: $crate::certificate::indexed::__private::Digest>(
                 &self,
@@ -608,8 +610,8 @@ mod tests {
     use crate::{
         Digest, Hasher as _, Sha256, Signer as _,
         certificate::{
-            AssemblyError, Attestation, ConstantProvider, Membership, Provider as _, Scheme as _,
-            ScopeCfg as _, Scoped, Subject, Verification, Verifier,
+            AssemblyError, Attestation, ConstantProvider, Membership, Provider as _, Roster as _,
+            Scheme as _, ScopeCfg as _, Scoped, Subject, Verification, Verifier,
         },
         ed25519::{self, PublicKey},
         secp256r1,
@@ -923,9 +925,7 @@ mod tests {
         }
     }
 
-    impl<S: crate::certificate::Scheme> crate::certificate::Scheme for Counted<S> {
-        type Signature = S::Signature;
-
+    impl<S: crate::certificate::Scheme> crate::certificate::Roster for Counted<S> {
         fn me(&self) -> Option<Membership> {
             self.inner.me()
         }
@@ -933,6 +933,10 @@ mod tests {
         fn participants(&self) -> &Set<Self::Name> {
             self.inner.participants()
         }
+    }
+
+    impl<S: crate::certificate::Scheme> crate::certificate::Scheme for Counted<S> {
+        type Signature = S::Signature;
 
         fn sign<D: Digest>(&self, _: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
             None

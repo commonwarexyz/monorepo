@@ -617,7 +617,7 @@ macro_rules! impl_certificate_bls12381_threshold {
             /// Creates a committee member that verifies like [`Self::verifier`] but also knows
             /// its own place in the participant set.
             ///
-            /// The instance cannot sign, and [`Scheme::me`] returns [`Membership::Member`] at
+            /// The instance cannot sign, and [`Roster::me`] returns [`Membership::Member`] at
             /// the position of `name` in the participant set. Returns `None` if
             /// `name` is not a participant.
             ///
@@ -626,7 +626,7 @@ macro_rules! impl_certificate_bls12381_threshold {
             /// Panics if `name` is a participant and the polynomial's participant count or
             /// degree does not match the committee and the configured fault model.
             ///
-            /// [`Scheme::me`]: commonware_cryptography::certificate::Scheme::me
+            /// [`Roster::me`]: commonware_cryptography::certificate::Roster::me
             /// [`Membership::Member`]: commonware_cryptography::certificate::Membership::Member
             pub fn member(
                 namespace: &[u8],
@@ -741,9 +741,7 @@ macro_rules! impl_certificate_bls12381_threshold {
         impl<
             N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::Scheme for Scheme<N, V> {
-            type Signature = V::Signature;
-
+        > $crate::certificate::Roster for Scheme<N, V> {
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
                     .signer_index()
@@ -754,6 +752,13 @@ macro_rules! impl_certificate_bls12381_threshold {
             fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
                 self.generic.participants()
             }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::Scheme for Scheme<N, V> {
+            type Signature = V::Signature;
 
             fn sign<D: $crate::Digest>(
                 &self,
@@ -846,7 +851,7 @@ mod tests {
                 variant::{MinPk, MinSig, Variant},
             },
         },
-        certificate::{Membership, Scheme as _, Verifier as _},
+        certificate::{Membership, Roster as _, Scheme as _, Verifier as _},
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
     };

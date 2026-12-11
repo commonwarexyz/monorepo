@@ -398,7 +398,7 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::{Committable as _, Digest as _, certificate::Scheme as _};
+    use commonware_cryptography::{Committable as _, Digest as _, certificate::Roster as _};
     use commonware_runtime::{Runner as _, deterministic};
     use commonware_utils::NZU64;
     use std::net::{IpAddr, Ipv4Addr};

@@ -19,7 +19,7 @@
 //!    by participants. All participants gossip their validated shard to peers.
 //!
 //! The engine treats a node as a participant in an epoch when its scheme for
-//! that epoch reports the node's membership through [`CertificateScheme::me`].
+//! that epoch reports the node's membership through [`Roster::me`].
 //! Signer and member schemes report it, and verifier schemes do not. A
 //! participant's assigned shard is the one at its index. A non-participant has
 //! no assigned shard.
@@ -189,7 +189,7 @@ use commonware_codec::{Codec, Decode, EncodeSize, Error as CodecError};
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
 use commonware_cryptography::{
     Committable, Digested, Digestible, Hasher,
-    certificate::{Provider, Scheme as CertificateScheme},
+    certificate::{Provider, Roster, Scheme as CertificateScheme},
 };
 use commonware_macros::select_loop;
 use commonware_p2p::{
@@ -374,7 +374,7 @@ where
     /// The scheme provider.
     ///
     /// A scheme registered for an epoch in which this node is a committee member must report
-    /// the node's membership ([`CertificateScheme::me`]) even when it cannot sign. The leader
+    /// the node's membership ([`Roster::me`]) even when it cannot sign. The leader
     /// sends each committee member the shard at its index, and the engine needs that index to
     /// accept the shard, gossip it once verified, and disperse the node's own proposals.
     pub scheme_provider: S,

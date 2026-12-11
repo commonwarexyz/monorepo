@@ -7,8 +7,8 @@ use commonware_codec::{Encode, Read, types::lazy::Lazy};
 use commonware_cryptography::{
     Digest, Hasher as _,
     certificate::{
-        self, AssemblyError, Attestation, Membership, Scheme as CertificateScheme, Verification,
-        Verifier,
+        self, AssemblyError, Attestation, Membership, Roster, Scheme as CertificateScheme,
+        Verification, Verifier,
     },
     sha256::Sha256,
 };
@@ -184,12 +184,10 @@ where
     }
 }
 
-impl<S> CertificateScheme for Scheme<S>
+impl<S> Roster for Scheme<S>
 where
     S: CertificateScheme,
 {
-    type Signature = S::Signature;
-
     fn me(&self) -> Option<Membership> {
         self.inner.me()
     }
@@ -197,6 +195,13 @@ where
     fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
         self.inner.participants()
     }
+}
+
+impl<S> CertificateScheme for Scheme<S>
+where
+    S: CertificateScheme,
+{
+    type Signature = S::Signature;
 
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
         let attestation = self.inner.sign(subject.clone())?;

@@ -533,7 +533,7 @@ macro_rules! impl_certificate_bls12381_multisig {
             /// Builds a committee member that verifies like [`Self::verifier`] but also knows
             /// its own place in the participant set.
             ///
-            /// The instance cannot sign, and [`Scheme::me`] returns [`Membership::Member`] at
+            /// The instance cannot sign, and [`Roster::me`] returns [`Membership::Member`] at
             /// the position of `name` in the participant set. Returns `None` if `name` is not a
             /// participant.
             ///
@@ -542,7 +542,7 @@ macro_rules! impl_certificate_bls12381_multisig {
             /// This function does not verify proofs of possession. The caller must verify a PoP
             /// for every BLS public key in `participants` before constructing the scheme.
             ///
-            /// [`Scheme::me`]: commonware_cryptography::certificate::Scheme::me
+            /// [`Roster::me`]: commonware_cryptography::certificate::Roster::me
             /// [`Membership::Member`]: commonware_cryptography::certificate::Membership::Member
             pub fn member(
                 namespace: &[u8],
@@ -635,9 +635,7 @@ macro_rules! impl_certificate_bls12381_multisig {
         impl<
             N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::Scheme for Scheme<N, V> {
-            type Signature = V::Signature;
-
+        > $crate::certificate::Roster for Scheme<N, V> {
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
                     .signer_index()
@@ -648,6 +646,13 @@ macro_rules! impl_certificate_bls12381_multisig {
             fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
                 self.generic.participants()
             }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::Scheme for Scheme<N, V> {
+            type Signature = V::Signature;
 
             fn sign<D: $crate::Digest>(
                 &self,
@@ -737,7 +742,7 @@ mod tests {
             ops::compute_public,
             variant::{MinPk, MinSig, Variant},
         },
-        certificate::{Attestation, Membership, Scheme as _, Verifier as _},
+        certificate::{Attestation, Membership, Roster as _, Scheme as _, Verifier as _},
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
     };
