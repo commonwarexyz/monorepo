@@ -160,6 +160,15 @@ impl<'a, S: Clone + PartialEq> Local<'a, S> {
             .cloned()
     }
 
+    /// Returns `pair` as it is dialed: a candidate without an own suite takes the one
+    /// [Self::retained] gives, if any.
+    fn dialed(&self, mut pair: Pair<S>) -> Pair<S> {
+        if pair.own.is_none() {
+            pair.own = self.retained(&pair.peer);
+        }
+        pair
+    }
+
     /// Returns the suite tracked peer set `index` registers for the local node, if it names it.
     fn at(&self, index: u64) -> Option<&S> {
         self.own
@@ -658,8 +667,8 @@ pub struct Dialing<S> {
     /// is dialed under next ([Self::target]).
     position: usize,
 
-    /// The candidates as of the last registered peer set. A registration that changes them
-    /// returns the next dial to the first ([Self::reorder]).
+    /// The pairs the peer is dialed under as of the last registered peer set. A registration
+    /// that changes them returns the next dial to the first ([Self::reorder]).
     order: Vec<Pair<S>>,
 
     /// The earliest time we are willing to reserve this peer again.
@@ -720,11 +729,8 @@ impl<S: Clone + PartialEq> Dialing<S> {
     ) -> Option<Pair<S>> {
         let candidates = local.candidates(registered, latest);
         let ahead = self.sessions.ahead(&candidates);
-        let mut pair = ahead.get(self.position % ahead.len().max(1))?.clone();
-        if pair.own.is_none() {
-            pair.own = local.retained(&pair.peer);
-        }
-        Some(pair)
+        let pair = ahead.get(self.position % ahead.len().max(1))?.clone();
+        Some(local.dialed(pair))
     }
 
     /// Return the pairs the peer may complete a handshake under at `now`, most preferred first:
@@ -773,19 +779,32 @@ impl<S: Clone + PartialEq> Dialing<S> {
         }
     }
 
-    /// Notes the candidates once a peer set is registered and the sets it evicts are gone. If
-    /// the registration changed them, the next dial starts again at the first candidate. A
-    /// registration that leaves them as they were keeps the place of the next dial.
+    /// Notes the pairs the peer is dialed under once a peer set is registered and the sets it
+    /// evicts are gone. If the registration changed them, the next dial starts again at the
+    /// first. A registration that leaves them as they were keeps the place of the next dial.
     ///
     /// ```text
-    ///   candidates     (b, b) (a, a)     the dial of (b, b) failed, (a, a) is next
-    ///   a set of a     (a, a) (b, b)     changed, (a, a) is next as the first candidate
+    ///   dialed pairs   (b, b) (a, a)     the dial of (b, b) failed, (a, a) is next
+    ///   a set of a     (a, a) (b, b)     changed, (a, a) is next as the first pair
     ///   a set of b     (b, b) (a, a)     changed again, (b, b) is next
     /// ```
+    ///
+    /// The pairs are compared as they are dialed ([Self::target]). A candidate without an own
+    /// suite is dialed with the own suite the node retains, so the eviction of the last set
+    /// that registered that suite leaves the pair as it was:
+    ///
+    /// ```text
+    ///   tracked sets register a for the node     candidate (a, b)       dialed (a, b)
+    ///   no tracked set does, a is retained       candidate (any, b)     dialed (a, b)
+    /// ```
     pub fn reorder(&mut self, registered: &[(u64, S)], latest: Option<&S>, local: &Local<'_, S>) {
-        let candidates = local.candidates(registered, latest);
-        if candidates != self.order {
-            self.order = candidates;
+        let order: Vec<_> = local
+            .candidates(registered, latest)
+            .into_iter()
+            .map(|pair| local.dialed(pair))
+            .collect();
+        if order != self.order {
+            self.order = order;
             self.position = 0;
         }
     }
@@ -1029,6 +1048,7 @@ impl<N: Array> Default for Dialable<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_runtime::{Runner as _, deterministic};
     use rstest::rstest;
 
     /// Returns the pair of own suite `own` and peer suite `peer`.
@@ -1118,6 +1138,73 @@ mod tests {
             assert!(sessions.ahead(&candidates).is_empty());
             assert!(sessions.open(&[5], &candidates, &local).is_empty());
         }
+    }
+
+    /// Checks that a registration that leaves the pairs a peer is dialed under as they were
+    /// keeps the place of the next dial, also when it changes how a candidate spells the own
+    /// suite. Set 0 gives the node key 11 under protocol 1. Once it is evicted no tracked set
+    /// names the node under that protocol, so the preferred pair has no own suite, and the dial
+    /// still runs under the retained key 11. A registration that gives the node another key
+    /// changes the pairs and returns the next dial to the first.
+    ///
+    /// ```text
+    ///   tracked sets     dialed pairs          next dial
+    ///   0, 1, 2          (11, 12) (21, 22)     (21, 22), the dial of (11, 12) failed
+    ///   1, 2, 3          (11, 12) (21, 22)     (21, 22)
+    ///   2, 3, 4          (13, 12)              (13, 12)
+    /// ```
+    #[test]
+    fn test_dial_position_stays_while_the_dialed_pairs_stay() {
+        deterministic::Runner::default().start(|mut context| async move {
+            // Set 0 names the node under protocol 1, set 1 names both ends under protocol 2,
+            // and set 2 names the peer under protocol 1.
+            let peer = [(1, 22), (2, 12)];
+            let own = [(0, 11), (1, 21)];
+            let last = [11, 21];
+            let local = Local::new(&own, &last, same_protocol);
+            let mut dialing = Dialing::new();
+            dialing.reorder(&peer, Some(&12), &local);
+
+            // The dial of the preferred pair fails, so the pair of set 1 is next.
+            assert_eq!(dialing.target(&peer, Some(&12), &local), Some(pair(11, 12)));
+            assert_eq!(
+                dialing.reserve(
+                    &mut context,
+                    Duration::ZERO,
+                    0,
+                    pair(11, 12),
+                    None,
+                    &[12, 22]
+                ),
+                ReserveResult::Reserved
+            );
+            assert!(dialing.release(0, true));
+            assert_eq!(dialing.target(&peer, Some(&12), &local), Some(pair(21, 22)));
+
+            // Set 3 names neither end and evicts set 0. The node still dials the newest suite
+            // of the peer with key 11, so the pair of set 1 stays next.
+            let own = [(1, 21)];
+            let local = Local::new(&own, &last, same_protocol);
+            assert_eq!(
+                local.candidates(&peer, Some(&12)),
+                [
+                    Pair {
+                        own: None,
+                        peer: 12
+                    },
+                    pair(21, 22)
+                ]
+            );
+            dialing.reorder(&peer, Some(&12), &local);
+            assert_eq!(dialing.target(&peer, Some(&12), &local), Some(pair(21, 22)));
+
+            // Set 4 gives the node key 13 under protocol 1 and evicts set 1. The dialed pairs
+            // change, so the next dial starts again at the first.
+            let (peer, own, last) = ([(2, 12)], [(4, 13)], [21, 13]);
+            let local = Local::new(&own, &last, same_protocol);
+            dialing.reorder(&peer, Some(&12), &local);
+            assert_eq!(dialing.target(&peer, Some(&12), &local), Some(pair(13, 12)));
+        });
     }
 
     /// Checks that a session under the most preferred pair cannot be replaced, that a more

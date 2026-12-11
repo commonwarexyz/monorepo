@@ -3431,6 +3431,74 @@ mod tests {
         });
     }
 
+    /// Checks that a registration that leaves the pairs a peer is dialed under as they were
+    /// keeps the place of the next dial. Set 0 alone names the node under protocol 1. A set
+    /// that names neither end evicts it. The node still dials the newest suite of the peer with
+    /// the key set 0 gave it, so the pair of set 1 stays next.
+    ///
+    /// ```text
+    ///   tracked sets     dialed pairs          next dial
+    ///   0, 1, 2          (11, 12) (21, 22)     (21, 22), the dial of (11, 12) failed
+    ///   1, 2, 3          (11, 12) (21, 22)     (21, 22)
+    /// ```
+    #[test]
+    fn test_dial_position_stays_while_the_dialed_pairs_stay() {
+        deterministic::Runner::default().start(|context| async move {
+            // Suites pair when they have the same tens digit, which stands for the protocol.
+            let config = super::Config {
+                allow_private_ips: true,
+                allow_dns: true,
+                bypass_ip_check: false,
+                max_sets: std::num::NonZeroUsize::new(3).unwrap(),
+                peer_connection_cooldown: SUITED_COOLDOWN,
+                block_duration: Duration::from_secs(100),
+            };
+            let mut directory: Directory<_, _, u8> = Directory::init(
+                context.child("directory"),
+                ed25519::PrivateKey::from_seed(0).public_key(),
+                config,
+                new_releaser(context.child("releaser")),
+                |own, peer| own / 10 == peer / 10,
+            );
+            let (peer, _) = suited_peer();
+            directory.track(0, pairing(Some(11), None)).unwrap();
+            directory.track(1, pairing(Some(21), Some(22))).unwrap();
+            directory.track(2, pairing(None, Some(12))).unwrap();
+
+            // The dial of the preferred pair fails, so the pair of set 1 is next.
+            let (failed, _, pair) = directory.dial(&peer).expect("peer must reserve");
+            assert_eq!(
+                pair,
+                Pair {
+                    own: Some(11),
+                    peer: 12
+                }
+            );
+            assert!(directory.release(failed.metadata().clone(), failed.id()));
+
+            // Set 3 names neither end and evicts set 0.
+            let other = (
+                ed25519::PrivateKey::from_seed(2).public_key(),
+                (
+                    addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1236)),
+                    31,
+                ),
+            );
+            directory
+                .track(3, TrackedPeers::from(Map::try_from([other]).unwrap()))
+                .unwrap();
+            context.sleep(SUITED_COOLDOWN * 2).await;
+            let (_reservation, _, pair) = directory.dial(&peer).expect("peer must reserve");
+            assert_eq!(
+                pair,
+                Pair {
+                    own: Some(21),
+                    peer: 22
+                }
+            );
+        });
+    }
+
     /// Checks what a node that no tracked set names admits from a peer that is one set behind.
     /// The link runs under the oldest suite of the peer. The peer dials under its middle suite,
     /// which is ahead of the link, and is admitted under any own key. Once the link runs under
