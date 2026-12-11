@@ -2149,34 +2149,6 @@ fn test_completed_dedicated_worker_does_not_close_sibling_registry() {
 }
 
 #[test]
-fn test_workers_share_the_runner_spin_calibration() {
-    for spinner in [SpinnerConfig::disabled(), SpinnerConfig::default()] {
-        let enabled = spinner.budget_us != 0;
-        let cfg = config().with_worker_threads(2).with_idle_spinner(spinner);
-        Runner::new(cfg).start(|context| async move {
-            // Pool workers, a dedicated worker and a blocking worker all
-            // build their spinners from the runner's calibration.
-            context
-                .child("dedicated")
-                .dedicated()
-                .spawn(|_| async {})
-                .await
-                .unwrap();
-            context
-                .child("blocking")
-                .shared(true)
-                .spawn(|_| async {})
-                .await
-                .unwrap();
-            assert_eq!(
-                context.shared.spin_calibration.measured().is_some(),
-                enabled
-            );
-        });
-    }
-}
-
-#[test]
 fn test_completed_workers_release_tracking_before_subsequent_launches() {
     Runner::new(config()).start(|context| async move {
         for _ in 0..8 {

@@ -20,19 +20,16 @@
 //! near-miss cost is higher. The floor decays gently on misses (1/16 per miss)
 //! so it doesn't stay pinned after a workload shift.
 //!
-//! A calibration converts user-facing microsecond configuration into iteration
-//! counts. Enabled spinners that share a [`Calibration`] use the rate that the
-//! first of them measures, so a runner calibrates at most once however many
-//! workers it starts. The caller provides a probe function with the same cost
-//! profile as the real spin condition so calibration accounts for
-//! per-iteration condition overhead. The measurement keeps the fastest of a
-//! few rounds, so a thread preempted during one round does not shorten every
-//! sharer's spins.
+//! A one-time calibration at construction converts user-facing microsecond
+//! configuration into iteration counts. The caller provides a probe function
+//! with the same cost profile as the real spin condition so calibration
+//! accounts for per-iteration condition overhead. The measurement keeps the
+//! fastest of a few rounds, so a thread preempted during one round does not
+//! shorten the spins of every clone. A clone keeps the calibration and the
+//! adaptive state, so cloning an unused spinner gives another worker the same
+//! rate and the initial budget without calibrating again.
 
-use std::{
-    sync::OnceLock,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 /// Number of iterations in each round of the calibration loop.
 const CALIBRATION_ROUND_ITERATIONS: usize = 25_000;
@@ -78,28 +75,16 @@ impl Default for Config {
     }
 }
 
-/// Iterations per microsecond of a spin condition, measured by the first
-/// enabled spinner and reused by every later one that shares it.
-///
-/// The rate comes from the fastest round on the measuring thread, so a spin on
-/// a slower or busier core lasts longer than its configured microseconds,
-/// still bounded by its iteration count.
-#[derive(Default)]
-pub struct Calibration(OnceLock<usize>);
-
-impl Calibration {
-    /// Return the shared rate, measuring it with `probe` if no spinner has.
-    /// A concurrent caller waits for the measurement in progress.
-    fn rate(&self, probe: impl Fn() -> bool) -> usize {
-        *self.0.get_or_init(|| calibrate(probe))
-    }
-}
-
 /// Adaptive spin budget controller.
 ///
 /// Call [`Spinner::spin`] with a condition to busy-wait up to the current
 /// budget. On a miss, call [`Spinner::on_wake`] after the fallback park
 /// returns, the spinner uses the park duration to adjust its budget.
+///
+/// The rate comes from the fastest calibration round on the calibrating
+/// thread, so a clone that spins on a slower or busier core spins longer than
+/// its configured microseconds, still bounded by its iteration count.
+#[derive(Clone)]
 pub struct Spinner {
     /// Current spin budget, in iterations.
     budget: usize,
@@ -121,14 +106,13 @@ pub struct Spinner {
 }
 
 impl Spinner {
-    /// Create a new spinner. An enabled spinner uses the rate of
-    /// `calibration`, and the first one to share it runs the calibration loop
-    /// with `probe` to measure the per-iteration cost of the real spin
-    /// condition. A disabled spinner leaves `calibration` untouched. The probe
-    /// should have the same cost as the condition passed to [`Spinner::spin`].
+    /// Create a new spinner. An enabled spinner runs a one-time calibration
+    /// loop using `probe` to measure the per-iteration cost of the real spin
+    /// condition, and a disabled one skips it. The probe should have the same
+    /// cost as the condition passed to [`Spinner::spin`].
     ///
     /// Panics if `budget_us > max_budget_us`.
-    pub fn new(cfg: &Config, calibration: &Calibration, probe: impl Fn() -> bool) -> Self {
+    pub fn new(cfg: &Config, probe: impl Fn() -> bool) -> Self {
         assert!(
             cfg.budget_us <= cfg.max_budget_us,
             "spinner budget_us ({}) must not exceed max_budget_us ({})",
@@ -140,7 +124,7 @@ impl Spinner {
         let iters_per_us = if cfg.budget_us == 0 {
             0
         } else {
-            calibration.rate(probe)
+            calibrate(probe)
         };
         let min_budget = cfg.budget_us.saturating_mul(iters_per_us);
         Self {
@@ -229,14 +213,6 @@ fn calibrate(probe: impl Fn() -> bool) -> usize {
 }
 
 #[cfg(test)]
-impl Calibration {
-    /// The rate, if an enabled spinner has measured it.
-    pub(crate) fn measured(&self) -> Option<usize> {
-        self.0.get().copied()
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::{cell::Cell, thread};
@@ -249,9 +225,9 @@ mod tests {
         }
     }
 
-    /// A spinner with `cfg` and a calibration of its own.
+    /// A calibrated spinner with `cfg`.
     fn spinner() -> Spinner {
-        Spinner::new(&cfg(), &Calibration::default(), || false)
+        Spinner::new(&cfg(), || false)
     }
 
     #[test]
@@ -276,21 +252,27 @@ mod tests {
     }
 
     #[test]
-    fn test_spinners_share_one_calibration() {
-        let calibration = Calibration::default();
+    fn test_clones_of_an_unused_spinner_skip_calibration_and_start_afresh() {
+        let calibration = CALIBRATION_ROUNDS * CALIBRATION_ROUND_ITERATIONS;
         let probes = Cell::new(0);
-        let probe = || {
+        let unused = Spinner::new(&cfg(), || {
             probes.set(probes.get() + 1);
             false
-        };
+        });
+        assert_eq!(probes.get(), calibration);
 
-        // Only the first spinner runs the calibration loop.
-        let iterations = CALIBRATION_ROUNDS * CALIBRATION_ROUND_ITERATIONS;
-        let first = Spinner::new(&cfg(), &calibration, probe);
-        assert_eq!(probes.get(), iterations);
-        let second = Spinner::new(&cfg(), &calibration, probe);
-        assert_eq!(probes.get(), iterations);
-        assert_eq!(first.iters_per_us, second.iters_per_us);
+        // One clone adapts without affecting the spinner it came from.
+        let mut first = unused.clone();
+        first.spin(|| true);
+        assert!(first.budget > unused.budget);
+
+        // Another starts from the initial budget with the same rate, and no
+        // clone ran the calibration loop again.
+        let second = unused.clone();
+        assert_eq!(second.budget, unused.min_budget);
+        assert_eq!(second.near_miss_floor, unused.min_budget);
+        assert_eq!(second.iters_per_us, unused.iters_per_us);
+        assert_eq!(probes.get(), calibration);
     }
 
     #[test]
@@ -398,22 +380,15 @@ mod tests {
                 max_budget_us: 50,
                 quick_wake_us: 50,
             },
-            &Calibration::default(),
             || false,
         );
     }
 
     #[test]
     fn test_disabled_spinner() {
-        let calibration = Calibration::default();
-        let mut s = Spinner::new(&Config::disabled(), &calibration, || {
+        let mut s = Spinner::new(&Config::disabled(), || {
             panic!("disabled spinning must skip calibration")
         });
         assert!(!s.spin(|| true));
-
-        // The first enabled spinner measures the rate.
-        assert!(calibration.measured().is_none());
-        let enabled = Spinner::new(&cfg(), &calibration, || false);
-        assert_eq!(calibration.measured(), Some(enabled.iters_per_us));
     }
 }
