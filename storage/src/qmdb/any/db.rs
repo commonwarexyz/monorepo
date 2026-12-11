@@ -802,14 +802,13 @@ where
     /// Begin durably persisting the journal state published by prior [`Db::apply_batch`] calls.
     ///
     /// Awaiting the returned [Handle] provides the same durability guarantee as [Self::commit].
-    /// Also makes a best-effort attempt to bound the recovery needed on startup. Use
-    /// [Self::sync] to guarantee none is needed. A new call waits for the current tail's prior
-    /// data sync (and offsets sync for variable journals) before starting its own (joining any
-    /// pending rollover on the returned handle), and for the prior watermark sync only if it
-    /// starts a new one. Failures of the deferred durability work surface on the returned handle.
-    /// A failed data sync also fails the next durability operation. A failed offsets or
-    /// recovery-watermark sync is not observed by [Self::commit] and resurfaces on the next
-    /// [Self::sync].
+    /// Also makes a best-effort attempt to bound the recovery needed on startup. See [Self::sync]
+    /// for its stronger recovery guarantee. A new call waits for the current tail's prior data sync
+    /// (and offsets sync for variable journals) before starting its own (joining any pending
+    /// rollover on the returned handle), and for the prior watermark sync only if it starts a new
+    /// one. Failures of the deferred durability work surface on the returned handle. A failed data
+    /// sync also fails the next durability operation. A failed offsets or recovery-watermark sync
+    /// is not observed by [Self::commit] and resurfaces on the next [Self::sync].
     #[tracing::instrument(
         name = "qmdb.any.db.start_sync",
         level = "info",

@@ -476,8 +476,8 @@ where
     /// Begin durably persisting the current db state to disk.
     ///
     /// Awaiting the returned [Handle] provides the same durability guarantee as [Self::commit],
-    /// plus a best-effort attempt to bound the recovery needed on reopen. Use [Self::sync] to
-    /// guarantee none is needed. A new sync waits for the prior sync before starting. Failures
+    /// plus a best-effort attempt to bound the recovery needed on reopen. See [Self::sync] for its
+    /// stronger recovery guarantee. A new sync waits for the prior sync before starting. Failures
     /// of the deferred durability work surface on the returned handle and the next durability
     /// operation. When nothing new must be appended, the handle still proves the current tip
     /// durable and resurfaces any retained sync failure.
