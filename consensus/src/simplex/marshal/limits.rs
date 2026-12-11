@@ -57,6 +57,7 @@ mod tests {
             },
             scheme::{
                 Scheme, bls12381_multisig, bls12381_threshold, ed25519, fn_dsa, ml_dsa, secp256r1,
+                slh_dsa,
             },
             types::{Finalization, Notarization, Proposal, Subject},
         },
@@ -73,6 +74,7 @@ mod tests {
     };
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
+    use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
     use commonware_math::algebra::Random as _;
     use commonware_parallel::Sequential;
     use commonware_resolver::p2p::{MAX_RESPONSE_OVERHEAD, REQUEST_OVERHEAD};
@@ -212,6 +214,10 @@ mod tests {
         );
         check_encoding::<StandardVariant, _>(
             fn_dsa::fixture::<FnDsa512, _>(&mut rng, NAMESPACE, 4),
+            0,
+        );
+        check_encoding::<StandardVariant, _>(
+            slh_dsa::fixture::<SlhDsaBlake3_128f, _>(&mut rng, NAMESPACE, 4),
             0,
         );
         check_encoding::<StandardVariant, _>(

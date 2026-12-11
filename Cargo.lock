@@ -2013,6 +2013,7 @@ dependencies = [
  "commonware-cryptography",
  "commonware-cryptography-fn-dsa",
  "commonware-cryptography-ml-dsa",
+ "commonware-cryptography-slh-dsa",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2214,6 +2215,29 @@ dependencies = [
  "commonware-utils",
  "rand_core 0.10.1",
  "rstest",
+ "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-slh-dsa"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "blake3",
+ "bytes",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-formatting",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-parallel",
+ "commonware-simd",
+ "commonware-utils",
+ "rand_core 0.10.1",
+ "rstest",
+ "sha2 0.11.0",
+ "sha3",
  "zeroize",
 ]
 

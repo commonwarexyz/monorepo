@@ -25,6 +25,7 @@ commonware-coding.workspace = true
 commonware-cryptography = { workspace = true, features = ["bls12381"] }
 commonware-cryptography-fn-dsa.workspace = true
 commonware-cryptography-ml-dsa.workspace = true
+commonware-cryptography-slh-dsa.workspace = true
 commonware-formatting.workspace = true
 commonware-macros.workspace = true
 commonware-math.workspace = true
@@ -38,6 +39,7 @@ thiserror.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
+commonware-cryptography-slh-dsa = { workspace = true, features = ["std"] }
 commonware-macros = { workspace = true, features = ["std"] }
 commonware-p2p.workspace = true
 commonware-parallel = { workspace = true, features = ["std"] }
@@ -80,6 +82,7 @@ arbitrary = [
 	"commonware-coding/arbitrary",
 	"commonware-cryptography-fn-dsa/arbitrary",
 	"commonware-cryptography-ml-dsa/arbitrary",
+	"commonware-cryptography-slh-dsa/arbitrary",
 	"commonware-cryptography/arbitrary",
 	"commonware-math/arbitrary",
 	"commonware-p2p/arbitrary",

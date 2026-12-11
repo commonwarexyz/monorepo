@@ -25,7 +25,9 @@ mod tests {
     use super::*;
     use crate::{
         simplex::{
-            scheme::{bls12381_multisig, bls12381_threshold, ed25519, fn_dsa, ml_dsa, secp256r1},
+            scheme::{
+                bls12381_multisig, bls12381_threshold, ed25519, fn_dsa, ml_dsa, secp256r1, slh_dsa,
+            },
             types::{
                 Certificate, Finalization, Finalize, Notarization, Notarize, Nullification,
                 Nullify, Proposal, Vote,
@@ -41,6 +43,7 @@ mod tests {
     };
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
+    use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_resolver::p2p::{MAX_RESPONSE_OVERHEAD, REQUEST_OVERHEAD};
@@ -168,6 +171,17 @@ mod tests {
     fn widest_encodings_fn_dsa() {
         for participants in PARTICIPANTS {
             check(fn_dsa::fixture::<FnDsa512, _>(
+                &mut test_rng(),
+                NAMESPACE,
+                participants,
+            ));
+        }
+    }
+
+    #[test]
+    fn widest_encodings_slh_dsa() {
+        for participants in PARTICIPANTS {
+            check(slh_dsa::fixture::<SlhDsaBlake3_128f, _>(
                 &mut test_rng(),
                 NAMESPACE,
                 participants,
