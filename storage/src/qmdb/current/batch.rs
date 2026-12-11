@@ -1356,8 +1356,9 @@ mod tests {
         mmb, mmr,
         qmdb::{
             ProofExt,
+            any::batch::tests::ReleaseAtLimits,
             current::{tests::fixed_config, unordered::fixed},
-            floor::{Decision, Entry, Hold, Limits},
+            floor::Hold,
         },
         translator::OneCap,
         utils::detached::block_strategy,
@@ -1366,8 +1367,9 @@ mod tests {
     use commonware_macros::test_traced;
     use commonware_parallel::{Rayon, Sequential, mocks::Explorer, rayon::ThreadPoolBuilder};
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-    use commonware_utils::{NZUsize, bitmap::Prunable as BitMap, sync::Mutex};
+    use commonware_utils::{NZUsize, bitmap::Prunable as BitMap};
     use std::{
+        cell::Cell,
         collections::BTreeMap,
         future::Future as _,
         task::Context as TaskContext,
@@ -2304,28 +2306,6 @@ mod tests {
         });
     }
 
-    /// A floor policy that holds the floor and drops its batch when the floor walk asks for its
-    /// limits, which a merkleize does after it has prepared its any layer.
-    struct DropOnLimits<T>(Mutex<Option<T>>);
-
-    impl<F: merkle::Family, K, V, T> Policy<F, K, V> for DropOnLimits<T> {
-        fn evicts(&self) -> bool {
-            false
-        }
-
-        fn limits(&self, _: usize) -> Limits {
-            self.0.lock().take();
-            Limits {
-                entries: 0,
-                skips: 0,
-            }
-        }
-
-        fn decide<'a>(&mut self, entry: Entry<'a, F, K, V>) -> Decision<'a, V> {
-            entry.stop()
-        }
-    }
-
     /// Merkleize a grandchild that writes `keys` while the last handle to its unapplied
     /// grandparent is dropped. Its canonical root must be the one computed with the grandparent
     /// alive, and the one a rebuild from storage computes after the chain is applied. `grafts` is
@@ -2337,7 +2317,8 @@ mod tests {
         grafts: bool,
         direct: bool,
     ) {
-        // Commit three complete chunks, so rewriting committed keys overwrites grafted nodes.
+        // Commit three grafted chunks (two grafted peaks) on both MMR and MMB, so the grandparent
+        // can overwrite a grafted peak the grandchild leaves untouched.
         let partition = "dropped-grafted-ancestor";
         let mut db = TestDb::<F, 32>::init(
             ctx.child("storage"),
@@ -2346,23 +2327,26 @@ mod tests {
         )
         .await
         .unwrap();
-        let seed = write_keys(db.new_batch(), 0..800, 0)
+        let seed = write_keys(db.new_batch(), 0..900, 0)
             .merkleize_with(&db, &mut Hold)
             .await
             .unwrap();
         db = db.apply_batch(seed).await.unwrap();
         db = db.commit().await.unwrap();
+        assert_eq!(db.grafted_tree.peaks().count(), 2);
 
         // The grandparent overwrites grafted nodes, and the parent adds one key.
         let grandparent = write_keys(db.new_batch(), 0..8, 1)
             .merkleize_with(&db, &mut Hold)
             .await
             .unwrap();
-        assert!(!grandparent.grafted_nodes().is_empty());
+        let grandparent_nodes = grandparent.grafted_nodes();
+        assert!(!grandparent_nodes.is_empty());
         let parent = write_keys(grandparent.new_batch::<Sha256>(), 1000..1001, 2)
             .merkleize_with(&db, &mut Hold)
             .await
             .unwrap();
+        assert!(parent.grafted_nodes().is_empty());
         let expected = write_keys(parent.new_batch::<Sha256>(), keys.clone(), 3)
             .merkleize_with(&db, &mut Hold)
             .await
@@ -2370,13 +2354,20 @@ mod tests {
             .root();
 
         // Drop the last grandparent handle while the child is merkleized.
-        let mut policy = DropOnLimits(Mutex::new(Some(grandparent)));
+        let dropped = Arc::downgrade(&grandparent);
+        let mut policy = ReleaseAtLimits(Cell::new(vec![grandparent]));
         let child = write_keys(parent.new_batch::<Sha256>(), keys, 3)
             .merkleize_with(&db, &mut policy)
             .await
             .unwrap();
-        assert!(policy.0.lock().is_none());
-        assert_eq!(!child.grafted_nodes().is_empty(), grafts);
+        assert!(dropped.upgrade().is_none());
+        let child_nodes = child.grafted_nodes();
+        assert_eq!(!child_nodes.is_empty(), grafts);
+        assert!(
+            grandparent_nodes
+                .iter()
+                .any(|(pos, _)| child_nodes.iter().all(|(p, _)| p != pos))
+        );
         assert_eq!(child.root(), expected);
         check_frontier(&child, &db);
 
