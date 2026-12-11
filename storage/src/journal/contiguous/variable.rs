@@ -2141,6 +2141,14 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         let target = self
             .blobs
             .prune_target(min_position, self.items_per_blob.get());
+
+        // A prune that releases no blob and leaves the boundary where it was changes nothing, so
+        // it reads no offset and touches neither journal.
+        let start = min_position.clamp(self.bounds.start, self.bounds.end);
+        if target.is_none() && start == self.bounds.start {
+            return Ok((self, false));
+        }
+
         if let Some((min_blob, _)) = target {
             // Make all data durable before removing any. The prune target may be justified by an
             // appended-but-unflushed item (e.g. a consumer's commit record), and removals are
@@ -2168,13 +2176,6 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
                 halted.store(true, Ordering::Release);
                 std::future::pending::<()>().await;
             }
-        }
-
-        // A prune that releases no blob and leaves the boundary where it was changes nothing, so
-        // it reads no offset and touches neither journal.
-        let start = min_position.clamp(self.bounds.start, self.bounds.end);
-        if target.is_none() && start == self.bounds.start {
-            return Ok((self, false));
         }
 
         // Items below the prune position read as pruned, even those blob alignment retains, so
@@ -5745,14 +5746,18 @@ mod tests {
         });
     }
 
+    /// A prune that needs no offset succeeds on a cold cache while every storage read fails.
+    #[rstest::rstest]
+    // A prune that releases no blob and leaves the boundary where it was reads nothing.
+    #[case::moves_nothing(0, false)]
+    // A prune to the first item of a blob finds that item at byte 0 of its data blob.
+    #[case::blob_aligned(16, true)]
     #[test_traced]
-    fn test_variable_prune_that_moves_nothing_reads_nothing() {
-        // A prune that releases no blob and leaves the boundary where it was reads no offset,
-        // so it succeeds on a cold cache while every storage read fails.
+    fn test_variable_prune_reads_nothing(#[case] target: u64, #[case] removed: bool) {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let config = || Config {
-                partition: "prune-moves-nothing".into(),
+                partition: "prune-reads-nothing".into(),
                 items_per_section: NZU64!(16),
                 compression: None,
                 codec_config: (),
@@ -5770,57 +5775,18 @@ mod tests {
             journal = journal.sync().await.unwrap();
             drop(journal);
 
-            // Reopening leaves the offset of position 0 uncached.
+            // Reopening leaves the target's offset uncached.
             let journal = Journal::<_, FixedBytes<300>>::init(context.child("reopen"), config())
                 .await
                 .unwrap();
-            assert!(journal.0.offsets.reader().try_read_sync(0).is_none());
+            assert!(journal.0.offsets.reader().try_read_sync(target).is_none());
 
             context.storage_fault_config().write().read_rate = Some(probability!(1.0));
-            let (journal, pruned) = journal.prune(0).await.unwrap();
+            let (journal, pruned) = journal.prune(target).await.unwrap();
             *context.storage_fault_config().write() = deterministic::FaultConfig::default();
-            assert!(!pruned);
-            assert_eq!(journal.bounds(), 0..37);
-        });
-    }
-
-    #[test_traced]
-    fn test_variable_blob_aligned_prune_reads_nothing() {
-        // A prune to the first item of a blob finds that item at byte 0 of its data blob, so it
-        // reads no offset and succeeds on a cold cache while every storage read fails.
-        let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
-            let config = || Config {
-                partition: "prune-blob-aligned".into(),
-                items_per_section: NZU64!(16),
-                compression: None,
-                codec_config: (),
-                page_cache: CacheRef::new(PAGE_SIZE, NZUsize!(256)),
-                write_buffer: NZUsize!(1024),
-                replay_buffer: NZUsize!(1024),
-            };
-            let items = (0..37)
-                .map(|i| FixedBytes::new([i as u8; 300]))
-                .collect::<Vec<_>>();
-            let mut journal = Journal::<_, FixedBytes<300>>::init(context.child("seed"), config())
-                .await
-                .unwrap();
-            (journal, _) = journal.append_many(Many::Flat(&items)).await.unwrap();
-            journal = journal.sync().await.unwrap();
-            drop(journal);
-
-            // Reopening leaves the offset of position 16, the second blob's first item, uncached.
-            let journal = Journal::<_, FixedBytes<300>>::init(context.child("reopen"), config())
-                .await
-                .unwrap();
-            assert!(journal.0.offsets.reader().try_read_sync(16).is_none());
-
-            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
-            let (journal, pruned) = journal.prune(16).await.unwrap();
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
-            assert!(pruned);
-            assert_eq!(journal.bounds(), 16..37);
-            assert_eq!(journal.read(16).await.unwrap(), items[16]);
+            assert_eq!(pruned, removed);
+            assert_eq!(journal.bounds(), target..37);
+            assert_eq!(journal.read(target).await.unwrap(), items[target as usize]);
             journal.destroy().await.unwrap();
         });
     }

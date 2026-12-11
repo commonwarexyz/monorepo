@@ -1501,6 +1501,13 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         let target = self
             .blobs
             .prune_target(min_item_pos, self.items_per_blob.get());
+
+        // A prune that releases no blob and leaves the boundary where it was changes nothing.
+        let boundary = min_item_pos.clamp(self.boundary, self.retained.end);
+        if target.is_none() && boundary == self.boundary {
+            return Ok((self, false));
+        }
+
         if let Some((min_blob, new_boundary)) = target {
             // Make all data durable before removing any. The prune target may be justified by an
             // appended-but-unflushed item (e.g. a consumer's commit record), and removals are
@@ -1516,12 +1523,6 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
 
             self.blobs = self.blobs.prune(min_blob).await?;
             self.retained.start = new_boundary;
-        }
-
-        // A prune that releases no blob and leaves the boundary where it was changes nothing.
-        let boundary = min_item_pos.clamp(self.boundary, self.retained.end);
-        if target.is_none() && boundary == self.boundary {
-            return Ok((self, false));
         }
 
         // Items below the prune position read as pruned, even those blob alignment retains.
