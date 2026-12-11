@@ -36,10 +36,10 @@ We also support NEON for platforms such as Apple silicon that lack SVE2.
 These platforms are:
 
 - **x86v4c**: x86-64-v4 (AVX-512) plus crypto instructions (AVX-512IFMA, GFNI,
-  and SHA-NI). We target Intel Ice Lake and AMD Zen 4 and later CPUs with
-  AVX-512. Today we check only AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, and
-  SHA-NI, but we may come to require other instructions those generations
-  provide.
+  SHA-NI, VAES, and VPCLMULQDQ). We target Intel Ice Lake and AMD Zen 4 and
+  later CPUs with AVX-512. Today we check only AVX-512F, AVX-512BW, GFNI,
+  AVX-512IFMA, SHA-NI, VAES, and VPCLMULQDQ, but we may come to require other
+  instructions those generations provide.
 - **NEON**: AArch64 with NEON and SHA2.
 - **Armv9**: AArch64 with NEON, SHA2, SVE, and SVE2.
 

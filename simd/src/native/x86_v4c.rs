@@ -6,10 +6,11 @@ use core::arch::x86_64::*;
 
 /// Native x86v4c execution token with 64 byte, 16 u32, and eight u64 lanes.
 ///
-/// Construction checks AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, and SHA. AVX-512BW
-/// supplies byte-masked memory operations, byte shuffles, and word shifts used
-/// to implement independent byte shifts. Copies preserve the feature guarantee.
-/// No CPU vendor or model is required.
+/// Construction checks AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, SHA, VAES, and
+/// VPCLMULQDQ, along with the implied AES and PCLMULQDQ features that `target_feature`
+/// enables alongside VAES and VPCLMULQDQ. AVX-512BW supplies byte-masked memory operations,
+/// byte shuffles, and word shifts used to implement independent byte shifts. Copies preserve
+/// the feature guarantee. No CPU vendor or model is required.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeX86V4C(());
 
@@ -24,18 +25,26 @@ impl NativeX86V4C {
             && std::arch::is_x86_feature_detected!("avx512bw")
             && std::arch::is_x86_feature_detected!("gfni")
             && std::arch::is_x86_feature_detected!("avx512ifma")
-            && std::arch::is_x86_feature_detected!("sha");
+            && std::arch::is_x86_feature_detected!("sha")
+            && std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+            && std::arch::is_x86_feature_detected!("vaes")
+            && std::arch::is_x86_feature_detected!("vpclmulqdq");
         #[cfg(not(feature = "std"))]
         let supported = cfg!(target_feature = "avx512f")
             && cfg!(target_feature = "avx512bw")
             && cfg!(target_feature = "gfni")
             && cfg!(target_feature = "avx512ifma")
-            && cfg!(target_feature = "sha");
+            && cfg!(target_feature = "sha")
+            && cfg!(target_feature = "aes")
+            && cfg!(target_feature = "pclmulqdq")
+            && cfg!(target_feature = "vaes")
+            && cfg!(target_feature = "vpclmulqdq");
         supported.then_some(Self(()))
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512bw,gfni,avx512ifma,sha")]
+    #[target_feature(enable = "avx512f,avx512bw,gfni,avx512ifma,sha,vaes,vpclmulqdq")]
     unsafe fn execute_x86_v4c<O: Operation<Self>>(self, operation: O) -> O::Output {
         operation.x86_v4c(self)
     }
@@ -717,5 +726,24 @@ impl X86V4C for NativeX86V4C {
     fn u32_unpacklo64(self, a: __m512i, b: __m512i) -> __m512i {
         // SAFETY: Token construction established all required instruction features.
         unsafe { _mm512_unpacklo_epi64(a, b) }
+    }
+
+    #[inline]
+    fn aes_enc_round(self, state: __m512i, round_key: __m512i) -> __m512i {
+        // SAFETY: Token construction established AVX-512F and VAES support.
+        unsafe { _mm512_aesenc_epi128(state, round_key) }
+    }
+
+    #[inline]
+    fn aes_enc_last(self, state: __m512i, round_key: __m512i) -> __m512i {
+        // SAFETY: Token construction established AVX-512F and VAES support.
+        unsafe { _mm512_aesenclast_epi128(state, round_key) }
+    }
+
+    #[inline]
+    fn u64_clmul<const IMM: i32>(self, a: __m512i, b: __m512i) -> __m512i {
+        assert!((0..256).contains(&IMM));
+        // SAFETY: Token construction established AVX-512F and VPCLMULQDQ support.
+        unsafe { _mm512_clmulepi64_epi128::<IMM>(a, b) }
     }
 }
