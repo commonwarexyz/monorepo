@@ -511,14 +511,14 @@ mod tests {
     };
     use commonware_macros::{select, test_async, test_collect_traces};
     use commonware_p2p::{
-        LimitedSender, Recipients,
+        Recipients, SendError,
         simulated::{Config as NetworkConfig, Link, Network},
-        utils::mocks::{InertCheckedSender, NoopBlocker, inert_channel},
+        utils::mocks::{NoopBlocker, inert_channel},
     };
     use commonware_parallel::Sequential;
     use commonware_resolver::{Consumer as _, Delivery};
     use commonware_runtime::{
-        IoBuf, Quota, Runner, Supervisor, deterministic,
+        IoBuf, IoBufs, Quota, Runner, Supervisor, deterministic,
         telemetry::{metrics::has_metric_value, traces::collector::TraceStorage},
     };
     use commonware_utils::{
@@ -543,21 +543,22 @@ mod tests {
         ready_at: SystemTime,
     }
 
-    impl LimitedSender for RateLimitedSender {
+    impl Sender for RateLimitedSender {
         type PublicKey = PublicKey;
-        type Checked<'a> = InertCheckedSender<PublicKey>;
 
-        fn check(
+        fn try_send(
             &mut self,
             recipients: Recipients<Self::PublicKey>,
-        ) -> Result<Self::Checked<'_>, SystemTime> {
+            _message: impl Into<IoBufs> + Send,
+            _priority: bool,
+        ) -> Result<Vec<Self::PublicKey>, SendError> {
             let Recipients::One(peer) = recipients else {
-                panic!("resolver must check one recipient at a time");
+                panic!("resolver must send to one recipient at a time");
             };
             self.checked
                 .send(peer)
                 .expect("candidate receiver must remain open");
-            Err(self.ready_at)
+            Err(SendError::Limited(self.ready_at))
         }
     }
 

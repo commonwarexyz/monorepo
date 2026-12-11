@@ -1,7 +1,7 @@
 use crate::p2p::{score::Score, wire};
 use ahash::{AHashMap, AHashSet};
 use commonware_cryptography::PublicKey;
-use commonware_p2p::{Recipients, Sender, utils::codec::WrappedSender};
+use commonware_p2p::{Recipients, SendError, Sender, utils::codec::WrappedSender};
 use commonware_runtime::{
     Clock, Metrics,
     telemetry::metrics::{
@@ -47,10 +47,10 @@ struct Peer<P: PublicKey> {
 
 /// Unique identifier for a request.
 ///
-/// The first attempt to send a request draws a random starting ID. Each later
-/// attempt increments the ID, wrapping to zero after `u64::MAX`. With fresh
-/// randomness after a restart, a response to a request sent before the restart is
-/// unlikely to match the ID of a new request.
+/// The first attempt to send a request draws a random starting ID. Each submission
+/// increments the ID, wrapping to zero after `u64::MAX`. A rate-limited attempt submits
+/// nothing and does not change the ID. With fresh randomness after a restart, a response
+/// to a request sent before the restart is unlikely to match the ID of a new request.
 pub type ID = u64;
 
 /// The order in which pending keys are tried. Fields compare in declaration order.
@@ -387,10 +387,10 @@ where
     /// to active. On failure, the key remains pending for retry.
     ///
     /// A call tries each peer at most once: a peer that is rate-limited or fails a send is
-    /// skipped for every later key. A call that sends nothing makes at most one check and one
-    /// submission per peer, whatever the number of due keys. A failed submission counts against
-    /// the peer, not the key, so a sender that rejects by message content can keep later keys
-    /// from reaching that peer.
+    /// skipped for every later key. A call that sends nothing makes at most one send attempt per
+    /// peer, whatever the number of due keys. A failed submission counts against the peer, not
+    /// the key, so a sender that rejects by message content can keep later keys from reaching
+    /// that peer.
     ///
     /// If no send succeeds, schedules the next scan for the earliest future key deadline,
     /// peer quota refill, or retry after a failed submission. A zero `retry_delay` uses 1ms
@@ -439,29 +439,32 @@ where
                 }
                 let peer = self.participants.peers[index].0.clone();
 
-                // Check availability; an accepted send spends quota.
-                let checked = match sender.check(Recipients::One(peer.clone())) {
-                    Ok(checked) => checked,
-                    Err(not_until) => {
-                        // Peer is rate-limited, track earliest retry time
-                        tried.insert(index);
-                        next_deadline =
-                            Some(next_deadline.map_or(not_until, |next| next.min(not_until)));
-                        continue;
-                    }
-                };
-
-                // Attempt send
+                // Attempt send; an accepted send spends quota
                 let id = self.request_id.unwrap_or_else(|| self.context.next_u64());
-                self.request_id = Some(id.wrapping_add(1));
                 let message = wire::Message {
                     id,
                     payload: wire::Payload::Request(key.clone()),
                 };
-                // A receipt lists recipients only for an accepted submission. Track the request
-                // only if the receipt includes the selected peer.
-                let receipt = checked.send_with_receipt(message, self.priority_requests);
-                if receipt.recipients().contains(&peer) {
+                let result = sender.try_send(
+                    Recipients::One(peer.clone()),
+                    message,
+                    self.priority_requests,
+                );
+                if let Err(SendError::Limited(not_until)) = result {
+                    // Peer is rate-limited, so keep the unused ID and track earliest retry time
+                    self.request_id = Some(id);
+                    tried.insert(index);
+                    next_deadline =
+                        Some(next_deadline.map_or(not_until, |next| next.min(not_until)));
+                    continue;
+                }
+                self.request_id = Some(id.wrapping_add(1));
+
+                // Track the request only if the accepted submission includes the selected peer
+                if result
+                    .as_ref()
+                    .is_ok_and(|recipients| recipients.contains(&peer))
+                {
                     // Accepted locally (including backoff), so move from pending to active
                     self.requests_sent.inc(Status::Success);
                     let now = self.context.current();
@@ -473,7 +476,7 @@ where
                 tried.insert(index);
                 self.requests_sent.inc(Status::Dropped);
                 failed_submission = true;
-                debug!(?peer, feedback = ?receipt.feedback(), "request not submitted to peer");
+                debug!(?peer, ?result, "request not submitted to peer");
             }
             if sent.is_some() {
                 break;
@@ -794,7 +797,7 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_p2p::{
-        LimitedSender, Recipients, UnlimitedSender,
+        Recipients, UnlimitedSender,
         utils::limited::{self, Connected},
     };
     use commonware_runtime::{
@@ -813,27 +816,23 @@ mod tests {
         time::Duration,
     };
 
-    #[derive(Debug)]
-    struct CheckedSender<'a, S: UnlimitedSender> {
-        sender: &'a mut S,
+    // Submits a message through `sender` without rate limiting and maps its feedback to the result
+    // of a send
+    fn submit<S: UnlimitedSender>(
+        sender: &mut S,
         recipients: Recipients<S::PublicKey>,
-    }
-
-    impl<'a, S: UnlimitedSender> commonware_p2p::CheckedSender for CheckedSender<'a, S> {
-        type PublicKey = S::PublicKey;
-
-        fn send_with_receipt(
-            self,
-            message: impl Into<IoBufs> + Send,
-            priority: bool,
-        ) -> commonware_p2p::SendReceipt<Self::PublicKey> {
-            let recipients = match &self.recipients {
-                Recipients::All => Vec::new(),
-                Recipients::Some(peers) => peers.clone(),
-                Recipients::One(peer) => vec![peer.clone()],
-            };
-            let feedback = self.sender.send(self.recipients, message, priority);
-            commonware_p2p::SendReceipt::new(feedback, recipients)
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> Result<Vec<S::PublicKey>, SendError> {
+        let peers = match &recipients {
+            Recipients::All => Vec::new(),
+            Recipients::Some(peers) => peers.clone(),
+            Recipients::One(peer) => vec![peer.clone()],
+        };
+        match sender.send(recipients, message, priority) {
+            Unreliable::Outcome(Feedback::Ok | Feedback::Backoff) => Ok(peers),
+            Unreliable::Outcome(Feedback::Closed) => Err(SendError::Closed),
+            Unreliable::Rejected => Err(SendError::Rejected),
         }
     }
 
@@ -857,18 +856,16 @@ mod tests {
     #[derive(Default, Clone, Debug)]
     struct FailMockSender(FailMockSenderInner);
 
-    impl LimitedSender for FailMockSender {
+    impl Sender for FailMockSender {
         type PublicKey = PublicKey;
-        type Checked<'a> = CheckedSender<'a, FailMockSenderInner>;
 
-        fn check(
+        fn try_send(
             &mut self,
             recipients: Recipients<Self::PublicKey>,
-        ) -> Result<Self::Checked<'_>, SystemTime> {
-            Ok(CheckedSender {
-                sender: &mut self.0,
-                recipients,
-            })
+            message: impl Into<IoBufs> + Send,
+            priority: bool,
+        ) -> Result<Vec<Self::PublicKey>, SendError> {
+            submit(&mut self.0, recipients, message, priority)
         }
     }
 
@@ -896,18 +893,16 @@ mod tests {
     #[derive(Default, Clone, Debug)]
     struct SuccessMockSender(SuccessMockSenderInner);
 
-    impl LimitedSender for SuccessMockSender {
+    impl Sender for SuccessMockSender {
         type PublicKey = PublicKey;
-        type Checked<'a> = CheckedSender<'a, SuccessMockSenderInner>;
 
-        fn check(
+        fn try_send(
             &mut self,
             recipients: Recipients<Self::PublicKey>,
-        ) -> Result<Self::Checked<'_>, SystemTime> {
-            Ok(CheckedSender {
-                sender: &mut self.0,
-                recipients,
-            })
+            message: impl Into<IoBufs> + Send,
+            priority: bool,
+        ) -> Result<Vec<Self::PublicKey>, SendError> {
+            submit(&mut self.0, recipients, message, priority)
         }
     }
 
@@ -941,17 +936,16 @@ mod tests {
         }
     }
 
-    impl<E: Clock, S: UnlimitedSender<PublicKey = PublicKey>> LimitedSender
-        for LimitedMockSender<E, S>
-    {
+    impl<E: Clock, S: UnlimitedSender<PublicKey = PublicKey>> Sender for LimitedMockSender<E, S> {
         type PublicKey = PublicKey;
-        type Checked<'a> = limited::CheckedSender<'a, S, E>;
 
-        fn check(
+        fn try_send(
             &mut self,
             recipients: Recipients<Self::PublicKey>,
-        ) -> Result<Self::Checked<'_>, SystemTime> {
-            self.0.check(recipients)
+            message: impl Into<IoBufs> + Send,
+            priority: bool,
+        ) -> Result<Vec<Self::PublicKey>, SendError> {
+            self.0.try_send(recipients, message, priority)
         }
     }
 
@@ -3215,18 +3209,16 @@ mod tests {
         }
     }
 
-    impl LimitedSender for RecordingSender {
+    impl Sender for RecordingSender {
         type PublicKey = PublicKey;
-        type Checked<'a> = CheckedSender<'a, Self>;
 
-        fn check(
+        fn try_send(
             &mut self,
             recipients: Recipients<Self::PublicKey>,
-        ) -> Result<Self::Checked<'_>, SystemTime> {
-            Ok(CheckedSender {
-                sender: self,
-                recipients,
-            })
+            message: impl Into<IoBufs> + Send,
+            priority: bool,
+        ) -> Result<Vec<Self::PublicKey>, SendError> {
+            submit(self, recipients, message, priority)
         }
     }
 
@@ -3360,30 +3352,16 @@ mod tests {
     #[derive(Clone, Debug)]
     struct RedirectMockSender(PublicKey);
 
-    #[derive(Debug)]
-    struct Redirected(PublicKey);
-
-    impl commonware_p2p::CheckedSender for Redirected {
+    impl Sender for RedirectMockSender {
         type PublicKey = PublicKey;
 
-        fn send_with_receipt(
-            self,
-            _message: impl Into<IoBufs> + Send,
-            _priority: bool,
-        ) -> commonware_p2p::SendReceipt<Self::PublicKey> {
-            commonware_p2p::SendReceipt::new(Unreliable::new(Feedback::Ok), vec![self.0])
-        }
-    }
-
-    impl LimitedSender for RedirectMockSender {
-        type PublicKey = PublicKey;
-        type Checked<'a> = Redirected;
-
-        fn check(
+        fn try_send(
             &mut self,
             _recipients: Recipients<Self::PublicKey>,
-        ) -> Result<Self::Checked<'_>, SystemTime> {
-            Ok(Redirected(self.0.clone()))
+            _message: impl Into<IoBufs> + Send,
+            _priority: bool,
+        ) -> Result<Vec<Self::PublicKey>, SendError> {
+            Ok(vec![self.0.clone()])
         }
     }
 

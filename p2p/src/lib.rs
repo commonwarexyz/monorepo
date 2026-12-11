@@ -111,93 +111,30 @@ stability_scope!(BETA {
         ) -> Unreliable<Feedback>;
     }
 
-    /// Interface for constructing a [`CheckedSender`] from a set of [`Recipients`],
-    /// filtering out any that are currently rate-limited.
-    pub trait LimitedSender: Clone + Send + Sync + 'static {
+    /// Reason that [`Sender::try_send`] submitted nothing.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SendError {
+        /// Every recipient is rate-limited. The time is the earliest at which all recipients are
+        /// available.
+        Limited(SystemTime),
+        /// The submission was rejected under backpressure.
+        Rejected,
+        /// The sender has closed.
+        Closed,
+    }
+
+    /// Interface for sending messages to a set of recipients.
+    pub trait Sender: Clone + Send + Sync + 'static {
         /// Public key type used to identify recipients.
         type PublicKey: PublicKey;
 
-        /// The type of [`CheckedSender`] returned after checking recipients.
-        type Checked<'a>: CheckedSender<PublicKey = Self::PublicKey>
-        where
-            Self: 'a;
-
-        /// Checks which recipients are within their rate limit and returns a
-        /// [`CheckedSender`] for sending to them.
+        /// Sends a message to the recipients that are not rate-limited.
         ///
         /// # Rate Limiting
         ///
-        /// Recipients that exceed their rate limit will be filtered out. The
-        /// returned [`CheckedSender`] will only send to non-limited recipients.
-        ///
-        /// Checking consumes no quota. Quota is consumed when
-        /// [`CheckedSender::send`] submits a message to that recipient and the
-        /// submission is accepted.
-        ///
-        /// # Returns
-        ///
-        /// A [`CheckedSender`] for the recipients that are not
-        /// currently rate-limited, or an error with the earliest instant at which
-        /// all recipients will be available if all are rate-limited.
-        fn check(
-            &mut self,
-            recipients: Recipients<Self::PublicKey>,
-        ) -> Result<Self::Checked<'_>, SystemTime>;
-    }
-
-    /// Outcome of a message submitted through a [`CheckedSender`].
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    pub struct SendReceipt<P> {
-        feedback: Unreliable<Feedback>,
-        recipients: Vec<P>,
-    }
-
-    impl<P> SendReceipt<P> {
-        /// Creates a receipt for a submission to `recipients` that produced `feedback`.
-        ///
-        /// `recipients` is discarded unless `feedback` is accepted, so a rejected or closed
-        /// submission never reports recipients.
-        pub fn new(feedback: Unreliable<Feedback>, mut recipients: Vec<P>) -> Self {
-            if !feedback.accepted() {
-                recipients.clear();
-            }
-            Self {
-                feedback,
-                recipients,
-            }
-        }
-
-        /// Returns the feedback from submitting the message.
-        pub const fn feedback(&self) -> Unreliable<Feedback> {
-            self.feedback
-        }
-
-        /// Returns the recipients of the accepted submission.
-        ///
-        /// Empty if the submission was not accepted.
-        pub fn recipients(&self) -> &[P] {
-            &self.recipients
-        }
-
-        /// Consumes the receipt and returns the recipients of the accepted submission.
-        ///
-        /// Empty if the submission was not accepted.
-        pub fn into_recipients(self) -> Vec<P> {
-            self.recipients
-        }
-    }
-
-    /// Interface for sending messages to [`Recipients`] that are not currently rate-limited.
-    pub trait CheckedSender: Send {
-        /// Public key type used to identify [`Recipients`].
-        type PublicKey: PublicKey;
-
-        /// Submits a message and returns the feedback and the recipients of the submission.
-        ///
-        /// # Rate Limiting
-        ///
-        /// The submission can include fewer or different recipients than those that passed the
-        /// check. The receipt lists the recipients of the accepted submission.
+        /// Skips rate-limited recipients and submits the message to the others. An accepted
+        /// submission charges each of its recipients one message. A submission that is not
+        /// accepted charges nothing.
         ///
         /// A payload destructor that runs during submission, including one from an earlier
         /// submission, must not call into the sender or its clones. An implementation can hold a
@@ -216,67 +153,31 @@ stability_scope!(BETA {
         ///
         /// # Returns
         ///
-        /// A [`SendReceipt`] with the feedback from submitting the message for delivery and,
-        /// if the submission was accepted, the recipients it was submitted to.
-        /// [`Unreliable`] indicates that local submission may be rejected under backpressure.
-        /// [`Feedback::accepted`] does not guarantee that the recipient will receive the message.
-        fn send_with_receipt(
-            self,
+        /// The distinct recipients of the submission if it was accepted (see
+        /// [`Feedback::accepted`]). The list is empty if the submission had no recipients.
+        /// Acceptance does not guarantee that a recipient will receive the message.
+        ///
+        /// [`SendError::Limited`] if every recipient is rate-limited, and [`SendError::Rejected`]
+        /// or [`SendError::Closed`] if the submission was not accepted.
+        fn try_send(
+            &mut self,
+            recipients: Recipients<Self::PublicKey>,
             message: impl Into<IoBufs> + Send,
             priority: bool,
-        ) -> SendReceipt<Self::PublicKey>;
+        ) -> Result<Vec<Self::PublicKey>, SendError>;
 
-        /// Submits a message like [`CheckedSender::send_with_receipt`] and returns only the
-        /// feedback.
-        fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback>
-        where
-            Self: Sized,
-        {
-            self.send_with_receipt(message, priority).feedback()
-        }
-    }
-
-    /// Interface for sending messages to a set of recipients.
-    pub trait Sender: LimitedSender {
-        /// Sends a message to a set of recipients.
-        ///
-        /// # Offline Recipients
-        ///
-        /// If a recipient is offline at the time a message is sent, the message
-        /// will be dropped. It is up to the application to handle retries (if
-        /// necessary).
-        ///
-        /// # Rate Limiting
-        ///
-        /// Skips rate-limited recipients. The sender still attempts the remaining recipients. If
-        /// all are skipped, the returned list is empty. The destructor rule of
-        /// [`CheckedSender::send_with_receipt`] applies.
-        ///
-        /// # Panics
-        ///
-        /// Panics if `message` reaches the transport and exceeds its configured maximum
-        /// application payload size.
-        ///
-        /// # Returns
-        ///
-        /// The recipients of the accepted submission, which may differ from those that passed
-        /// the rate-limit check. Returns an empty list if all recipients are rate-limited, the
-        /// sender has closed, or the send is not accepted.
+        /// Sends a message like [`Sender::try_send`] and returns the recipients of the accepted
+        /// submission, or an empty list if nothing was submitted.
         fn send(
             &mut self,
             recipients: Recipients<Self::PublicKey>,
             message: impl Into<IoBufs> + Send,
             priority: bool,
         ) -> Vec<Self::PublicKey> {
-            self.check(recipients).map_or_else(
-                |_| Vec::new(),
-                |checked| checked.send_with_receipt(message, priority).into_recipients(),
-            )
+            self.try_send(recipients, message, priority)
+                .unwrap_or_default()
         }
     }
-
-    // Blanket implementation of `Sender` for all `LimitedSender`s.
-    impl<S: LimitedSender> Sender for S {}
 
     /// Interface for receiving messages from arbitrary recipients.
     pub trait Receiver: Debug + Send + 'static {

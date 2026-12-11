@@ -7,12 +7,12 @@ use super::{
     transmitter::{self, Completion},
 };
 use crate::{
-    Channel, Message as NetworkMessage, PeerSetSubscription, PeerSetUpdate, Recipients,
-    SendReceipt, TrackedPeers,
+    Channel, Message as NetworkMessage, PeerSetSubscription, PeerSetUpdate, Recipients, SendError,
+    TrackedPeers,
     sizing::{max_retained_peers, peer_set_size},
     utils::{
         PeerSetsAtIndex as PeerSetsAtIndexBase,
-        limited::{CheckedSender as LimitedCheckedSender, Connected, LimitedSender},
+        limited::{Connected, LimitedSender},
     },
 };
 use commonware_actor::{Feedback, Unreliable};
@@ -904,7 +904,7 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
             };
 
             // Note: Rate limiting is handled by the Sender before messages reach here.
-            // The Sender filters recipients via LimitedSender::check() or in Sender::send().
+            // The Sender filters recipients in Sender::try_send().
 
             // Record sent message as soon as we determine there is a link with recipient (approximates
             // having an open connection)
@@ -1130,8 +1130,7 @@ impl<P: PublicKey, E: Clock> crate::UnlimitedSender for UnlimitedSender<P, E> {
 
 /// Implementation of a [crate::Sender] for the simulated network.
 ///
-/// Also implements [crate::LimitedSender] to support rate-limit checking
-/// before sending messages. Sends follow the rules of [`LimitedSender`].
+/// Sends follow the rules of [`LimitedSender`].
 pub struct Sender<P: PublicKey, E: Clock> {
     limited_sender: LimitedSender<E, UnlimitedSender<P, E>, ConnectedPeerProvider<P, E>>,
 }
@@ -1192,20 +1191,24 @@ impl<P: PublicKey, E: Clock> Sender<P, E> {
             },
         )
     }
+
+    /// Returns the unique `recipients` that are not rate-limited, without charging them.
+    #[cfg(test)]
+    pub(crate) fn available(&mut self, recipients: Recipients<P>) -> Result<Vec<P>, SystemTime> {
+        self.limited_sender.available(recipients)
+    }
 }
 
-impl<P: PublicKey, E: Clock> crate::LimitedSender for Sender<P, E> {
+impl<P: PublicKey, E: Clock> crate::Sender for Sender<P, E> {
     type PublicKey = P;
-    type Checked<'a>
-        = LimitedCheckedSender<'a, UnlimitedSender<P, E>, E>
-    where
-        Self: 'a;
 
-    fn check(
+    fn try_send(
         &mut self,
         recipients: Recipients<Self::PublicKey>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
-        self.limited_sender.check(recipients)
+        message: impl Into<IoBufs> + Send,
+        priority: bool,
+    ) -> Result<Vec<Self::PublicKey>, SendError> {
+        self.limited_sender.try_send(recipients, message, priority)
     }
 }
 
@@ -1235,57 +1238,28 @@ impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> std::fmt::Debug for SplitSend
     }
 }
 
-impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> crate::LimitedSender for SplitSender<P, E, F> {
+impl<P: PublicKey, E: Clock, F: SplitForwarder<P>> crate::Sender for SplitSender<P, E, F> {
     type PublicKey = P;
-    type Checked<'a> = SplitCheckedSender<'a, P, E, F>;
 
-    fn check(
+    fn try_send(
         &mut self,
         recipients: Recipients<Self::PublicKey>,
-    ) -> Result<Self::Checked<'_>, SystemTime> {
-        Ok(SplitCheckedSender {
-            // Check the entire set of original recipients. The forwarder selects the actual
-            // recipients (based on message content) during send, where they are rate limited.
-            checked: self.inner.limited_sender.check(recipients.clone())?,
-            replica: self.replica,
-            forwarder: self.forwarder.clone(),
-            recipients,
-        })
-    }
-}
-
-/// A checked sender for [`SplitSender`] that defers the forwarder call to send time.
-///
-/// This is necessary because [`SplitForwarder`] may examine message content to determine
-/// routing, but the message is not available at [`LimitedSender::check`] time.
-pub struct SplitCheckedSender<'a, P: PublicKey, E: Clock, F: SplitForwarder<P>> {
-    checked: LimitedCheckedSender<'a, UnlimitedSender<P, E>, E>,
-    replica: SplitOrigin,
-    forwarder: F,
-    recipients: Recipients<P>,
-}
-
-impl<'a, P: PublicKey, E: Clock, F: SplitForwarder<P>> crate::CheckedSender
-    for SplitCheckedSender<'a, P, E, F>
-{
-    type PublicKey = P;
-
-    fn send_with_receipt(
-        self,
         message: impl Into<IoBufs> + Send,
         priority: bool,
-    ) -> SendReceipt<Self::PublicKey> {
+    ) -> Result<Vec<Self::PublicKey>, SendError> {
         // Convert to IoBuf here since forwarder needs to inspect the message
         let message = message.into().coalesce();
 
         // Determine the set of recipients that will receive the message
-        let Some(recipients) = (self.forwarder)(self.replica, &self.recipients, &message) else {
-            return SendReceipt::new(Unreliable::Rejected, Vec::new());
+        let Some(forwarded) = (self.forwarder)(self.replica, &recipients, &message) else {
+            return Err(SendError::Rejected);
         };
 
         // SplitForwarder does not enforce any relationship between the original recipients and
-        // the new recipients, so rate limit the new recipients rather than the checked ones.
-        self.checked.send_to(recipients, message, priority)
+        // the forwarded recipients, so rate limit only the forwarded recipients.
+        self.inner
+            .limited_sender
+            .try_send(forwarded, message, priority)
     }
 }
 
@@ -1598,10 +1572,7 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        CheckedSender as _, LimitedSender as _, Manager as _, Provider, Receiver as _, Recipients,
-        Sender as _, TrackedPeers,
-    };
+    use crate::{Manager as _, Provider, Receiver as _, Recipients, Sender as _, TrackedPeers};
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_runtime::{Quota, Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, ordered::Set, probability};
@@ -1622,9 +1593,8 @@ mod tests {
         priority: bool,
     ) -> SystemTime {
         loop {
-            let checked = sender.check(recipients.clone()).unwrap();
-            if checked.recipients().len() == expected_recipients {
-                checked.send(message, priority);
+            if sender.available(recipients.clone()).unwrap().len() == expected_recipients {
+                sender.send(recipients, message, priority);
                 return context.current();
             }
             context.sleep(Duration::from_millis(1)).await;
@@ -2331,12 +2301,16 @@ mod tests {
 
             // A message dropped by the forwarder charges no one
             let both = Recipients::Some(vec![peer_a.clone(), peer_b.clone()]);
-            let checked = twin_secondary_sender.check(both.clone()).unwrap();
-            assert_eq!(checked.send(b"dropped", false), Unreliable::Rejected);
+            assert_eq!(
+                twin_secondary_sender.try_send(both.clone(), b"dropped", false),
+                Err(SendError::Rejected)
+            );
 
             // A message addressed to both peers is only forwarded to peer_a
-            let checked = twin_primary_sender.check(both.clone()).unwrap();
-            assert!(checked.send(b"forwarded", false).accepted());
+            assert_eq!(
+                twin_primary_sender.try_send(both.clone(), b"forwarded", false),
+                Ok(vec![peer_a.clone()])
+            );
             let (sender, payload) = peer_a_recv.recv().await.unwrap();
             assert_eq!(sender, twin);
             assert_eq!(payload, b"forwarded");
@@ -2344,28 +2318,29 @@ mod tests {
             // Only peer_a was charged
             assert!(
                 twin_primary_sender
-                    .check(Recipients::One(peer_b.clone()))
+                    .inner
+                    .available(Recipients::One(peer_b.clone()))
                     .is_ok()
             );
-            assert!(
-                twin_secondary_sender
-                    .check(Recipients::One(peer_a.clone()))
-                    .is_err()
-            );
+            let retry = twin_secondary_sender
+                .inner
+                .available(Recipients::One(peer_a.clone()))
+                .unwrap_err();
 
-            // The forwarded recipient is rate limited at send even if the checked recipient is not
-            let checked = twin_primary_sender
-                .check(Recipients::One(peer_b.clone()))
-                .unwrap();
-            assert_eq!(checked.send(b"limited", false), Unreliable::Rejected);
+            // The forwarded recipient is rate limited even if the original recipient is not, and
+            // the send reports the forwarded recipient's retry time
+            assert_eq!(
+                twin_primary_sender.try_send(Recipients::One(peer_b.clone()), b"limited", false),
+                Err(SendError::Limited(retry))
+            );
             context.sleep(Duration::from_millis(100)).await;
             assert!(peer_a_recv.recv().now_or_never().is_none());
             assert!(peer_b_recv.recv().now_or_never().is_none());
         });
     }
 
-    /// A message that spends a recipient's quota through a competing clone when converted, after
-    /// the sender's check and before its submission.
+    /// A message that spends a recipient's quota through a competing clone when converted, before
+    /// the sender tests the rate limit.
     struct Contending {
         competitor: Sender<ed25519::PublicKey, deterministic::Context>,
         peer: ed25519::PublicKey,
@@ -2373,17 +2348,19 @@ mod tests {
 
     impl From<Contending> for IoBufs {
         fn from(mut contending: Contending) -> Self {
-            let checked = contending
-                .competitor
-                .check(Recipients::One(contending.peer))
-                .unwrap();
-            assert!(checked.send(b"winner", false).accepted());
+            let peer = contending.peer;
+            assert_eq!(
+                contending
+                    .competitor
+                    .try_send(Recipients::One(peer.clone()), b"winner", false),
+                Ok(vec![peer])
+            );
             Self::from(b"loser".as_slice())
         }
     }
 
-    /// [`crate::Sender::send`] returns the recipients of the accepted submission, not those that
-    /// passed the check, when a clone spends a checked recipient's quota in between.
+    /// [`crate::Sender::send`] converts the message before it tests the rate limit, so it skips a
+    /// recipient whose quota a clone spends during the conversion.
     #[test]
     fn test_sender_send_returns_recipients_after_contention() {
         let executor = deterministic::Runner::default();
@@ -2406,7 +2383,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            // A clone spends peer_a's quota between the check and the submission
+            // A clone spends peer_a's quota while the message converts
             let message = Contending {
                 competitor: sender.clone(),
                 peer: peer_a.clone(),
@@ -2415,14 +2392,15 @@ mod tests {
             let sent = crate::Sender::send(&mut sender, both, message, false);
             assert_eq!(sent, vec![peer_b]);
 
-            // A submission whose every recipient was spent by a clone reaches no one
+            // A send whose every recipient was spent by a clone reaches no one and reports the
+            // retry time
             context.sleep(Duration::from_secs(1)).await;
             let message = Contending {
                 competitor: sender.clone(),
                 peer: peer_a.clone(),
             };
-            let sent = crate::Sender::send(&mut sender, Recipients::One(peer_a), message, false);
-            assert!(sent.is_empty());
+            let result = sender.try_send(Recipients::One(peer_a), message, false);
+            assert!(matches!(result, Err(SendError::Limited(_))));
         });
     }
 
@@ -2471,12 +2449,12 @@ mod tests {
                     SplitOrigin::Secondary => None,
                 });
 
-            // The check retains B, but the broadcast should charge only C: A already spent its quota.
+            // The forwarder broadcasts, which should charge only C: A already spent its quota.
             let both = Recipients::Some(vec![peer_a, peer_b.clone()]);
             let sent = crate::Sender::send(&mut primary, both.clone(), b"forwarded", false);
             assert_eq!(sent, vec![peer_c.clone()]);
-            assert!(primary.check(Recipients::One(peer_c)).is_err());
-            assert!(primary.check(Recipients::One(peer_b)).is_ok());
+            assert!(primary.inner.available(Recipients::One(peer_c)).is_err());
+            assert!(primary.inner.available(Recipients::One(peer_b)).is_ok());
             let sent = crate::Sender::send(&mut secondary, both, b"dropped", false);
             assert!(sent.is_empty());
         });
@@ -2692,10 +2670,7 @@ mod tests {
             let mut expected = Vec::with_capacity(COUNT);
             for i in 0..COUNT {
                 let msg = vec![i as u8; 64];
-                sender
-                    .check(Recipients::One(recipient_pk.clone()))
-                    .unwrap()
-                    .send(msg.clone(), false);
+                sender.send(Recipients::One(recipient_pk.clone()), msg.clone(), false);
                 expected.push(msg);
             }
 
@@ -2882,9 +2857,7 @@ mod tests {
                 .unwrap();
 
             let msg = vec![42u8; 10];
-            let checked = sender1.check(Recipients::All).unwrap();
-            let sent_to = checked.recipients();
-            checked.send(msg.clone(), true);
+            let sent_to = sender1.send(Recipients::All, msg.clone(), true);
 
             let pk2_count = sent_to.iter().filter(|pk| *pk == &pk2).count();
             assert_eq!(pk2_count, 1, "pk2 received duplicate sends");
@@ -3035,13 +3008,11 @@ mod tests {
                 .unwrap();
 
             let msg_1 = vec![1u8; 8];
-            sender_1
-                .check(Recipients::Some(vec![
-                    secondary_0.clone(),
-                    secondary_1.clone(),
-                ]))
-                .unwrap()
-                .send(msg_1.clone(), true);
+            sender_1.send(
+                Recipients::Some(vec![secondary_0.clone(), secondary_1.clone()]),
+                msg_1.clone(),
+                true,
+            );
             assert_eq!(receiver_0.recv().await.unwrap().1, msg_1.as_slice());
             assert_eq!(receiver_1.recv().await.unwrap().1, msg_1.as_slice());
 
@@ -3066,13 +3037,11 @@ mod tests {
                 .unwrap();
 
             let msg_2 = vec![2u8; 8];
-            sender_2
-                .check(Recipients::Some(vec![
-                    secondary_0.clone(),
-                    secondary_1.clone(),
-                ]))
-                .unwrap()
-                .send(msg_2.clone(), true);
+            sender_2.send(
+                Recipients::Some(vec![secondary_0.clone(), secondary_1.clone()]),
+                msg_2.clone(),
+                true,
+            );
             assert!(receiver_0.recv().now_or_never().is_none());
             assert_eq!(receiver_1.recv().await.unwrap().1, msg_2.as_slice());
         });
