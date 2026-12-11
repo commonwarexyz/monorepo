@@ -1494,8 +1494,8 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
     /// that is never homed.
     ///
     /// A group's home is the domain it requests its workers to run in. An unhomed group can take a
-    /// permanent home in the domain of a caller that finds it idle, when that domain allows a CPU
-    /// for each of its workers.
+    /// permanent home in the domain of a caller that finds it idle, when that domain allows a
+    /// physical core for each of its workers.
     ///
     /// Parallel work submitted from outside the pool runs on one group or across the whole pool, as
     /// the policy learns per call site. Work on one group prefers the group homed in the caller's
@@ -1594,15 +1594,16 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
         /// `use_current_thread`, the calling thread is worker 0: it is never moved to a home, and
         /// the other workers stop only once it has run the jobs queued for it.
         ///
-        /// A group is as wide as the most CPUs the calling thread may use in any one domain, less
-        /// one when that number is at least six to leave room for the caller and other threads.
-        /// With fewer than two domains, or no domain allowing two CPUs, all workers form one
-        /// unhomed group.
+        /// A group is as wide as the most physical cores the calling thread may use in any one
+        /// domain, counting SMT siblings once, less one when that number is at least six to leave
+        /// room for the caller and other threads. On a host with fewer than two domains, or when no
+        /// domain allows the calling thread two cores, all workers form one unhomed group that
+        /// writes no mask.
         ///
-        /// When the pool fills all allowed CPUs across two or more equally sized domains of at
-        /// least two CPUs each, groups use the full domain width and get fixed homes at startup. A
-        /// worker count of at most the group width gives one group, and workers past a multiple of
-        /// it form a narrower last group that takes only whole-pool work.
+        /// When the pool has one worker per allowed core across two or more domains with equal
+        /// allowed core counts of at least two, groups use the full domain width and get fixed
+        /// homes at startup. A worker count of at most the group width gives one group, and workers
+        /// past a multiple of it form a narrower last group that takes only whole-pool work.
         pub fn new(builder: ThreadPoolBuilder) -> Result<Self, ThreadPoolBuildError> {
             let groups = topology::Groups::build(builder)?;
             Ok(Self::with_groups(Arc::new(groups)))

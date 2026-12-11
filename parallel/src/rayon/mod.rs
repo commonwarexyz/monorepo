@@ -105,7 +105,7 @@ mod wake_loom_tests;
 
 #[cfg(test)]
 pub(crate) use self::meter::TestClock;
-#[cfg(any(test, all(target_os = "linux", not(miri))))]
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) use self::thread_pool::current_thread_index;
 #[cfg(test)]
 pub(crate) use self::thread_pool::yield_now;
