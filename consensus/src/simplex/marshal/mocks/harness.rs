@@ -22,7 +22,7 @@ use crate::{
                 application::{Application, ApplicationReporter},
                 block::{Block, encode_block, ready},
                 resolver::{FetchRecord, RecordingResolver},
-                store::{Op, PacedStore, Recording, WithheldSync},
+                store::{Op, PacedStore, ReadGate, Recording, WithheldSync},
             },
             resolver::{handler, p2p as resolver},
             standard::Standard,
@@ -7495,11 +7495,15 @@ pub(crate) async fn paced_stores<H: TestHarness>(
             inner: certificates,
             context: context.child("finalizations_pacer"),
             pace,
+            read_pace: Duration::ZERO,
+            gate: ReadGate::default(),
         },
         PacedStore {
             inner: blocks,
             context: context.child("blocks_pacer"),
             pace,
+            read_pace: Duration::ZERO,
+            gate: ReadGate::default(),
         },
     )
 }
