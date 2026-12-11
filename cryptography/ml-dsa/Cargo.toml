@@ -29,18 +29,18 @@ sha3 = { workspace = true, optional = true }
 zeroize = { workspace = true, features = ["zeroize_derive"] }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
-# Builds below the WIP stability level sign and verify with aws-lc on x86_64 and aarch64, and the
-# tests compare the implementation of this crate with it. aws-lc-sys links the six internal
-# deterministic ML-DSA signers and raw-key verifiers, whose symbols embed the aws-lc-sys version and
-# carry no public C ABI stability guarantee, so this crate pins aws-lc-sys exactly until
-# deterministic ML-DSA is exposed publicly (aws/aws-lc#3903).
+# MlDsa44, MlDsa65, and MlDsa87 sign and verify with aws-lc on x86_64 and aarch64 with std, in
+# builds at ALPHA and at WIP alike. aws-lc-sys links the six internal deterministic ML-DSA signers
+# and raw-key verifiers, whose symbols embed the aws-lc-sys version and carry no public C ABI
+# stability guarantee, so this crate pins aws-lc-sys exactly until deterministic ML-DSA is exposed
+# publicly (aws/aws-lc#3903).
 aws-lc-rs.workspace = true
 aws-lc-sys = { version = "=0.47.0", default-features = false }
 
 [target.'cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies.ml-dsa]
-# Builds below the WIP stability level sign and verify with this pure-Rust FIPS 204 crate on targets
-# without aws-lc. Its alloc feature keeps large values on the heap so unoptimized WebAssembly builds
-# stay within stack limits.
+# MlDsa44, MlDsa65, and MlDsa87 sign and verify with this pure-Rust FIPS 204 crate on targets
+# without aws-lc, in builds at ALPHA and at WIP alike. Its alloc feature keeps large values on the
+# heap so unoptimized WebAssembly builds stay within stack limits.
 workspace = true
 features = ["alloc", "zeroize"]
 
@@ -53,6 +53,8 @@ commonware-invariants.workspace = true
 commonware-parallel.workspace = true
 commonware-utils = { workspace = true, features = ["std"] }
 criterion.workspace = true
+# The tests run the ml-dsa crate on x86_64 and aarch64 too, through variants of their own, and
+# compare every variant with recorded answers.
 ml-dsa = { workspace = true, features = ["alloc", "zeroize"] }
 rstest.workspace = true
 sha3.workspace = true
