@@ -109,9 +109,10 @@ impl Passes {
             .ok_or(Error::Frontier)
     }
 
-    /// Truncates the ordinary passes for a final sweep, as [`FinalSweep`] describes. Payment
-    /// chains never halt a pass.
-    fn halt(&mut self, proposed: &[Height], settled: &[bool], lanes: &Lanes) {
+    /// Truncates the ordinary passes for a final sweep, as [`FinalSweep`] describes, and returns
+    /// which pass halted and deferred slots below the final tips, if any. Payment chains never
+    /// halt a pass.
+    fn halt(&mut self, proposed: &[Height], settled: &[bool], lanes: &Lanes) -> Option<SweepHalt> {
         let short =
             self.boundary
                 .iter()
@@ -121,20 +122,27 @@ impl Passes {
                     *boundary < proposed.get() && !lanes.payment(chain)
                 });
         let positional = truncate_at(&self.positional.maxima, short);
-        let extension = if positional.halted {
-            vec![0; self.extension.maxima.len()]
+        let (extension, halt) = if positional.halted {
+            let deferred = positional.kept != self.positional.maxima
+                || self.extension.maxima.iter().any(|&delta| delta > 0);
+            (
+                vec![0; self.extension.maxima.len()],
+                deferred.then_some(SweepHalt::Proposal),
+            )
         } else {
-            truncate_at(
+            let extension = truncate_at(
                 &self.extension.maxima,
                 settled
                     .iter()
                     .enumerate()
                     .map(|(chain, settled)| !*settled && !lanes.payment(chain)),
-            )
-            .kept
+            );
+            let deferred = extension.kept != self.extension.maxima;
+            (extension.kept, deferred.then_some(SweepHalt::Extension))
         };
         self.positional = Coordinates::new(positional.kept);
         self.extension = Coordinates::new(extension);
+        halt
     }
 
     fn next<D: Digest>(&mut self, target: &[BlockRef<D>]) -> Option<Slot<D>> {
@@ -208,6 +216,24 @@ impl<D: Digest> Iterator for SlotStream<D> {
     }
 }
 
+/// Which ordinary pass of a final sweep halted and deferred finalized slots to a later view.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SweepHalt {
+    /// Pass A (proposal pass) halted at an ordinary chain short of its proposed tip.
+    Proposal,
+    /// Pass B (extension pass) halted at an unsettled ordinary chain.
+    Extension,
+}
+
+/// Per-chain heights placed by one final sweep, plus the pass that halted it if any.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlacedSweep {
+    /// Highest height placed on each chain, or the base height when no slot was planned.
+    pub(crate) heights: Vec<Height>,
+    /// The ordinary pass that halted and deferred slots below the final tips, if any.
+    pub(crate) halt: Option<SweepHalt>,
+}
+
 /// Final sweep: the canonical order of the slots one L-QC finalizes, toward its final tips.
 ///
 /// The payment pass emits every payment chain up to its final tip and never halts: a payment
@@ -218,9 +244,9 @@ impl<D: Digest> Iterator for SlotStream<D> {
 /// beyond its finalized tip. Either halt defers only the slots after it.
 pub(crate) struct FinalSweep<D: Digest> {
     stream: SlotStream<D>,
-    /// Whether a halt deferred slots below the final tips to a later view.
+    /// Which ordinary pass halted and deferred slots below the final tips, if any.
     #[cfg(any(test, feature = "mocks"))]
-    halted: bool,
+    halt: Option<SweepHalt>,
     /// Slots the sweep will emit.
     #[cfg(any(test, feature = "mocks"))]
     planned: u64,
@@ -240,13 +266,17 @@ impl<D: Digest> FinalSweep<D> {
         }
         #[cfg(any(test, feature = "mocks"))]
         let total = passes.total()?;
-        passes.halt(proposed, &settled, lanes);
+        let halt = passes.halt(proposed, &settled, lanes);
         #[cfg(any(test, feature = "mocks"))]
         let planned = passes.total()?;
+        #[cfg(any(test, feature = "mocks"))]
+        debug_assert_eq!(halt.is_some(), planned < total);
+        #[cfg(not(any(test, feature = "mocks")))]
+        let _ = halt;
         Ok(Self {
             stream: SlotStream { target, passes },
             #[cfg(any(test, feature = "mocks"))]
-            halted: planned < total,
+            halt,
             #[cfg(any(test, feature = "mocks"))]
             planned,
         })
@@ -263,23 +293,41 @@ impl<D: Digest> FinalSweep<D> {
         settled: &[bool],
         lanes: &Lanes,
     ) -> Result<Vec<Height>, Error> {
+        Self::placed_with_halt(base, target, proposed, settled, lanes).map(|swept| swept.heights)
+    }
+
+    /// Returns both the placed heights of [`Self::placed`] and which pass halted the sweep, if any.
+    pub(crate) fn placed_with_halt(
+        base: &[BlockRef<D>],
+        target: &[BlockRef<D>],
+        proposed: &[Height],
+        settled: &[bool],
+        lanes: &Lanes,
+    ) -> Result<PlacedSweep, Error> {
         let mut passes = Passes::new(base, target, proposed, lanes)?;
         if settled.len() != target.len() {
             return Err(Error::Frontier);
         }
-        passes.halt(proposed, settled, lanes);
-        Ok(passes
+        let halt = passes.halt(proposed, settled, lanes);
+        let heights = passes
             .maxima()
             .into_iter()
             .zip(&passes.base)
             .map(|(maximum, base)| maximum.unwrap_or(Height::new(*base)))
-            .collect())
+            .collect();
+        Ok(PlacedSweep { heights, halt })
     }
 
     /// Returns whether a halt deferred slots below the final tips to a later view.
     #[cfg(any(test, feature = "mocks"))]
     pub(crate) const fn halted(&self) -> bool {
-        self.halted
+        self.halt.is_some()
+    }
+
+    /// Returns which pass halted the sweep and deferred slots, if any.
+    #[cfg(test)]
+    pub(crate) const fn halt(&self) -> Option<SweepHalt> {
+        self.halt
     }
 
     /// Returns how many slots this sweep emits in total.
@@ -1360,5 +1408,77 @@ mod tests {
                 }
                 Ok(())
             });
+    }
+
+    #[test]
+    fn final_sweep_classifies_proposal_and_extension_halts() {
+        let base = frontier(&[0, 0]);
+
+        // Every ordinary chain reaches its proposed tip and is settled: no halt.
+        let clean = FinalSweep::placed_with_halt(
+            &base,
+            &frontier(&[2, 2]),
+            &heights(&[2, 2]),
+            &[true, true],
+            &Lanes::none(),
+        )
+        .unwrap();
+        assert_eq!(clean.halt, None);
+
+        // Chain 0 falls short of its proposed tip and defers chain 1's second slot: proposal halt.
+        let proposal_halt = FinalSweep::placed_with_halt(
+            &base,
+            &frontier(&[1, 3]),
+            &heights(&[2, 2]),
+            &[false, true],
+            &Lanes::none(),
+        )
+        .unwrap();
+        assert_eq!(proposal_halt.halt, Some(SweepHalt::Proposal));
+        assert_eq!(
+            FinalSweep::new(
+                &base,
+                frontier(&[1, 3]),
+                &heights(&[2, 2]),
+                vec![false, true],
+                &Lanes::none(),
+            )
+            .unwrap()
+            .halt(),
+            Some(SweepHalt::Proposal)
+        );
+
+        // Chain 0 is unsettled and defers chain 1's extension slot: extension halt.
+        let extension_halt = FinalSweep::placed_with_halt(
+            &base,
+            &frontier(&[0, 4]),
+            &heights(&[0, 3]),
+            &[false, true],
+            &Lanes::none(),
+        )
+        .unwrap();
+        assert_eq!(extension_halt.halt, Some(SweepHalt::Extension));
+
+        // Chain 0 is unsettled, but no chain has an extension slot to defer: no halt.
+        let no_deferred_extension = FinalSweep::placed_with_halt(
+            &base,
+            &frontier(&[0, 3]),
+            &heights(&[0, 3]),
+            &[false, true],
+            &Lanes::none(),
+        )
+        .unwrap();
+        assert_eq!(no_deferred_extension.halt, None);
+
+        // Payment chains never halt either pass.
+        let payment = FinalSweep::placed_with_halt(
+            &base,
+            &frontier(&[1, 3]),
+            &heights(&[2, 2]),
+            &[false, true],
+            &Lanes::new([true, false]),
+        )
+        .unwrap();
+        assert_eq!(payment.halt, None);
     }
 }

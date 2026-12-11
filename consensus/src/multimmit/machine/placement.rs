@@ -18,7 +18,7 @@
 
 use crate::{
     multimmit::{
-        order::{FinalSweep, Lanes},
+        order::{FinalSweep, Lanes, PlacedSweep, SweepHalt},
         scheme::Scheme,
         types::{Activity, BlockRef, FinalityFact, Placement, TipRecord},
     },
@@ -75,6 +75,31 @@ struct Opening<D: Digest> {
     record: Arc<TipRecord<D>>,
 }
 
+/// Final-sweep halts recorded during one machine transition, split by ordinary pass.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlacementHalts {
+    /// Sweeps halted in the proposal pass by an ordinary chain short of its proposed tip.
+    pub(crate) proposal: u64,
+    /// Sweeps halted in the extension pass by an unsettled ordinary chain.
+    pub(crate) extension: u64,
+}
+
+impl PlacementHalts {
+    /// Records one halted final sweep.
+    pub(crate) const fn record(&mut self, halt: SweepHalt) {
+        match halt {
+            SweepHalt::Proposal => self.proposal += 1,
+            SweepHalt::Extension => self.extension += 1,
+        }
+    }
+
+    /// Adds the counts of `other` into `self`.
+    pub(crate) const fn merge(&mut self, other: Self) {
+        self.proposal += other.proposal;
+        self.extension += other.extension;
+    }
+}
+
 /// Tracks how far local finality has fixed the canonical order of every producer chain.
 ///
 /// A fact fixes the order once the history record of its leader is known, matched by view and
@@ -101,6 +126,13 @@ pub(crate) struct PlacementState<D: Digest> {
     unproven: VecDeque<Committed<D>>,
     /// The epoch's payment chains, which every sweep places first.
     lanes: Lanes,
+    /// Sweep halts accumulated since the last drain, for actor telemetry.
+    halts: PlacementHalts,
+    /// Newest view that already counted a proposal-pass halt, to avoid double-counting when the
+    /// same view's direct finality, updates, and L-QC all sweep it.
+    proposal_halt_view: Option<View>,
+    /// Newest view that already counted an extension-pass halt.
+    extension_halt_view: Option<View>,
 }
 
 impl<D: Digest> PlacementState<D> {
@@ -117,7 +149,15 @@ impl<D: Digest> PlacementState<D> {
             floor: None,
             unproven: VecDeque::new(),
             lanes,
+            halts: PlacementHalts::default(),
+            proposal_halt_view: None,
+            extension_halt_view: None,
         }
+    }
+
+    /// Returns and clears the final-sweep halts recorded since the last drain.
+    pub(crate) fn take_halts(&mut self) -> PlacementHalts {
+        core::mem::take(&mut self.halts)
     }
 
     /// Returns the highest placed height of every chain, in chain order.
@@ -328,13 +368,17 @@ impl<D: Digest> PlacementState<D> {
         else {
             return true;
         };
-        let Ok(swept) = FinalSweep::placed(
+        let Ok(PlacedSweep {
+            heights: swept,
+            halt,
+        }) = FinalSweep::placed_with_halt(
             record.tips(),
             fact.blocks(),
             fact.proposed(),
             fact.settled(),
             &self.lanes,
-        ) else {
+        )
+        else {
             return true;
         };
 
@@ -342,6 +386,16 @@ impl<D: Digest> PlacementState<D> {
         let (openings, connected) = self.openings_since(commitment);
         if !connected && !skip && self.floor.is_some() {
             return false;
+        }
+        if let Some(halt) = halt {
+            let last = match halt {
+                SweepHalt::Proposal => &mut self.proposal_halt_view,
+                SweepHalt::Extension => &mut self.extension_halt_view,
+            };
+            if *last != Some(view) {
+                *last = Some(view);
+                self.halts.record(halt);
+            }
         }
         if connected {
             for (_, opening) in openings.iter().rev() {
@@ -1152,5 +1206,59 @@ mod tests {
         // The oldest records were dropped; the newest proof takes every retained one.
         assert!(proven(&mut placement, first.unwrap()).is_empty());
         assert_eq!(proven(&mut placement, parent).len(), RETAINED_UNPROVEN);
+    }
+
+    #[test]
+    fn placement_records_proposal_and_extension_sweep_halts_once() {
+        let mut placement = state(2);
+        let first = record(genesis(), frontier(&[0, 0]));
+        history(&mut placement, 1, leader(1), &first);
+
+        // Proposal pass halts at chain 0 (finalized 1 of 2), deferring chain 1's height 2.
+        // Re-sweeping the same view (for example on an L-QC after direct finality) counts once.
+        let halted_proposal = fact(1, leader(1), &[1, 3], &[2, 2], &[false, true]);
+        finality(&mut placement, &halted_proposal);
+        finality(&mut placement, &halted_proposal);
+        assert_eq!(
+            placement.take_halts(),
+            PlacementHalts {
+                proposal: 1,
+                extension: 0,
+            }
+        );
+        assert_eq!(placement.take_halts(), PlacementHalts::default());
+
+        // Extension pass halts at unsettled chain 0, deferring chain 1's extension above 3.
+        let second = record(commitment(&first), frontier(&[1, 3]));
+        history(&mut placement, 2, leader(2), &second);
+        finality(
+            &mut placement,
+            &fact(2, leader(2), &[1, 5], &[1, 4], &[false, true]),
+        );
+        assert_eq!(
+            placement.take_halts(),
+            PlacementHalts {
+                proposal: 0,
+                extension: 1,
+            }
+        );
+
+        // A stalled fact whose intermediate opening is missing is counted only once it connects.
+        let missing = record(commitment(&second), frontier(&[2, 5]));
+        let fourth = record(commitment(&missing), frontier(&[2, 5]));
+        history(&mut placement, 4, leader(4), &fourth);
+        finality(
+            &mut placement,
+            &fact(4, leader(4), &[2, 7], &[3, 6], &[false, true]),
+        );
+        assert_eq!(placement.take_halts(), PlacementHalts::default());
+        history(&mut placement, 3, leader(3), &missing);
+        assert_eq!(
+            placement.take_halts(),
+            PlacementHalts {
+                proposal: 1,
+                extension: 0,
+            }
+        );
     }
 }

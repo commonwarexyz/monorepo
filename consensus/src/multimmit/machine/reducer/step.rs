@@ -21,6 +21,7 @@ use crate::{
             finality::FinalityUpdate,
             input::{Input, PollResult, Step, StepError, StepStatus},
             job::Issued,
+            placement::PlacementHalts,
             scheduler::{Budget, ProtocolComponent, WorkKey},
             util::Drive,
             verification::VerificationCompletion,
@@ -227,7 +228,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 self.ensure_live()?;
                 let mut step = self.observe_artifacts(artifacts.by_ref().take(items))?;
                 if report_admissions {
-                    step.activities.extend(self.drain_activities());
+                    let (activities, halts) = self.drain_activities();
+                    step.activities.extend(activities);
+                    step.placement_halts.merge(halts);
                 } else {
                     self.discard_activities();
                 }
@@ -304,8 +307,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         // Recovery and replay promotions are never externalized, but they must still be drained
         // so they cannot leak into the first reporting step.
         if report_admissions {
-            let accepted = self.drain_activities();
+            let (accepted, halts) = self.drain_activities();
             step.activities.extend(accepted);
+            step.placement_halts.merge(halts);
         } else {
             self.discard_activities();
         }
@@ -408,7 +412,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 invalid: 0,
             })
         };
-        step.activities.extend(self.drain_activities());
+        let (activities, halts) = self.drain_activities();
+        step.activities.extend(activities);
+        step.placement_halts.merge(halts);
         step.capabilities
             .extend(self.resolution.take_capabilities());
         Ok(Drive {
@@ -585,11 +591,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         // Hand one ready group-commit batch to the driver.
         capabilities.extend(self.emit_staged());
         capabilities.extend(self.resolution.take_capabilities());
-        let activities = self.drain_activities();
+        let (activities, placement_halts) = self.drain_activities();
         Ok(PollResult {
             capabilities,
             activities,
             vote_builds: self.views.drain_vote_builds(),
+            placement_halts,
         })
     }
 
@@ -601,12 +608,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// the retained map would have. A history record is reported regardless: it was
     /// reconstructed when its leader was offered, and a leader whose view retires in the same
     /// window (an L-QC raises the retired view to its own) remains authenticated.
-    fn drain_activities(&mut self) -> Vec<Activity<S, H::Digest>> {
+    fn drain_activities(&mut self) -> (Vec<Activity<S, H::Digest>>, PlacementHalts) {
         let updates = self.finality.drain_updates();
         self.report_finality_histories();
         let histories = self.views.take_histories();
         if self.store.newly_ready.is_empty() && updates.is_empty() && histories.is_empty() {
-            return Vec::new();
+            return (Vec::new(), self.placement.take_halts());
         }
         let mut accepted = take(&mut self.store.newly_ready);
         accepted.retain(|(_, id, _)| {
@@ -634,7 +641,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
         activities.extend(histories.into_iter().map(history_accepted));
         self.report_placement(certified, &mut activities);
-        activities
+        (activities, self.placement.take_halts())
     }
 
     /// Offers `source` for history reporting while the machine is live.
@@ -755,6 +762,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.store.newly_ready.clear();
         self.finality.clear_updates();
         self.views.discard_histories();
+        let _ = self.placement.take_halts();
     }
 
     /// Replays one contiguous durable event without emitting live capabilities.
