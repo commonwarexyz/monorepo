@@ -1,4 +1,4 @@
-#![no_main]
+#![cfg_attr(not(test), no_main)]
 
 //! Fuzz test for queue crash recovery and durability guarantees.
 //!
@@ -12,29 +12,37 @@
 //! - After a failed operation drops the queue, the reader delivers every unacknowledged published
 //!   item and then returns `None`
 //!
-//! The operation phase runs under write and sync fault injection. Remove faults are armed only
-//! around each Sync drive, so the deletion its internal prune submits can fail after removing
-//! whole sections and strand a partially pruned image. Between the crash and the clean
-//! verification, a chain of faulted recovery attempts reopens the queue under fresh faults, each
-//! crashing into the next.
+//! The operation phase runs under write and sync fault injection. The deletion each Sync's internal
+//! prune submits parks until a `ReleaseRemovals` op runs every parked deletion oldest first, so
+//! later operations and the crash can happen while a deletion is pending, and the crash drops the
+//! deletions still parked. Remove faults are armed only while parked deletions run, so a deletion
+//! can fail after removing whole sections and strand a partially pruned image. Between the crash
+//! and the clean verification, a chain of faulted recovery attempts reopens the queue under fresh
+//! faults, each crashing into the next.
 
 use arbitrary::Arbitrary;
-use commonware_runtime::{Runner, Supervisor as _, buffer::paged::CacheRef, deterministic};
+use commonware_runtime::{
+    Runner, Supervisor as _, buffer::paged::CacheRef, deterministic, mocks::DeferredRemoveContext,
+};
 use commonware_storage::queue::{Config, Error, Queue, Reader};
 use commonware_storage_fuzz::{
     bounded_buffer, bounded_items, bounded_nonzero_rate, bounded_page_cache_size,
     bounded_page_size, faulted_recovery,
 };
-use commonware_utils::{Entropy, Probability, sync::RwLock};
+use commonware_utils::{Entropy, Probability};
+#[cfg(not(test))]
 use libfuzzer_sys::fuzz_target;
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
-    sync::Arc,
 };
 
 /// Item size for queue entries (32 bytes like a hash digest).
 const ITEM_SIZE: usize = 32;
+
+/// The operation phase's storage. Every deletion parks until [QueueOperation::ReleaseRemovals]
+/// runs it, and the crash drops the deletions still parked.
+type Context = DeferredRemoveContext<deterministic::Context>;
 
 /// Operations that can be performed on the queue.
 #[derive(Arbitrary, Debug, Clone)]
@@ -55,6 +63,8 @@ enum QueueOperation {
     AckUpToOffset { offset: u8 },
     /// Sync the queue (commit and prune).
     Sync,
+    /// Run every parked deletion.
+    ReleaseRemovals,
     /// Reset read position to ack floor.
     Reset,
 }
@@ -82,9 +92,8 @@ struct FuzzInput {
     sync_failure_rate: Probability,
     /// Failure and byte-retention configuration for write operations.
     write_config: deterministic::WriteConfig,
-    /// Remove failure rate (percent) armed only around each Sync drive, sampled per blob
-    /// removal so the deletion the internal prune submits can stop after removing only some
-    /// sections.
+    /// Remove failure rate (percent) armed only while parked deletions run, sampled per blob
+    /// removal so a deletion can stop after removing only some sections.
     remove_failure: u8,
     /// Sequence of operations to execute.
     operations: Vec<QueueOperation>,
@@ -120,9 +129,13 @@ struct RecoveryState {
     /// they move to `committed`.
     uncommitted: BTreeMap<u64, u8>,
 
-    /// Start of the oldest section retained after the last successful Sync.
+    /// Start of the oldest section retained once every deletion completed.
     /// Recovery reports this position as the ack floor.
     synced_boundary: u64,
+
+    /// Start of the oldest section retained after the last successful Sync. `synced_boundary`
+    /// reaches it once that Sync's deletion completes.
+    released_boundary: u64,
 
     /// Whether we observed a mutable storage error during the operation phase.
     ///
@@ -138,6 +151,7 @@ impl RecoveryState {
             current_ack_floor: 0,
             uncommitted: BTreeMap::new(),
             synced_boundary: 0,
+            released_boundary: 0,
             saw_mutable_error: false,
         }
     }
@@ -196,7 +210,12 @@ impl RecoveryState {
     /// section, and the retained start never regresses.
     fn sync_succeeded(&mut self, ack_floor: u64, size: u64, items_per_section: u64) {
         let min_blob = (ack_floor / items_per_section).min(size / items_per_section);
-        self.synced_boundary = self.synced_boundary.max(min_blob * items_per_section);
+        self.released_boundary = self.released_boundary.max(min_blob * items_per_section);
+    }
+
+    /// Record that every parked deletion completed.
+    fn removals_completed(&mut self) {
+        self.synced_boundary = self.released_boundary;
     }
 
     /// Returns the number of items published to the reader.
@@ -245,10 +264,7 @@ fn check_delivery(state: &RecoveryState, pos: u64, item: &[u8]) {
 
 /// Drain the reader after the queue is gone, checking that it delivers exactly the unacknowledged
 /// published items and then returns `None`.
-async fn drain_after_drop(
-    reader: &mut Reader<deterministic::Context, Vec<u8>>,
-    state: &RecoveryState,
-) {
+async fn drain_after_drop(reader: &mut Reader<Context, Vec<u8>>, state: &RecoveryState) {
     reader.reset();
     let ack_floor = reader.ack_floor();
     let mut delivered = BTreeSet::new();
@@ -282,22 +298,22 @@ async fn drain_after_drop(
 /// consumed by a failed operation or dropped after the last one, the reader must finish its
 /// published items.
 async fn run_operations(
-    queue: Queue<deterministic::Context, Vec<u8>>,
-    mut reader: Reader<deterministic::Context, Vec<u8>>,
+    queue: Queue<Context, Vec<u8>>,
+    mut reader: Reader<Context, Vec<u8>>,
     operations: &[QueueOperation],
     items_per_section: u64,
-    faults: &Arc<RwLock<deterministic::FaultConfig>>,
+    ctx: &Context,
     op_faults: &deterministic::FaultConfig,
-    sync_faults: &deterministic::FaultConfig,
+    release_faults: &deterministic::FaultConfig,
 ) -> RecoveryState {
     let state = apply_operations(
         queue,
         &mut reader,
         operations,
         items_per_section,
-        faults,
+        ctx,
         op_faults,
-        sync_faults,
+        release_faults,
     )
     .await;
     drain_after_drop(&mut reader, &state).await;
@@ -306,14 +322,15 @@ async fn run_operations(
 
 /// Apply operations until one fails, tracking state for recovery verification.
 async fn apply_operations(
-    mut queue: Queue<deterministic::Context, Vec<u8>>,
-    reader: &mut Reader<deterministic::Context, Vec<u8>>,
+    mut queue: Queue<Context, Vec<u8>>,
+    reader: &mut Reader<Context, Vec<u8>>,
     operations: &[QueueOperation],
     items_per_section: u64,
-    faults: &Arc<RwLock<deterministic::FaultConfig>>,
+    ctx: &Context,
     op_faults: &deterministic::FaultConfig,
-    sync_faults: &deterministic::FaultConfig,
+    release_faults: &deterministic::FaultConfig,
 ) -> RecoveryState {
+    let faults = ctx.inner.storage_fault_config();
     let mut state = RecoveryState::new();
 
     for op in operations {
@@ -478,34 +495,22 @@ async fn apply_operations(
             }
 
             QueueOperation::Sync => {
-                // Remove faults are armed only around the Sync drive: its internal prune is
-                // the only remove site, and a failed removal strands a partially pruned image
-                // for recovery to observe.
-                *faults.write() = sync_faults.clone();
-                let result = queue.sync().await;
-                *faults.write() = op_faults.clone();
-                match result {
+                match queue.sync().await {
                     Ok(queue) => {
                         // sync = commit + prune, so success means ALL
                         // previously uncommitted items are now durable too.
                         state.commit_succeeded();
                         state.update_ack_floor(reader.ack_floor());
 
-                        // The deterministic storage deletes inline, so the prune's deletion has
-                        // settled when `sync` returns. A deletion failure is fatal to the queue
-                        // and leaves the same image as a Sync whose prune failed partway, so the
-                        // synced boundary stays at the last completed Sync and the run ends here.
-                        if queue.wait_for_removals().await.is_err() {
-                            state.mark_mutable_error();
-                            break;
-                        }
+                        // The prune's deletion parks, so the synced boundary moves only once a
+                        // release completes it.
                         state.sync_succeeded(reader.ack_floor(), queue.size(), items_per_section);
                         queue
                     }
                     Err(_) => {
-                        // A failed Sync may or may not have deleted sections its internal prune
-                        // released, so the recovered floor may land anywhere between the last
-                        // synced boundary and the blob-aligned ack floor. `sync_succeeded` is
+                        // A failed Sync's earlier deletions may or may not have run, so the
+                        // recovered floor may land anywhere between the last synced boundary and
+                        // the blob-aligned ack floor. `sync_succeeded` is
                         // deliberately not called: `synced_boundary` stays at the last completed
                         // Sync, which remains a valid floor because removals only move the
                         // boundary forward.
@@ -514,6 +519,22 @@ async fn apply_operations(
                         break;
                     }
                 }
+            }
+
+            QueueOperation::ReleaseRemovals => {
+                // Parked deletions run oldest first under remove faults, so one can stop after
+                // removing only some sections, and the ones behind it remove nothing. A failure
+                // is fatal to the queue and leaves the floor anywhere up to the released
+                // boundary, so the run ends here.
+                *faults.write() = release_faults.clone();
+                ctx.removes.release(&ctx.inner).await;
+                *faults.write() = op_faults.clone();
+                if queue.wait_for_removals().await.is_err() {
+                    state.mark_mutable_error();
+                    break;
+                }
+                state.removals_completed();
+                queue
             }
 
             QueueOperation::Reset => {
@@ -630,8 +651,8 @@ async fn verify_recovery_after_mutable_error(
         state.current_ack_floor,
     );
 
-    // Successful prunes remove blobs durably, so the boundary cannot regress even
-    // when a later operation failed. A failed Sync's partial prune can only advance
+    // Completed deletions remove blobs durably, so the boundary cannot regress even
+    // when a later operation failed. A failed or parked deletion can only advance
     // the floor further, at most to the blob-aligned ack floor, which the requested
     // floor ceiling above already admits.
     assert!(
@@ -680,12 +701,12 @@ async fn verify_recovery(
     );
 
     // Recovery reports ack_floor = journal.bounds().start, the start of the oldest
-    // retained section, and with every operation successful the only prunes are from
-    // Syncs, so the recovered floor must equal the section start the last successful
-    // Sync established.
+    // retained section. With every operation successful, the only deletions are from
+    // Syncs and the crash drops the parked ones, so the recovered floor must equal the
+    // section start the last completed deletion established.
     assert_eq!(
         ack_floor, state.synced_boundary,
-        "recovered ack_floor must equal the section start established by the last successful sync"
+        "recovered ack_floor must equal the section start the last completed deletion left"
     );
 
     verify_recovered_items(&mut reader, state, size, ack_floor).await;
@@ -726,6 +747,7 @@ fn fuzz(input: FuzzInput) {
                 replay_buffer,
             };
 
+            let ctx = DeferredRemoveContext::new(ctx).0;
             let (queue, reader) = Queue::<_, Vec<u8>>::init(ctx.child("storage"), queue_cfg)
                 .await
                 .expect("init on a fresh partition with no faults armed");
@@ -736,21 +758,20 @@ fn fuzz(input: FuzzInput) {
                 write_rate: Some(write_config),
                 ..Default::default()
             };
-            let sync_faults = deterministic::FaultConfig {
+            let release_faults = deterministic::FaultConfig {
                 remove_rate: Some(remove_rate),
                 ..op_faults.clone()
             };
-            let faults = ctx.storage_fault_config();
-            *faults.write() = op_faults.clone();
+            *ctx.inner.storage_fault_config().write() = op_faults.clone();
 
             run_operations(
                 queue,
                 reader,
                 &operations,
                 items_per_section.get(),
-                &faults,
+                &ctx,
                 &op_faults,
-                &sync_faults,
+                &release_faults,
             )
             .await
         }
@@ -797,6 +818,43 @@ fn fuzz(input: FuzzInput) {
     });
 }
 
+#[cfg(not(test))]
 fuzz_target!(|input: FuzzInput| {
     fuzz(input);
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arbitrary::Unstructured;
+
+    /// The first Sync's deletion runs and the second's is still parked at the crash, so recovery
+    /// keeps the section the second released.
+    #[test]
+    fn fuzz_driver_parked_deletion() {
+        let bytes = [0u8; 4_096];
+        let mut input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+        let never = Probability::new(0, 100).unwrap();
+        input.items_per_section = 2;
+        input.sync_failure_rate = never;
+        input.write_config = deterministic::WriteConfig {
+            failure_rate: never,
+            retention_rate: never,
+            mode: deterministic::PartialWriteMode::Prefix,
+        };
+        input.remove_failure = 0;
+        input.operations = (1..=5)
+            .map(|value| QueueOperation::Enqueue { value })
+            .chain([
+                QueueOperation::DequeueAndAck,
+                QueueOperation::DequeueAndAck,
+                QueueOperation::Sync,
+                QueueOperation::ReleaseRemovals,
+                QueueOperation::DequeueAndAck,
+                QueueOperation::DequeueAndAck,
+                QueueOperation::Sync,
+            ])
+            .collect();
+        fuzz(input);
+    }
+}

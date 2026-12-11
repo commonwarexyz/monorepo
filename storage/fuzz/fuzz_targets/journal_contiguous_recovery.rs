@@ -46,9 +46,17 @@
 //!
 //! The operation phase runs under write/sync/resize fault injection. `write_config` controls write
 //! failures and whether retained bytes form a prefix or arbitrary subset, while
-//! `partial_resize_rate` can stop a failed truncation at an intermediate length. Each prune drive
-//! additionally arms input-driven remove failures, sampled per blob removal, so a prune can fail
-//! after removing only some of its blobs and strand a partially pruned image for recovery.
+//! `partial_resize_rate` can stop a failed truncation at an intermediate length. Each release of
+//! parked deletions additionally arms input-driven remove failures, sampled per blob removal, so a
+//! deletion can fail after removing only some of its blobs and strand a partially pruned image for
+//! recovery.
+//!
+//! # Deferred deletion
+//!
+//! A prune's deletion parks until a `ReleaseRemovals` op runs every parked deletion oldest first,
+//! so syncs, commits, prunes and the crash can all happen while a deletion is pending. The crash
+//! drops the deletions still parked, so recovery can find every blob they released. A bounded
+//! reopen first runs them, as an open waits for earlier deletions in its partition.
 //!
 //! # Started syncs
 //!
@@ -70,7 +78,9 @@
 //! occasionally raw.
 
 use arbitrary::{Arbitrary, Unstructured};
-use commonware_runtime::{Handle, ReadOptions, Runner, Supervisor as _, deterministic};
+use commonware_runtime::{
+    Handle, ReadOptions, Runner, Supervisor as _, deterministic, mocks::DeferredRemoveContext,
+};
 use commonware_storage::journal::{
     Error,
     contiguous::{
@@ -95,6 +105,10 @@ use std::{
 
 /// Item size for journal entries (32 bytes like a hash digest).
 const ITEM_SIZE: usize = 32;
+
+/// The journals' storage. Every prune deletion parks until [JournalOperation::ReleaseRemovals]
+/// runs it, and a crash drops the deletions still parked.
+type Context = DeferredRemoveContext<deterministic::Context>;
 
 /// The journal item type.
 type Item = FixedBytes<ITEM_SIZE>;
@@ -151,6 +165,8 @@ enum JournalOperation {
     ReopenAtMost { size: u64 },
     /// Prune items before a position.
     Prune { min_pos: u64 },
+    /// Run every parked deletion.
+    ReleaseRemovals,
     /// Replay items from the journal.
     Replay {
         #[arbitrary(with = bounded_buffer)]
@@ -197,8 +213,8 @@ struct FuzzInput {
     /// Probability that a resize failure is partial.
     #[arbitrary(with = bounded_rate)]
     partial_resize_rate: Probability,
-    /// Remove failure rate armed only around each prune drive, sampled per blob removal so a
-    /// prune can fail after removing only some of its blobs (removals run oldest-first).
+    /// Remove failure rate armed only while parked deletions run, sampled per blob removal so a
+    /// deletion can fail after removing only some of its blobs (removals run oldest-first).
     #[arbitrary(with = bounded_rate)]
     remove_failure_rate: Probability,
     /// Operations to execute, split into one `ops` list per cycle at each `Crash` or
@@ -239,8 +255,8 @@ impl Params {
         }
     }
 
-    /// The fault config armed around each prune drive: the op-phase faults plus remove
-    /// failures, so a prune can fail after removing only some of its blobs.
+    /// The fault config armed while parked deletions run: the op-phase faults plus remove
+    /// failures, so a deletion can fail after removing only some of its blobs.
     fn prune_fault_config(&self) -> deterministic::FaultConfig {
         deterministic::FaultConfig {
             remove_rate: Some(self.remove_rate),
@@ -308,7 +324,7 @@ impl Expected {
     }
 
     /// A completed data barrier pins size and content. The pruning bounds move only through
-    /// [Self::pruned] and [Self::prune_failed].
+    /// [Self::pruned] and [Self::may_prune].
     fn committed(&mut self, size: u64) {
         self.durable_len = size;
         self.max_size = size;
@@ -348,8 +364,9 @@ impl Expected {
         self.max_prune = floor;
     }
 
-    /// Failed prune may have deleted sections (oldest-first) up to `ceiling`, but not certain.
-    fn prune_failed(&mut self, ceiling: u64) {
+    /// A prune that failed, or whose deletion has not completed, may have deleted sections
+    /// (oldest-first) up to `ceiling`, but not certain.
+    fn may_prune(&mut self, ceiling: u64) {
         self.max_prune = self.max_prune.max(ceiling);
     }
 
@@ -377,13 +394,10 @@ trait FuzzJournal: Sized {
 
     fn config(partition: &str, params: &Params) -> Self::Config;
 
-    fn init(
-        ctx: deterministic::Context,
-        cfg: Self::Config,
-    ) -> impl Future<Output = Result<Self, Error>> + Send;
+    fn init(ctx: Context, cfg: Self::Config) -> impl Future<Output = Result<Self, Error>> + Send;
 
     fn init_at_size(
-        ctx: deterministic::Context,
+        ctx: Context,
         cfg: Self::Config,
         size: u64,
     ) -> impl Future<Output = Result<Self, Error>> + Send;
@@ -398,7 +412,7 @@ trait FuzzJournal: Sized {
     fn snapshot(self) -> impl Future<Output = Result<Self, Error>> + Send;
     fn commit(self) -> impl Future<Output = Result<Self, Error>> + Send;
     fn init_at_most(
-        ctx: deterministic::Context,
+        ctx: Context,
         cfg: Self::Config,
         size: u64,
     ) -> impl Future<Output = Result<Self, Error>> + Send;
@@ -406,9 +420,9 @@ trait FuzzJournal: Sized {
     /// Prune, leaving the deletion of the released blobs to [Self::wait_for_removals].
     fn prune(self, min_pos: u64) -> impl Future<Output = Result<(Self, bool), Error>> + Send;
 
-    /// Wait for the deletion of every blob an earlier prune released. The deterministic storage
-    /// deletes inline, so the wait returns at once. A deletion failure is fatal to the journal and
-    /// leaves the same image as a prune interrupted during its oldest-first removals.
+    /// Wait for the deletion of every blob an earlier prune released. A deletion failure is fatal
+    /// to the journal and leaves the same image as a prune interrupted during its oldest-first
+    /// removals.
     fn wait_for_removals(&self) -> impl Future<Output = Result<(), Error>> + Send;
 
     fn replay(
@@ -441,7 +455,7 @@ async fn collect_replay<C: Contiguous<Item = Item>>(
     Ok(out)
 }
 
-impl FuzzJournal for FixedJournal<deterministic::Context, Item> {
+impl FuzzJournal for FixedJournal<Context, Item> {
     type Config = FixedConfig;
 
     fn config(partition: &str, params: &Params) -> Self::Config {
@@ -457,15 +471,11 @@ impl FuzzJournal for FixedJournal<deterministic::Context, Item> {
         }
     }
 
-    async fn init(ctx: deterministic::Context, cfg: Self::Config) -> Result<Self, Error> {
+    async fn init(ctx: Context, cfg: Self::Config) -> Result<Self, Error> {
         FixedJournal::init(ctx, cfg).await
     }
 
-    async fn init_at_size(
-        ctx: deterministic::Context,
-        cfg: Self::Config,
-        size: u64,
-    ) -> Result<Self, Error> {
+    async fn init_at_size(ctx: Context, cfg: Self::Config, size: u64) -> Result<Self, Error> {
         FixedJournal::init_at_size(ctx, cfg, size).await
     }
 
@@ -503,11 +513,7 @@ impl FuzzJournal for FixedJournal<deterministic::Context, Item> {
         FixedJournal::commit(self).await
     }
 
-    async fn init_at_most(
-        ctx: deterministic::Context,
-        cfg: Self::Config,
-        size: u64,
-    ) -> Result<Self, Error> {
+    async fn init_at_most(ctx: Context, cfg: Self::Config, size: u64) -> Result<Self, Error> {
         FixedJournal::init_at_most(ctx, cfg, size).await
     }
 
@@ -532,7 +538,7 @@ impl FuzzJournal for FixedJournal<deterministic::Context, Item> {
     }
 }
 
-impl FuzzJournal for VariableJournal<deterministic::Context, Item> {
+impl FuzzJournal for VariableJournal<Context, Item> {
     type Config = VariableConfig<()>;
 
     fn config(partition: &str, params: &Params) -> Self::Config {
@@ -550,15 +556,11 @@ impl FuzzJournal for VariableJournal<deterministic::Context, Item> {
         }
     }
 
-    async fn init(ctx: deterministic::Context, cfg: Self::Config) -> Result<Self, Error> {
+    async fn init(ctx: Context, cfg: Self::Config) -> Result<Self, Error> {
         VariableJournal::init(ctx, cfg).await
     }
 
-    async fn init_at_size(
-        ctx: deterministic::Context,
-        cfg: Self::Config,
-        size: u64,
-    ) -> Result<Self, Error> {
+    async fn init_at_size(ctx: Context, cfg: Self::Config, size: u64) -> Result<Self, Error> {
         VariableJournal::init_at_size(ctx, cfg, size).await
     }
 
@@ -592,11 +594,7 @@ impl FuzzJournal for VariableJournal<deterministic::Context, Item> {
         Ok(journal)
     }
 
-    async fn init_at_most(
-        ctx: deterministic::Context,
-        cfg: Self::Config,
-        size: u64,
-    ) -> Result<Self, Error> {
+    async fn init_at_most(ctx: Context, cfg: Self::Config, size: u64) -> Result<Self, Error> {
         VariableJournal::init_at_most(ctx, cfg, size).await
     }
 
@@ -817,19 +815,37 @@ async fn settle_held<J: FuzzJournal>(
     Some(journal)
 }
 
+/// Run every parked deletion and wait for the journal's. Success moves the durable floor to
+/// `parked`, the floor of the latest prune whose deletion was parked. Returns `None` when a
+/// deletion failed, which is fatal to the journal.
+async fn release_removals<J: FuzzJournal>(
+    ctx: &Context,
+    journal: J,
+    expected: &mut Expected,
+    parked: &mut Option<u64>,
+) -> Option<J> {
+    ctx.removes.release(&ctx.inner).await;
+    journal.wait_for_removals().await.ok()?;
+    if let Some(floor) = parked.take() {
+        expected.pruned(floor);
+    }
+    Some(journal)
+}
+
 /// Run a cycle's ops under faults, updating `expected`. Stops early on a mutable-method error,
 /// which may have left the journal inconsistent. The journal is then dropped to crash. Reads and
 /// replays never fault, so a bad one panics instead of ending the cycle.
 async fn run_ops<J: FuzzJournal>(
-    ctx: &deterministic::Context,
+    ctx: &Context,
     mut journal: J,
     expected: &mut Expected,
     ops: &[JournalOperation],
     params: Params,
     cfg: J::Config,
 ) {
-    let faults = ctx.storage_fault_config();
+    let faults = ctx.inner.storage_fault_config();
     let mut held: Vec<(u64, Handle<()>)> = Vec::new();
+    let mut parked = None;
     for op in ops {
         // Every durability operation first observes the held start_sync handles, so a completed
         // handle never raises the durable floor across a bounded reopen and a retained failure
@@ -949,6 +965,12 @@ async fn run_ops<J: FuzzJournal>(
             },
 
             JournalOperation::ReopenAtMost { size } => {
+                // The reopen's open waits for the parked deletions, which run without remove
+                // faults.
+                let Some(journal) = release_removals(ctx, journal, expected, &mut parked).await
+                else {
+                    return;
+                };
                 let bounds = journal.bounds();
 
                 // A reopen starts at the oldest retained position, which a prune inside a section
@@ -1013,13 +1035,7 @@ async fn run_ops<J: FuzzJournal>(
                     end: size,
                 } = journal.bounds();
 
-                // Remove faults are armed only around the prune drive: blob removals are the
-                // only removes a cycle issues, and a failed removal strands a partially pruned
-                // image for the next recovery to reconcile.
-                *faults.write() = params.prune_fault_config();
-                let result = journal.prune(*min_pos).await;
-                *faults.write() = params.fault_config();
-                let outcome = match result {
+                let outcome = match journal.prune(*min_pos).await {
                     Ok((journal, pruned)) => {
                         // The live boundary moves to the requested position capped at the size,
                         // never backward, whether or not a section was removed.
@@ -1046,16 +1062,12 @@ async fn run_ops<J: FuzzJournal>(
                         if pruned {
                             expected.committed(size);
 
-                            // The deterministic storage deletes inline, so the wait returns the
-                            // deletion's outcome at once. Success moves the durable floor to the
-                            // new boundary's section.
-                            journal.wait_for_removals().await.map(|()| {
-                                expected.pruned(floor);
-                                journal
-                            })
-                        } else {
-                            Ok(journal)
+                            // The deletion parks, so recovery may find any released section until
+                            // a release completes it.
+                            expected.may_prune(floor);
+                            parked = Some(floor);
                         }
+                        Ok(journal)
                     }
                     Err(err) => Err(err),
                 };
@@ -1067,16 +1079,28 @@ async fn run_ops<J: FuzzJournal>(
                             "prune reported corruption mid-cycle: {err:?}"
                         );
 
-                        // A failed prune or deletion advances the recovered boundary at most to
-                        // the section floor. Removals run oldest-first, so a remove fault can
-                        // strand the boundary at any blob boundary up to it (or leave it unmoved
-                        // when the failure preceded every removal). The instance is unusable after
-                        // either failure, so the cycle ends here as a crash with the boundary
-                        // anywhere in that range.
+                        // A failed prune advances the recovered boundary at most to the section
+                        // floor, and earlier parked deletions only reach floors below it. The
+                        // instance is unusable after the failure, so the cycle ends here as a
+                        // crash with the boundary anywhere in that range.
                         let ceiling = section_floor((*min_pos).min(size), params.items_per_section);
-                        expected.prune_failed(ceiling);
+                        expected.may_prune(ceiling);
                         return;
                     }
+                }
+            }
+
+            JournalOperation::ReleaseRemovals => {
+                // Parked deletions run oldest first under remove faults, so one can stop after
+                // removing only some of its blobs, and the ones behind it remove nothing. Each
+                // prune already admitted every floor up to its own, so a failure ends the cycle
+                // as a crash with the boundary anywhere in that range.
+                *faults.write() = params.prune_fault_config();
+                let released = release_removals(ctx, journal, expected, &mut parked).await;
+                *faults.write() = params.fault_config();
+                match released {
+                    Some(journal) => journal,
+                    None => return,
                 }
             }
 
@@ -1169,8 +1193,10 @@ where
     J::Config: Send,
 {
     runner.start_and_recover(move |ctx| async move {
+        let ctx = DeferredRemoveContext::new(ctx).0;
+
         // Recover with faults disabled to obtain clean ground truth.
-        *ctx.storage_fault_config().write() = deterministic::FaultConfig::default();
+        *ctx.inner.storage_fault_config().write() = deterministic::FaultConfig::default();
         let cfg = J::config(&partition, &params);
         let journal = match cycle.recovery {
             Recovery::Init => {
@@ -1227,7 +1253,7 @@ where
         let mut expected = to_expected(&journal).await;
 
         // Faults on for the operation phase. Returning drops the journal (the crash).
-        *ctx.storage_fault_config().write() = params.fault_config();
+        *ctx.inner.storage_fault_config().write() = params.fault_config();
         run_ops(
             &ctx,
             journal,
@@ -1262,7 +1288,7 @@ where
         let partition = partition.clone();
         async move {
             let cfg = J::config(&partition, &params);
-            let ctx = ctx.child("faulted_recovery");
+            let ctx = DeferredRemoveContext::new(ctx.child("faulted_recovery")).0;
             match attempt {
                 Attempt::Init => J::init(ctx, cfg).await,
                 Attempt::Reset(target) => J::init_at_size(ctx, cfg, target).await,
@@ -1353,7 +1379,8 @@ where
     // Final fault-free phase: verify the last recovery, then append, sync, drop, and reopen a
     // sentinel to prove the synced state survives restart.
     runner.start(move |ctx| async move {
-        *ctx.storage_fault_config().write() = deterministic::FaultConfig::default();
+        let ctx = DeferredRemoveContext::new(ctx).0;
+        *ctx.inner.storage_fault_config().write() = deterministic::FaultConfig::default();
         let journal = J::init(ctx.child("journal_final"), J::config(&partition, &params))
             .await
             .expect("final recovery must succeed");
@@ -1392,10 +1419,8 @@ where
 
 fn fuzz(input: FuzzInput) {
     match input.journal_type {
-        JournalType::Fixed => run::<FixedJournal<deterministic::Context, Item>>(input, "fixed"),
-        JournalType::Variable => {
-            run::<VariableJournal<deterministic::Context, Item>>(input, "variable")
-        }
+        JournalType::Fixed => run::<FixedJournal<Context, Item>>(input, "fixed"),
+        JournalType::Variable => run::<VariableJournal<Context, Item>>(input, "variable"),
     }
 }
 
@@ -1438,11 +1463,12 @@ mod tests {
         // Arm mutation faults after clean initialization, then crash when the operation run ends.
         let (expected, checkpoint) =
             deterministic::Runner::default().start_and_recover(move |ctx| async move {
+                let ctx = DeferredRemoveContext::new(ctx).0;
                 let journal = J::init(ctx.child("journal"), J::config(partition, &params))
                     .await
                     .unwrap();
                 let mut expected = Expected::default();
-                *ctx.storage_fault_config().write() = params.fault_config();
+                *ctx.inner.storage_fault_config().write() = params.fault_config();
                 run_ops(
                     &ctx,
                     journal,
@@ -1457,7 +1483,8 @@ mod tests {
 
         // Recover the crashed image without faults and verify the retained model.
         deterministic::Runner::from(checkpoint).start(move |ctx| async move {
-            *ctx.storage_fault_config().write() = deterministic::FaultConfig::default();
+            let ctx = DeferredRemoveContext::new(ctx).0;
+            *ctx.inner.storage_fault_config().write() = deterministic::FaultConfig::default();
             let journal = J::init(ctx.child("journal_recovery"), J::config(partition, &params))
                 .await
                 .unwrap();
@@ -1495,7 +1522,7 @@ mod tests {
 
     #[test]
     fn fixed_failed_start_sync_flush() {
-        regression_failed_start_sync_flush::<FixedJournal<deterministic::Context, Item>>(
+        regression_failed_start_sync_flush::<FixedJournal<Context, Item>>(
             "fixed_failed_start_sync_flush",
             deterministic::WriteConfig {
                 failure_rate: probability!(1.0),
@@ -1507,7 +1534,7 @@ mod tests {
 
     #[test]
     fn variable_failed_start_sync_flush() {
-        regression_failed_start_sync_flush::<VariableJournal<deterministic::Context, Item>>(
+        regression_failed_start_sync_flush::<VariableJournal<Context, Item>>(
             "variable_failed_start_sync_flush",
             deterministic::WriteConfig {
                 failure_rate: probability!(1.0),
@@ -1519,7 +1546,7 @@ mod tests {
 
     #[test]
     fn fixed_partially_retained_failed_start_sync_flush() {
-        regression_failed_start_sync_flush::<FixedJournal<deterministic::Context, Item>>(
+        regression_failed_start_sync_flush::<FixedJournal<Context, Item>>(
             "fixed_partially_retained_failed_start_sync_flush",
             deterministic::WriteConfig {
                 failure_rate: probability!(1.0),
@@ -1531,7 +1558,7 @@ mod tests {
 
     #[test]
     fn fixed_prefix_retained_failed_start_sync_flush() {
-        regression_failed_start_sync_flush::<FixedJournal<deterministic::Context, Item>>(
+        regression_failed_start_sync_flush::<FixedJournal<Context, Item>>(
             "fixed_prefix_retained_failed_start_sync_flush",
             deterministic::WriteConfig {
                 failure_rate: probability!(1.0),
@@ -1604,21 +1631,22 @@ mod tests {
 
     #[test]
     fn fixed_bounded_reopen_below_boundary() {
-        regression_bounded_reopen_below_boundary::<FixedJournal<deterministic::Context, Item>>(
+        regression_bounded_reopen_below_boundary::<FixedJournal<Context, Item>>(
             "fixed_bounded_reopen_below_boundary",
         );
     }
 
     #[test]
     fn variable_bounded_reopen_below_boundary() {
-        regression_bounded_reopen_below_boundary::<VariableJournal<deterministic::Context, Item>>(
+        regression_bounded_reopen_below_boundary::<VariableJournal<Context, Item>>(
             "variable_bounded_reopen_below_boundary",
         );
     }
 
     /// A prune inside the oldest section raises the live boundary without removing a section, so
-    /// recovery restores the section start. A later prune past the section removes it and moves
-    /// the recovered boundary to the next section.
+    /// recovery restores the section start. A later prune past the section releases it, and a
+    /// crash before its deletion runs may recover it. Once the deletion runs, the recovered
+    /// boundary moves to the next section.
     fn regression_prune_within_section<J: FuzzJournal + Send + 'static>(partition: &'static str)
     where
         J::Config: Send,
@@ -1648,28 +1676,32 @@ mod tests {
             JournalOperation::Prune { min_pos: 5 },
             JournalOperation::Sync,
         ]);
+        let expected = assert_recovery::<J>(partition, params, ops.clone());
+        assert_eq!((expected.durable_prune, expected.max_prune), (0, 4));
+
+        ops.push(JournalOperation::ReleaseRemovals);
         let expected = assert_recovery::<J>(partition, params, ops);
         assert_eq!((expected.durable_prune, expected.max_prune), (4, 4));
     }
 
     #[test]
     fn fixed_prune_within_section() {
-        regression_prune_within_section::<FixedJournal<deterministic::Context, Item>>(
+        regression_prune_within_section::<FixedJournal<Context, Item>>(
             "fixed_prune_within_section",
         );
     }
 
     #[test]
     fn variable_prune_within_section() {
-        regression_prune_within_section::<VariableJournal<deterministic::Context, Item>>(
+        regression_prune_within_section::<VariableJournal<Context, Item>>(
             "variable_prune_within_section",
         );
     }
 
     /// A prune whose blob deletion fails returns `Ok` and reports the failure through its
-    /// completion, so the model treats the prune as failed. The prune synced every item before it
-    /// released the blob, so all six stay durable. The durable floor stays at 0, and the recovered
-    /// boundary may land anywhere up to the end of the released blob.
+    /// completion once the deletion runs, so the model treats the prune as failed. The prune
+    /// synced every item before it released the blob, so all six stay durable. The durable floor
+    /// stays at 0, and the recovered boundary may land anywhere up to the end of the released blob.
     fn regression_prune_with_failed_removal<J: FuzzJournal + Send + 'static>(
         partition: &'static str,
     ) where
@@ -1689,7 +1721,10 @@ mod tests {
                 value: [value; ITEM_SIZE],
             })
             .collect();
-        ops.push(JournalOperation::Prune { min_pos: 5 });
+        ops.extend([
+            JournalOperation::Prune { min_pos: 5 },
+            JournalOperation::ReleaseRemovals,
+        ]);
         let expected = assert_recovery::<J>(partition, params, ops);
         assert_eq!((expected.durable_prune, expected.max_prune), (0, 4));
         assert_eq!(expected.durable_len, 6);
@@ -1697,14 +1732,14 @@ mod tests {
 
     #[test]
     fn fixed_prune_with_failed_removal() {
-        regression_prune_with_failed_removal::<FixedJournal<deterministic::Context, Item>>(
+        regression_prune_with_failed_removal::<FixedJournal<Context, Item>>(
             "fixed_prune_with_failed_removal",
         );
     }
 
     #[test]
     fn variable_prune_with_failed_removal() {
-        regression_prune_with_failed_removal::<VariableJournal<deterministic::Context, Item>>(
+        regression_prune_with_failed_removal::<VariableJournal<Context, Item>>(
             "variable_prune_with_failed_removal",
         );
     }
