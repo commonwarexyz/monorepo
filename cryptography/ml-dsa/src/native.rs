@@ -50,9 +50,10 @@
 // kernel on every emulated backend and on the backend of the CPU, and checks that the backends
 // agree. A plan also compares the output with a reference: the same computation written from
 // FIPS 204 one coefficient at a time, or the `sha3` crate. The plan of `dsa` has no reference. It
-// checks that a signature verifies and that a signature with one bit flipped does not, and the
-// tests of the crate compare whole keys and signatures with the ACVP vectors of NIST and with
-// known answers that every implementation of the crate must give.
+// checks that a signature verifies, and that neither a signature with one bit flipped nor a
+// signature of arbitrary bytes under a public key of arbitrary bytes does. The tests of the crate
+// compare whole keys and signatures with the ACVP vectors of NIST and with known answers that
+// every implementation of the crate must give.
 //
 // The tests of a module run its plans from a fixed seed, and the fuzz target of the crate runs
 // them on the inputs of the fuzzer.

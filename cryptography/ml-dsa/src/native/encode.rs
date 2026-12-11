@@ -218,6 +218,33 @@ pub mod fuzz {
         bytes
     }
 
+    /// The pairs of `omega` and `k` of the hints of ML-DSA-44, ML-DSA-65, and ML-DSA-87.
+    const HINTS: [(usize, usize); 3] = [(80, 4), (55, 6), (75, 8)];
+
+    /// Decodes a hint as FIPS 204, Algorithm 21 does, or returns `None` where it returns bottom.
+    fn reference_unpack_hint(bytes: &[u8], omega: usize, k: usize) -> Option<Vec<Poly>> {
+        let mut hint = vec![Poly::ZERO; k];
+        let mut index = 0;
+        for (i, hint) in hint.iter_mut().enumerate() {
+            let end = usize::from(bytes[omega + i]);
+            if end < index || end > omega {
+                return None;
+            }
+            let first = index;
+            while index < end {
+                if index > first && bytes[index - 1] >= bytes[index] {
+                    return None;
+                }
+                hint.0[usize::from(bytes[index])] = 1;
+                index += 1;
+            }
+        }
+        if bytes[index..omega].iter().any(|&byte| byte != 0) {
+            return None;
+        }
+        Some(hint)
+    }
+
     /// A check of the encodings.
     #[derive(Debug, Arbitrary)]
     pub enum Plan {
@@ -228,6 +255,8 @@ pub mod fuzz {
         Signed,
         /// Check that [unpack_hint] accepts exactly the output of [pack_hint].
         Hint,
+        /// Check that [unpack_hint] decodes arbitrary bytes as FIPS 204 does.
+        UntrustedHint,
     }
 
     impl Plan {
@@ -283,6 +312,42 @@ pub mod fuzz {
                         assert_eq!(packed, bytes);
                     }
                 }
+                Self::UntrustedHint => {
+                    let (omega, k) = *u.choose(&HINTS)?;
+                    let tidy = u.int_in_range(0..=2)?;
+                    let mut bytes = u.bytes(omega + k)?.to_vec();
+
+                    // Arbitrary bytes seldom pass the checks on counts, so sometimes bring the
+                    // counts in range and in order, which leaves the checks on positions to decide.
+                    // Sorting the positions of each polynomial and clearing the unused bytes as
+                    // well leaves only repeated positions to reject.
+                    let (positions, counts) = bytes.split_at_mut(omega);
+                    if tidy >= 1 {
+                        for count in counts.iter_mut() {
+                            *count %= omega as u8 + 1;
+                        }
+                        counts.sort_unstable();
+                    }
+                    if tidy == 2 {
+                        let mut listed = 0;
+                        for &count in counts.iter() {
+                            positions[listed..usize::from(count)].sort_unstable();
+                            listed = usize::from(count);
+                        }
+                        positions[listed..].fill(0);
+                    }
+
+                    let mut hint = vec![Poly::ZERO; k];
+                    let decoded = unpack_hint(&bytes, omega, &mut hint);
+                    let reference = reference_unpack_hint(&bytes, omega, k);
+                    assert_eq!(decoded, reference.is_some());
+                    if let Some(reference) = reference {
+                        assert_eq!(hint, reference);
+                        let mut packed = vec![0; omega + k];
+                        pack_hint(&hint, omega, &mut packed);
+                        assert_eq!(packed, bytes);
+                    }
+                }
             }
             Ok(())
         }
@@ -315,6 +380,14 @@ pub mod fuzz {
                 .with_seed(0)
                 .with_search_limit(4096)
                 .test(|u| Plan::Hint.run(u));
+        }
+
+        #[test]
+        fn minifuzz_untrusted_hint() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(4096)
+                .test(|u| Plan::UntrustedHint.run(u));
         }
     }
 }

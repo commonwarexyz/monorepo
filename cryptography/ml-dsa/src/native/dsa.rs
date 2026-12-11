@@ -473,7 +473,8 @@ impl<const K: usize, const L: usize> SigningKey<K, L> {
 
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz {
-    //! Checks that every backend generates the same keys and signatures and accepts them.
+    //! Checks that every backend generates the same keys and signatures, accepts them, and rejects
+    //! public keys and signatures of arbitrary bytes.
 
     use super::*;
     use crate::native::{MlDsa44, MlDsa65, MlDsa87, backends};
@@ -542,6 +543,75 @@ pub mod fuzz {
         }
     }
 
+    /// Verifies a signature of arbitrary bytes under a public key of arbitrary bytes.
+    #[derive(Debug)]
+    struct Untrusted<P, const K: usize, const L: usize> {
+        public_key: Vec<u8>,
+        context: Vec<u8>,
+        message: Vec<u8>,
+        signature: Vec<u8>,
+        parameters: PhantomData<P>,
+    }
+
+    impl<S: Simd, P: Parameters, const K: usize, const L: usize> Operation<S> for &Untrusted<P, K, L> {
+        /// Whether the signature verifies.
+        type Output = bool;
+
+        fn portable(self, simd: S) -> bool {
+            verify::<S, P, K, L>(
+                simd,
+                &self.public_key,
+                &self.context,
+                &self.message,
+                &self.signature,
+            )
+        }
+    }
+
+    impl<P: Parameters, const K: usize, const L: usize> Untrusted<P, K, L> {
+        /// Draws a context, a message, a public key, and a signature. The hint at the end of the
+        /// signature is either arbitrary bytes, which seldom decode, or the encoding of a hint
+        /// that marks arbitrary positions, which takes verification on to the challenge.
+        fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
+            let context_length = u.int_in_range(0..=255)?;
+            let message_length = u.int_in_range(0..=512)?;
+            let marks = if u.arbitrary()? {
+                Some(u.int_in_range(0..=P::OMEGA)?)
+            } else {
+                None
+            };
+            let context = u.bytes(context_length)?.to_vec();
+            let message = u.bytes(message_length)?.to_vec();
+            let public_key = u.bytes(P::PUBLIC_KEY)?.to_vec();
+            let mut signature = u.bytes(P::SIGNATURE)?.to_vec();
+            if let Some(marks) = marks {
+                let mut hint = [Poly::ZERO; K];
+                for _ in 0..marks {
+                    hint[u.choose_index(K)?].0[u.choose_index(N)?] = 1;
+                }
+                encode::pack_hint(
+                    &hint,
+                    P::OMEGA,
+                    &mut signature[P::SIGNATURE - P::OMEGA - K..],
+                );
+            }
+            Ok(Self {
+                public_key,
+                context,
+                message,
+                signature,
+                parameters: PhantomData,
+            })
+        }
+
+        /// Checks that every backend agrees and rejects the signature. Accepting it would take a
+        /// forgery.
+        fn check(self) {
+            let valid = backends::run!(&self);
+            assert!(!valid, "a signature of arbitrary bytes must not verify");
+        }
+    }
+
     /// A check of the scheme on every backend.
     #[derive(Debug, Arbitrary)]
     pub enum Plan {
@@ -551,6 +621,12 @@ pub mod fuzz {
         MlDsa65,
         /// Check ML-DSA-87.
         MlDsa87,
+        /// Check the verification of arbitrary bytes with ML-DSA-44.
+        UntrustedMlDsa44,
+        /// Check the verification of arbitrary bytes with ML-DSA-65.
+        UntrustedMlDsa65,
+        /// Check the verification of arbitrary bytes with ML-DSA-87.
+        UntrustedMlDsa87,
     }
 
     impl Plan {
@@ -560,6 +636,9 @@ pub mod fuzz {
                 Self::MlDsa44 => Scheme::<MlDsa44, 4, 4>::arbitrary(u)?.check(),
                 Self::MlDsa65 => Scheme::<MlDsa65, 6, 5>::arbitrary(u)?.check(),
                 Self::MlDsa87 => Scheme::<MlDsa87, 8, 7>::arbitrary(u)?.check(),
+                Self::UntrustedMlDsa44 => Untrusted::<MlDsa44, 4, 4>::arbitrary(u)?.check(),
+                Self::UntrustedMlDsa65 => Untrusted::<MlDsa65, 6, 5>::arbitrary(u)?.check(),
+                Self::UntrustedMlDsa87 => Untrusted::<MlDsa87, 8, 7>::arbitrary(u)?.check(),
             }
             Ok(())
         }
@@ -658,6 +737,30 @@ pub mod fuzz {
                 .with_seed(0)
                 .with_search_limit(16)
                 .test(|u| Plan::MlDsa87.run(u));
+        }
+
+        #[test]
+        fn minifuzz_untrusted_ml_dsa_44() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(64)
+                .test(|u| Plan::UntrustedMlDsa44.run(u));
+        }
+
+        #[test]
+        fn minifuzz_untrusted_ml_dsa_65() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(64)
+                .test(|u| Plan::UntrustedMlDsa65.run(u));
+        }
+
+        #[test]
+        fn minifuzz_untrusted_ml_dsa_87() {
+            minifuzz::Builder::default()
+                .with_seed(0)
+                .with_search_limit(64)
+                .test(|u| Plan::UntrustedMlDsa87.run(u));
         }
     }
 }
