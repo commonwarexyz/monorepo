@@ -760,17 +760,17 @@ where
     let r1 = PlanBuilder::new(engine.clone())
         .seeds(seeds.clone())
         .crash(delay.clone())
-        .exit_condition(ProcessedHeightAtLeast::new(100))
+        .exit_condition(ProcessedHeightAtLeast::new(150))
         .property(LateJoinerStateSyncHandoff)
-        .property(BlockAgreementAtHeight::new(100))
+        .property(BlockAgreementAtHeight::new(150))
         .run()
         .unwrap();
     let r2 = PlanBuilder::new(engine)
         .seeds(seeds.clone())
         .crash(delay)
-        .exit_condition(ProcessedHeightAtLeast::new(100))
+        .exit_condition(ProcessedHeightAtLeast::new(150))
         .property(LateJoinerStateSyncHandoff)
-        .property(BlockAgreementAtHeight::new(100))
+        .property(BlockAgreementAtHeight::new(150))
         .run()
         .unwrap();
     for (seed, (left, right)) in seeds.zip(r1.iter().zip(r2.iter())) {
