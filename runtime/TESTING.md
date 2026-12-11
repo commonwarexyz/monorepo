@@ -32,6 +32,14 @@ let cfg = deterministic::Config::new()
 let runner = deterministic::Runner::new(cfg);
 ```
 
+## Storage defaults
+
+By default, deterministic storage reorders pending writes and resizes (`FaultConfig::reorder_rate = 0.5`) and randomly flushes or discards a dropped open's unsynced mutations on reopen (`FaultConfig::reopen_flush_rate = 0.5`).
+
+- Do not assume a single `futures::poll!` reaches a sync gate or hook: loop with `reschedule().await` until the gate or hook fires.
+- Tests that must pin call order, exact RNG draws, or deterministic audit hashes (such as conformance tests) can opt out with `FaultConfig::in_call_order()`.
+- Each deferred write or resize yields an executor tick, which advances simulated time in large write loops.
+
 ## Recovery
 
 Use `start_and_recover` to exercise unclean shutdown and restart paths:

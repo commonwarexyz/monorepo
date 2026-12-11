@@ -119,6 +119,16 @@ pub struct Recovering;
 ///
 /// All previous writers and disk-backed readers must close before recovery opens.
 /// Only recovery may shorten the retained logical prefix.
+///
+/// A recovery cannot prune, because it may still truncate the blob below the pruned offset:
+///
+/// ```compile_fail,E0599
+/// use commonware_runtime::{Blob, buffer::paged::Recovery};
+///
+/// fn prune<B: Blob>(recovery: &Recovery<B>) {
+///     recovery.prune(0);
+/// }
+/// ```
 pub type Recovery<B> = Writer<B, Recovering>;
 
 /// Unique writer to a cache-wrapped [Blob].
@@ -272,8 +282,9 @@ impl<B: Blob> Recovery<B> {
         let old_slot = old_checksum.slot;
         let new_slot = old_slot.other();
 
-        // Stage the new slot with a 0 length and the shrunken page CRC. A crash here leaves the
-        // old slot as the only non-zero valid slot.
+        // Stage the new slot with a 0 length and the shrunken page CRC. A crash here can leave the
+        // new slot as it was, staged, or torn between the two. None of those raises its length. If
+        // it did not exceed the old slot's before, recovery keeps the old length.
         let new_slot_offset = crc_start
             .checked_add(new_slot.offset() as u64)
             .ok_or(Error::OffsetOverflow)?;
@@ -581,6 +592,22 @@ impl<B: Blob> Writer<B> {
             return None;
         }
         Some(self.sealed_handle())
+    }
+
+    /// Drop every page that lies entirely below logical `offset` (clamped to [Self::size]) from the
+    /// page cache, and never cache it again. This applies to every handle to the blob, not only
+    /// this one.
+    ///
+    /// The bytes are not deleted and stay readable, but reads of them bypass the cache. Only whole
+    /// pages are dropped, so a prune does nothing unless it covers a page no earlier prune covered.
+    /// A prune at or below an earlier offset, or to a higher offset in the same page, has no
+    /// effect. A prune can return while an earlier prune of the same blob is still removing lower
+    /// pages.
+    ///
+    /// The call is synchronous and performs no I/O. Its cost is bounded by the size of the cache.
+    pub fn prune(&self, offset: u64) {
+        let offset = offset.min(self.buffer.size());
+        self.lease.evict(offset);
     }
 
     /// Read and validate one page, returning its logical bytes and the range they cover.
@@ -958,13 +985,13 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         // Cache full pages before publishing the new blob state so reads don't observe stale
         // persisted bytes during the handoff from tip to cache.
         if pages_to_cache > 0 {
-            let cached = self.lease.cache_pages(
+            let consumed = self.lease.cache_pages(
                 full_pages
                     .iter()
                     .flat_map(|chunk| chunk.as_ref().chunks_exact(page_size)),
                 cache_offset,
             );
-            assert_eq!(cached, pages_to_cache * page_size);
+            assert_eq!(consumed, pages_to_cache * page_size);
         }
 
         let physical_page_size = page_size + CHECKSUM_SIZE as usize;
@@ -1039,15 +1066,22 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         self.view().try_read_sync_into(buf, offset)
     }
 
-    /// Read exactly `len` immutable bytes starting at `offset`.
+    /// Read exactly `len` immutable bytes starting at `offset`. A zero-length read succeeds at any
+    /// offset.
     pub async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
         self.view().read_at(offset, len).await
     }
 
     /// Reads up to `len` bytes starting at `offset`, but only as many as are available.
     ///
-    /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. Returns
-    /// an error if no bytes are available at the given offset.
+    /// Returns the buffer (truncated to actual bytes read) and the number of bytes read. A
+    /// zero-length read returns `Ok((bufs, 0))` at any offset. Otherwise returns an error if no
+    /// bytes are available at the given offset.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bufs` has less capacity than the number of bytes read, the smaller of `len` and
+    /// the bytes available at `offset`.
     pub async fn read_up_to(
         &self,
         offset: u64,
@@ -1077,7 +1111,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
     /// holds the ranges back to back.
     ///
     /// Returns how many ranges were served entirely from the in-memory tail and page cache before
-    /// any blob read. Empty ranges count as served.
+    /// any blob read. Empty ranges count as served, at any offset.
     ///
     /// # Panics
     ///
@@ -1108,7 +1142,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         self.view().try_read_ranges_sync_into(buf, ranges)
     }
 
-    /// Reads bytes starting at `offset` into `buf`.
+    /// Reads bytes starting at `offset` into `buf`. An empty `buf` succeeds at any offset.
     pub async fn read_into(&self, buf: &mut [u8], offset: u64) -> Result<(), Error> {
         self.view().read_into(buf, offset).await
     }
@@ -1450,7 +1484,7 @@ mod tests {
     };
     use commonware_codec::{Copying, FixedSize, ReadExt};
     use commonware_macros::test_traced;
-    use commonware_utils::{NZU16, NZUsize, channel::oneshot, sync::Mutex};
+    use commonware_utils::{NZU16, NZUsize, channel::oneshot, probability, sync::Mutex};
     use futures::FutureExt as _;
     use std::{
         cell::Cell,
@@ -2304,6 +2338,94 @@ mod tests {
     }
 
     #[test_traced("DEBUG")]
+    fn test_prune_drops_pages_below_offset() {
+        // Pruning drops the cached pages lying entirely below the offset and keeps them out. The
+        // bytes stay readable from the blob and the retained partial page.
+        let executor = deterministic::Runner::default();
+        executor.start(|context: deterministic::Context| async move {
+            let (blob, blob_size) = context.open("test_partition", b"evict").await.unwrap();
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(BUFFER_SIZE));
+            let mut append = Writer::new(blob, blob_size, BUFFER_SIZE, cache_ref)
+                .await
+                .unwrap();
+
+            let page_size: u64 = PAGE_SIZE.widen();
+            let data: Vec<u8> = (0..page_size * 7 / 2).map(|i| (i % 251) as u8).collect();
+            (append, _) = append.append(&data).await.unwrap();
+            append = append.sync().await.unwrap();
+            assert!((0..3).all(|page| append.is_cached(page)));
+
+            // Pages 0 and 1 end at or below the offset, and page 2 ends beyond it.
+            append.prune(2 * page_size);
+            assert!(!append.is_cached(0));
+            assert!(!append.is_cached(1));
+            assert!(append.is_cached(2));
+            append.prune(u64::MAX);
+            assert!((0..3).all(|page| !append.is_cached(page)));
+
+            // Clearing the cache keeps the pruning bound, so reading the pruned bytes fetches
+            // them without caching them again.
+            append.lease.cache_ref().clear();
+            let read = append.read_at(0, data.len()).await.unwrap().coalesce();
+            assert_eq!(read, &data[..]);
+            assert!((0..3).all(|page| !append.is_cached(page)));
+
+            // A batched read of the pruned pages fetches them without caching them again.
+            let offsets = [0, page_size, 2 * page_size];
+            let mut buf = vec![0u8; offsets.len() * 4];
+            append
+                .read_many_into(&mut buf, &offsets, NZUsize!(4))
+                .await
+                .unwrap();
+            for (item, &offset) in buf.chunks(4).zip(&offsets) {
+                let offset = offset as usize;
+                assert_eq!(item, &data[offset..offset + 4]);
+            }
+            assert!((0..3).all(|page| !append.is_cached(page)));
+        });
+    }
+
+    #[test_traced("DEBUG")]
+    fn test_prune_refuses_buffered_pages_at_flush() {
+        // Full pages still buffered when the writer is pruned past them stay out of the cache
+        // when they flush. The page holding the prune offset is cached once later appends
+        // complete and flush it.
+        let executor = deterministic::Runner::default();
+        executor.start(|context: deterministic::Context| async move {
+            let (blob, blob_size) = context
+                .open("test_partition", b"prune-buffered")
+                .await
+                .unwrap();
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(BUFFER_SIZE));
+            let page_size: usize = PAGE_SIZE.widen();
+            let mut append = Writer::new(blob, blob_size, 8 * page_size, cache_ref)
+                .await
+                .unwrap();
+
+            // Three full pages and a partial page, all still buffered.
+            let page_size: u64 = PAGE_SIZE.widen();
+            let data: Vec<u8> = (0..page_size * 7 / 2).map(|i| (i % 251) as u8).collect();
+            (append, _) = append.append(&data).await.unwrap();
+            assert!((0..3).all(|page| !append.is_cached(page)));
+
+            // The prune clamps to the buffered size, so the bound covers pages 0 through 2.
+            append.prune(u64::MAX);
+            append = append.sync().await.unwrap();
+            assert!((0..3).all(|page| !append.is_cached(page)));
+            let read = append.read_at(0, data.len()).await.unwrap().coalesce();
+            assert_eq!(read, &data[..]);
+
+            // Completing page 3 after the prune caches it when it flushes.
+            let partial = Widen::widen(data.len()) % page_size;
+            let fill = vec![7u8; (page_size - partial) as usize];
+            (append, _) = append.append(&fill).await.unwrap();
+            append = append.sync().await.unwrap();
+            assert!(append.is_cached(3));
+            assert!((0..3).all(|page| !append.is_cached(page)));
+        });
+    }
+
+    #[test_traced("DEBUG")]
     fn test_read_many_into_all_from_cache() {
         // Synced bytes remain readable from the retained partial tip.
         let executor = deterministic::Runner::default();
@@ -2842,7 +2964,9 @@ mod tests {
             // would.
             let mut probe = vec![0u8; PAGE_SIZE.get() as usize];
             assert_eq!(
-                append.lease.read_cached(&mut probe, 0),
+                append
+                    .lease
+                    .read_cached(bytes::buf::UninitSlice::new(&mut probe), 0),
                 PAGE_SIZE.get() as usize
             );
             assert_eq!(probe, &data[..PAGE_SIZE.get() as usize]);
@@ -2871,8 +2995,12 @@ mod tests {
     #[test_traced("DEBUG")]
     fn test_append_owned_bypass_with_synced_partial_page() {
         // A large owned append on top of a synced partial page must rewrite the first page in
-        // full (preserving the old CRC slot) before writing the bulk directly.
-        let executor = deterministic::Runner::default();
+        // full (preserving the old CRC slot) before writing the bulk directly. Pin the reopen that
+        // discards unsynced writes, so it shows only what was synced.
+        let executor =
+            deterministic::Runner::new(deterministic::Config::default().with_storage_fault_config(
+                deterministic::FaultConfig::default().reopen_flush(probability!(0.0)),
+            ));
         executor.start(|context: deterministic::Context| async move {
             let (blob, blob_size) = context
                 .open("test_partition", b"owned_partial")
@@ -4157,6 +4285,51 @@ mod tests {
             assert_eq!(read, 0);
             assert_eq!(buf.len(), 0, "read_up_to must truncate returned buffer");
             assert_eq!(buf.freeze().as_ref(), b"");
+        });
+    }
+
+    /// `read_up_to` and `read_at` return only written bytes, from pages read back from the blob
+    /// and from a tail buffered in several chunks.
+    #[test_traced]
+    fn test_reads_write_every_returned_byte() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context: deterministic::Context| async move {
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(2));
+            let (blob, size) = context.open("filled", b"writer").await.unwrap();
+            let page = PAGE_SIZE.get() as usize;
+            let mut writer = Writer::new(blob, size, page * 8, cache_ref.clone())
+                .await
+                .unwrap();
+
+            // Persist three pages and part of a fourth, then buffer the rest in small chunks.
+            let data: Vec<u8> = (0..page * 5 + 13).map(|i| (i % 199) as u8).collect();
+            let persisted = page * 3 + 17;
+            (writer, _) = writer.append(&data[..persisted]).await.unwrap();
+            writer = writer.sync().await.unwrap();
+            for chunk in data[persisted..].chunks(97) {
+                (writer, _) = writer.append(chunk).await.unwrap();
+            }
+
+            // Read each range with a cold cache, into a buffer whose stale bytes would show
+            // through anything the read skipped.
+            let ranges = [
+                (0, data.len()),
+                (persisted - 5, 300),
+                (page * 4, page),
+                (data.len() - 13, 64),
+            ];
+            for (offset, len) in ranges {
+                let expected = &data[offset..data.len().min(offset + len)];
+                let mut stale = IoBufMut::from(vec![0xEE; len]);
+                stale.clear();
+                cache_ref.clear();
+                let (buf, read) = writer.read_up_to(offset as u64, len, stale).await.unwrap();
+                assert_eq!(read, expected.len());
+                assert_eq!(buf.as_ref(), expected);
+                cache_ref.clear();
+                let got = writer.read_at(offset as u64, expected.len()).await.unwrap();
+                assert_eq!(got.coalesce().as_ref(), expected);
+            }
         });
     }
 
