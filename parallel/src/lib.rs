@@ -1819,6 +1819,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             T: Send,
             C: Fn(&T, &T) -> Ordering + Send + Sync,
         {
+            let source = policy::source_key(Location::caller(), items.len());
             self.execute(
                 items.len(),
                 items.len(),
@@ -1828,7 +1829,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                     policy::RunExecution::Parallel => self
                         .groups
                         .pool()
-                        .install_in(placement, || parallel(items, compare)),
+                        .install_sourced(placement, source, || parallel(items, compare)),
                 },
             );
         }
@@ -2094,7 +2095,8 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                             policy.record_spawn_job(caller, len, threads, plan, job);
                         }
                     };
-                    self.groups.pool().spawn_in(queued, move || {
+                    let source = policy::source_key(caller, len);
+                    self.groups.pool().spawn_sourced(queued, source, move || {
                         let _lease = lease;
                         job();
                     });
@@ -2261,11 +2263,12 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             RD: Fn(R, R) -> R + Send + Sync,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
+            let source = policy::source_key(Location::caller(), items.len());
             self.execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => {
                     Sequential.fold_init(items, init, identity, fold_op, reduce_op)
                 }
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || {
                     rayon::fold_init(items, &init, &identity, &fold_op, &reduce_op)
                 }),
             })
@@ -2279,9 +2282,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             T: Send,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
+            let source = policy::source_key(Location::caller(), items.len());
             self.execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => Sequential.map_collect_vec(items, map_op),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || {
                     rayon::map_collect_vec(items, &map_op)
                 }),
             })
@@ -2296,9 +2300,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             E: Send,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
+            let source = policy::source_key(Location::caller(), items.len());
             self.try_execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => Sequential.try_map_collect_vec(items, map_op),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || {
                     rayon::try_map_collect_vec(items, &map_op)
                 }),
             })
@@ -2314,9 +2319,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             R: Send,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
+            let source = policy::source_key(Location::caller(), items.len());
             self.execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => Sequential.map_init_collect_vec(items, init, map_op),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || {
                     rayon::map_init_collect_vec(items, &init, &map_op)
                 }),
             })
@@ -2338,9 +2344,11 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             R: Send,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
-            self.execute(items.len(), items.len().saturating_mul(multiplier), Body::Placed, |execution, placement| match execution {
+            let work = items.len().saturating_mul(multiplier);
+            let source = policy::source_key(Location::caller(), work);
+            self.execute(items.len(), work, Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => Sequential.map_init_collect_vec(items, init, map_op),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || {
                     rayon::map_init_collect_vec(items, &init, &map_op)
                 }),
             })
@@ -2363,11 +2371,12 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             RD: Fn(R, R) -> R + Send + Sync,
         {
             let items: Vec<I::Item> = iter.into_iter().collect();
+            let source = policy::source_key(Location::caller(), items.len());
             self.try_execute(items.len(), items.len(), Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => {
                     Sequential.try_fold(items, identity, fold_op, reduce_op)
                 }
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || {
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || {
                     rayon::try_fold(items, &identity, &fold_op, &reduce_op)
                 }),
             })
@@ -2388,13 +2397,14 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
                 return rayon::join(a, b);
             }
 
+            let source = policy::source_key(Location::caller(), 1);
             // A strategy without a policy always joins on its pool under its own placement.
             if self.policy.is_none() {
-                return self.groups.pool().install_in(self.resolve_placement(), || rayon::join(a, b));
+                return self.groups.pool().install_sourced(self.resolve_placement(), source, || rayon::join(a, b));
             }
             self.execute(1, 1, Body::Placed, |execution, placement| match execution {
                 policy::RunExecution::Serial => (a(), b()),
-                policy::RunExecution::Parallel => self.groups.pool().install_in(placement, || rayon::join(a, b)),
+                policy::RunExecution::Parallel => self.groups.pool().install_sourced(placement, source, || rayon::join(a, b)),
             })
         }
 
@@ -3975,6 +3985,60 @@ mod test {
         assert!(
             pooled >= 16,
             "at least 16 of 32 medium burst jobs must offload across workers, pooled {pooled}"
+        );
+    }
+
+    /// An independent call site's offloaded spawn runs on the next worker turn instead of waiting
+    /// behind an earlier 32-job burst queued at another call site.
+    #[test]
+    fn spawn_fair_injector_serves_second_site_ahead_of_queued_burst() {
+        // Hold both workers of a 2-worker pool while queueing into the shared Wide injector, then
+        // release one worker so execution order matches injector pop order deterministically.
+        let strategy = Rayon::with_pool(Arc::new(
+            ThreadPoolBuilder::new(NZUsize!(2)).build().unwrap(),
+        ))
+        .without_policy();
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let release_one = Arc::new(AtomicBool::new(false));
+        let release_all = Arc::new(AtomicBool::new(false));
+        for idx in 0..2 {
+            let held_tx = held_tx.clone();
+            let flag = if idx == 0 {
+                Arc::clone(&release_one)
+            } else {
+                Arc::clone(&release_all)
+            };
+            strategy.groups.pool().spawn(move || {
+                held_tx.send(()).unwrap();
+                while !flag.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            });
+        }
+        for _ in 0..2 {
+            held_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut burst = Vec::new();
+        for seq in 0..32usize {
+            let order = Arc::clone(&order);
+            burst.push(strategy.spawn(1024, move |_| order.lock().push((1u8, seq))));
+        }
+        let peer_order = Arc::clone(&order);
+        let peer = strategy.spawn(8192, move |_| peer_order.lock().push((2u8, 0)));
+
+        release_one.store(true, Ordering::Release);
+        futures::executor::block_on(peer);
+        futures::executor::block_on(futures::future::join_all(burst));
+        release_all.store(true, Ordering::Release);
+
+        let snapshot = order.lock().clone();
+        let peer_pos = snapshot.iter().position(|&(site, _)| site == 2).unwrap();
+        assert_eq!(
+            peer_pos, 1,
+            "second call site must pop immediately after the lead burst item: {snapshot:?}"
         );
     }
 

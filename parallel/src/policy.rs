@@ -1513,6 +1513,21 @@ pub(super) fn outside_has_in_flight() -> bool {
     OUTSIDE_BUDGET.with_borrow(OutsideBudget::has_in_flight)
 }
 
+/// Hashes a call site and size bucket into a nonzero source identifier for fair queueing.
+pub(super) const fn source_key(caller: &'static Location<'static>, len: usize) -> u64 {
+    let bytes = caller.file().as_bytes();
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut i = 0;
+    while i < bytes.len() {
+        h = (h ^ (bytes[i] as u64)).wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    h = (h ^ (caller.line() as u64)).wrapping_mul(0x0100_0000_01b3);
+    h = (h ^ (caller.column() as u64)).wrapping_mul(0x0100_0000_01b3);
+    h = (h ^ (len_bucket(len) as u64)).wrapping_mul(0x0100_0000_01b3);
+    if h == 0 { 1 } else { h }
+}
+
 fn update_ewma(current: u64, next: u64) -> u64 {
     let weighted = u128::from(current) * u128::from(EWMA_PREVIOUS_WEIGHT)
         + u128::from(next) * u128::from(EWMA_NEXT_WEIGHT);
