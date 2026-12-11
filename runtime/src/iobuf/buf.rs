@@ -467,8 +467,9 @@ impl bytes::Buf for IoBuf {
             && let Some(Storage::External(inner)) = unsafe { owner.storage() }
         {
             // The view prefix lies within the inner `Bytes` range by the
-            // `Storage::External` invariant, as `slice_ref` requires.
-            let bytes = inner.slice_ref(&self.as_ref()[..len]);
+            // `Storage::External` invariant, so the range below is in bounds.
+            let offset = self.ptr.as_ptr().addr() - inner.as_ptr().addr();
+            let bytes = inner.slice(offset..offset + len);
             self.advance(len);
             return bytes;
         }
@@ -492,7 +493,7 @@ impl From<Vec<u8>> for IoBuf {
 ///
 /// The `Bytes` value moves into a small external owner and the handle points
 /// directly into its payload. Handle clones and drops never touch the inner
-/// refcount. Only the final release and the `slice_ref` conversion fast paths
+/// refcount. Only the final release and the slicing conversion fast paths
 /// do.
 impl From<Bytes> for IoBuf {
     fn from(bytes: Bytes) -> Self {
@@ -552,7 +553,7 @@ impl From<IoBuf> for Vec<u8> {
 /// Convert an [`IoBuf`] into [`Bytes`] without copying readable data.
 ///
 /// - Static views use [`Bytes::from_static`] and allocate nothing.
-/// - Views of a [`Bytes`] use [`Bytes::slice_ref`] on it. That costs at most
+/// - Views of a [`Bytes`] use [`Bytes::slice`] on it. That costs at most
 ///   a refcount increment, except that the first conversion of an inner
 ///   `Bytes` that still exclusively owns its vector allocates a
 ///   shared-ownership record.
@@ -574,9 +575,10 @@ impl From<IoBuf> for Bytes {
 
             // SAFETY: the owner is live while `buf` holds its reference, and
             // the view lies within the inner `Bytes` range by the
-            // `Storage::External` invariant, as `slice_ref` requires.
+            // `Storage::External` invariant, so the range below is in bounds.
             if let Some(Storage::External(inner)) = unsafe { owner.storage() } {
-                return inner.slice_ref(buf.as_ref());
+                let offset = buf.ptr.as_ptr().addr() - inner.as_ptr().addr();
+                return inner.slice(offset..offset + buf.len);
             }
         }
 
@@ -792,7 +794,9 @@ impl IoBufMut {
     /// # Safety
     ///
     /// Caller must ensure all bytes in `0..len` are initialized before any
-    /// read operations.
+    /// read operation. Making a slice over them, as [`AsRef::as_ref`] and
+    /// [`AsMut::as_mut`] do, counts as a read. Until then, write them only
+    /// through raw pointers such as [`Self::as_mut_ptr`].
     ///
     /// # Panics
     ///
@@ -878,7 +882,11 @@ impl IoBufMut {
 impl AsRef<[u8]> for IoBufMut {
     #[inline]
     fn as_ref(&self) -> &[u8] {
-        // SAFETY: bytes in `0..len` from `ptr` are initialized.
+        // SAFETY: every byte in `0..len` is initialized by the time this
+        // slice is formed. Safe writes fill bytes before growing `len`.
+        // `set_len` may grow `len` first, but its caller must write the
+        // bytes through a raw pointer before any slice over them is made, and
+        // `advance_mut` requires its caller to have written them.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
@@ -886,8 +894,11 @@ impl AsRef<[u8]> for IoBufMut {
 impl AsMut<[u8]> for IoBufMut {
     #[inline]
     fn as_mut(&mut self) -> &mut [u8] {
-        // SAFETY: bytes in `0..len` from `ptr` are initialized and `&mut self`
-        // proves unique access.
+        // SAFETY: every byte in `0..len` is initialized by the time this
+        // slice is formed. `set_len` may grow `len` first, but its caller
+        // must write the bytes through a raw pointer before any slice over
+        // them is made. Other ways to grow `len` cover written bytes only.
+        // `&mut self` proves unique access.
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
     }
 }
@@ -1766,13 +1777,13 @@ mod unit_tests {
         assert_eq!(buf.as_ptr(), payload_ptr);
         assert_eq!(buf, bytes.as_ref());
 
-        // IoBuf -> Bytes on an external backing uses slice_ref: same payload,
+        // IoBuf -> Bytes on an external backing slices it: same payload,
         // no copy, no extra owner box.
         let out: Bytes = buf.into();
         assert_eq!(out.as_ptr(), payload_ptr);
         assert_eq!(out, bytes);
 
-        // Sliced external views convert through slice_ref too.
+        // Sliced external views convert by slicing too.
         let sliced = IoBuf::from(bytes).slice(8..32);
         let sliced_ptr = sliced.as_ptr();
         let sliced_out: Bytes = sliced.into();

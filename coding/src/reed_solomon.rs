@@ -729,7 +729,10 @@ mod striped {
         // depend on shard length, so every tile shares it.
         let mut covered = offset;
         for tile in tiles {
-            assert_eq!(tile.start, covered, "tiles must partition stripe contiguously");
+            assert_eq!(
+                tile.start, covered,
+                "tiles must partition stripe contiguously"
+            );
             let local = tile.start - offset..tile.end - offset;
             if tile.len() != len {
                 len = tile.len();
@@ -774,7 +777,11 @@ mod striped {
         originals: &[impl AsRef<[u8]>],
         mut out: Vec<&mut [MaybeUninit<u8>]>,
     ) -> Result<(), Error> {
-        assert_eq!(out.len(), m, "output must hold one column per recovery shard");
+        assert_eq!(
+            out.len(),
+            m,
+            "output must hold one column per recovery shard"
+        );
         if range.is_empty() {
             return Ok(());
         }
@@ -793,7 +800,10 @@ mod striped {
         // reuses the encoder as is and a tile of another length resets it.
         let mut covered = offset;
         for tile in tiles {
-            assert_eq!(tile.start, covered, "tiles must partition stripe contiguously");
+            assert_eq!(
+                tile.start, covered,
+                "tiles must partition stripe contiguously"
+            );
             let local = tile.start - offset..tile.end - offset;
             if tile.len() != len {
                 len = tile.len();
@@ -3685,8 +3695,7 @@ mod tests {
             let data: Vec<u8> = (0..data_len).map(|i| (i * 31 + 7) as u8).collect();
             let split = data_len / 2;
             let chained = (&data[..split]).chain(&data[split..]);
-            let (root, chunks) =
-                encode::<Sha256, _>(total, min, chained, &Sequential).unwrap();
+            let (root, chunks) = encode::<Sha256, _>(total, min, chained, &Sequential).unwrap();
             let checked: Vec<_> = chunks
                 .iter()
                 .map(|c| {

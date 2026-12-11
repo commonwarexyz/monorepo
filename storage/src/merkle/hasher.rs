@@ -15,37 +15,28 @@ pub(crate) const MIN_HASH_MANY: usize = 7;
 /// Larger leaves hash directly via `leaf_digest` to avoid redundant copies on skewed workloads.
 pub(crate) const MAX_BATCH_LEAF_LEN: usize = 1024;
 
-/// Whether this CPU has wide x86 AVX-512 SIMD where 16-lane `Hasher::hash_many` beats
-/// dual-buffer `hash_pair` and single-message hashing.
-#[inline]
-pub(crate) fn has_wide_simd() -> bool {
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512vl"
-    ))]
-    {
-        true
-    }
-    #[cfg(all(
+cfg_if::cfg_if! {
+    if #[cfg(all(
         target_arch = "x86_64",
         feature = "std",
         not(all(target_feature = "avx512f", target_feature = "avx512vl"))
-    ))]
-    {
-        std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-    }
-    #[cfg(not(any(
-        all(
-            target_arch = "x86_64",
-            target_feature = "avx512f",
-            target_feature = "avx512vl"
-        ),
-        all(target_arch = "x86_64", feature = "std")
-    )))]
-    {
-        false
+    ))] {
+        /// Detect wide SIMD at runtime on portable x86-64 builds.
+        #[inline]
+        pub(crate) fn has_wide_simd() -> bool {
+            std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+        }
+    } else {
+        /// Whether the target enables wide SIMD for 16-lane hashing.
+        #[inline]
+        pub(crate) const fn has_wide_simd() -> bool {
+            cfg!(all(
+                target_arch = "x86_64",
+                target_feature = "avx512f",
+                target_feature = "avx512vl"
+            ))
+        }
     }
 }
 
@@ -318,10 +309,7 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
         out: &mut [Self::Digest],
     ) {
         assert_eq!(nodes.len(), out.len());
-        if !has_wide_simd()
-            || <H::Digest as FixedSize>::SIZE != 32
-            || nodes.len() < MIN_HASH_MANY
-        {
+        if !has_wide_simd() || <H::Digest as FixedSize>::SIZE != 32 || nodes.len() < MIN_HASH_MANY {
             node_digest_pairs(self, nodes, out);
             return;
         }
@@ -371,8 +359,7 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
             while offset < run.len() {
                 let rem = run.len() - offset;
                 if rem < MIN_HASH_MANY {
-                    for ((pos, elem), dst) in
-                        run[offset..].iter().zip(run_out[offset..].iter_mut())
+                    for ((pos, elem), dst) in run[offset..].iter().zip(run_out[offset..].iter_mut())
                     {
                         *dst = self.leaf_digest(*pos, elem);
                     }
@@ -696,9 +683,8 @@ mod tests {
                 assert_eq!(got_nodes[i], hasher.node_digest(pos, &left, &right));
             }
 
-            let payloads: alloc::vec::Vec<alloc::vec::Vec<u8>> = (0..count)
-                .map(|i| alloc::vec![i as u8; 64])
-                .collect();
+            let payloads: alloc::vec::Vec<alloc::vec::Vec<u8>> =
+                (0..count).map(|i| alloc::vec![i as u8; 64]).collect();
             let leaves: alloc::vec::Vec<_> = payloads
                 .iter()
                 .enumerate()

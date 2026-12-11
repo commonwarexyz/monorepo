@@ -432,7 +432,11 @@ fn parallel_merge_by<T: Send + Sync, S: Strategy>(
                     dst[idx].write(y);
                     idx += 1;
                 }
-                assert_eq!(idx, dst.len(), "merge worker must initialize every output slot");
+                assert_eq!(
+                    idx,
+                    dst.len(),
+                    "merge worker must initialize every output slot"
+                );
             },
         )
     });
@@ -538,7 +542,10 @@ fn compute_ancestor_base_locs<K: Ord + Clone + Send + Sync, F: Family, S: Strate
         rest = tail;
         jobs.push((part, dst));
     }
-    assert!(rest.is_empty(), "ancestor_base_locs parts must cover output");
+    assert!(
+        rest.is_empty(),
+        "ancestor_base_locs parts must cover output"
+    );
     strategy.map_collect_vec(jobs, |(part, dst)| {
         let mut written = 0usize;
         for (slot, item) in dst.iter_mut().zip(part) {
@@ -1756,11 +1763,8 @@ where
                     };
                     let floor_tail_uninit = &mut walked.floor_diff.spare_capacity_mut()[..n_new];
                     let committed = &round.committed;
-                    let existing_parts: Vec<Vec<(usize, DiffEntry<F>)>> = strategy.run_batches(
-                        n_acc,
-                        NonZeroUsize::MIN,
-                        1,
-                        |batches| {
+                    let existing_parts: Vec<Vec<(usize, DiffEntry<F>)>> =
+                        strategy.run_batches(n_acc, NonZeroUsize::MIN, 1, |batches| {
                             batches.map_collect_vec(
                                 |ranges| {
                                     let mut ops_rest = ops_tail_uninit;
@@ -1794,11 +1798,8 @@ where
                                         let out_loc = base_out + (range.start + offset) as u64;
                                         let op_ref = if at < split {
                                             let s_idx = shard_ends.partition_point(|&e| e <= at);
-                                            let prev = if s_idx == 0 {
-                                                0
-                                            } else {
-                                                shard_ends[s_idx - 1]
-                                            };
+                                            let prev =
+                                                if s_idx == 0 { 0 } else { shard_ends[s_idx - 1] };
                                             &committed[s_idx][at - prev]
                                         } else {
                                             self.peek_uncommitted(loc, ops_init_ptr)
@@ -1833,8 +1834,7 @@ where
                                     l_existing
                                 },
                             )
-                        },
-                    );
+                        });
                     // SAFETY: Every worker initialized all slots in its disjoint `o_dst` and
                     // `f_dst` slices covering `n_acc` ops and `n_new` floor_diff entries.
                     unsafe {
@@ -2839,8 +2839,7 @@ where
                                 .split_off_mut(..len)
                                 .expect("range fits in results");
                             let st_slice = staged_rest.as_mut().map(|s| {
-                                s.split_off_mut(..len)
-                                    .expect("range fits in resolutions")
+                                s.split_off_mut(..len).expect("range fits in resolutions")
                             });
                             (range, res_slice, st_slice)
                         })
@@ -3076,12 +3075,8 @@ where
         // journal re-read, and per-key re-resolution through the ancestors, and that cost grows
         // with ancestor overlap. The cached payload comes from the resolved update (see
         // `MerkleizedBatch::update_at`).
-        let (mut results, unresolved) = self.resolve_uncommitted_reads(
-            keys,
-            db.strategy(),
-            db.bounds().end,
-            Some(resolutions),
-        );
+        let (mut results, unresolved) =
+            self.resolve_uncommitted_reads(keys, db.strategy(), db.bounds().end, Some(resolutions));
         Self::fill_committed_reads(
             unresolved,
             db,
@@ -3221,67 +3216,71 @@ where
             walked.diff.reserve(total);
             let ops_uninit = &mut walked.ops.spare_capacity_mut()[..total];
             let diff_uninit = &mut walked.diff.spare_capacity_mut()[..total];
-            let built = db.strategy().run_batches(total, NonZeroUsize::MIN, 1, |batches| {
-                batches.map_collect_vec(
-                    |ranges| {
-                        let mut chunks = Vec::with_capacity(ranges.len());
-                        for range in ranges.into_iter().skip(1).rev() {
-                            let tail = staged.split_off(range.start);
-                            chunks.push((range.start, tail));
-                        }
-                        chunks.push((0, staged));
-                        chunks.reverse();
+            let built = db
+                .strategy()
+                .run_batches(total, NonZeroUsize::MIN, 1, |batches| {
+                    batches.map_collect_vec(
+                        |ranges| {
+                            let mut chunks = Vec::with_capacity(ranges.len());
+                            for range in ranges.into_iter().skip(1).rev() {
+                                let tail = staged.split_off(range.start);
+                                chunks.push((range.start, tail));
+                            }
+                            chunks.push((0, staged));
+                            chunks.reverse();
 
-                        let mut o_rest = ops_uninit;
-                        let mut d_rest = diff_uninit;
-                        let mut jobs = Vec::with_capacity(chunks.len());
-                        for (start_idx, chunk) in chunks {
-                            let len = chunk.len();
-                            let (o_dst, o_tail) = o_rest.split_at_mut(len);
-                            o_rest = o_tail;
-                            let (d_dst, d_tail) = d_rest.split_at_mut(len);
-                            d_rest = d_tail;
-                            jobs.push((start_idx, chunk, o_dst, d_dst));
-                        }
-                        assert!(o_rest.is_empty(), "ops slices must cover total");
-                        assert!(d_rest.is_empty(), "diff slices must cover total");
-                        jobs
-                    },
-                    |(start_idx, chunk, o_dst, d_dst)| {
-                        let mut l_sup = Vec::with_capacity(chunk.len());
-                        let mut l_delta = 0isize;
-                        for (off, (key, sloc, (), mutation)) in chunk.into_iter().enumerate() {
-                            let loc = base_loc + (start_idx + off) as u64;
-                            let base_old_loc = sloc.superseded(db_size);
-                            let active_old = sloc.loc();
-                            l_sup.push(active_old);
-                            if let Some(b) = base_old_loc
-                                && b != active_old
-                            {
-                                l_sup.push(b);
+                            let mut o_rest = ops_uninit;
+                            let mut d_rest = diff_uninit;
+                            let mut jobs = Vec::with_capacity(chunks.len());
+                            for (start_idx, chunk) in chunks {
+                                let len = chunk.len();
+                                let (o_dst, o_tail) = o_rest.split_at_mut(len);
+                                o_rest = o_tail;
+                                let (d_dst, d_tail) = d_rest.split_at_mut(len);
+                                d_rest = d_tail;
+                                jobs.push((start_idx, chunk, o_dst, d_dst));
                             }
-                            match mutation {
-                                Some(value) => {
-                                    d_dst[off].write((
-                                        key.clone(),
-                                        DiffEntry::Active { loc, base_old_loc },
-                                    ));
-                                    o_dst[off].write(Operation::Update(update::Unordered(
-                                        key, value,
-                                    )));
+                            assert!(o_rest.is_empty(), "ops slices must cover total");
+                            assert!(d_rest.is_empty(), "diff slices must cover total");
+                            jobs
+                        },
+                        |(start_idx, chunk, o_dst, d_dst)| {
+                            let mut l_sup = Vec::with_capacity(chunk.len());
+                            let mut l_delta = 0isize;
+                            for (off, (key, sloc, (), mutation)) in chunk.into_iter().enumerate() {
+                                let loc = base_loc + (start_idx + off) as u64;
+                                let base_old_loc = sloc.superseded(db_size);
+                                let active_old = sloc.loc();
+                                l_sup.push(active_old);
+                                if let Some(b) = base_old_loc
+                                    && b != active_old
+                                {
+                                    l_sup.push(b);
                                 }
-                                None => {
-                                    l_delta -= 1;
-                                    d_dst[off]
-                                        .write((key.clone(), DiffEntry::Deleted { base_old_loc }));
-                                    o_dst[off].write(Operation::Delete(key));
+                                match mutation {
+                                    Some(value) => {
+                                        d_dst[off].write((
+                                            key.clone(),
+                                            DiffEntry::Active { loc, base_old_loc },
+                                        ));
+                                        o_dst[off].write(Operation::Update(update::Unordered(
+                                            key, value,
+                                        )));
+                                    }
+                                    None => {
+                                        l_delta -= 1;
+                                        d_dst[off].write((
+                                            key.clone(),
+                                            DiffEntry::Deleted { base_old_loc },
+                                        ));
+                                        o_dst[off].write(Operation::Delete(key));
+                                    }
                                 }
                             }
-                        }
-                        (l_sup, l_delta)
-                    },
-                )
-            });
+                            (l_sup, l_delta)
+                        },
+                    )
+                });
             // SAFETY: `jobs` partitioned `walked.ops` and `walked.diff` spare capacity into
             // disjoint slices of total length `total`, and every worker initialized every slot.
             unsafe {
@@ -11360,7 +11359,11 @@ pub(crate) mod tests {
         let got_seq = parallel_merge_by(a.clone(), b.clone(), |x, y| x.0 < y.0, &Sequential);
         assert_eq!(got_seq, expected);
 
-        let mk = |start: u64, step: u64, count: u64, base: u64| -> Arc<DiffVec<u64, crate::mmr::Family>> {
+        let mk = |start: u64,
+                  step: u64,
+                  count: u64,
+                  base: u64|
+         -> Arc<DiffVec<u64, crate::mmr::Family>> {
             Arc::new(
                 (0..count)
                     .map(|i| {

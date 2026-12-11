@@ -23,14 +23,20 @@
 //! It requires Linux kernel 7.0 or newer. See [crate::iouring] for details.
 
 use crate::{
-    Buf, Error, IoBufMut, IoBufs,
+    Buf, BufMut as _, Error, IoBufMut, IoBufs,
     iouring::{
+        engine::{
+            request::{
+                ConnectRequest, PollRequest, RecvRequest, Request, RequestOutput, SendRequest,
+            },
+            sockaddr::SockAddr,
+        },
         operation::Operation,
-        request::{ConnectRequest, PollRequest, RecvRequest, Request, RequestOutput, SendRequest},
-        sockaddr::SockAddr,
     },
 };
 use std::{
+    io,
+    mem::MaybeUninit,
     net::{SocketAddr, TcpListener},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::Arc,
@@ -125,7 +131,7 @@ fn configure_socket(fd: &OwnedFd, tcp_nodelay: Option<bool>, zero_linger: bool) 
             )
         } == -1
         {
-            warn!(err = ?std::io::Error::last_os_error(), "failed to set TCP_NODELAY");
+            warn!(err = ?io::Error::last_os_error(), "failed to set TCP_NODELAY");
         }
     }
 
@@ -146,7 +152,7 @@ fn configure_socket(fd: &OwnedFd, tcp_nodelay: Option<bool>, zero_linger: bool) 
             )
         } == -1
         {
-            warn!(err = ?std::io::Error::last_os_error(), "failed to set SO_LINGER");
+            warn!(err = ?io::Error::last_os_error(), "failed to set SO_LINGER");
         }
     }
 }
@@ -237,18 +243,53 @@ pub struct Listener {
     read_buffer_size: usize,
 }
 
+/// Accept one TCP connection with `accept4`, so the new socket is close-on-exec
+/// and nonblocking from the start, and return it with the decoded peer address.
+/// The call can block if `listener` is blocking and its accept queue is empty.
+/// Kernel errors are returned as they are. A peer address that is not a full
+/// IPv4 or IPv6 address closes the new descriptor and fails with
+/// [`io::ErrorKind::InvalidData`].
+fn accept_nonblocking(listener: &TcpListener) -> io::Result<(OwnedFd, SocketAddr)> {
+    let mut address = MaybeUninit::<libc::sockaddr_storage>::uninit();
+    let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+
+    // SAFETY: The listener stays open, and both outputs point to writable
+    // storage. The input length is the address buffer's capacity. accept4
+    // writes synchronously.
+    let raw = unsafe {
+        libc::accept4(
+            listener.as_raw_fd(),
+            address.as_mut_ptr().cast(),
+            &mut len,
+            libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: A successful accept4 transfers one new, uniquely owned
+    // descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+    // SAFETY: The successful call initialized the returned TCP peer address.
+    // The input capacity fits both address families in full.
+    let peer = unsafe { SockAddr::decode(&address, len) }?;
+    Ok((fd, peer))
+}
+
 impl crate::Listener for Listener {
     type Stream = Stream;
     type Sink = Sink;
 
     async fn accept(&mut self) -> Result<(SocketAddr, Self::Sink, Self::Stream), Error> {
-        let (stream, remote_addr) = loop {
+        let (fd, remote_addr) = loop {
             // Accept only while this future is being polled. A readiness
             // request left behind by cancellation cannot consume a connection.
-            match self.inner.accept() {
+            match accept_nonblocking(&self.inner) {
                 Ok(accepted) => break accepted,
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => return Err(Error::ConnectionFailed),
             }
 
@@ -271,12 +312,7 @@ impl crate::Listener for Listener {
             }
         };
 
-        // Accepted sockets do not inherit the listener's nonblocking flag.
-        stream
-            .set_nonblocking(true)
-            .map_err(|_| Error::ConnectionFailed)?;
-
-        let fd = Arc::new(OwnedFd::from(stream));
+        let fd = Arc::new(fd);
         configure_socket(&fd, self.tcp_nodelay, self.zero_linger);
 
         Ok((
@@ -286,7 +322,7 @@ impl crate::Listener for Listener {
         ))
     }
 
-    fn local_addr(&self) -> Result<SocketAddr, std::io::Error> {
+    fn local_addr(&self) -> Result<SocketAddr, io::Error> {
         self.inner.local_addr()
     }
 }
@@ -482,9 +518,9 @@ impl crate::Stream for Stream {
         self.poisoned = true;
 
         let result = async {
+            // The loop writes the first `bytes_received` bytes of the spare capacity, by copying
+            // and by receiving, and sets the length once all `len` are written.
             let mut owned_buf = IoBufMut::with_capacity(len);
-            // SAFETY: `len` bytes are written by the recv loop below.
-            unsafe { owned_buf.set_len(len) };
             let mut bytes_received = 0;
             let deadline = Instant::now() + self.timeout;
 
@@ -493,9 +529,10 @@ impl crate::Stream for Stream {
                 let buffered = self.buffer.len() - self.buffer_pos;
                 if buffered > 0 {
                     let to_copy = std::cmp::min(buffered, len - bytes_received);
-                    owned_buf.as_mut()[bytes_received..bytes_received + to_copy].copy_from_slice(
-                        &self.buffer.as_ref()[self.buffer_pos..self.buffer_pos + to_copy],
-                    );
+                    owned_buf.chunk_mut()[bytes_received..bytes_received + to_copy]
+                        .copy_from_slice(
+                            &self.buffer.as_ref()[self.buffer_pos..self.buffer_pos + to_copy],
+                        );
                     self.buffer_pos += to_copy;
                     bytes_received += to_copy;
                     continue;
@@ -518,6 +555,8 @@ impl crate::Stream for Stream {
                 }
             }
 
+            // SAFETY: the loop above wrote all `len` bytes.
+            unsafe { owned_buf.advance_mut(len) };
             Ok(IoBufs::from(owned_buf.freeze()))
         }
         .await;
@@ -539,7 +578,7 @@ impl crate::Stream for Stream {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Network, Sink, Stream};
+    use super::{Config, Network, Sink, Stream, accept_nonblocking};
     use crate::{
         Clock as _, Error, IoBuf, IoBufMut, IoBufs, Listener as _, Network as _, Runner as _,
         Sink as _, Spawner as _, Stream as _, Supervisor as _, iouring, network::tests,
@@ -547,8 +586,8 @@ mod tests {
     use commonware_macros::{select, test_group};
     use futures::FutureExt as _;
     use std::{
-        io::{Read, Write},
-        net::TcpStream,
+        io::{self, Read, Write},
+        net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream},
         os::{
             fd::{AsRawFd, OwnedFd},
             unix::net::UnixStream,
@@ -985,5 +1024,54 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn test_accept_nonblocking_sets_both_flags_and_decodes_the_peer() {
+        for address in [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+        ] {
+            // A host without IPv6 loopback skips that family.
+            let listener = match TcpListener::bind(address) {
+                Ok(listener) => listener,
+                Err(error)
+                    if address.is_ipv6()
+                        && matches!(
+                            error.raw_os_error(),
+                            Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL)
+                        ) =>
+                {
+                    continue;
+                }
+                Err(error) => panic!("failed to bind {address}: {error}"),
+            };
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+
+            // The connect returned after the handshake, so the connection is
+            // queued and the accept does not block.
+            let (fd, peer) = accept_nonblocking(&listener).unwrap();
+            assert_eq!(peer, client.local_addr().unwrap());
+
+            // SAFETY: `fd` owns an open descriptor for both calls.
+            let (status, flags) = unsafe {
+                (
+                    libc::fcntl(fd.as_raw_fd(), libc::F_GETFL),
+                    libc::fcntl(fd.as_raw_fd(), libc::F_GETFD),
+                )
+            };
+            assert!(status >= 0 && flags >= 0);
+            assert_ne!(status & libc::O_NONBLOCK, 0);
+            assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        }
+    }
+
+    #[test]
+    fn test_accept_nonblocking_empty_listener_would_block() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let error = accept_nonblocking(&listener).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     }
 }

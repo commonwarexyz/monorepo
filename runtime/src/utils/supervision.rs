@@ -144,49 +144,64 @@ impl Tree {
 
     /// Aborts the task and all descendants rooted at this node.
     pub(crate) fn abort(self: &Arc<Self>) {
+        // A node that was already aborted has nothing left to abort.
+        let Some(children) = self.abort_node() else {
+            return;
+        };
+
+        // A leaf, the common case for a finished task, needs no work list.
+        if children.is_empty() {
+            return;
+        }
+
         // Walk the supervision tree iteratively so deep clone/spawn chains do
         // not exhaust the thread stack while propagating aborts.
-        let mut pending = vec![Arc::clone(self)];
+        let mut pending: Vec<Arc<Self>> = children
+            .into_iter()
+            .filter_map(|child| child.upgrade())
+            .collect();
         while let Some(node) = pending.pop() {
-            // Keep the parent link until `Drop` so stale-child accounting
-            // stays centralized in one place.
-            let result = {
-                let mut inner = node.inner.lock();
-                inner.abort()
-            };
-            let Some((task, children)) = result else {
-                continue;
-            };
-
-            // Abort the task before descending so observers see the parent
-            // transition before any surviving children are visited.
-            if let Some(aborter) = task {
-                aborter.abort();
+            if let Some(children) = node.abort_node() {
+                pending.extend(children.into_iter().filter_map(|child| child.upgrade()));
             }
-
-            // `abort()` drained this node's child list, so each upgraded child
-            // is visited at most once even if the subtree is shared by weak
-            // pointers elsewhere.
-            pending.extend(children.into_iter().filter_map(|child| child.upgrade()));
         }
     }
 
+    /// Abort this node and its task, returning the children it held, or `None`
+    /// if it was already aborted.
+    fn abort_node(&self) -> Option<Vec<Weak<Self>>> {
+        // Keep the parent link until `Drop` so stale-child accounting stays
+        // centralized in one place.
+        let (task, children) = self.inner.lock().abort()?;
+
+        // Abort the task outside the lock and before descending, so observers
+        // see the parent transition before any surviving children are visited.
+        if let Some(aborter) = task {
+            aborter.abort();
+        }
+
+        // `abort()` drained this node's child list, so each upgraded child is
+        // visited at most once even if the subtree is shared by weak pointers
+        // elsewhere.
+        Some(children)
+    }
+
     /// Drops a strong ancestry chain iteratively to avoid recursive `Arc`
-    /// teardown.
+    /// teardown. Each node has at most one parent, so the walk needs one cursor
+    /// rather than a work list.
     fn drop_ancestry(parent: Arc<Self>) {
-        let mut pending = vec![parent];
-        while let Some(node) = pending.pop() {
+        let mut next = Some(parent);
+        while let Some(node) = next.take() {
             // Only continue walking upward when this loop owns the final strong
             // reference to `node`. Child links are weak, so `strong_count == 1`
             // means no live descendant or external handle still depends on it.
             if Arc::strong_count(&node) == 1
                 && let Some(parent) = node.parent.lock().take()
             {
-                // Move the parent `Arc` out of `node` before dropping
-                // `node`. This leaves `node.parent = None`, so `drop(node)`
-                // cannot recurse into the parent. The local `parent`
-                // variable now owns that strong reference until we push it
-                // onto `pending` for the next iteration.
+                // Move the parent `Arc` out of `node` before dropping `node`.
+                // This leaves `node.parent = None`, so `drop(node)` cannot
+                // recurse into the parent. The cursor now owns that strong
+                // reference for the next iteration.
                 //
                 // Because `Drop` will no longer observe this parent edge,
                 // account for the stale weak child entry before releasing
@@ -194,8 +209,9 @@ impl Tree {
                 let mut parent_inner = parent.inner.lock();
                 parent_inner.children.mark_stale();
                 drop(parent_inner);
-                pending.push(parent);
+                next = Some(parent);
             }
+
             // If another strong owner still exists, dropping our handle only
             // decrements that count and the remaining ancestry stays reachable
             // through those owners.

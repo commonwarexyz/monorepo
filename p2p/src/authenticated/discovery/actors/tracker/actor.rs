@@ -217,8 +217,9 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
                 // Truncate to a random selection of peers if we have too many infos
                 let max = self.peer_gossip_max_count;
                 if infos.len() > max {
+                    // `partial_shuffle` places the `max` sampled elements at the end of the slice.
                     let _ = infos.partial_shuffle(self.context.as_mut(), max);
-                    infos.truncate(max);
+                    infos.drain(..infos.len() - max);
                 }
 
                 // Send the info
@@ -1442,6 +1443,81 @@ mod tests {
             assert!(indices.contains(&1));
             assert!(indices.contains(&2));
             assert_eq!(indices.len(), 2);
+        });
+    }
+
+    #[test]
+    fn test_bit_vec_reply_samples_every_candidate() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let mut cfg = default_test_config(&context, PrivateKey::from_seed(0), Vec::new());
+            cfg.peer_gossip_max_count = 1;
+            let TestHarness {
+                mailbox,
+                mut oracle,
+                ip_namespace,
+                tracker_pk,
+                ..
+            } = setup_actor(context.child("actor"), cfg);
+
+            // Track a set with three candidates besides the requester
+            let (_signer1, peer1_pk) = new_signer_and_pk(1);
+            let (mut signer2, peer2_pk) = new_signer_and_pk(2);
+            let (mut signer3, peer3_pk) = new_signer_and_pk(3);
+            let peers: Set<_> = [
+                tracker_pk.clone(),
+                peer1_pk.clone(),
+                peer2_pk.clone(),
+                peer3_pk.clone(),
+            ]
+            .try_into()
+            .unwrap();
+            oracle.track(0, peers.clone());
+            context.sleep(Duration::from_millis(10)).await;
+
+            // Connect the requester and teach the tracker the other peers' addresses
+            let (peer_mailbox, mut peer_receiver) =
+                peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(8));
+            let _r1 = connect_to_peer(&mailbox, &peer1_pk, peer_mailbox).await;
+            let ts = context.current().epoch_millis();
+            let infos = [(&mut signer2, 2002), (&mut signer3, 2003)]
+                .into_iter()
+                .map(|(signer, port)| {
+                    new_peer_info(
+                        signer,
+                        &ip_namespace,
+                        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
+                        ts,
+                        None,
+                        false,
+                    )
+                })
+                .collect();
+            mailbox.peers(infos);
+            context.sleep(Duration::from_millis(10)).await;
+            let _r2 = connect_to_peer(&mailbox, &peer2_pk, new_peer_mailbox()).await;
+            let _r3 = connect_to_peer(&mailbox, &peer3_pk, new_peer_mailbox()).await;
+
+            // Request repeatedly with a bit vector that marks nothing as known. Each reply
+            // is capped at one record, so every candidate must be sampled over time.
+            let mut seen = HashSet::new();
+            for _ in 0..100 {
+                mailbox.bit_vec(
+                    peer1_pk.clone(),
+                    types::BitVec {
+                        index: 0,
+                        bits: BitMap::zeroes(peers.len() as u64),
+                    },
+                );
+                let Some(peer::Message::Peers(reply)) = peer_receiver.recv().await else {
+                    panic!("expected Peers reply");
+                };
+                assert_eq!(reply.len(), 1);
+                seen.insert(reply[0].public_key.clone());
+            }
+            for expected in [&tracker_pk, &peer2_pk, &peer3_pk] {
+                assert!(seen.contains(expected), "{expected:?} was never sampled");
+            }
         });
     }
 }

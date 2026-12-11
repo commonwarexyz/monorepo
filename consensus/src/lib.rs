@@ -64,14 +64,19 @@ stability_scope!(BETA {
 
     impl<T: Epochable + Viewable> Roundable for T {}
 
-    /// Block is the interface for a block in the blockchain.
+    /// Block is the interface for an application-defined block.
     ///
     /// A block type that is also decoded, such as an application block received over the wire or
     /// read from storage, must use a canonical encoding. Every byte sequence `bytes` accepted by
     /// the decoder must satisfy `encode(decode(bytes)) == bytes`, and decoders must reject
     /// alternate encodings of the same block.
+    ///
+    /// [`Digestible::digest`] identifies the application block. It must commit to the block's
+    /// contents, including its height and parent, so that a block fetched by digest cannot carry
+    /// a different height or ancestry. Consensus certifies this digest directly or inside a
+    /// commitment that adds other data.
     pub trait Block: Heightable + Digestible + Encode {
-        /// Get the parent block's digest.
+        /// Returns the digest of the parent block.
         fn parent(&self) -> Self::Digest;
     }
 
@@ -129,13 +134,11 @@ stability_scope!(ALPHA, cfg(any(test, feature = "mocks")) {
     pub mod twins;
 });
 stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
-    use crate::marshal::ancestry::Ancestry;
+    use crate::simplex::marshal::ancestry::Ancestry;
     use commonware_actor::Feedback;
     use commonware_cryptography::{Digest, PublicKey, certificate::Scheme};
     use commonware_utils::channel::{fallible::OneshotExt, oneshot, ring};
     use std::future::Future;
-
-    pub mod marshal;
 
     mod reporter;
     pub use reporter::*;
@@ -147,27 +150,26 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         0.5, 0.6, 0.7, 0.8, 0.9, 1.0,
     ];
 
-    /// Automaton is the interface responsible for driving the consensus forward by proposing new payloads
-    /// and verifying payloads proposed by other participants.
+    /// Automaton proposes payload commitments and verifies the payloads they identify.
     pub trait Automaton: Clone + Send + 'static {
         /// Context is metadata provided by the consensus engine associated with a given payload.
         ///
         /// This often includes things like the proposer, view number, the height, or the epoch.
         type Context;
 
-        /// Hash of an arbitrary payload.
+        /// Commitment that identifies a payload.
         type Digest: Digest;
 
-        /// Generate a new payload for the given context.
+        /// Select or construct a payload for the given context and return its commitment.
         ///
-        /// If it is possible to generate a payload, the Digest should be returned over the provided
-        /// channel. If it is not possible to generate a payload, the channel can be dropped. If construction
-        /// takes too long, the consensus engine may drop the provided proposal.
+        /// If it is possible to generate a payload, return its commitment over the provided
+        /// channel. If it is not possible to generate a payload, the channel can be dropped. If
+        /// construction takes too long, the consensus engine may drop the provided proposal.
         ///
-        /// Returning a payload from `propose` commits the local proposer to verifying
+        /// Returning a commitment from `propose` commits the local proposer to verifying
         /// the same `(context, payload)`.
         ///
-        /// For [`CertifiableAutomaton`] implementations, returning a payload from
+        /// For [`CertifiableAutomaton`] implementations, returning a commitment from
         /// `propose` also commits the local proposer to certifying that same
         /// `(round, payload)` if it later becomes notarized.
         ///
@@ -270,7 +272,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         /// Prepare a payload for a term-start proposal whose parent is not yet certified.
         ///
         /// Returning [`Handoff::Vote`] or [`Handoff::Stage`] commits the application to
-        /// the same verification and certification obligations as returning a payload from
+        /// the same verification and certification obligations as returning a commitment from
         /// [`Automaton::propose`].
         ///
         /// With [`Handoff::Wait`], consensus issues an ordinary [`Automaton::propose`] for the same
@@ -376,26 +378,26 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         }
     }
 
-    /// Relay is the interface responsible for broadcasting payloads to the network.
+    /// Relay broadcasts items to the network.
     ///
-    /// The consensus engine is only aware of a payload's digest, not its contents. It is up
-    /// to the relay to efficiently broadcast the full payload to other participants.
+    /// The consensus engine supplies only an item's digest, never its contents. The relay decides
+    /// what data to send to other participants.
     pub trait Relay: Clone + Send + 'static {
-        /// Hash of an arbitrary payload.
+        /// Digest that identifies the item to broadcast.
         type Digest: Digest;
 
         /// Identity key of a network participant.
         type PublicKey: PublicKey;
 
-        /// Directive for how a payload should be broadcast.
+        /// Directive for how to broadcast an item.
         ///
         /// Consensus mechanisms that need broadcast control (e.g. distinguishing
         /// initial broadcast from rebroadcasts) define a custom enum here. Mechanisms that
         /// treat every broadcast identically can set this to `()`.
         type Plan: Send;
 
-        /// Broadcast a payload according to the given plan.
-        fn broadcast(&mut self, payload: Self::Digest, plan: Self::Plan) -> Feedback;
+        /// Request a broadcast of the item that `digest` identifies, according to `plan`.
+        fn broadcast(&mut self, digest: Self::Digest, plan: Self::Plan) -> Feedback;
     }
 
     /// Reporter is the interface responsible for reporting activity to some external actor.
