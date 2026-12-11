@@ -25,6 +25,7 @@ dkg-state-sync = [ "dkg" ]
 stateful-all = [
 	"stateful-cert-mock-restarts",
 	"stateful-cert-mock-restarts-db",
+	"stateful-cert-mock-rollback-db",
 	"stateful-cert-mock-state-sync",
 	"stateful-cert-mock-twins",
 	"stateful-cert-mock-twins-coding",
@@ -40,6 +41,7 @@ mocks = [
 dkg = [ "mocks" ]
 stateful-cert-mock-restarts = [ "mocks" ]
 stateful-cert-mock-restarts-db = [ "mocks" ]
+stateful-cert-mock-rollback-db = [ "mocks" ]
 stateful-cert-mock-twins = [ "mocks" ]
 stateful-cert-mock-twins-coding = [ "dep:commonware-coding", "mocks" ]
 stateful-cert-mock-state-sync = [ "mocks" ]
@@ -157,6 +159,14 @@ bench = false
 name = "stateful_cert_mock_restarts_db"
 path = "fuzz_targets/stateful_cert_mock_restarts_db.rs"
 required-features = [ "stateful-cert-mock-restarts-db" ]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stateful_cert_mock_rollback_db"
+path = "fuzz_targets/stateful_cert_mock_rollback_db.rs"
+required-features = [ "stateful-cert-mock-rollback-db" ]
 test = false
 doc = false
 bench = false

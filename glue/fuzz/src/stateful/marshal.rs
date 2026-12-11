@@ -24,6 +24,7 @@
     test,
     feature = "stateful-cert-mock-restarts",
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-cert-mock-state-sync",
     feature = "stateful-cert-mock-twins",
     feature = "stateful-cert-mock-twins-coding",
@@ -297,6 +298,7 @@ fn epocher() -> commonware_consensus::types::FixedEpocher {
     test,
     feature = "stateful-cert-mock-restarts",
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-cert-mock-state-sync",
     feature = "stateful-cert-mock-twins",
     feature = "stateful-probe"
@@ -306,6 +308,7 @@ pub(super) use standard::Standard;
     test,
     feature = "stateful-cert-mock-restarts",
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-cert-mock-state-sync",
     feature = "stateful-cert-mock-twins",
     feature = "stateful-probe"

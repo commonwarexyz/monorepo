@@ -73,16 +73,13 @@ async fn run(
         max_outstanding_requests: NZUsize!(4),
     };
     let serving = NodeConfig {
-        elector: elector.clone(),
-        prune,
         sync,
-        state_sync: false,
+        ..NodeConfig::new(elector.clone(), prune)
     };
     let joining = NodeConfig {
-        elector,
-        prune,
         sync,
         state_sync: true,
+        ..NodeConfig::new(elector, prune)
     };
 
     let observations: Vec<EngineObservations> = (0..NUM_IDENTITIES as usize)

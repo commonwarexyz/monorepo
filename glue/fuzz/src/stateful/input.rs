@@ -378,6 +378,61 @@ impl Arbitrary<'_> for StatefulDbRestartsFuzzInput {
     }
 }
 
+/// One run of the rollback target: the database-adapter target's controls
+/// without a restart count. The rollback's leader crashes at most once, and
+/// its plan is drawn from the tape.
+#[derive(Clone)]
+pub struct StatefulRollbackDbFuzzInput {
+    /// The database every node manages.
+    pub database: DatabaseKind,
+    /// Heights each node must apply, in views after the rollback's target
+    /// term, before the run ends.
+    pub required_heights: u8,
+    /// Leader term length.
+    pub term_length: TermLength,
+    /// Periodic pruning, or none.
+    pub prune: Option<PruneControls>,
+    /// Byte tape seeding the deterministic runtime and, read through a tag,
+    /// the rollback plan.
+    pub raw_bytes: Vec<u8>,
+}
+
+impl fmt::Debug for StatefulRollbackDbFuzzInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StatefulRollbackDbFuzzInput")
+            .field("database", &self.database)
+            .field("required_heights", &self.required_heights)
+            .field("term_length", &self.term_length)
+            .field("prune", &self.prune)
+            .field("raw_bytes_len", &self.raw_bytes.len())
+            .finish()
+    }
+}
+
+impl Arbitrary<'_> for StatefulRollbackDbFuzzInput {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let database = u.arbitrary()?;
+        let required_heights = u.int_in_range(1..=MAX_REQUIRED_HEIGHTS)?;
+        let term_length = TermLength::new(NZU32!(u.int_in_range(1..=MAX_TERM_LENGTH)?));
+        // Pruning stays on unless the input turns it off, as in the restart
+        // targets.
+        let prune = if u.int_in_range(0..=7)? == 7 {
+            None
+        } else {
+            Some(u.arbitrary()?)
+        };
+        let raw_bytes = tape(u)?;
+
+        Ok(Self {
+            database,
+            required_heights,
+            term_length,
+            prune,
+            raw_bytes,
+        })
+    }
+}
+
 /// One run of the state-sync target: three serving nodes, a late joiner
 /// that peer syncs, and restarts over all of them.
 #[derive(Clone)]

@@ -22,6 +22,7 @@ use super::{
 #[cfg(any(
     feature = "stateful-cert-mock-restarts",
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-cert-mock-state-sync",
     feature = "stateful-cert-mock-twins",
     feature = "stateful-cert-mock-twins-coding",
@@ -56,16 +57,19 @@ use commonware_storage::{
 use commonware_utils::{NZU64, non_empty_range, range::NonEmptyRange};
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 pub(super) use current_backend::Current;
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 pub(super) use immutable_backend::{ImmutableCompact, ImmutableStandard};
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 pub(super) use keyless_backend::{KeylessCompact, KeylessStandard};
@@ -320,6 +324,7 @@ macro_rules! journaled_retention {
 /// peaks and witnesses and exposes no operation history.
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 macro_rules! compact_retention {
@@ -337,6 +342,7 @@ macro_rules! compact_retention {
 /// The read-back of an adapter whose workload keeps no keyed state.
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 macro_rules! no_keyed_state {
@@ -707,6 +713,7 @@ mod any_backend {
 
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 mod current_backend {
@@ -794,6 +801,7 @@ mod current_backend {
 
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 mod immutable_backend {
@@ -919,6 +927,7 @@ mod immutable_backend {
 
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 mod keyless_backend {
@@ -1041,6 +1050,7 @@ mod keyless_backend {
     test,
     any(
         feature = "stateful-cert-mock-restarts-db",
+        feature = "stateful-cert-mock-rollback-db",
         feature = "stateful-db-sync"
     )
 ))]

@@ -56,7 +56,9 @@ use std::{
 const REPORT_ENV: &str = "GLUE_FUZZ_LOG";
 
 /// Every directed link stays up for the whole run. A driver that partitions the
-/// network does so by splitting channels, never by manipulating links.
+/// network does so on channels, by splitting them or by narrowing whom one node
+/// sends a message to by the view the message names, never by manipulating
+/// links.
 pub(crate) const LINK: Link = Link {
     latency: Duration::from_millis(10),
     jitter: Duration::from_millis(1),
@@ -510,6 +512,10 @@ pub(super) struct NodeConfig<EC> {
     /// Request peer state sync at every start. The startup plan honours the
     /// request only until a sync completes.
     pub(super) state_sync: bool,
+    /// The rollback partition of what this node sends, applied at every start,
+    /// or none.
+    #[cfg(feature = "stateful-cert-mock-rollback-db")]
+    pub(super) rollback: Option<super::rollback::Filter>,
 }
 
 impl<EC> NodeConfig<EC> {
@@ -520,6 +526,8 @@ impl<EC> NodeConfig<EC> {
             prune,
             sync: SYNC_CONFIG,
             state_sync: false,
+            #[cfg(feature = "stateful-cert-mock-rollback-db")]
+            rollback: None,
         }
     }
 }
@@ -627,23 +635,34 @@ where
     MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
     EC: ElectorConfig,
 {
-    let channels = register_channels(&cluster.oracle, identity).await.whole();
+    let channels = register_channels(&cluster.oracle, identity).await;
+    let context = context.child("correct").with_attribute("index", engine);
+    let engine_config = EngineConfig {
+        identity: identity.clone(),
+        scheme: scheme.clone(),
+        elector: config.elector.clone(),
+        genesis: cluster.genesis.clone(),
+        partition_prefix: partition.to_string(),
+        application: CorrectApp::<B, M>::new(cluster.genesis.clone(), observations.clone()),
+        observations: observations.clone(),
+        prune: config.prune,
+        sync: config.sync,
+        state_sync: config.state_sync,
+    };
+    #[cfg(feature = "stateful-cert-mock-rollback-db")]
+    if let Some(filter) = &config.rollback {
+        return spawn_engine::<B, M, _, _, _, _, _, _, _>(
+            context,
+            cluster.oracle.clone(),
+            engine_config,
+            filter.wire::<M>(channels, scheme),
+        );
+    }
     spawn_engine::<B, M, _, _, _, _, _, _, _>(
-        context.child("correct").with_attribute("index", engine),
+        context,
         cluster.oracle.clone(),
-        EngineConfig {
-            identity: identity.clone(),
-            scheme: scheme.clone(),
-            elector: config.elector.clone(),
-            genesis: cluster.genesis.clone(),
-            partition_prefix: partition.to_string(),
-            application: CorrectApp::<B, M>::new(cluster.genesis.clone(), observations.clone()),
-            observations: observations.clone(),
-            prune: config.prune,
-            sync: config.sync,
-            state_sync: config.state_sync,
-        },
-        channels,
+        engine_config,
+        channels.whole(),
     )
 }
 

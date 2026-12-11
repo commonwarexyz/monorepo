@@ -69,6 +69,9 @@ struct Records {
     folds: Vec<StateFold>,
     /// Subscribers woken when a height is applied and committed.
     waiters: Vec<mpsc::UnboundedSender<(Height, View)>>,
+    /// The leader each delivered block's consensus context names, by view.
+    #[cfg(all(test, feature = "stateful-cert-mock-rollback-db"))]
+    leaders: BTreeMap<View, super::PublicKey>,
 }
 
 /// Per-engine observations. Cloning shares one record set, so it survives a
@@ -95,6 +98,10 @@ impl EngineObservations {
                 context_parent: block.context_parent(),
             },
         );
+        #[cfg(all(test, feature = "stateful-cert-mock-rollback-db"))]
+        records
+            .leaders
+            .insert(block.context.round.view(), block.context.leader.clone());
     }
 
     fn record_tip(&self, height: Height, digest: Digest) {
@@ -151,6 +158,36 @@ impl EngineObservations {
         }
         records.waiters.push(sender);
         receiver
+    }
+
+    /// This engine's application's verdict on the block `digest`: `None` if it
+    /// never judged the block, `Some(true)` if it ever accepted it, and
+    /// `Some(false)` if it only rejected it.
+    #[cfg(feature = "stateful-cert-mock-rollback-db")]
+    pub(super) fn judged(&self, digest: &Digest) -> Option<bool> {
+        self.0
+            .lock()
+            .verdicts
+            .get(digest)
+            .map(|verdicts| verdicts.accepted)
+    }
+
+    /// The views of the heights this engine applied, in order, repeats
+    /// included.
+    #[cfg(feature = "stateful-cert-mock-rollback-db")]
+    pub(super) fn applied_views(&self) -> Vec<View> {
+        self.0
+            .lock()
+            .applied
+            .iter()
+            .map(|(_, view)| *view)
+            .collect()
+    }
+
+    /// The leader each block delivered to this engine named, by view.
+    #[cfg(all(test, feature = "stateful-cert-mock-rollback-db"))]
+    pub(super) fn leaders(&self) -> BTreeMap<View, super::PublicKey> {
+        self.0.lock().leaders.clone()
     }
 
     pub(super) fn record_verdict(&self, digest: Digest, accepted: bool) {
