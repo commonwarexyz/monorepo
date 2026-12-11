@@ -47,6 +47,7 @@ mod input;
 pub(crate) mod invariants;
 pub mod poison_tape;
 mod ring;
+pub mod rollback;
 mod runner;
 mod scenario;
 mod trusted;
@@ -69,6 +70,7 @@ pub use ring::{
     fuzz_marshal_standard_block_dissemination_ring, fuzz_marshal_standard_disrupter_ring,
     fuzz_marshal_standard_inline_disrupter_ring, fuzz_marshal_standard_twins_ring,
 };
+pub use rollback::{fuzz_marshal_coding_rollback, fuzz_marshal_standard_rollback};
 pub(crate) use runner::node_task;
 pub use runner::{
     fuzz_marshal_coding_block_poison, fuzz_marshal_coding_disrupter,

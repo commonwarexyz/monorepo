@@ -40,6 +40,7 @@ use commonware_consensus_fuzz_core::{
     gray_failure,
     network::{WedgeChannel, WedgeNode, WedgeReceiver},
     progress::{self, HealMode, Phase, Watch},
+    rollback,
     simplex::Simplex,
     slow, state_bounds,
     yielding_sync::{self, YieldingSyncContext},
@@ -471,6 +472,7 @@ pub async fn setup_network<P: Simplex>(
         clog::attach(clogs, &participants);
     }
     gray_failure::attach::<PublicKeyOf<P>>();
+    rollback::attach::<PublicKeyOf<P>>();
     slow::attach(&slow::MARSHAL_CLASSES);
     oracle
 }

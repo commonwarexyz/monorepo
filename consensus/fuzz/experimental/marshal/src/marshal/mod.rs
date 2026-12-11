@@ -59,7 +59,7 @@ pub use end_to_end::{
     ScenarioTemplate, fuzz_marshal_coding_block_poison,
     fuzz_marshal_coding_block_poison_with_prefix, fuzz_marshal_coding_disrupter,
     fuzz_marshal_coding_disrupter_with_prefix, fuzz_marshal_coding_gray_failure,
-    fuzz_marshal_coding_twins, fuzz_marshal_coding_twins_ring,
+    fuzz_marshal_coding_rollback, fuzz_marshal_coding_twins, fuzz_marshal_coding_twins_ring,
     fuzz_marshal_coding_twins_with_prefix, fuzz_marshal_standard_block_dissemination,
     fuzz_marshal_standard_block_dissemination_ring,
     fuzz_marshal_standard_block_dissemination_with_prefix,
@@ -71,7 +71,7 @@ pub use end_to_end::{
     fuzz_marshal_standard_inline_cert_mock_twins_split_header,
     fuzz_marshal_standard_inline_cert_mock_twins_split_header_with_prefix,
     fuzz_marshal_standard_inline_disrupter, fuzz_marshal_standard_inline_disrupter_ring,
-    fuzz_marshal_standard_scenarios, fuzz_marshal_standard_twins, fuzz_marshal_standard_twins_ring,
-    fuzz_marshal_standard_twins_with_prefix, poison_tape,
+    fuzz_marshal_standard_rollback, fuzz_marshal_standard_scenarios, fuzz_marshal_standard_twins,
+    fuzz_marshal_standard_twins_ring, fuzz_marshal_standard_twins_with_prefix, poison_tape,
 };
 pub use store::{MarshalActorStoreInput, fuzz_marshal_actor_store};

@@ -87,6 +87,7 @@ use super::{
     },
     poison_tape,
     ring::{NoWorkload, StandardWorkload},
+    rollback::{self, Schedule},
     trusted::{self, CodingActor, CodingReads, StandardActor, StandardReads},
     twins::{
         B, Ctx, ObservedMarshal, PublicKeyOf, SchemeOf,
@@ -175,6 +176,10 @@ pub(super) const POLL: Duration = Duration::from_millis(50);
 /// Reports a post-GST stall: the honest nodes that missed their target, and the
 /// per-node progress diagnostic.
 type StallReport<'a> = &'a dyn Fn(&[usize], &str);
+
+/// The durability tap of an honest validator: the signer whose own votes it
+/// records, and the record.
+type Durability<D> = Option<(Participant, Arc<Mutex<ReportedArtifacts<D>>>)>;
 
 /// The start of the failure message of a run that makes no progress after its
 /// GST.
@@ -459,7 +464,7 @@ pub(crate) async fn node_task(
 }
 
 /// The signer index of an honest node's `scheme`.
-fn signer_of<P: Simplex>(scheme: &SchemeOf<P>) -> Participant {
+pub(super) fn signer_of<P: Simplex>(scheme: &SchemeOf<P>) -> Participant {
     scheme
         .me()
         .and_then(|me| me.signer())
@@ -810,7 +815,9 @@ where
     W: StandardWorkload<P> + Send + 'static,
 {
     let rng = FuzzRng::new(input.raw_bytes.clone());
-    let cfg = deterministic::Config::new().with_rng(rng);
+    let cfg = deterministic::Config::new()
+        .with_rng(rng)
+        .with_timeout(rollback::runtime_timeout());
     let executor = deterministic::Runner::new(cfg);
 
     let term_length = input.term_length;
@@ -841,10 +848,9 @@ where
     } else {
         liveness
     };
-    // In a crash run the syncs of every node suspend, so the crash can land while
-    // one is in flight; other runs keep their schedule.
-    let _suspend = crash::armed()
-        .is_some()
+    // In a crash or rollback run the syncs of every node suspend, so a crash can
+    // land while one is in flight; other runs keep their schedule.
+    let _suspend = (crash::armed().is_some() || rollback::armed().is_some())
         .then(|| yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS));
 
     executor.start(|mut context| async move {
@@ -901,6 +907,28 @@ where
             );
             crash.plan(&input.partition)
         });
+        // The armed rollback, else the armed crash, is the schedule of the crash
+        // block. A rollback runs four honest nodes on the plain disrupter.
+        let rollback = rollback::arm::<P, Sha256Digest>(
+            &oracle,
+            &participants,
+            &schemes,
+            term_length,
+            input.optimistic_views,
+        );
+        assert!(
+            rollback.is_none()
+                || (runner.is_none()
+                    && poison.is_none()
+                    && broadcast_fault.is_none()
+                    && gray.is_none()
+                    && crash.is_none()),
+            "a rollback plan runs only on the all-honest disrupter"
+        );
+        let mut schedule = crash
+            .map(Schedule::Crash)
+            .or(rollback.map(Schedule::Rollback));
+        let rollback = schedule.as_ref().is_some_and(Schedule::rollback);
 
         // Pre-GST network fault held for the bounded fault phase, applied via
         // the simulated-network topology (not byzzfuzz interceptors).
@@ -986,9 +1014,7 @@ where
                                   application: Option<Application<B<P>>>,
                                   header_mismatch: HeaderMismatchInvariant<P, FaultyConfig>,
                                   ack_delay: Duration,
-                                  durability: Option<
-            Arc<Mutex<ReportedArtifacts<Sha256Digest>>>,
-        >| {
+                                  durability: Durability<Sha256Digest>| {
             let validator = &participants[idx];
             let scheme = schemes[idx].clone();
             let (vote, certificate, resolver) = channels;
@@ -1084,10 +1110,7 @@ where
                 Some(poison) => Recorded::Ledger(LedgerReporter::new(reporter, Some(poison))),
                 None => Recorded::Plain(reporter),
             };
-            let reporter = DurabilityTap::new(
-                reporter,
-                durability.map(|reported| (signer_of::<P>(&scheme), reported)),
-            );
+            let reporter = DurabilityTap::new(reporter, durability);
             let (vote_sender, vote_receiver) = vote;
             let (certificate_sender, certificate_receiver) = certificate;
             drop(start_engine_with::<P, _, _, _, _>(
@@ -1118,7 +1141,7 @@ where
             let (vote, certificate, resolver) =
                 register_engine_networks::<P>(&oracle, validator.clone()).await;
 
-            if idx == BYZANTINE_IDX && gray.is_none() {
+            if idx == BYZANTINE_IDX && gray.is_none() && !rollback {
                 if let Some(runner) = runner.as_mut() {
                     // The prefix acts as the byzantine node; its actor starts at the
                     // release.
@@ -1178,11 +1201,16 @@ where
 
             let tap = runner.as_ref().and_then(|runner| runner.tap(idx));
             let channels = (vote, certificate, resolver);
-            let application = match crash {
-                Some(plan) if plan.victim == idx => {
+            let application = match schedule.as_ref().filter(|schedule| schedule.crashes(idx)) {
+                Some(schedule) => {
                     let (node, parent) = node_task(&context).await;
                     let header_mismatch = header_mismatch();
-                    let reported = Arc::new(Mutex::new(ReportedArtifacts::default()));
+                    let (signer, reported) = schedule.record(idx).unwrap_or_else(|| {
+                        (
+                            signer_of::<P>(&scheme),
+                            Arc::new(Mutex::new(ReportedArtifacts::default())),
+                        )
+                    });
                     let (application, _, mailbox) = start_honest(
                         &mut oracle,
                         &parent,
@@ -1191,8 +1219,8 @@ where
                         tap.as_ref(),
                         None,
                         header_mismatch.clone(),
-                        plan.ack_delay,
-                        Some(reported.clone()),
+                        schedule.ack_delay(),
+                        Some((signer, reported.clone())),
                     )
                     .await;
                     crashed = Some((
@@ -1214,7 +1242,7 @@ where
                         None,
                         header_mismatch(),
                         ack_delay,
-                        None,
+                        schedule.as_ref().and_then(|schedule| schedule.record(idx)),
                     )
                     .await
                     .0
@@ -1229,19 +1257,19 @@ where
         // The crash: after the lead-in, cut the network; then stop the node's whole
         // task tree, let its storage go, and restart it on the same storage and
         // sink behind the cut, before GST. Its new incarnation's first delivery is
-        // recorded as a restart.
+        // recorded as a restart. A rollback takes its steps around the crash of
+        // its leader instead (see [`Schedule`]).
         let mut restarts = Vec::new();
-        if let (Some(plan), Some((node, application, header_mismatch, mailbox, reported))) =
-            (crash, crashed)
+        if let (Some(schedule), Some((node, application, header_mismatch, mailbox, reported))) =
+            (schedule.as_mut(), crashed)
         {
-            let idx = plan.victim;
-            context.sleep(plan.start).await;
+            let idx = schedule.victim();
+            schedule.lead_in(&context).await;
             let before = Observed::read(&context, &mailbox, &application).await;
             // A mailbox of an aborted actor would keep the requests queued to it, and
             // their callers waiting, alive.
             drop(mailbox);
-            apply_partition(&oracle, &participants, Some(&plan.cut), &LINK).await;
-            context.sleep(plan.isolate).await;
+            schedule.cut(&context, &oracle, &participants).await;
             let crashed_at = context.current();
             node.abort();
             let _ = node.await;
@@ -1265,7 +1293,7 @@ where
             let mut crashed = before.at_crash(crashed_at, &application, max_pending_acks);
             #[cfg(test)]
             crashed.plant(plant);
-            context.sleep(plan.down).await;
+            schedule.down(&context, &honest_apps, &stack_label).await;
             let (_node, parent) = node_task(&context).await;
             let channels = register_engine_networks::<P>(&oracle, participants[idx].clone()).await;
             let at = application.delivered().len();
@@ -1290,6 +1318,15 @@ where
                 Restart { at, from },
             ));
             restarts.push((idx, vec![Restart { at, from }]));
+            schedule
+                .heal(&context, &oracle, &honest_apps, &stack_label)
+                .await;
+        }
+        // A rollback that keeps its leader apart takes its steps without a crash.
+        if let Some(schedule) = schedule.as_mut().filter(|schedule| schedule.apart()) {
+            schedule
+                .without_crash(&context, &oracle, &participants, &honest_apps, &stack_label)
+                .await;
         }
 
         if let Some(runner) = runner.as_mut() {
@@ -1330,7 +1367,7 @@ where
                 &stack_label,
             )
             .await;
-        } else {
+        } else if !rollback {
             let on_stall = |missed: &[usize], diag: &str| {
                 if let Some(ledger) = ledger.as_ref() {
                     evaluate_retry(ledger, &context);
@@ -2031,11 +2068,13 @@ where
     let claims_rng = extended.as_ref().map(ExtendedPoison::rng);
 
     let rng = FuzzRng::new(input.raw_bytes.clone());
-    let cfg = deterministic::Config::new().with_rng(rng);
+    let cfg = deterministic::Config::new()
+        .with_rng(rng)
+        .with_timeout(rollback::runtime_timeout());
     let executor = deterministic::Runner::new(cfg);
-    // In a crash run the syncs of every node suspend, as in the standard stack.
-    let _suspend = crash::armed()
-        .is_some()
+    // In a crash or rollback run the syncs of every node suspend, as in the
+    // standard stack.
+    let _suspend = (crash::armed().is_some() || rollback::armed().is_some())
         .then(|| yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS));
 
     executor.start(|mut context| async move {
@@ -2084,6 +2123,24 @@ where
             );
             crash.plan(&input.partition)
         });
+        // The armed rollback, else the armed crash, is the schedule of the crash
+        // block, as in the standard stack.
+        let rollback = rollback::arm::<P, CommitmentOf<P>>(
+            &oracle,
+            &participants,
+            &schemes,
+            input.term_length,
+            input.optimistic_views,
+        );
+        assert!(
+            rollback.is_none()
+                || (runner.is_none() && !poison && gray.is_none() && crash.is_none()),
+            "a rollback plan runs only on the all-honest disrupter"
+        );
+        let mut schedule = crash
+            .map(Schedule::Crash)
+            .or(rollback.map(Schedule::Rollback));
+        let rollback = schedule.as_ref().is_some_and(Schedule::rollback);
 
         // A continuation applies the partition at its release; a crash run holds its
         // plan's cut, from the end of its lead-in.
@@ -2154,10 +2211,9 @@ where
                    application: Option<Application<CodingB<P>>>,
                    header_mismatch: HeaderMismatchInvariant<P, FaultyConfig, CommitmentOf<P>>,
                    ack_delay: Duration,
-                   durability: Option<Arc<Mutex<ReportedArtifacts<CommitmentOf<P>>>>>| {
+                   durability: Durability<CommitmentOf<P>>| {
                 let validator = &participants[idx];
                 let scheme = schemes[idx].clone();
-                let durability = durability.map(|reported| (signer_of::<P>(&scheme), reported));
                 let validator_ctx = parent
                     .child("validator")
                     .with_attribute("public_key", validator);
@@ -2270,7 +2326,7 @@ where
                 trusted::adopt_byzantine(runner, &oracle, validator, channels).await;
                 continue;
             }
-            if idx == BYZANTINE_IDX && gray.is_none() {
+            if idx == BYZANTINE_IDX && gray.is_none() && !rollback {
                 // The honest stacks register backfill=1 and shards=2. The
                 // poisoner holds only the backfill channel: honest resolvers
                 // never ask a blocked peer, and equivocation gets a peer blocked
@@ -2328,47 +2384,53 @@ where
             // Honest validator, behind the runner's taps under a continuation.
             let tap = runner.as_ref().and_then(|runner| runner.tap(idx));
             let channels = register_engine_networks::<P>(&oracle, validator.clone()).await;
-            let (application, shards, _, _) = match crash {
-                Some(plan) if plan.victim == idx => {
-                    let (node, parent) = node_task(&context).await;
-                    let header_mismatch = header_mismatch();
-                    let reported = Arc::new(Mutex::new(ReportedArtifacts::default()));
-                    let built = start_honest(
-                        &mut oracle,
-                        &parent,
-                        idx,
-                        channels,
-                        tap.as_ref(),
-                        None,
-                        header_mismatch.clone(),
-                        plan.ack_delay,
-                        Some(reported.clone()),
-                    )
-                    .await;
-                    crashed = Some((
-                        node,
-                        built.0.clone(),
-                        header_mismatch,
-                        built.3.clone(),
-                        reported,
-                    ));
-                    built
-                }
-                _ => {
-                    start_honest(
-                        &mut oracle,
-                        &context,
-                        idx,
-                        channels,
-                        tap.as_ref(),
-                        None,
-                        header_mismatch(),
-                        ack_delay,
-                        None,
-                    )
-                    .await
-                }
-            };
+            let (application, shards, _, _) =
+                match schedule.as_ref().filter(|schedule| schedule.crashes(idx)) {
+                    Some(schedule) => {
+                        let (node, parent) = node_task(&context).await;
+                        let header_mismatch = header_mismatch();
+                        let (signer, reported) = schedule.record(idx).unwrap_or_else(|| {
+                            (
+                                signer_of::<P>(&scheme),
+                                Arc::new(Mutex::new(ReportedArtifacts::default())),
+                            )
+                        });
+                        let built = start_honest(
+                            &mut oracle,
+                            &parent,
+                            idx,
+                            channels,
+                            tap.as_ref(),
+                            None,
+                            header_mismatch.clone(),
+                            schedule.ack_delay(),
+                            Some((signer, reported.clone())),
+                        )
+                        .await;
+                        crashed = Some((
+                            node,
+                            built.0.clone(),
+                            header_mismatch,
+                            built.3.clone(),
+                            reported,
+                        ));
+                        built
+                    }
+                    _ => {
+                        start_honest(
+                            &mut oracle,
+                            &context,
+                            idx,
+                            channels,
+                            tap.as_ref(),
+                            None,
+                            header_mismatch(),
+                            ack_delay,
+                            schedule.as_ref().and_then(|schedule| schedule.record(idx)),
+                        )
+                        .await
+                    }
+                };
             honest_apps.push((idx, application));
             honest_shards.push((idx, shards));
         }
@@ -2431,20 +2493,20 @@ where
         // The crash: after the lead-in, cut the network; then stop the node's whole
         // task tree, shard engine included, let its storage go, and restart it on
         // the same storage and sink behind the cut, before GST. Its new
-        // incarnation's first delivery is recorded as a restart.
+        // incarnation's first delivery is recorded as a restart. A rollback takes
+        // its steps around the crash of its leader instead (see [`Schedule`]).
         let mut restarts = Vec::new();
         let gst = crash.map(|_| context.current() + FAULT_PHASE);
-        if let (Some(plan), Some((node, application, header_mismatch, mailbox, reported))) =
-            (crash, crashed)
+        if let (Some(schedule), Some((node, application, header_mismatch, mailbox, reported))) =
+            (schedule.as_mut(), crashed)
         {
-            let idx = plan.victim;
-            context.sleep(plan.start).await;
+            let idx = schedule.victim();
+            schedule.lead_in(&context).await;
             let before = Observed::read(&context, &mailbox, &application).await;
             // A mailbox of an aborted actor would keep the requests queued to it, and
             // their callers waiting, alive.
             drop(mailbox);
-            apply_partition(&oracle, &participants, Some(&plan.cut), &LINK).await;
-            context.sleep(plan.isolate).await;
+            schedule.cut(&context, &oracle, &participants).await;
             // The shard checks judge the node's first incarnation now: RB-2 on the
             // holds of its shard engine, frozen first so that no hold reaches that
             // incarnation after its judgment, the others on its metrics, which go
@@ -2481,7 +2543,7 @@ where
             let mut crashed = before.at_crash(crashed_at, &application, max_pending_acks);
             #[cfg(test)]
             crashed.plant(plant);
-            context.sleep(plan.down).await;
+            schedule.down(&context, &honest_apps, &stack_label).await;
             let (_node, parent) = node_task(&context).await;
             let channels = register_engine_networks::<P>(&oracle, participants[idx].clone()).await;
             let at = application.delivered().len();
@@ -2510,6 +2572,15 @@ where
                 Restart { at, from },
             ));
             restarts.push((idx, vec![Restart { at, from }]));
+            schedule
+                .heal(&context, &oracle, &honest_apps, &stack_label)
+                .await;
+        }
+        // A rollback that keeps its leader apart takes its steps without a crash.
+        if let Some(schedule) = schedule.as_mut().filter(|schedule| schedule.apart()) {
+            schedule
+                .without_crash(&context, &oracle, &participants, &honest_apps, &stack_label)
+                .await;
         }
 
         if let Some(runner) = runner.as_mut() {
@@ -2543,7 +2614,7 @@ where
                 &stack_label,
             )
             .await;
-        } else {
+        } else if !rollback {
             run_liveness_phases(
                 &context,
                 &oracle,
