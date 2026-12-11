@@ -3,7 +3,6 @@ name: Fast
 on:
   push:
     branches: [ "main" ]
-  pull_request:
   merge_group:
   # Pull requests skip the macOS jobs, which every other event runs. To run them on a branch before
   # it enters the merge queue, dispatch this workflow with `gh workflow run Fast --ref <branch>`.
