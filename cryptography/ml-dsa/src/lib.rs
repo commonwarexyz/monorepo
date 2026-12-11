@@ -20,9 +20,10 @@
 //! The implementation of this crate computes on the vector instructions of `commonware-simd`. With
 //! the `std` feature it detects the CPU when it runs. On x86-64 it uses 512-bit vectors if the CPU
 //! has AVX-512 with GFNI, AVX-512IFMA, and SHA-NI, as Intel Ice Lake and AMD Zen 4 do, and 256-bit
-//! vectors if the CPU has AVX2. On AArch64 it uses SVE2 or NEON. On any other CPU it uses scalar
-//! words. Without `std` it uses the instructions that the build enables. All of them give the same
-//! keys and signatures for the same inputs.
+//! vectors if the CPU has AVX2. On AArch64 it uses SVE2 or NEON, if the CPU also has the SHA-2
+//! instructions. On a CPU with none of these it uses scalar words. Without `std` it uses the
+//! instructions that the build enables. All of them give the same keys and signatures for the same
+//! inputs.
 //!
 //! Each type is generic over a [Variant], which selects the parameter set and its implementation.
 //! Sizes are in bytes:
