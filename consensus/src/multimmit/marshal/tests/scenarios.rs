@@ -1344,3 +1344,32 @@ fn a_floor_resumes_boundaries_after_the_records_it_covers() {
         assert_eq!(resumed, later);
     });
 }
+
+#[test]
+fn payment_stream_matches_across_nodes_and_rejects_changed_order_on_restart() {
+    runner(394).start(|context| async move {
+        let mut harness = Harness::with_payments(context, 394, 2).await;
+        harness.script.certify([2, 1]);
+        harness.script.certify([1, 2]);
+        let expected = numbered(1, &harness.script.ordered());
+        for index in 0..2 {
+            harness.start(index).await;
+            let mailbox = harness.mailbox(index);
+            for view in 0..2 {
+                harness.script.stage(&mailbox, view).await;
+                harness.script.prove(&mailbox, view);
+            }
+            let delivered = harness.wait_delivered(index, expected.len()).await;
+            assert_eq!(stream(&delivered), expected);
+            harness
+                .wait_progress(index, |p| p.acknowledged.get() == expected.len() as u64)
+                .await;
+        }
+        harness.crash(1).await;
+        harness.order_without_payments(1);
+        assert!(matches!(
+            harness.try_start(1).await,
+            Err(crate::multimmit::marshal::OpenError::Ordering)
+        ));
+    });
+}

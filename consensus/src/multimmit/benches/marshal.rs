@@ -196,10 +196,9 @@ fn stage_blocks() -> Duration {
         );
         let broadcast = broadcast_engine.start(broadcast_network);
         let config = Config::new(
-            committee.config.genesis().clone(),
+            &committee.config,
             "multimmit_marshal_bench".into(),
             CacheRef::new(NZU16!(1024), NZUsize!(64)),
-            committee.codec(),
             (),
         );
         let (service, bridge) =

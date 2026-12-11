@@ -1,10 +1,6 @@
 //! Marshal configuration.
 
-use crate::multimmit::{
-    config::Parameters,
-    order::Lanes,
-    types::{CodecConfig, EpochGenesis},
-};
+use crate::multimmit::config::Protocol;
 use commonware_cryptography::Digest;
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_utils::{NZU64, NZUsize};
@@ -175,23 +171,16 @@ impl Limits {
 
 /// Configuration of one marshal instance (one epoch).
 pub struct Config<D: Digest, C> {
-    /// The epoch's genesis: its history and its synthetic height-zero tips.
-    pub genesis: EpochGenesis<D>,
+    /// Validated epoch definition shared with consensus.
+    pub(super) protocol: Protocol<D>,
     /// Prefix of every partition; ASCII letters, digits and underscores. Also a metric label.
     pub partition_prefix: String,
     /// Page cache for index journals.
     pub page_cache: CacheRef,
-    /// Bounds used to decode Multimmit certificates and records.
-    pub codec_config: CodecConfig,
     /// Bounds used to decode block bodies.
     pub body_codec_config: C,
     /// Resource bounds.
     pub limits: Limits,
-    /// Whether each chain is a payment chain, in chain order, or empty when none is.
-    ///
-    /// Every opening and sweep of the order visits the payment chains first, so this must match
-    /// the epoch's consensus parameters on every node: set it with [`Self::with_payments`].
-    pub payment_chains: Vec<bool>,
 }
 
 /// A configuration that cannot run.
@@ -201,12 +190,6 @@ pub enum ConfigError {
     /// underscores.
     #[error("invalid partition prefix")]
     InvalidPartitionPrefix,
-    /// The genesis names another number of chains than the codec configuration.
-    #[error("genesis and codec configuration disagree on the chain count")]
-    ChainCount,
-    /// The payment chains name another number of chains than the codec configuration.
-    #[error("payment chains and codec configuration disagree on the chain count")]
-    PaymentChains,
     /// A response cannot carry one maximum-size block.
     #[error("responses cannot carry one maximum-size block")]
     ResponseTooSmall,
@@ -216,30 +199,20 @@ pub enum ConfigError {
 }
 
 impl<D: Digest, C> Config<D, C> {
-    /// Creates a configuration with default [`Limits`] and no payment chains.
+    /// Creates a configuration for the engine's validated epoch with default [`Limits`].
     pub fn new(
-        genesis: EpochGenesis<D>,
+        protocol: &Protocol<D>,
         partition_prefix: String,
         page_cache: CacheRef,
-        codec_config: CodecConfig,
         body_codec_config: C,
     ) -> Self {
         Self {
-            genesis,
+            protocol: protocol.clone(),
             partition_prefix,
             page_cache,
-            codec_config,
             body_codec_config,
             limits: Limits::default(),
-            payment_chains: Vec::new(),
         }
-    }
-
-    /// Orders the payment chains of the epoch `parameters` configure first, as consensus does
-    /// (see [`Parameters::payment_chain`]). Without payments in `parameters`, no chain is one.
-    pub fn with_payments(mut self, parameters: &Parameters) -> Self {
-        self.payment_chains = Lanes::from_parameters(parameters).to_mask();
-        self
     }
 
     /// Replaces the resource bounds.
@@ -258,14 +231,6 @@ impl<D: Digest, C> Config<D, C> {
         {
             return Err(ConfigError::InvalidPartitionPrefix);
         }
-        if self.genesis.tips().len() != self.codec_config.chains() {
-            return Err(ConfigError::ChainCount);
-        }
-        if !self.payment_chains.is_empty()
-            && self.payment_chains.len() != self.codec_config.chains()
-        {
-            return Err(ConfigError::PaymentChains);
-        }
         let limits = &self.limits;
         // A count prefix of at most nine bytes precedes the blocks of a response.
         if limits.max_response_bytes.get() < limits.max_block_bytes.get().saturating_add(9) {
@@ -281,51 +246,6 @@ impl<D: Digest, C> Config<D, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multimmit::{
-        mocks::{Bls, Committee},
-        types::PathLimits,
-    };
-    use commonware_cryptography::bls12381::primitives::variant::MinPk;
-    use commonware_utils::NZU16;
-    use std::sync::Arc;
-
-    #[test]
-    fn payment_chains_follow_the_parameters_and_name_every_chain() {
-        let committee = Committee::<Bls<MinPk>>::builder(1, 6)
-            .producers((0..3).map(crate::types::Participant::new).collect())
-            .chain_limits(vec![
-                PathLimits::new(2, 1),
-                PathLimits::new(0, 0),
-                PathLimits::new(0, 1),
-            ])
-            .build();
-        let config = || {
-            Config::new(
-                committee.config.genesis().clone(),
-                "marshal".into(),
-                CacheRef::new(NZU16!(1024), NZUsize!(8)),
-                committee.codec(),
-                (),
-            )
-        };
-        // Off by default, and off while the parameters run no payments.
-        assert!(config().payment_chains.is_empty());
-        let parameters = Arc::unwrap_or_clone(Arc::clone(committee.config.parameters()));
-        assert!(
-            config()
-                .with_payments(&parameters)
-                .payment_chains
-                .is_empty()
-        );
-
-        let paying = config().with_payments(&parameters.with_payments(true));
-        assert_eq!(paying.payment_chains, vec![false, true, false]);
-        assert_eq!(paying.validate(), Ok(()));
-        let mut short = paying;
-        short.payment_chains = vec![true];
-        assert_eq!(short.validate(), Err(ConfigError::PaymentChains));
-    }
-
     #[test]
     fn budgets_fit_the_memory_they_are_sized_within() {
         for block in [64 * 1024, 300 * 1024, 1024 * 1024, 4 * 1024 * 1024] {
