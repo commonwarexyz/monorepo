@@ -160,10 +160,10 @@ pub struct Config<M, X, SS, T, D = Unit> {
     /// Maximum wait for a peer to respond to a resolver request.
     pub fetch_timeout: NonZeroDuration,
 
-    /// Delay after an unresolved attempt before retrying its fetch. Zero retries at once.
-    /// After a failed submission, the resolver tries again after this delay, or after 1ms if the
-    /// delay is zero, because a rejected submission spends no quota. It tries sooner if a peer's
-    /// quota refills first.
+    /// Delay after an unresolved attempt before retrying its fetch. Zero retries at once. When the
+    /// resolver can send no request and at least one submission failed, it tries again after this
+    /// delay, or after 1ms if the delay is zero, because a failed submission spends no quota. It
+    /// tries sooner if a peer's quota refills or another fetch becomes due first.
     pub fetch_retry_delay: Duration,
 
     /// Number of items per section in each of the one-shot chain's archives, including

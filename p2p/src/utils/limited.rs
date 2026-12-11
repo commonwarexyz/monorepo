@@ -29,22 +29,22 @@ pub trait Connected: Clone + Send + Sync + 'static {
 ///
 /// # Accounting
 ///
-/// [`LimitedSender::try_send`] charges a recipient's quota only when it submits a message to that
-/// recipient and the submission is accepted, so an unaccepted submission consumes nothing. Each
-/// recipient is charged (and sent the message) at most once per send, even if it is listed more
-/// than once. A send returns exactly the charged recipients.
+/// [`LimitedSender::try_send`] charges quota only when the wrapped sender accepts the submission,
+/// so an unaccepted submission costs nothing. An accepted submission includes each recipient at
+/// most once, even if the caller lists it more than once, and costs one cell per included
+/// recipient. A recipient can be included while offline. The result lists the charged recipients.
 ///
 /// # Clones
 ///
 /// Clones share one rate limiter. A send holds the lock that all clones share from the rate-limit
-/// test to the charge, so no clone can spend the quota of a recipient in between.
+/// test, through the submission, to the charge, so no clone can spend a recipient's quota in
+/// between.
 ///
-/// A send holds the lock while it submits, and the wrapped sender can drop a payload there: the
-/// submitted one, or one from an earlier submission. The wrapped sender's send method and a
-/// payload destructor must therefore not send through any [`crate::Sender`]. A send through a
-/// clone of this sender waits for the lock that is already held, and sends through two senders
-/// can wait for each other's locks. The wrapped sender's send method must return without
-/// blocking.
+/// While the lock is held, the wrapped sender runs and can drop the submitted payload or one from
+/// an earlier submission. The wrapped sender's send method and a payload destructor must not call
+/// into any [`LimitedSender`] or [`crate::Sender`], directly or indirectly, and must not wait for
+/// a send to finish. A call into a clone waits for the held lock, and two senders can wait for
+/// each other's locks. The wrapped sender's send method must return without blocking.
 pub struct LimitedSender<E, S>
 where
     E: Clock,
@@ -180,9 +180,10 @@ where
     /// Sends a message to the unique `recipients` that are not rate-limited, and charges each of
     /// them one message if the submission is accepted.
     ///
-    /// Returns the charged recipients. If _all_ recipients are rate-limited, returns
-    /// [`SendError::Limited`] with the earliest instant at which all recipients will be available.
-    /// If the wrapped sender does not accept the submission, returns [`SendError::Rejected`] or
+    /// Returns the charged recipients, or an empty list if the submission had no recipients.
+    /// Returns [`SendError::Limited`] if the submission has at least one recipient and every
+    /// recipient is rate-limited, with the latest retry time among those recipients. If the
+    /// wrapped sender does not accept the submission, returns [`SendError::Rejected`] or
     /// [`SendError::Closed`].
     pub fn try_send(
         &mut self,

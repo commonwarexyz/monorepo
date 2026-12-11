@@ -114,11 +114,11 @@ stability_scope!(BETA {
     /// Reason that [`Sender::try_send`] submitted nothing.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
     pub enum SendError {
-        /// Every recipient is rate-limited. The time is the earliest at which all recipients are
-        /// available.
+        /// The submission has at least one recipient and every recipient is rate-limited. The
+        /// time is the latest retry time among those recipients.
         #[error("all recipients are rate-limited until {0:?}")]
         Limited(SystemTime),
-        /// The submission was rejected under backpressure.
+        /// The sender declined the submission.
         #[error("submission rejected")]
         Rejected,
         /// The sender has closed.
@@ -131,17 +131,19 @@ stability_scope!(BETA {
         /// Public key type used to identify recipients.
         type PublicKey: PublicKey;
 
-        /// Sends a message to the recipients that are not rate-limited.
+        /// Submits a message to a set of recipients.
         ///
         /// # Rate Limiting
         ///
-        /// Skips rate-limited recipients and submits the message to the others. An accepted
-        /// submission charges each of its recipients one message. A submission that is not
-        /// accepted charges nothing.
+        /// A rate-limited sender skips recipients that are over quota and submits the message to
+        /// the others. An accepted submission charges each of its recipients one message. A
+        /// submission that is not accepted charges nothing.
         ///
-        /// A payload destructor must not send through any [`Sender`]. An implementation can run
-        /// the destructor, including that of a payload from an earlier submission, while it holds
-        /// a lock.
+        /// # Payload Destructors
+        ///
+        /// A payload destructor must not call into any sender, directly or indirectly, and must
+        /// not wait for a send to finish. An implementation can run the destructor, including that
+        /// of a payload from an earlier submission, while it holds a lock.
         ///
         /// # Offline Recipients
         ///
@@ -157,11 +159,14 @@ stability_scope!(BETA {
         /// # Returns
         ///
         /// The distinct recipients of the submission if it was accepted (see
-        /// [`Feedback::accepted`]). The list is empty if the submission had no recipients.
-        /// Acceptance does not guarantee that a recipient will receive the message.
+        /// [`Feedback::accepted`]). The list can have fewer or different recipients than
+        /// `recipients`: a sender skips rate-limited recipients, and a sender that routes messages
+        /// can replace them. The list is empty if the submission had no recipients. Acceptance
+        /// does not guarantee that a recipient will receive the message.
         ///
-        /// [`SendError::Limited`] if every recipient is rate-limited, and [`SendError::Rejected`]
-        /// or [`SendError::Closed`] if the submission was not accepted.
+        /// [`SendError::Limited`] if the submission has at least one recipient and every recipient
+        /// is rate-limited, and [`SendError::Rejected`] or [`SendError::Closed`] if the sender did
+        /// not accept the submission.
         fn try_send(
             &mut self,
             recipients: Recipients<Self::PublicKey>,

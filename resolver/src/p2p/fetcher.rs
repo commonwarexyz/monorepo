@@ -380,16 +380,17 @@ where
     /// eligible peers in selection order. On success, the key moves from pending
     /// to active. On failure, the key remains pending for retry.
     ///
-    /// A call tries each peer at most once: a peer that is rate-limited or fails a send is
+    /// A call tries each peer at most once: a peer that is rate-limited or fails a submission is
     /// skipped for every later key, and a key whose eligible peers were all skipped draws no peer.
-    /// A call that sends nothing makes at most one send attempt per peer and draws peers for at
-    /// most one key per peer, whatever the number of due keys. A failed submission counts against
-    /// the peer, not the key, so a sender that rejects by message content can keep later keys from
-    /// reaching that peer.
+    /// A call that sends nothing makes at most one send attempt per peer. It selects peers for at
+    /// most as many keys as there are eligible peers, whatever the number of due keys. A failed
+    /// submission counts against the peer, not the key, so a sender that rejects or redirects by
+    /// message content can keep later keys from reaching that peer.
     ///
-    /// If no send succeeds, schedules the next scan for the earliest future key deadline,
-    /// peer quota refill, or retry after a failed submission. A zero `retry_delay` uses 1ms
-    /// because rejected submissions spend no quota. Without a future wakeup, the queue
+    /// If no request is submitted to its selected peer, schedules the next scan for the earliest
+    /// future key deadline, peer quota refill, or retry after a failed submission (using 1ms when
+    /// `retry_delay` is zero, because rejected submissions spend no quota). Without a wake time, or
+    /// when the scan starts at the clock limit and its next wake time equals that limit, the queue
     /// waits for an external change.
     pub fn fetch<NetS: Sender<PublicKey = P>>(
         &mut self,
@@ -425,9 +426,9 @@ where
             // Mark that an eligible peer was found
             self.requests_created.inc(Status::Success);
 
-            // Skip selection when every eligible peer of the key failed for an earlier key. Every
-            // index in `tried` has positive weight, and each selection restores the shared index
-            // when it ends, so the test is exact. Each draw it skips would be discarded below.
+            // Skip selection when every eligible peer of the key is in `tried`. Every index in
+            // `tried` has positive weight, and each selection restores the shared index when it
+            // ends, so the test is exact. Each draw it skips would be discarded below.
             let untried = match &candidates {
                 Candidates::All => tried.len() < self.participants.weights.positive(),
                 Candidates::Targets(peers) => peers.iter().any(|index| !tried.contains(index)),
