@@ -8,8 +8,9 @@
 //! Vector `i` holds word `i` of several states, one state in each of its lanes. A backend whose
 //! vectors have `n` lanes of 64 bits therefore permutes `n` states in the time of one. ML-DSA
 //! expands its matrix and its vectors from many short inputs, which [Batch] hashes side by side.
-//! [Shake] hashes a single input of any length.
-use commonware_simd::Simd;
+//! [Shake] hashes a single input of any length, and permutes its state alone: in 64-bit registers
+//! with 256-bit vectors, and in every lane of a vector on the other backends.
+use commonware_simd::{Neon, Operation, Simd, X86V4C};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Rate in bytes of SHAKE128.
@@ -52,30 +53,120 @@ const ROUND_CONSTANTS: [u64; 24] = [
     0x8000_0000_8000_8008,
 ];
 
+/// The operations on words that a round is made of.
+///
+/// [Vectors] applies each to the same word of several states at once, and [Registers] to a word
+/// of one state.
+trait Words: Copy {
+    /// The same word of every state that a round permutes.
+    type Word: Copy;
+
+    /// Returns `value` as the word of every state.
+    fn constant(self, value: u64) -> Self::Word;
+
+    /// Returns `a ^ b`.
+    fn xor(self, a: Self::Word, b: Self::Word) -> Self::Word;
+
+    /// Returns `a ^ b ^ c`.
+    fn xor3(self, a: Self::Word, b: Self::Word, c: Self::Word) -> Self::Word;
+
+    /// Returns `a & !b`.
+    fn andnot(self, a: Self::Word, b: Self::Word) -> Self::Word;
+
+    /// Returns `a` rotated left by `N` bits.
+    fn rotate_left<const N: u32>(self, a: Self::Word) -> Self::Word;
+}
+
+/// Words of as many states as a vector of the backend `S` has lanes.
+#[derive(Clone, Copy)]
+struct Vectors<S>(S);
+
+impl<S: Simd> Words for Vectors<S> {
+    type Word = S::U64;
+
+    #[inline(always)]
+    fn constant(self, value: u64) -> S::U64 {
+        self.0.u64_splat(value)
+    }
+
+    #[inline(always)]
+    fn xor(self, a: S::U64, b: S::U64) -> S::U64 {
+        self.0.u64_xor(a, b)
+    }
+
+    #[inline(always)]
+    fn xor3(self, a: S::U64, b: S::U64, c: S::U64) -> S::U64 {
+        self.0.u64_xor3(a, b, c)
+    }
+
+    #[inline(always)]
+    fn andnot(self, a: S::U64, b: S::U64) -> S::U64 {
+        self.0.u64_andnot(a, b)
+    }
+
+    #[inline(always)]
+    fn rotate_left<const N: u32>(self, a: S::U64) -> S::U64 {
+        self.0.u64_rotate_left::<N>(a)
+    }
+}
+
+/// Words of one state, in 64-bit registers.
+#[derive(Clone, Copy)]
+struct Registers;
+
+impl Words for Registers {
+    type Word = u64;
+
+    #[inline(always)]
+    fn constant(self, value: u64) -> u64 {
+        value
+    }
+
+    #[inline(always)]
+    fn xor(self, a: u64, b: u64) -> u64 {
+        a ^ b
+    }
+
+    #[inline(always)]
+    fn xor3(self, a: u64, b: u64, c: u64) -> u64 {
+        a ^ b ^ c
+    }
+
+    #[inline(always)]
+    fn andnot(self, a: u64, b: u64) -> u64 {
+        a & !b
+    }
+
+    #[inline(always)]
+    fn rotate_left<const N: u32>(self, a: u64) -> u64 {
+        a.rotate_left(N)
+    }
+}
+
 /// Applies one round of Keccak-p to the states in `a` (the function `Rnd` of FIPS 202,
 /// Section 3.3).
 ///
-/// `a[x + 5 * y]` holds word `(x, y)` of every state, one state per lane.
+/// `a[x + 5 * y]` holds word `(x, y)` of every state.
 #[inline(always)]
-fn round<S: Simd>(simd: S, a: &mut [S::U64; WORDS], constant: u64) {
+fn round<W: Words>(words: W, a: &mut [W::Word; WORDS], constant: u64) {
     // Theta: add to each word the parities of two neighboring columns.
     let mut c = [a[0]; 5];
     for x in 0..5 {
-        let low = simd.u64_xor3(a[x], a[x + 5], a[x + 10]);
-        c[x] = simd.u64_xor3(low, a[x + 15], a[x + 20]);
+        let low = words.xor3(a[x], a[x + 5], a[x + 10]);
+        c[x] = words.xor3(low, a[x + 15], a[x + 20]);
     }
     // Each parity can leave its register after the second sum that reads it. This order keeps the
     // state and both sets of sums within the 32 registers of AVX-512.
     let mut d = c;
     for x in [0, 2, 4, 1, 3] {
-        d[x] = simd.u64_xor(c[(x + 4) % 5], simd.u64_rotate_left::<1>(c[(x + 1) % 5]));
+        d[x] = words.xor(c[(x + 4) % 5], words.rotate_left::<1>(c[(x + 1) % 5]));
     }
 
     // Rho and pi: rotate each word by its offset and move it to word `(y, 2x + 3y)`.
     let mut b = *a;
     macro_rules! rho_pi {
         ($($from:literal => $to:literal, $offset:literal;)*) => {$(
-            b[$to] = simd.u64_rotate_left::<$offset>(simd.u64_xor(a[$from], d[$from % 5]));
+            b[$to] = words.rotate_left::<$offset>(words.xor(a[$from], d[$from % 5]));
         )*};
     }
     rho_pi! {
@@ -89,40 +180,83 @@ fn round<S: Simd>(simd: S, a: &mut [S::U64; WORDS], constant: u64) {
     // Chi: in each row, `a[x] = b[x] ^ (!b[x + 1] & b[x + 2])`.
     for row in (0..WORDS).step_by(5) {
         for x in 0..5 {
-            let unmasked = simd.u64_andnot(b[row + (x + 2) % 5], b[row + (x + 1) % 5]);
-            a[row + x] = simd.u64_xor(b[row + x], unmasked);
+            let unmasked = words.andnot(b[row + (x + 2) % 5], b[row + (x + 1) % 5]);
+            a[row + x] = words.xor(b[row + x], unmasked);
         }
     }
 
     // Iota: add the round constant to word `(0, 0)`.
-    a[0] = simd.u64_xor(a[0], simd.u64_splat(constant));
+    a[0] = words.xor(a[0], words.constant(constant));
 }
 
 /// Applies Keccak-p[1600, 24] to the states in `a` (FIPS 202, Algorithm 7).
 #[inline(always)]
-fn rounds<S: Simd>(simd: S, a: &mut [S::U64; WORDS]) {
+fn rounds<W: Words>(words: W, a: &mut [W::Word; WORDS]) {
     for constant in ROUND_CONSTANTS {
-        round(simd, a, constant);
+        round(words, a, constant);
+    }
+}
+
+/// Applies Keccak-p[1600, 24] to one state.
+struct Permute<'a>(&'a mut [u64; WORDS]);
+
+impl Permute<'_> {
+    /// Fills every lane of vector `i` with word `i` of the state, permutes the vectors, and reads
+    /// each word back from lane 0.
+    #[inline(always)]
+    fn vectors<S: Simd>(self, simd: S) {
+        let words = Vectors(simd);
+        let mut a = [words.constant(0); WORDS];
+        for (vector, word) in a.iter_mut().zip(self.0.iter()) {
+            *vector = words.constant(*word);
+        }
+        rounds(words, &mut a);
+        for (word, vector) in self.0.iter_mut().zip(a) {
+            *word = simd.u64_extract::<0>(vector);
+        }
+    }
+}
+
+impl<S: Simd> Operation<S> for Permute<'_> {
+    type Output = ();
+
+    /// Permutes the state in 64-bit registers if a vector has more than one lane of 64 bits.
+    /// Measured with 256-bit vectors, the registers take less time than a vector whose other lanes
+    /// hold copies of the state. A vector of scalar words holds one lane of 64 bits, and measured
+    /// slightly faster than the registers.
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        if S::U64_LANES == 1 {
+            self.vectors(simd);
+        } else {
+            rounds(Registers, self.0);
+        }
+    }
+
+    /// Permutes the state in every lane of a vector. With AVX-512 that takes less time than
+    /// 64-bit registers take.
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        self.vectors(simd);
+    }
+
+    /// Permutes the state in every lane of a vector, on NEON and on SVE2. This kernel has not been
+    /// measured against 64-bit registers on these backends.
+    #[inline(always)]
+    fn neon(self, simd: S)
+    where
+        S: Neon,
+    {
+        self.vectors(simd);
     }
 }
 
 /// Applies Keccak-p[1600, 24] to one state.
 fn permute<S: Simd>(simd: S, state: &mut [u64; WORDS]) {
-    simd.execute(
-        #[inline(always)]
-        |simd: S| {
-            // Fill every lane of vector `i` with word `i` of the state, and read each word back
-            // from lane 0.
-            let mut a = [simd.u64_splat(0); WORDS];
-            for (vector, word) in a.iter_mut().zip(state.iter()) {
-                *vector = simd.u64_splat(*word);
-            }
-            rounds(simd, &mut a);
-            for (word, vector) in state.iter_mut().zip(a) {
-                *word = simd.u64_extract::<0>(vector);
-            }
-        },
-    )
+    simd.execute(Permute(state));
 }
 
 /// Applies Keccak-p[1600, 24] to the first `streams` states of `state`, where `state[i][j]` is word
@@ -136,11 +270,12 @@ fn permute_streams<S: Simd>(simd: S, state: &mut [[u64; STREAMS]; WORDS], stream
         #[inline(always)]
         |simd: S| {
             for first in (0..streams).step_by(S::U64_LANES) {
-                let mut a = [simd.u64_splat(0); WORDS];
+                let words = Vectors(simd);
+                let mut a = [words.constant(0); WORDS];
                 for (vector, lanes) in a.iter_mut().zip(state.iter()) {
                     *vector = simd.u64_load(&lanes[first..]);
                 }
-                rounds(simd, &mut a);
+                rounds(words, &mut a);
                 for (lanes, vector) in state.iter_mut().zip(a) {
                     simd.u64_store(vector, &mut lanes[first..]);
                 }
