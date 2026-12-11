@@ -706,6 +706,22 @@ impl<'a, K: Ord, F: Family> DiffCursors<'a, K, F> {
         }
     }
 
+    /// Create cursors pre-positioned at the first entry `>= start_key` in each diff.
+    pub(crate) fn new_from(
+        diffs: impl IntoIterator<Item = &'a DiffSlice<K, F>>,
+        start_key: &K,
+    ) -> Self {
+        Self {
+            diffs: diffs
+                .into_iter()
+                .map(|diff| {
+                    let pos = diff.partition_point(|(k, _)| k < start_key);
+                    (diff, pos)
+                })
+                .collect(),
+        }
+    }
+
     /// Resolve `key` against the diffs (closest-first). Queries must be non-decreasing:
     /// cursors only advance, so an out-of-order query could miss entries.
     ///
