@@ -4,9 +4,9 @@
 //! [`Driver`](super::driver::Driver) needs: a ring with one fixed
 //! configuration, a submission queue writer, a completion queue reader, three
 //! ways to enter the kernel, a synchronous cancel, and an [`SqueueEntry`]
-//! encoder for each operation the runtime submits. Every pool, dedicated, and
-//! blocking worker creates one [`IoUring`] in its driver on its own thread, and
-//! no other thread touches it. The driver decides what to submit and when to
+//! encoder for each operation the runtime submits. Every pool worker, dedicated
+//! task's worker, and the blocking I/O worker creates one [`IoUring`] in its
+//! driver on its own thread, and no other thread touches it. The driver decides what to submit and when to
 //! enter. This module owns the ring memory, the kernel ABI, and the
 //! `io_uring_enter` and `io_uring_register` calls.
 //!

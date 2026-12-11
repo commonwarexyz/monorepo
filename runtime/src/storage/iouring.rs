@@ -3,8 +3,10 @@
 //!
 //! ## Architecture
 //!
-//! Reads, writes, syncs, and resizes register requests with the worker that first polls them.
-//! Requests stay on that worker, with completion forwarded when their futures are polled elsewhere.
+//! Reads, writes, syncs, and resizes register requests with the worker that first polls them, or,
+//! when that is a blocking thread's worker, which has no ring, with the runtime's blocking I/O
+//! worker. Requests stay on that worker, with completion forwarded through a channel when their
+//! futures are polled elsewhere, and always from the blocking I/O worker.
 //! Storage and blob handles retain no ring identity and can move between workers. Moving a future
 //! does not keep its original worker alive. Empty reads and writes return without touching the
 //! ring. Metadata and flushing a dirty predecessor during reopen run synchronously on the calling
