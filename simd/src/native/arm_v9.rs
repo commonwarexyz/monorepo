@@ -731,6 +731,16 @@ impl Neon for NativeArmV9 {
     fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         self.0.u32_doubling_mul_high(a, b)
     }
+
+    #[inline]
+    fn aes_enc(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
+        self.0.aes_enc(state, round_key)
+    }
+
+    #[inline]
+    fn aes_enc_mix(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
+        self.0.aes_enc_mix(state, round_key)
+    }
 }
 
 impl ArmV9 for NativeArmV9 {

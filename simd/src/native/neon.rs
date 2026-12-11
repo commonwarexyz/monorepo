@@ -5,6 +5,7 @@ use crate::{ClMul, Neon, Operation, Simd};
 use core::arch::aarch64::{
     __crc32cb, __crc32cd, __crc32ch, __crc32cw, uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x2_t,
     uint32x4_t, uint64x2_t, vadd_u32, vaddq_u8, vaddq_u16, vaddq_u32, vaddq_u64, vaddv_u8,
+    vaeseq_u8, vaesmcq_u8,
     vandq_u8, vandq_u16, vandq_u32, vandq_u64, vbicq_u64, vbslq_u32, vbslq_u64, vceqq_u8, vcgtq_u8,
     vcombine_u8, vcombine_u64, vcreate_u64, vdup_n_s32, vdup_n_u8, vdup_n_u32, vdupq_n_s8,
     vdupq_n_s16, vdupq_n_s32, vdupq_n_s64, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vdupq_n_u64,
@@ -1054,6 +1055,18 @@ impl Neon for NativeNeon {
             ))
         }
     }
+
+    #[inline]
+    fn aes_enc(self, state: uint8x16_t, round_key: uint8x16_t) -> uint8x16_t {
+        // SAFETY: Construction of this token established NEON and AES support.
+        unsafe { vaeseq_u8(state, round_key) }
+    }
+
+    #[inline]
+    fn aes_enc_mix(self, state: uint8x16_t, round_key: uint8x16_t) -> uint8x16_t {
+        // SAFETY: Construction of this token established NEON and AES support.
+        unsafe { vaesmcq_u8(vaeseq_u8(state, round_key)) }
+    }
 }
 
 #[cfg(test)]
@@ -1274,6 +1287,23 @@ mod sha_tests {
                     emulated.sha256_su1(a, b, c)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_aes_native_matches_emulated() {
+        let Some(simd) = NativeNeon::new() else {
+            return;
+        };
+        let emulated = EmulatedNeon;
+        for step in 0..64u8 {
+            let s: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(step));
+            let k: [u8; 16] = core::array::from_fn(|i| (i as u8).wrapping_mul(53).wrapping_add(!step));
+            let mut got = [0u8; 16];
+            simd.u8_store(simd.aes_enc(simd.u8_load(&s), simd.u8_load(&k)), &mut got);
+            assert_eq!(got, emulated.aes_enc(s, k));
+            simd.u8_store(simd.aes_enc_mix(simd.u8_load(&s), simd.u8_load(&k)), &mut got);
+            assert_eq!(got, emulated.aes_enc_mix(s, k));
         }
     }
 }

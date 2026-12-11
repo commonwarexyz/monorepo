@@ -1,0 +1,143 @@
+["commonware_cryptography_faest::certificate::tests::conformance::CodecConformance<Certificate<Faest128f>>"]
+n_cases = 64
+hash = "ecdc081df7cfc91b53ae057f1102f08e2767642c09e2b521cca60666abec07f4"
+
+["commonware_cryptography_faest::certificate::tests::conformance::CodecConformance<Certificate<Faest128s>>"]
+n_cases = 64
+hash = "c42ee2ffcb7ee7c4ff92ca5f0e4c2a4e87041cdec60ef823bcd868883f843860"
+
+["commonware_cryptography_faest::certificate::tests::conformance::CodecConformance<Certificate<Faest192s>>"]
+n_cases = 64
+hash = "9a29e76fc183cda445c95f0504ec2f65617692f1ad7477a19e8fdffe26657018"
+
+["commonware_cryptography_faest::certificate::tests::conformance::CodecConformance<Certificate<Faest256f>>"]
+n_cases = 64
+hash = "27c948213617f81e972e805b53e15bc04e2c1343723f6236684e31563bc119bd"
+
+["commonware_cryptography_faest::certificate::tests::conformance::CodecConformance<Certificate<FaestEm128f>>"]
+n_cases = 64
+hash = "b7e2acff4b2c534562e71cae7dff14e4ef5f2082bcb23b7057adf57a70536bfc"
+
+["commonware_cryptography_faest::certificate::tests::conformance::CodecConformance<Certificate<FaestEm128s>>"]
+n_cases = 64
+hash = "1cbde7c2352e36409d7cce1668bb1600d2051782ddfb248f53e907208a35c912"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<PrivateKey<Faest128s>>"]
+n_cases = 64
+hash = "bafd929e80c9209e00a450a0c9328b8f4a0a52870a852b0a44dbc70f06dc0cd0"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<PrivateKey<Faest192s>>"]
+n_cases = 64
+hash = "f2f82e931223ed25dba98d3197031f98663ab6f3b8850b1f4bc618272ae9cce5"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<PrivateKey<Faest256s>>"]
+n_cases = 64
+hash = "208623cb6c9942fac9d40276f48c1b4647a81177e0e1ac133920adbc0617f9c7"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<PrivateKey<FaestEm128f>>"]
+n_cases = 64
+hash = "bafd929e80c9209e00a450a0c9328b8f4a0a52870a852b0a44dbc70f06dc0cd0"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<PrivateKey<FaestEm192f>>"]
+n_cases = 64
+hash = "63bec7173ff1c7cc051702d767bf48654fc9abb7e25a988fceaabc5ecea8581e"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<PrivateKey<FaestEm256f>>"]
+n_cases = 64
+hash = "15324dc429ed630f8ed5fe0bcd74d8a95f2bf2680e02dcea8723c4aa3cf6b95a"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<PublicKey<Faest128s>>"]
+n_cases = 64
+hash = "19639081e1ff530787708b86784a9de5e7d0db93e0b4b456ecca54556581a63b"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<PublicKey<Faest192s>>"]
+n_cases = 64
+hash = "48d459a14aca9f04027947bfddb8bc6de4d675fff25ce05999fe04b7eb58b224"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<PublicKey<Faest256s>>"]
+n_cases = 64
+hash = "48d459a14aca9f04027947bfddb8bc6de4d675fff25ce05999fe04b7eb58b224"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<PublicKey<FaestEm128f>>"]
+n_cases = 64
+hash = "19639081e1ff530787708b86784a9de5e7d0db93e0b4b456ecca54556581a63b"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<PublicKey<FaestEm192f>>"]
+n_cases = 64
+hash = "48d459a14aca9f04027947bfddb8bc6de4d675fff25ce05999fe04b7eb58b224"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<PublicKey<FaestEm256f>>"]
+n_cases = 64
+hash = "cc0a895264799208f3e8830992e24a22b7e5052d60a21a3366609d310849a285"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<Signature<Faest128s>>"]
+n_cases = 64
+hash = "79d7bbcf0c86df764687c54d3a75cf0264418d924f6ebb5ff04864b4ef10792c"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<Signature<Faest192s>>"]
+n_cases = 64
+hash = "0d9e3f70ec62050209628d93029a7e2e1cf536b20244b018b40c55157d7a5e5c"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<Signature<Faest256s>>"]
+n_cases = 64
+hash = "53558763a0e1b36750b5d1b252aca56304df8aa42ad045723d2ba7ca9d401e55"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<Signature<FaestEm128f>>"]
+n_cases = 64
+hash = "917cd4c2e16a4650421627bb332633514b90336b3979d6bd18b8e1e23ab8bd9d"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<Signature<FaestEm192f>>"]
+n_cases = 64
+hash = "cc13adb4d4bc0fc0ad499b62784631a375fab0e8f36797cf42ab72ccb0e806ed"
+
+["commonware_cryptography_faest::scheme::tests::conformance::CodecConformance<Signature<FaestEm256f>>"]
+n_cases = 64
+hash = "4478ba6858a6c1a684ba7abfd34dc168f2972f7977288d323e30d874d2e3def8"
+
+["commonware_cryptography_faest::scheme::tests::conformance::Sign<Faest128f>"]
+n_cases = 8
+hash = "b9d48399088e6fec4a22269391f0849673a0645cf74b7c7a354600d08e7c95a8"
+
+["commonware_cryptography_faest::scheme::tests::conformance::Sign<Faest128s>"]
+n_cases = 8
+hash = "2e8da679494317891cedd2c984fe08fecf33ea88458215d6180f71b3d9c0da47"
+
+["commonware_cryptography_faest::scheme::tests::conformance::Sign<Faest192f>"]
+n_cases = 4
+hash = "1c99363c406d240a1c9532b5c22ac8b26cdcacabd8017fad8e69419d91190a50"
+
+["commonware_cryptography_faest::scheme::tests::conformance::Sign<Faest192s>"]
+n_cases = 4
+hash = "c6ffb3f6f878906bbbd22e1de248e165b9ebc8e0fa283aeee234f0931a480428"
+
+["commonware_cryptography_faest::scheme::tests::conformance::Sign<Faest256f>"]
+n_cases = 4
+hash = "ba8aeb999c393a96320c60b79abc85e7899a6f05ca1e134e9ca452c0858aef60"
+
+["commonware_cryptography_faest::scheme::tests::conformance::Sign<Faest256s>"]
+n_cases = 4
+hash = "87d3ae690ba0b0a5a0c68b52c09da48969f9dd8667d6be97d347d213e12c8554"
+
+["commonware_cryptography_faest::scheme::tests::conformance::Sign<FaestEm128f>"]
+n_cases = 8
+hash = "5142153c6249fff251fdb587aa0566f65eba59c677aa932dfbddaf1031a31532"
+
+["commonware_cryptography_faest::scheme::tests::conformance::Sign<FaestEm128s>"]
+n_cases = 8
+hash = "31919390f1ac787101bc905a7fd2f059a39cfb26fec6233cefe7e3b1fb3436f4"
+
+["commonware_cryptography_faest::scheme::tests::conformance::Sign<FaestEm192f>"]
+n_cases = 4
+hash = "7d3f2c7a5dd69691923c9bf96c1b0f5719d1902c05d8a873bcbac3ea1213b766"
+
+["commonware_cryptography_faest::scheme::tests::conformance::Sign<FaestEm192s>"]
+n_cases = 4
+hash = "f96d8a4e24886f83b755bbb9f9f034e08bdb92e1a446e8dd16276da55274d6d1"
+
+["commonware_cryptography_faest::scheme::tests::conformance::Sign<FaestEm256f>"]
+n_cases = 4
+hash = "06ebebecef684f0216b0e7383d762b7f3250c6b11b017e96aef5b3712f768440"
+
+["commonware_cryptography_faest::scheme::tests::conformance::Sign<FaestEm256s>"]
+n_cases = 4
+hash = "da9bfbfcd1dc758f4d560dc2083dc235f23368f7c37c9036534a98b05a4da829"
