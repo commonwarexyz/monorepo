@@ -21,7 +21,28 @@ env:
   FORGE_SNAPSHOT_EMIT: "false"
 
 jobs:
+  # Selects the jobs that a pull request needs. Every other event runs everything.
+  Plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      forge: ${{ steps.plan.outputs.forge }}
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        # The merge commit and its parents, so that the plan can compare it with the base branch.
+        fetch-depth: 2
+    - name: Plan
+      id: plan
+      uses: ./.github/actions/plan
+
   Forge:
+    needs: Plan
+    if: needs.Plan.outputs.forge == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:

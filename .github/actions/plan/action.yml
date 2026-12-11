@@ -1,0 +1,78 @@
+name: Plan
+description: >-
+  Selects the jobs that a pull request needs (leaving macOS matrix rows out on pull requests,
+  matching the merge-queue macOS policy). Every other event runs everything including macOS.
+  The repository must be checked out with a depth of 2.
+outputs:
+  mode:
+    value: ${{ steps.plan.outputs.mode }}
+  test-filter:
+    value: ${{ steps.plan.outputs.test-filter }}
+  rust:
+    value: ${{ steps.plan.outputs.rust }}
+  tests:
+    value: ${{ steps.plan.outputs.tests }}
+  conformance:
+    value: ${{ steps.plan.outputs.conformance }}
+  miri:
+    value: ${{ steps.plan.outputs.miri }}
+  loom:
+    value: ${{ steps.plan.outputs.loom }}
+  bcmalloc:
+    value: ${{ steps.plan.outputs.bcmalloc }}
+  forge:
+    value: ${{ steps.plan.outputs.forge }}
+  mcp:
+    value: ${{ steps.plan.outputs.mcp }}
+  quint:
+    value: ${{ steps.plan.outputs.quint }}
+  benchmark-tracking:
+    value: ${{ steps.plan.outputs.benchmark-tracking }}
+  fuzz:
+    value: ${{ steps.plan.outputs.fuzz }}
+  fuzz-matrix:
+    value: ${{ steps.plan.outputs.fuzz-matrix }}
+  benchmarks:
+    value: ${{ steps.plan.outputs.benchmarks }}
+  benchmarks-matrix:
+    value: ${{ steps.plan.outputs.benchmarks-matrix }}
+  tests-subset:
+    value: ${{ steps.plan.outputs.tests-subset }}
+  tests-subset-matrix:
+    value: ${{ steps.plan.outputs.tests-subset-matrix }}
+  build:
+    value: ${{ steps.plan.outputs.build }}
+  build-matrix:
+    value: ${{ steps.plan.outputs.build-matrix }}
+runs:
+  using: composite
+  steps:
+    - name: Plan
+      id: plan
+      shell: bash
+      working-directory: ${{ github.workspace }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        EVENT: ${{ github.event_name }}
+        REPOSITORY: ${{ github.repository }}
+        PULL_REQUEST: ${{ github.event.pull_request.number }}
+      run: |
+        # The labels are read now, so that a run started again sees a label added since.
+        extra=()
+        if [ "$EVENT" = "pull_request" ]; then
+          # Pull requests skip macOS matrix rows; merge_group, push, schedule and dispatch run them.
+          extra+=(--exclude-macos)
+        fi
+        if [ "$EVENT" != "pull_request" ]; then
+          plan=(--full "the event is $EVENT")
+        elif ! labels=$(gh api "repos/$REPOSITORY/pulls/$PULL_REQUEST" --jq '.labels[].name'); then
+          plan=(--full "the labels of the pull request could not be read")
+        elif grep -qx ci-full <<< "$labels"; then
+          plan=(--full "the pull request has the ci-full label")
+        elif ! git rev-parse --quiet --verify 'HEAD^1' > /dev/null || ! git rev-parse --quiet --verify 'HEAD^2' > /dev/null; then
+          plan=(--full "the checkout is not the merge of a pull request")
+        else
+          # The first parent of the merge is the base branch, so this is what the pull request changes.
+          plan=(--base 'HEAD^1' --head HEAD)
+        fi
+        python3 .github/scripts/plan_ci.py --github "${extra[@]}" "${plan[@]}"

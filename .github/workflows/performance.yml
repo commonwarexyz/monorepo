@@ -17,8 +17,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Selects the jobs that a pull request needs. Every other event runs everything.
+  Plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      benchmark-tracking: ${{ steps.plan.outputs.benchmark-tracking }}
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        # The merge commit and its parents, so that the plan can compare it with the base branch.
+        fetch-depth: 2
+    - name: Plan
+      id: plan
+      uses: ./.github/actions/plan
+
   check:
     name: Check
+    needs: Plan
+    if: needs.Plan.outputs.benchmark-tracking == 'true'
     runs-on: ubuntu-latest-8
     timeout-minutes: 180
     env:
