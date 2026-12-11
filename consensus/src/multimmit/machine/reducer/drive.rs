@@ -2,7 +2,6 @@
 
 use super::{
     machine::{DaOrder, Machine, ViewCertificates},
-    persistence::MAX_STAGED_BARRIERS,
     store::ArtifactState,
 };
 use crate::{
@@ -171,20 +170,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             // frontier, so gating on it would freeze the floor for the rest of the epoch.
             let late = floor_view < self.durable.state.view;
             if !late && !self.durable.state.vqc_forwarded(floor_view) {
-                // This turn durably forwards the exit proof and then advances the dependent
-                // floor. Reserve worst-case room for both one-event batches before applying
-                // either transition; a persistence acknowledgement wakes this component.
-                if self.pipeline.staged.len().saturating_add(2) > MAX_STAGED_BARRIERS {
-                    return Ok((WorkStatus::Complete, capabilities));
-                }
                 // The ordinary frontier stays authoritative for forwarding order, so the next
                 // pending artifact forwards regardless of whether it is the floor's own V-QC.
                 if let Some(forwarding) = self.next_artifact_forwarding(None)? {
                     capabilities.extend(self.reserve_change(forwarding)?);
-                    // Stage the floor only once the view's first-V-QC forwarding duty is durable,
-                    // recomputing the retirement ledgers the forwarding may have changed. A
+                    // Stage the floor only once the view's first-V-QC forwarding duty is durable
+                    // and another barrier slot remains (a forwarding event that opens the last
+                    // staged barrier can leave no room for a follow-up that cannot coalesce into
+                    // it), recomputing the retirement ledgers the forwarding may have changed. A
                     // different same-view anchor is carried by the proposal that selects it.
-                    if self.durable.state.vqc_forwarded(floor_view)
+                    if self.has_persistence_capacity()
+                        && self.durable.state.vqc_forwarded(floor_view)
                         && let Some(change) = self.next_finality_floor_change()
                         && let Change::FinalityFloorAdvanced {
                             proof,
@@ -543,7 +539,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     if artifact.view() == Some(self.durable.state.view))
                 && budget.try_spend(1);
             capabilities.extend(self.reserve_change(change)?);
-            if !unblocks {
+            // A forwarding event that opens the last staged barrier can leave no room for a
+            // follow-up that cannot coalesce into it (combined bytes over MAX_BATCH_BYTES); stop
+            // here when no barrier slot remains so the follow-up exit waits for a persistence
+            // acknowledgement instead of failing with PersistenceCapacity.
+            if !unblocks || !self.has_persistence_capacity() {
                 return Ok(WorkStatus::Requeue);
             }
         }
