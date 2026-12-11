@@ -197,7 +197,8 @@ impl<D: Digest> Producer for Handler<D> {
 /// held for the commitment.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Annotation {
-    /// A notarization requested by round.
+    /// A notarized proposal requested by round, or a round-bound block
+    /// fetched by commitment with a non-transferable scheme.
     Notarization { round: Round },
     /// A block requested by commitment without certification evidence.
     ///
@@ -274,6 +275,8 @@ impl<D: Digest> Key<D> {
 pub(crate) enum RequestKind<D: Digest> {
     /// Fetch a notarized proposal for a round.
     Notarized { round: Round },
+    /// Fetch a round-bound block by commitment without requesting a peer certificate.
+    NotarizedBlock { commitment: D, round: Round },
     /// Fetch a finalization for a height.
     Finalized { height: Height },
     /// Fetch a block by commitment without certification evidence.
@@ -301,6 +304,16 @@ impl<D: Digest> Request<D> {
     pub const fn notarized(round: Round) -> Self {
         Self {
             kind: RequestKind::Notarized { round },
+        }
+    }
+
+    /// Fetch a round-bound block by `commitment` without requesting a peer certificate.
+    ///
+    /// Used with a non-transferable scheme, because peers' notarizations do not verify.
+    /// The request is pruned by the processed round floor once `round` is covered.
+    pub(crate) const fn notarized_block(commitment: D, round: Round) -> Self {
+        Self {
+            kind: RequestKind::NotarizedBlock { commitment, round },
         }
     }
 
@@ -368,13 +381,16 @@ impl<D: Digest> Request<D> {
             | RequestKind::Certified { height, .. }
             | RequestKind::Finalized { height }
             | RequestKind::FinalizedByHeight { height, .. } => height > floor,
-            RequestKind::Notarized { .. } | RequestKind::FinalizedByRound { .. } => true,
+            RequestKind::Notarized { .. }
+            | RequestKind::NotarizedBlock { .. }
+            | RequestKind::FinalizedByRound { .. } => true,
         }
     }
 
     pub(crate) const fn above_round_floor(&self, cutoff: Cutoff) -> bool {
         match self.kind {
             RequestKind::Notarized { round }
+            | RequestKind::NotarizedBlock { round, .. }
             | RequestKind::FinalizedByRound { round, .. }
             | RequestKind::Untrusted {
                 round: Some(round), ..
@@ -390,6 +406,9 @@ impl<D: Digest> Request<D> {
         let (key, subscriber) = match self.kind {
             RequestKind::Notarized { round } => {
                 (Key::Notarized { round }, Annotation::Notarization { round })
+            }
+            RequestKind::NotarizedBlock { commitment, round } => {
+                (Key::Block(commitment), Annotation::Notarization { round })
             }
             RequestKind::Finalized { height } => (
                 Key::Finalized { height },
@@ -462,7 +481,8 @@ pub(crate) fn above_round_floor<D: Digest>(
         (Key::Notarized { round: requested }, _) => !cutoff.covers(*requested),
         (
             Key::Block(_),
-            Annotation::Finalized(Finalized::ByRound { round: requested })
+            Annotation::Notarization { round: requested }
+            | Annotation::Finalized(Finalized::ByRound { round: requested })
             | Annotation::Untrusted {
                 round: Some(requested),
                 ..

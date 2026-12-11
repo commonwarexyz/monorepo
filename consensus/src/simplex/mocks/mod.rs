@@ -13,6 +13,7 @@ pub mod reporter;
 pub mod scheme;
 
 commonware_macros::stability_scope!(ALPHA {
+    pub mod receipt;
     pub mod twins;
     pub mod wrapped;
 });

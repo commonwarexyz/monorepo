@@ -53,7 +53,7 @@ use crate::simplex::scheme::seed_namespace;
 use crate::{
     Epochable, Viewable,
     simplex::{
-        scheme::Namespace,
+        scheme::{Namespace, Scheme as SimplexScheme},
         types::{Finalization, Notarization, Subject},
     },
     types::{Epoch, Participant, Round, View},
@@ -1010,6 +1010,11 @@ impl<P: PublicKey, V: Variant> certificate::Scheme for Scheme<P, V> {
     fn is_attributable() -> bool {
         false
     }
+}
+
+impl<D: Digest, P: PublicKey, V: Variant> SimplexScheme<D> for Scheme<P, V> {
+    #[stability(ALPHA)]
+    const TRANSFERABLE: bool = true;
 }
 
 #[cfg(test)]

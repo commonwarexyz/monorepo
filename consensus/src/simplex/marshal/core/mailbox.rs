@@ -202,8 +202,8 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         round: Round,
         /// The block.
         block: V::Block,
-        /// A channel sent once the block and notarization syncs have started; the
-        /// handle covers both.
+        /// A channel sent once the syncs have started. The handle covers the block
+        /// sync and, with a transferable scheme, the notarization sync.
         ack: oneshot::Sender<Handle<()>>,
     },
     /// Attempts to set the sync starting point from a finalized commitment.
@@ -248,7 +248,8 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The finalization.
         finalization: Finalization<S, V::Commitment>,
     },
-    /// A certification from the consensus engine.
+    /// Triggers durable notarized-block persistence and sibling-gate cleanup for a certified
+    /// candidate.
     Certification {
         /// The span carried with this request.
         span: Span,
@@ -266,6 +267,9 @@ pub enum DigestFallback {
     ///
     /// Use this only when the caller has a trusted round for the digest. Digest-keyed
     /// subscriptions intentionally cannot request exact commitment fetches.
+    ///
+    /// With a non-transferable scheme, this variant issues no network fetch and waits for local
+    /// availability only.
     FetchByRound { round: Round },
 }
 
@@ -290,11 +294,13 @@ pub enum CommitmentFallback {
     /// Use this when the caller knows a round and commitment from consensus but not the
     /// proposal height, such as proposal construction, verification of a known child, or
     /// certification of a notarized candidate. The round might not be notarized yet, as with
-    /// an uncertified parent. Peers serve the request only once they hold its notarization, so
-    /// until then only local availability completes it. An unresolved request remains eligible
-    /// until the processed round floor covers its round. Do not infer height from the
-    /// finalized tip or another block: proposals may build on a parent that is not finalized
-    /// locally yet, and an unverified child may lie about its height.
+    /// an uncertified parent. With a transferable scheme, peers serve the request only once they
+    /// hold its notarization, so until then only local availability completes it. With a
+    /// non-transferable scheme, marshal requests `Key::Block(commitment)` bounded by `round`,
+    /// which any peer holding the block serves whether or not it holds a notarization. An
+    /// unresolved request remains eligible until the processed round floor covers its round. Do
+    /// not infer height from the finalized tip or another block: proposals may build on a parent
+    /// that is not finalized locally yet, and an unverified child may lie about its height.
     ///
     /// The returned block is heightable once decoded, but that is too late for
     /// the in-flight resolver key or retention bound.
@@ -784,6 +790,13 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     /// The height must be covered by both the epocher and the provider. If the
     /// epocher cannot map the height to an epoch, or the provider cannot verify
     /// certificates for that epoch, any response to the hinted fetch is ignored.
+    ///
+    /// With a non-transferable scheme, this method does nothing, because no peer can prove the
+    /// finality of a height. The consensus engine of an epoch is then the only source of its
+    /// finality: keep a finished epoch's engine and Marshal wrapper running (without pruning the
+    /// boundary block) while peers may still need to cross the boundary. For nodes further behind
+    /// than the oldest running epoch, install a trusted floor with
+    /// [`crate::simplex::marshal::Start::Floor`] or [`Self::set_floor`].
     pub fn hint_finalized(&self, height: Height, targets: NonEmptyVec<S::PublicKey>) {
         let _ = self.sender.enqueue(Message::HintFinalized {
             span: info_span!("marshal.mailbox.hint_finalized", height = height.traced()),
@@ -805,7 +818,9 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     /// local ingress. It closes without delivery only when marshal can no longer obtain the block.
     ///
     /// The `fallback` parameter controls whether marshal also asks peers for the missing block.
-    /// Digest-keyed subscriptions only support waiting locally or fetching by round.
+    /// Digest-keyed subscriptions only support waiting locally or fetching by round. With a
+    /// non-transferable scheme, [`DigestFallback::FetchByRound`] issues no network fetch and
+    /// waits locally only.
     ///
     /// Delivery makes no durability promise. A delivered block may not have been persisted by
     /// marshal, so it may not be retrievable after an unclean shutdown. Consumers that need
@@ -864,11 +879,14 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     /// Hint that peers may have the block notarized at `round`.
     ///
     /// This issues a round-bound resolver request without registering a new
-    /// block subscriber. The `commitment` is only used to skip the request when
-    /// the block is already available locally.
+    /// block subscriber. With a transferable scheme, it requests the notarized
+    /// proposal for `round` and uses `commitment` only to skip the fetch when
+    /// the block is already local. With a non-transferable scheme, it requests
+    /// `Key::Block(commitment)` bounded by `round` so no peer certificate is
+    /// required.
     ///
     /// This is useful when a local-only waiter already exists and later
-    /// certification makes a network fetch by notarized round valid.
+    /// certification makes a network fetch valid.
     pub fn hint_notarized(&self, round: Round, commitment: V::Commitment) {
         let _ = self.sender.enqueue(Message::HintNotarized {
             span: info_span!(
@@ -888,9 +906,10 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     /// verify, certify, or repair from. It is not a candidate fetch path.
     ///
     /// With [`DigestFallback::FetchByRound`], that round is the stream's bound (see
-    /// [`BlockProvider::subscribe_parent`]). With [`DigestFallback::Wait`] the stream passes no
-    /// bound, so start only from a block whose ancestry has been checked, such as a certified
-    /// or finalized block.
+    /// [`BlockProvider::subscribe_parent`]), though with a non-transferable scheme the starting
+    /// digest lookup issues no network fetch and waits locally only. With
+    /// [`DigestFallback::Wait`] the stream passes no bound, so start only from a block whose
+    /// ancestry has been checked, such as a certified or finalized block.
     ///
     /// If the starting block is not found, `None` is returned.
     pub async fn ancestry<C>(
@@ -1038,8 +1057,15 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     ///
     /// If the floor is above the processed height, marshal records the preceding height as
     /// processed, prunes blocks and certificates below it, and delivers blocks starting at the
-    /// floor. Stale or superseded floors may be ignored. Any other floor must verify, and an
-    /// invalid certificate or an epoch the provider cannot scope panics the actor.
+    /// floor. Stale or superseded floors may be ignored. With a transferable scheme, any other
+    /// floor must verify, and an invalid certificate or an epoch the provider cannot scope panics
+    /// the actor. With a non-transferable scheme, the floor is trusted and installed without
+    /// verification or a provider lookup, and marshal logs a warning. Callers must pass only a
+    /// floor from a trusted source such as operator configuration, because an untrusted floor can
+    /// redirect sync onto an arbitrary chain. If marshal lacks the floor's block, it waits until
+    /// the block becomes available or the pending floor is superseded. The floor's round must be
+    /// the block's true round, because a round that is too high permanently denies fetches below
+    /// it.
     ///
     /// Callers must have recoverable application state through the height preceding the floor.
     /// Installing a floor may retire outstanding acknowledgements and redeliver already reported
