@@ -18,11 +18,13 @@ use tracing::warn;
 
 /// Reusable timeout bound to one connection half.
 ///
-/// A fresh Tokio timeout registers and clears a timer wheel entry on every call
-/// that goes pending, such as a reader waiting for the next frame. Calls ready
-/// on the first poll already skip the wheel because `Sleep` registers lazily.
-/// Keeping one timer per half reduces pending calls from two wheel operations
-/// per call to about one wheel operation per timeout period.
+/// A fresh Tokio timeout reads the clock on every call and registers and clears
+/// a timer wheel entry on every call that goes pending, such as a reader
+/// waiting for the next frame. Here, a call that completes on its first poll
+/// skips both `Instant::now()` and the timer wheel. A call that goes pending
+/// anchors its deadline once on its first `Poll::Pending` and reuses the half's
+/// armed timer, reducing pending calls from two wheel operations per call to
+/// about one wheel operation per timeout period.
 ///
 /// Invariant: when `sleep` is present, it is armed at some deadline `d` that is
 /// never later than the active call's `deadline`. An early wake at `d` advances
@@ -55,60 +57,55 @@ impl ReusableTimer {
     }
 
     async fn run<T, F: Future<Output = Result<T, Error>>>(&mut self, fut: F) -> Result<T, Error> {
-        let result = match Instant::now().checked_add(self.timeout) {
-            Some(deadline) => {
-                let mut fut = std::pin::pin!(fut);
+        let mut fut = std::pin::pin!(fut);
+        let mut deadline = None;
 
-                poll_fn(|cx| {
-                    let had_budget_before = tokio::task::coop::has_budget_remaining();
+        let result = poll_fn(|cx| {
+            let had_budget_before = tokio::task::coop::has_budget_remaining();
 
-                    // Fast path: complete ready I/O without touching the timer wheel.
-                    if let Poll::Ready(res) = fut.as_mut().poll(cx) {
-                        return Poll::Ready(res);
-                    }
-
-                    let sleep = match self.sleep.as_mut() {
-                        Some(sleep) => {
-                            if sleep.deadline() > deadline {
-                                sleep.as_mut().reset(deadline);
-                            }
-                            sleep
-                        }
-                        None => self.sleep.insert(Box::pin(sleep_until(deadline))),
-                    };
-
-                    loop {
-                        // Mirror Tokio timeout: bypass the cooperative budget only on a
-                        // true to false transition so an already depleted budget yields.
-                        let poll =
-                            if had_budget_before && !tokio::task::coop::has_budget_remaining() {
-                                let mut unconstrained =
-                                    tokio::task::coop::unconstrained(sleep.as_mut());
-                                Pin::new(&mut unconstrained).poll(cx)
-                            } else {
-                                sleep.as_mut().poll(cx)
-                            };
-                        match poll {
-                            Poll::Pending => return Poll::Pending,
-                            Poll::Ready(()) => {
-                                if sleep.deadline() >= deadline {
-                                    return Poll::Ready(Err(Error::Timeout));
-                                }
-                                sleep.as_mut().reset(deadline);
-                            }
-                        }
-                    }
-                })
-                .await
+            // Fast path: complete ready I/O without reading the clock or touching the timer wheel.
+            if let Poll::Ready(res) = fut.as_mut().poll(cx) {
+                return Poll::Ready(res);
             }
-            None => {
-                // Match Tokio timeout on unrepresentable deadlines.
-                timeout(self.timeout, fut)
-                    .await
-                    .map_err(|_| Error::Timeout)
-                    .and_then(|res| res)
+
+            let Some(deadline) =
+                *deadline.get_or_insert_with(|| Instant::now().checked_add(self.timeout))
+            else {
+                // Unrepresentable timeout (e.g. Duration::MAX): wait without arming a timer.
+                return Poll::Pending;
+            };
+
+            let sleep = match self.sleep.as_mut() {
+                Some(sleep) => {
+                    if sleep.deadline() > deadline {
+                        sleep.as_mut().reset(deadline);
+                    }
+                    sleep
+                }
+                None => self.sleep.insert(Box::pin(sleep_until(deadline))),
+            };
+
+            loop {
+                // Mirror Tokio timeout: bypass the cooperative budget only on a
+                // true to false transition so an already depleted budget yields.
+                let poll = if had_budget_before && !tokio::task::coop::has_budget_remaining() {
+                    let mut unconstrained = tokio::task::coop::unconstrained(sleep.as_mut());
+                    Pin::new(&mut unconstrained).poll(cx)
+                } else {
+                    sleep.as_mut().poll(cx)
+                };
+                match poll {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => {
+                        if sleep.deadline() >= deadline {
+                            return Poll::Ready(Err(Error::Timeout));
+                        }
+                        sleep.as_mut().reset(deadline);
+                    }
+                }
             }
-        };
+        })
+        .await;
 
         // Release the cached timer on any error so a closed or poisoned half
         // does not keep the last polling task's waker alive.
@@ -975,7 +972,7 @@ mod tests {
         let (_sink, _stream) = zero_net.dial(addr).await.unwrap();
         reader.await.unwrap();
 
-        // Duration::MAX overflows Instant::checked_add and falls back cleanly.
+        // Duration::MAX overflows Instant::checked_add and waits without arming a timer.
         let max_net = TokioNetwork::Network::new(
             TokioNetwork::Config::default()
                 .with_read_timeout(Duration::MAX)
@@ -983,30 +980,52 @@ mod tests {
         );
         let mut listener = max_net.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let (pending_tx, pending_rx) = tokio::sync::oneshot::channel::<()>();
         let reader = tokio::spawn(async move {
             let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
-            let got = stream.recv(4).await.unwrap();
-            assert_eq!(got.coalesce().as_ref(), b"ping");
+            {
+                let mut recv_fut = std::pin::pin!(stream.recv(4));
+                assert!(poll_once(recv_fut.as_mut()).await.is_pending());
+                pending_tx.send(()).unwrap();
+                let got = recv_fut.await.unwrap();
+                assert_eq!(got.coalesce().as_ref(), b"ping");
+            }
+            assert!(stream.read_timer.sleep.is_none());
         });
         let (mut sink, _stream) = max_net.dial(addr).await.unwrap();
+        pending_rx.await.unwrap();
         sink.send(b"ping".as_slice()).await.unwrap();
         reader.await.unwrap();
     }
 
     #[tokio::test]
-    async fn test_reusable_timer_deadline_from_call_start_and_coop_budget() {
+    async fn test_reusable_timer_deadline_anchor_and_coop_budget() {
         use super::ReusableTimer;
 
-        // Deadline is anchored at call start, not after the first poll returns Pending.
+        // Ready-on-first-poll completes without arming a timer even with a zero timeout.
+        let mut ready_timer = ReusableTimer::new(Duration::ZERO);
+        ready_timer
+            .run(std::future::ready(Ok::<(), crate::Error>(())))
+            .await
+            .unwrap();
+        assert!(ready_timer.sleep.is_none());
+
+        // Deadline is anchored once on the first Pending and never shifted by later polls.
         let timeout_dur = Duration::from_millis(300);
         let mut timer = ReusableTimer::new(timeout_dur);
         let start = Instant::now();
-        let mut first = true;
+        let mut polls = 0u8;
         let err = timer
-            .run(std::future::poll_fn(|_| {
-                if first {
-                    first = false;
-                    std::thread::sleep(Duration::from_millis(200));
+            .run(std::future::poll_fn(|cx| {
+                polls += 1;
+                if polls == 1 {
+                    let waker = cx.waker().clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        waker.wake();
+                    });
+                } else if polls == 2 {
+                    std::thread::sleep(Duration::from_millis(150));
                 }
                 std::task::Poll::<Result<(), crate::Error>>::Pending
             }))
@@ -1015,10 +1034,11 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(matches!(err, crate::Error::Timeout));
         assert!(timer.sleep.is_none());
+        assert!(polls >= 2);
         assert!(elapsed >= timeout_dur, "timed out early: {elapsed:?}");
         assert!(
             elapsed < Duration::from_millis(450),
-            "deadline shifted past call start: {elapsed:?}"
+            "deadline shifted on later poll: {elapsed:?}"
         );
 
         // Continuous cooperative budget exhaustion cannot defer timeout expiry.
