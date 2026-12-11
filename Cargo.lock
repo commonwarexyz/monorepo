@@ -2014,6 +2014,7 @@ dependencies = [
  "commonware-cryptography-fn-dsa",
  "commonware-cryptography-ml-dsa",
  "commonware-cryptography-slh-dsa",
+ "commonware-cryptography-wots-c",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2238,6 +2239,31 @@ dependencies = [
  "rstest",
  "sha2 0.11.0",
  "sha3",
+ "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-wots-c"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "blake3",
+ "bytes",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-cryptography-slh-dsa",
+ "commonware-formatting",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-parallel",
+ "commonware-simd",
+ "commonware-utils",
+ "rand_core 0.10.1",
+ "rstest",
+ "sha2 0.11.0",
+ "sha3",
+ "thiserror 2.0.18",
  "zeroize",
 ]
 
