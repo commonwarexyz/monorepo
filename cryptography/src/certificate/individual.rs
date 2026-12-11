@@ -665,7 +665,7 @@ macro_rules! certificate_tests {
             Signer as _,
             certificate::{
                 AssemblyError, Attestation, Membership, Roster as _, Scheme as _, Signers, Subject,
-                Verifier as _, individual::Generic,
+                UnboundedCodec, Verifier as _, individual::Generic,
             },
             sha256::Digest as Sha256Digest,
         };
@@ -1240,9 +1240,19 @@ macro_rules! certificate_tests {
             );
 
             // Decode and verify roundtrip equality.
-            let decoded =
-                Certificate::decode_cfg(encoded, &schemes.len()).expect("decode certificate");
+            let decoded = Certificate::decode_cfg(encoded.clone(), &schemes.len())
+                .expect("decode certificate");
             assert_eq!(decoded, certificate);
+
+            // The storage configuration, named on the type or through the trait, reads it too.
+            for cfg in [
+                TestScheme::certificate_codec_config_unbounded(),
+                <TestScheme as UnboundedCodec>::certificate_codec_config_unbounded(),
+            ] {
+                let decoded = Certificate::decode_cfg(encoded.clone(), &cfg)
+                    .expect("decode certificate");
+                assert_eq!(decoded, certificate);
+            }
         }
 
         #[test]

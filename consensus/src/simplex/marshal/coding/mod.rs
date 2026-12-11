@@ -112,7 +112,7 @@ mod tests {
                 resolver::handler,
             },
             scheme::bls12381_threshold::vrf as bls12381_threshold_vrf,
-            types::{Activity, Finalization, Proposal},
+            types::{Activity, CertificateActivity, Finalization, Proposal},
         },
         types::{Epoch, Epocher, FixedEpocher, Height, Round, View, ViewDelta, coding::Commitment},
     };
@@ -1190,7 +1190,10 @@ mod tests {
     /// Registers a certification gate at view 5 of epoch 0 and at `notarized`, has the wrapper
     /// report a notarization at `notarized`, and returns whether the gate at view 5 of epoch 0
     /// remains.
-    fn epoch_zero_gate_remains(notarized: Round) -> bool {
+    ///
+    /// The wrapper takes the notarization as the activity of an engine, or with `certificate`
+    /// as a certificate alone.
+    fn epoch_zero_gate_remains(notarized: Round, certificate: bool) -> bool {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture {
@@ -1229,7 +1232,11 @@ mod tests {
             }
             let proposal = Proposal::new(notarized, View::zero(), commitment);
             let notarization = CodingHarness::make_notarization(proposal, &schemes, QUORUM);
-            marshaled.report(Activity::Notarization(notarization));
+            if certificate {
+                marshaled.report_certificate(CertificateActivity::Notarization(notarization));
+            } else {
+                marshaled.report(Activity::Notarization(notarization));
+            }
 
             // Certification of the notarized round follows its notarization, so the report
             // must keep its gate.
@@ -1246,7 +1253,7 @@ mod tests {
     #[test_traced("WARN")]
     fn test_coding_later_epoch_activity_releases_earlier_epoch() {
         let notarized = Round::new(Epoch::new(1), View::new(1));
-        assert!(!epoch_zero_gate_remains(notarized));
+        assert!(!epoch_zero_gate_remains(notarized, false));
     }
 
     /// Within an epoch only a finalization prunes, so a notarization at a later view keeps the
@@ -1254,7 +1261,17 @@ mod tests {
     #[test_traced("WARN")]
     fn test_coding_same_epoch_activity_keeps_gates() {
         let notarized = Round::new(Epoch::zero(), View::new(7));
-        assert!(epoch_zero_gate_remains(notarized));
+        assert!(epoch_zero_gate_remains(notarized, false));
+    }
+
+    /// A certificate reported alone releases what the same certificate releases as the activity
+    /// of an engine: every earlier epoch, and nothing within its own epoch.
+    #[test_traced("WARN")]
+    fn test_coding_certificate_report_releases_earlier_epoch_only() {
+        let later_epoch = Round::new(Epoch::new(1), View::new(1));
+        assert!(!epoch_zero_gate_remains(later_epoch, true));
+        let same_epoch = Round::new(Epoch::zero(), View::new(7));
+        assert!(epoch_zero_gate_remains(same_epoch, true));
     }
 
     /// Pending verification must own a transiently buffered block before certification waits

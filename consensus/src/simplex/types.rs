@@ -2472,6 +2472,67 @@ mod tests {
         fixture(&mut rng, namespace, n)
     }
 
+    /// Checks that each certificate of an activity converts to the variant of its name in its
+    /// round, and that a vote converts to nothing.
+    #[test]
+    fn test_activity_certificate() {
+        let fixture = setup_seeded(5, 0, ed25519::fixture);
+        let schemes = &fixture.schemes;
+        let round = Round::new(Epoch::new(3), View::new(10));
+        let proposal = Proposal::new(round, View::new(5), sample_digest(1));
+
+        // Certify the proposal and the round with the votes of every participant.
+        let notarizes: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .collect();
+        let nullifies: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Nullify::sign::<Sha256>(scheme, round).unwrap())
+            .collect();
+        let finalizes: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .collect();
+        let notarization =
+            Notarization::from_notarizes(&schemes[0], non_empty![@notarizes.iter()], &Sequential)
+                .unwrap();
+        let nullification =
+            Nullification::from_nullifies(&schemes[0], non_empty![@nullifies.iter()], &Sequential)
+                .unwrap();
+        let finalization =
+            Finalization::from_finalizes(&schemes[0], non_empty![@finalizes.iter()], &Sequential)
+                .unwrap();
+
+        // Each certificate keeps its variant, its contents and its round.
+        let converted = [
+            Activity::Notarization(notarization.clone()).certificate(),
+            Activity::Certification(notarization.clone()).certificate(),
+            Activity::Nullification(nullification.clone()).certificate(),
+            Activity::Finalization(finalization.clone()).certificate(),
+        ]
+        .map(|certificate| certificate.expect("a certificate must convert"));
+        for certificate in &converted {
+            assert_eq!(certificate.epoch(), round.epoch());
+            assert_eq!(certificate.view(), round.view());
+        }
+        let [first, second, third, fourth] = converted;
+        assert!(matches!(first, CertificateActivity::Notarization(n) if n == notarization));
+        assert!(matches!(second, CertificateActivity::Certification(n) if n == notarization));
+        assert!(matches!(third, CertificateActivity::Nullification(n) if n == nullification));
+        assert!(matches!(fourth, CertificateActivity::Finalization(f) if f == finalization));
+
+        // A vote carries no certificate.
+        let votes = [
+            Activity::Notarize(notarizes[0].clone()),
+            Activity::Nullify(nullifies[0].clone()),
+            Activity::Finalize(finalizes[0].clone()),
+        ];
+        for vote in votes {
+            assert!(vote.certificate().is_none());
+        }
+    }
+
     #[test]
     fn test_proposal_encode_decode() {
         let proposal = Proposal::new(

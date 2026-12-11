@@ -742,7 +742,9 @@ mod tests {
             ops::compute_public,
             variant::{MinPk, MinSig, Variant},
         },
-        certificate::{Attestation, Membership, Roster as _, Scheme as _, Verifier as _},
+        certificate::{
+            Attestation, Membership, Roster as _, Scheme as _, UnboundedCodec, Verifier as _,
+        },
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
     };
@@ -1190,9 +1192,19 @@ mod tests {
                 u32::try_from(schemes.len()).unwrap()
             )
         );
-        let decoded =
-            Certificate::<V>::decode_cfg(encoded, &schemes.len()).expect("decode certificate");
+        let decoded = Certificate::<V>::decode_cfg(encoded.clone(), &schemes.len())
+            .expect("decode certificate");
         assert_eq!(decoded, certificate);
+
+        // The storage configuration, named on the type or through the trait, reads it too.
+        for cfg in [
+            Scheme::<ed25519::PublicKey, V>::certificate_codec_config_unbounded(),
+            <Scheme<ed25519::PublicKey, V> as UnboundedCodec>::certificate_codec_config_unbounded(),
+        ] {
+            let decoded =
+                Certificate::<V>::decode_cfg(encoded.clone(), &cfg).expect("decode certificate");
+            assert_eq!(decoded, certificate);
+        }
     }
 
     #[test]

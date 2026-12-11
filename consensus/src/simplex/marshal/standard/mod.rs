@@ -111,8 +111,8 @@ mod tests {
             },
             scheme::bls12381_threshold::vrf as bls12381_threshold_vrf,
             types::{
-                Activity, Certificate, Finalization, Notarization, Notarize, Nullification,
-                Nullify, Proposal, Vote,
+                Activity, Certificate, CertificateActivity, Finalization, Notarization, Notarize,
+                Nullification, Nullify, Proposal, Vote,
             },
         },
         types::{
@@ -3389,6 +3389,13 @@ mod tests {
             }
         }
 
+        fn report_certificate(&mut self, activity: CertificateActivity<S, D>) -> Feedback {
+            match self {
+                Self::Inline(inline) => inline.report_certificate(activity),
+                Self::Deferred(deferred) => deferred.report_certificate(activity),
+            }
+        }
+
         async fn propose(&mut self, context: Ctx) -> oneshot::Receiver<D> {
             match self {
                 Self::Inline(inline) => inline.propose(context).await,
@@ -4258,7 +4265,10 @@ mod tests {
     /// Stages a proposal, which also registers its certification gate, at view 5 of epoch 0
     /// and at `notarized`, has a `kind` wrapper report a notarization at `notarized`, and
     /// returns whether the proposal and gate at view 5 of epoch 0 remain.
-    fn epoch_zero_entries_remain(kind: WrapperKind, notarized: Round) -> bool {
+    ///
+    /// The wrapper takes the notarization as the activity of an engine, or with `certificate`
+    /// as a certificate alone.
+    fn epoch_zero_entries_remain(kind: WrapperKind, notarized: Round, certificate: bool) -> bool {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture {
@@ -4300,7 +4310,11 @@ mod tests {
                 &schemes,
                 QUORUM,
             );
-            wrapper.report(Activity::Notarization(notarization));
+            if certificate {
+                wrapper.report_certificate(CertificateActivity::Notarization(notarization));
+            } else {
+                wrapper.report(Activity::Notarization(notarization));
+            }
 
             // Certification of the notarized round follows its notarization, so the report
             // must keep both of its entries.
@@ -4329,7 +4343,11 @@ mod tests {
     #[test_traced("WARN")]
     fn test_inline_later_epoch_activity_releases_earlier_epoch() {
         let notarized = Round::new(Epoch::new(1), View::new(1));
-        assert!(!epoch_zero_entries_remain(WrapperKind::Inline, notarized));
+        assert!(!epoch_zero_entries_remain(
+            WrapperKind::Inline,
+            notarized,
+            false
+        ));
     }
 
     /// An activity of a later epoch shows that the engine of every earlier epoch was retired,
@@ -4338,7 +4356,11 @@ mod tests {
     #[test_traced("WARN")]
     fn test_deferred_later_epoch_activity_releases_earlier_epoch() {
         let notarized = Round::new(Epoch::new(1), View::new(1));
-        assert!(!epoch_zero_entries_remain(WrapperKind::Deferred, notarized));
+        assert!(!epoch_zero_entries_remain(
+            WrapperKind::Deferred,
+            notarized,
+            false
+        ));
     }
 
     /// Within an epoch only a finalization prunes, so a notarization at a later view keeps
@@ -4346,7 +4368,11 @@ mod tests {
     #[test_traced("WARN")]
     fn test_inline_same_epoch_activity_keeps_gates() {
         let notarized = Round::new(Epoch::zero(), View::new(7));
-        assert!(epoch_zero_entries_remain(WrapperKind::Inline, notarized));
+        assert!(epoch_zero_entries_remain(
+            WrapperKind::Inline,
+            notarized,
+            false
+        ));
     }
 
     /// Within an epoch only a finalization prunes, so a notarization at a later view keeps
@@ -4354,7 +4380,23 @@ mod tests {
     #[test_traced("WARN")]
     fn test_deferred_same_epoch_activity_keeps_gates() {
         let notarized = Round::new(Epoch::zero(), View::new(7));
-        assert!(epoch_zero_entries_remain(WrapperKind::Deferred, notarized));
+        assert!(epoch_zero_entries_remain(
+            WrapperKind::Deferred,
+            notarized,
+            false
+        ));
+    }
+
+    /// A certificate reported alone releases what the same certificate releases as the activity
+    /// of an engine: every earlier epoch, and nothing within its own epoch.
+    #[test_traced("WARN")]
+    fn test_standard_certificate_report_releases_earlier_epoch_only() {
+        for kind in wrapper_kinds() {
+            let later_epoch = Round::new(Epoch::new(1), View::new(1));
+            assert!(!epoch_zero_entries_remain(kind, later_epoch, true));
+            let same_epoch = Round::new(Epoch::zero(), View::new(7));
+            assert!(epoch_zero_entries_remain(kind, same_epoch, true));
+        }
     }
 
     #[test_traced("WARN")]

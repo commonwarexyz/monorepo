@@ -3005,6 +3005,50 @@ mod tests {
 
     /// A local proposal from a round the full window declines still delivers each participant
     /// its shard and resolves the proposer's subscriptions without retaining the block.
+    /// A round of an epoch the provider names no verifier for is ignored: the proposer caches
+    /// and sends nothing, and a gather call creates no record. The same block in a round of a
+    /// known epoch then reaches every peer.
+    #[test_traced]
+    fn test_round_of_unknown_epoch_is_ignored() {
+        let fixture = Fixture::<C>::default();
+        fixture.start(
+            |config, context, oracle, mut peers, _, coding_config| async move {
+                let inner = B::new(Sha256Digest::EMPTY, Height::new(1), 100);
+                let coded_block = encode_block::<B, C, H>(inner, coding_config);
+                let commitment = coded_block.commitment();
+
+                // The provider of the fixture names epoch 0 only.
+                let unknown = Round::new(Epoch::new(1), View::new(1));
+                peers[0].mailbox.disperse(unknown, coded_block.clone());
+                for peer in peers[1..].iter_mut() {
+                    peer.mailbox.gather(commitment, unknown);
+                }
+                context.sleep(config.link.latency * 2).await;
+                for peer in peers.iter_mut() {
+                    assert!(peer.mailbox.get(commitment).await.is_none());
+                }
+
+                // A round of epoch 0 disperses and reconstructs the block.
+                let known = Round::new(Epoch::zero(), View::new(1));
+                peers[0].mailbox.disperse(known, coded_block);
+                for peer in peers[1..].iter_mut() {
+                    peer.mailbox.gather(commitment, known);
+                }
+                for peer in peers.iter_mut() {
+                    peer.mailbox
+                        .subscribe_assigned_shard_verified(commitment)
+                        .await
+                        .expect("shard subscription should complete");
+                }
+                context.sleep(config.link.latency).await;
+                for peer in peers.iter_mut() {
+                    assert!(peer.mailbox.get(commitment).await.is_some());
+                }
+                assert!(oracle.blocked().await.unwrap().is_empty());
+            },
+        );
+    }
+
     #[test_traced]
     fn test_declined_proposal_still_dispersed() {
         let fixture = Fixture::<C> {

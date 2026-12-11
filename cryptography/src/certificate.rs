@@ -1631,6 +1631,7 @@ mod tests {
         let certificate = result.ok().expect("valid quorum must certify");
         assert_eq!(certificate, expected);
         assert!(calls.attestations.lock().is_empty());
+        assert_eq!(verifier.participants(), schemes[0].participants());
         assert!(schemes[0].verify_certificate::<_, Sha256Digest>(
             &mut rng,
             SUBJECT,

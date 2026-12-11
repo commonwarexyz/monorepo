@@ -851,12 +851,12 @@ mod tests {
                 variant::{MinPk, MinSig, Variant},
             },
         },
-        certificate::{Membership, Roster as _, Scheme as _, Verifier as _},
+        certificate::{Membership, Roster as _, Scheme as _, UnboundedCodec, Verifier as _},
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
     };
     use bytes::Bytes;
-    use commonware_codec::{DecodeExt, Encode, types::lazy::Lazy};
+    use commonware_codec::{Decode, DecodeExt, Encode, types::lazy::Lazy};
     use commonware_math::algebra::{Additive, Random};
     use commonware_parallel::Sequential;
     use commonware_utils::{
@@ -1248,8 +1248,18 @@ mod tests {
                 u32::try_from(schemes.len()).unwrap()
             )
         );
-        let decoded = Certificate::<V>::decode(encoded).expect("decode certificate");
+        let decoded = Certificate::<V>::decode(encoded.clone()).expect("decode certificate");
         assert_eq!(decoded, certificate);
+
+        // The storage configuration, named on the type or through the trait, reads it too.
+        for cfg in [
+            Scheme::<ed25519::PublicKey, V>::certificate_codec_config_unbounded(),
+            <Scheme<ed25519::PublicKey, V> as UnboundedCodec>::certificate_codec_config_unbounded(),
+        ] {
+            let decoded =
+                Certificate::<V>::decode_cfg(encoded.clone(), &cfg).expect("decode certificate");
+            assert_eq!(decoded, certificate);
+        }
     }
 
     #[test]

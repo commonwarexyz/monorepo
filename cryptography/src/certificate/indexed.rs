@@ -686,6 +686,11 @@ mod tests {
 
         assert!(cfg.for_scope(2u64).is_err());
         assert!(two_kind::Certificate::decode_cfg(Bytes::new(), &cfg).is_err());
+
+        // A configuration prints the era it reads, or that it selects one by scope.
+        assert_eq!(format!("{cfg:?}"), "Select");
+        assert_eq!(format!("{:?}", cfg.for_scope(0u64).unwrap()), "Ed25519");
+        assert_eq!(format!("{:?}", cfg.for_scope(1u64).unwrap()), "Secp256r1");
         assert_eq!(
             <two_kind::Verifier as Verifier>::Faults::quorum(4),
             N3f1::quorum(4)
@@ -767,6 +772,17 @@ mod tests {
         // An undecided scope yields nothing.
         assert!(provider.scoped(2).is_none());
         assert!(provider.verifier(2).is_none());
+
+        // The storage configuration asks the provider of every era, verify-only or not.
+        let cfg = provider.certificate_codec_config_unbounded();
+        assert!(matches!(
+            cfg.for_scope(0).unwrap(),
+            two_kind::Config::Ed25519(_)
+        ));
+        assert!(matches!(
+            cfg.for_scope(1).unwrap(),
+            two_kind::Config::Secp256r1(_)
+        ));
     }
 
     #[test]
@@ -1079,5 +1095,60 @@ mod tests {
         }
         assert_eq!(committee.ed_calls.get(), (0, 0));
         assert_eq!(committee.secp_calls.get(), (0, 0));
+    }
+
+    #[test]
+    fn verify_certificates_hands_one_batch_to_the_scheme_of_the_scope() {
+        let committee = Committee::new();
+        let digests = digests(3);
+        let certificates: Vec<_> = digests
+            .iter()
+            .map(|digest| committee.ed_certificate(digest))
+            .collect();
+        let mut rng = test_rng();
+
+        // Certificates of the era of the scope reach its native scheme as one batch.
+        let verifier = committee.ed_verifier();
+        let batch = pairs(&digests, &certificates);
+        assert!(verifier.verify_certificates(&mut rng, non_empty![@batch], &Sequential));
+        assert_eq!(committee.ed_calls.get(), (0, 1));
+
+        // A certificate of another era fails the batch before the native scheme sees it.
+        let mut mixed = certificates;
+        mixed[1] = committee.secp_certificate(&digests[1]);
+        let batch = pairs(&digests, &mixed);
+        assert!(!verifier.verify_certificates(&mut rng, non_empty![@batch], &Sequential));
+        assert_eq!(committee.ed_calls.get(), (0, 1));
+        assert_eq!(committee.secp_calls.get(), (0, 0));
+    }
+
+    #[test]
+    fn indexed_verifier_answers_for_the_scheme_of_its_scope() {
+        let committee = Committee::new();
+        let ed = committee.ed_verifier();
+        let secp = committee.secp_verifier();
+
+        // The roster is that of the native scheme of the scope.
+        assert_eq!(ed.me(), committee.ed[0].me());
+        assert_eq!(ed.participants(), committee.ed[0].participants());
+        assert_eq!(secp.me(), committee.secp[0].me());
+        assert_eq!(secp.participants(), committee.secp[0].participants());
+
+        // The codec configuration is that of the era of the scope.
+        assert!(matches!(
+            ed.certificate_codec_config(),
+            counted::Config::Ed25519(_)
+        ));
+        assert!(matches!(
+            secp.certificate_codec_config(),
+            counted::Config::Secp256r1(_)
+        ));
+
+        // The size bound has no scope to look at, so it covers every era.
+        assert_eq!(
+            counted::Verifier::max_certificate_size(4),
+            ed::Scheme::max_certificate_size(4)
+                .max(secp::Scheme::<PublicKey>::max_certificate_size(4))
+        );
     }
 }

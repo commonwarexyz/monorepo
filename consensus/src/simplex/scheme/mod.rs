@@ -468,10 +468,17 @@ mod indexed_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        simplex::types::{Finalization, Proposal, verify_certificates},
+        types::{Round, View},
+    };
     use bytes::BufMut;
-    use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Write};
-    use commonware_cryptography::{ed25519::PublicKey, sha256::Digest as Sha256Digest};
-    use commonware_parallel::Strategy;
+    use commonware_codec::{Buf, Decode as _, EncodeSize, Error, RangeCfg, Write};
+    use commonware_cryptography::{
+        Hasher as _, Sha256, ed25519::PublicKey, sha256::Digest as Sha256Digest,
+    };
+    use commonware_parallel::{Sequential, Strategy};
+    use commonware_utils::test_rng;
     use rand_core::CryptoRng;
 
     /// Certificate of a scheme defined outside this workspace. Its encoding does not depend on
@@ -499,7 +506,8 @@ mod tests {
         }
     }
 
-    /// Verifier of [Opaque] certificates.
+    /// Verifier of [Opaque] certificates. A certificate is valid when it holds the message of
+    /// its subject. The verifier signs nothing, so it is not a scheme.
     #[derive(Clone, Debug)]
     struct OpaqueVerifier;
 
@@ -512,15 +520,15 @@ mod tests {
         fn verify_certificate<R, D>(
             &self,
             _: &mut R,
-            _: Self::Subject<'_, D>,
-            _: &Self::Certificate,
+            subject: Self::Subject<'_, D>,
+            certificate: &Self::Certificate,
             _: &impl Strategy,
         ) -> bool
         where
             R: CryptoRng,
             D: Digest,
         {
-            true
+            certificate.0 == subject.message()
         }
 
         fn is_batchable() -> bool {
@@ -557,5 +565,46 @@ mod tests {
                 verifier.certificate_codec_config()
             );
         }
+    }
+
+    /// Checks that the certificate types work with a verifier that is not a scheme: a
+    /// finalization encodes, decodes with the configuration of its epoch, and verifies.
+    #[test]
+    fn certificate_types_take_a_verifier_that_is_not_a_scheme() {
+        let verifier = OpaqueVerifier;
+        let proposal = Proposal::new(
+            Round::new(Epoch::new(7), View::new(3)),
+            View::new(2),
+            Sha256::hash(&[b"payload"]),
+        );
+        let finalization = Finalization::<OpaqueVerifier, Sha256Digest> {
+            proposal: proposal.clone(),
+            certificate: Opaque(proposal.encode().to_vec()),
+        };
+
+        // It decodes with the configuration of the verifier, within the size bound.
+        let encoded = finalization.encode();
+        assert!(encoded.len() <= Finalization::<OpaqueVerifier, Sha256Digest>::max_encode_size(4));
+        let decoded = Finalization::<OpaqueVerifier, Sha256Digest>::decode_cfg(
+            encoded,
+            &verifier.certificate_codec_config(),
+        )
+        .expect("finalization must decode");
+        assert_eq!(decoded, finalization);
+
+        // It verifies, alone and in a batch. A certificate over other bytes does not.
+        let mut rng = test_rng();
+        assert!(finalization.verify(&mut rng, &verifier, &Sequential));
+        let forged = Opaque(vec![0; 8]);
+        let subject = Subject::Finalize {
+            proposal: &proposal,
+        };
+        let verified = verify_certificates(
+            &mut rng,
+            &verifier,
+            &[(subject, &finalization.certificate), (subject, &forged)],
+            &Sequential,
+        );
+        assert_eq!(verified, [true, false]);
     }
 }
