@@ -65,7 +65,7 @@ struct Records {
     /// Every height applied so far, in order, so a subscriber that arrives
     /// after the fact still sees what it missed.
     applied: Vec<(Height, View)>,
-    /// Every read-back of the keyed workload's state, in order.
+    /// Every read-back of the workload's state, in order.
     folds: Vec<StateFold>,
     /// Subscribers woken when a height is applied and committed.
     waiters: Vec<mpsc::UnboundedSender<(Height, View)>>,
@@ -284,8 +284,8 @@ pub(super) struct Applied {
     /// The oldest operation location the database still retained, when the
     /// adapter's retention is observable.
     pub(super) oldest_retained: Option<u64>,
-    /// What reading the keyed workload's state back found, when the adapter
-    /// keeps keyed state.
+    /// What reading the workload's state back found, when the adapter's
+    /// state is read back.
     pub(super) fold: Option<StateFold>,
 }
 
@@ -406,8 +406,8 @@ pub struct Counts {
     pub synced_nodes: usize,
     /// Restarts executed.
     pub restarts: usize,
-    /// Read-backs of the applied state judged under I14, or `None` for an
-    /// adapter whose workload keeps no keyed state to read back.
+    /// Read-backs of the applied state judged under I14, or `None` for a
+    /// compact adapter, which supports no historical reads.
     pub fold_checks: Option<usize>,
     /// Keys those read-backs read.
     pub fold_keys: usize,
@@ -415,7 +415,7 @@ pub struct Counts {
 
 impl Counts {
     /// Whether every check compared something, the read-back of I14
-    /// included for an adapter that keeps keyed state.
+    /// included for an adapter whose state is read back.
     pub const fn measured(&self) -> bool {
         self.correct_nodes > 0
             && self.chain_heights > 0
@@ -1053,7 +1053,7 @@ fn check_restart_bracket(engine: usize, timeline: &[Event], window: usize) {
     }
 }
 
-/// I14: every read-back a correct node took of the keyed workload's state
+/// I14: every read-back a correct node took of the workload's state
 /// matched the closed form at the height it applied.
 ///
 /// The judging happens where the state is read, against the closed form the
@@ -1636,8 +1636,8 @@ mod tests {
         assert_eq!(node.fold_scope(), (Some(Height::new(2)), false));
     }
 
-    /// A run over an adapter that keeps keyed state is unmeasured without a
-    /// read-back; a run over one that keeps none is not held to it.
+    /// A run over an adapter whose state is read back is unmeasured without a
+    /// read-back; a run over a compact adapter is not held to it.
     #[test]
     fn a_keyed_run_without_read_backs_is_unmeasured() {
         let counts = |fold_checks| Counts {

@@ -330,7 +330,7 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
         // highest height applied before this one, so it is taken before this
         // height is recorded.
         let height = block.height().get();
-        let plan = B::KEYED.then(|| {
+        let plan = B::READS_BACK.then(|| {
             let (highest, fresh) = self.observations.fold_scope();
             FoldPlan::new(
                 height,
@@ -341,11 +341,7 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
         let (root, oldest_retained, fold) = {
             let db = readers.read().await;
             let fold = match &plan {
-                Some(plan) => B::read_back(&db, &plan.keys()).await.map(|read| {
-                    #[cfg(test)]
-                    let read = plant::observed(height, read);
-                    plan.judge(read)
-                }),
+                Some(plan) => B::read_back(&db, plan).await,
                 None => None,
             };
             (B::canonical_root(&db), B::oldest_retained(&db), fold)
@@ -358,58 +354,6 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
             oldest_retained,
             fold,
         });
-    }
-}
-
-/// A fault planted at the observation boundary of I14 for its negative
-/// control, reachable from tests only, so no fuzz input changes.
-#[cfg(test)]
-pub(super) mod plant {
-    use super::super::{Digest, backend::u64_to_digest};
-    use commonware_storage::{mmr, qmdb};
-    use std::cell::Cell;
-
-    thread_local! {
-        static OBSERVED: Cell<Option<u64>> = const { Cell::new(None) };
-    }
-
-    /// Make the next read-back at `height` on this thread see the counter one
-    /// above what the database returned, until the returned guard drops,
-    /// which restores what was planted before, also when the test unwinds.
-    pub(in super::super) fn arm(height: u64) -> Armed {
-        Armed {
-            previous: OBSERVED.replace(Some(height)),
-        }
-    }
-
-    /// Guard of [`arm`]: restores the previous plant on drop.
-    #[must_use = "the plant is removed when the guard drops"]
-    pub(in super::super) struct Armed {
-        previous: Option<u64>,
-    }
-
-    impl Drop for Armed {
-        fn drop(&mut self) {
-            OBSERVED.set(self.previous);
-        }
-    }
-
-    /// The values a read-back at `height` observes: what the database
-    /// returned, with the counter perturbed by the first read-back at the
-    /// planted height.
-    pub(super) fn observed(
-        height: u64,
-        mut read: Result<Vec<Option<Digest>>, qmdb::Error<mmr::Family>>,
-    ) -> Result<Vec<Option<Digest>>, qmdb::Error<mmr::Family>> {
-        if OBSERVED.get() == Some(height) {
-            OBSERVED.set(None);
-            if let Ok(values) = &mut read
-                && let Some(counter) = values.first_mut()
-            {
-                *counter = Some(u64_to_digest(height + 1));
-            }
-        }
-        read
     }
 }
 

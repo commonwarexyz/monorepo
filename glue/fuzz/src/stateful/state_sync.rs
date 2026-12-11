@@ -245,10 +245,11 @@ mod tests {
     }
 
     /// A joiner crashed after its sync completed recovers through marshal
-    /// rather than syncing again (I10).
+    /// rather than syncing again (I10). Batches of 8 let the sync complete
+    /// by step 31, before the crash at step 35.
     #[test]
     fn restart_after_completion_recovers_through_marshal() {
-        let mut input = input(3, 4, 1, 0, None, 7);
+        let mut input = input(3, 4, 8, 0, None, 7);
         input.joiner_crash = Some(35);
         let report = synced(input);
         assert_eq!(report.counts.sync_starts, 1, "{report}");
@@ -285,16 +286,16 @@ mod tests {
     /// measure.
     #[test]
     fn fixed_inputs_measure_as_pinned() {
-        let crashed = |joiner_crash| StatefulStateSyncFuzzInput {
+        let crashed = |joiner_crash, sync_batch| StatefulStateSyncFuzzInput {
             joiner_crash: Some(joiner_crash),
-            ..input(3, 4, 1, 0, None, 7)
+            ..input(3, 4, sync_batch, 0, None, 7)
         };
         let measured: Vec<String> = [
             input(3, 4, 16, 0, None, 0),
             input(3, 6, 1, 0, None, 1),
             input(4, 3, 2, 3, None, 2),
-            crashed(10),
-            crashed(35),
+            crashed(10, 1),
+            crashed(35, 8),
             input(
                 3,
                 4,
@@ -315,13 +316,13 @@ mod tests {
         runner::pins::assert_pinned(
             &measured,
             &[
-                "suffix 4 9 0 17 13 25 0 1 1 0",
-                "suffix 4 12 0 25 16 36 0 1 1 0",
+                "suffix 4 9 0 16 13 24 0 1 1 0",
+                "suffix 4 11 0 22 15 32 0 1 1 0",
                 "suffix 4 18 0 39 26 57 0 2 1 3",
-                "suffix 4 13 0 27 17 39 0 2 1 1",
-                "suffix 4 12 0 25 17 37 0 1 1 1",
+                "suffix 4 15 0 31 19 45 0 2 1 1",
+                "suffix 4 12 0 25 17 36 0 1 1 1",
                 "suffix 4 10 0 21 14 31 0 1 1 1",
-                "suffix 4 16 0 38 24 53 0 1 1 2",
+                "suffix 4 16 0 38 25 53 0 1 1 2",
             ],
         );
     }
@@ -337,7 +338,7 @@ mod tests {
         assert!(report.counts.synced_nodes > 0, "{report}");
         let checks = report.counts.fold_checks.expect("any keeps keyed state");
         assert_eq!(checks, report.counts.retention_checks, "{report}");
-        assert!(report.counts.fold_keys >= 2 * checks, "{report}");
+        assert!(report.counts.fold_keys >= 9 * checks, "{report}");
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.

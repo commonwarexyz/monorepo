@@ -194,49 +194,153 @@ mod tests {
         runner::pins::assert_pinned(
             &measured,
             &[
-                "suffix 4 13 0 32 22 44 24 0 0 2",
-                "suffix 4 15 0 39 28 54 0 0 0 2",
+                "suffix 4 13 0 32 22 44 28 0 0 2",
+                "suffix 4 15 0 39 28 53 0 0 0 2",
                 "suffix 4 10 0 25 18 34 0 0 0 2",
                 "suffix 4 6 0 13 10 0 0 0 0 2",
                 "suffix 4 13 0 31 21 43 0 0 0 2",
                 "suffix 4 13 0 33 24 0 0 0 0 2",
-                "suffix 4 23 0 62 41 84 0 0 0 3",
+                "suffix 4 23 0 61 40 83 0 0 0 3",
                 "suffix 4 25 0 65 46 88 0 0 0 3",
                 "suffix 4 21 0 57 41 0 0 0 0 3",
                 "suffix 4 16 0 43 30 58 0 0 0 3",
                 "suffix 4 21 0 55 37 0 0 0 0 3",
-                "suffix 4 7 0 14 8 20 3 0 0 1",
-                "suffix 4 11 0 26 18 36 0 0 0 1",
+                "suffix 4 7 0 14 8 20 6 0 0 1",
+                "suffix 4 11 0 25 18 35 0 0 0 1",
                 "suffix 4 11 0 23 16 32 0 0 0 1",
                 "suffix 4 5 0 8 9 0 0 0 0 1",
                 "suffix 4 7 0 14 9 20 0 0 0 1",
                 "suffix 4 10 0 22 15 0 0 0 0 1",
-                "suffix 4 8 0 17 12 24 6 0 0 2",
-                "suffix 4 8 0 17 12 24 6 0 0 2",
+                "suffix 4 8 0 17 12 24 9 0 0 2",
+                "suffix 4 8 0 17 12 24 9 0 0 2",
             ],
         );
     }
 
-    /// The adapters that keep keyed state read it back at every application
-    /// (I14); the others read nothing and report no read-back. `any` and `current` record the oldest retained
+    /// The adapters that keep history read their state back at every
+    /// application (I14); the compact ones read nothing and report no
+    /// read-back. The adapters that keep history record the oldest retained
     /// location at every application, so I9 checks each application of a
     /// correct node once: as many read-backs as I9 checks means every
     /// application was read back.
     #[test]
-    fn keyed_backends_read_back_their_state() {
+    fn backends_with_history_read_back_their_state() {
         for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
             let report = measured(input(database, 3, 1, 2, index as u8));
             match database {
                 DatabaseKind::Any | DatabaseKind::Current => {
                     let checks = report.counts.fold_checks.expect("keyed state");
                     assert_eq!(checks, report.counts.retention_checks, "{report}");
-                    assert!(report.counts.fold_keys >= 2 * checks, "{report}");
+                    assert!(report.counts.fold_keys >= 9 * checks, "{report}");
+                }
+                DatabaseKind::ImmutableStandard | DatabaseKind::KeylessStandard => {
+                    let checks = report.counts.fold_checks.expect("append-only history");
+                    assert!(checks > 0, "{report}");
+                    assert_eq!(checks, report.counts.retention_checks, "{report}");
+                    assert!(report.counts.fold_keys >= checks, "{report}");
                 }
                 _ => {
                     assert_eq!(report.counts.fold_checks, None, "{report}");
                     assert_eq!(report.counts.fold_keys, 0, "{report}");
                 }
             }
+        }
+    }
+
+    /// Runs `input`, which must fail I14 at a correct engine that applied
+    /// `height`, with a message whose departure satisfies `departure`.
+    fn assert_fold_fails(
+        input: StatefulDbRestartsFuzzInput,
+        height: u64,
+        departure: impl Fn(&str) -> bool,
+    ) {
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_stateful_db_restarts(input)
+        }))
+        .expect_err("the run must fail I14");
+        let message = payload
+            .downcast_ref::<String>()
+            .expect("I14 fails with a formatted message");
+        assert!(message.starts_with("I14 violated: engine"), "{message}");
+        let (_, found) = message
+            .split_once(&format!(" applied height {height} but "))
+            .unwrap_or_else(|| panic!("not at height {height}: {message}"));
+        assert!(departure(found), "{message}");
+    }
+
+    /// Negative controls of I14 in the keyed workload: on every node, a
+    /// transfer debited without its credit, a pool key kept past its delete,
+    /// and a pool key never re-inserted. The correct nodes agree, so I1-I3,
+    /// which are checked first, pass, and the read-back fails with the
+    /// departure each fault makes.
+    #[test]
+    fn a_keyed_workload_wrong_on_every_node_fails_the_fold() {
+        use crate::stateful::backend::plant;
+        for (planted, database, departure) in [
+            (
+                plant::Workload::DebitOnly(2),
+                DatabaseKind::Any,
+                "the accounts held 3999997 together, expected 4000000",
+            ),
+            (
+                plant::Workload::KeepPooled(4),
+                DatabaseKind::Current,
+                "the key of pool slot 0 held 1, expected nothing",
+            ),
+            (
+                plant::Workload::SkipReinsert(7),
+                DatabaseKind::Current,
+                "the key of pool slot 0 held nothing, expected 7",
+            ),
+        ] {
+            let _planted = plant::arm(planted);
+            assert_fold_fails(input(database, 8, 1, 1, 0), planted.height(), |found| {
+                found == departure
+            });
+        }
+    }
+
+    /// Negative controls of I14 in the append-only workloads: on every node,
+    /// one value written one above the correct one; and, at the observation
+    /// boundary, one value read back one above what the database returned.
+    #[test]
+    fn an_append_only_workload_wrong_on_every_node_fails_the_fold() {
+        use crate::stateful::backend::plant;
+        for database in [
+            DatabaseKind::ImmutableStandard,
+            DatabaseKind::KeylessStandard,
+        ] {
+            let _planted = plant::arm(plant::Workload::ValueAbove(2));
+            assert_fold_fails(input(database, 3, 1, 1, 0), 2, |found| {
+                found == "the write of height 2 held 4, expected 3"
+            });
+        }
+        let _planted = plant::observe(plant::Observed::ValueAbove(2));
+        assert_fold_fails(
+            input(DatabaseKind::KeylessStandard, 3, 1, 1, 0),
+            2,
+            |found| found == "the write of height 1 held 3, expected 2",
+        );
+    }
+
+    /// A negative control of I14 at the observation boundary: the root the
+    /// first engine to sweep height 4 checks its proofs against has one byte
+    /// flipped, with the check itself unchanged; every adapter that keeps
+    /// history fails its proof.
+    #[test]
+    fn a_root_corrupted_where_proofs_are_checked_fails_the_fold() {
+        use crate::stateful::backend::plant;
+        for database in [
+            DatabaseKind::Any,
+            DatabaseKind::Current,
+            DatabaseKind::ImmutableStandard,
+            DatabaseKind::KeylessStandard,
+        ] {
+            let _planted = plant::observe(plant::Observed::RootCorrupted(4));
+            assert_fold_fails(input(database, 5, 1, 1, 0), 4, |found| {
+                found.starts_with("the proof failed: ")
+                    && found.ends_with("did not verify against the root")
+            });
         }
     }
 

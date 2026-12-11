@@ -104,7 +104,7 @@ pub struct RunReport {
 
 impl RunReport {
     /// The report of a run that never started. `keyed` says whether its
-    /// adapter keeps the keyed workload, whose read-backs are then counted as
+    /// adapter's state is read back, its read-backs then counted as
     /// zero rather than absent.
     pub(super) const fn skipped(
         target: &'static str,
@@ -775,7 +775,7 @@ pub(super) fn measure<B: Backend, M: Marshal, EC>(
         sync_starts,
         synced_nodes,
         restarts: observations.iter().map(EngineObservations::restarts).sum(),
-        fold_checks: B::KEYED.then_some(fold_checks),
+        fold_checks: B::READS_BACK.then_some(fold_checks),
         fold_keys,
     };
     RunReport {
