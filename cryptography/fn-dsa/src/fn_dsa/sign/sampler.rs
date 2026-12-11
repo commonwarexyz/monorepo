@@ -39,7 +39,7 @@ const INV_2SQRSIGMA0: FLR = FLR::scaled(5435486223186882, -55);
 // to 53 bits, and the result is a bit off; namely, for all INV_SIGMA[]
 // values, the corresponding constant in the C code is 1 bit higher than
 // here.
-const INV_SIGMA: [FLR; 11] = [
+pub(crate) const INV_SIGMA: [FLR; 11] = [
     FLR::ZERO,                          // unused
     FLR::scaled(7961475618707097, -60), // 0.0069054793295940881528
     FLR::scaled(7851656902127320, -60), // 0.0068102267767177965681

@@ -153,8 +153,42 @@ mod test_utils {
                     .map(|i| (mask[i] & a[i]) | (!mask[i] & b[i]))
                     .collect(),
             ),
+            (
+                simd.u32_mul(av, bv),
+                a.iter().zip(&b).map(|(x, y)| x.wrapping_mul(*y)).collect(),
+            ),
         ] {
             assert_eq!(words(simd, actual), expected);
+        }
+
+        // Every lane holds different operands, so a product of the wrong lanes differs.
+        let products = |parity: usize| -> Vec<u64> {
+            (0..S::U64_LANES)
+                .map(|i| u64::from(a[2 * i + parity]) * u64::from(b[2 * i + parity]))
+                .collect()
+        };
+        assert_eq!(longs(simd, simd.u32_mul_even(av, bv)), products(0));
+        assert_eq!(longs(simd, simd.u32_mul_odd(av, bv)), products(1));
+        for (x, y) in [
+            (u32::MAX, u32::MAX),
+            (u32::MAX, 1),
+            (1 << 31, 2),
+            (0, u32::MAX),
+        ] {
+            let (xv, yv) = (simd.u32_splat(x), simd.u32_splat(y));
+            let product = u64::from(x) * u64::from(y);
+            assert_eq!(
+                words(simd, simd.u32_mul(xv, yv)),
+                vec![product as u32; S::U32_LANES]
+            );
+            assert_eq!(
+                longs(simd, simd.u32_mul_even(xv, yv)),
+                vec![product; S::U64_LANES]
+            );
+            assert_eq!(
+                longs(simd, simd.u32_mul_odd(xv, yv)),
+                vec![product; S::U64_LANES]
+            );
         }
         macro_rules! word_shifts { ($($n:literal),*) => { $(
             assert_eq!(words(simd,simd.u32_shl::<$n>(av)),a.iter().map(|x| x << $n).collect::<Vec<_>>());

@@ -43,9 +43,9 @@
 //! FN-DSA standard. This implementation is expected to be adjusted to
 //! the FN-DSA standard when published (before the 1.0 version release).**
 
-mod flr;
-mod poly;
-mod sampler;
+pub(crate) mod flr;
+pub(crate) mod poly;
+pub(crate) mod sampler;
 
 use crate::fn_dsa::{
     DomainContext, HashIdentifier, PRNG, codec, compute_mu, hash_to_point, mq,
