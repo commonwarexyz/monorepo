@@ -55,7 +55,7 @@ fn tag(op: &StoreOp) -> OpTag {
         StoreOp::Forward { .. } => OpTag::Forward,
         StoreOp::Subscribe { .. } => OpTag::Subscribe,
         StoreOp::DeliverBlock { .. } => OpTag::DeliverBlock,
-        StoreOp::Restart => OpTag::Restart,
+        StoreOp::Restart { .. } => OpTag::Restart,
         StoreOp::ObserveApplication => OpTag::ObserveApplication,
         StoreOp::DirectPutBlock { .. } => OpTag::DirectPutBlock,
         StoreOp::DirectSyncBlocks => OpTag::DirectSyncBlocks,
@@ -233,7 +233,7 @@ fn assert_forced_suffix(input: &MarshalActorStoreInput) {
         "DirectLastCertificate",
         "DirectPruneCertificates { block_idx: 15 }",
         "DirectPutCertificate { block_idx: 0 }",
-        "Restart",
+        "Restart { abrupt: false }",
         "ObserveApplication",
     ];
     assert_eq!(input.ops.len().min(FORCED_OPS), FORCED_OPS);
@@ -319,7 +319,7 @@ fn at_005_model_tracks_seed_finalization_and_restart() {
             block_idx: 0,
             count: 0,
         },
-        StoreOp::Restart,
+        StoreOp::Restart { abrupt: false },
     ]);
     let models: Vec<_> = run_ops(ops, false)
         .into_iter()
@@ -595,6 +595,7 @@ fn at_027_suppressed_model_update_fires_ra_16() {
         },
         &StoreHooks {
             suppress_verified_ever: Some(4),
+            ..StoreHooks::default()
         },
     );
 }
@@ -637,7 +638,7 @@ fn at_057_store_run_is_deterministic() {
             bounded: false,
             serve: true,
         },
-        StoreOp::Restart,
+        StoreOp::Restart { abrupt: false },
         StoreOp::GetVerified { block_idx: 2 },
     ]);
     assert_eq!(run_ops(ops.clone(), false), run_ops(ops, false));
@@ -669,7 +670,7 @@ fn at_069_restart_observation_is_recorded_without_an_assertion() {
     let events = run_ops(
         vec![
             StoreOp::SeedBlock { block_idx: 4 },
-            StoreOp::Restart,
+            StoreOp::Restart { abrupt: false },
             StoreOp::GetVerified { block_idx: 4 },
         ],
         false,

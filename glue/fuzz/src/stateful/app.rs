@@ -25,7 +25,8 @@
 use super::{
     Ctx, Digest, PublicKey, Scheme,
     backend::{
-        Backend, Batches, Databases, MerkleizedBatches, Readers, StateCommitment, Transition,
+        Backend, Batches, Databases, FoldPlan, MerkleizedBatches, Readers, Runtime,
+        StateCommitment, Transition,
     },
     invariants::{Applied, EngineObservations},
     marshal::Marshal,
@@ -43,7 +44,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digest as _, Digestible, Hasher, Sha256};
 use commonware_glue::stateful::{Application, Finality, Input, Proposed};
-use commonware_runtime::{BufMut, Clock as _, deterministic};
+use commonware_runtime::{BufMut, Clock as _};
 use commonware_utils::FuzzRng;
 use futures::StreamExt;
 use rand::RngExt as _;
@@ -231,7 +232,7 @@ impl<B: Backend, M: Marshal> CorrectApp<B, M> {
     }
 }
 
-impl<B: Backend, M: Marshal> Application<deterministic::Context> for CorrectApp<B, M> {
+impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
     type SigningScheme = Scheme;
     type Context = Ctx<M>;
     type Block = Block<M>;
@@ -250,11 +251,11 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for CorrectApp<
 
     async fn propose(
         &mut self,
-        context: (deterministic::Context, Self::Context),
+        context: (Runtime, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
         batches: Batches<B>,
         _input: Input<Self::Input, Self::Provider>,
-    ) -> Option<Proposed<Self, deterministic::Context>> {
+    ) -> Option<Proposed<Self, Runtime>> {
         let mut ancestry = Box::pin(ancestry);
         let parent = ancestry.next().await?;
         let height = Height::new(parent.height().get() + 1);
@@ -278,7 +279,7 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for CorrectApp<
     /// only the sync targets, so the full commitment is checked here.
     async fn process(
         &mut self,
-        _context: (deterministic::Context, Self::Context),
+        _context: (Runtime, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
         batches: Batches<B>,
         _finality: Finality,
@@ -303,7 +304,7 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for CorrectApp<
 
     async fn capture(
         &mut self,
-        _context: (deterministic::Context, Self::Context),
+        _context: (Runtime, Self::Context),
         _block: &Self::Block,
         _batches: &MerkleizedBatches<B>,
         _readers: Readers<B>,
@@ -312,7 +313,7 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for CorrectApp<
 
     async fn finalized(
         &mut self,
-        _context: (deterministic::Context, Self::Context),
+        _context: (Runtime, Self::Context),
         block: &Self::Block,
         _captured: Self::Captured,
         readers: Readers<B>,
@@ -324,9 +325,30 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for CorrectApp<
         // skipped-block path taken when a finalized floor is attached) would
         // record a later height's root here and trip the intra-node arm of I2;
         // no node attaches a floor, so that path is never entered.
-        let (root, oldest_retained) = {
+        //
+        // The same holds for the read-back of I14, which also needs the
+        // highest height applied before this one, so it is taken before this
+        // height is recorded.
+        let height = block.height().get();
+        let plan = B::KEYED.then(|| {
+            let (highest, fresh) = self.observations.fold_scope();
+            FoldPlan::new(
+                height,
+                highest.map_or(0, |highest| highest.get()),
+                fresh || height.is_power_of_two(),
+            )
+        });
+        let (root, oldest_retained, fold) = {
             let db = readers.read().await;
-            (B::canonical_root(&db), B::oldest_retained(&db))
+            let fold = match &plan {
+                Some(plan) => B::read_back(&db, &plan.keys()).await.map(|read| {
+                    #[cfg(test)]
+                    let read = plant::observed(height, read);
+                    plan.judge(read)
+                }),
+                None => None,
+            };
+            (B::canonical_root(&db), B::oldest_retained(&db), fold)
         };
         self.observations.record_applied(Applied {
             height: block.height(),
@@ -334,7 +356,60 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for CorrectApp<
             root,
             prune_floor: B::prune_floor(&block.commitment),
             oldest_retained,
+            fold,
         });
+    }
+}
+
+/// A fault planted at the observation boundary of I14 for its negative
+/// control, reachable from tests only, so no fuzz input changes.
+#[cfg(test)]
+pub(super) mod plant {
+    use super::super::{Digest, backend::u64_to_digest};
+    use commonware_storage::{mmr, qmdb};
+    use std::cell::Cell;
+
+    thread_local! {
+        static OBSERVED: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    /// Make the next read-back at `height` on this thread see the counter one
+    /// above what the database returned, until the returned guard drops,
+    /// which restores what was planted before, also when the test unwinds.
+    pub(in super::super) fn arm(height: u64) -> Armed {
+        Armed {
+            previous: OBSERVED.replace(Some(height)),
+        }
+    }
+
+    /// Guard of [`arm`]: restores the previous plant on drop.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(in super::super) struct Armed {
+        previous: Option<u64>,
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            OBSERVED.set(self.previous);
+        }
+    }
+
+    /// The values a read-back at `height` observes: what the database
+    /// returned, with the counter perturbed by the first read-back at the
+    /// planted height.
+    pub(super) fn observed(
+        height: u64,
+        mut read: Result<Vec<Option<Digest>>, qmdb::Error<mmr::Family>>,
+    ) -> Result<Vec<Option<Digest>>, qmdb::Error<mmr::Family>> {
+        if OBSERVED.get() == Some(height) {
+            OBSERVED.set(None);
+            if let Ok(values) = &mut read
+                && let Some(counter) = values.first_mut()
+            {
+                *counter = Some(u64_to_digest(height + 1));
+            }
+        }
+        read
     }
 }
 
@@ -440,17 +515,17 @@ impl<B: Backend, M: Marshal> FaultyApp<B, M> {
     }
 }
 
-impl<B: Backend, M: Marshal> Application<deterministic::Context> for FaultyApp<B, M> {
+impl<B: Backend, M: Marshal> Application<Runtime> for FaultyApp<B, M> {
     type SigningScheme = Scheme;
     type Context = Ctx<M>;
     type Block = Block<M>;
     type Databases = Databases<B>;
-    type Captured = <CorrectApp<B, M> as Application<deterministic::Context>>::Captured;
+    type Captured = <CorrectApp<B, M> as Application<Runtime>>::Captured;
     type Provider = ();
     type Input = ();
 
     fn sync_targets(block: &Self::Block) -> super::backend::SyncTarget<B> {
-        <CorrectApp<B, M> as Application<deterministic::Context>>::sync_targets(block)
+        <CorrectApp<B, M> as Application<Runtime>>::sync_targets(block)
     }
 
     async fn genesis(&mut self) -> Self::Block {
@@ -459,11 +534,11 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for FaultyApp<B
 
     async fn propose(
         &mut self,
-        context: (deterministic::Context, Self::Context),
+        context: (Runtime, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
         batches: Batches<B>,
         input: Input<Self::Input, Self::Provider>,
-    ) -> Option<Proposed<Self, deterministic::Context>> {
+    ) -> Option<Proposed<Self, Runtime>> {
         match self.schedule.at(context.1.round.view()) {
             Fault::DeclineProposal => None,
             Fault::DivergentProposal => {
@@ -500,7 +575,7 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for FaultyApp<B
 
     async fn process(
         &mut self,
-        context: (deterministic::Context, Self::Context),
+        context: (Runtime, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
         batches: Batches<B>,
         finality: Finality,
@@ -525,7 +600,7 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for FaultyApp<B
 
     async fn capture(
         &mut self,
-        context: (deterministic::Context, Self::Context),
+        context: (Runtime, Self::Context),
         block: &Self::Block,
         batches: &MerkleizedBatches<B>,
         readers: Readers<B>,
@@ -535,7 +610,7 @@ impl<B: Backend, M: Marshal> Application<deterministic::Context> for FaultyApp<B
 
     async fn finalized(
         &mut self,
-        context: (deterministic::Context, Self::Context),
+        context: (Runtime, Self::Context),
         block: &Self::Block,
         captured: Self::Captured,
         readers: Readers<B>,

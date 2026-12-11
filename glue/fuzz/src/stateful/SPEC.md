@@ -47,6 +47,11 @@ Used throughout this document with exactly these meanings.
   DAG through marshal and replaying forward through `Application::apply`.
 - **Restart** — abort of a correct node's engine followed by re-initialisation under the same
   identity against its retained storage.
+- **Rollback** — the environment fault of §7.6 on four correct identities. The **target term** is
+  one leader term; `L` is its leader, `P` one other identity, and `O1` and `O2` the remaining two.
+  `L`'s proposal for the target term reaches `P` alone; `P`, `O1` and `O2` supersede the term
+  without it; and `L`, crashed and restarted or kept running, rejoins a chain that does not hold
+  its proposal.
 
 The invariants in §8 belong to the fuzz crate. Nothing under `glue/src` or `consensus/src` is held
 to them, and nothing under those trees is modified to satisfy them.
@@ -101,13 +106,17 @@ produces, and on whether a block verifies.
   tuples with no consensus above them; and the full late-joiner path through the probe, the p2p
   sync source, the stateful actor's syncing mode, and its handoff to marshal-driven processing,
   including a sync interrupted by a crash and a node restarted after its sync completed.
+- **G11 — Rollback.** Exercise the pending tips of a proposal that only two identities saw: the
+  leader and one peer build speculative state for it, the other three identities finalize past
+  it, and Stateful must keep that state out of the chain, whether the leader crashes and
+  recovers lazily or runs on, over every adapter class and under pruning.
 
 ## 3. Technical requirements
 
 - **R1 — Focused fuzz targets.** The feature MUST expose independently runnable libFuzzer targets
   for Twins safety over the standard marshal, Twins safety over the coding marshal, restart
-  recovery, database-adapter coverage under restart recovery, late-joiner state sync, database-set
-  state sync, and the Stateful probe protocol.
+  recovery, database-adapter coverage under restart recovery, rollback over every database
+  adapter, late-joiner state sync, database-set state sync, and the Stateful probe protocol.
   Targets MAY share library machinery, but each distinct search space MUST retain its own corpus so
   progress in one does not displace inputs for another.
 - **R2 — Thin targets.** Every fuzz-target file MUST only instantiate libFuzzer and invoke a
@@ -215,7 +224,8 @@ produces, and on whether a block verifies.
   deterministic restart driver, the real Stateful stack, and the safety predicates through a
   statically dispatched, harness-local backend abstraction. Adapter-specific
   code MUST be limited to database types and configuration, valid batch operations, sync-target
-  construction, and canonical-commitment extraction. The feature MUST NOT duplicate the complete
+  construction, canonical-commitment extraction, and reading back the keyed workload's state for
+  I14. The feature MUST NOT duplicate the complete
   runner or node stack for each adapter or add dynamic dispatch to the path through the Stateful
   actor and its adapter; the only erasure is the one R23 places at the consensus boundary.
 - **R23 — Consensus monomorphized per marshal variant.** The block type consensus carries MUST be
@@ -249,6 +259,24 @@ produces, and on whether a block verifies.
   densities of delayed and divergent answers. The peer wrapper models the p2p resolver: a database
   that cannot serve a request is retried, never surfaced to the engine as a source error, and a
   divergent answer is delivered with a feedback channel so the engine's verdict is observable.
+- **R27 — Rollback.** The rollback target MUST run the cluster of §7.2: four correct identities,
+  the real stack of R11 with the Standard `Deferred` marshal, the adapter its structured input
+  selects among the six of R18, and pruning per R24. Each run MUST stage one rollback (§7.6),
+  from a plan decoded from the input. The plan names the target term by its place among the
+  leader terms that begin at view 3 or later. It also names `P`, whether `P`'s votes are confined
+  too, and whether `L` crashes; for a crash, it names the delay after `L`'s vote and the
+  downtime. The harness MUST compute `L` from the elector configuration the engines run, as the
+  engines compute it. Over the views of the target term, `L`'s messages MUST reach `P` alone, so
+  its proposal reaches at most two identities, below the quorum of three. The partition is an
+  environment fault: it drops messages and never delays, alters or redirects one, and it takes
+  the view from the message (§11). R8, R12 and R16 apply unchanged:
+  - no progress is asserted;
+  - all four identities are correct, and `L`'s restart is the run's only one;
+  - the plan and the partition are re-derived in `glue/fuzz`.
+
+  Every run MUST report whether its rollback staged and whether it was superseded. A run whose
+  rollback did not stage is vacuous. A vacuous run, and a run that staged but was not superseded
+  before the timeout, are reported and are not failures.
 
 ## 4. Properties
 
@@ -261,10 +289,9 @@ criteria; the checkable predicates are enumerated in §8.
   property does not apply to the probe target, whose source finalizations are intentionally
   fuzz-controlled under R21.
 - **P2 — Uniform per-target bounds.** See R13.
-- **P3 — Adversary confinement.** For the Twins and restart targets, see R5-R7 and R12. Probe
-  adversarial input is confined to
-  the public boundaries and controls listed in R20 and R21, without altering the recorded
-  source-state model.
+- **P3 — Adversary confinement.** For the Twins, restart, and rollback targets, see R5-R7, R12,
+  and R27. Probe adversarial input is confined to the public boundaries and controls listed in
+  R20 and R21, without altering the recorded source-state model.
 - **P4 — Contract-bounded application adversary.** In the Twins targets, the faulty application
   stays within what the `Application` trait permits. A run that fails only because the harness
   supplied behavior outside that contract is not a finding; §6 states the boundary and §9 records
@@ -278,8 +305,10 @@ criteria; the checkable predicates are enumerated in §8.
   predicates. Shared machinery MAY be refactored only when the existing targets remain behaviorally
   equivalent. The Twins targets take their prefix from the input (the definition of the prefix,
   7.1), a control decoded before their fault controls, where they had a fixed prefix of three
-  rounds, and their run end counts past the script's last round (7.1, step 4). No corpus
-  compatibility is promised: no corpus is kept, and every campaign starts from an empty corpus.
+  rounds, and their run end counts past the script's last round (7.1, step 4). Adding the
+  rollback target MUST likewise leave every existing target's decoding, topology, scheduling,
+  fault model, safety predicates and pinned measurements unchanged. No corpus compatibility is
+  promised: no corpus is kept, and every campaign starts from an empty corpus.
 
 ## 5. Files and interfaces
 
@@ -297,14 +326,19 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   dissemination-channel routing) and the type-erased application and reporter of R23.
 - `app.rs` — the correct application and the faulty application.
 - `backend.rs` — statically dispatched database types, configurations, valid workload operations,
-  and the shared commitment with its conversion to each adapter's sync target.
+  the shared commitment with its conversion to each adapter's sync target, and the closed form of
+  the keyed workload with its read-back (I14).
 - `probe.rs` — deterministic Probe topology, adversarial event driver, global source-state model,
   and Probe-specific oracles.
 - `state_sync.rs` — the late-joiner driver of R25.
 - `db_sync.rs` — the database-set driver of R26: set shapes, the serving and divergent history,
-  the peer wrapper, and the convergence, prune, replay, and reopen checks.
-- `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart, and
-  database-adapter targets.
+  the peer wrapper, and the convergence, prune, replay, crash, reopen, and read-back checks.
+- `torn_crash.rs` — the runtime crash with torn writes of §7.5: the crash plan, its fault
+  configuration, and the phase loop that crashes and recovers the runtime.
+- `rollback.rs` — the rollback driver of §7.6: the plan and its decoding, the leader lookup, the
+  view-scoped partition, the leader's crash, and the report of whether the rollback staged.
+- `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart,
+  database-adapter, and rollback targets.
 - `invariants.rs` — the checks in §8.
 
 ### 5.2 Fuzz targets
@@ -313,6 +347,7 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_twins_coding.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts_db.rs`
+- `glue/fuzz/fuzz_targets/stateful_cert_mock_rollback_db.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_state_sync.rs`
 - `glue/fuzz/fuzz_targets/stateful_db_sync.rs`
 - `glue/fuzz/fuzz_targets/stateful_probe.rs`
@@ -351,7 +386,8 @@ dependencies and must be re-audited against this document.
 Each target has a confined fault model. A1–A4 define the Twins adversary: one compromised identity
 is Byzantine at the message and application layers, while correct nodes are never adversarial. The
 probe adversary is limited to R20, R21, and I8. The restart targets, plain and database-adapter,
-contain no Byzantine participants; their crash schedule is an environment fault.
+contain no Byzantine participants; their crash schedule is an environment fault. The rollback
+target contains none either: its partition and its leader's crash are environment faults.
 
 - **A1 — Message layer.** Each of the compromised identity's channels that carries
   view-addressable traffic MUST be split in two, with the twins scenario deciding, per view, which
@@ -381,7 +417,9 @@ contain no Byzantine participants; their crash schedule is an environment fault.
   identity and not an artefact of both halves being told to misbehave.
 
 Crash and restart of correct identities is an environment fault, not adversarial behaviour; it is
-specified in §7.
+specified in §7. So is the rollback partition (§7.6): it drops some messages that `L` sends
+and, when the plan confines `P`, some votes that `P` sends. It never alters a message, and never
+sends one to an identity the engine did not address.
 
 ## 7. Run structures
 
@@ -403,8 +441,9 @@ Every target MUST use its bounded, deterministic structure below.
    themselves.
 4. **Measurement.** The run ends when every correct node applies the required heights past the
    script's last round, or the bounded timeout expires. Without a bound that is past the first 16
-   rounds. I1-I4 are checked over everything observed. A stalled run is not a liveness
-   failure.
+   rounds. I1-I4 and I14 are checked over everything observed. Both halves of the compromised
+   identity run the correct application's read-back too, so the primary half stays configured
+   like the correct nodes; their reads are not judged. A stalled run is not a liveness failure.
 
 Twins observations MUST be keyed by engine because the compromised halves share an identity.
 
@@ -418,7 +457,10 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    partitions are retained, forcing reconciliation and lazy recovery.
 3. **Measurement.** The run ends when every correct node applies the required heights or the bounded
    timeout expires. I1-I4 and I9 are checked using the same observations and predicates as
-   before. A stalled run is not a liveness failure.
+   before, and I14 for the `any` and `current` adapters. A stalled run is not a liveness failure.
+4. **Durability.** Every storage sync of an engine waits 16 scheduler turns before it reaches
+   storage, so a crash can land while one is in flight; a restart aborts the engine and awaits its
+   task before the partitions reopen; I13 is checked.
 
 ### 7.3 Probe target
 
@@ -444,8 +486,11 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    started, so an in-flight sync is interrupted and resumed; the general restart schedule then
    runs over every node.
 4. **Measurement.** The run ends when every node, the joiner included, has applied the required
-   heights, or the bounded timeout expires. I1-I4, I9, and I10 are checked. A joiner whose
-   sync stalls because the serving nodes pruned what it needed is a healthy timeout.
+   heights, or the bounded timeout expires. I1-I4, I9, I10, and I14 are checked. The joiner's
+   first read-back, at the height above its sync anchor, reads every key the sync brought in. A
+   joiner whose sync stalls because the serving nodes pruned what it needed is a healthy timeout.
+5. **Durability.** As in §7.2: syncs wait 16 scheduler turns, a restart awaits the aborted
+   engine, and I13 is checked.
 
 ### 7.5 Database-set target
 
@@ -465,17 +510,85 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    honestly eventually and the history is finite, so a timeout or a sync error is a failure. This
    is the one bounded liveness check in the feature, and it applies to this target only.
 4. **Use.** The synced set is checked against the recorded history (I11), pruned to its anchor,
-   advanced through the rest of the history by re-execution, rewound to the anchor, and advanced
-   again. Every re-executed height MUST reproduce the recorded targets and roots.
+   and advanced through the rest of the history by re-execution. If the history ends at the
+   anchor, nothing is left to advance through, and the set is reopened there. Otherwise a runtime
+   crash comes in a second pass (step 5), and the set is then rewound to the anchor and advanced
+   again. Every re-executed height MUST reproduce the recorded targets and roots. The synced
+   set's members that hold the keyed workload are read back (I14) after convergence, after the
+   prune, after every re-executed height, and after every reopen. The serving and divergent sets
+   are not read.
+5. **Crash.** A height above the anchor and a crash point are drawn from the runtime RNG. The
+   set is reopened at the anchor on a context whose syncs suspend, a crash plan is drawn and
+   armed, and the set re-executes the heights below the drawn one, each finalization awaited,
+   then executes and applies the drawn height. In half the runs its finalization then starts.
+   After the plan's wait, at most one sync's suspension, the runtime crashes. A crash before that
+   finalization checks the durability barriers: a database's next write waits for its previous
+   sync, so once the drawn height's finalization flushes, the height before is durable whatever
+   its barrier reported. Nothing of the drawn height reaches storage there unless applying it
+   filled a blob. A crash after the finalization starts finds the flushed writes in flight. A
+   clean plan loses every write no completed sync covered; a torn plan keeps a prefix or a
+   scattered part of each.
+   On the recovered runtime the set reopens at the height before the crash height, the last
+   durable one, which MUST restore its recorded targets and roots and pass the read-back of I14,
+   with the crash height's keys absent; it then re-executes the rest of the history and goes on
+   with the rewind of step 4.
+
+### 7.6 Rollback target
+
+1. **Setup.** As in §7.2, with four correct identities over the selected adapter and pruning per
+   the input. The structured controls are drawn as in the database-adapter target, without a
+   restart count. The plan is drawn from the tape with each byte XORed with a fixed tag, so the
+   plan and the runtime's seed do not read the bytes alike. The target view `v` is the first
+   view of the target term. `L` is the leader the round-robin elector of the run gives `v`.
+   `P` is one of the three other identities, and `O1` and `O2` are the other two.
+2. **Stage.** `L`'s channels are filtered from its first start:
+   - a message `L` sends whose view lies in the target term goes only to those of its
+     addressed recipients that are `P`;
+   - every other message `L` sends goes where `L`'s engine addressed it. This includes a
+     message that names no view, and one that does not decode.
+
+   If the plan confines `P`, then `P`'s notarize and finalize votes whose view lies in the
+   target term likewise go only to `L`. Its nullify votes, and every other message, go as
+   addressed, so that `O1` and `O2` collect the votes that nullify the term themselves rather
+   than only through `P`'s nullification certificate. A peer verifies a proposal only
+   from the leader's own notarize vote, so the proposal reaches at most `L` and `P`.
+3. **Supersede.** `P`, `O1` and `O2` nullify the target term (a nullification covers the rest
+   of its term) and finalize past it. If the plan crashes `L`, the harness:
+   1. waits until `L` sends its notarize vote for `v`, or until a bounded deadline passes;
+   2. waits the decoded stage delay, which is below the leader timeout;
+   3. aborts `L`'s engine and awaits its task;
+   4. waits the decoded downtime;
+   5. restarts `L` on its retained storage, under the same filter.
+
+   Syncs wait as in §7.2 step 4, so the abort may land in one. The runtime is never crashed
+   whole, so no write tears. If the plan does not crash `L`, `L` keeps running: it is apart
+   from `O1` and `O2` only for the views of the target term.
+4. **Measurement.** The run ends when every node has applied the required heights in views
+   after the target term, or when the bounded timeout expires. I1-I4, I9 and I13 are checked as
+   in §7.2, and I14 for the `any` and `current` adapters. A stalled run is not a liveness
+   failure.
+5. **Report.** The rollback **staged** if all of these hold:
+   - `L` sent its notarize vote for a proposal of `v`;
+   - `P`'s application accepted that proposal;
+   - neither `O1`'s nor `O2`'s application judged it;
+   - no node applied a height in a view of the target term.
+
+   It was **superseded** if it staged and `O1` or `O2` applied a height in a view after the
+   target term. The report also counts the messages the filter withheld.
 
 ## 8. Invariants (must hold at the measurement point)
 
 At each target's measurement point, every applicable invariant below MUST hold; a violation is a
-reportable defect. I1-I3 apply to correct nodes in the Twins, restart, database-adapter, and
-state-sync targets, with both compromised halves excluded from the Twins comparisons. I4 applies
+reportable defect. I1-I3 apply to correct nodes in the Twins, restart, database-adapter,
+state-sync, and rollback targets, with both compromised halves excluded from the Twins
+comparisons. I4 applies
 to every target. I7-I8 apply to the probe target. I9 applies to every cluster target that prunes,
 I10 to the state-sync target, and I11 to the database-set target. I12 applies to the probe target
-and to every cluster target.
+and to every cluster target. I13 applies to the restart, database-adapter, state-sync, and
+rollback targets. I14 applies to correct nodes in the Twins, restart, database-adapter,
+state-sync, and rollback targets whose adapter is `any` or `current`, and to the members of
+those adapters in the database-set target. The immutable, keyless, and compact adapters keep no
+keyed state that the workload of R19 can read back, so they read nothing.
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
@@ -555,6 +668,57 @@ and to every cluster target.
   database resolver handed to the network in a cluster target MUST fit
   `stateful::db::p2p::max_payload_size` for the resolver's configuration. An application sizes
   its network from these limits, so a larger payload is one the network refuses.
+- **I13 — Durability bracket across a restart.** In the restart, database-adapter, state-sync,
+  and rollback targets, at every start after the first that does not choose peer state sync, the
+  node MUST resume at or above what was durable and at or below what was in flight. `Applied` is
+  recorded before the database's durability barrier and before the acknowledgement, so it is in
+  flight, not durable; genesis (height 0) is acknowledged through redelivery without being applied.
+  `marshal_durable` is the higher of the previous start's recovered marshal processed height and,
+  when the previous incarnation did not sync and was delivered strictly more than
+  `W = MAX_PENDING_ACKS` distinct heights, its `(len - W)`-th delivered height; `min_durable` is
+  the higher of `marshal_durable` and the previous start's sync height. The sync height is the
+  stateful actor's own record, which it may persist before marshal syncs the matching
+  acknowledgement (genesis when nothing was processed, or a completed peer sync), so it bounds
+  the pair but not marshal alone. The higher of the start's sync height and marshal processed
+  height MUST be at least `min_durable`, and the marshal processed height MUST be at least
+  `marshal_durable`. The sync anchor is this start's sync height when the previous start chose
+  peer state sync (a sync acknowledges the blocks its anchor covers without applying them). If
+  the node was never delivered a block, the previous start carried no sync height or the genesis
+  sync height 0, and this start has no sync anchor, the marshal processed height MUST be absent
+  and the sync height at most 0, and there is no `max_inflight`. Otherwise `max_inflight` is the
+  highest of the previous start's sync height, the sync anchor, every height applied before the
+  start, and 0; the marshal processed height and the sync height MUST be at most `max_inflight`.
+  The first delivery after the start MUST be at least `marshal_durable + 1`, or 0 when
+  `marshal_durable` is absent, and at most `max_inflight + 1`, or 0 when there is no
+  `max_inflight`.
+- **I14 — Applied-state fold.** The keyed workload of `any` and `current` writes, at height `k`,
+  the counter key with the counter's value plus the transition's bump, and the height key of `k`
+  with `k`. Every correct block applies the bump 1, so a node that applied height `h` MUST hold
+  the counter key with `h`, the height key of every `k` in `1..=h` with `k`, and no height key of
+  `h + 1..=m`, where `m` is the highest height the node applied before. This closed form is a
+  function of `h` alone. A fold over a node's `finalized` calls is not the model: those calls
+  skip the heights a peer sync brings in and repeat heights after a crash. The observable is the
+  value `get` returns for each key, read by the correct application in `finalized` while the
+  database holds exactly height `h`, and recorded with the height. Every application of a height
+  reads the counter, the height key of `h`, and the height keys of `h + 1..=m`; the first
+  application after each start, and every application of a height that is a power of two, read
+  every height key of `1..=h`. A read that fails, a counter or a height key of `1..=h` that is
+  absent or holds another value, and a height key of `h + 1..=m` that is present each violate
+  I14. In the database-set target the same closed form holds for every synced member that keeps
+  the keyed workload, at every point §7.5 names, with every height key of `1..=h` read and the
+  absent keys running to the newest height the serving set applied. The canonical root
+  authenticates the operation log but not the index that `get` searches, so a key the index lost
+  or kept after a rewind leaves every root, and with it I2, unchanged. A state that every correct
+  node holds identically wrong is invisible to I2; I14 checks it against the model.
+
+  An I14 failure while I1 and I2 pass means every correct node holds the same wrong state, so the
+  model or the system under test is wrong. It is reported as a candidate defect once it
+  reproduces on a minimal input, its expected values are checked against the closed form for
+  that height, and harness timing is ruled out. A read of the same key after a fresh reopen of
+  the same partitions then classifies it: a fault the reopen clears is in the in-memory index, a
+  fault it reproduces is in the stored state. Both classes are candidate defects. A mismatch
+  traced to the harness, such as a read at a height the database does not hold, is fixed in the
+  harness.
 
 An invariant MUST NOT be disabled, weakened, or narrowed to make a configuration pass. A
 configuration that cannot satisfy one is either a reportable defect or an exclusion recorded in §9;
@@ -568,16 +732,26 @@ no exclusion may be introduced in code.
 - **Contract-violating application faults.** Proposals whose commitments disagree with their
   merkleized result, and replays that disagree with the block replayed, are excluded by A3.
 - **Restarting the compromised identity.** Excluded by R12.
-- **Peer state sync in the Twins, restart, and database-adapter targets.** Those nodes never
-  attach a finalized floor; the state-sync target (R25) and the database-set target (R26) cover
-  the sync path.
+- **Progress after a rollback.** Excluded by R8. A run whose rollback did not stage is reported
+  as vacuous; neither it nor a run that staged but was not superseded before the timeout is a
+  failure.
+- **Delayed delivery in the rollback target.** The rollback partition drops. It never holds a
+  message to deliver it at the rejoin: that would route by time rather than by the message's
+  view (§11). The consensus rollback targets in `consensus/fuzz/experimental` cover held stale
+  messages.
+- **Torn writes at the rollback's leader.** `L`'s crash is an in-runtime abort, which loses every
+  unsynced write. Tearing one node's writes would need a crash of the whole runtime, which
+  crashes all four identities.
+- **Peer state sync in the Twins, restart, database-adapter, and rollback targets.** Those nodes
+  never attach a finalized floor; the state-sync target (R25) and the database-set target (R26)
+  cover the sync path.
 - **Marshal variants other than Standard `Deferred` and Coding `Marshaled`.** `Inline` is
-  unsupported by Stateful. The restart, database-adapter, and state-sync targets run the standard
-  marshal only.
+  unsupported by Stateful. The restart, database-adapter, state-sync, and rollback targets run the
+  standard marshal only.
 - **Multi-database sets under consensus.** Each cluster node manages a single database; the
   database-set target syncs, prunes, and reopens tuple sets with no consensus above them.
-- **Pruning in the Twins targets.** The restart, database-adapter, and state-sync targets prune
-  per R24.
+- **Pruning in the Twins targets.** The restart, database-adapter, state-sync, and rollback
+  targets prune per R24.
 - **Liveness of the late joiner.** A joiner whose sync never completes, because its serving
   nodes pruned the operations it needs or because the run ends first, is a healthy timeout. Only
   the database-set target's bounded convergence check (§7.5) asserts progress.
@@ -608,12 +782,15 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
 
 5. **The regression suite passes.**
    `cargo nextest run -p commonware-glue-fuzz stateful::` runs every fixed-input scenario and
-   reports all tests passing, exercising I1-I4, I6, and I9-I11 (R15; acceptance criterion 2).
+   reports all tests passing, exercising I1-I4, I6, I9-I11, I13, and I14 (R15; acceptance
+   criterion 2). Every fixed input's report, without the read-back counts, is pinned: reading the
+   state back must not change what any run measures.
    The state-sync scenarios include one that interrupts the joiner's sync and one that restarts
    the joiner after its sync completed; the database-set scenarios run every set shape against
    a static history, a moving tip, and peers that answer almost only from the divergent set, and
    keep the fuzzer-found input whose final served height went unannounced as a fixed regression
-   case for the terminal-tip rule of §7.5.
+   case for the terminal-tip rule of §7.5. The rollback scenarios pin the empty input and three
+   fixed inputs. Each of them stages its rollback and sees it superseded.
 
 6. **The fuzz targets build.**
    `cargo +nightly fuzz build --fuzz-dir glue/fuzz <target>` completes with no warnings and no
@@ -646,9 +823,12 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
 
    Each run reports how many correct nodes were observed, how many heights were compared under I1,
    how many database-state comparisons were made under I2, how many verdict pairs were compared
-   under I3, and how many restarts were executed. Across the suite every one of these counts MUST
-   be above zero. A run that stalled and measured nothing MUST be reported as unmeasured, with its
-   reason, and never counted as passing.
+   under I3, how many restarts were executed, and how many read-backs and keys were checked under
+   I14 (`fold_checks`, `fold_keys`; the database-set target reports `read_backs`). Across the
+   suite every one of these counts MUST be above zero. A run that stalled and measured nothing
+   MUST be reported as unmeasured, with its reason, and never counted as passing; a cluster run
+   over `any` or `current`, and a database-set run whose set holds one of them, with no I14
+   read-back is unmeasured too.
 
    As a negative control, an auditor perturbs the database root observed for one correct engine at
    one height, after Stateful's sync-target validation, and confirms the suite fails under I2 while
@@ -656,6 +836,14 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    check does not without relying on an application-level divergence, which Stateful rejects
    earlier. `invariants.rs` MUST NOT be changed for this control: the defect is introduced at the
    observation boundary, not in the check.
+
+   I14 has three negative controls of its own, each a test-only fault that no fuzz input can
+   reach. The shared workload writes the counter one above its value at one height, or skips the
+   height key at one height, on every node: every correct node then holds the same wrong state,
+   so I1 and I2 pass and I14 fails, in a cluster target and in the database-set target, where the
+   serving and synced sets agree and I11 passes too. The value one engine reads at one height is
+   perturbed after the read, at the observation boundary: I14 fails, I1 and I2 pass, and
+   `invariants.rs` is unchanged.
 
 Passing steps 1-7, plus the negative control in step 8, constitutes acceptance of this
 specification.
@@ -679,10 +867,17 @@ reference implementation and may change without amending this document.
   split MUST derive the view from the message itself rather than from ambient state, so that
   routing a message never depends on when it is routed. Channels whose traffic carries no
   determinable view MUST follow the single stated rule required by A1.
+- **Rollback partition.** The rollback partition is not a split. It filters what `L` sends on
+  every view-addressable channel and, when the plan confines `P`, `P`'s notarize and finalize
+  votes. It narrows the recipients of such a message whose view lies in the target term, and
+  takes that view from the message itself. Every other message, including every message whose
+  view cannot be determined, goes where the engine addressed it. The partition never adds a
+  recipient.
 - **Restarts.** A restart MUST retain the node's storage and MUST reuse the identity's key and
   channel registrations. The restart schedule MUST come from the input tape, and the harness MUST
   enforce R12's bound of one correct identity down at a time rather than relying on the schedule to
-  respect it.
+  respect it. In the rollback target the leader's restart is the run's only one, and the
+  harness asserts that no identity was restarted before it.
 - **Observation.** The oracle MUST record what each engine actually delivered and applied, taken
   from the engine's own reporting path, and MUST NOT infer agreement from harness-side bookkeeping
   about what should have been delivered. Records MUST be keyed by engine.

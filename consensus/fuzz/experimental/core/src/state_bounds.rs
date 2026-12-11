@@ -83,6 +83,21 @@ impl fmt::Display for Node {
     }
 }
 
+/// The values of the samples whose name ends in `suffix` for `node` in an encoded
+/// metrics text.
+fn samples<'a>(metrics: &'a str, suffix: &'a str, label: &'a str) -> impl Iterator<Item = &'a str> {
+    metrics.lines().filter_map(move |line| {
+        let (series, value) = line.rsplit_once(' ')?;
+        let (name, labels) = series.split_once('{')?;
+        let labels = labels.strip_suffix('}')?;
+        let named = name == suffix
+            || name
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with('_'));
+        (named && labels.split(',').any(|pair| pair == label)).then_some(value)
+    })
+}
+
 /// Reads the gauge whose name ends in `suffix` for `node` from an encoded metrics
 /// text.
 ///
@@ -92,16 +107,7 @@ impl fmt::Display for Node {
 /// must fail every run instead of leaving the bounds unmeasured.
 pub fn gauge(metrics: &str, suffix: &str, node: &Node) -> u64 {
     let label = node.to_string();
-    let mut samples = metrics.lines().filter_map(|line| {
-        let (series, value) = line.rsplit_once(' ')?;
-        let (name, labels) = series.split_once('{')?;
-        let labels = labels.strip_suffix('}')?;
-        let named = name == suffix
-            || name
-                .strip_suffix(suffix)
-                .is_some_and(|prefix| prefix.ends_with('_'));
-        (named && labels.split(',').any(|pair| pair == label)).then_some(value)
-    });
+    let mut samples = samples(metrics, suffix, &label);
     let Some(value) = samples.next() else {
         panic!("gauge {suffix}{{{label}}} not found");
     };
@@ -112,6 +118,18 @@ pub fn gauge(metrics: &str, suffix: &str, node: &Node) -> u64 {
     value
         .parse()
         .unwrap_or_else(|_| panic!("gauge {suffix}{{{label}}} has the value {value}"))
+}
+
+/// [`gauge`] for a failure message: `None` unless exactly one sample matches
+/// and its value is a whole number. Never panics.
+pub fn find_gauge(metrics: &str, suffix: &str, node: &Node) -> Option<u64> {
+    let label = node.to_string();
+    let mut samples = samples(metrics, suffix, &label);
+    let value = samples.next()?;
+    if samples.next().is_some() {
+        return None;
+    }
+    value.parse().ok()
 }
 
 /// The last view of the term that holds `view`; genesis is its own term.

@@ -12,6 +12,7 @@ use commonware_consensus::{
 };
 use commonware_consensus_fuzz_core::{
     Configuration, FUZZ_LOG_ENV, JournaledVotes, bounds,
+    durability::{ReportedArtifacts, check_reported_durable},
     simplex::Simplex,
     simplex_audit::{AutomatonEvent, Completion, Event, RecordingReporter, summaries},
     types::{Finalization, Notarization, Nullification, ReplicaState},
@@ -995,12 +996,17 @@ where
 
 /// Invariant: reported_votes_durable
 ///
-/// Every own vote of `me` that `reporter` holds (notarize, nullify, finalize) at a
-/// view at or above `journaled.floor` must be in `journaled`. Judges nothing when
-/// the journal is empty (`floor == None`) and nothing below the floor. On the
-/// first missing vote, in the order (view, then notarize, nullify, finalize), it
-/// panics with `Invariant violation: validator {me:?} reported its own {kind} vote
-/// in view {v} before it was durable (journal floor {f})`.
+/// `reporter` holds what an engine with a `Floor::Genesis` start reported (it may span several
+/// incarnations on the same storage); `journaled` is that engine's voter journal read after a
+/// crash. The own votes of `me` (notarize, nullify, finalize), every notarization,
+/// nullification and finalization certificate, and every successful certification in `reporter`
+/// are judged by [`check_reported_durable`]:
+/// nothing reported passes; something reported with an empty journal panics; every vote,
+/// certificate and certification at a view at or above `journaled.floor` must be in the
+/// journal; and the journal's
+/// highest finalization must be at or above the highest reported one. A missing own vote, in the
+/// order (view, then notarize, nullify, finalize), panics with `Invariant violation: validator
+/// {me:?} reported its own {kind} vote in view {v} before it was durable (journal floor {f})`.
 pub fn check_reported_votes_durable<E, S, L>(
     me: &S::PublicKey,
     reporter: &Reporter<E, S, L, Sha256Digest>,
@@ -1010,45 +1016,43 @@ pub fn check_reported_votes_durable<E, S, L>(
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
-    let Some(floor) = journaled.floor else {
-        return;
-    };
-    let mut own: Vec<(View, u8, Option<Sha256Digest>)> = Vec::new();
+    let mut reported = ReportedArtifacts::default();
     for (view, payloads) in reporter.notarizes.lock().iter() {
         for (payload, signers) in payloads {
             if signers.contains(me) {
-                own.push((*view, 0, Some(*payload)));
+                reported.notarizes.insert((*view, *payload));
             }
         }
     }
     for (view, signers) in reporter.nullifies.lock().iter() {
         if signers.contains(me) {
-            own.push((*view, 1, None));
+            reported.nullifies.insert(*view);
         }
     }
     for (view, payloads) in reporter.finalizes.lock().iter() {
         for (payload, signers) in payloads {
             if signers.contains(me) {
-                own.push((*view, 2, Some(*payload)));
+                reported.finalizes.insert((*view, *payload));
             }
         }
     }
-    own.sort();
-    for (view, kind, payload) in own {
-        if view < floor {
-            continue;
-        }
-        let (durable, name) = match (kind, payload) {
-            (0, Some(payload)) => (journaled.notarizes.contains(&(view, payload)), "notarize"),
-            (1, _) => (journaled.nullifies.contains(&view), "nullify"),
-            (_, Some(payload)) => (journaled.finalizes.contains(&(view, payload)), "finalize"),
-            _ => unreachable!("notarize and finalize entries carry a payload"),
-        };
-        assert!(
-            durable,
-            "Invariant violation: validator {me:?} reported its own {name} vote in view {view} before it was durable (journal floor {floor})"
-        );
+    for (view, certificate) in reporter.notarizations.lock().iter() {
+        reported
+            .notarizations
+            .insert((*view, certificate.proposal.payload));
     }
+    for view in reporter.nullifications.lock().keys() {
+        reported.nullifications.insert(*view);
+    }
+    for view in reporter.certifications.lock().keys() {
+        reported.certifications.insert(*view);
+    }
+    for (view, (certificate, _)) in reporter.finalizations.lock().iter() {
+        reported
+            .finalizations
+            .insert((*view, certificate.proposal.payload));
+    }
+    check_reported_durable(me, &reported, journaled);
 }
 
 pub fn check_no_invalid_reports_if_no_faults<E, S, L>(
@@ -4182,9 +4186,59 @@ mod tests {
     }
 
     #[test]
-    fn reported_votes_durable_ignores_an_empty_journal() {
+    fn reported_votes_durable_passes_an_empty_reporter() {
+        let (participants, schemes) = vote_fixture();
+        let reporter = vote_reporter(&participants, &schemes);
+        check_reported_votes_durable(&participants[0], &reporter, &JournaledVotes::default());
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "reported 5 own votes or certificates but its voter journal is empty"
+    )]
+    fn reported_votes_durable_panics_on_own_votes_and_an_empty_journal() {
         let (me, reporter, _) = durable_fixture();
         check_reported_votes_durable(&me, &reporter, &JournaledVotes::default());
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "reported 1 own votes or certificates but its voter journal is empty"
+    )]
+    fn reported_votes_durable_panics_on_a_certificate_and_an_empty_journal() {
+        let (participants, schemes) = vote_fixture();
+        let reporter = vote_reporter(&participants, &schemes);
+        reporter
+            .notarizations
+            .lock()
+            .insert(View::new(5), notarization_activity(&schemes, 5, 4, 1));
+        check_reported_votes_durable(&participants[0], &reporter, &JournaledVotes::default());
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "reported a notarization certificate in view 7 before it was durable (journal floor 5)"
+    )]
+    fn reported_votes_durable_panics_on_a_missing_certificate() {
+        let (me, reporter, journaled) = durable_fixture();
+        let (_, schemes) = vote_fixture();
+        reporter
+            .notarizations
+            .lock()
+            .insert(View::new(7), notarization_activity(&schemes, 7, 6, 1));
+        check_reported_votes_durable(&me, &reporter, &journaled);
+    }
+
+    #[test]
+    fn reported_votes_durable_accepts_a_journaled_certificate() {
+        let (me, reporter, mut journaled) = durable_fixture();
+        let (_, schemes) = vote_fixture();
+        reporter
+            .notarizations
+            .lock()
+            .insert(View::new(7), notarization_activity(&schemes, 7, 6, 1));
+        journaled.notarizations.insert((View::new(7), digest(1)));
+        check_reported_votes_durable(&me, &reporter, &journaled);
     }
 
     #[test]

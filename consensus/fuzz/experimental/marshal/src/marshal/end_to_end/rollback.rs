@@ -1,0 +1,892 @@
+//! Rollback runs of the end-to-end marshal runners
+//! (`exp_marshal_e2e_standard_deferred_cert_mock_rollback` and
+//! `exp_marshal_e2e_coding_cert_mock_rollback`).
+//!
+//! Four honest validators, each with the full marshal stack (standard deferred
+//! or coding), run on a connected, loss-free network under the settings where
+//! marshal promises progress: single-view terms, no lookahead, handoff `Wait`
+//! and the always-accepting application. The armed [`RollbackPlan`] names the
+//! leader `L` of a target view `v`, a peer `P` and two others ([`rollback`]),
+//! and the runner takes these steps (`Schedule`), around `L`'s crash in its
+//! crash block when the plan crashes `L`:
+//!
+//! 1. When a node reaches `v - 2` ([`rollback::reached`]), `L`'s messages to
+//!    the others are held or cut, and with the plan `P` and the others are kept
+//!    apart ([`Controller::stage`]).
+//! 2. When `L` has voted for its proposal for `v`, or [`STAGE_DEADLINE`]
+//!    passes, and after the plan's stage delay, `L` crashes or is kept apart
+//!    from every peer, and `P` meets the others again
+//!    ([`Controller::supersede`]). A crashed `L` is judged at its crash as
+//!    every crash victim of the runner is: its voter journal against what it
+//!    reported, and on the coding stack the shard engines.
+//! 3. Phase `rollback-supersede`: `P` and the others must each report a
+//!    finalization above `v` within the marshal liveness window
+//!    (`MARSHAL_LIVENESS_WINDOW`).
+//! 4. After the plan's downtime, a crashed `L` restarts on its storage, and
+//!    its marshal is judged against what it delivered and returned before the
+//!    crash. Then every pair opens ([`Controller::rejoin`]).
+//! 5. Phase `rollback-rejoin`: all four must deliver one above the highest
+//!    height any of them had delivered, capped at `MAX_REQUIRED`
+//!    ([`TargetPolicy::AdvanceGlobalMax`]), within the same window.
+//!
+//! A phase that misses its window panics with each watched node's state and
+//! the plan. No validator may block another. The runners' safety checks then
+//! run over all four nodes, `L`'s restart included.
+//!
+//! Every node reports through a `DurabilityTap` that names `L`, so it records
+//! `L`'s votes as it saw them and every certificate it reported. The
+//! trigger, `L`'s vote and what the nodes saw of `L`'s proposal
+//! ([`rollback::report`]) are read from these records.
+
+use super::{
+    MAX_REQUIRED,
+    app::ApplicationChoice,
+    block_disrupter::HeightOffset,
+    crash,
+    gray::NO_PROGRESS,
+    input::MarshalDisrupterInput,
+    runner::{
+        MARSHAL_LIVENESS_WINDOW, POLL, delivered, run_coding_disrupter, run_standard_disrupter,
+        signer_of, wait_for_targets,
+    },
+    twins::{PublicKeyOf, SchemeOf, stack::stall_state},
+};
+use commonware_consensus::{
+    Block, Handoff,
+    marshal::mocks::{application::Application, harness::LINK},
+    simplex::ForwardPolicy,
+    types::{Epoch, Participant, TermLength, View, ViewDelta},
+};
+use commonware_consensus_fuzz_core::{
+    FUZZ_LOG_ENV,
+    durability::ReportedArtifacts,
+    fault_log,
+    progress::{self, HealMode, Phase, TargetPolicy},
+    rollback::{self, Controller, NODES, Roles, RollbackInput, RollbackPlan, Sighting},
+    simplex::Simplex,
+    state_bounds,
+    strategy::StrategyChoice,
+    utils::{Partition, apply_partition},
+};
+use commonware_cryptography::{Digest, PublicKey};
+use commonware_p2p::simulated::Oracle;
+use commonware_runtime::{Clock as _, deterministic};
+use commonware_utils::sync::Mutex;
+use rand::RngExt as _;
+pub(super) use rollback::armed;
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+
+/// How long a run waits for `L`'s vote for its proposal once the stage
+/// starts. A run whose `L` has not voted by then goes on, and is vacuous.
+pub const STAGE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How often a run reads the nodes' records while it waits for the trigger or
+/// for `L`'s vote.
+const RECORD_POLL: Duration = Duration::from_millis(1);
+
+/// The runtime deadline of a run with the armed plan, or `None` without one:
+/// [`progress::DEADLINE_MARGIN`] after the longest a passing run takes. That is
+/// the trigger wait and both phases, each at most `MARSHAL_LIVENESS_WINDOW`,
+/// the stage deadline, and the plan's stage delay and downtime. A phase that
+/// misses its window fails first, by name.
+pub(super) fn runtime_timeout() -> Option<Duration> {
+    rollback::armed().map(|plan| {
+        MARSHAL_LIVENESS_WINDOW * 3
+            + STAGE_DEADLINE
+            + plan.stage_delay
+            + plan.down
+            + progress::DEADLINE_MARGIN
+    })
+}
+
+/// The runner input and the plan of a rollback input.
+///
+/// The base stream gives the forwarding policy and the seed of the runtime's
+/// tape. The rest is fixed to the settings under which marshal promises
+/// progress: a connected network without degraded links, single-view terms, no
+/// lookahead, handoff `Wait`, the always-accepting application and no forged
+/// heights. A rollback run reads no target from its input
+/// (`required_containers`). The rollback stream gives the plan.
+pub fn decode(input: &RollbackInput) -> (MarshalDisrupterInput, RollbackPlan) {
+    let mut base = input.base();
+    let forwarding = match base.random_range(0..3u8) {
+        0 => ForwardPolicy::Disabled,
+        1 => ForwardPolicy::SilentVoters,
+        _ => ForwardPolicy::SilentLeader,
+    };
+    let raw_bytes = base.random_range(0..=u64::MAX).to_le_bytes().to_vec();
+    let run = MarshalDisrupterInput {
+        raw_bytes,
+        required_containers: MAX_REQUIRED,
+        term_length: TermLength::ONE,
+        optimistic_views: ViewDelta::zero(),
+        handoff: Handoff::Wait,
+        height_offset: HeightOffset::Zero,
+        application: ApplicationChoice::AlwaysAccept,
+        degraded_network: false,
+        partition: Partition::Connected,
+        strategy: StrategyChoice::AnyScope,
+        forwarding,
+    };
+    (run, RollbackPlan::draw(&mut input.rollback()))
+}
+
+/// Runs `f` on `input` with `plan` armed on this thread, printing both first
+/// with `CONSENSUS_FUZZ_LOG` set.
+fn run<R>(
+    input: MarshalDisrupterInput,
+    plan: RollbackPlan,
+    f: impl FnOnce(MarshalDisrupterInput) -> R,
+) -> R {
+    if std::env::var_os(FUZZ_LOG_ENV).is_some() {
+        eprintln!("marshal rollback: input={input:?} plan={plan}");
+    }
+    rollback::run(plan, || f(input))
+}
+
+/// Fuzz entry of `exp_marshal_e2e_standard_deferred_cert_mock_rollback`: the
+/// standard runner with the deferred wrapper on the input of [`decode`], its
+/// plan armed. Crypto: `P`.
+pub fn fuzz_marshal_standard_rollback<P: Simplex>(input: RollbackInput) {
+    let (input, plan) = decode(&input);
+    run(input, plan, |input| {
+        let _ = run_standard_disrupter::<P>(input, None, None, None);
+    });
+}
+
+/// Fuzz entry of `exp_marshal_e2e_coding_cert_mock_rollback`: the coding runner
+/// on the input of [`decode`], its plan armed. Crypto: `P`.
+pub fn fuzz_marshal_coding_rollback<P>(input: RollbackInput)
+where
+    P: Simplex,
+    SchemeOf<P>:
+        commonware_consensus::simplex::scheme::Scheme<super::coding_stack::CommitmentOf<P>>,
+{
+    let (input, plan) = decode(&input);
+    run(input, plan, |input| {
+        let _ = run_coding_disrupter::<P>(input, false, None);
+    });
+}
+
+/// The steps of an armed rollback plan on a marshal run (see the module docs),
+/// whose nodes record what they report as digests of type `D`.
+pub(super) struct Driver<K: PublicKey, D: Digest> {
+    plan: RollbackPlan,
+    view: View,
+    roles: Roles,
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+    controller: Controller<K>,
+    participants: Vec<K>,
+    /// `L`'s signer index, which every node's record names.
+    leader: Participant,
+    /// What each node recorded, by participant index.
+    records: Vec<Arc<Mutex<ReportedArtifacts<D>>>>,
+}
+
+/// The driver of the armed plan, or `None` without one, for a run on the
+/// network of `oracle`, whose participants are `participants` with `schemes`
+/// in the same order, and whose engines use `P`'s elector with `term_length`
+/// and `optimistic_views` in epoch zero. Records the target in
+/// [`rollback::report`].
+pub(super) fn arm<P: Simplex, D: Digest>(
+    oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    schemes: &[SchemeOf<P>],
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+) -> Option<Box<Driver<PublicKeyOf<P>, D>>> {
+    let plan = rollback::armed()?;
+    let leaders =
+        rollback::leaders::<P>(participants, term_length, optimistic_views, Epoch::zero());
+    let (view, roles) = rollback::target(&plan, term_length, optimistic_views, leaders);
+    let controller = Controller::new(view, roles, oracle, participants, &LINK);
+    Some(Box::new(Driver {
+        plan,
+        view,
+        roles,
+        term_length,
+        optimistic_views,
+        controller,
+        participants: participants.to_vec(),
+        leader: signer_of::<P>(&schemes[roles.leader]),
+        records: participants
+            .iter()
+            .map(|_| Arc::new(Mutex::new(ReportedArtifacts::default())))
+            .collect(),
+    }))
+}
+
+impl<K: PublicKey, D: Digest> Driver<K, D> {
+    /// Waits until a node reaches the trigger view.
+    ///
+    /// # Panics
+    ///
+    /// Panics when no node reaches it within the marshal liveness window.
+    async fn trigger(&self, context: &deterministic::Context) {
+        let trigger = rollback::trigger(self.view, self.optimistic_views);
+        let window = MARSHAL_LIVENESS_WINDOW;
+        if !poll_until(context, context.current() + window, RECORD_POLL, || {
+            self.records
+                .iter()
+                .any(|record| reached(&record.lock(), trigger, self.term_length))
+        })
+        .await
+        {
+            panic!(
+                "{NO_PROGRESS} within {window:?}: phase=rollback-trigger; trigger={trigger} rollback={}",
+                rollback::describe().unwrap_or_default()
+            );
+        }
+    }
+
+    /// The stage, then `L`'s vote for its proposal (or [`STAGE_DEADLINE`]),
+    /// then the plan's stage delay.
+    async fn stage(&mut self, context: &deterministic::Context) {
+        self.controller.stage(context, self.plan.isolate_peer).await;
+        let (leader, view) = (self.roles.leader, self.view);
+        poll_until(
+            context,
+            context.current() + STAGE_DEADLINE,
+            RECORD_POLL,
+            || voted(&self.records[leader].lock(), view),
+        )
+        .await;
+        context.sleep(self.plan.stage_delay).await;
+    }
+
+    /// The supersede step, then phase `rollback-supersede`, then the plan's
+    /// downtime; records what the nodes saw of `L`'s proposal.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the phase misses its window.
+    async fn supersede<BL: Block>(
+        &mut self,
+        context: &deterministic::Context,
+        apps: &[(usize, Application<BL>)],
+        stack: &str,
+    ) {
+        self.controller.supersede(context, !self.plan.crash).await;
+        let healthy: Vec<usize> = (0..NODES)
+            .filter(|node| *node != self.roles.leader)
+            .collect();
+        let finalized = |node: usize| finalized(&self.records[node].lock());
+        let baselines: Vec<u64> = healthy.iter().map(|node| finalized(*node)).collect();
+        let watches = progress::watch(
+            &healthy,
+            &baselines,
+            TargetPolicy::Fixed(self.view.get() + 1),
+        );
+        let phase = Phase {
+            failure: NO_PROGRESS,
+            name: "rollback-supersede",
+            since: context.current(),
+            window: MARSHAL_LIVENESS_WINDOW,
+            mode: HealMode::Progress,
+        };
+        let reached = poll_until(context, phase.since + phase.window, POLL, || {
+            watches
+                .iter()
+                .all(|watch| finalized(watch.node) >= watch.target)
+        })
+        .await;
+        progress::conclude(&phase, &watches, reached, finalized, |_| {
+            Some(self.stall(context, apps, stack))
+        });
+        rollback::record_phase("rollback-supersede", &watches, fault_log::now(context));
+        context.sleep(self.plan.down).await;
+        rollback::record_sighting(self.sighting());
+    }
+
+    /// The rejoin, then phase `rollback-rejoin`, then the check that no
+    /// validator blocked another.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the phase misses its window, or when a validator blocked
+    /// another.
+    async fn rejoin<BL: Block>(
+        &mut self,
+        context: &deterministic::Context,
+        oracle: &Oracle<K, deterministic::Context>,
+        apps: &[(usize, Application<BL>)],
+        stack: &str,
+    ) {
+        self.controller.rejoin(context).await;
+        let nodes: Vec<usize> = (0..NODES).collect();
+        let baselines: Vec<u64> = nodes.iter().map(|node| delivered(apps, *node)).collect();
+        let watches = progress::watch(
+            &nodes,
+            &baselines,
+            TargetPolicy::AdvanceGlobalMax {
+                cap: Some(MAX_REQUIRED),
+            },
+        );
+        let phase = Phase {
+            failure: NO_PROGRESS,
+            name: "rollback-rejoin",
+            since: context.current(),
+            window: MARSHAL_LIVENESS_WINDOW,
+            mode: HealMode::Progress,
+        };
+        let targets: Vec<(usize, u64)> = watches
+            .iter()
+            .map(|watch| (watch.node, watch.target))
+            .collect();
+        let reached = wait_for_targets(context, apps, &targets, phase.window).await;
+        progress::conclude(
+            &phase,
+            &watches,
+            reached,
+            |node| delivered(apps, node),
+            |_| Some(self.stall(context, apps, stack)),
+        );
+        rollback::record_phase("rollback-rejoin", &watches, fault_log::now(context));
+        #[cfg(test)]
+        if tests::capturing_stall() {
+            tests::record_stall(self.stall(context, apps, stack));
+        }
+
+        let blocked = oracle.blocked().await.expect("the network runs");
+        assert!(
+            blocked.is_empty(),
+            "marshal rollback: a validator blocked another: {blocked:?} stack={{{stack}}} rollback={}",
+            rollback::describe().unwrap_or_default()
+        );
+    }
+
+    /// What the nodes recorded of `L`'s proposal for the target view.
+    fn sighting(&self) -> Sighting {
+        let view = self.view;
+        let saw = |node: usize| voted(&self.records[node].lock(), view);
+        let Roles {
+            leader,
+            peer,
+            others,
+        } = self.roles;
+        Sighting {
+            proposed: saw(leader),
+            peer_saw: saw(peer),
+            others_saw: others.iter().any(|other| saw(*other)),
+            notarized: self.records.iter().any(|record| {
+                record
+                    .lock()
+                    .notarizations
+                    .iter()
+                    .any(|(notarized, _)| *notarized == view)
+            }),
+            nullified: others
+                .iter()
+                .any(|other| self.records[*other].lock().nullifications.contains(&view)),
+        }
+    }
+
+    /// The state a stalled phase reports for the marshal stack `stack`.
+    fn stall<BL: Block>(
+        &self,
+        context: &deterministic::Context,
+        apps: &[(usize, Application<BL>)],
+        stack: &str,
+    ) -> String {
+        stall_state(
+            context,
+            apps,
+            |node| state_bounds::Node::public_key(&self.participants[node]),
+            stack,
+        )
+    }
+}
+
+/// What a runner's crash block does to its victim, whose records are digests
+/// of type `D`: the armed crash, or the steps of an armed rollback around the
+/// crash of `L`.
+pub(super) enum Schedule<K: PublicKey, D: Digest> {
+    /// The armed crash's plan.
+    Crash(crash::Plan),
+    /// The armed rollback.
+    Rollback(Box<Driver<K, D>>),
+}
+
+impl<K: PublicKey, D: Digest> Schedule<K, D> {
+    /// The node the schedule is about: the crash victim, or `L`.
+    pub(super) fn victim(&self) -> usize {
+        match self {
+            Self::Crash(plan) => plan.victim,
+            Self::Rollback(driver) => driver.roles.leader,
+        }
+    }
+
+    /// Whether the crash block crashes node `idx`.
+    pub(super) fn crashes(&self, idx: usize) -> bool {
+        self.victim() == idx
+            && match self {
+                Self::Crash(_) => true,
+                Self::Rollback(driver) => driver.plan.crash,
+            }
+    }
+
+    /// Whether this is a rollback.
+    pub(super) const fn rollback(&self) -> bool {
+        matches!(self, Self::Rollback(_))
+    }
+
+    /// Whether this is a rollback that keeps `L` apart instead of crashing it:
+    /// the runner takes its steps without the crash block
+    /// ([`Self::without_crash`]).
+    pub(super) fn apart(&self) -> bool {
+        matches!(self, Self::Rollback(driver) if !driver.plan.crash)
+    }
+
+    /// How long the victim's application takes to acknowledge one delivery
+    /// before its crash.
+    pub(super) const fn ack_delay(&self) -> Duration {
+        match self {
+            Self::Crash(plan) => plan.ack_delay,
+            Self::Rollback(_) => Duration::ZERO,
+        }
+    }
+
+    /// What node `idx` records of what it reports: under a rollback, `L`'s
+    /// notarize votes and every certificate.
+    pub(super) fn record(
+        &self,
+        idx: usize,
+    ) -> Option<(Participant, Arc<Mutex<ReportedArtifacts<D>>>)> {
+        match self {
+            Self::Crash(_) => None,
+            Self::Rollback(driver) => Some((driver.leader, driver.records[idx].clone())),
+        }
+    }
+
+    /// Until the crash block reads the victim: the crash's lead-in, or until a
+    /// node reaches the trigger view.
+    pub(super) async fn lead_in(&mut self, context: &deterministic::Context) {
+        match self {
+            Self::Crash(plan) => context.sleep(plan.start).await,
+            Self::Rollback(driver) => driver.trigger(context).await,
+        }
+    }
+
+    /// From the read to the crash: the crash's cut and isolation, or the
+    /// stage, `L`'s vote and the stage delay.
+    pub(super) async fn cut(
+        &mut self,
+        context: &deterministic::Context,
+        oracle: &Oracle<K, deterministic::Context>,
+        participants: &[K],
+    ) {
+        match self {
+            Self::Crash(plan) => {
+                apply_partition(oracle, participants, Some(&plan.cut), &LINK).await;
+                context.sleep(plan.isolate).await;
+            }
+            Self::Rollback(driver) => driver.stage(context).await,
+        }
+    }
+
+    /// While the victim is down: the crash's downtime, or the supersede step,
+    /// phase `rollback-supersede` and the plan's downtime.
+    pub(super) async fn down<BL: Block>(
+        &mut self,
+        context: &deterministic::Context,
+        apps: &[(usize, Application<BL>)],
+        stack: &str,
+    ) {
+        match self {
+            Self::Crash(plan) => context.sleep(plan.down).await,
+            Self::Rollback(driver) => driver.supersede(context, apps, stack).await,
+        }
+    }
+
+    /// After the victim's restart: nothing for a crash; under a rollback, the
+    /// rejoin, phase `rollback-rejoin` and the check that no validator blocked
+    /// another.
+    pub(super) async fn heal<BL: Block>(
+        &mut self,
+        context: &deterministic::Context,
+        oracle: &Oracle<K, deterministic::Context>,
+        apps: &[(usize, Application<BL>)],
+        stack: &str,
+    ) {
+        if let Self::Rollback(driver) = self {
+            driver.rejoin(context, oracle, apps, stack).await;
+        }
+    }
+
+    /// Every step of a schedule whose victim is not crashed, in order.
+    pub(super) async fn without_crash<BL: Block>(
+        &mut self,
+        context: &deterministic::Context,
+        oracle: &Oracle<K, deterministic::Context>,
+        participants: &[K],
+        apps: &[(usize, Application<BL>)],
+        stack: &str,
+    ) {
+        self.lead_in(context).await;
+        self.cut(context, oracle, participants).await;
+        self.down(context, apps, stack).await;
+        self.heal(context, oracle, apps, stack).await;
+    }
+}
+
+/// Whether `record` holds a notarize vote for `view`.
+fn voted<D: Digest>(record: &ReportedArtifacts<D>, view: View) -> bool {
+    record.notarizes.iter().any(|(voted, _)| *voted == view)
+}
+
+/// Whether `record` has reached `trigger` in terms of `term_length`
+/// ([`rollback::reached`]).
+fn reached<D: Digest>(
+    record: &ReportedArtifacts<D>,
+    trigger: View,
+    term_length: TermLength,
+) -> bool {
+    rollback::reached(
+        trigger,
+        term_length,
+        record
+            .notarizations
+            .iter()
+            .chain(&record.finalizations)
+            .map(|(view, _)| *view),
+        record.nullifications.iter().copied(),
+    )
+}
+
+/// The highest view `record` holds a finalization for; 0 for none.
+fn finalized<D: Digest>(record: &ReportedArtifacts<D>) -> u64 {
+    record.max_finalized().map_or(0, View::get)
+}
+
+/// Waits until `done` holds, reading it every `poll`, and returns whether it
+/// held by `deadline`.
+async fn poll_until(
+    context: &deterministic::Context,
+    deadline: SystemTime,
+    poll: Duration,
+    mut done: impl FnMut() -> bool,
+) -> bool {
+    loop {
+        if done() {
+            return true;
+        }
+        if context.current() >= deadline {
+            return false;
+        }
+        context.sleep(poll).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_consensus_fuzz_core::{
+        SimplexCertificateMock,
+        rollback::{DOWN_STEP, Event, MAX_DOWN_STEPS, Report, STAGE_DELAYS_MS},
+    };
+
+    type P = SimplexCertificateMock;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Stack {
+        Standard,
+        Coding,
+    }
+
+    const STACKS: [Stack; 2] = [Stack::Standard, Stack::Coding];
+
+    std::thread_local! {
+        /// Whether a [`StallCapture`] on this thread asks the rejoin phase to
+        /// read [`Driver::stall`]. Off otherwise: the read encodes the
+        /// metrics, an auditor event a fuzz run does not have.
+        static CAPTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The state [`Driver::stall`] gave at the end of the last captured
+        /// rejoin phase on this thread.
+        static STALL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Whether the rejoin phase reads [`Driver::stall`] for a test.
+    pub(super) fn capturing_stall() -> bool {
+        CAPTURE.with(std::cell::Cell::get)
+    }
+
+    /// Records what [`Driver::stall`] reports, read at the end of a passing
+    /// rejoin phase under a [`StallCapture`].
+    pub(super) fn record_stall(state: String) {
+        STALL.with(|stall| *stall.borrow_mut() = Some(state));
+    }
+
+    /// While alive, asks the rejoin phases on this thread to record
+    /// [`Driver::stall`]; on drop, also on unwind, clears the request and the
+    /// record.
+    struct StallCapture;
+
+    impl StallCapture {
+        fn new() -> Self {
+            STALL.with(|stall| stall.borrow_mut().take());
+            CAPTURE.with(|capture| capture.set(true));
+            Self
+        }
+
+        /// Takes the state the last rejoin phase recorded.
+        fn take(&self) -> Option<String> {
+            STALL.with(|stall| stall.borrow_mut().take())
+        }
+    }
+
+    impl Drop for StallCapture {
+        fn drop(&mut self) {
+            CAPTURE.with(|capture| capture.set(false));
+            STALL.with(|stall| stall.borrow_mut().take());
+        }
+    }
+
+    /// Runs `input` on `stack` with `plan` armed; returns the auditor state.
+    fn rollback_run(stack: Stack, input: MarshalDisrupterInput, plan: RollbackPlan) -> String {
+        run(input, plan, |input| match stack {
+            Stack::Standard => run_standard_disrupter::<P>(input, None, None, None).0,
+            Stack::Coding => run_coding_disrupter::<P>(input, false, None).0,
+        })
+    }
+
+    /// Runs the entry of `stack` on `input`.
+    fn entry(stack: Stack, input: RollbackInput) {
+        match stack {
+            Stack::Standard => fuzz_marshal_standard_rollback::<P>(input),
+            Stack::Coding => fuzz_marshal_coding_rollback::<P>(input),
+        }
+    }
+
+    /// Checks the report of a passing run of `plan`: the three steps in order,
+    /// both phases passed, `L` left out of the first, and `L`'s proposal
+    /// reached only `P` before the others nullified the target view.
+    fn check_report(plan: RollbackPlan) -> Report {
+        let report = rollback::report();
+        assert_eq!(report.plan, Some(plan));
+        let (view, roles) = report.target.expect("the run chose a target");
+        let times: Vec<Duration> = report
+            .events
+            .iter()
+            .map(|event| match event {
+                Event::Stage { at } | Event::Supersede { at } | Event::Rejoin { at } => *at,
+            })
+            .collect();
+        assert!(
+            matches!(
+                report.events.as_slice(),
+                [
+                    Event::Stage { .. },
+                    Event::Supersede { .. },
+                    Event::Rejoin { .. }
+                ]
+            ),
+            "{report:?}"
+        );
+        assert!(times.is_sorted(), "{report:?}");
+        assert_eq!(report.phases.len(), 2, "{report:?}");
+        let (name, supersede, _) = &report.phases[0];
+        assert_eq!(*name, "rollback-supersede");
+        assert_eq!(supersede.len(), 3, "{report:?}");
+        assert!(supersede.iter().all(|watch| watch.node != roles.leader));
+        assert!(supersede.iter().all(|watch| watch.target == view.get() + 1));
+        let (name, rejoin, _) = &report.phases[1];
+        assert_eq!(*name, "rollback-rejoin");
+        assert_eq!(rejoin.len(), 4, "{report:?}");
+        assert!(rejoin.iter().all(|watch| watch.target <= MAX_REQUIRED));
+        assert!(report.superseded(), "{report:?}");
+        if !plan.cut {
+            assert!(report.held > 0, "{report:?}");
+        }
+        report
+    }
+
+    /// The pinned outcome of a run: the target view, `L`, `P`, the target of
+    /// the second phase and the messages the hold queued.
+    fn pinned(report: &Report) -> (u64, usize, usize, u64, usize) {
+        let (view, roles) = report.target.expect("the run chose a target");
+        (
+            view.get(),
+            roles.leader,
+            roles.peer,
+            report.phases[1].1[0].target,
+            report.held,
+        )
+    }
+
+    #[test]
+    fn decoding_keeps_the_run_on_marshal_liveness_settings() {
+        let mut forwarding = std::collections::BTreeSet::new();
+        for seed in 0u16..200 {
+            let (run, _) = decode(&RollbackInput::new(seed.to_le_bytes().to_vec()));
+            assert_eq!(run.term_length, TermLength::ONE);
+            assert_eq!(run.optimistic_views, ViewDelta::zero());
+            assert_eq!(run.handoff, Handoff::Wait);
+            assert_eq!(run.application, ApplicationChoice::AlwaysAccept);
+            assert_eq!(run.height_offset, HeightOffset::Zero);
+            assert_eq!(run.partition, Partition::Connected);
+            assert!(!run.degraded_network);
+            assert_eq!(run.raw_bytes.len(), 8);
+            forwarding.insert(format!("{:?}", run.forwarding));
+        }
+        assert_eq!(forwarding.len(), 3);
+    }
+
+    #[test]
+    fn the_empty_input_stages_and_supersedes() {
+        let outcomes: Vec<_> = STACKS
+            .into_iter()
+            .map(|stack| {
+                let input = RollbackInput::new(Vec::new());
+                let (_, plan) = decode(&input);
+                entry(stack, input);
+                pinned(&check_report(plan))
+            })
+            .collect();
+        assert_eq!(outcomes, [(6, 2, 1, 9, 18), (6, 2, 1, 9, 20)]);
+    }
+
+    /// The three fixed plans: together, with the empty input's, every value of
+    /// every plan dimension but the stage delays and downtimes, which are
+    /// sampled. A plan that holds `L`'s messages and keeps `L` apart stages
+    /// only with a stage delay above the latency of `LINK` (100 ms): a vote of
+    /// `L` still on its way when the supersede step holds every pair of `L`
+    /// reaches `P` only at the rejoin, and the run is vacuous. The second plan
+    /// takes 200 ms.
+    fn plans() -> [RollbackPlan; 3] {
+        [
+            RollbackPlan {
+                term_offset: 1,
+                peer: 0,
+                cut: true,
+                isolate_peer: false,
+                crash: true,
+                stage_delay: Duration::ZERO,
+                down: Duration::ZERO,
+            },
+            RollbackPlan {
+                term_offset: 2,
+                peer: 1,
+                cut: false,
+                isolate_peer: true,
+                crash: false,
+                stage_delay: Duration::from_millis(STAGE_DELAYS_MS[6]),
+                down: DOWN_STEP,
+            },
+            RollbackPlan {
+                term_offset: 3,
+                peer: 2,
+                cut: true,
+                isolate_peer: true,
+                crash: false,
+                stage_delay: Duration::from_millis(STAGE_DELAYS_MS[5]),
+                down: DOWN_STEP * u32::from(MAX_DOWN_STEPS),
+            },
+        ]
+    }
+
+    #[test]
+    fn every_plan_dimension_stages_and_supersedes() {
+        let mut outcomes = Vec::new();
+        for stack in STACKS {
+            for (seed, plan) in plans().into_iter().enumerate() {
+                let (run, _) = decode(&RollbackInput::new(vec![seed as u8; 8]));
+                rollback_run(stack, run, plan);
+                outcomes.push(pinned(&check_report(plan)));
+            }
+        }
+        assert_eq!(
+            outcomes,
+            [
+                (3, 3, 0, 4, 0),
+                (4, 0, 2, 5, 75),
+                (5, 1, 3, 7, 0),
+                (3, 3, 0, 4, 0),
+                (4, 0, 2, 5, 79),
+                (5, 1, 3, 7, 0),
+            ]
+        );
+    }
+
+    /// A plan that holds `L`'s messages and keeps `L` apart with no stage
+    /// delay holds `L`'s vote while it is still on its way to `P`: the run
+    /// passes both phases and the safety checks, and its report counts it
+    /// vacuous rather than superseded.
+    #[test]
+    fn a_held_vote_of_a_leader_kept_apart_is_vacuous() {
+        let plan = RollbackPlan {
+            term_offset: 1,
+            peer: 0,
+            cut: false,
+            isolate_peer: false,
+            crash: false,
+            stage_delay: Duration::ZERO,
+            down: Duration::ZERO,
+        };
+        for stack in STACKS {
+            let (run, _) = decode(&RollbackInput::new(vec![3; 8]));
+            rollback_run(stack, run, plan);
+            let report = rollback::report();
+            let sighting = report.sighting.expect("the run recorded a sighting");
+            assert!(report.vacuous(), "{stack:?} {report:?}");
+            assert!(!report.superseded(), "{stack:?} {report:?}");
+            assert!(
+                sighting.proposed && !sighting.peer_saw,
+                "{stack:?} {report:?}"
+            );
+            assert_eq!(report.phases.len(), 2, "{stack:?} {report:?}");
+            assert!(report.held > 0, "{stack:?} {report:?}");
+        }
+    }
+
+    /// The state a stalled phase would report names every node with the view
+    /// its engine reports, so [`Driver::stall`] reads each engine under its
+    /// own key, and names the stack.
+    #[test]
+    fn a_stall_names_every_node_and_its_view() {
+        for stack in STACKS {
+            let capture = StallCapture::new();
+            entry(stack, RollbackInput::new(Vec::new()));
+            let state = capture
+                .take()
+                .expect("the rejoin phase recorded its stall state");
+            for node in 0..NODES {
+                assert!(
+                    state.contains(&format!("node{node}=[")),
+                    "{stack:?} {state}"
+                );
+                let view = state
+                    .split(&format!("node{node}="))
+                    .nth(2)
+                    .and_then(|rest| rest.split([' ', '}']).next())
+                    .unwrap_or_default();
+                assert!(view.parse::<u64>().is_ok(), "{stack:?} node{node}: {state}");
+            }
+            assert!(state.contains(" stack={"), "{stack:?} {state}");
+        }
+    }
+
+    /// Replaying gives the same auditor state and report. A run without a
+    /// [`StallCapture`] reads no stall state: it records none, and its auditor
+    /// state differs from a captured run's, whose read is one more event.
+    #[test]
+    fn replaying_an_input_gives_the_same_run() {
+        let input = RollbackInput::new((0u8..64).collect());
+        let (run, plan) = decode(&input);
+        for stack in STACKS {
+            let first = rollback_run(stack, run.clone(), plan);
+            let report = rollback::report();
+            let second = rollback_run(stack, run.clone(), plan);
+            assert_eq!(first, second, "{stack:?}");
+            assert_eq!(report, rollback::report(), "{stack:?}");
+            assert!(STALL.with(|stall| stall.borrow().is_none()), "{stack:?}");
+            let capture = StallCapture::new();
+            let captured = rollback_run(stack, run.clone(), plan);
+            assert!(capture.take().is_some(), "{stack:?}");
+            assert_ne!(first, captured, "{stack:?}");
+        }
+    }
+}

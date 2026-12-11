@@ -861,14 +861,17 @@ mod tests {
         let mut stage = input(102, 2, N4F0C4);
         stage.term_length = TermLength::new(commonware_utils::NZU32!(3));
         stage.handoff = Handoff::Stage(());
+        // A connected run waits for its finalizers within a progress window
+        // (`connected_window`); the alarm of that window is part of its schedule.
         let standard = [
-            (connected, "be7a0558"),
-            // The adaptive cut heals at its GST and checks progress after it; the
-            // alarm of its post-GST window changes the schedule of the runtime.
-            (adaptive, "3f4f3005"),
-            (honest, "c3adbdf0"),
-            (vote, "98c0e330"),
-            (stage, "57e82ee5"),
+            (connected, "bbc242a4"),
+            // The adaptive cut heals at its GST (capped at `SIMPLEX_GST_MAX`,
+            // 5 s) or earlier when its fault scheduler finishes, then checks
+            // post-GST progress.
+            (adaptive, "2b0bb453"),
+            (honest, "e313f720"),
+            (vote, "f7675e28"),
+            (stage, "722a37a8"),
         ];
         for (input, expected) in standard {
             for happens_before in [false, true] {
@@ -886,8 +889,10 @@ mod tests {
         }
         let mut twins = input(13, 3, N4F1C3);
         twins.strategy = small;
+        // A campaign waits for its post-prefix finalizations within a progress
+        // window (`twins_window`); the alarm of that window is part of its schedule.
         for (role, expected) in [
-            (TwinsRole::Campaign, "32d28146"),
+            (TwinsRole::Campaign, "b4eaece8"),
             (TwinsRole::Mutator, "8a55e196"),
         ] {
             let input = twins.clone();
@@ -927,7 +932,7 @@ mod tests {
         let mut connected = input(7, 3, N4F1C3);
         connected.raw_bytes = 7u64.to_be_bytes().to_vec();
         let quiet = input(11, 2, N4F0C4);
-        for (input, unclogged) in [(connected, "be7a0558"), (quiet, "c3adbdf0")] {
+        for (input, unclogged) in [(connected, "bbc242a4"), (quiet, "e313f720")] {
             let clogged = Clogged {
                 inner: input,
                 plan: plan.clone(),
@@ -966,7 +971,7 @@ mod tests {
             fault_rounds_bound: 3,
         };
         for (role, unclogged) in [
-            (TwinsRole::Campaign, "32d28146"),
+            (TwinsRole::Campaign, "b4eaece8"),
             (TwinsRole::Mutator, "8a55e196"),
         ] {
             let clogged = Clogged {
@@ -1004,10 +1009,11 @@ mod tests {
     }
 
     /// The auditor states of ordinary notarize-omission runs on the harness before its
-    /// entry had a prefix hook.
+    /// entry had a prefix hook. Each waits for its finalizers within a progress
+    /// window (`connected_window`), whose alarm is part of its schedule.
     #[test]
     fn ordinary_omission_runs_are_unchanged() {
-        for (raw_bytes, expected) in [(vec![0, 7, 7], "84d97b6c"), (vec![2, 9, 9], "383572ff")] {
+        for (raw_bytes, expected) in [(vec![0, 7, 7], "f8d8671e"), (vec![2, 9, 9], "5cb67b65")] {
             let mut input = input(0, 4, N4F0C4);
             let victim = usize::from(raw_bytes[0]);
             input.raw_bytes = raw_bytes;

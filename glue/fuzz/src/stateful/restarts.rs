@@ -18,6 +18,7 @@ use super::{
     marshal::Standard,
     runner::{self, CorrectEngine, NodeConfig, Outcome, RunReport},
     stack::round_robin,
+    yielding_sync,
 };
 use commonware_consensus::types::View;
 use commonware_macros::select;
@@ -53,6 +54,8 @@ pub(super) fn execute<B: Backend>(
 ) -> RunReport {
     let entropy = input.raw_bytes.clone();
     let config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
+    // Every engine restarts, so its syncs wait and a crash can land in one.
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     deterministic::Runner::new(config).start(|context| run::<B>(context, target, input, entropy))
 }
 
@@ -223,6 +226,99 @@ mod tests {
         let first = run_stateful_restarts(input(3, 2, 2, 21));
         let second = run_stateful_restarts(input(3, 2, 2, 21));
         assert_eq!(first, second, "replaying an input changed what it measured");
+    }
+
+    /// Every fixed input of this module measures what it is pinned to
+    /// measure.
+    #[test]
+    fn fixed_inputs_measure_as_pinned() {
+        let mut unpruned = input(4, 1, 1, 19);
+        unpruned.prune = None;
+        let measured: Vec<String> = [
+            input(2, 1, 1, 0),
+            input(3, 1, 3, 5),
+            input(2, 4, 2, 9),
+            input(6, 2, 2, 13),
+            input(8, 1, 2, 17),
+            unpruned,
+            input(3, 2, 2, 21),
+        ]
+        .into_iter()
+        .map(|input| runner::pins::cluster(&run_stateful_restarts(input)))
+        .collect();
+        runner::pins::assert_pinned(
+            &measured,
+            &[
+                "suffix 4 6 0 12 13 17 0 0 0 1",
+                "suffix 4 21 0 57 42 77 56 0 0 3",
+                "suffix 4 13 0 34 26 46 26 0 0 2",
+                "suffix 4 16 0 42 29 58 38 0 0 2",
+                "suffix 4 12 0 30 21 41 21 0 0 2",
+                "suffix 4 7 0 15 12 21 0 0 0 1",
+                "suffix 4 8 0 17 12 24 6 0 0 2",
+            ],
+        );
+    }
+
+    /// Every application on every node reads the applied state back (I14),
+    /// at least the counter and the height key of the applied height. `any` and `current` record the oldest retained
+    /// location at every application, so I9 checks each application of a
+    /// correct node once: as many read-backs as I9 checks means every
+    /// application was read back.
+    #[test]
+    fn the_applied_state_is_read_back() {
+        let report = measured(input(2, 1, 1, 0));
+        let checks = report.counts.fold_checks.expect("any keeps keyed state");
+        assert_eq!(checks, report.counts.retention_checks, "{report}");
+        assert!(report.counts.fold_keys >= 2 * checks, "{report}");
+    }
+
+    /// Runs `input`, which must fail I14 at a correct engine that applied
+    /// height 2 and read `departure`.
+    fn assert_fold_fails(input: StatefulRestartsFuzzInput, departure: &str) {
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_stateful_restarts(input)
+        }))
+        .expect_err("the run must fail I14");
+        let message = payload
+            .downcast_ref::<String>()
+            .expect("I14 fails with a formatted message");
+        assert!(message.starts_with("I14 violated: engine"), "{message}");
+        assert!(
+            message.ends_with(&format!(" applied height 2 but {departure}")),
+            "{message}"
+        );
+    }
+
+    /// A negative control of I14: the shared workload writes the counter one
+    /// above its value at height 2 on every node. The correct nodes agree, so
+    /// I1-I3, which are checked first, pass, and the read-back fails.
+    #[test]
+    fn a_counter_wrong_on_every_node_fails_the_fold() {
+        use crate::stateful::backend::plant;
+        let _planted = plant::arm(plant::Workload::CounterAbove(2));
+        assert_fold_fails(input(2, 1, 1, 0), "the counter key held 3, expected 2");
+    }
+
+    /// A negative control of I14: the shared workload skips the height key of
+    /// height 2 on every node.
+    #[test]
+    fn a_height_key_missing_on_every_node_fails_the_fold() {
+        use crate::stateful::backend::plant;
+        let _planted = plant::arm(plant::Workload::SkipHeightKey(2));
+        assert_fold_fails(
+            input(2, 1, 1, 0),
+            "the height key of 2 held nothing, expected 2",
+        );
+    }
+
+    /// A negative control of I14 at the observation boundary: the counter the
+    /// first engine to apply height 2 reads is perturbed after the read,
+    /// with the check itself unchanged.
+    #[test]
+    fn a_counter_perturbed_where_it_is_read_fails_the_fold() {
+        let _planted = crate::stateful::app::plant::arm(2);
+        assert_fold_fails(input(2, 1, 1, 0), "the counter key held 3, expected 2");
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.

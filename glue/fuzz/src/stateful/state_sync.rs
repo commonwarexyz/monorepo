@@ -26,6 +26,7 @@ use super::{
     marshal::Standard,
     runner::{self, CorrectEngine, NodeConfig, Outcome, RunReport},
     stack::round_robin,
+    yielding_sync,
 };
 use commonware_consensus::types::View;
 use commonware_glue::stateful::db::SyncEngineConfig;
@@ -52,6 +53,9 @@ pub fn fuzz_stateful_cert_mock_state_sync(input: StatefulStateSyncFuzzInput) {
 pub fn run_stateful_state_sync(input: StatefulStateSyncFuzzInput) -> RunReport {
     let entropy = input.raw_bytes.clone();
     let config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
+    // Restarts may interrupt the joiner, so every sync waits and a crash can
+    // land in one.
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     deterministic::Runner::new(config).start(|context| run(context, input, entropy))
 }
 
@@ -69,16 +73,13 @@ async fn run(
         max_outstanding_requests: NZUsize!(4),
     };
     let serving = NodeConfig {
-        elector: elector.clone(),
-        prune,
         sync,
-        state_sync: false,
+        ..NodeConfig::new(elector.clone(), prune)
     };
     let joining = NodeConfig {
-        elector,
-        prune,
         sync,
         state_sync: true,
+        ..NodeConfig::new(elector, prune)
     };
 
     let observations: Vec<EngineObservations> = (0..NUM_IDENTITIES as usize)
@@ -278,6 +279,65 @@ mod tests {
         let first = run_stateful_state_sync(input(3, 3, 2, 2, None, 5));
         let second = run_stateful_state_sync(input(3, 3, 2, 2, None, 5));
         assert_eq!(first, second, "replaying an input changed what it measured");
+    }
+
+    /// Every fixed input of this module measures what it is pinned to
+    /// measure.
+    #[test]
+    fn fixed_inputs_measure_as_pinned() {
+        let crashed = |joiner_crash| StatefulStateSyncFuzzInput {
+            joiner_crash: Some(joiner_crash),
+            ..input(3, 4, 1, 0, None, 7)
+        };
+        let measured: Vec<String> = [
+            input(3, 4, 16, 0, None, 0),
+            input(3, 6, 1, 0, None, 1),
+            input(4, 3, 2, 3, None, 2),
+            crashed(10),
+            crashed(35),
+            input(
+                3,
+                4,
+                4,
+                1,
+                Some(PruneControls {
+                    maintenance_interval: 2,
+                    retained_marshal_blocks: 4,
+                    retained_qmdb_blocks: 4,
+                }),
+                3,
+            ),
+            input(3, 3, 2, 2, None, 5),
+        ]
+        .into_iter()
+        .map(|input| runner::pins::cluster(&run_stateful_state_sync(input)))
+        .collect();
+        runner::pins::assert_pinned(
+            &measured,
+            &[
+                "suffix 4 9 0 17 13 25 0 1 1 0",
+                "suffix 4 12 0 25 16 36 0 1 1 0",
+                "suffix 4 18 0 39 26 57 0 2 1 3",
+                "suffix 4 13 0 27 17 39 0 2 1 1",
+                "suffix 4 12 0 25 17 37 0 1 1 1",
+                "suffix 4 10 0 21 14 31 0 1 1 1",
+                "suffix 4 16 0 38 24 53 0 1 1 2",
+            ],
+        );
+    }
+
+    /// Every node, the joiner included, reads its applied state back (I14)
+    /// at every application. `any` and `current` record the oldest retained
+    /// location at every application, so I9 checks each application of a
+    /// correct node once: as many read-backs as I9 checks means every
+    /// application was read back.
+    #[test]
+    fn the_applied_state_is_read_back() {
+        let report = synced(input(3, 4, 16, 0, None, 0));
+        assert!(report.counts.synced_nodes > 0, "{report}");
+        let checks = report.counts.fold_checks.expect("any keeps keyed state");
+        assert_eq!(checks, report.counts.retention_checks, "{report}");
+        assert!(report.counts.fold_keys >= 2 * checks, "{report}");
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.

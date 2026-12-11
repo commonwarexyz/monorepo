@@ -1,5 +1,6 @@
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::types::View;
+use commonware_consensus_fuzz_core::{torn_crash::torn_crashes, yielding_sync};
 use commonware_consensus_fuzz_simplex::blackout::{
     ABSENT_DRAW_MAX, ABSENT_PARTICIPANT, Blackout, CERTIFICATION_TIMEOUT, CutValue, FuzzInput,
     LEADER_TIMEOUT, LIVENESS_WINDOW, MAX_BLACKOUTS, MAX_CRASH_MASK, MAX_DOWN_MS, MAX_ISOLATE_MS,
@@ -575,4 +576,162 @@ fn blackout_safety_negative_control() {
     });
     assert!(!text.starts_with("blackout-liveness"), "{text}");
     assert!(text.contains("two payloads finalized"), "{text}");
+}
+
+/// A whole-set blackout after a connected run, with every restart at one
+/// instant, crashes the runtime once finalizations were reported. The crash
+/// carries them, and the liveness baseline at `T` is at least as high, so the
+/// restarted validators' journal replay cannot pass for fresh progress.
+#[test]
+fn blackout_runtime_crash_keeps_the_pre_crash_baseline() {
+    for seed in 0..3u64 {
+        let input = FuzzInput {
+            raw_bytes: seed.to_be_bytes().to_vec(),
+            absent: true,
+            latency_ms: FIXED_LATENCY_MS,
+            jitter_ms: FIXED_JITTER_MS,
+            blackouts: vec![one_blackout(2_000, 500, 0, 0, 0, true)],
+        };
+        let (report, events) = run_observed(input, Plant::None);
+        let crashes = matching(&events, |event| {
+            matches!(event, Observation::RuntimeCrashed { .. })
+        });
+        assert_eq!(crashes.len(), 1, "seed {seed}");
+        let Observation::RuntimeCrashed { baseline, .. } = crashes[0].what else {
+            unreachable!("matched a runtime crash");
+        };
+        assert!(
+            baseline > 0,
+            "seed {seed}: the crash carried no finalization reported before it"
+        );
+        assert!(
+            report.max_baseline >= baseline,
+            "seed {seed}: the baseline at T ({}) is below the finalizations reported before \
+             the crash ({baseline})",
+            report.max_baseline
+        );
+    }
+}
+
+/// A blackout that crashes every live validator crashes the whole runtime at its cut, and
+/// the run goes on in the next runtime with the same script; a blackout that crashes part of
+/// the live set never does. With two whole-set blackouts, only one crashes the runtime.
+/// Outside the fuzz entry no sync is suspended, so the crash waits for none.
+#[test]
+fn blackout_whole_set_crash_crashes_the_runtime() {
+    for (shape, runtime_crashes) in [(1, 1), (2, 1), (3, 0), (4, 1), (5, 1)] {
+        for seed in 0..3 {
+            let input = fixed_input(shape, seed);
+            let before = torn_crashes();
+            let (_, events) = run_observed(input.clone(), Plant::None);
+            let crashes = matching(&events, |event| {
+                matches!(event, Observation::RuntimeCrashed { .. })
+            });
+            assert_eq!(crashes.len(), runtime_crashes, "shape {shape} seed {seed}");
+            let Some(crash) = crashes.first() else {
+                assert_eq!(torn_crashes(), before);
+                continue;
+            };
+            let Observation::RuntimeCrashed { plan, .. } = crash.what else {
+                unreachable!("matched a runtime crash");
+            };
+            assert_eq!(plan.wait, Duration::ZERO, "shape {shape} seed {seed}");
+            assert_eq!(
+                torn_crashes(),
+                before + u64::from(plan.torn && plan.retention > 0),
+                "shape {shape} seed {seed}"
+            );
+            let at = index_of(&events, |event| {
+                matches!(event, Observation::RuntimeCrashed { .. })
+            });
+            assert!(matches!(events[at - 1].what, Observation::Cut));
+            assert_eq!(
+                events[at - 1].at,
+                crash.at,
+                "the crash is the instant of the cut"
+            );
+            let restarting = at
+                + index_of(&events[at..], |event| {
+                    matches!(event, Observation::Restarting { .. })
+                });
+            let aborted = matching(&events[at..restarting], |event| {
+                matches!(event, Observation::Aborted { .. })
+            });
+            assert_eq!(
+                aborted.len(),
+                input.blackouts[0].crash_set(input.absent).len()
+            );
+            assert!(aborted.iter().all(|event| event.at == crash.at));
+            assert!(
+                events[at..]
+                    .iter()
+                    .any(|event| matches!(event.what, Observation::Restarted { .. })),
+                "the next runtime restarts the crashed validators"
+            );
+        }
+    }
+}
+
+/// A whole-set blackout that starts during the connected run and isolates nothing first.
+fn in_flight_input(seed: u64) -> FuzzInput {
+    FuzzInput {
+        raw_bytes: seed.to_be_bytes().to_vec(),
+        absent: true,
+        latency_ms: FIXED_LATENCY_MS,
+        jitter_ms: FIXED_JITTER_MS,
+        blackouts: vec![one_blackout(2_000, 0, 0, 0, 0, true)],
+    }
+}
+
+/// With syncs suspended, as the fuzz entry runs, a runtime crash cut during active voting
+/// finds journal syncs in flight under a torn plan, and the restarted validators pass the
+/// durability and safety checks on what the crash kept.
+#[test]
+fn blackout_runtime_crash_tears_syncs_in_flight() {
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+    let before = torn_crashes();
+    let mut torn_in_flight = 0;
+    for seed in 0..FIXED_SEEDS {
+        let (_, events) = run_observed(in_flight_input(seed), Plant::None);
+        let crashes = matching(&events, |event| {
+            matches!(event, Observation::RuntimeCrashed { .. })
+        });
+        assert_eq!(crashes.len(), 1, "seed {seed}");
+        let Observation::RuntimeCrashed { plan, waiting, .. } = crashes[0].what else {
+            unreachable!("matched a runtime crash");
+        };
+        if plan.torn && plan.retention > 0 && waiting > 0 {
+            torn_in_flight += 1;
+        }
+    }
+    assert!(
+        torn_in_flight > 0,
+        "no torn crash found a durability operation in flight"
+    );
+    assert!(torn_crashes() > before, "no crash ran with retention armed");
+}
+
+/// The durability check runs after a runtime crash: a vote planted in the reporter of a
+/// validator the crash stopped, and never journaled, fails its restart.
+#[test]
+fn blackout_runtime_crash_restart_checks_durable_votes() {
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+    let validator = live_validators(true)[0];
+    let (_, events) = run_observed(in_flight_input(0), Plant::None);
+    let at = index_of(&events, |event| {
+        matches!(event, Observation::RuntimeCrashed { .. })
+    });
+    assert!(
+        events[at..]
+            .iter()
+            .any(|event| event.what == Observation::Restarting { validator }),
+        "the validator restarts after the runtime crash"
+    );
+    let text = panic_text(|| {
+        run_observed(in_flight_input(0), Plant::UndurableVote { validator });
+    });
+    assert!(
+        text.contains("reported its own nullify vote") && text.contains("before it was durable"),
+        "{text}"
+    );
 }

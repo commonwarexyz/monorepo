@@ -29,7 +29,7 @@ use crate::marshal::end_to_end::{
         B, Ctx, PublicKeyOf, SchemeOf,
         stack::{
             DEFAULT_MAX_PENDING_ACKS, DeferredMarshal, InlineMarshal, MarshalChoice, TwinsMarshal,
-            genesis_block, register_engine_networks, setup_network, setup_validator,
+            genesis_block, register_engine_networks, setup_network, setup_validator, stall_state,
             start_engine_with_floor,
         },
     },
@@ -48,7 +48,11 @@ use commonware_consensus::{
     types::View,
 };
 use commonware_consensus_fuzz_core::{
-    NetworkChannels, clog, simplex::Simplex, utils::apply_partition,
+    NetworkChannels,
+    progress::{self, HealMode, Phase, TargetPolicy},
+    simplex::Simplex,
+    state_bounds,
+    utils::apply_partition,
 };
 use commonware_cryptography::{
     Digestible, Sha256, certificate::Verifier as _, sha256::Digest as Sha256Digest,
@@ -147,7 +151,11 @@ where
 
     executor.start(|mut context| async move {
         // === SETUP ===
-        let (participants, schemes) = P::setup(&mut context, commonware_consensus_fuzz_core::NAMESPACE, NUM_VALIDATORS);
+        let (participants, schemes) = P::setup(
+            &mut context,
+            commonware_consensus_fuzz_core::NAMESPACE,
+            NUM_VALIDATORS,
+        );
         let mut oracle = setup_network::<P>(context.child("network"), participants.clone()).await;
 
         let genesis = genesis_block::<P>(participants[0].clone());
@@ -163,8 +171,9 @@ where
             Vec::with_capacity(NUM_VALIDATORS as usize);
         for (idx, validator) in participants.iter().enumerate() {
             let validator_ctx = context.child("validator").with_attribute("index", idx);
-            engine_channels
-                .push(Some(register_engine_networks::<P>(&oracle, validator.clone()).await));
+            engine_channels.push(Some(
+                register_engine_networks::<P>(&oracle, validator.clone()).await,
+            ));
             if byzantine && idx == Node::A.idx() {
                 nodes.push(None);
                 continue;
@@ -175,12 +184,8 @@ where
             // live for the fuzzing phase.
             let (resolver_override, injection_handler) = if idx == Node::B.idx() {
                 let injectable_ctx = validator_ctx.child("injectable");
-                let (pair, handler) = init_injectable::<P>(
-                    &injectable_ctx,
-                    &oracle,
-                    validator.clone(),
-                )
-                .await;
+                let (pair, handler) =
+                    init_injectable::<P>(&injectable_ctx, &oracle, validator.clone()).await;
                 (Some(pair), Some(handler))
             } else {
                 (None, None)
@@ -237,11 +242,7 @@ where
                 forwarding.clone(),
                 subscriptions.clone(),
             );
-            validator_state.start_with_buffer(
-                application,
-                (resolver_rx, resolver.clone()),
-                buffer,
-            );
+            validator_state.start_with_buffer(application, (resolver_rx, resolver.clone()), buffer);
             nodes.push(Some(MarshalNode {
                 mailbox: validator_state.mailbox.clone(),
                 application: validator_state.application.clone(),
@@ -348,7 +349,13 @@ where
         // marshals (already running since setup) may backfill over the new links;
         // that is the intended post-handoff fuzzing behaviour, and the handoff
         // assertions above already validated the engine-free prefix state.
-        apply_partition(&oracle, &participants, input.partition.set_partition(), &LINK).await;
+        apply_partition(
+            &oracle,
+            &participants,
+            input.partition.set_partition(),
+            &LINK,
+        )
+        .await;
         if input.degraded_network {
             apply_degraded_network::<P>(&oracle, &participants).await;
         }
@@ -483,9 +490,9 @@ where
             _ = context.sleep(FAULT_PHASE) => {},
         }
 
-        // Heal unconditionally, then capture each honest node's baseline.
-        apply_partition(&oracle, &participants, None, &LINK).await;
-        clog::release_all().await;
+        // Heal unconditionally (no slow links here), then capture each honest
+        // node's baseline.
+        progress::heal(&oracle, &participants, &LINK, HealMode::Progress).await;
         let baselines: Vec<(usize, u64, _)> = honest_progress
             .iter()
             .map(|(idx, progress)| {
@@ -515,15 +522,45 @@ where
                 );
             }
         } else {
-            let targets: Vec<(usize, u64)> = measurable
+            let (nodes, heights): (Vec<usize>, Vec<u64>) = measurable
                 .iter()
-                .map(|(idx, baseline, _)| (*idx, baseline + 1))
-                .collect();
+                .map(|(idx, baseline, _)| (*idx, *baseline))
+                .unzip();
+            #[allow(unused_mut, reason = "a test seam raises targets")]
+            let mut watches = progress::watch(
+                &nodes,
+                &heights,
+                TargetPolicy::AdvanceAtLeast {
+                    required: 0,
+                    cap: Some(MAX_REQUIRED),
+                },
+            );
+            #[cfg(test)]
+            if tests::STALL.get() {
+                for watch in &mut watches {
+                    watch.target = u64::MAX;
+                }
+            }
+            let failure = format!(
+                "scenario {:?} made no fresh post-GST progress",
+                input.scenario
+            );
+            let phase = Phase {
+                failure: &failure,
+                name: "post-gst",
+                since: context.current(),
+                window: LIVENESS_WINDOW,
+                mode: HealMode::Progress,
+            };
             let watchers: Vec<_> = measurable
                 .into_iter()
                 .map(|(_, baseline, mut updates)| {
                     let target = baseline + 1;
                     Box::pin(async move {
+                        #[cfg(test)]
+                        if tests::STALL.get() {
+                            std::future::pending::<()>().await;
+                        }
                         let mut latest = baseline;
                         while latest < target {
                             match updates.recv().await {
@@ -539,16 +576,25 @@ where
                 results = join_all(watchers) => results.iter().all(|reached| *reached),
                 _ = context.sleep(LIVENESS_WINDOW) => false,
             };
-            if !reached {
-                let observed: Vec<(usize, u64)> = honest_progress
-                    .iter()
-                    .map(|(idx, progress)| (*idx, progress.latest()))
-                    .collect();
-                panic!(
-                    "scenario {:?} made no fresh post-GST progress: targets={targets:?} observed={observed:?}",
-                    input.scenario,
-                );
-            }
+            progress::conclude(
+                &phase,
+                &watches,
+                reached,
+                |node| {
+                    honest_progress
+                        .iter()
+                        .find(|(idx, _)| *idx == node)
+                        .map_or(0, |(_, progress)| progress.latest())
+                },
+                |_| {
+                    Some(stall_state(
+                        &context,
+                        &honest_apps,
+                        state_bounds::Node::index,
+                        &stack_label,
+                    ))
+                },
+            );
         }
 
         // === SAFETY (marshal-layer invariants; last observation point) ===
@@ -625,9 +671,15 @@ mod tests {
     use commonware_consensus::simplex::ForwardPolicy;
     use commonware_consensus_fuzz_core::{
         Configuration, N4F0C4, N4F1C3, SimplexCertificateMock,
-        clog::{Clog, ClogPlan, Clogged, Dir},
+        clog::{self, Clog, ClogPlan, Clogged, Dir},
         utils::Partition,
     };
+
+    thread_local! {
+        /// Whether the post-GST targets of a run on this thread are unreachable:
+        /// its watchers never end and every watched target is `u64::MAX`.
+        pub(super) static STALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     fn input(scenario: ScenarioKind, config: Configuration) -> MarshalScenarioPrefixInput {
         MarshalScenarioPrefixInput {
@@ -740,6 +792,51 @@ mod tests {
         assert_eq!(calls, vec![(3, true, true), (3, false, false)]);
         assert!(clog::held_messages() > 0);
         assert!(log[1].0 < END, "lifted at the clog's end: {log:?}");
+    }
+
+    /// A scenario run whose honest nodes make no fresh post-GST progress fails
+    /// with the named failure: each watched node, the heights it has not
+    /// acknowledged, and its voter's current view, read from the engine's index
+    /// label.
+    #[test]
+    fn a_post_gst_stall_names_each_node_and_its_view() {
+        let mut input = input(
+            ScenarioKind::StandardCertifyMissingCandidateFetchesByRound,
+            N4F0C4,
+        );
+        input.required_containers = 5;
+        STALL.set(true);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fuzz_marshal_scenario_prefix_deferred::<SimplexCertificateMock>(input)
+        }));
+        STALL.set(false);
+        let payload = result.expect_err("a scenario without post-GST progress must panic");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.starts_with(
+                "scenario StandardCertifyMissingCandidateFetchesByRound made no fresh \
+                 post-GST progress within "
+            ),
+            "{message}"
+        );
+        assert!(message.contains(": phase=post-gst;"), "{message}");
+        for node in 0..4 {
+            assert!(
+                message.contains(&format!(" node{node}={{baseline=")),
+                "{message}"
+            );
+        }
+        assert!(
+            message.contains(" target=18446744073709551615 current="),
+            "{message}"
+        );
+        assert!(message.contains(" pending_acks={node0="), "{message}");
+        assert!(message.contains(" current_view={node0="), "{message}");
+        assert!(!message.contains("=?"), "{message}");
+        assert!(message.contains(" stack={"), "{message}");
     }
 
     scenario_smoke!(

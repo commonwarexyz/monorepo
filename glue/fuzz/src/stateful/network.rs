@@ -170,7 +170,7 @@ pub(crate) fn backfill_routing(message: &IoBuf) -> Routing {
 
 /// Classify a message on the dissemination channel. The marshal variant says
 /// what travels on it and whether that names a view.
-fn broadcast_routing<M: Marshal>(message: &IoBuf) -> Routing {
+pub(super) fn broadcast_routing<M: Marshal>(message: &IoBuf) -> Routing {
     M::Wire::decode_cfg(message.clone(), &M::wire_cfg()).map_or(Routing::Undecodable, |wire| {
         M::wire_view(&wire).map_or(Routing::Viewless, Routing::Partition)
     })
@@ -406,8 +406,11 @@ pub(crate) enum Addressing {
     /// broadcast reaches the partition, a send to some identities reaches
     /// those of them it admits, and a send to one identity it does not admit
     /// reaches no one.
-    // Only the DKG harness narrows.
-    #[cfg_attr(not(feature = "dkg"), allow(dead_code))]
+    // Only the DKG and rollback harnesses narrow.
+    #[cfg_attr(
+        not(any(feature = "dkg", feature = "stateful-cert-mock-rollback-db")),
+        allow(dead_code)
+    )]
     Narrowed,
 }
 

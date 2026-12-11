@@ -37,9 +37,13 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     NetworkChannels, clog,
     continuation::{MAX_MESSAGE, MarshalChannel, ReplicaTap, marshal_gate, tap_blocker},
+    gray_failure,
     network::{WedgeChannel, WedgeNode, WedgeReceiver},
+    progress::{self, HealMode, Phase, Watch},
+    rollback,
     simplex::Simplex,
-    slow,
+    slow, state_bounds,
+    yielding_sync::{self, YieldingSyncContext},
 };
 use commonware_cryptography::{
     Digest, Digested, Hasher as _, PublicKey, Sha256,
@@ -54,12 +58,13 @@ use commonware_p2p::{
 use commonware_parallel::Sequential;
 use commonware_resolver::TargetedResolver;
 use commonware_runtime::{
-    Clock, Handle, Spawner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock, Handle, Metrics as _, Spawner as _, Supervisor as _, buffer::paged::CacheRef,
+    deterministic,
 };
 use commonware_storage::archive::immutable;
 use commonware_utils::{NZDuration, NZU64, NZUsize, channel::oneshot};
 use std::{
-    fmt,
+    fmt::{self, Write as _},
     num::NonZeroUsize,
     sync::{
         Arc,
@@ -349,14 +354,14 @@ impl<P: Simplex, A: TwinsBlockBuilder<P>> TwinsMarshal<P, A> for SelectedMarshal
     }
 }
 
-type Finalizations<P> = immutable::Archive<
-    deterministic::Context,
-    Sha256Digest,
-    Finalization<SchemeOf<P>, Sha256Digest>,
->;
-type FinalizedBlocks<P> = immutable::Archive<deterministic::Context, Sha256Digest, Arc<B<P>>>;
+/// The runtime of every storage-owning part of a node: its durability operations
+/// wait [`yielding_sync::turns`] turns, zero outside a crash run.
+type StorageContext = YieldingSyncContext<deterministic::Context>;
+type Finalizations<P> =
+    immutable::Archive<StorageContext, Sha256Digest, Finalization<SchemeOf<P>, Sha256Digest>>;
+type FinalizedBlocks<P> = immutable::Archive<StorageContext, Sha256Digest, Arc<B<P>>>;
 type MarshalActor<P> = Actor<
-    deterministic::Context,
+    StorageContext,
     Standard<B<P>>,
     ConstantProvider<SchemeOf<P>, Epoch>,
     Finalizations<P>,
@@ -466,6 +471,8 @@ pub async fn setup_network<P: Simplex>(
     if let Some(clogs) = &clogs {
         clog::attach(clogs, &participants);
     }
+    gray_failure::attach::<PublicKeyOf<P>>();
+    rollback::attach::<PublicKeyOf<P>>();
     slow::attach(&slow::MARSHAL_CLASSES);
     oracle
 }
@@ -647,7 +654,10 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     broadcast_engine.start((broadcast_sender, broadcast_receiver));
 
     let finalizations_by_height = immutable::Archive::init(
-        context.child("finalizations_by_height"),
+        YieldingSyncContext::new(
+            context.child("finalizations_by_height"),
+            yielding_sync::turns(),
+        ),
         immutable::Config {
             metadata_partition: format!(
                 "{}-finalizations-by-height-metadata",
@@ -686,7 +696,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     .await
     .expect("failed to initialize finalizations by height archive");
     let finalized_blocks = immutable::Archive::init(
-        context.child("finalized_blocks"),
+        YieldingSyncContext::new(context.child("finalized_blocks"), yielding_sync::turns()),
         immutable::Config {
             metadata_partition: format!("{}-finalized-blocks-metadata", config.partition_prefix),
             freezer_table_partition: format!(
@@ -720,7 +730,7 @@ pub(crate) async fn setup_validator_tapped<P: Simplex>(
     .expect("failed to initialize finalized blocks archive");
 
     let (actor, mailbox, floor) = Actor::init(
-        context.child("actor"),
+        YieldingSyncContext::new(context.child("actor"), yielding_sync::turns()),
         finalizations_by_height,
         finalized_blocks,
         config,
@@ -890,7 +900,7 @@ where
     X: Blocker<PublicKey = PublicKeyOf<P>>,
 {
     let engine = Engine::new(
-        context.child("engine"),
+        YieldingSyncContext::new(context.child("engine"), yielding_sync::turns()),
         config::Config {
             blocker,
             scheme,
@@ -936,9 +946,12 @@ where
         .count()
 }
 
-/// Waits for every honest node to deliver `required` blocks past the prefix; a
-/// window that closes short is a failure only under `Liveness::Checked`, and
-/// not when `excused` is set by then.
+/// Waits for every honest node to deliver `required` blocks past the prefix,
+/// within [`MARSHAL_TWINS_LIVENESS_WINDOW`]; a window that closes short is a
+/// failure only under `Liveness::Checked`, and not when `excused` is set by
+/// then. The failure ([`progress::conclude`]) gives each honest node's blocks
+/// past the prefix at the start of the wait, the target and now, then the
+/// heights each has not acknowledged, its voter's current view and the stack.
 pub(crate) async fn wait_for_liveness<B, D, K>(
     context: &deterministic::Context,
     honest: &[(usize, Application<B>)],
@@ -952,24 +965,35 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
     D: Digest,
     K: PublicKey,
 {
-    select! {
-        _ = context.sleep(MARSHAL_TWINS_LIVENESS_WINDOW) => {
-            if liveness == Liveness::SafetyOnly
-                || excused.is_some_and(|excused| excused.load(Ordering::Relaxed))
-            {
-                return;
-            }
-            let progress = honest
-                .iter()
-                .map(|(idx, application)| {
-                    (*idx, trailing_blocks(application, prefix_end))
-                })
-                .collect::<Vec<_>>();
-            panic!(
-                "marshal Twins mutator made no post-prefix progress: \
-                 required={required} observed={progress:?} stack={stack}"
-            );
+    let past = |node: usize| {
+        honest
+            .iter()
+            .find(|(idx, _)| *idx == node)
+            .map_or(0, |(_, application)| {
+                trailing_blocks(application, prefix_end) as u64
+            })
+    };
+    let watches: Vec<Watch> = honest
+        .iter()
+        .map(|(idx, _)| Watch {
+            node: *idx,
+            baseline: past(*idx),
+            target: required as u64,
+        })
+        .collect();
+    let phase = Phase {
+        failure: "marshal Twins mutator made no post-prefix progress",
+        name: "post-prefix",
+        since: context.current(),
+        window: MARSHAL_TWINS_LIVENESS_WINDOW,
+        mode: if liveness == Liveness::SafetyOnly {
+            HealMode::SafetyOnly
+        } else {
+            HealMode::Progress
         },
+    };
+    let reached = select! {
+        _ = context.sleep(MARSHAL_TWINS_LIVENESS_WINDOW) => false,
         _ = async {
             loop {
                 if honest
@@ -982,8 +1006,47 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
                 }
                 context.sleep(POLL).await;
             }
-        } => {},
+        } => true,
+    };
+    progress::conclude(&phase, &watches, reached, past, |_| {
+        if excused.is_some_and(|excused| excused.load(Ordering::Relaxed)) {
+            return None;
+        }
+        Some(stall_state(
+            context,
+            honest,
+            state_bounds::Node::index,
+            &stack,
+        ))
+    });
+}
+
+/// The run's state that a failure message of a marshal progress wait gives
+/// after its nodes: the heights each node of `honest` has not acknowledged, the
+/// current view of its voter (whose engine metrics carry `engine(node)`), and
+/// the run's stack label.
+pub(crate) fn stall_state<B: Block>(
+    context: &deterministic::Context,
+    honest: &[(usize, Application<B>)],
+    engine: impl Fn(usize) -> state_bounds::Node,
+    stack: &str,
+) -> String {
+    let metrics = context.encode();
+    let mut pending = String::new();
+    let mut voter = String::new();
+    for (index, (idx, application)) in honest.iter().enumerate() {
+        let space = if index == 0 { "" } else { " " };
+        let heights: Vec<u64> = application
+            .pending_ack_heights()
+            .iter()
+            .map(|height| height.get())
+            .collect();
+        let _ = write!(pending, "{space}node{idx}={heights:?}");
+        let view = state_bounds::find_gauge(&metrics, state_bounds::CURRENT_VIEW, &engine(*idx))
+            .map_or_else(|| "?".to_owned(), |view| view.to_string());
+        let _ = write!(voter, "{space}node{idx}={view}");
     }
+    format!(" pending_acks={{{pending}}} current_view={{{voter}}} stack={{{stack}}}")
 }
 
 /// The stack labels the end-to-end runs on this thread built, for tests.

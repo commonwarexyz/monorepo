@@ -3,8 +3,9 @@
 //! A backend owns only what differs between adapter classes: the concrete
 //! database type and its configuration, the valid workload one block applies
 //! to a batch, the extraction of a block's [`StateCommitment`] from a
-//! merkleized batch, its conversion to the adapter's exact sync target, and
-//! the canonical root of the applied database. The commitment itself is one
+//! merkleized batch, its conversion to the adapter's exact sync target, the
+//! canonical root of the applied database, and the read-back of the keyed
+//! workload's state that I14 judges. The commitment itself is one
 //! type for every backend, so the block consensus carries does not vary with
 //! the backend. Everything else (runtime setup, networking, scheduling,
 //! waiters, reporting, and the invariants) is shared, and the stateful actor
@@ -14,10 +15,14 @@
 //! Every backend uses a fixed-size QMDB variant, which covers the adapter
 //! class without multiplying the search space.
 
-use super::{Digest, IO_BUFFER_SIZE, QMDB_INIT_BUFFER, QMDB_INIT_CACHE, QMDB_INIT_CONCURRENCY};
+use super::{
+    Digest, IO_BUFFER_SIZE, QMDB_INIT_BUFFER, QMDB_INIT_CACHE, QMDB_INIT_CONCURRENCY,
+    yielding_sync::YieldingSyncContext,
+};
 #[cfg(any(
     feature = "stateful-cert-mock-restarts",
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-cert-mock-state-sync",
     feature = "stateful-cert-mock-twins",
     feature = "stateful-cert-mock-twins-coding",
@@ -52,20 +57,28 @@ use commonware_storage::{
 use commonware_utils::{NZU64, non_empty_range, range::NonEmptyRange};
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 pub(super) use current_backend::Current;
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 pub(super) use immutable_backend::{ImmutableCompact, ImmutableStandard};
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 pub(super) use keyless_backend::{KeylessCompact, KeylessStandard};
-use std::{fmt::Debug, future::Future, num::NonZeroU64};
+use std::{
+    fmt::{self, Debug},
+    future::Future,
+    iter,
+    num::NonZeroU64,
+};
 
 /// Items per storage blob of the standard adapters' operation logs.
 const LOG_BLOB_ITEMS: NonZeroU64 = NZU64!(7);
@@ -73,8 +86,9 @@ const LOG_BLOB_ITEMS: NonZeroU64 = NZU64!(7);
 /// Witness entries per journal section of the compact adapters.
 const WITNESS_SECTION_ITEMS: NonZeroU64 = NZU64!(7);
 
-/// The runtime every database runs under.
-type Runtime = deterministic::Context;
+/// The runtime every database runs under: the deterministic runtime, with
+/// syncs that wait the turns of the driver's [`super::yielding_sync::scope`].
+pub(super) type Runtime = YieldingSyncContext<deterministic::Context>;
 
 /// The resolver mailbox the stateful actor hands a backend's database.
 pub(super) type Resolver<B> =
@@ -279,6 +293,17 @@ pub(super) trait Backend: Clone + Send + Sync + 'static {
     /// The location pruning to this commitment's sync target retains from,
     /// or `None` for an adapter whose retention is not observable.
     fn prune_floor(commitment: &StateCommitment) -> Option<u64>;
+
+    /// Whether the workload keeps the keyed state that I14 reads back.
+    const KEYED: bool;
+
+    /// The values `keys` hold in the applied database, in order, or `None`
+    /// for an adapter whose workload keeps no keyed state, which reads
+    /// nothing.
+    fn read_back(
+        db: &Self::Db,
+        keys: &[Digest],
+    ) -> impl Future<Output = Option<Result<Vec<Option<Digest>>, qmdb::Error<mmr::Family>>>> + Send;
 }
 
 /// The retention observables of a journaled adapter: its operation log's
@@ -299,6 +324,7 @@ macro_rules! journaled_retention {
 /// peaks and witnesses and exposes no operation history.
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 macro_rules! compact_retention {
@@ -311,6 +337,277 @@ macro_rules! compact_retention {
             None
         }
     };
+}
+
+/// The read-back of an adapter whose workload keeps no keyed state.
+#[cfg(any(
+    feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
+    feature = "stateful-db-sync"
+))]
+macro_rules! no_keyed_state {
+    () => {
+        const KEYED: bool = false;
+
+        async fn read_back(
+            _db: &Self::Db,
+            _keys: &[Digest],
+        ) -> Option<Result<Vec<Option<Digest>>, qmdb::Error<mmr::Family>>> {
+            None
+        }
+    };
+}
+
+/// The keyed workload of `any` and `current`, and its read-back.
+macro_rules! keyed_state {
+    () => {
+        /// Bump a counter and record the height.
+        async fn execute(
+            transition: Transition,
+            mut batches: Batches<Self>,
+        ) -> MerkleizedBatches<Self> {
+            let height = transition.height.get();
+            #[allow(unused_mut)]
+            let (mut bump, mut record) = (transition.bump, true);
+            #[cfg(test)]
+            match plant::workload(height) {
+                Some(plant::Workload::CounterAbove(_)) => bump += 1,
+                Some(plant::Workload::SkipHeightKey(_)) => record = false,
+                None => {}
+            }
+            let counter = counter_key();
+            let current = batches
+                .get(&counter)
+                .await
+                .expect("counter read must succeed")
+                .map_or(0, |value| digest_to_u64(&value));
+            batches = batches.write(counter, Some(u64_to_digest(current + bump)));
+            if record {
+                batches = batches.write(height_key(height), Some(u64_to_digest(height)));
+            }
+            batches.merkleize().await.expect("merkleize must succeed")
+        }
+
+        const KEYED: bool = true;
+
+        async fn read_back(
+            db: &Self::Db,
+            keys: &[Digest],
+        ) -> Option<Result<Vec<Option<Digest>>, qmdb::Error<mmr::Family>>> {
+            Some(db.get_many(keys).await)
+        }
+    };
+}
+
+/// The key the keyed workload keeps its counter under.
+pub(super) fn counter_key() -> Digest {
+    Sha256::hash(&[b"counter"])
+}
+
+/// The key the keyed workload records height `height` under.
+pub(super) fn height_key(height: u64) -> Digest {
+    Sha256::hash(&[&height.to_be_bytes()])
+}
+
+/// One key the keyed workload writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FoldKey {
+    /// The counter key.
+    Counter,
+    /// The height key of a height.
+    Height(u64),
+}
+
+impl fmt::Display for FoldKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Counter => f.write_str("the counter key"),
+            Self::Height(height) => write!(f, "the height key of {height}"),
+        }
+    }
+}
+
+/// How a read-back departed from the closed form of the keyed workload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum FoldMismatch {
+    /// The read failed, or returned a value count other than the key count.
+    Read(String),
+    /// A key held a value other than the closed form's. `None` means absent.
+    Value {
+        key: FoldKey,
+        expected: Option<u64>,
+        found: Option<Digest>,
+    },
+}
+
+impl fmt::Display for FoldMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let shown = |value: Option<Digest>| match value {
+            None => "nothing".to_string(),
+            Some(digest) if digest == u64_to_digest(digest_to_u64(&digest)) => {
+                digest_to_u64(&digest).to_string()
+            }
+            Some(digest) => digest.to_string(),
+        };
+        match self {
+            Self::Read(error) => write!(f, "the read-back failed: {error}"),
+            Self::Value {
+                key,
+                expected,
+                found,
+            } => write!(
+                f,
+                "{key} held {}, expected {}",
+                shown(*found),
+                shown(expected.map(u64_to_digest)),
+            ),
+        }
+    }
+}
+
+/// What one read-back of the keyed workload's state found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StateFold {
+    /// The height the database held.
+    pub(super) height: u64,
+    /// The value the counter key held, if any.
+    pub(super) counter: Option<u64>,
+    /// The keys read.
+    pub(super) keys: usize,
+    /// The first key, in read order, that departed from the closed form.
+    pub(super) mismatch: Option<FoldMismatch>,
+}
+
+/// The keys one read-back covers and the closed form of I14 they are judged
+/// against: a database that applied `height` under the correct bump holds the
+/// counter key with `height` and the height key of every `k` in `1..=height`
+/// with `k`, and no height key above `height`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FoldPlan {
+    height: u64,
+    /// The lowest height key read.
+    lowest: u64,
+    /// The highest height key read; the keys above `height` must be absent.
+    highest: u64,
+}
+
+impl FoldPlan {
+    /// A read-back at `height` of the counter, of every height key in
+    /// `1..=height` if `sweep` and of the height key of `height` alone
+    /// otherwise, and of the height keys `height + 1..=absent_through`.
+    pub(super) fn new(height: u64, absent_through: u64, sweep: bool) -> Self {
+        Self {
+            height,
+            lowest: if sweep { 1 } else { height.max(1) },
+            highest: absent_through.max(height),
+        }
+    }
+
+    /// Every key read, in order, with the value the closed form gives it.
+    fn expected(&self) -> impl Iterator<Item = (FoldKey, Option<u64>)> + '_ {
+        iter::once((FoldKey::Counter, (self.height > 0).then_some(self.height))).chain(
+            (self.lowest..=self.highest)
+                .map(|key| (FoldKey::Height(key), (key <= self.height).then_some(key))),
+        )
+    }
+
+    /// The keys to read, in the order [`Self::judge`] expects their values.
+    pub(super) fn keys(&self) -> Vec<Digest> {
+        self.expected()
+            .map(|(key, _)| match key {
+                FoldKey::Counter => counter_key(),
+                FoldKey::Height(height) => height_key(height),
+            })
+            .collect()
+    }
+
+    /// Judge the values [`Self::keys`] held against the closed form.
+    pub(super) fn judge(
+        &self,
+        read: Result<Vec<Option<Digest>>, qmdb::Error<mmr::Family>>,
+    ) -> StateFold {
+        let keys = self.expected().count();
+        let mut fold = StateFold {
+            height: self.height,
+            counter: None,
+            keys,
+            mismatch: None,
+        };
+        let values = match read {
+            Ok(values) if values.len() == keys => values,
+            Ok(values) => {
+                fold.mismatch = Some(FoldMismatch::Read(format!(
+                    "{} values for {keys} keys",
+                    values.len()
+                )));
+                return fold;
+            }
+            Err(error) => {
+                fold.mismatch = Some(FoldMismatch::Read(error.to_string()));
+                return fold;
+            }
+        };
+        fold.counter = values[0].map(|value| digest_to_u64(&value));
+        fold.mismatch = self
+            .expected()
+            .zip(values)
+            .find(|((_, expected), found)| *found != expected.map(u64_to_digest))
+            .map(|((key, expected), found)| FoldMismatch::Value {
+                key,
+                expected,
+                found,
+            });
+        fold
+    }
+}
+
+/// Faults planted in the keyed workload for the negative controls of I14,
+/// reachable from tests only, so no fuzz input changes.
+#[cfg(test)]
+pub(super) mod plant {
+    use std::cell::Cell;
+
+    /// A fault in the keyed workload at one height, on every database that
+    /// executes it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) enum Workload {
+        /// Write the counter one above its value at this height.
+        CounterAbove(u64),
+        /// Skip the write of this height's key.
+        SkipHeightKey(u64),
+    }
+
+    thread_local! {
+        static WORKLOAD: Cell<Option<Workload>> = const { Cell::new(None) };
+    }
+
+    /// Plant `workload` in every execution on this thread until the returned
+    /// guard drops, which restores what was planted before, also when the
+    /// test unwinds.
+    pub(in super::super) fn arm(workload: Workload) -> Armed {
+        Armed {
+            previous: WORKLOAD.replace(Some(workload)),
+        }
+    }
+
+    /// Guard of [`arm`]: restores the previous plant on drop.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(in super::super) struct Armed {
+        previous: Option<Workload>,
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            WORKLOAD.set(self.previous);
+        }
+    }
+
+    /// The fault planted at `height`, if any.
+    pub(super) fn workload(height: u64) -> Option<Workload> {
+        WORKLOAD.get().filter(|planted| match planted {
+            Workload::CounterAbove(at) | Workload::SkipHeightKey(at) => *at == height,
+        })
+    }
 }
 
 pub(super) fn u64_to_digest(value: u64) -> Digest {
@@ -392,24 +689,7 @@ mod any_backend {
             StateCommitment::from_target(<Db as ManagedDb<Runtime>>::initial_sync_target())
         }
 
-        /// Bump a counter and record the height.
-        async fn execute(
-            transition: Transition,
-            mut batches: Batches<Self>,
-        ) -> MerkleizedBatches<Self> {
-            let counter = Sha256::hash(&[b"counter"]);
-            let current = batches
-                .get(&counter)
-                .await
-                .expect("counter read must succeed")
-                .map_or(0, |value| digest_to_u64(&value));
-            batches = batches.write(counter, Some(u64_to_digest(current + transition.bump)));
-            batches = batches.write(
-                Sha256::hash(&[&transition.height.get().to_be_bytes()]),
-                Some(u64_to_digest(transition.height.get())),
-            );
-            batches.merkleize().await.expect("merkleize must succeed")
-        }
+        keyed_state!();
 
         fn commitment(merkleized: &MerkleizedBatches<Self>) -> StateCommitment {
             let bounds = merkleized.bounds();
@@ -433,6 +713,7 @@ mod any_backend {
 
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 mod current_backend {
@@ -496,24 +777,7 @@ mod current_backend {
             }
         }
 
-        /// Bump a counter and record the height.
-        async fn execute(
-            transition: Transition,
-            mut batches: Batches<Self>,
-        ) -> MerkleizedBatches<Self> {
-            let counter = Sha256::hash(&[b"counter"]);
-            let current = batches
-                .get(&counter)
-                .await
-                .expect("counter read must succeed")
-                .map_or(0, |value| digest_to_u64(&value));
-            batches = batches.write(counter, Some(u64_to_digest(current + transition.bump)));
-            batches = batches.write(
-                Sha256::hash(&[&transition.height.get().to_be_bytes()]),
-                Some(u64_to_digest(transition.height.get())),
-            );
-            batches.merkleize().await.expect("merkleize must succeed")
-        }
+        keyed_state!();
 
         fn commitment(merkleized: &MerkleizedBatches<Self>) -> StateCommitment {
             StateCommitment {
@@ -537,6 +801,7 @@ mod current_backend {
 
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 mod immutable_backend {
@@ -602,6 +867,8 @@ mod immutable_backend {
         }
 
         journaled_retention!();
+
+        no_keyed_state!();
     }
 
     /// The compact immutable adapter, which retains only the current Merkle
@@ -653,11 +920,14 @@ mod immutable_backend {
         }
 
         compact_retention!();
+
+        no_keyed_state!();
     }
 }
 
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
 mod keyless_backend {
@@ -719,6 +989,8 @@ mod keyless_backend {
         }
 
         journaled_retention!();
+
+        no_keyed_state!();
     }
 
     /// The compact keyless adapter, which retains only the current Merkle
@@ -769,6 +1041,8 @@ mod keyless_backend {
         }
 
         compact_retention!();
+
+        no_keyed_state!();
     }
 }
 
@@ -776,12 +1050,13 @@ mod keyless_backend {
     test,
     any(
         feature = "stateful-cert-mock-restarts-db",
+        feature = "stateful-cert-mock-rollback-db",
         feature = "stateful-db-sync"
     )
 ))]
 mod tests {
     use super::*;
-    use crate::stateful::{PAGE_CACHE_SIZE, PAGE_SIZE};
+    use crate::stateful::{PAGE_CACHE_SIZE, PAGE_SIZE, yielding_sync};
     use commonware_codec::{DecodeExt as _, Encode as _};
     use commonware_cryptography::Digest as _;
     use commonware_glue::stateful::db::DatabaseSet;
@@ -793,10 +1068,22 @@ mod tests {
     async fn one_block<B: Backend>(
         context: &deterministic::Context,
     ) -> (StateCommitment, Digest, bool) {
+        let (databases, commitment, matches) = applied_block::<B>(context, "backend-test").await;
+        let root = B::canonical_root(&*databases.read().await);
+        (commitment, root, matches)
+    }
+
+    /// Apply one block to a fresh database of backend `B` on partitions named
+    /// by `prefix`, and return the database with the block's commitment and
+    /// whether the merkleized batch matched its sync target.
+    async fn applied_block<B: Backend>(
+        context: &deterministic::Context,
+        prefix: &str,
+    ) -> (Databases<B>, StateCommitment, bool) {
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         let databases = Databases::<B>::init(
-            context.child("db"),
-            B::config(&format!("backend-test-{}", B::NAME), page_cache),
+            YieldingSyncContext::new(context.child("db"), yielding_sync::turns()),
+            B::config(&format!("{prefix}-{}", B::NAME), page_cache),
             None,
         )
         .await;
@@ -815,8 +1102,133 @@ mod tests {
         let matches =
             Databases::<B>::matches_sync_targets(&merkleized, &B::sync_target(&commitment));
         databases.apply(merkleized).await;
-        let root = B::canonical_root(&*databases.read().await);
-        (commitment, root, matches)
+        (databases, commitment, matches)
+    }
+
+    /// The read-back of I14 after one block: the keyed adapters hold the
+    /// closed form, read through `get_many`, with the height keys above the
+    /// block absent; the other adapters read nothing.
+    #[test]
+    fn one_block_reads_back_its_closed_form() {
+        deterministic::Runner::default().start(|context| async move {
+            async fn check<B: Backend>(context: &deterministic::Context) -> Option<StateFold> {
+                let (databases, _, _) = applied_block::<B>(context, "read-back").await;
+                let plan = FoldPlan::new(1, 3, true);
+                let db = databases.read().await;
+                B::read_back(&db, &plan.keys())
+                    .await
+                    .map(|read| plan.judge(read))
+            }
+            let closed = Some(StateFold {
+                height: 1,
+                counter: Some(1),
+                keys: 4,
+                mismatch: None,
+            });
+            assert_eq!(check::<Any>(&context).await, closed);
+            assert_eq!(check::<Current>(&context).await, closed);
+            assert_eq!(check::<ImmutableStandard>(&context).await, None);
+            assert_eq!(check::<ImmutableCompact>(&context).await, None);
+            assert_eq!(check::<KeylessStandard>(&context).await, None);
+            assert_eq!(check::<KeylessCompact>(&context).await, None);
+        });
+    }
+
+    /// Each planted workload fault changes the key it names, and the
+    /// read-back finds the change.
+    #[test]
+    fn planted_workload_faults_depart_from_the_closed_form() {
+        for (planted, departure) in [
+            (
+                plant::Workload::CounterAbove(1),
+                FoldMismatch::Value {
+                    key: FoldKey::Counter,
+                    expected: Some(1),
+                    found: Some(u64_to_digest(2)),
+                },
+            ),
+            (
+                plant::Workload::SkipHeightKey(1),
+                FoldMismatch::Value {
+                    key: FoldKey::Height(1),
+                    expected: Some(1),
+                    found: None,
+                },
+            ),
+        ] {
+            let _planted = plant::arm(planted);
+            deterministic::Runner::default().start(|context| async move {
+                let (databases, _, _) = applied_block::<Any>(&context, "planted").await;
+                let plan = FoldPlan::new(1, 1, true);
+                let db = databases.read().await;
+                let read = Any::read_back(&db, &plan.keys())
+                    .await
+                    .expect("any keeps keyed state");
+                assert_eq!(plan.judge(read).mismatch, Some(departure));
+            });
+        }
+    }
+
+    /// A planted workload fault is removed when the control that planted it
+    /// panics, so it cannot reach a later test on the same thread.
+    #[test]
+    fn a_planted_workload_is_removed_when_its_control_panics() {
+        let unwound = std::panic::catch_unwind(|| {
+            let _planted = plant::arm(plant::Workload::CounterAbove(1));
+            assert!(plant::workload(1).is_some());
+            panic!("a control fails");
+        });
+        assert!(unwound.is_err());
+        assert_eq!(plant::workload(1), None);
+    }
+
+    /// The closed form judges every key it reads, in order, and a read that
+    /// returns another number of values than keys.
+    #[test]
+    fn the_closed_form_judges_every_key() {
+        let plan = FoldPlan::new(2, 3, false);
+        assert_eq!(
+            plan.keys(),
+            vec![counter_key(), height_key(2), height_key(3)]
+        );
+        assert_eq!(
+            FoldPlan::new(2, 0, true).keys(),
+            vec![counter_key(), height_key(1), height_key(2)]
+        );
+        let judged = |values: [Option<u64>; 3]| {
+            plan.judge(Ok(values.map(|value| value.map(u64_to_digest)).to_vec()))
+                .mismatch
+        };
+        let departure = |key, expected, found: Option<u64>| {
+            Some(FoldMismatch::Value {
+                key,
+                expected,
+                found: found.map(u64_to_digest),
+            })
+        };
+        assert_eq!(judged([Some(2), Some(2), None]), None);
+        assert_eq!(
+            judged([Some(3), Some(2), None]),
+            departure(FoldKey::Counter, Some(2), Some(3))
+        );
+        assert_eq!(
+            judged([Some(2), None, None]),
+            departure(FoldKey::Height(2), Some(2), None)
+        );
+        assert_eq!(
+            judged([Some(2), Some(2), Some(3)]),
+            departure(FoldKey::Height(3), None, Some(3))
+        );
+        assert_eq!(
+            plan.judge(Ok(vec![None])).mismatch,
+            Some(FoldMismatch::Read("1 values for 3 keys".to_string()))
+        );
+        assert_eq!(
+            departure(FoldKey::Height(3), None, Some(3))
+                .expect("a departure")
+                .to_string(),
+            "the height key of 3 held 3, expected nothing"
+        );
     }
 
     /// `current` commits to two distinct values: the canonical root the
@@ -913,7 +1325,7 @@ mod tests {
             async fn check<B: Backend>(context: &deterministic::Context) {
                 let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
                 let databases = Databases::<B>::init(
-                    context.child("db"),
+                    YieldingSyncContext::new(context.child("db"), yielding_sync::turns()),
                     B::config(&format!("initial-{}", B::NAME), page_cache),
                     None,
                 )

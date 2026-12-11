@@ -5,9 +5,13 @@ pub mod bounds;
 pub mod byzantine;
 pub mod clog;
 pub mod disrupter;
+pub mod durability;
 pub mod fault_log;
+pub mod gray_failure;
 pub mod network;
+pub mod progress;
 pub mod reach;
+pub mod rollback;
 pub mod simplex;
 pub mod simplex_audit;
 pub mod slow;
@@ -15,6 +19,7 @@ pub mod state_bounds;
 #[cfg(any(feature = "mocks", test))]
 pub use commonware_consensus::simplex::mocks::scheme as simplex_certificate_mock;
 pub mod strategy;
+pub mod torn_crash;
 mod twins_network;
 pub use twins_network::{resolver_view as twins_resolver_view, within_mask as twins_within_mask};
 pub mod continuation;
@@ -531,7 +536,9 @@ impl Arbitrary<'_> for FuzzInput {
             CertifyChoice::Always
         };
 
-        let block_filter = if configuration == N4F1C3 && u.int_in_range(0..=9)? == 0 {
+        // Bias withheld-block delivery to 10% on non-exhausted N4F1C3 inputs;
+        // comparing against 1 keeps exhausted short inputs on BlockFilterChoice::None.
+        let block_filter = if configuration == N4F1C3 && u.int_in_range(0..=9)? == 1 {
             BlockFilterChoice::DropRecipient {
                 view: View::new(u.int_in_range(1..=fault_rounds_bound)?),
                 target_idx: u
@@ -669,6 +676,22 @@ pub async fn setup_network<P: simplex::Simplex>(
     HashMap<PublicKeyOf<P>, NetworkChannels<PublicKeyOf<P>>>,
 ) {
     let (participants, schemes) = P::setup(context, NAMESPACE, input.configuration.n);
+    setup_network_with_keys::<P>(context, input, participants, schemes).await
+}
+
+/// [`setup_network`] for participants and schemes already drawn, such as those of a run
+/// that resumes after a runtime crash.
+pub async fn setup_network_with_keys<P: simplex::Simplex>(
+    context: &mut deterministic::Context,
+    input: &FuzzInput,
+    participants: Vec<PublicKeyOf<P>>,
+    schemes: Vec<P::Scheme>,
+) -> (
+    Oracle<PublicKeyOf<P>, deterministic::Context>,
+    Vec<PublicKeyOf<P>>,
+    Vec<P::Scheme>,
+    HashMap<PublicKeyOf<P>, NetworkChannels<PublicKeyOf<P>>>,
+) {
     let (network, mut oracle) = Network::new_with_peers(
         context.child("network"),
         NetworkConfig {
@@ -682,6 +705,8 @@ pub async fn setup_network<P: simplex::Simplex>(
     .await;
     network.start();
     clog::attach(context, &participants);
+    gray_failure::attach::<PublicKeyOf<P>>();
+    rollback::attach::<PublicKeyOf<P>>();
     slow::attach(&slow::SIMPLEX_CLASSES);
 
     let registrations = register(&mut oracle, &participants).await;
@@ -990,6 +1015,8 @@ pub struct ManagedValidator<
     engine_handle: Option<Handle<()>>,
     /// Whether the engine is currently running or has been crash-stopped.
     lifecycle: ValidatorLifecycle,
+    /// The voter journal read at this validator's last durable restart on `partition`.
+    frontier: durability::JournalFrontier,
 }
 
 impl<P, R> ManagedValidator<P, R>
@@ -1037,6 +1064,13 @@ where
         self.app_handle.take()
     }
 
+    /// Judges the voter journal read at a durable restart against the read of the
+    /// previous durable restart on the same partition, then records it; see
+    /// [`durability::JournalFrontier::advance`].
+    pub fn advance_journal_frontier<D>(&mut self, journaled: &JournaledVotes<D>) {
+        self.frontier.advance(&self.validator, journaled);
+    }
+
     /// Mark the engine crash-stopped after both handles were aborted and awaited.
     pub fn mark_crashed(&mut self) {
         self.lifecycle = ValidatorLifecycle::Crashed;
@@ -1056,13 +1090,14 @@ where
     /// handles and its FRESH storage partition and reporter (the rebuild used an
     /// empty partition and a clean-slate reporter), bump the generation, and mark
     /// the node [`Amnesiac`](ValidatorLifecycle::Amnesiac). Unlike [`adopt`](Self::adopt)
-    /// this replaces the partition and reporter, because the node forgot its durable
-    /// state and its new incarnation owns a distinct storage and history.
+    /// this replaces the partition, reporter and journal frontier, because the node
+    /// forgot its durable state and its new incarnation owns a distinct storage and history.
     pub fn adopt_amnesiac(&mut self, rebuilt: ManagedValidator<P, R>) {
         self.app_handle = rebuilt.app_handle;
         self.engine_handle = rebuilt.engine_handle;
         self.partition = rebuilt.partition;
         self.reporter = rebuilt.reporter;
+        self.frontier = rebuilt.frontier;
         self.generation = self.generation.wrapping_add(1);
         self.lifecycle = ValidatorLifecycle::Amnesiac;
     }
@@ -1070,6 +1105,37 @@ where
     /// This validator's current incarnation counter.
     pub fn generation(&self) -> u32 {
         self.generation
+    }
+
+    /// The voter journal read at this validator's last durable restart.
+    pub fn frontier(&self) -> durability::JournalFrontier {
+        self.frontier
+    }
+
+    /// A crash-stopped validator with no tasks, rebuilt after a runtime crash from what its
+    /// last incarnation left: its identity, partition, incarnation counter, reporter and
+    /// journal frontier. A durable restart then brings it back on its partition.
+    pub fn restored(
+        idx: usize,
+        validator: PublicKeyOf<P>,
+        scheme: P::Scheme,
+        partition: String,
+        generation: u32,
+        reporter: R,
+        frontier: durability::JournalFrontier,
+    ) -> Self {
+        Self {
+            idx,
+            validator,
+            scheme,
+            partition,
+            generation,
+            reporter,
+            app_handle: None,
+            engine_handle: None,
+            lifecycle: ValidatorLifecycle::Crashed,
+            frontier,
+        }
     }
 }
 
@@ -1355,17 +1421,44 @@ where
     )
 }
 
-/// Own votes a voter journal holds as durable content.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct JournaledVotes {
+/// The votes and certificates a voter journal holds as durable content, by
+/// view and proposal payload (of type `D`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournaledVotes<D = Sha256Digest> {
     /// Lowest view of any artifact in the journal; `None` when the journal is empty.
     pub floor: Option<View>,
     /// `(view, proposal payload)` of every notarize vote in the journal.
-    pub notarizes: BTreeSet<(View, Sha256Digest)>,
+    pub notarizes: BTreeSet<(View, D)>,
     /// View of every nullify vote in the journal.
     pub nullifies: BTreeSet<View>,
     /// `(view, proposal payload)` of every finalize vote in the journal.
-    pub finalizes: BTreeSet<(View, Sha256Digest)>,
+    pub finalizes: BTreeSet<(View, D)>,
+    /// `(view, proposal payload)` of every notarization certificate in the journal.
+    pub notarizations: BTreeSet<(View, D)>,
+    /// View of every nullification certificate in the journal.
+    pub nullifications: BTreeSet<View>,
+    /// `(view, proposal payload)` of every finalization certificate in the journal.
+    pub finalizations: BTreeSet<(View, D)>,
+    /// View of every successful certification in the journal.
+    pub certifications: BTreeSet<View>,
+    /// Highest view of a finalization certificate in the journal; `None` when it holds none.
+    pub max_finalized: Option<View>,
+}
+
+impl<D> Default for JournaledVotes<D> {
+    fn default() -> Self {
+        Self {
+            floor: None,
+            notarizes: BTreeSet::new(),
+            nullifies: BTreeSet::new(),
+            finalizes: BTreeSet::new(),
+            notarizations: BTreeSet::new(),
+            nullifications: BTreeSet::new(),
+            finalizations: BTreeSet::new(),
+            certifications: BTreeSet::new(),
+            max_finalized: None,
+        }
+    }
 }
 
 /// Executor passes [`journaled_votes`] waits for the tasks of an aborted engine
@@ -1378,9 +1471,10 @@ pub struct JournaledVotes {
 pub const JOURNAL_RELEASE_PASSES: u32 = 64;
 
 /// Reads the durable content of the voter journal in `partition`, opened as
-/// [`start_validator_engine`] configures it, and returns the votes it holds
-/// (any signer). The journal is opened on a child of `context` with the
-/// attribute `read = read`, so each read of a run needs its own `read` value.
+/// [`start_validator_engine`] configures it, and returns the votes and
+/// certificates it holds (any signer). The journal is opened on a child of
+/// `context` with the attribute `read = read`, so each read of a run needs its
+/// own `read` value.
 ///
 /// Call it only after every engine on the partition was aborted and its handle
 /// awaited. The sub-tasks of such an engine run no more code, but each one owns
@@ -1396,8 +1490,23 @@ pub async fn journaled_votes<P: simplex::Simplex>(
     partition: &str,
     read: u64,
 ) -> JournaledVotes {
+    journaled_votes_with_digest::<P::Scheme, Sha256Digest>(context, scheme, partition, read).await
+}
+
+/// [`journaled_votes`] for a journal whose proposals carry payloads of type
+/// `D`, such as the commitments of the coding marshal.
+pub async fn journaled_votes_with_digest<S, D>(
+    context: deterministic::Context,
+    scheme: &S,
+    partition: &str,
+    read: u64,
+) -> JournaledVotes<D>
+where
+    S: CertificateScheme,
+    D: Digest,
+{
     let context = context.with_attribute("read", read);
-    let mut replay = open_voter_journal::<_, Sha256Digest>(&context, scheme, partition).await;
+    let mut replay = open_voter_journal::<S, D>(&context, scheme, partition).await;
     let mut votes = JournaledVotes::default();
     while let Some(item) = replay.next().await {
         let (_, _, _, artifact) = item.expect("unable to replay the voter journal");
@@ -1413,28 +1522,29 @@ pub async fn journaled_votes<P: simplex::Simplex>(
             Artifact::Finalize(vote) => {
                 votes.finalizes.insert((view, vote.proposal.payload));
             }
-            _ => {}
+            Artifact::Notarization(certificate) => {
+                votes
+                    .notarizations
+                    .insert((view, certificate.proposal.payload));
+            }
+            Artifact::Nullification(_) => {
+                votes.nullifications.insert(view);
+            }
+            Artifact::Finalization(certificate) => {
+                votes
+                    .finalizations
+                    .insert((view, certificate.proposal.payload));
+                votes.max_finalized = Some(votes.max_finalized.map_or(view, |max| max.max(view)));
+            }
+            Artifact::Certification(_, success) => {
+                if success {
+                    votes.certifications.insert(view);
+                }
+            }
         }
     }
     drop(replay);
     votes
-}
-
-/// Waits, as [`journaled_votes`] does, until the tasks of an aborted engine have
-/// released the voter journal in `partition`, whose proposals carry digests of
-/// type `D`. The journal is opened on a child of `context` and closed unread.
-///
-/// Panics as [`journaled_votes`] does when the journal stays open or cannot be
-/// opened.
-pub async fn release_voter_journal<S, D>(
-    context: deterministic::Context,
-    scheme: &S,
-    partition: &str,
-) where
-    S: CertificateScheme,
-    D: Digest,
-{
-    drop(open_voter_journal::<S, D>(&context, scheme, partition).await);
 }
 
 /// Opens the voter journal in `partition` on a child of `context`, as
@@ -1794,6 +1904,7 @@ where
         app_handle: Some(app_handle),
         engine_handle: Some(engine_handle),
         lifecycle: ValidatorLifecycle::Running,
+        frontier: durability::JournalFrontier::new(EngineSettings::default().view_retention),
     }
 }
 
@@ -2891,6 +3002,158 @@ mod tests {
     use commonware_runtime::{Runner as _, Storage as _};
     use commonware_utils::channel::oneshot;
     use std::future::pending;
+
+    #[test]
+    fn block_filter_defaults_to_none_on_short_inputs_and_samples_on_long_inputs() {
+        use arbitrary::Unstructured;
+        use rand::Rng as _;
+
+        // Empty input and all 1-byte inputs exhaust before `block_filter`.
+        let empty = FuzzInput::arbitrary(&mut Unstructured::new(&[])).unwrap();
+        assert_eq!(empty.block_filter, BlockFilterChoice::None);
+        for byte in 0..=u8::MAX {
+            let input = FuzzInput::arbitrary(&mut Unstructured::new(&[byte])).unwrap();
+            assert_eq!(input.block_filter, BlockFilterChoice::None, "byte {byte}");
+        }
+
+        // All-zero inputs of any short length stay on `BlockFilterChoice::None`.
+        for len in 0..=16 {
+            let zeros = vec![0u8; len];
+            let input = FuzzInput::arbitrary(&mut Unstructured::new(&zeros)).unwrap();
+            assert_eq!(input.block_filter, BlockFilterChoice::None, "len {len}");
+        }
+
+        // Inputs shorter than 10 bytes always exhaust before `block_filter`
+        // regardless of partition or required_containers.
+        let mut rng = commonware_utils::test_rng();
+        for len in 2..=9 {
+            for _ in 0..256 {
+                let mut bytes = vec![0u8; len];
+                rng.fill_bytes(&mut bytes);
+                let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+                assert_eq!(
+                    input.block_filter,
+                    BlockFilterChoice::None,
+                    "len {len}: {bytes:?}"
+                );
+            }
+        }
+
+        // 10..=12-byte inputs only reach `block_filter` on some decode paths
+        // and never trigger the old 100% exhaustion trap.
+        let mut short_n4f1 = 0usize;
+        let mut short_drops = 0usize;
+        for len in 10..=12 {
+            for _ in 0..1_000 {
+                let mut bytes = vec![0u8; len];
+                rng.fill_bytes(&mut bytes);
+                let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+                if input.configuration == N4F1C3 {
+                    short_n4f1 += 1;
+                    if matches!(input.block_filter, BlockFilterChoice::DropRecipient { .. }) {
+                        short_drops += 1;
+                    }
+                } else {
+                    assert_eq!(input.block_filter, BlockFilterChoice::None);
+                }
+            }
+        }
+        let short_rate = short_drops as f64 / short_n4f1 as f64;
+        assert!(
+            short_rate < 0.15,
+            "10..=12B N4F1C3 DropRecipient rate {short_rate:.3} ({short_drops}/{short_n4f1})"
+        );
+
+        // Multi-byte N4F1C3 inputs still sample `DropRecipient` at ~10%.
+        let mut long_n4f1 = 0usize;
+        let mut long_drops = 0usize;
+        for _ in 0..10_000 {
+            let mut bytes = [0u8; 32];
+            rng.fill_bytes(&mut bytes);
+            let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+            if input.configuration == N4F1C3 {
+                long_n4f1 += 1;
+                if let BlockFilterChoice::DropRecipient { view, target_idx } = input.block_filter {
+                    long_drops += 1;
+                    assert!(view.get() >= 1 && view.get() <= input.required_containers);
+                    assert!((1..=3).contains(&target_idx));
+                }
+            } else {
+                assert_eq!(input.block_filter, BlockFilterChoice::None);
+            }
+        }
+        let long_rate = long_drops as f64 / long_n4f1 as f64;
+        assert!(
+            (0.08..=0.12).contains(&long_rate),
+            "32B N4F1C3 DropRecipient rate {long_rate:.3} ({long_drops}/{long_n4f1})"
+        );
+    }
+
+    #[test]
+    fn strategy_keeps_any_scope_on_short_inputs_and_samples_on_long_inputs() {
+        use arbitrary::Unstructured;
+        use rand::Rng as _;
+
+        // Empty input and inputs shorter than 8 bytes exhaust before `strategy`
+        // (and before `fault_rounds_bound`), so retaining `AnyScope` on 0 keeps
+        // Disrupter mutations and Adaptive partitions active past view 1.
+        let empty = FuzzInput::arbitrary(&mut Unstructured::new(&[])).unwrap();
+        assert!(matches!(empty.strategy, StrategyChoice::AnyScope));
+        let mut rng = commonware_utils::test_rng();
+        for len in 1..=7 {
+            for _ in 0..256 {
+                let mut bytes = vec![0u8; len];
+                rng.fill_bytes(&mut bytes);
+                let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+                assert!(
+                    matches!(input.strategy, StrategyChoice::AnyScope),
+                    "len {len}: {bytes:?} decoded {:?}",
+                    input.strategy
+                );
+            }
+        }
+
+        // All-zero inputs of any length keep `AnyScope`.
+        for len in 0..=16 {
+            let zeros = vec![0u8; len];
+            let input = FuzzInput::arbitrary(&mut Unstructured::new(&zeros)).unwrap();
+            assert!(
+                matches!(input.strategy, StrategyChoice::AnyScope),
+                "zeros len {len}: {:?}",
+                input.strategy
+            );
+        }
+
+        // Multi-byte inputs preserve the 80% SmallScope / 10% FutureScope / 10% AnyScope split.
+        let (mut small, mut future, mut any) = (0usize, 0usize, 0usize);
+        const SAMPLES: usize = 10_000;
+        for _ in 0..SAMPLES {
+            let mut bytes = [0u8; 32];
+            rng.fill_bytes(&mut bytes);
+            let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
+            match input.strategy {
+                StrategyChoice::SmallScope { .. } => small += 1,
+                StrategyChoice::FutureScope { .. } => future += 1,
+                StrategyChoice::AnyScope => any += 1,
+                other => panic!("FuzzInput::arbitrary produced unexpected strategy {other:?}"),
+            }
+        }
+        let small_rate = small as f64 / SAMPLES as f64;
+        let future_rate = future as f64 / SAMPLES as f64;
+        let any_rate = any as f64 / SAMPLES as f64;
+        assert!(
+            (0.77..=0.83).contains(&small_rate),
+            "SmallScope rate {small_rate:.3} ({small}/{SAMPLES})"
+        );
+        assert!(
+            (0.08..=0.12).contains(&future_rate),
+            "FutureScope rate {future_rate:.3} ({future}/{SAMPLES})"
+        );
+        assert!(
+            (0.08..=0.12).contains(&any_rate),
+            "AnyScope rate {any_rate:.3} ({any}/{SAMPLES})"
+        );
+    }
 
     #[test]
     fn optimistic_views_fold_splits_zero_and_nonzero_evenly() {

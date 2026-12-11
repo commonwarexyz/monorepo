@@ -48,7 +48,10 @@
 //! that never reaches that gate within a bounded cap is skipped, never crashed
 //! in the wrong term.
 
-use super::{log, runner::all_nodes_reached};
+use super::{
+    log,
+    runner::{all_nodes_reached, check_durable_restart},
+};
 use crate::{
     invariants,
     mallory::{
@@ -71,6 +74,7 @@ use commonware_consensus_fuzz_core::{
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, RecordingReporter, summaries},
     utils::Partition,
+    yielding_sync,
 };
 use commonware_cryptography::{
     Sha256, certificate::Verifier as CertificateScheme, sha256::Digest as Sha256Digest,
@@ -498,7 +502,8 @@ fn build_honest<P: Simplex>(
 }
 
 /// Durable restart of `mv` on its existing partition with the twins elector, so
-/// the recovered engine replays its journal and rejoins the scripted schedule.
+/// the recovered engine replays its journal and rejoins the scripted schedule. The
+/// journal is judged first (see [`check_durable_restart`]).
 #[allow(clippy::too_many_arguments)]
 async fn restart_honest<P: Simplex>(
     mv: &mut HonestValidator<P>,
@@ -510,6 +515,8 @@ async fn restart_honest<P: Simplex>(
     input: &commonware_consensus_fuzz_core::FuzzInput,
 ) {
     lifecycle::abort_tasks(mv).await;
+    let reporter = mv.reporter();
+    check_durable_restart(mv, reporter.inner(), context).await;
     let validator = mv.validator().clone();
     let mut fresh =
         commonware_consensus_fuzz_core::utils::register(oracle, std::slice::from_ref(&validator))
@@ -641,6 +648,8 @@ async fn paced_step<P: Simplex>(
 /// Run one chaos-twins episode. Seeded solely from `FuzzRng::new(raw_bytes)`;
 /// no cross-input state, so a saved input replays exactly.
 pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput) {
+    // Syncs of every engine suspend, so a restart can land while one is in flight.
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     input.configuration = N4F1C3;
     input.partition = Partition::Connected;
     input.degraded_network = false;

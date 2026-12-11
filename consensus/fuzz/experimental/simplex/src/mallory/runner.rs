@@ -34,7 +34,10 @@
 use super::{
     adversary, fault, lifecycle, log, multiplexer, mutator, network, policy, schedule, state,
 };
-use crate::{SniffChannel, SniffingReceiver, happens_before, invariants, sniff_sink};
+use crate::{
+    SniffChannel, SniffingReceiver, chaos::runner::check_durable_restart, happens_before,
+    invariants, sniff_sink,
+};
 use commonware_consensus::{
     IndexSubscription as ViewReceiver, Monitor as _,
     simplex::mocks::relay,
@@ -45,6 +48,7 @@ use commonware_consensus_fuzz_core::{
     ValidatorLifecycle, build_validator_with_reporter, clog,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, summaries},
+    yielding_sync,
 };
 use commonware_cryptography::{
     certificate::Verifier as CertificateScheme, sha256::Digest as Sha256Digest,
@@ -512,8 +516,13 @@ async fn restart<P: Simplex>(
     input: &commonware_consensus_fuzz_core::FuzzInput,
     amnesia: bool,
 ) {
-    // (1) Abort+await both old handles FIRST: no double-incarnation sender.
+    // (1) Abort+await both old handles FIRST: no double-incarnation sender. A durable
+    //     restart then judges the journal it is about to replay.
     lifecycle::abort_tasks(mv).await;
+    if !amnesia {
+        let reporter = mv.reporter();
+        check_durable_restart(mv, reporter.recording().inner(), context).await;
+    }
 
     // (2) Fixed deterministic downtime (never the node's own stalled view).
     context.sleep(lifecycle::MALLORY_RESTART_DOWNTIME).await;
@@ -769,6 +778,8 @@ fn run_inner<P: Simplex>(
     steps: usize,
     forced_role: Option<adversary::AdversaryRole>,
 ) {
+    // Syncs of every engine suspend, so a crash can land while one is in flight.
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
     // Four honest validators, fully connected at setup. N4F0C4 with every node
     // certifying is the config that keeps four honest nodes live (a quorum of
     // three is always met); the per-step transient partitions are installed by
@@ -1687,6 +1698,32 @@ mod tests {
                     .join(" ")
             })
             .collect()
+    }
+
+    /// An Honest episode that restarts node 0 durably, which judges its voter journal
+    /// before the replay (`check_durable_restart`), then on fresh storage, which does not.
+    /// Both restarts hold the oracle.
+    #[test]
+    fn durable_then_amnesiac_restart_holds_the_oracle() {
+        let honest = fault::legal_mask(false, false, false, false);
+        // A first quiet step lets node 0 vote before the durable restart judges it.
+        let actions = [
+            schedule::encode_action(fault::Fault::NoFault.id(), &honest),
+            schedule::encode_action(fault::Fault::CrashRestartDurable.id(), &honest),
+            schedule::encode_action(fault::Fault::AmnesiaRestart.id(), &honest),
+        ];
+        let mut input = mallory_input_with_actions(1, &actions);
+        input.required_containers = 4;
+        // The input chooser enacts the schedule whatever the campaign learned.
+        run_with::<SimplexCertificateMock>(input, Chooser::Input, TEST_STEPS);
+        let log = log::take();
+        for fault in ["fault=CrashRestartDurable", "fault=AmnesiaRestart"] {
+            assert!(
+                log.iter()
+                    .any(|line| line.contains(fault) && line.contains("applied=Applied")),
+                "the episode must apply {fault}: {log:#?}"
+            );
+        }
     }
 
     #[test]

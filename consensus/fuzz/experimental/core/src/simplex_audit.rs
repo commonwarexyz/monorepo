@@ -13,7 +13,7 @@ use commonware_consensus::{
         elector::Config as ElectorConfig,
         mocks::reporter,
         scheme,
-        types::{Activity, Context},
+        types::{Activity, Context, Finalization, Notarization, Nullification},
     },
     types::{Participant, Round, View},
 };
@@ -27,7 +27,10 @@ use commonware_utils::{
     sync::Mutex,
 };
 use rand_core::CryptoRng;
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 /// Completion of an automaton request at the proxy response boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,6 +237,97 @@ where
             inner: reporter::Reporter::new(context, config),
             verifier: Arc::new(Mutex::new(TestRng::new(0))),
             audit: AuditLog::new(observer, generation),
+        }
+    }
+}
+
+/// Votes of one kind by view, then payload, then signer, as the mock reporter keeps them.
+type Participation<P, D> = HashMap<View, HashMap<D, HashSet<P>>>;
+
+/// Finalizations the mock reporter records, by view, with how often each was reported.
+type Finalizations<S, D> = HashMap<View, (Finalization<S, D>, usize)>;
+
+/// The faults the mock reporter records, by signer, then view.
+type Faults<S, D> =
+    HashMap<<S as certificate::Verifier>::PublicKey, HashMap<View, HashSet<Activity<S, D>>>>;
+
+/// The records of a [RecordingReporter] without its runtime context: the mock reporter's
+/// summary maps and the audit history. They hold plain data only, so they can cross a
+/// runtime crash, and [RecordingReporter::resume] builds a reporter around them in the next
+/// runtime. They are shared with the reporter they came from, not copied.
+pub struct ReporterRecords<S: certificate::Scheme, D: Digest> {
+    leaders: Arc<Mutex<HashMap<View, S::PublicKey>>>,
+    certified: Arc<Mutex<HashSet<View>>>,
+    notarizes: Arc<Mutex<Participation<S::PublicKey, D>>>,
+    notarizations: Arc<Mutex<HashMap<View, Notarization<S, D>>>>,
+    certifications: Arc<Mutex<HashMap<View, Notarization<S, D>>>>,
+    nullifies: Arc<Mutex<HashMap<View, HashSet<S::PublicKey>>>>,
+    nullifications: Arc<Mutex<HashMap<View, Nullification<S>>>>,
+    finalizes: Arc<Mutex<Participation<S::PublicKey, D>>>,
+    finalizations: Arc<Mutex<Finalizations<S, D>>>,
+    faults: Arc<Mutex<Faults<S, D>>>,
+    invalid_votes: Arc<Mutex<usize>>,
+    invalid_certificates: Arc<Mutex<usize>>,
+    audit: AuditLog<S, D>,
+}
+
+impl<E, S, L, D> RecordingReporter<E, S, L, D>
+where
+    E: CryptoRng,
+    S: certificate::Scheme,
+    L: ElectorConfig<S>,
+    D: Digest,
+{
+    /// The records this reporter keeps, shared with it.
+    pub fn records(&self) -> ReporterRecords<S, D> {
+        let inner = &self.inner;
+        ReporterRecords {
+            leaders: inner.leaders.clone(),
+            certified: inner.certified.clone(),
+            notarizes: inner.notarizes.clone(),
+            notarizations: inner.notarizations.clone(),
+            certifications: inner.certifications.clone(),
+            nullifies: inner.nullifies.clone(),
+            nullifications: inner.nullifications.clone(),
+            finalizes: inner.finalizes.clone(),
+            finalizations: inner.finalizations.clone(),
+            faults: inner.faults.clone(),
+            invalid_votes: inner.invalid_votes.clone(),
+            invalid_certificates: inner.invalid_certificates.clone(),
+            audit: self.audit.clone(),
+        }
+    }
+
+    /// A reporter on `context` that keeps `records`: what it records from now on joins
+    /// what the reporter they came from recorded. Its subscriptions start anew, from view
+    /// zero, so a caller that tracks finalizations across a runtime crash must drain its
+    /// monitors before the crash and carry what they held.
+    pub fn resume(
+        context: E,
+        config: reporter::Config<S, L>,
+        records: ReporterRecords<S, D>,
+    ) -> Self {
+        let scheme = config.scheme.clone();
+        let elector = config.elector.clone().build(&config.participants);
+        let mut inner = reporter::Reporter::new(context, config);
+        inner.leaders = records.leaders;
+        inner.certified = records.certified;
+        inner.notarizes = records.notarizes;
+        inner.notarizations = records.notarizations;
+        inner.certifications = records.certifications;
+        inner.nullifies = records.nullifies;
+        inner.nullifications = records.nullifications;
+        inner.finalizes = records.finalizes;
+        inner.finalizations = records.finalizations;
+        inner.faults = records.faults;
+        inner.invalid_votes = records.invalid_votes;
+        inner.invalid_certificates = records.invalid_certificates;
+        Self {
+            inner,
+            verifier: Arc::new(Mutex::new(TestRng::new(0))),
+            scheme,
+            elector,
+            audit: records.audit,
         }
     }
 }

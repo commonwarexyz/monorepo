@@ -19,6 +19,19 @@
 //! re-executes forward again. That is the sequence a late joiner's database
 //! set goes through once the stateful actor hands it over.
 //!
+//! The first re-execution crashes the whole runtime at a height chosen from the
+//! runtime's random stream, once the height is applied and, in half the runs,
+//! once its finalization has started, so the crash can land while the set's
+//! syncs are in flight (the syncs of the set it lands on suspend) and the
+//! storage keeps the unsynced bytes the crash plan's write fault selects. The
+//! next runtime reopens the set at the last height made durable, requires that
+//! height's targets and roots, and re-executes forward from there before the
+//! reopen at the anchor.
+//!
+//! At every one of those points the synced set's members that keep the keyed
+//! workload are read back against its closed form (I14): every height key up
+//! to the height the set holds, the counter, and no height key above it.
+//!
 //! The set shapes cover the single-database implementation for every adapter
 //! class and the tuple implementation, whose generation coordinator regroups
 //! databases that reach their targets at different times.
@@ -27,11 +40,13 @@ use super::{
     Digest, PAGE_CACHE_SIZE, PAGE_SIZE, PEER_DELAY, PEER_SCHEDULE_LEN, SYNC_RUN_TIMEOUT,
     TIP_UPDATE_DELAY,
     backend::{
-        Any, Backend, Current, ImmutableCompact, ImmutableStandard, KeylessCompact,
-        KeylessStandard, Transition, u64_to_digest,
+        Any, Backend, Current, FoldPlan, ImmutableCompact, ImmutableStandard, KeylessCompact,
+        KeylessStandard, Runtime, StateFold, Transition, u64_to_digest,
     },
     input::{DatabaseKind, SetShape, StatefulDbSyncFuzzInput},
     runner::{self, Reportable},
+    torn_crash::{self, Phase, TornCrash},
+    yielding_sync::{self, YieldingSyncContext},
 };
 use commonware_consensus::types::{Epoch, Height, Round, View};
 use commonware_glue::stateful::db::{
@@ -39,8 +54,7 @@ use commonware_glue::stateful::db::{
 };
 use commonware_macros::select;
 use commonware_runtime::{
-    Clock, Handle, Runner as _, Spawner as _, Supervisor as _, buffer::paged::CacheRef,
-    deterministic,
+    Clock, Handle, Spawner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_storage::qmdb::sync::{Feedback, Request, ResponseOf, Source, source};
 use commonware_utils::{
@@ -61,9 +75,6 @@ use std::{
 
 /// Label this driver reports under.
 const TARGET: &str = "glue-stateful-db-sync";
-
-/// The runtime every set runs under.
-type Runtime = deterministic::Context;
 
 /// The state transition the serving set applies.
 const SERVED_BUMP: u64 = 1;
@@ -171,6 +182,12 @@ impl Policy {
         for relay in relays {
             let _ = relay.await;
         }
+        self.tally()
+    }
+
+    /// What the engine made of every answer so far, as [`Self::verdicts`]
+    /// counts it, without waiting for any relay.
+    fn tally(&self) -> (usize, usize, bool) {
         let answers = self.answers.lock();
         let mut rejected_divergent = 0;
         let mut rejected_honest = false;
@@ -237,6 +254,10 @@ impl<S: Source> Databases<S> {
         context: &Runtime,
         request: Request<S::Family>,
     ) -> (Behaviour, ResponseOf<S>) {
+        #[cfg(test)]
+        if tests::SILENT.get() {
+            std::future::pending::<()>().await;
+        }
         loop {
             let behaviour = self
                 .policy
@@ -324,6 +345,10 @@ trait Shape: 'static {
     /// Label this shape reports under.
     const NAME: &'static str;
 
+    /// Whether any database of the set keeps the keyed workload that I14
+    /// reads back.
+    const KEYED: bool;
+
     /// The set.
     type Set: StateSyncSet<Runtime, Self::Sources>;
 
@@ -348,6 +373,10 @@ trait Shape: 'static {
     /// Every database's canonical root.
     fn roots(set: &Self::Set) -> impl Future<Output = Vec<Digest>> + Send;
 
+    /// The read-back of `plan` on every database that keeps the keyed
+    /// workload, in set order.
+    fn read_back(set: &Self::Set, plan: &FoldPlan) -> impl Future<Output = Vec<StateFold>> + Send;
+
     /// Peers over the serving and divergent sets.
     fn peers(
         context: &Runtime,
@@ -366,6 +395,7 @@ where
     B::Db: StateSyncDb<Runtime, Peer<Shared<B::Db>>>,
 {
     const NAME: &'static str = B::NAME;
+    const KEYED: bool = B::KEYED;
     type Set = Shared<B::Db>;
     type Sources = Peer<Shared<B::Db>>;
 
@@ -391,6 +421,18 @@ where
         vec![B::canonical_root(&*set.read().await)]
     }
 
+    async fn read_back(set: &Self::Set, plan: &FoldPlan) -> Vec<StateFold> {
+        if !B::KEYED {
+            return Vec::new();
+        }
+        let db = set.read().await;
+        B::read_back(&db, &plan.keys())
+            .await
+            .map(|read| plan.judge(read))
+            .into_iter()
+            .collect()
+    }
+
     fn peers(
         context: &Runtime,
         serving: &Self::Set,
@@ -413,6 +455,7 @@ macro_rules! tuple_shape {
 
         impl Shape for $name {
             const NAME: &'static str = $label;
+            const KEYED: bool = $($B::KEYED ||)+ false;
             type Set = ($(Shared<<$B as Backend>::Db>,)+);
             type Sources = ($(Peer<Shared<<$B as Backend>::Db>>,)+);
 
@@ -439,6 +482,21 @@ macro_rules! tuple_shape {
 
             async fn roots(set: &Self::Set) -> Vec<Digest> {
                 vec![$($B::canonical_root(&*set.$idx.read().await),)+]
+            }
+
+            async fn read_back(set: &Self::Set, plan: &FoldPlan) -> Vec<StateFold> {
+                let mut folds = Vec::new();
+                if !Self::KEYED {
+                    return folds;
+                }
+                let keys = plan.keys();
+                $(if $B::KEYED {
+                    let db = set.$idx.read().await;
+                    if let Some(read) = $B::read_back(&db, &keys).await {
+                        folds.push(plan.judge(read));
+                    }
+                })+
+                folds
             }
 
             fn peers(
@@ -581,14 +639,39 @@ pub struct DbSyncReport {
     /// Divergent answers the engine rejected.
     pub rejected_divergent: usize,
     /// Heights re-executed on the synced set that reproduced the serving
-    /// set's targets, over both passes.
+    /// set's targets, over every pass.
     pub reproduced: usize,
+    /// Heights re-executed on the set the sync returned, before any reopen.
+    pub first_pass: usize,
+    /// Read-backs of the synced set's keyed state judged under I14, one per
+    /// database that keeps the keyed workload at each point read, or `None`
+    /// for a shape with no such database, which reads nothing.
+    pub read_backs: Option<usize>,
+    /// The runtime crash of the first re-execution, if there was a height to
+    /// crash at.
+    pub crash: Option<DbSyncCrash>,
+}
+
+/// The runtime crash of one run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DbSyncCrash {
+    /// The height applied when the runtime crashed; the set reopens at the
+    /// height before, the last one made durable.
+    pub at: u64,
+    /// Whether that height's finalization had started.
+    pub finalizing: bool,
+    /// The crash plan.
+    pub plan: TornCrash,
+    /// The durability operations waiting out their turns at the crash, whose
+    /// bytes the crash finds in flight.
+    pub waiting: usize,
 }
 
 impl DbSyncReport {
-    /// Whether the run synced something and used the result.
+    /// Whether the run synced something and used the result, and, for a
+    /// shape that keeps the keyed workload, read it back under I14.
     pub const fn measured(&self) -> bool {
-        self.answers > 0 && self.converged > 0
+        self.answers > 0 && self.converged > 0 && !matches!(self.read_backs, Some(0))
     }
 }
 
@@ -597,7 +680,7 @@ impl fmt::Display for DbSyncReport {
         write!(
             f,
             "[{}] shape={} outcome={} served={} extra={} tip_updates={} converged={} answers={} \
-             peer_failures={} rejected_divergent={} reproduced={}{}",
+             peer_failures={} rejected_divergent={} reproduced={} first_pass={} read_backs={}{}{}",
             self.target,
             self.shape,
             self.outcome,
@@ -609,8 +692,27 @@ impl fmt::Display for DbSyncReport {
             self.peer_failures,
             self.rejected_divergent,
             self.reproduced,
+            self.first_pass,
+            self.read_backs
+                .map_or_else(|| "-".to_string(), |read_backs| read_backs.to_string()),
+            match self.crash {
+                Some(crash) => format!(
+                    " crash_at={} finalizing={} torn={} mode={:?} retention={} wait={:?} \
+                     waiting={}",
+                    crash.at,
+                    crash.finalizing,
+                    crash.plan.torn,
+                    crash.plan.mode,
+                    crash.plan.retention,
+                    crash.plan.wait,
+                    crash.waiting,
+                ),
+                None => String::new(),
+            },
             if self.measured() {
                 ""
+            } else if self.answers > 0 && self.converged > 0 {
+                " UNMEASURED (nothing was read back)"
             } else {
                 " UNMEASURED (nothing was synced)"
             },
@@ -655,16 +757,41 @@ pub fn run_stateful_db_sync(input: StatefulDbSyncFuzzInput) -> DbSyncReport {
 fn execute<S: Shape>(input: StatefulDbSyncFuzzInput) -> DbSyncReport {
     let entropy = input.raw_bytes.clone();
     let config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
-    deterministic::Runner::new(config).start(|context| run::<S>(context, input, entropy))
+    torn_crash::run(deterministic::Runner::new(config), |context, carry| {
+        run::<S>(context, input.clone(), entropy.clone(), carry)
+    })
 }
 
+/// What a run carries across its runtime crash.
+struct DbSyncCarry<S: Shape> {
+    heights: Vec<Served<S>>,
+    anchor: Height,
+    crash: DbSyncCrash,
+    /// The report so far.
+    report: DbSyncReport,
+}
+
+/// One runtime of a run: the whole run, or the part before or after the
+/// runtime crash.
 async fn run<S: Shape>(
     context: deterministic::Context,
     input: StatefulDbSyncFuzzInput,
     entropy: Vec<u8>,
-) -> DbSyncReport {
-    let mut rng = FuzzRng::new(entropy);
+    carry: Option<DbSyncCarry<S>>,
+) -> Phase<DbSyncCarry<S>, DbSyncReport> {
+    // Every set runs under the backend runtime. Only the set the crash lands
+    // on suspends its syncs, so the crash can land inside one; the others
+    // complete in the poll that starts them.
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+    if let Some(carry) = carry {
+        let context = YieldingSyncContext::new(context, yielding_sync::turns());
+        return Phase::Done(recover::<S>(&context, page_cache, carry).await);
+    }
+    let mut crash_context = context.child("torn_crash");
+    let crashing =
+        YieldingSyncContext::new(context.child("crashing"), yielding_sync::SYNC_SUSPEND_TURNS);
+    let context = YieldingSyncContext::new(context, yielding_sync::turns());
+    let mut rng = FuzzRng::new(entropy);
     let sync_config = SyncEngineConfig {
         fetch_batch_size: input.sync.fetch_batch_size,
         apply_batch_size: input.sync.apply_batch_size,
@@ -770,7 +897,17 @@ async fn run<S: Shape>(
                 .unwrap_or_else(|err| panic!("state sync failed against honest-eventually peers: {err:?}"))
         },
         _ = context.sleep(SYNC_RUN_TIMEOUT) => {
-            panic!("state sync did not converge within {SYNC_RUN_TIMEOUT:?} of simulated time");
+            let (answers, rejected_divergent, rejected_honest) = policy.tally();
+            panic!(
+                "state sync did not converge within {SYNC_RUN_TIMEOUT:?} of simulated time: \
+                 shape={} start_height={} served={served} extra={} tip_updates={tip_updates} \
+                 peer_failures={} answers={answers} rejected_divergent={rejected_divergent} \
+                 rejected_honest={rejected_honest}",
+                S::NAME,
+                start_anchor.height.get(),
+                input.extra_heights,
+                policy.failures.load(Ordering::Relaxed),
+            );
         },
     };
 
@@ -805,6 +942,15 @@ async fn run<S: Shape>(
         !rejected_honest,
         "the sync engine rejected an answer served from the serving set"
     );
+    let mut read_backs = S::KEYED.then_some(0);
+    read_back::<S>(
+        &synced,
+        anchor.height,
+        history.heights.len(),
+        "after convergence",
+        &mut read_backs,
+    )
+    .await;
 
     // Pruning to the anchor keeps the anchor's state.
     assert!(synced.finalize().await.durable().await);
@@ -815,6 +961,14 @@ async fn run<S: Shape>(
         "pruning to the converged anchor changed the committed targets"
     );
     assert_eq!(S::roots(&synced).await, reached.roots);
+    read_back::<S>(
+        &synced,
+        anchor.height,
+        history.heights.len(),
+        "after the prune to the anchor",
+        &mut read_backs,
+    )
+    .await;
 
     // The serving set moves on after the sync, and the synced set reproduces
     // the serving set's later history, is reopened at the anchor, which
@@ -823,9 +977,216 @@ async fn run<S: Shape>(
     for _ in 0..input.post_heights {
         history.advance().await;
     }
+    let mut report = DbSyncReport {
+        target: TARGET,
+        shape: S::NAME,
+        outcome: SyncOutcome::Converged,
+        served,
+        extra: history.heights.len() - served - usize::from(input.post_heights),
+        tip_updates,
+        converged: anchor.height.get(),
+        answers,
+        peer_failures: policy.failures.load(Ordering::Relaxed),
+        rejected_divergent,
+        reproduced: 0,
+        first_pass: 0,
+        read_backs,
+        crash: None,
+    };
+
+    // The set the sync returned re-executes every later height. A tuple set
+    // syncs each database in a task of its own, which aborts what its
+    // databases start once the sync returns, so a run that crashes reopens
+    // the set at the anchor on a context of this task whose syncs suspend,
+    // arms the plan's write fault, and re-executes the heights below the
+    // drawn crash height, each finalization awaited, so each is durable
+    // unless its barrier reported durability early. It then applies the
+    // crash height and, in half the runs, starts its finalization, and the
+    // runtime crashes after the plan's wait.
+    //
+    // A crash before that finalization checks the barriers: a database's
+    // next write waits for its previous sync, so once the crash height's
+    // finalization flushes, the height before is durable whatever its
+    // barrier reported. Nothing of the crash height reaches storage there
+    // unless applying it filled a blob, since the writers buffer the rest.
+    // A crash after the finalization starts finds the crash height's flushed
+    // writes in flight, so a torn plan tears them.
+    let above = history.heights.len() as u64 - anchor.height.get();
+    let newest = history.heights.len();
+    report.first_pass = replay::<S>(
+        &synced,
+        &history.heights,
+        anchor.height,
+        newest,
+        &mut report.read_backs,
+    )
+    .await;
+    report.reproduced = report.first_pass;
+    if above == 0 {
+        report.reproduced += reopen_at_anchor::<S>(
+            &context,
+            page_cache,
+            synced,
+            &history.heights,
+            anchor.height,
+            &mut report.read_backs,
+        )
+        .await;
+        return Phase::Done(report);
+    }
+    let at = Height::new(anchor.height.get() + crash_context.random_range(1..=above));
+    let finalizing = crash_context.random_range(0..2u8) == 1;
+    let plan = TornCrash::draw(&mut crash_context, yielding_sync::SYNC_SUSPEND_TURNS);
+    let before = Height::new(at.get() - 1);
+    drop(synced);
     let reached = history.at(anchor.height);
-    let mut reproduced = 0;
-    reproduced += replay::<S>(&synced, &history, anchor.height).await;
+    let synced = S::Set::init(
+        crashing,
+        S::config("syncing", page_cache),
+        Some(reached.targets.clone()),
+    )
+    .await;
+    assert!(
+        synced.committed_targets().await == reached.targets,
+        "reopening at the anchor {} before the crash did not restore its targets",
+        anchor.height.get(),
+    );
+    assert_eq!(
+        S::roots(&synced).await,
+        reached.roots,
+        "reopening at the anchor {} before the crash did not restore its roots",
+        anchor.height.get(),
+    );
+    read_back::<S>(
+        &synced,
+        anchor.height,
+        newest,
+        "after the reopen at the anchor before the crash",
+        &mut report.read_backs,
+    )
+    .await;
+    plan.arm(&crash_context);
+    report.reproduced += replay::<S>(
+        &synced,
+        &history.heights[..before.get() as usize],
+        anchor.height,
+        newest,
+        &mut report.read_backs,
+    )
+    .await;
+    let served = history.at(at);
+    let batches = synced.new_batches().await;
+    let merkleized = S::execute(&served.transition, SERVED_BUMP, batches).await;
+    assert!(
+        S::targets(&merkleized) == served.targets,
+        "re-executing height {} on the synced set produced targets the serving set did not",
+        at.get(),
+    );
+    // The plan's wait is at most one sync's suspension, so a crash after the
+    // finalization starts lands while syncs it started may be in flight; the
+    // set reopens at the height before, which also holds if they completed.
+    synced.apply(merkleized).await;
+    let barrier = if finalizing {
+        Some(synced.finalize().await)
+    } else {
+        None
+    };
+    plan.wait(&context).await;
+    let waiting = yielding_sync::waiting();
+    drop(barrier);
+    let History { heights, .. } = history;
+    Phase::Crash(DbSyncCarry {
+        heights,
+        anchor: anchor.height,
+        crash: DbSyncCrash {
+            at: at.get(),
+            finalizing,
+            plan,
+            waiting,
+        },
+        report,
+    })
+}
+
+/// After the runtime crash: reopen the synced set at the last height made
+/// durable, require that height's targets and roots, re-execute the rest of
+/// the history, then reopen at the anchor.
+async fn recover<S: Shape>(
+    context: &Runtime,
+    page_cache: CacheRef,
+    carry: DbSyncCarry<S>,
+) -> DbSyncReport {
+    let DbSyncCarry {
+        heights,
+        anchor,
+        crash,
+        mut report,
+    } = carry;
+    let durable = Height::new(crash.at - 1);
+    let reached = &heights[durable.get() as usize - 1];
+    let synced = S::Set::init(
+        context.child("recovered"),
+        S::config("syncing", page_cache.clone()),
+        Some(reached.targets.clone()),
+    )
+    .await;
+    assert!(
+        synced.committed_targets().await == reached.targets,
+        "reopening at the last durable height {} after the crash at height {} did not restore \
+         its targets",
+        durable.get(),
+        crash.at,
+    );
+    assert_eq!(
+        S::roots(&synced).await,
+        reached.roots,
+        "reopening at the last durable height {} after the crash at height {} did not restore \
+         its roots",
+        durable.get(),
+        crash.at,
+    );
+    read_back::<S>(
+        &synced,
+        durable,
+        heights.len(),
+        "after the reopen at the last durable height",
+        &mut report.read_backs,
+    )
+    .await;
+    report.reproduced += replay::<S>(
+        &synced,
+        &heights,
+        durable,
+        heights.len(),
+        &mut report.read_backs,
+    )
+    .await;
+    report.reproduced += reopen_at_anchor::<S>(
+        context,
+        page_cache,
+        synced,
+        &heights,
+        anchor,
+        &mut report.read_backs,
+    )
+    .await;
+    report.crash = Some(crash);
+    report
+}
+
+/// Reopen `synced`, which holds every served height, at the anchor, which
+/// recovers that checkpoint and discards the later heights, and re-execute
+/// them again. Returns the heights re-executed, and adds the read-backs
+/// judged to `read_backs`.
+async fn reopen_at_anchor<S: Shape>(
+    context: &Runtime,
+    page_cache: CacheRef,
+    synced: S::Set,
+    heights: &[Served<S>],
+    anchor: Height,
+    read_backs: &mut Option<usize>,
+) -> usize {
+    let reached = &heights[anchor.get() as usize - 1];
     drop(synced);
     let synced = S::Set::init(
         context.child("reopened"),
@@ -842,28 +1203,30 @@ async fn run<S: Shape>(
         reached.roots,
         "reopening at the converged anchor did not restore its roots"
     );
-    reproduced += replay::<S>(&synced, &history, anchor.height).await;
-
-    DbSyncReport {
-        target: TARGET,
-        shape: S::NAME,
-        outcome: SyncOutcome::Converged,
-        served,
-        extra: history.heights.len() - served - usize::from(input.post_heights),
-        tip_updates,
-        converged: anchor.height.get(),
-        answers,
-        peer_failures: policy.failures.load(Ordering::Relaxed),
-        rejected_divergent,
-        reproduced,
-    }
+    read_back::<S>(
+        &synced,
+        anchor,
+        heights.len(),
+        "after the reopen at the anchor",
+        read_backs,
+    )
+    .await;
+    replay::<S>(&synced, heights, anchor, heights.len(), read_backs).await
 }
 
-/// Re-execute the serving set's history above `from` on `set`, requiring every
-/// height to reproduce the serving set's targets and roots.
-async fn replay<S: Shape>(set: &S::Set, history: &History<S>, from: Height) -> usize {
+/// Re-execute the served `heights` above `from` on `set`, requiring every
+/// height to reproduce the serving set's targets and roots and to pass the
+/// read-back of I14, with no height key above it through `newest`. Returns
+/// the heights re-executed, and adds the read-backs judged to `read_backs`.
+async fn replay<S: Shape>(
+    set: &S::Set,
+    heights: &[Served<S>],
+    from: Height,
+    newest: usize,
+    read_backs: &mut Option<usize>,
+) -> usize {
     let mut reproduced = 0;
-    for served in &history.heights[from.get() as usize..] {
+    for served in &heights[from.get() as usize..] {
         let batches = set.new_batches().await;
         let merkleized = S::execute(&served.transition, SERVED_BUMP, batches).await;
         assert!(
@@ -879,9 +1242,47 @@ async fn replay<S: Shape>(set: &S::Set, history: &History<S>, from: Height) -> u
             "re-executing height {} on the synced set produced roots the serving set did not",
             served.transition.height.get(),
         );
+        read_back::<S>(
+            set,
+            served.transition.height,
+            newest,
+            "after re-executing a height",
+            read_backs,
+        )
+        .await;
         reproduced += 1;
     }
     reproduced
+}
+
+/// I14: every database of `set` that keeps the keyed workload holds its
+/// closed form at `height`, every height key from 1 through `height` read,
+/// and no height key above it through `newest`, the newest height the
+/// serving set applied. `point` names where in the run the set is read.
+/// Adds the read-backs judged to `read_backs`; a shape that keeps no keyed
+/// workload reads nothing.
+async fn read_back<S: Shape>(
+    set: &S::Set,
+    height: Height,
+    newest: usize,
+    point: &str,
+    read_backs: &mut Option<usize>,
+) {
+    if !S::KEYED {
+        return;
+    }
+    let plan = FoldPlan::new(height.get(), newest as u64, true);
+    let folds = S::read_back(set, &plan).await;
+    for fold in &folds {
+        if let Some(mismatch) = &fold.mismatch {
+            panic!(
+                "I14 violated: the synced {} set {point}, at height {}: {mismatch}",
+                S::NAME,
+                height.get()
+            );
+        }
+    }
+    *read_backs.get_or_insert(0) += folds.len();
 }
 
 /// Thousands of delayed answers and every tape-driven pause between served
@@ -897,6 +1298,15 @@ mod tests {
     use super::*;
     use crate::stateful::input::{PeerControls, SyncControls};
     use commonware_utils::NZU64;
+    use std::{
+        cell::Cell,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
+    thread_local! {
+        /// Whether every peer of the runs on this thread never answers.
+        pub(super) static SILENT: Cell<bool> = const { Cell::new(false) };
+    }
 
     fn tape(seed: u8) -> Vec<u8> {
         (0..96u8)
@@ -948,6 +1358,47 @@ mod tests {
         }
     }
 
+    /// Every shape re-executes every later height on the set the sync
+    /// returned, crashes the runtime in a re-execution after a reopen, both
+    /// before and after the crash height's finalization starts, and recovers
+    /// at the height before; over a few seeds some crashes with retention
+    /// armed find syncs in flight.
+    #[test]
+    fn every_shape_recovers_from_a_runtime_crash() {
+        for shape in SetShape::ALL {
+            let mut torn_in_flight = false;
+            let mut points = [false; 2];
+            for seed in 0..8 {
+                let before = torn_crash::torn_crashes();
+                let input = input(shape, 4, 0, 4, 0, 0, seed);
+                let post = usize::from(input.post_heights);
+                let report = measured(input);
+                let later = report.served + report.extra + post - report.converged as usize;
+                assert_eq!(report.first_pass, later, "{report}");
+                let crash = report
+                    .crash
+                    .expect("post_heights leaves a height to crash at");
+                assert!(crash.at > report.converged, "{report}");
+                let counted = crash.plan.torn && crash.plan.retention > 0;
+                assert_eq!(
+                    torn_crash::torn_crashes(),
+                    before + u64::from(counted),
+                    "{report}"
+                );
+                torn_in_flight |= counted && crash.waiting > 0;
+                points[usize::from(crash.finalizing)] = true;
+            }
+            assert!(
+                torn_in_flight,
+                "{shape:?}: no crash with retention armed found a sync in flight"
+            );
+            assert!(
+                points == [true; 2],
+                "{shape:?}: crashes before and after the finalization starts"
+            );
+        }
+    }
+
     /// Every shape chases a moving tip in the smallest batches, with half
     /// the answers delayed so the tip moves while requests are in flight.
     #[test]
@@ -983,7 +1434,13 @@ mod tests {
     /// its live heights with an unannounced one under the old rule.
     #[test]
     fn terminal_tip_is_announced() {
-        let report = measured(StatefulDbSyncFuzzInput {
+        let report = measured(terminal_tip());
+        assert_eq!(report.converged, 11, "{report}");
+    }
+
+    /// The input of [`terminal_tip_is_announced`].
+    fn terminal_tip() -> StatefulDbSyncFuzzInput {
+        StatefulDbSyncFuzzInput {
             shape: SetShape::Pair,
             served_heights: 6,
             extra_heights: 5,
@@ -999,8 +1456,30 @@ mod tests {
                 delayed: 4,
             },
             raw_bytes: vec![0x27],
-        });
-        assert_eq!(report.converged, 11, "{report}");
+        }
+    }
+
+    /// Peers that never answer leave the coordinator waiting: the run fails at
+    /// its timeout, naming the shape, the history it chased and the answers
+    /// so far.
+    #[test]
+    fn a_stalled_sync_names_its_state() {
+        SILENT.set(true);
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            run_stateful_db_sync(input(SetShape::Pair, 4, 2, 1, 0, 0, 1))
+        }))
+        .expect_err("a sync without answers must time out");
+        SILENT.set(false);
+        let message = payload.downcast_ref::<String>().expect("a formatted panic");
+        assert_eq!(
+            message,
+            &format!(
+                "state sync did not converge within {SYNC_RUN_TIMEOUT:?} of simulated time: \
+                 shape={} start_height=4 served=4 extra=2 tip_updates=2 peer_failures=0 \
+                 answers=0 rejected_divergent=0 rejected_honest=false",
+                Pair::NAME,
+            )
+        );
     }
 
     /// I6: a replayed input fails, or passes, identically.
@@ -1009,6 +1488,264 @@ mod tests {
         let first = run_stateful_db_sync(input(SetShape::Triple, 3, 3, 2, 3, 3, 5));
         let second = run_stateful_db_sync(input(SetShape::Triple, 3, 3, 2, 3, 3, 5));
         assert_eq!(first, second, "replaying an input changed what it measured");
+    }
+
+    /// What a run measured, in the report's order, without the count of
+    /// applied-state reads: reading the state back must leave every other
+    /// count as it was.
+    fn pinned(report: &DbSyncReport) -> String {
+        let crash = report.crash.map_or_else(String::new, |crash| {
+            format!(
+                " crash {} {} {} {:?} {} {:?} {}",
+                crash.at,
+                crash.finalizing,
+                crash.plan.torn,
+                crash.plan.mode,
+                crash.plan.retention,
+                crash.plan.wait,
+                crash.waiting,
+            )
+        });
+        format!(
+            "{} {} {} {} {} {} {} {} {} {}{crash}",
+            report.outcome,
+            report.served,
+            report.extra,
+            report.tip_updates,
+            report.converged,
+            report.answers,
+            report.peer_failures,
+            report.rejected_divergent,
+            report.reproduced,
+            report.first_pass,
+        )
+    }
+
+    /// Every fixed input of this driver measures what it is pinned to
+    /// measure: per shape, the crash seeds (seed 1 is also the static
+    /// history), the moving tip and the divergent answers; then the terminal
+    /// tip, the replayed input and the report the integration test reads.
+    #[test]
+    fn fixed_inputs_measure_as_pinned() {
+        let mut inputs = Vec::new();
+        for shape in SetShape::ALL {
+            inputs.extend((0..8).map(|seed| input(shape, 4, 0, 4, 0, 0, seed)));
+            inputs.push(input(shape, 2, 4, 1, 0, 4, 2));
+            inputs.push(input(shape, 4, 2, 1, 7, 0, 3));
+        }
+        inputs.push(terminal_tip());
+        inputs.push(input(SetShape::Triple, 3, 3, 2, 3, 3, 5));
+        inputs.push(StatefulDbSyncFuzzInput {
+            raw_bytes: vec![7; 64],
+            ..input(SetShape::Single(DatabaseKind::Any), 4, 0, 4, 0, 0, 0)
+        });
+        let measured: Vec<String> = inputs
+            .into_iter()
+            .map(|input| pinned(&run_stateful_db_sync(input)))
+            .collect();
+        runner::pins::assert_pinned(
+            &measured,
+            &[
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 false true Prefix 47 10ms 1",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 true false Prefix 35 11ms 3",
+                "converged 4 0 0 4 3 0 0 6 2 crash 5 true true Prefix 61 4ms 2",
+                "converged 4 0 0 4 3 0 0 6 2 crash 5 false false Prefix 14 6ms 1",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 true true Prefix 56 14ms 3",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 true true Prefix 30 6ms 3",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 true true Subset 30 8ms 3",
+                "converged 4 0 0 4 3 0 0 6 2 crash 5 true true Subset 52 2ms 2",
+                "converged 2 4 5 6 19 0 0 6 2 crash 8 false true Subset 3 14ms 0",
+                "converged 4 2 2 6 86 0 73 6 2 crash 8 false false Prefix 9 12ms 0",
+                "converged 4 0 0 4 5 0 0 6 2 crash 6 false true Prefix 47 10ms 1",
+                "converged 4 0 0 4 5 0 0 6 2 crash 6 true false Prefix 35 11ms 3",
+                "converged 4 0 0 4 5 0 0 6 2 crash 5 true true Prefix 61 4ms 2",
+                "converged 4 0 0 4 5 0 0 6 2 crash 5 false false Prefix 14 6ms 1",
+                "converged 4 0 0 4 5 0 0 6 2 crash 6 true true Prefix 56 14ms 3",
+                "converged 4 0 0 4 5 0 0 6 2 crash 6 true true Prefix 30 6ms 3",
+                "converged 4 0 0 4 5 0 0 6 2 crash 6 true true Subset 30 8ms 3",
+                "converged 4 0 0 4 5 0 0 6 2 crash 5 true true Subset 52 2ms 2",
+                "converged 2 4 5 6 30 0 0 6 2 crash 8 true true Prefix 85 7ms 2",
+                "converged 4 2 2 6 242 0 212 6 2 crash 8 true false Prefix 13 16ms 2",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 false true Prefix 47 10ms 0",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 true false Prefix 35 11ms 2",
+                "converged 4 0 0 4 3 0 0 6 2 crash 5 true true Prefix 61 4ms 1",
+                "converged 4 0 0 4 3 0 0 6 2 crash 5 false false Prefix 14 6ms 0",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 true true Prefix 56 14ms 2",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 true true Prefix 30 6ms 2",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 true true Subset 30 8ms 2",
+                "converged 4 0 0 4 3 0 0 6 2 crash 5 true true Subset 52 2ms 1",
+                "converged 2 4 4 5 11 0 0 9 3 crash 6 false true Subset 67 15ms 0",
+                "converged 4 2 2 6 103 0 90 6 2 crash 7 true true Subset 88 6ms 2",
+                "converged 4 0 0 4 1 0 0 6 2 crash 6 false true Prefix 47 10ms 0",
+                "converged 4 0 0 4 1 0 0 6 2 crash 6 true false Prefix 35 11ms 3",
+                "converged 4 0 0 4 1 0 0 6 2 crash 5 true true Prefix 61 4ms 2",
+                "converged 4 0 0 4 1 0 0 6 2 crash 5 false false Prefix 14 6ms 0",
+                "converged 4 0 0 4 1 0 0 6 2 crash 6 true true Prefix 56 14ms 3",
+                "converged 4 0 0 4 1 0 0 6 2 crash 6 true true Prefix 30 6ms 3",
+                "converged 4 0 0 4 1 0 0 6 2 crash 6 true true Subset 30 8ms 3",
+                "converged 4 0 0 4 1 0 0 6 2 crash 5 true true Subset 52 2ms 2",
+                "converged 2 4 2 4 1 0 0 12 4 crash 6 true false Subset 25 14ms 3",
+                "converged 4 2 2 6 7 0 5 6 2 crash 7 false true Prefix 24 16ms 0",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 false true Prefix 47 10ms 0",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 true false Prefix 35 11ms 2",
+                "converged 4 0 0 4 3 0 0 6 2 crash 5 true true Prefix 61 4ms 1",
+                "converged 4 0 0 4 3 0 0 6 2 crash 5 false false Prefix 14 6ms 0",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 true true Prefix 56 14ms 2",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 true true Prefix 30 6ms 2",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 true true Subset 30 8ms 2",
+                "converged 4 0 0 4 3 0 0 6 2 crash 5 true true Subset 52 2ms 1",
+                "converged 2 4 4 5 11 0 0 9 3 crash 6 false true Subset 67 15ms 0",
+                "converged 4 2 2 6 103 0 90 6 2 crash 7 true true Subset 88 6ms 2",
+                "converged 4 0 0 4 1 0 0 6 2 crash 6 false true Prefix 47 10ms 0",
+                "converged 4 0 0 4 1 0 0 6 2 crash 6 true false Prefix 35 11ms 3",
+                "converged 4 0 0 4 1 0 0 6 2 crash 5 true true Prefix 61 4ms 2",
+                "converged 4 0 0 4 1 0 0 6 2 crash 5 false false Prefix 14 6ms 0",
+                "converged 4 0 0 4 1 0 0 6 2 crash 6 true true Prefix 56 14ms 3",
+                "converged 4 0 0 4 1 0 0 6 2 crash 6 true true Prefix 30 6ms 3",
+                "converged 4 0 0 4 1 0 0 6 2 crash 6 true true Subset 30 8ms 3",
+                "converged 4 0 0 4 1 0 0 6 2 crash 5 true true Subset 52 2ms 2",
+                "converged 2 4 2 4 1 0 0 12 4 crash 6 true false Subset 25 14ms 3",
+                "converged 4 2 2 6 7 0 5 6 2 crash 7 false true Prefix 24 16ms 0",
+                "converged 4 0 0 4 4 0 0 6 2 crash 6 true true Subset 61 8ms 6",
+                "converged 4 0 0 4 4 0 0 6 2 crash 5 true true Subset 94 0ns 0",
+                "converged 4 0 0 4 4 0 0 6 2 crash 5 false true Subset 67 15ms 1",
+                "converged 4 0 0 4 4 0 0 6 2 crash 5 false false Prefix 95 7ms 1",
+                "converged 4 0 0 4 4 0 0 6 2 crash 6 true false Prefix 94 1ms 0",
+                "converged 4 0 0 4 4 0 0 6 2 crash 5 false false Subset 54 16ms 1",
+                "converged 4 0 0 4 4 0 0 6 2 crash 6 false true Subset 28 1ms 0",
+                "converged 4 0 0 4 4 0 0 6 2 crash 6 false false Subset 100 0ns 0",
+                "converged 2 4 5 6 21 0 0 6 2 crash 8 true true Prefix 1 15ms 5",
+                "converged 4 2 2 6 93 0 81 6 2 crash 8 true false Subset 22 12ms 5",
+                "converged 4 0 0 4 9 0 0 6 2 crash 6 true false Subset 70 3ms 8",
+                "converged 4 0 0 4 9 0 0 6 2 crash 6 true true Prefix 100 9ms 8",
+                "converged 4 0 0 4 9 0 0 6 2 crash 6 false true Subset 3 14ms 1",
+                "converged 4 0 0 4 9 0 0 6 2 crash 6 false true Prefix 29 12ms 1",
+                "converged 4 0 0 4 9 0 0 6 2 crash 6 false true Prefix 79 7ms 1",
+                "converged 4 0 0 4 9 0 0 6 2 crash 6 false true Subset 47 2ms 1",
+                "converged 4 0 0 4 9 0 0 6 2 crash 5 true false Prefix 64 9ms 5",
+                "converged 4 0 0 4 9 0 0 6 2 crash 6 false true Subset 14 3ms 1",
+                "converged 2 4 5 6 45 0 0 6 2 crash 8 true true Prefix 24 12ms 7",
+                "converged 4 2 2 6 352 0 307 6 2 crash 8 false false Subset 69 4ms 0",
+                "converged 6 5 6 11 33 0 0 0 0",
+                "converged 3 3 3 6 34 0 10 6 2 crash 8 false false Subset 20 14ms 0",
+                "converged 4 0 0 4 3 0 0 6 2 crash 6 true true Prefix 85 16ms 3",
+            ],
+        );
+    }
+
+    /// Whether a shape holds a database that keeps the keyed workload.
+    const fn keyed(shape: SetShape) -> bool {
+        matches!(
+            shape,
+            SetShape::Single(DatabaseKind::Any | DatabaseKind::Current)
+                | SetShape::Pair
+                | SetShape::Triple
+        )
+    }
+
+    /// The name of a keyed shape, which its I14 failures carry.
+    fn keyed_name(shape: SetShape) -> &'static str {
+        match shape {
+            SetShape::Single(DatabaseKind::Any) => <Single<Any> as Shape>::NAME,
+            SetShape::Single(DatabaseKind::Current) => <Single<Current> as Shape>::NAME,
+            SetShape::Pair => Pair::NAME,
+            SetShape::Triple => Triple::NAME,
+            _ => unreachable!("{shape:?} keeps no keyed workload"),
+        }
+    }
+
+    /// The synced set's database that keeps the keyed workload is read back
+    /// at every point of the run (I14): after convergence, after the prune,
+    /// after the reopen at the anchor before the crash, after the reopen at
+    /// the last durable height, after the final reopen at the anchor, and
+    /// after every re-executed height. The other shapes read nothing.
+    #[test]
+    fn the_synced_set_is_read_back() {
+        for shape in SetShape::ALL {
+            let report = measured(input(shape, 4, 0, 4, 0, 0, 1));
+            assert!(report.crash.is_some(), "{report}");
+            if keyed(shape) {
+                assert_eq!(report.read_backs, Some(report.reproduced + 5), "{report}");
+            } else {
+                assert_eq!(report.read_backs, None, "{report}");
+            }
+        }
+    }
+
+    /// A run over a shape that keeps the keyed workload is unmeasured without
+    /// a read-back; a run over one that keeps none is not held to it.
+    #[test]
+    fn a_keyed_run_without_read_backs_is_unmeasured() {
+        let report = |read_backs| DbSyncReport {
+            target: TARGET,
+            shape: "test",
+            outcome: SyncOutcome::Converged,
+            served: 4,
+            extra: 0,
+            tip_updates: 0,
+            converged: 4,
+            answers: 1,
+            peer_failures: 0,
+            rejected_divergent: 0,
+            reproduced: 0,
+            first_pass: 0,
+            read_backs,
+            crash: None,
+        };
+        assert!(!report(Some(0)).measured());
+        assert!(
+            report(Some(0))
+                .to_string()
+                .ends_with(" UNMEASURED (nothing was read back)")
+        );
+        assert!(report(Some(1)).measured());
+        assert!(report(None).measured());
+        assert!(report(None).to_string().ends_with(" read_backs=-"));
+    }
+
+    /// The negative controls of I14 in this driver: the shared workload writes
+    /// the counter one above its value, or skips the height key, at height 2
+    /// in every set. The serving and synced sets then agree, so I11 passes,
+    /// and every keyed shape fails its first read-back, at convergence; the
+    /// other shapes run a workload without those keys and pass.
+    #[test]
+    fn a_wrong_workload_fails_the_fold_of_every_keyed_shape() {
+        use crate::stateful::backend::plant;
+        for (planted, departure) in [
+            (
+                plant::Workload::CounterAbove(2),
+                "the counter key held 5, expected 4",
+            ),
+            (
+                plant::Workload::SkipHeightKey(2),
+                "the height key of 2 held nothing, expected 2",
+            ),
+        ] {
+            let _planted = plant::arm(planted);
+            for shape in SetShape::ALL {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    run_stateful_db_sync(input(shape, 4, 0, 4, 0, 0, 1))
+                }));
+                if keyed(shape) {
+                    let payload = result.expect_err("a keyed shape must fail I14");
+                    assert_eq!(
+                        payload.downcast_ref::<String>().map(String::as_str),
+                        Some(
+                            format!(
+                                "I14 violated: the synced {} set after convergence, at height \
+                                 4: {departure}",
+                                keyed_name(shape)
+                            )
+                            .as_str()
+                        ),
+                        "{shape:?}"
+                    );
+                } else {
+                    let report = result.expect("a shape without keyed state passes");
+                    assert!(report.measured(), "{report}");
+                }
+            }
+        }
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.

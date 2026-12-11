@@ -143,6 +143,28 @@ pub fn take() -> Option<Summary> {
     })
 }
 
+/// A copy of the summary of the run armed on this thread, which stays armed:
+/// for a failure message that a panic hook may print the summary after.
+pub fn peek() -> Option<Summary> {
+    ACTIVE.with(|active| active.try_borrow().ok().and_then(|active| active.clone()))
+}
+
+impl Summary {
+    /// The counts of the summary on one line, as a failure message shows them:
+    /// `faults={cuts=.. scheduled=.. heals=.. relay_rejections={partition=.. withheld=..} events=..}`.
+    pub fn counts(&self) -> String {
+        format!(
+            "faults={{cuts={} scheduled={} heals={} relay_rejections={{partition={} withheld={}}} events={}}}",
+            self.cuts,
+            self.scheduled,
+            self.heals,
+            self.partition_rejections,
+            self.withheld_rejections,
+            self.events.len() as u64 + self.dropped_events,
+        )
+    }
+}
+
 fn with_active(f: impl FnOnce(&mut Summary)) {
     ACTIVE.with_borrow_mut(|active| {
         if let Some(summary) = active.as_mut() {

@@ -18,6 +18,10 @@
 //! unless the run is wrapped and its plan has a clog. A target that checks
 //! liveness calls [`release_all`] at its heal point, or [`settle`] where its
 //! liveness wait starts with no heal point before it.
+//!
+//! A pair hold ([`attach_pairs`]) uses the same receivers without a plan or a
+//! clogger: its owner holds and releases single directed pairs, an origin at
+//! one receiver, for as long as it wants ([`crate::gray_failure`]).
 
 use crate::{FAULT_PHASE, FUZZ_LOG_ENV};
 use arbitrary::{Arbitrary, Unstructured};
@@ -342,6 +346,8 @@ struct HoldState<P> {
     send: BTreeSet<P>,
     /// The nodes whose receives are held.
     receive: BTreeSet<P>,
+    /// For each receiver, the origins whose messages to it are held.
+    pairs: BTreeMap<P, BTreeSet<P>>,
     /// One wake channel per wrapped receiver.
     wakers: Vec<mpsc::UnboundedSender<()>>,
 }
@@ -352,6 +358,7 @@ impl<P: PublicKey> Hold<P> {
             state: Mutex::new(HoldState {
                 send: BTreeSet::new(),
                 receive: BTreeSet::new(),
+                pairs: BTreeMap::new(),
                 wakers: Vec::new(),
             }),
         }
@@ -375,6 +382,16 @@ impl<P: PublicKey> Hold<P> {
         }
     }
 
+    /// Whether a message from `origin` to `me` is held.
+    fn holds(state: &HoldState<P>, origin: &P, me: &P) -> bool {
+        state.receive.contains(me)
+            || state.send.contains(origin)
+            || state
+                .pairs
+                .get(me)
+                .is_some_and(|origins| origins.contains(origin))
+    }
+
     fn wake_all(&self) {
         for waker in &self.state.lock().wakers {
             // A dropped receiver has nothing left to deliver.
@@ -389,6 +406,8 @@ thread_local! {
     static CLOGGED: Cell<bool> = const { Cell::new(false) };
     static LOG: RefCell<Vec<HoldCall>> = const { RefCell::new(Vec::new()) };
     static HELD: Cell<usize> = const { Cell::new(0) };
+    /// The pair hold of the current run, an `Arc<Hold<P>>`.
+    static PAIRS: RefCell<Option<Arc<dyn Any + Send + Sync>>> = const { RefCell::new(None) };
 }
 
 /// Arms a plan for the life of the guard.
@@ -490,11 +509,107 @@ pub fn log() -> Vec<HoldCall> {
     LOG.with_borrow(Clone::clone)
 }
 
-/// The number of messages that wrapped receivers queued because a clog held
-/// them, in the last clogged run on this thread. Cleared when [`Clogged::run`]
-/// starts.
+/// The number of messages that wrapped receivers queued because a clog or a
+/// pair hold held them, on this thread. Cleared when [`Clogged::run`] starts and
+/// by [`attach_pairs`].
 pub fn held_messages() -> usize {
     HELD.get()
+}
+
+/// The messages that wrapped receivers queued in the current run: what
+/// [`held_messages`] counts, inside a clogged run or a run with a pair hold;
+/// zero in any other run, which holds nothing. A failure message reads it,
+/// since [`held_messages`] keeps the last such run's count on this thread.
+pub fn held_this_run() -> usize {
+    if clogged_run() || pair_hold_attached() {
+        HELD.get()
+    } else {
+        0
+    }
+}
+
+/// Whether a pair hold is attached on this thread ([`attach_pairs`], until
+/// [`detach_pairs`]).
+pub fn pair_hold_attached() -> bool {
+    PAIRS.with_borrow(Option::is_some)
+}
+
+/// The pair hold of a run (see [`attach_pairs`]): which origins' messages to
+/// which receivers are held now.
+pub struct PairHold<P: PublicKey> {
+    hold: Arc<Hold<P>>,
+}
+
+impl<P: PublicKey> Clone for PairHold<P> {
+    fn clone(&self) -> Self {
+        Self {
+            hold: self.hold.clone(),
+        }
+    }
+}
+
+impl<P: PublicKey> PairHold<P> {
+    /// Holds exactly the directed pairs of `pairs`, each an origin and a
+    /// receiver, from now on, and wakes every wrapped receiver. A pair that was
+    /// held and is not in `pairs` is released: its receiver delivers what it
+    /// queued from that origin, in arrival order.
+    pub fn hold_only(&self, pairs: impl IntoIterator<Item = (P, P)>) {
+        {
+            let state = &mut *self.hold.state.lock();
+            state.pairs.clear();
+            for (origin, receiver) in pairs {
+                state.pairs.entry(receiver).or_default().insert(origin);
+            }
+        }
+        self.hold.wake_all();
+    }
+
+    /// Releases every pair: [`hold_only`](Self::hold_only) with none.
+    pub fn release(&self) {
+        self.hold_only(std::iter::empty());
+    }
+
+    /// The pairs held now, each an origin and a receiver.
+    pub fn held(&self) -> Vec<(P, P)> {
+        let state = self.hold.state.lock();
+        state
+            .pairs
+            .iter()
+            .flat_map(|(receiver, origins)| {
+                origins
+                    .iter()
+                    .map(move |origin| (origin.clone(), receiver.clone()))
+            })
+            .collect()
+    }
+}
+
+/// Starts the pair hold of this run, which every later [`wrap`] on this thread
+/// joins, with nothing held, and clears [`held_messages`]. Call it before the
+/// network builder registers the receivers it must reach. It creates no task
+/// and no context, and draws nothing from the runtime.
+///
+/// A pair hold does not combine with a clog: a run that attached a clog plan
+/// wraps its receivers in the clog's hold only.
+///
+/// # Panics
+///
+/// Panics if this run attached a clog plan.
+pub fn attach_pairs<P: PublicKey>() -> PairHold<P> {
+    assert!(
+        !clogged_run(),
+        "a pair hold does not combine with a clog plan"
+    );
+    let hold = Arc::new(Hold::<P>::new());
+    PAIRS.set(Some(hold.clone()));
+    HELD.set(0);
+    PairHold { hold }
+}
+
+/// Ends the pair hold of this run: later registrations get plain receivers.
+/// Receivers wrapped before keep its hold.
+pub fn detach_pairs() {
+    PAIRS.set(None);
 }
 
 /// What each node holds, sends and receives, when the clogs in `active` hold.
@@ -592,11 +707,14 @@ fn apply<P: PublicKey>(
 
 /// Wraps `receiver`, the receiver of node `key` on one channel, in the hold of
 /// this run: the hold of the last [`attach`] on this thread, while no
-/// [`release_all`] or [`settle`] has taken it. With no such hold, or one for
+/// [`release_all`] or [`settle`] has taken it, or else the pair hold of
+/// [`attach_pairs`] until [`detach_pairs`]. With no such hold, or one for
 /// another key type, the receiver is plain: it only forwards, with no timing
 /// effect.
 pub fn wrap<P: PublicKey>(key: &P, receiver: simulated::Receiver<P>) -> Receiver<P> {
-    let hold = ACTIVE.with_borrow(|active| active.as_ref().map(|active| active.hold.clone()));
+    let hold = ACTIVE
+        .with_borrow(|active| active.as_ref().map(|active| active.hold.clone()))
+        .or_else(|| PAIRS.with_borrow(Clone::clone));
     match hold.and_then(|hold| hold.downcast::<Hold<P>>().ok()) {
         Some(hold) => Receiver::held(receiver, key.clone(), hold),
         None => Receiver::plain(receiver),
@@ -607,7 +725,8 @@ pub fn wrap<P: PublicKey>(key: &P, receiver: simulated::Receiver<P>) -> Receiver
 /// [`wrap`]).
 ///
 /// A held receiver of node `me` queues each message it reads from the network
-/// while its origin's sends or `me`'s receives are held. [`recv`] returns the
+/// while its origin's sends, `me`'s receives, or the pair of its origin and `me`
+/// are held. [`recv`] returns the
 /// earliest-read message that is not held, so each origin's messages leave in
 /// the order they arrived, and all of them in arrival order once nothing is
 /// held. A queued message leaves only as the return value of `recv`, and
@@ -654,7 +773,7 @@ impl<P: PublicKey> Queue<P> {
         }
         self.queue
             .iter()
-            .filter(|(origin, _)| !state.send.contains(*origin))
+            .filter(|(origin, _)| !Hold::holds(&state, origin, &self.me))
             .filter_map(|(origin, queue)| queue.front().map(|(at, _)| (*at, origin)))
             .min()
             .map(|(_, origin)| origin.clone())
@@ -675,10 +794,7 @@ impl<P: PublicKey> Queue<P> {
     /// Queues `message`, or gives it back when nothing is queued and it is not
     /// held.
     fn push(&mut self, (origin, payload): Message<P>) -> Option<Message<P>> {
-        let held = {
-            let state = self.hold.state.lock();
-            state.receive.contains(&self.me) || state.send.contains(&origin)
-        };
+        let held = Hold::holds(&self.hold.state.lock(), &origin, &self.me);
         if !held && self.len == 0 {
             return Some((origin, payload));
         }

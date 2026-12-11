@@ -159,6 +159,87 @@ mod tests {
         }
     }
 
+    /// Every fixed input of this module measures what it is pinned to
+    /// measure: one run per backend, the per-adapter runs, the replayed
+    /// runs, and the `any` controls through both drivers, last.
+    #[test]
+    fn fixed_inputs_measure_as_pinned() {
+        let mut inputs: Vec<StatefulDbRestartsFuzzInput> = DatabaseKind::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, database)| input(database, 3, 1, 2, index as u8))
+            .collect();
+        inputs.extend([
+            input(DatabaseKind::Current, 4, 2, 3, 5),
+            input(DatabaseKind::ImmutableStandard, 5, 3, 3, 9),
+            input(DatabaseKind::ImmutableCompact, 5, 3, 3, 13),
+            input(DatabaseKind::KeylessStandard, 5, 3, 3, 17),
+            input(DatabaseKind::KeylessCompact, 5, 3, 3, 23),
+        ]);
+        inputs.extend(
+            DatabaseKind::ALL
+                .into_iter()
+                .enumerate()
+                .map(|(index, database)| input(database, 2, 2, 1, 40 + index as u8)),
+        );
+        let controls = input(DatabaseKind::Any, 3, 2, 2, 21);
+        let mut measured: Vec<String> = inputs
+            .into_iter()
+            .map(|input| runner::pins::cluster(&run_stateful_db_restarts(input)))
+            .collect();
+        measured.push(runner::pins::cluster(
+            &crate::stateful::run_stateful_restarts(controls.clone().into_controls().1),
+        ));
+        measured.push(runner::pins::cluster(&run_stateful_db_restarts(controls)));
+        runner::pins::assert_pinned(
+            &measured,
+            &[
+                "suffix 4 13 0 32 22 44 24 0 0 2",
+                "suffix 4 15 0 39 28 54 0 0 0 2",
+                "suffix 4 10 0 25 18 34 0 0 0 2",
+                "suffix 4 6 0 13 10 0 0 0 0 2",
+                "suffix 4 13 0 31 21 43 0 0 0 2",
+                "suffix 4 13 0 33 24 0 0 0 0 2",
+                "suffix 4 23 0 62 41 84 0 0 0 3",
+                "suffix 4 25 0 65 46 88 0 0 0 3",
+                "suffix 4 21 0 57 41 0 0 0 0 3",
+                "suffix 4 16 0 43 30 58 0 0 0 3",
+                "suffix 4 21 0 55 37 0 0 0 0 3",
+                "suffix 4 7 0 14 8 20 3 0 0 1",
+                "suffix 4 11 0 26 18 36 0 0 0 1",
+                "suffix 4 11 0 23 16 32 0 0 0 1",
+                "suffix 4 5 0 8 9 0 0 0 0 1",
+                "suffix 4 7 0 14 9 20 0 0 0 1",
+                "suffix 4 10 0 22 15 0 0 0 0 1",
+                "suffix 4 8 0 17 12 24 6 0 0 2",
+                "suffix 4 8 0 17 12 24 6 0 0 2",
+            ],
+        );
+    }
+
+    /// The adapters that keep keyed state read it back at every application
+    /// (I14); the others read nothing and report no read-back. `any` and `current` record the oldest retained
+    /// location at every application, so I9 checks each application of a
+    /// correct node once: as many read-backs as I9 checks means every
+    /// application was read back.
+    #[test]
+    fn keyed_backends_read_back_their_state() {
+        for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
+            let report = measured(input(database, 3, 1, 2, index as u8));
+            match database {
+                DatabaseKind::Any | DatabaseKind::Current => {
+                    let checks = report.counts.fold_checks.expect("keyed state");
+                    assert_eq!(checks, report.counts.retention_checks, "{report}");
+                    assert!(report.counts.fold_keys >= 2 * checks, "{report}");
+                }
+                _ => {
+                    assert_eq!(report.counts.fold_checks, None, "{report}");
+                    assert_eq!(report.counts.fold_keys, 0, "{report}");
+                }
+            }
+        }
+    }
+
     /// P5: the byte tape never reaches `Debug` output; its length may.
     #[test]
     fn debug_elides_the_tape() {

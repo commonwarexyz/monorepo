@@ -21,9 +21,10 @@ use super::{
     Ctx, Digest, EPOCH_LENGTH, IO_BUFFER_SIZE, MAILBOX_SIZE, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKey,
     Scheme,
     app::Block,
-    backend::{Backend, Databases},
+    backend::{Backend, Databases, Runtime},
     invariants::{EngineObservations, ObservingReporter, Startup},
     marshal::{ErasedApplication, ErasedReporter, Marshal},
+    yielding_sync::{self, YieldingSyncContext},
 };
 use commonware_codec::FixedSize as _;
 use commonware_consensus::{
@@ -201,7 +202,7 @@ where
     M: Marshal,
     MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
     A: Application<
-            deterministic::Context,
+            Runtime,
             SigningScheme = Scheme,
             Context = Ctx<M>,
             Block = Block<M>,
@@ -231,7 +232,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     M: Marshal,
     MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
     A: Application<
-            deterministic::Context,
+            Runtime,
             SigningScheme = Scheme,
             Context = Ctx<M>,
             Block = Block<M>,
@@ -287,15 +288,18 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
         channels.broadcast,
     );
 
+    // Every part that owns storage syncs through the driver's suspension.
+    let storage = |label| YieldingSyncContext::new(context.child(label), yielding_sync::turns());
+
     // Marshal archives.
     let finalizations_by_height = prunable::Archive::init(
-        context.child("finalizations_by_height"),
+        storage("finalizations_by_height"),
         archive_config(&partition_prefix, "finalizations", page_cache.clone(), ()),
     )
     .await
     .expect("failed to initialize finalizations archive");
     let finalized_blocks = prunable::Archive::init(
-        context.child("finalized_blocks"),
+        storage("finalized_blocks"),
         archive_config(&partition_prefix, "blocks", page_cache.clone(), ()),
     )
     .await
@@ -303,8 +307,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
 
     // The startup plan decides between marshal reconciliation and peer state
     // sync. A node that syncs discovers its floor through its probe first.
-    let mut plan =
-        SyncPlan::init(context.child("stateful_startup"), partition_prefix.clone()).await;
+    let mut plan = SyncPlan::init(storage("stateful_startup"), partition_prefix.clone()).await;
     let resumed = plan.floor().is_some();
     let should_state_sync = plan.should_sync(state_sync);
     assert!(
@@ -335,17 +338,9 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
         floor_round = Some(floor.round());
         plan = plan.set_floor(floor).await;
     }
-    observations.note_startup(Startup {
-        requested: state_sync,
-        should_sync: should_state_sync,
-        resumed,
-        sync_height: plan.completed(),
-        floor_round: plan.floor().map(|floor| floor.round()).or(floor_round),
-    });
-
     let (marshal_actor, marshal_mailbox, floor) =
         MarshalActor::<_, M::Variant, _, _, _, _, _>::init(
-            context.child("marshal"),
+            storage("marshal"),
             finalizations_by_height,
             finalized_blocks,
             marshal::Config {
@@ -367,6 +362,14 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             },
         )
         .await;
+    observations.note_startup(Startup {
+        requested: state_sync,
+        should_sync: should_state_sync,
+        resumed,
+        sync_height: plan.completed(),
+        floor_round: plan.floor().map(|floor| floor.round()).or(floor_round),
+        marshal_processed: floor.processed().map(|processed| processed.height()),
+    });
 
     // Database sync resolver: fetches during state sync and serves peers once
     // the stateful actor attaches the database.
@@ -406,7 +409,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     database_resolver.start((database_sender, database_receiver));
 
     let (stateful_actor, stateful_mailbox) = StatefulActor::new(
-        context.child("stateful"),
+        storage("stateful"),
         StatefulConfig {
             application,
             db_config,
@@ -424,7 +427,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     // Consensus sees the stateful mailbox only through the erased application
     // and reporter, so nothing above this point varies with the backend.
     let automaton = M::automaton(
-        context.child("automaton"),
+        storage("automaton"),
         ErasedApplication::new(stateful_mailbox.clone()),
         marshal_mailbox.clone(),
         buffer.clone(),
@@ -444,7 +447,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     stateful_actor.start();
 
     let engine = simplex::Engine::new(
-        context.child("engine"),
+        storage("engine"),
         simplex::Config {
             scheme,
             elector,

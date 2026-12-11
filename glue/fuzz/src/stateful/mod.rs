@@ -15,7 +15,8 @@
 //! database set). The Twins target uses the `any` backend. The restart targets
 //! run four correct identities instead and crash and restart them on a
 //! schedule; the database-adapter restart target selects from every supported
-//! backend class.
+//! backend class. The rollback target runs the same four correct identities
+//! and confines one leader's proposal to one peer, over every backend class.
 //!
 //! The cluster targets check safety only: the correct nodes must agree on the
 //! chain, on the database state that chain produces, and on whether a block
@@ -43,6 +44,10 @@
 //! - `restarts` is the environment driver: four correct engines, crashed and
 //!   restarted on a schedule.
 //! - `db_restarts` runs the restart driver over every database backend.
+//! - `rollback` runs the restart cluster over every database backend with one
+//!   role-aware fault: the leader of a target term reaches one peer alone,
+//!   the other three supersede the term, and the leader crashes and restarts
+//!   or runs on.
 //! - `db_sync` drives a database set through state sync, pruning, replay,
 //!   and a reopen at the anchor with no consensus above it, against peers
 //!   that are sometimes slow and sometimes serve a divergent history.
@@ -55,6 +60,10 @@
 //!   marshal with, shared with the DKG probe driver.
 //! - `invariants` records what each engine delivered, committed, and verified,
 //!   and holds the checks.
+//! - `torn_crash` crashes a whole runtime so unsynced writes can tear, and
+//!   resumes the driver on what the storage kept.
+//! - `yielding_sync` wraps every engine's storage so the restart drivers can
+//!   crash a node while a sync is in flight.
 
 // A target-specific feature deliberately leaves shared generic support unused.
 #![cfg_attr(not(feature = "stateful-all"), allow(dead_code))]
@@ -70,6 +79,7 @@ mod invariants;
 mod marshal;
 #[cfg(any(
     feature = "dkg",
+    feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-cert-mock-twins",
     feature = "stateful-cert-mock-twins-coding"
 ))]
@@ -82,15 +92,19 @@ mod probe;
     feature = "stateful-cert-mock-restarts-db"
 ))]
 mod restarts;
+#[cfg(feature = "stateful-cert-mock-rollback-db")]
+mod rollback;
 pub(crate) mod runner;
 pub(crate) mod stack;
 #[cfg(feature = "stateful-cert-mock-state-sync")]
 mod state_sync;
+mod torn_crash;
 #[cfg(any(
     feature = "stateful-cert-mock-twins",
     feature = "stateful-cert-mock-twins-coding"
 ))]
 mod twins;
+mod yielding_sync;
 
 use commonware_consensus::simplex::{mocks::scheme::Scheme as MockScheme, types::Context};
 use commonware_cryptography::{ed25519, sha256};
@@ -98,11 +112,13 @@ use commonware_utils::{NZU16, NZU64, NZUsize};
 #[cfg(feature = "stateful-cert-mock-restarts-db")]
 pub use db_restarts::{fuzz_stateful_cert_mock_restarts_db, run_stateful_db_restarts};
 #[cfg(feature = "stateful-db-sync")]
-pub use db_sync::{DbSyncReport, SyncOutcome, fuzz_stateful_db_sync, run_stateful_db_sync};
+pub use db_sync::{
+    DbSyncCrash, DbSyncReport, SyncOutcome, fuzz_stateful_db_sync, run_stateful_db_sync,
+};
 pub use input::{
     DatabaseKind, PeerControls, ProbeEvent, PruneControls, SetShape, StatefulDbRestartsFuzzInput,
     StatefulDbSyncFuzzInput, StatefulProbeFuzzInput, StatefulRestartsFuzzInput,
-    StatefulStateSyncFuzzInput, StatefulTwinsFuzzInput, SyncControls,
+    StatefulRollbackDbFuzzInput, StatefulStateSyncFuzzInput, StatefulTwinsFuzzInput, SyncControls,
 };
 pub use invariants::Counts;
 use marshal::Marshal;
@@ -113,6 +129,12 @@ pub use probe::{ProbeReport, fuzz_stateful_probe, run_stateful_probe};
     feature = "stateful-cert-mock-restarts-db"
 ))]
 pub use restarts::{fuzz_stateful_cert_mock_restarts, run_stateful_restarts};
+#[cfg(feature = "stateful-cert-mock-rollback-db")]
+pub use rollback::{
+    DOWN_STEP, FIRST_TARGET_VIEW, MAX_DOWN_STEPS, MAX_TERM_OFFSET, ROLLBACK_TAG, Roles,
+    RollbackPlan, RollbackReport, STAGE_DELAYS_MS, Sighting, fuzz_stateful_cert_mock_rollback_db,
+    run_stateful_rollback_db, target_view,
+};
 pub use runner::{Outcome, RunReport};
 #[cfg(feature = "stateful-cert-mock-state-sync")]
 pub use state_sync::{fuzz_stateful_cert_mock_state_sync, run_stateful_state_sync};
@@ -120,6 +142,8 @@ use std::{
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     time::Duration,
 };
+#[cfg(feature = "stateful-db-sync")]
+pub use torn_crash::TornCrash;
 #[cfg(feature = "stateful-cert-mock-twins")]
 pub use twins::{fuzz_stateful_cert_mock_twins, run_stateful_twins};
 #[cfg(feature = "stateful-cert-mock-twins-coding")]

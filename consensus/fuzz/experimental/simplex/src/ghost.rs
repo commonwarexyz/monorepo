@@ -21,24 +21,24 @@
 //! copy is released.
 
 use crate::{
-    check_state_bounds, gst_of, invariants, join_finalizers, post_gst_window, reach_gst,
-    runtime_config, should_bound_standard_liveness, whole_run_engines, with_fault_summary,
+    check_state_bounds, gst_of, invariants, join_finalizers, reach_gst, runtime_config,
+    should_bound_standard_liveness, spawn_finalizers, standard_phase, wait_safety_only,
+    whole_run_engines, with_fault_summary,
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_actor::{Feedback, Unreliable};
 use commonware_codec::DecodeExt;
 use commonware_consensus::{
-    IndexSubscription, Monitor, Viewable,
+    Viewable,
     simplex::{
         mocks::reporter,
         types::{Activity, Vote},
     },
-    types::{Attributable, Epoch, View},
+    types::{Attributable, Epoch},
 };
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, MAX_RAW_BYTES,
-    MAX_SLEEP_DURATION, N4F0C4, N4F1C3, PublicKeyOf, block_relay, clog, continuation, default_link,
-    setup_network, simplex,
+    BlockFilterChoice, CertifyChoice, EPOCH, FUZZ_LOG_ENV, FuzzInput, MAX_RAW_BYTES, N4F0C4,
+    N4F1C3, PublicKeyOf, block_relay, clog, continuation, default_link, setup_network, simplex,
     simplex_audit::{ActivityRecorder, summaries},
     spawn_filtered_validator_with_reporter_in,
     utils::{Action, Partition, link_peers, register_plain},
@@ -60,7 +60,7 @@ use std::{
 };
 
 /// Fewest containers every honest engine of cluster 1 must finalize in a
-/// connected run.
+/// connected run without degraded links.
 pub const GHOST_MIN_CONTAINERS: u64 = 8;
 /// Start leads of cluster 2, in milliseconds, selected by plan bits 5..4.
 pub const LEAD_MS: [u64; 4] = [0, 10, 20, 40];
@@ -415,6 +415,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
     let gst = gst_of(&input, false);
     let cfg = runtime_config(&tape, &input, gst);
     deterministic::Runner::new(cfg).start(move |mut context| async move {
+        let started = context.current();
         let config = input.configuration;
         let n = config.n as usize;
         let term_length = P::effective_term_length(input.term_length);
@@ -600,9 +601,17 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
 
         let (target, heal) = match gst {
             Some(at) => {
-                let heal =
-                    reach_gst(&context, at, &oracle, &participants, None, None, &mut reporters)
-                        .await;
+                let heal = reach_gst(
+                    &context,
+                    at,
+                    &oracle,
+                    &participants,
+                    None,
+                    None,
+                    should_bound_standard_liveness(&input),
+                    &mut reporters,
+                )
+                .await;
                 (
                     should_bound_standard_liveness(&input).then_some(heal.target),
                     Some(heal),
@@ -615,32 +624,38 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
             None => (None, None),
         };
         if let Some(target) = target {
-            let mut finalizers = Vec::new();
-            for (validator, reporter) in reporters.iter_mut() {
-                let (mut latest, mut monitor): (View, IndexSubscription<View>) =
-                    reporter.subscribe().await;
-                finalizers.push(
-                    context
-                        .child("finalizer")
-                        .with_attribute("public_key", validator)
-                        .spawn(move |_| async move {
-                            while latest.get() < target {
-                                latest = monitor.recv().await.expect("event missing");
-                            }
-                        }),
-                );
-            }
-            let window = post_gst_window(input.required_containers);
+            #[cfg(test)]
+            let target = crate::tests::unreachable_or(target);
+            let (finalizers, watches) = spawn_finalizers(
+                &context,
+                &participants,
+                &mut reporters,
+                target,
+                None,
+                heal.as_ref().map(|heal| heal.views.as_slice()),
+            )
+            .await;
             join_finalizers(
                 &context,
+                &standard_phase(started, heal.as_ref(), input.required_containers),
                 finalizers,
-                heal.as_ref().map(|heal| (heal, window)),
+                &watches,
                 &participants,
                 &mut reporters,
             )
             .await;
         } else {
-            context.sleep(MAX_SLEEP_DURATION).await;
+            wait_safety_only(
+                &context,
+                false,
+                heal.as_ref(),
+                input.block_filter,
+                input.required_containers,
+                &participants,
+                &mut reporters,
+                None,
+            )
+            .await;
         }
 
         let recordings: Vec<_> = reporters
@@ -827,11 +842,13 @@ fn last_finalized<P: simplex::Simplex>(reporters: &[Summary<P>]) -> u64 {
 /// queued copy whose view is at most `plan.ahead` views past the view after the
 /// highest certificate an honest reporter of cluster 1 holds.
 ///
-/// When the coerced input is connected, the run waits until every honest
-/// engine of cluster 1 finalized `required_containers`. With a static partition
-/// the network of cluster 1 heals at the run's GST, 1 to 30 s after it starts,
-/// and every honest engine of cluster 1 must then finalize a view above the
-/// highest one any of them had finalized at GST.
+/// When the coerced input is connected and has no degraded links, the run
+/// waits until every honest engine of cluster 1 finalized
+/// `required_containers`. With a static partition or degraded links the network
+/// of cluster 1 heals at the run's GST, 1 to 5 s after it starts: every pair
+/// gets the loss-free link, a degraded one included, and every honest engine of
+/// cluster 1 must then finalize a view above the highest one any of them had
+/// finalized at GST.
 ///
 /// # Panics
 ///
@@ -843,7 +860,11 @@ fn last_finalized<P: simplex::Simplex>(reporters: &[Summary<P>]) -> u64 {
 /// cluster 1:
 /// no invalid certificate, the recorded vote invariants with the ghost as the
 /// only Byzantine identity, the `N4F1C3` safety and agreement checks, and the
-/// state bounds. A run that does not finalize ends in the runtime timeout.
+/// state bounds. A connected run without degraded links that does not finalize
+/// `required_containers` within its window fails with `simplex: no progress`;
+/// a run with a static partition or degraded links that makes no progress after
+/// its GST fails with `simplex: no progress after GST`. Both come before the
+/// runtime timeout.
 pub fn run_observed<P: simplex::Simplex>(input: GhostInput) -> GhostEvidence {
     run_inner::<P>(input).0
 }
@@ -866,7 +887,7 @@ mod tests {
     use commonware_codec::Encode as _;
     use commonware_consensus::{
         simplex::types::{Certificate, Notarization, Notarize, Proposal},
-        types::Round,
+        types::{Round, View},
     };
     use commonware_consensus_fuzz_core::NAMESPACE;
     use commonware_cryptography::{Hasher as _, Sha256};
@@ -1026,6 +1047,35 @@ mod tests {
         assert!(evidence.finalized_cluster1 >= 1);
     }
 
+    /// A connected run with degraded links heals at its GST, as a cut run does.
+    #[test]
+    fn degraded_links_heal_at_gst() {
+        let mut input = explicit(0, &[]);
+        input.base.degraded_network = true;
+        assert_eq!(effective(&input).partition, Partition::Connected);
+        crate::tests::HEALS.take();
+        let evidence = run_observed::<P>(input);
+        let heals = crate::tests::HEALS.take();
+        assert_eq!(heals.len(), 1);
+        assert!(
+            evidence.finalized_cluster1 >= heals[0],
+            "{heals:?} {evidence:?}"
+        );
+    }
+
+    /// A connected run without degraded links has no GST and runs as before; it
+    /// waits for its finalizers within a progress window (`connected_window`),
+    /// whose alarm is part of its schedule.
+    #[test]
+    fn connected_run_without_degraded_links_is_unchanged() {
+        let input = explicit(0, &[]);
+        assert!(!input.base.degraded_network);
+        crate::tests::HEALS.take();
+        let (_, auditor) = run_inner::<P>(input);
+        assert!(crate::tests::HEALS.take().is_empty());
+        assert_eq!(auditor, "d7e782d1");
+    }
+
     #[test]
     fn fault_summary_counts_the_static_cut_and_its_heal() {
         let mut input = explicit(0, &[]);
@@ -1051,12 +1101,14 @@ mod tests {
             run_observed::<P>(input);
         });
         assert!(
-            message.starts_with(
-                "simplex: no progress after GST within 420s: target=18446744073709551615;"
-            ),
+            message.starts_with("simplex: no progress after GST within 420s: phase=post-gst;"),
             "{message}"
         );
-        assert!(!message.contains("now=0}"), "{message}");
+        assert!(
+            message.contains(" target=18446744073709551615 current="),
+            "{message}"
+        );
+        assert!(!message.contains("current=0}"), "{message}");
     }
 
     #[test]
