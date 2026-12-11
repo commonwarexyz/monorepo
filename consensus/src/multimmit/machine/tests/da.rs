@@ -1590,43 +1590,6 @@ fn invalid_da_certificate_does_not_block_the_valid_certificate() {
 }
 
 #[test]
-fn certified_proposals_stop_at_the_held_certificate() {
-    let mut machine = Machine::new(Harness::validator(0).participants(6).depth(3).profile());
-    machine.chain.proposal_policy = crate::multimmit::config::ProposalPolicy::Certified;
-    let start = machine.step(Input::Start).unwrap();
-    machine.persist(&start.persist_job(), Until::CursorAdvance);
-    let genesis = machine.profile().protocol().genesis().tips()[1];
-    let headers = frontier_chain(&machine, 2);
-
-    let voted = validate_block(&mut machine, headers[0].clone(), 1);
-    machine.persist(&voted.persist_job(), Until::CursorAdvance);
-    let _ = authenticate_block(&mut machine, headers[1].clone(), 1);
-
-    let uncertified = machine.chain.propose_chain(genesis).unwrap();
-    assert!(
-        matches!(uncertified.anchor(), Anchor::Tip(tip) if *tip == genesis),
-        "a DA-voted block with no held certificate must not reach the proposal",
-    );
-    assert!(uncertified.payloads().is_empty());
-
-    let certificate = symbolic_da_certificate(headers[0].clone(), 0);
-    let observed = observe(&mut machine, Artifact::DaCertificate(certificate));
-    let completed = machine.verify(&observed, true, Until::CursorAdvance);
-    machine.persist(&completed.persist_job(), Until::CursorAdvance);
-
-    let certified = machine.chain.propose_chain(genesis).unwrap();
-    assert!(
-        matches!(certified.anchor(), Anchor::Certificate(certificate)
-            if certificate.block_ref::<Sha256>() == headers[0].block_ref::<Sha256>()),
-        "the held certificate must anchor the proposal",
-    );
-    assert!(
-        certified.payloads().is_empty(),
-        "a certified proposal must add nothing above the certificate it holds",
-    );
-}
-
-#[test]
 fn position_finality_covers_proposed_blocks_without_local_bodies() {
     let profile = Harness::validator(0).participants(6).depth(3).profile();
     let (mut machine, _) = start_profile(profile);

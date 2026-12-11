@@ -458,11 +458,6 @@ fn proposal_includes_the_da_voted_frontier_by_default() {
     assert_eq!(proposal.anchor(), &Anchor::Certificate(certificate));
     assert_eq!(proposal.payloads(), &[second.body_digest()]);
 
-    machine.chain.proposal_policy = crate::multimmit::config::ProposalPolicy::Certified;
-    let certified = machine.chain.propose_chain(genesis).unwrap();
-    assert_eq!(certified.anchor(), proposal.anchor());
-    assert!(certified.payloads().is_empty());
-
     machine.chain.proposal_policy = crate::multimmit::config::ProposalPolicy::TipAnchored;
     let anchored = machine.chain.propose_chain(genesis).unwrap();
     let Anchor::Certificate(held) = proposal.anchor() else {

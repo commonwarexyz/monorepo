@@ -461,8 +461,6 @@ record, and a lost send is repeated at a later view entry.
    - `ProposalPolicy::Endorsed` (default): anchor at the highest held DA certificate above the
      selected V-QC tip (or at that tip's explicit `(digest, height)` if none is newer) and append
      the contiguous local DA-voted path above the anchor, up to the chain's pipeline depth `d`.
-   - `ProposalPolicy::Certified`: propose the certified anchor (or parent tip) alone with no
-     payload suffix; fresh blocks above it reach voters as vote extensions, at most the chain's `e`.
    - `ProposalPolicy::TipAnchored` (opt-in): anchor at the parent V-QC tip instead of the held DA
      certificate whenever the leader's contiguous local DA-voted path from that tip reaches the
      same block that `Endorsed` would reach within the chain's pipeline depth `d`, falling back
