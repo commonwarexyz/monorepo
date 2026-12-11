@@ -1051,10 +1051,10 @@ pub(crate) mod test {
 
         fn read_many(
             &self,
-            positions: &[u64],
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
         ) -> impl Future<Output = Result<Vec<Self::Item>, JournalError>> + Send {
             ready(Err(JournalError::ItemPruned(
-                positions.first().copied().unwrap_or_default(),
+                positions.first().map_or(0, |pos| *pos.borrow()),
             )))
         }
 
@@ -1062,8 +1062,18 @@ pub(crate) mod test {
             None
         }
 
-        fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<Self::Item>> {
+        fn try_read_many_sync(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Vec<Option<Self::Item>> {
             positions.iter().map(|_| None).collect()
+        }
+
+        fn prefetch(
+            &self,
+            positions: &[u64],
+        ) -> impl Future<Output = ()> + Send + 'static + use<C> {
+            self.0.prefetch(positions)
         }
 
         fn replay(

@@ -36,13 +36,15 @@
 //!
 //! The wheel holds no payload. Its owner keys slots by a stable index of its
 //! own, such as a slab index, and keeps the state behind them. Each worker's
-//! sleep timers ([`super::sleep::Timers`], 1024 ns ticks) and each
-//! driver's request deadlines ([`super::deadlines::Deadlines`], 2^20 ns ticks)
-//! own an instance. Each owner counts nanoseconds from an origin [`Instant`],
-//! at which its wheel's base starts, and converts with [`InstantExt`]. An
-//! instant before that origin counts as zero, so a deadline there is due at
-//! once, and a firing time converts back to an instant at or after its
-//! deadline.
+//! sleep timers ([`Timers`], 1024 ns ticks) and each driver's request deadlines
+//! (the [driver]'s private `Deadlines`, 2^20 ns ticks) own an instance. Each
+//! owner counts nanoseconds from an origin [`Instant`], at which its wheel's
+//! base starts, and converts with [`InstantExt`]. An instant before that origin
+//! counts as zero, so a deadline there is due at once, and a firing time
+//! converts back to an instant at or after its deadline.
+//!
+//! [`Timers`]: super::sched::timers::Timers
+//! [driver]: super::engine::driver
 
 use std::time::{Duration, Instant};
 
@@ -64,6 +66,10 @@ pub const BUDGET: u32 = 256;
 /// otherwise hold back the due slots behind them for many passes.
 pub const REFILES_PER_UNIT: u32 = 16;
 
+/// Largest network timeout and sleep, 30 years of 365 days, which keeps every
+/// request and sleep deadline representable. A longer sleep is clamped to it.
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(30 * 365 * 24 * 60 * 60);
+
 /// Number of wheel levels.
 const LEVELS: usize = 9;
 
@@ -83,7 +89,7 @@ const DUE: usize = WHEEL_BUCKETS;
 const BUCKETS: usize = WHEEL_BUCKETS + 1;
 
 /// Null link.
-const NIL: u32 = u32::MAX;
+pub(super) const NIL: u32 = u32::MAX;
 
 /// Bucket tag of a slot that is not resident, and the absent pending bucket.
 const NONE: u16 = u16::MAX;

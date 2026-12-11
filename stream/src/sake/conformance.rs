@@ -6,7 +6,9 @@ use crate::{
     sake::{self, Sake},
 };
 use commonware_conformance::{Conformance, conformance_tests};
-use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519::PrivateKey};
+use commonware_cryptography::{
+    ChaCha20Poly1305, Signer as _, ed25519::PrivateKey, handshake::sake::X25519,
+};
 use commonware_runtime::{
     Clock as _, Error, IoBufs, Runner as _, Sink, Spawner as _, Supervisor as _, deterministic,
     mocks,
@@ -79,6 +81,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer: listener.clone(),
+                kem: X25519,
                 synchrony_bound: Duration::from_secs(5),
                 max_handshake_age: Duration::from_secs(10),
                 version: sake,
@@ -100,6 +103,7 @@ fn exchange(seed: u64, sake: sake::Version, cups: cups::Version) -> Vec<u8> {
         let (mut dialer_tx, mut dialer_rx) = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer: dialer,
+                kem: X25519,
                 synchrony_bound: Duration::from_secs(5),
                 max_handshake_age: Duration::from_secs(10),
                 version: sake,

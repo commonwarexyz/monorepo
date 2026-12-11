@@ -6,6 +6,13 @@
 //!
 //! _See [super::variable] for a journal that supports variable length items._
 //!
+//! # Prefetching
+//!
+//! Each call to [`Contiguous::prefetch`](super::Contiguous::prefetch) has a page budget of half
+//! the page cache's Main capacity (rounded down, with a minimum of one page). The journal warms
+//! pages in position order, skips ranges that exceed the budget, and logs a warning if it skips
+//! pages.
+//!
 //! # Format
 //!
 //! Data stored in a `fixed::Journal` is persisted in one of many Blobs. Each `Blob` contains a
@@ -151,11 +158,12 @@ use bytes::Bytes;
 use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _, ReadExt as _, Viewing};
 use commonware_runtime::{
     Blob as RBlob, Buf, Handle, IoBuf, ReadOptions,
-    buffer::paged::{CacheRef, Recovery as PagedRecovery},
+    buffer::paged::{CacheRef, Recovery as PagedRecovery, Sealed},
 };
 use commonware_utils::{Cached, futures::try_join_all};
 use futures::{FutureExt as _, Stream};
 use std::{
+    borrow::Borrow,
     collections::{BTreeMap, btree_map::Entry},
     future::Future,
     marker::PhantomData,
@@ -356,7 +364,8 @@ pub struct Config {
     /// Prefix for the journal partitions.
     ///
     /// Blobs are stored in `partition` (legacy) if it contains data, otherwise in
-    /// `{partition}-blobs`. Metadata is stored in `{partition}-metadata`.
+    /// `{partition}-blobs`. Metadata is stored in `{partition}-metadata`, so this prefix must
+    /// be at most 246 bytes to stay within `Storage`'s 255-byte partition name limit.
     pub partition: String,
 
     /// The maximum number of journal items to store in each blob.
@@ -1249,7 +1258,7 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         let size = journal.barrier.boundary();
         let (journal, watermark) = journal.start_watermark_sync(size).await?;
 
-        // Completion requires both the data and the selected watermark to be durable.
+        // Completion requires the data and any watermark advance this call started to be durable.
         let handle = Handle::from_future(async move {
             data.await?;
             watermark.await
@@ -1695,11 +1704,18 @@ impl<E: Context, A: CodecFixedShared> Journal<E, A> {
     /// crash. Also tries to advance the recovery watermark to the previous proven durable
     /// size, bounding startup recovery. Only `sync()` guarantees a current watermark.
     ///
-    /// At most one data sync and one watermark sync are in flight at a time: this call waits for
-    /// the prior call's syncs before starting new ones. It does not wait for a pending rollover
-    /// fsync: the returned handle joins it, so an earlier call's handle may still be pending when
-    /// this call returns. Reads proceed while the returned handle is pending, and appends proceed
-    /// while they fit in the write buffer.
+    /// At most one data sync and one watermark sync are in flight at a time. This call waits for
+    /// the prior data sync before starting its own, and for the prior watermark sync only if it
+    /// starts a new one, so it can start and complete its data sync while an earlier call's
+    /// watermark sync is pending. It does not wait for a pending rollover fsync: the returned
+    /// handle joins it, so an earlier call's handle may still be pending when this call returns.
+    /// Reads proceed while the returned handle is pending, and appends proceed while they fit in
+    /// the write buffer.
+    ///
+    /// The handle covers this call's data sync and only a watermark sync this call starts. If an
+    /// earlier call already staged the watermark this call selects, this call starts no watermark
+    /// sync, and its handle can resolve before that watermark is durable. The data it covers is
+    /// still durable. Only the bound on startup recovery lags.
     ///
     /// Flush errors are returned directly. Dropping the handle does not cancel the sync or lose its
     /// failure: a later operation reports it, no later than the next [Self::sync].
@@ -1822,6 +1838,86 @@ pub struct Reader<'a, E: Context, A> {
 }
 
 impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
+    /// Split `positions` (strictly increasing and within `bounds`) into maximal runs stored in
+    /// one blob, yielding each run's index range in `positions`, its blob, and the position
+    /// stored at the blob's first byte.
+    fn blob_runs<'p, P: Borrow<u64>>(
+        &self,
+        positions: &'p [P],
+    ) -> impl Iterator<Item = Result<(Range<usize>, u64, u64), Error>> + 'p {
+        let items_per_blob = self.items_per_blob.get();
+        let pruning_boundary = self.bounds.start;
+        let mut start = 0;
+        core::iter::from_fn(move || {
+            let first_pos = *positions.get(start)?.borrow();
+            let blob = super::position_to_blob(first_pos, items_per_blob);
+            // The first position bounds the product. The final blob can extend past u64::MAX.
+            let last = (blob * items_per_blob).saturating_add(items_per_blob - 1);
+            let mut end = start + 1;
+            let rest = &positions[end..];
+            // Probe at distances 1, 2, 4, ... before searching the bracket. A singleton
+            // run stops after the first probe, even if many other blobs follow it.
+            if rest.first().is_some_and(|pos| *pos.borrow() <= last) {
+                let mut lo = 1;
+                let mut hi = 1;
+                while rest.get(hi).is_some_and(|pos| *pos.borrow() <= last) {
+                    lo = hi + 1;
+                    hi = hi.saturating_mul(2).saturating_add(1);
+                }
+                end +=
+                    lo + rest[lo..hi.min(rest.len())].partition_point(|pos| *pos.borrow() <= last);
+            }
+            let run = start..end;
+            start = end;
+            Some(
+                first_in_blob(pruning_boundary, blob, items_per_blob)
+                    .map(|first| (run, blob, first)),
+            )
+        })
+    }
+
+    /// Split `positions` (strictly increasing) into runs of items stored in one immutable blob
+    /// view (see [Blobs::immutable]), returning each run's index range in `positions`, the
+    /// view, and the position stored at the blob's first byte. Positions outside `bounds` are
+    /// omitted. A writable tail's view may end before its last positions, which are buffered.
+    pub(super) fn immutable_runs(
+        &self,
+        positions: &[u64],
+    ) -> Vec<(Range<usize>, Sealed<E::Blob>, u64)> {
+        let valid = super::within(positions, &self.bounds);
+        let offset = valid.start;
+        self.blob_runs(&positions[valid])
+            .filter_map(|run| {
+                let (run, blob, first) = run.ok()?;
+                let view = self.blobs.immutable(blob)?;
+                Some((run.start + offset..run.end + offset, view, first))
+            })
+            .collect()
+    }
+
+    /// Where this journal records its prefetch reads.
+    pub(super) fn prefetch_metrics(&self) -> super::metrics::PrefetchMetrics {
+        self.metrics.prefetch.clone()
+    }
+
+    /// See [super::Contiguous::prefetch].
+    pub(super) fn prefetch(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<E, A> {
+        let item_size = Inner::<E, A>::CHUNK_SIZE_U64;
+        let mut warm = super::blobs::Warm::new(self.metrics.prefetch.clone());
+        let mut budget = super::blobs::Budget::default();
+        for (run, blob, first) in self.immutable_runs(positions) {
+            let ranges = positions[run]
+                .iter()
+                .map(|&pos| ((pos - first).saturating_mul(item_size), item_size));
+            warm.push(blob, ranges, &mut budget);
+        }
+        budget.finish();
+        warm.run()
+    }
+
     /// Validate a position to be read: must lie within `bounds`.
     const fn validate_readable(&self, pos: u64) -> Result<(), Error> {
         if pos >= self.bounds.end {
@@ -1833,39 +1929,57 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         Ok(())
     }
 
-    /// Resolve a blob-sharing group of positions to its blob number, replacing the contents of
-    /// `offsets` with each position's byte offset within the blob.
-    fn locate_group(&self, group: &[u64], offsets: &mut Vec<u64>) -> Result<u64, Error> {
-        let items_per_blob = self.items_per_blob.get();
-        let blob = super::position_to_blob(group[0], items_per_blob);
-        let first_position = first_in_blob(self.bounds.start, blob, items_per_blob)?;
-        offsets.clear();
-        offsets.reserve(group.len());
-        for &pos in group {
-            offsets.push(Inner::<E, A>::items_to_bytes(pos - first_position)?);
+    /// Replace the contents of `runs` with the byte ranges, within their blob, holding `group`'s
+    /// items, given the blob's first position: one range per run of consecutive positions, which
+    /// are stored back to back.
+    fn byte_runs(
+        group: &[impl Borrow<u64>],
+        first: u64,
+        runs: &mut Vec<(u64, usize)>,
+    ) -> Result<(), Error> {
+        runs.clear();
+        for run in group.chunk_by(|a, b| a.borrow().checked_add(1) == Some(*b.borrow())) {
+            let offset = Inner::<E, A>::items_to_bytes(*run[0].borrow() - first)?;
+            runs.push((offset, run.len() * A::SIZE));
         }
-        Ok(blob)
+        Ok(())
+    }
+
+    /// Replace the contents of `offsets` with the byte offsets, within their blob, of `run`'s
+    /// items, given the blob's first position.
+    fn byte_offsets(
+        run: &[impl Borrow<u64>],
+        first: u64,
+        offsets: &mut Vec<u64>,
+    ) -> Result<(), Error> {
+        offsets.clear();
+        offsets.reserve(run.len());
+        for pos in run {
+            offsets.push(Inner::<E, A>::items_to_bytes(*pos.borrow() - first)?);
+        }
+        Ok(())
     }
 
     /// Shared body of [`super::Contiguous::read_many`] and the variable journal's offsets
     /// reads; the callers record the batch-read metrics, so routing them through `read_many`
     /// would count every batch twice.
-    pub(super) async fn read_many_inner(&self, positions: &[u64]) -> Result<Vec<A>, Error> {
+    pub(super) async fn read_many_inner(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<A>, Error> {
         if positions.is_empty() {
             return Ok(Vec::new());
         }
         assert!(
-            positions.is_sorted_by(|a, b| a < b),
+            positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
         );
-        for &pos in positions {
-            self.validate_readable(pos)?;
+        for pos in positions {
+            self.validate_readable(*pos.borrow())?;
         }
 
-        let items_per_blob = self.items_per_blob.get();
-
-        // Read all positions grouped by blob. Positions are sorted, so `chunk_by` splits them into
-        // maximal runs that share one blob. Each group goes through the blob's batched read,
+        // Read all positions grouped by blob. Positions are sorted, so they split into maximal
+        // runs that share one blob. Each group goes through the blob's batched read,
         // which serves page-cache and tip-buffer hits under a single lock acquisition and reads only
         // true misses from the blob (concurrently).
         let mut result: Vec<A> = Vec::with_capacity(positions.len());
@@ -1875,12 +1989,11 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         // all groups can read concurrently.
         let mut reads = Vec::new();
         let mut remaining_buf = buf.as_mut_slice();
-        for group in positions.chunk_by(|a, b| {
-            super::position_to_blob(*a, items_per_blob)
-                == super::position_to_blob(*b, items_per_blob)
-        }) {
+        for run in self.blob_runs(positions) {
+            let (run, blob_num, first) = run?;
+            let group = &positions[run];
             let mut blob_offsets = Vec::with_capacity(group.len());
-            let blob_num = self.locate_group(group, &mut blob_offsets)?;
+            Self::byte_offsets(group, first, &mut blob_offsets)?;
             let blob = self
                 .blobs
                 .get(blob_num)
@@ -1940,9 +2053,17 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
     /// Probe `positions` (strictly increasing) against the page cache, returning one slot per
     /// position: `Some(item)` for sync hits and `None` for positions that require I/O, fail to
     /// decode, or fall outside `bounds()`.
-    pub(super) fn probe_items(&self, positions: &[u64]) -> Vec<Option<A>> {
+    pub(super) fn probe_items(&self, positions: &[impl Borrow<u64>]) -> Vec<Option<A>> {
+        let (out, hits) = self.probe_uncounted(positions);
+        self.metrics.cache_hits.inc_by(hits);
+        self.metrics.items_read.inc_by(hits);
+        out
+    }
+
+    /// [Self::probe_items] without recording metrics, also returning the number of hits.
+    pub(super) fn probe_uncounted(&self, positions: &[impl Borrow<u64>]) -> (Vec<Option<A>>, u64) {
         assert!(
-            positions.is_sorted_by(|a, b| a < b),
+            positions.is_sorted_by(|a, b| a.borrow() < b.borrow()),
             "positions must be strictly increasing"
         );
         let mut out: Vec<Option<A>> = (0..positions.len()).map(|_| None).collect();
@@ -1950,16 +2071,15 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         // Sorted positions put pruned ones in a prefix and out-of-range ones in a suffix, so
         // validation trims the batch instead of poisoning a blob group that also holds valid
         // positions.
-        let start = positions.partition_point(|&pos| pos < self.bounds.start);
-        let end = positions.partition_point(|&pos| pos < self.bounds.end);
-        let valid = &positions[start..end];
+        let valid = super::within(positions, &self.bounds);
+        let start = valid.start;
+        let valid = &positions[valid];
         if valid.is_empty() {
-            return out;
+            return (out, 0);
         }
 
         // Serve the probe from the per-thread scratch buffer. Stale bytes from a previous probe
         // are harmless: slots the cache cannot serve are reported as misses and never decoded.
-        let items_per_blob = self.items_per_blob.get();
         let mut scratch =
             Cached::take(&PROBE_SCRATCH, || Ok::<_, ()>(Vec::new()), |_| Ok(())).unwrap();
         let need = valid.len() * A::SIZE;
@@ -1967,24 +2087,34 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
             scratch.resize(need, 0);
         }
         let buf = &mut scratch[..need];
-        let mut blob_offsets = Vec::with_capacity(valid.len());
+        let mut runs = Vec::new();
+        let mut blob_offsets = Vec::new();
         let mut hits = 0u64;
-        let mut group_base = start;
-        for group in valid.chunk_by(|a, b| {
-            super::position_to_blob(*a, items_per_blob)
-                == super::position_to_blob(*b, items_per_blob)
-        }) {
-            let base = group_base;
-            group_base += group.len();
-            let Ok(blob_num) = self.locate_group(group, &mut blob_offsets) else {
+        for run in self.blob_runs(valid) {
+            let Ok((run, blob_num, first)) = run else {
                 continue;
             };
+            let base = start + run.start;
+            let group = &valid[run];
             let Some(blob) = self.blobs.get(blob_num) else {
                 continue;
             };
             let buf = &mut buf[..group.len() * A::SIZE];
-            let misses =
-                blob.try_read_many_sync_into(buf, &blob_offsets, Inner::<E, A>::CHUNK_SIZE);
+
+            // Read each run of consecutive items as one range. If any range misses, read the
+            // group item by item instead, so a partly cached run still serves its cached items.
+            // Either way, misses are reported per item.
+            if Self::byte_runs(group, first, &mut runs).is_err() {
+                continue;
+            }
+            let mut misses = blob.try_read_ranges_sync_into(buf, &runs);
+            if !misses.is_empty() && runs.len() < group.len() {
+                if Self::byte_offsets(group, first, &mut blob_offsets).is_err() {
+                    continue;
+                }
+                misses =
+                    blob.try_read_many_sync_into(buf, &blob_offsets, Inner::<E, A>::CHUNK_SIZE);
+            }
             let mut misses = misses.into_iter().peekable();
             #[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
             for (idx, slice) in buf.chunks_exact(A::SIZE).enumerate() {
@@ -2000,14 +2130,19 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
                 }
             }
         }
-        self.metrics.cache_hits.inc_by(hits);
-        self.metrics.items_read.inc_by(hits);
-        out
+        (out, hits)
     }
 }
 
-impl<E: Context, A: CodecFixedShared> super::Contiguous for Reader<'_, E, A> {
+impl<'a, E: Context, A: CodecFixedShared> super::Contiguous for Reader<'a, E, A> {
     type Item = A;
+
+    fn prefetch(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<'a, E, A> {
+        Reader::prefetch(self, positions)
+    }
 
     fn bounds(&self) -> Range<u64> {
         self.bounds.clone()
@@ -2023,7 +2158,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Reader<'_, E, A> {
         self.read_miss(pos).await
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<A>, Error> {
+    async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<A>, Error> {
         if positions.is_empty() {
             return Ok(Vec::new());
         }
@@ -2042,7 +2177,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Reader<'_, E, A> {
         item
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<A>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<A>> {
         self.probe_items(positions)
     }
 
@@ -2074,7 +2209,7 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
         self.0.reader().read(pos).await
     }
 
-    async fn read_many(&self, positions: &[u64]) -> Result<Vec<A>, Error> {
+    async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<A>, Error> {
         self.0.reader().read_many(positions).await
     }
 
@@ -2082,8 +2217,12 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
         self.0.reader().try_read_sync(pos)
     }
 
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<A>> {
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<A>> {
         self.0.reader().probe_items(positions)
+    }
+
+    fn prefetch(&self, positions: &[u64]) -> impl Future<Output = ()> + Send + 'static + use<E, A> {
+        self.0.reader().prefetch(positions)
     }
 
     async fn replay(
@@ -2371,6 +2510,198 @@ mod tests {
 
     fn blob_partition(cfg: &Config) -> String {
         format!("{}-blobs", cfg.partition)
+    }
+
+    #[test_traced]
+    fn test_fixed_blob_runs_near_max_size() {
+        deterministic::Runner::default().start(|context| async move {
+            let start = u64::MAX - 18;
+            let mut journal = Journal::<_, Digest>::init_at_size(
+                context.child("journal"),
+                test_cfg(NZU64!(10)),
+                start,
+            )
+            .await
+            .unwrap();
+            let item = test_digest(0);
+            for _ in start..u64::MAX {
+                (journal, _) = journal.append(&item).await.unwrap();
+            }
+
+            let positions = [18, 15, 14, 11, 10, 6, 5, 1].map(|from_end| u64::MAX - from_end);
+            let runs = journal
+                .0
+                .reader()
+                .blob_runs(&positions)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(
+                runs,
+                [
+                    (0..1, start / 10, start),
+                    (1..6, (u64::MAX - 15) / 10, u64::MAX - 15),
+                    (6..8, (u64::MAX - 5) / 10, u64::MAX - 5),
+                ]
+            );
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_fixed_prefetch_warms_sealed_items() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(256));
+            let cfg = Config {
+                page_cache: cache.clone(),
+                ..test_cfg(NZU64!(10))
+            };
+            let mut journal = Journal::<_, Digest>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            for i in 0..25u64 {
+                (journal, _) = journal.append(&test_digest(i)).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // Prefetching serves later reads from the cache, in sealed blobs and in the tail's
+            // written pages. Bytes still buffered are served from memory, and positions past the
+            // end are skipped.
+            let positions = [0, 3, 9, 10, 19, 21, 24];
+            cache.clear();
+            let cold = journal.try_read_many_sync(&positions);
+            assert!(cold[..6].iter().all(Option::is_none));
+            let prefetched = || counter(&context.encode(), "prefetched_pages");
+            journal.prefetch(&[0, 3, 9, 10, 19, 21, 24, 30]).await;
+            let served = journal.try_read_many_sync(&positions);
+            for (&pos, item) in positions.iter().zip(&served) {
+                assert_eq!(*item, Some(test_digest(pos)), "pos={pos}");
+            }
+
+            // Prefetch reads are counted, and a prefetch of cached items reads nothing.
+            let read = prefetched();
+            assert!(read > 0);
+            journal.prefetch(&positions).await;
+            assert_eq!(prefetched(), read);
+
+            // A prefetch outlives a prune that removes the blob it reads.
+            cache.clear();
+            let pending = journal.prefetch(&[1, 2]);
+            let (journal, pruned) = journal.prune(10).await.unwrap();
+            assert!(pruned);
+            pending.await;
+            assert_eq!(journal.read(12).await.unwrap(), test_digest(12));
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_fixed_probe_serves_cached_part_of_a_run() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(256));
+            let cfg = Config {
+                page_cache: cache.clone(),
+                ..test_cfg(NZU64!(40))
+            };
+            let mut journal = Journal::<_, Digest>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            for i in 0..90u64 {
+                (journal, _) = journal.append(&test_digest(i)).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // Only the page holding item 0 is cached, so a run of consecutive items is partly
+            // cached. Probing the run, or scattered items with no runs, serves exactly the items
+            // probing each alone serves.
+            cache.clear();
+            assert_eq!(journal.read(0).await.unwrap(), test_digest(0));
+            for positions in [(0..40).collect::<Vec<u64>>(), (0..40).step_by(2).collect()] {
+                let batched = journal.try_read_many_sync(&positions);
+                let alone: Vec<_> = positions
+                    .iter()
+                    .map(|&pos| journal.try_read_many_sync(&[pos]).remove(0))
+                    .collect();
+                assert_eq!(batched, alone);
+                assert_eq!(batched[0], Some(test_digest(0)));
+                assert!(batched.iter().any(Option::is_none));
+            }
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_fixed_prefetch_stays_within_budget() {
+        deterministic::Runner::default().start(|context| async move {
+            // A 50-page cache gives each prefetch a budget of half of Main's 45 pages.
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(50));
+            let cfg = Config {
+                page_cache: cache.clone(),
+                ..test_cfg(NZU64!(100))
+            };
+            let mut journal = Journal::<_, Digest>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            for i in 0..400u64 {
+                (journal, _) = journal.append(&test_digest(i)).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // A prefetch covering far more pages than its budget, across three blobs, reads at
+            // most the budget, starting from its first positions.
+            cache.clear();
+            let positions: Vec<u64> = (0..300).collect();
+            journal.prefetch(&positions).await;
+            let read = counter(&context.encode(), "prefetched_pages");
+            assert!(read > 0 && read <= 22, "read={read}");
+            let served = journal.try_read_many_sync(&positions);
+            assert_eq!(served[0], Some(test_digest(0)));
+            // A sealed blob's partial last page stays in memory, so check items read from pages.
+            assert!(served[100..190].iter().all(Option::is_none));
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_fixed_prefetch_survives_full_cache() {
+        deterministic::Runner::default().start(|context| async move {
+            // A 50-page cache admits demand-read pages through a 5-page probation queue.
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(50));
+            let cfg = Config {
+                page_cache: cache.clone(),
+                ..test_cfg(NZU64!(100))
+            };
+            let mut journal = Journal::<_, Digest>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            for i in 0..400u64 {
+                (journal, _) = journal.append(&test_digest(i)).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // Fill the cache with other pages.
+            let filler: Vec<u64> = (0..200).collect();
+            journal.read_many(&filler).await.unwrap();
+
+            // Prefetched items spanning 19 pages, more than the probation queue holds but within
+            // the prefetch budget (half of Main's 45 pages), are all served from the cache.
+            let positions: Vec<u64> = (250..275).collect();
+            assert!(
+                journal
+                    .try_read_many_sync(&positions)
+                    .iter()
+                    .all(Option::is_none)
+            );
+            journal.prefetch(&positions).await;
+            let served = journal.try_read_many_sync(&positions);
+            for (&pos, item) in positions.iter().zip(&served) {
+                assert_eq!(*item, Some(test_digest(pos)), "pos={pos}");
+            }
+
+            journal.destroy().await.unwrap();
+        });
     }
 
     #[test]
@@ -3173,6 +3504,105 @@ mod tests {
                 .await
                 .unwrap();
             assert!(drive_pending_syncs(&pending, journal.sync()).await.is_err());
+        });
+    }
+
+    /// A `start_sync` handle that resolves while an earlier call's watermark advance is in
+    /// flight proves its data durable, not that watermark. A crash before the advance lands
+    /// recovers every item from the older watermark.
+    ///
+    /// ```text
+    /// call 1: append 1,2,3  data sync D1 parked -> released   barrier 0 -> 3   watermark 0
+    /// call 2: nothing new   metadata sync M (0 -> 3) parked   staged watermark 3
+    /// call 3: nothing new   no sync started                   handle resolves at once
+    /// call 4: append 4      data sync D4 parked -> released   handle resolves, M still parked
+    /// crash
+    /// ```
+    #[rstest::rstest]
+    // The advance is still parked at the crash.
+    #[case::advance_in_flight(false, Some(0))]
+    // The advance lands before the crash.
+    #[case::advance_landed(true, Some(3))]
+    #[test_traced]
+    fn test_start_sync_handle_with_in_flight_watermark_advance(
+        #[case] land_advance: bool,
+        #[case] expected_watermark: Option<u64>,
+    ) {
+        let ((), checkpoint) =
+            deterministic::Runner::default().start_and_recover(|context| async move {
+                let pending = PendingSyncs::default();
+                let mut journal = Journal::<_, u64>::init(
+                    DelayedSyncContext {
+                        inner: context.child("journal"),
+                        pending: pending.clone(),
+                    },
+                    test_cfg(NZU64!(100)),
+                )
+                .await
+                .unwrap();
+
+                // Call 1 proves three items durable. Nothing was proven when it sampled the
+                // barrier, so the watermark stays at 0.
+                for value in 1..=3u64 {
+                    (journal, _) = journal.append(&value).await.unwrap();
+                }
+                let (journal, h1) = journal.start_sync().await.unwrap();
+                assert_eq!(pending.lock().len(), 1);
+                release_pending_syncs(&pending);
+                h1.await.unwrap();
+                assert_eq!(journal.0.recovery_watermark(), 0);
+
+                // Call 2 has no data to sync. It stages watermark 3 and starts the metadata
+                // sync, which stays parked, so its handle is pending.
+                let (mut journal, h2) = journal.start_sync().await.unwrap();
+                assert_eq!(journal.0.barrier.boundary(), 3);
+                assert_eq!(journal.0.recovery_watermark(), 3);
+                assert_eq!(pending.lock().len(), 1);
+                let mut h2 = std::pin::pin!(h2);
+                assert!(futures::poll!(h2.as_mut()).is_pending());
+
+                // Call 3 selects the same watermark with nothing new to write. It starts no
+                // sync and its handle resolves while the advance is still parked.
+                let (mut journal, h3) = journal.start_sync().await.unwrap();
+                assert_eq!(pending.lock().len(), 1);
+                h3.await.unwrap();
+                assert!(futures::poll!(h2.as_mut()).is_pending());
+
+                // Call 4 appends an item and selects the same watermark. Its handle resolves
+                // once its own data sync lands, with the advance still parked.
+                (journal, _) = journal.append(&4).await.unwrap();
+                let (mut journal, h4) = journal.start_sync().await.unwrap();
+                assert_eq!(journal.0.barrier.boundary(), 3);
+                assert_eq!(journal.0.recovery_watermark(), 3);
+                assert_eq!(pending.lock().len(), 2);
+                let data = pending.lock().remove(1);
+                data.release.send(Ok(())).unwrap();
+                h4.await.unwrap();
+                assert_eq!(pending.lock().len(), 1);
+                assert!(futures::poll!(h2.as_mut()).is_pending());
+
+                // Optionally let the advance land before the crash.
+                if land_advance {
+                    release_pending_syncs(&pending);
+                    h2.await.unwrap();
+                }
+            });
+
+        // Recovery keeps every item, from whichever watermark is durable.
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let cfg = test_cfg(NZU64!(100));
+            let watermark =
+                Journal::<_, u64>::persisted_watermark(context.child("watermark"), &cfg.partition)
+                    .await
+                    .unwrap();
+            assert_eq!(watermark, expected_watermark);
+            let journal = Journal::<_, u64>::init(context.child("reopen"), cfg)
+                .await
+                .unwrap();
+            assert_eq!(journal.bounds(), 0..4);
+            for pos in 0..4 {
+                assert_eq!(journal.read(pos).await.unwrap(), pos + 1);
+            }
         });
     }
 
@@ -8153,7 +8583,7 @@ mod tests {
                 .unwrap();
 
             let (journal, reader) = journal.snapshot().await.unwrap();
-            let items = reader.read_many(&[]).await.unwrap();
+            let items = reader.read_many(&[] as &[u64]).await.unwrap();
             assert!(items.is_empty());
 
             journal.destroy().await.unwrap();

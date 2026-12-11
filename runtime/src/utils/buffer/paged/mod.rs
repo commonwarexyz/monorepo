@@ -65,6 +65,17 @@ mod writer;
 pub use cache::CacheRef;
 pub use read::Replay;
 pub use sealed::Sealed;
+
+/// A failed [Sealed::warm] and the progress it made before returning.
+#[derive(Debug, thiserror::Error)]
+#[error("page cache warm failed after reading {pages_read} pages")]
+pub struct WarmError {
+    /// Valid pages read by this warm's own batch, excluding joined reads.
+    pub pages_read: usize,
+    /// The error reported by the warm.
+    pub source: Error,
+}
+
 use tracing::{debug, error};
 pub use writer::{Append, Recovering, Recovery, Writer};
 
@@ -187,7 +198,8 @@ pub async fn corrupt_page(
     blob.sync().await.unwrap();
 }
 
-/// Ensure every requested range lies within the blob's size.
+/// Ensure every requested range lies within the blob's size. An empty range lies within it at
+/// every offset.
 ///
 /// # Panics
 ///
@@ -213,7 +225,7 @@ fn validate_read_ranges(
                 "ranges must be sorted and non-overlapping"
             );
         }
-        if end > size {
+        if len != 0 && end > size {
             return Err(Error::BlobInsufficientLength);
         }
         previous_end = Some(end);
@@ -423,7 +435,7 @@ impl Checksum {
     /// Encode a whole checksum slot (`[len: u16][crc: u32]`) in its storage representation.
     ///
     /// A page footer holds two slots; recovery treats the one with the larger `len` as
-    /// authoritative. A `len` of 0 is never authoritative.
+    /// authoritative. A `len` of 0 is never valid.
     fn slot_bytes(len: u16, crc: u32) -> [u8; CHECKSUM_SLOT_SIZE] {
         let mut bytes = [0; CHECKSUM_SLOT_SIZE];
         let mut buf = bytes.as_mut_slice();
