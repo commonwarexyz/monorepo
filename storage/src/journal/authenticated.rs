@@ -89,8 +89,8 @@ pub enum Error<F: Family> {
     Journal(#[from] super::Error),
 }
 
-/// Strong ref to an ancestor [`MerkleizedBatch`] in the journal-batch chain.
-type MerkleizedParent<F, H, Item, S> = Arc<MerkleizedBatch<F, <H as Hasher>::Digest, Item, S>>;
+/// Strong ref to a [`MerkleizedBatch`] in the journal-batch chain.
+type MerkleizedBatchArc<F, H, Item, S> = Arc<MerkleizedBatch<F, H, Item, S>>;
 
 /// A speculative batch whose root digest has not yet been computed,
 /// in contrast to [`MerkleizedBatch`].
@@ -102,10 +102,8 @@ pub struct UnmerkleizedBatch<F: Family, H: Hasher, Item: Send + Sync, S: Strateg
     // The items to append from this batch.
     items: Vec<Item>,
     // This batch's parent, or None if the parent is the journal itself.
-    parent: Option<MerkleizedParent<F, H, Item, S>>,
+    parent: Option<MerkleizedBatchArc<F, H, Item, S>>,
 }
-
-type MerkleizedBatchArc<F, H, Item, S> = Arc<MerkleizedBatch<F, <H as Hasher>::Digest, Item, S>>;
 
 impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
     UnmerkleizedBatch<F, H, Item, S>
@@ -121,7 +119,7 @@ impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
 
     /// Collect the items of `parent` and the ancestors still reachable through its parent chain,
     /// in root-to-tip order. Skips ancestors without items.
-    fn collect_ancestor_items(parent: &MerkleizedParent<F, H, Item, S>) -> Vec<Arc<Vec<Item>>> {
+    fn collect_ancestor_items(parent: &MerkleizedBatchArc<F, H, Item, S>) -> Vec<Arc<Vec<Item>>> {
         let mut items = Vec::new();
         if !parent.items.is_empty() {
             items.push(Arc::clone(&parent.items));
@@ -179,10 +177,9 @@ impl<F: Family, H: Hasher, Item: Encode + Send + Sync, S: Strategy>
 }
 
 /// A speculative batch whose root digest has been computed, in contrast to [`UnmerkleizedBatch`].
-#[derive(Clone, Debug)]
-pub struct MerkleizedBatch<F: Family, D: Digest, Item: Send + Sync, S: Strategy> {
+pub struct MerkleizedBatch<F: Family, H: Hasher, Item: Send + Sync, S: Strategy> {
     /// The inner batch of Merkle leaf digests.
-    pub(crate) inner: Arc<batch::MerkleizedBatch<F, D, S>>,
+    pub(crate) inner: Arc<batch::MerkleizedBatch<F, H::Digest, S>>,
     /// The peak bagging policy inherited from the parent journal or batch.
     bagging: Bagging,
     /// The items to append from this batch.
@@ -193,7 +190,35 @@ pub struct MerkleizedBatch<F: Family, D: Digest, Item: Send + Sync, S: Strategy>
     pub(crate) ancestor_items: Vec<Arc<Vec<Item>>>,
 }
 
-impl<F: Family, D: Digest, Item: Send + Sync, S: Strategy> MerkleizedBatch<F, D, Item, S> {
+impl<F: Family, H: Hasher, Item: Send + Sync, S: Strategy> Clone
+    for MerkleizedBatch<F, H, Item, S>
+{
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            bagging: self.bagging,
+            items: Arc::clone(&self.items),
+            parent: self.parent.clone(),
+            ancestor_items: self.ancestor_items.clone(),
+        }
+    }
+}
+
+impl<F: Family, H: Hasher, Item: Send + Sync + core::fmt::Debug, S: Strategy> core::fmt::Debug
+    for MerkleizedBatch<F, H, Item, S>
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MerkleizedBatch")
+            .field("inner", &self.inner)
+            .field("bagging", &self.bagging)
+            .field("items", &self.items)
+            .field("parent", &self.parent)
+            .field("ancestor_items", &self.ancestor_items)
+            .finish()
+    }
+}
+
+impl<F: Family, H: Hasher, Item: Send + Sync, S: Strategy> MerkleizedBatch<F, H, Item, S> {
     /// The number of items visible through this batch, including ancestors.
     pub(crate) fn size(&self) -> u64 {
         *self.inner.leaves()
@@ -203,31 +228,31 @@ impl<F: Family, D: Digest, Item: Send + Sync, S: Strategy> MerkleizedBatch<F, D,
     /// carried by `hasher`.
     pub fn root(
         &self,
-        hasher: &impl merkle::hasher::Hasher<F, Digest = D>,
+        hasher: &impl merkle::hasher::Hasher<F, Digest = H::Digest>,
         inactive_peaks: usize,
-    ) -> Result<D, merkle::Error<F>> {
+    ) -> Result<H::Digest, merkle::Error<F>> {
         self.inner.root(hasher, inactive_peaks)
     }
 
     /// Inclusion proof for the element at `loc`.
     pub fn proof(
         &self,
-        base: &Mem<F, D>,
-        hasher: &impl merkle::hasher::Hasher<F, Digest = D>,
+        base: &Mem<F, H::Digest>,
+        hasher: &impl merkle::hasher::Hasher<F, Digest = H::Digest>,
         loc: Location<F>,
         inactive_peaks: usize,
-    ) -> Result<Proof<F, D>, merkle::Error<F>> {
+    ) -> Result<Proof<F, H::Digest>, merkle::Error<F>> {
         self.inner.proof(base, hasher, loc, inactive_peaks)
     }
 
     /// Inclusion proof for all elements in `range`.
     pub fn range_proof(
         &self,
-        base: &Mem<F, D>,
-        hasher: &impl merkle::hasher::Hasher<F, Digest = D>,
+        base: &Mem<F, H::Digest>,
+        hasher: &impl merkle::hasher::Hasher<F, Digest = H::Digest>,
         range: core::ops::Range<Location<F>>,
         inactive_peaks: usize,
-    ) -> Result<Proof<F, D>, merkle::Error<F>> {
+    ) -> Result<Proof<F, H::Digest>, merkle::Error<F>> {
         self.inner.range_proof(base, hasher, range, inactive_peaks)
     }
 
@@ -240,7 +265,7 @@ impl<F: Family, D: Digest, Item: Send + Sync, S: Strategy> MerkleizedBatch<F, D,
     ///
     /// The child must be merkleized before unapplied ancestor batches are dropped. Applying a
     /// sibling fork to the base invalidates it.
-    pub fn new_batch<H: Hasher<Digest = D>>(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, Item, S>
+    pub fn new_batch(self: &Arc<Self>) -> UnmerkleizedBatch<F, H, Item, S>
     where
         Item: Encode,
     {
@@ -253,17 +278,17 @@ impl<F: Family, D: Digest, Item: Send + Sync, S: Strategy> MerkleizedBatch<F, D,
     }
 }
 
-impl<F: Family, D: Digest, Item: Send + Sync, S: Strategy> Readable
-    for MerkleizedBatch<F, D, Item, S>
+impl<F: Family, H: Hasher, Item: Send + Sync, S: Strategy> Readable
+    for MerkleizedBatch<F, H, Item, S>
 {
     type Family = F;
-    type Digest = D;
+    type Digest = H::Digest;
 
     fn size(&self) -> Position<F> {
         self.inner.size()
     }
 
-    fn get_node(&self, pos: Position<F>) -> Option<D> {
+    fn get_node(&self, pos: Position<F>) -> Option<H::Digest> {
         self.inner.get_node(pos)
     }
 }
@@ -385,7 +410,7 @@ where
     ///
     /// The batch has no items (the committed items are on disk, not in memory).
     /// This is the starting point for building owned batch chains.
-    pub(crate) fn to_merkleized_batch(&self) -> Arc<MerkleizedBatch<F, H::Digest, C::Item, S>> {
+    pub(crate) fn to_merkleized_batch(&self) -> Arc<MerkleizedBatch<F, H, C::Item, S>> {
         Arc::new(MerkleizedBatch {
             inner: self.merkle.to_batch(),
             bagging: self.hasher.root_bagging(),
@@ -423,7 +448,7 @@ where
     /// the batch's changes are flushed.
     pub fn speculative_proof(
         &self,
-        batch: &MerkleizedBatch<F, H::Digest, C::Item, S>,
+        batch: &MerkleizedBatch<F, H, C::Item, S>,
         inactive_peaks: usize,
     ) -> Result<Proof<F, H::Digest>, Error<F>> {
         let end = batch.size();
@@ -445,7 +470,7 @@ where
     /// the batch's changes are flushed.
     pub fn speculative_pinned_nodes(
         &self,
-        batch: &MerkleizedBatch<F, H::Digest, C::Item, S>,
+        batch: &MerkleizedBatch<F, H, C::Item, S>,
     ) -> Result<Vec<H::Digest>, Error<F>> {
         let start = Location::new(batch.size() - batch.items().len() as u64);
         batch
@@ -700,7 +725,7 @@ where
     /// Applying a batch from a different fork returns an error.
     pub async fn apply_batch(
         mut self,
-        batch: &MerkleizedBatch<F, H::Digest, C::Item, S>,
+        batch: &MerkleizedBatch<F, H, C::Item, S>,
     ) -> Result<Self, Error<F>> {
         // Validate before appending any item, so a rejected batch writes nothing.
         let start = self.merkle.mem().validate_batch(&batch.inner)?;
@@ -1893,7 +1918,7 @@ mod tests {
 
     fn batch_root<F: Family>(
         journal: &TestJournal<F>,
-        batch: &MerkleizedBatch<F, Digest, TestOp<F>, Sequential>,
+        batch: &MerkleizedBatch<F, Sha256, TestOp<F>, Sequential>,
     ) -> Digest {
         batch.root(&journal.hasher, 0).unwrap()
     }
@@ -4361,7 +4386,7 @@ mod tests {
             let batch_a = journal.new_batch().add(op_a.clone());
             let merkleized_a = batch_a.merkleize(journal.merkle.mem());
 
-            let batch_b = merkleized_a.new_batch::<Sha256>().add(op_b.clone());
+            let batch_b = merkleized_a.new_batch().add(op_b.clone());
             let merkleized_b = batch_b.merkleize(journal.merkle.mem());
             (merkleized_a, merkleized_b)
         };
@@ -4534,9 +4559,9 @@ mod tests {
         // Parent batch, then fork two children.
         let parent_batch = journal.new_batch().add(create_operation::<F>(10));
         let parent = parent_batch.merkleize(journal.merkle.mem());
-        let batch_a = parent.new_batch::<Sha256>().add(create_operation::<F>(20));
+        let batch_a = parent.new_batch().add(create_operation::<F>(20));
         let child_a = batch_a.merkleize(journal.merkle.mem());
-        let batch_b = parent.new_batch::<Sha256>().add(create_operation::<F>(30));
+        let batch_b = parent.new_batch().add(create_operation::<F>(30));
         let child_b = batch_b.merkleize(journal.merkle.mem());
 
         // Apply child_a, then child_b should be stale.
@@ -4570,7 +4595,7 @@ mod tests {
         // Create parent, then child.
         let parent_batch = journal.new_batch().add(create_operation::<F>(1));
         let parent = parent_batch.merkleize(journal.merkle.mem());
-        let child_batch = parent.new_batch::<Sha256>().add(create_operation::<F>(2));
+        let child_batch = parent.new_batch().add(create_operation::<F>(2));
         let child = child_batch.merkleize(journal.merkle.mem());
 
         let expected_root = batch_root(&journal, &child);
@@ -4610,7 +4635,7 @@ mod tests {
             .add(create_operation::<F>(10))
             .add(commit_op.clone());
         let a = batch_a.merkleize(journal.merkle.mem());
-        let batch_b = a.new_batch::<Sha256>().add(create_operation::<F>(20));
+        let batch_b = a.new_batch().add(create_operation::<F>(20));
         let b = batch_b.merkleize(journal.merkle.mem());
         let op_sibling = create_operation::<F>(30);
         let batch_sibling = journal.new_batch().add(op_sibling.clone()).add(commit_op);
@@ -4657,7 +4682,7 @@ mod tests {
             .new_batch()
             .add(create_operation::<F>(10))
             .merkleize(journal.merkle.mem());
-        let child = parent.new_batch::<Sha256>().merkleize(journal.merkle.mem());
+        let child = parent.new_batch().merkleize(journal.merkle.mem());
         journal = journal.apply_batch(&parent).await.unwrap();
         let root = journal_root(&journal);
         let size = journal.size();
@@ -4706,13 +4731,13 @@ mod tests {
             .add(create_operation::<F>(10))
             .merkleize(journal.merkle.mem());
         let b = a
-            .new_batch::<Sha256>()
+            .new_batch()
             .add(create_operation::<F>(20))
             .merkleize(journal.merkle.mem());
         let a_merkle = Arc::clone(&a.inner);
         drop(a);
         let c = b
-            .new_batch::<Sha256>()
+            .new_batch()
             .add(create_operation::<F>(30))
             .add(commit_op)
             .merkleize(journal.merkle.mem());
@@ -4778,7 +4803,7 @@ mod tests {
         // Create parent, then child.
         let parent_batch = journal.new_batch().add(create_operation::<F>(1));
         let parent = parent_batch.merkleize(journal.merkle.mem());
-        let child_batch = parent.new_batch::<Sha256>().add(create_operation::<F>(2));
+        let child_batch = parent.new_batch().add(create_operation::<F>(2));
         let child = child_batch.merkleize(journal.merkle.mem());
 
         // Applying the child first (full chain) makes the parent stale.
@@ -4818,7 +4843,7 @@ mod tests {
 
         // Child: 3 more items.
         let child_batch = parent
-            .new_batch::<Sha256>()
+            .new_batch()
             .add(create_operation::<F>(20))
             .add(create_operation::<F>(21))
             .add(create_operation::<F>(22));
@@ -4864,13 +4889,13 @@ mod tests {
 
         // Parent: 2 items.
         let parent_batch = grandparent
-            .new_batch::<Sha256>()
+            .new_batch()
             .add(create_operation::<F>(6))
             .add(create_operation::<F>(7));
         let parent = parent_batch.merkleize(journal.merkle.mem());
 
         // Child: 1 item.
-        let child_batch = parent.new_batch::<Sha256>().add(create_operation::<F>(8));
+        let child_batch = parent.new_batch().add(create_operation::<F>(8));
         let child = child_batch.merkleize(journal.merkle.mem());
 
         // Apply grandparent, then parent, then child sequentially.
@@ -4986,9 +5011,9 @@ mod tests {
         // Build chain: A -> B -> C
         let a_batch = journal.new_batch().add(create_operation::<F>(1));
         let a = a_batch.merkleize(journal.merkle.mem());
-        let b_batch = a.new_batch::<Sha256>().add(create_operation::<F>(2));
+        let b_batch = a.new_batch().add(create_operation::<F>(2));
         let b = b_batch.merkleize(journal.merkle.mem());
-        let c_batch = b.new_batch::<Sha256>().add(create_operation::<F>(3));
+        let c_batch = b.new_batch().add(create_operation::<F>(3));
         let c = c_batch.merkleize(journal.merkle.mem());
 
         // Apply A, then apply C directly (skipping B's apply_batch).
@@ -5029,11 +5054,11 @@ mod tests {
 
         let a_batch = journal.new_batch().add(create_operation::<F>(1));
         let a = a_batch.merkleize(journal.merkle.mem());
-        let b_batch = a.new_batch::<Sha256>().add(create_operation::<F>(2));
+        let b_batch = a.new_batch().add(create_operation::<F>(2));
         let b = b_batch.merkleize(journal.merkle.mem());
 
         drop(a);
-        let c_batch = b.new_batch::<Sha256>().add(create_operation::<F>(3));
+        let c_batch = b.new_batch().add(create_operation::<F>(3));
         let c = c_batch.merkleize(journal.merkle.mem());
         drop(b);
 
@@ -5069,13 +5094,13 @@ mod tests {
             a_batch = a_batch.add(create_operation::<F>(i));
         }
         let a = a_batch.merkleize(journal.merkle.mem());
-        let b_batch = a.new_batch::<Sha256>().add(create_operation::<F>(8));
+        let b_batch = a.new_batch().add(create_operation::<F>(8));
         let b = b_batch.merkleize(journal.merkle.mem());
 
         journal = journal.apply_batch(&a).await.unwrap();
         drop(a);
 
-        let c_batch = b.new_batch::<Sha256>().add(create_operation::<F>(9));
+        let c_batch = b.new_batch().add(create_operation::<F>(9));
         let c = c_batch.merkleize(journal.merkle.mem());
 
         // Only B remains in the retained ancestor suffix.
@@ -5532,7 +5557,7 @@ mod tests {
             .unwrap();
         let pending_items = (8..10u8).map(create_operation::<F>).collect();
         let (pending, _) = journal
-            .merkleize(prefix.new_batch::<Sha256>(), pending_items, 0)
+            .merkleize(prefix.new_batch(), pending_items, 0)
             .await
             .unwrap();
 
@@ -5542,7 +5567,7 @@ mod tests {
 
         // The child batch is the pending suffix's only remaining owner. Merkleization must retain
         // that suffix through root computation.
-        let child_batch = pending.new_batch::<Sha256>();
+        let child_batch = pending.new_batch();
         drop(pending);
         let (child, expected_root) = journal
             .merkleize(child_batch, vec![create_operation::<F>(10)], 0)
@@ -5601,11 +5626,11 @@ mod tests {
                 .map(create_operation::<mmr::Family>)
                 .map(DropMonitor::untracked)
                 .collect();
-            let b_batch = a.new_batch::<Sha256>().add_many(b_items);
+            let b_batch = a.new_batch().add_many(b_items);
             let b = b_batch.merkleize(journal.merkle.mem());
 
             let ancestor = Arc::downgrade(&a.inner);
-            let c_batch = b.new_batch::<Sha256>();
+            let c_batch = b.new_batch();
             drop(b);
 
             let release = block_strategy(&pool, 2);

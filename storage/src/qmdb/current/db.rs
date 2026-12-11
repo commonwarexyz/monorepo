@@ -757,7 +757,7 @@ where
     /// fails; callers that want to reject a bad batch and keep the handle can check first.
     pub fn validate_batch(
         &self,
-        batch: &super::batch::MerkleizedBatch<F, H::Digest, U, N, S>,
+        batch: &super::batch::MerkleizedBatch<F, H, U, N, S>,
     ) -> Result<(), Error<F>> {
         self.any.validate_batch(&batch.inner)
     }
@@ -776,7 +776,7 @@ where
     #[boxed]
     pub async fn apply_batch(
         mut self,
-        batch: Arc<super::batch::MerkleizedBatch<F, H::Digest, U, N, S>>,
+        batch: Arc<super::batch::MerkleizedBatch<F, H, U, N, S>>,
     ) -> Result<Self, Error<F>>
     where
         I: 'static,
@@ -1554,7 +1554,7 @@ mod tests {
             let build =
                 |parent: &Arc<crate::qmdb::current::batch::MerkleizedBatch<_, _, _, 32, _>>| {
                     parent
-                        .new_batch::<Sha256>()
+                        .new_batch()
                         .write(cold, Some(child_write))
                         .write(hot, Some(child_write))
                 };
@@ -1626,7 +1626,7 @@ mod tests {
             assert_ne!(winner.root(), loser.root());
 
             let child = loser
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(hot, Some(Sha256::hash(&[b"child"])));
             let db = db.apply_batch(winner).await.unwrap();
 
@@ -1668,7 +1668,7 @@ mod tests {
             // Two identical children built before the apply.
             let build =
                 |parent: &Arc<crate::qmdb::current::batch::MerkleizedBatch<_, _, _, 32, _>>| {
-                    let mut child = parent.new_batch::<Sha256>();
+                    let mut child = parent.new_batch();
                     for idx in 100..140u64 {
                         let key = Sha256::hash(&[&idx.to_be_bytes()]);
                         child = child.write(key, Some(Sha256::fill(1)));
@@ -1808,7 +1808,7 @@ mod tests {
             // Apply a child of the unapplied parent after dropping the parent. Applying the child
             // also retains the roots the parent made graftable.
             let child = parent
-                .new_batch::<Sha256>()
+                .new_batch()
                 .write(
                     Sha256::hash(&[b"child"]),
                     Some(Sha256::hash(&[&round.to_be_bytes()])),
@@ -1903,7 +1903,7 @@ mod tests {
 
         // Rewriting every key deactivates the parent's operations. That dirties every chunk the
         // parent made graftable, and the database retains none of their roots yet.
-        let mut child = parent.new_batch::<Sha256>();
+        let mut child = parent.new_batch();
         for &key in &keys {
             child = child.write(key, Some(Sha256::hash(&[b"child"])));
         }
@@ -2263,7 +2263,7 @@ mod tests {
         // chunks the parent completed.
         let batch = if descendant {
             let child = parent
-                .new_batch::<Crc32>()
+                .new_batch()
                 .write(Sha256::hash(&[b"child"]), Some(Sha256::hash(&[b"value"])))
                 .merkleize_with(&db, &mut Hold)
                 .await

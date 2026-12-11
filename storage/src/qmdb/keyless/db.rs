@@ -413,7 +413,7 @@ where
     /// fails; callers that want to reject a bad batch and keep the handle can check first.
     pub fn validate_batch(
         &self,
-        batch: &batch::MerkleizedBatch<F, H::Digest, V, S>,
+        batch: &batch::MerkleizedBatch<F, H, V, S>,
     ) -> Result<(), Error<F>> {
         batch.bounds.validate_apply_to(self.commitment())
     }
@@ -431,7 +431,7 @@ where
     #[tracing::instrument(name = "qmdb.keyless.db.apply_batch", level = "info", skip_all)]
     pub async fn apply_batch(
         mut self,
-        batch: Arc<batch::MerkleizedBatch<F, H::Digest, V, S>>,
+        batch: Arc<batch::MerkleizedBatch<F, H, V, S>>,
     ) -> Result<Self, Error<F>> {
         let _timer = self.metrics.apply_batch_timer();
         self.metrics.apply_batch_calls.inc();
