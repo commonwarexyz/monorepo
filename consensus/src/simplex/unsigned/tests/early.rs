@@ -145,8 +145,7 @@ fn start_scripted<A>(
 ) -> (Inbox, Handle<()>, RecordingBlocker)
 where
     A: CertifiableAutomaton<Context = Context<Sha256Digest, PublicKey>, Digest = Sha256Digest>
-        + RelayTrait<Digest = Sha256Digest, PublicKey = PublicKey, Plan = Plan<PublicKey>>
-        + Clone,
+        + RelayTrait<Digest = Sha256Digest, PublicKey = PublicKey, Plan = Plan<PublicKey>>,
 {
     let genesis = Candidate::genesis(TEST_EPOCH, Sha256Digest::from([0u8; 32]));
     start_scripted_at(
@@ -172,8 +171,7 @@ fn start_scripted_at<A>(
 ) -> (Inbox, Handle<()>, RecordingBlocker)
 where
     A: CertifiableAutomaton<Context = Context<Sha256Digest, PublicKey>, Digest = Sha256Digest>
-        + RelayTrait<Digest = Sha256Digest, PublicKey = PublicKey, Plan = Plan<PublicKey>>
-        + Clone,
+        + RelayTrait<Digest = Sha256Digest, PublicKey = PublicKey, Plan = Plan<PublicKey>>,
 {
     let (in_tx, in_rx) = commonware_utils::channel::mpsc::unbounded_channel();
     let blocker = RecordingBlocker::new();
