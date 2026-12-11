@@ -71,7 +71,10 @@
 //! This implementation is only available on Linux systems that support io_uring.
 //! It requires Linux kernel 7.0 or newer. See [crate::iouring] for details.
 
-use super::{Generation, Layout, Pending, create_header, hold::Hold, resolve_header, sync_dir};
+use super::{
+    Generation, Layout, Pending, create_header, hold::Hold, open_partition_dir, resolve_header,
+    sync_dir, sync_open_dir,
+};
 use crate::{
     BlobVersion, Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
     iouring::{
@@ -90,7 +93,6 @@ use futures::{
 };
 use open::Shared;
 use std::{
-    alloc,
     fs::{self, File},
     future::Future,
     io::{Error as IoError, ErrorKind},
@@ -114,6 +116,14 @@ pub struct Config {
 
 /// Filesystem storage with one logical open per blob. Each request executes on the worker
 /// that registers it.
+///
+/// Namespace operations (open, scan, and removal) run synchronously on the calling worker, so
+/// [crate::Storage::start_remove_many] removes its whole batch before it returns.
+///
+/// A blob removal holds the blob open across its unlink and closes that descriptor after
+/// releasing the namespace lock, so namespace operations on other workers do not wait for the
+/// close. The call returns after the close. Another handle or link to the file keeps its space in
+/// use after the call returns.
 ///
 /// Errors from a durability barrier during content sync, or from the filesystem write of a
 /// [crate::WriteOptions::SYNC] request, remain errors on later opens through this instance until
@@ -154,6 +164,42 @@ impl Storage {
             pending: Arc::new(Pending::default()),
         }
     }
+
+    /// Remove a blob or a partition and make the removal durable. The caller holds the
+    /// namespace lock. A removed blob is left open in `unlinked` on success and on a failed
+    /// directory sync, so the caller decides where it is closed.
+    fn remove_locked(
+        &self,
+        partition: &str,
+        name: Option<&[u8]>,
+        unlinked: &mut Option<File>,
+    ) -> Result<(), Error> {
+        let path = self.storage_directory.join(partition);
+        if let Some(name) = name {
+            // Open the directory for the sync below before the blob can take a descriptor.
+            let dir = open_partition_dir(&path, partition, name)?;
+            // Distinguish a missing blob from other filesystem failures.
+            *unlinked =
+                super::unlink(&path.join(hex(name))).map_err(|error| match error.kind() {
+                    ErrorKind::NotFound => Error::BlobMissing(partition.into(), hex(name)),
+                    _ => Error::Io(error.into()),
+                })?;
+
+            // Retire the removed name before the directory sync makes the removal durable.
+            self.pending.forget(partition, Some(name));
+            return sync_open_dir(&dir, &path);
+        }
+
+        // Distinguish missing partitions from other filesystem failures.
+        fs::remove_dir_all(&path).map_err(|error| match error.kind() {
+            ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
+            _ => Error::Io(error.into()),
+        })?;
+
+        // Retire the removed names before the directory sync makes the removal durable.
+        self.pending.forget(partition, None);
+        sync_dir(&self.storage_directory)
+    }
 }
 
 impl crate::Storage for Storage {
@@ -165,7 +211,7 @@ impl crate::Storage for Storage {
         name: &[u8],
         versions: RangeInclusive<BlobVersion>,
     ) -> Result<(Blob, u64, BlobVersion), Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, Some(name))?;
 
         let (blob, mut logical_len, blob_version, wait, owed) = {
             // Acquire the filesystem lock
@@ -190,7 +236,7 @@ impl crate::Storage for Storage {
                 .open(&path)
                 .map_err(|e| Error::BlobOpenFailed(partition.into(), hex(name), e.into()))?;
 
-            let raw_len = file.metadata().map_err(|_| Error::ReadFailed)?.len();
+            let raw_len = file.metadata()?.len();
 
             // Handle the header. Existing blobs have their header read. New blobs and blobs left
             // torn by an interrupted creation get a fresh header written.
@@ -229,7 +275,7 @@ impl crate::Storage for Storage {
             // With no predecessor work or debt, the captured file's length is final. Otherwise,
             // it is read below once outstanding work settles and any debt is flushed.
             if !owed {
-                logical_len = file.metadata().map_err(|_| Error::ReadFailed)?.len() - data_offset;
+                logical_len = file.metadata()?.len() - data_offset;
             }
 
             let blob = Blob::new(file, self.hold.clone(), data_offset, generation);
@@ -246,35 +292,26 @@ impl crate::Storage for Storage {
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, name)?;
 
-        // Acquire the filesystem lock
-        let _guard = self.lock.lock();
+        // Remove under the filesystem lock. A removed blob stays open past it.
+        let guard = self.lock.lock();
+        let mut unlinked = None;
+        let result = self.remove_locked(partition, name, &mut unlinked);
+        drop(guard);
 
-        let path = self.storage_directory.join(partition);
-        let sync_path = if let Some(name) = name {
-            let blob_path = path.join(hex(name));
-            fs::remove_file(blob_path)
-                .map_err(|_| Error::BlobMissing(partition.into(), hex(name)))?;
-
-            &path
-        } else {
-            // Distinguish missing partitions from other filesystem failures.
-            fs::remove_dir_all(&path).map_err(|error| match error.kind() {
-                ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
-                _ => Error::Io(error.into()),
-            })?;
-
-            &self.storage_directory
-        };
-
-        // Retire the removed names before the directory sync makes the removal durable.
-        self.pending.forget(partition, name);
-        sync_dir(sync_path)
+        // Closing the removed blob can free its blocks, which takes time. The close runs with
+        // the lock released, so namespace operations on other workers do not wait for it.
+        #[cfg(test)]
+        if unlinked.is_some() {
+            self.pending.before_close();
+        }
+        drop(unlinked);
+        result
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
-        super::validate_partition_name(partition)?;
+        super::validate_names(partition, None)?;
 
         // Acquire the filesystem lock
         let _guard = self.lock.lock();
@@ -284,13 +321,13 @@ impl crate::Storage for Storage {
         // Distinguish missing partitions from other filesystem failures.
         let entries = fs::read_dir(&path).map_err(|error| match error.kind() {
             ErrorKind::NotFound => Error::PartitionMissing(partition.into()),
-            _ => Error::ReadFailed,
+            _ => error.into(),
         })?;
 
         let mut blobs = Vec::new();
         for entry in entries {
-            let entry = entry.map_err(|_| Error::ReadFailed)?;
-            let file_type = entry.file_type().map_err(|_| Error::ReadFailed)?;
+            let entry = entry?;
+            let file_type = entry.file_type()?;
 
             if !file_type.is_file() {
                 return Err(Error::PartitionCorrupt(partition.into()));
@@ -349,10 +386,7 @@ impl Blob {
         let shared = &self.shared;
         let identity = Arc::downgrade(&self.generation);
         shared.settle_predecessor(&identity)?;
-        shared
-            .metadata()
-            .map(|metadata| metadata.len() - self.data_offset)
-            .map_err(|_| Error::ReadFailed)
+        Ok(shared.metadata()?.len() - self.data_offset)
     }
 
     /// Build the ring barrier that covers this open's mutations, returning `None` when clean.
@@ -387,18 +421,11 @@ impl Blob {
 
     /// Map the logical range of `len` bytes at `offset` to its physical offset.
     ///
-    /// Fails with [Error::OffsetOverflow] when the range's physical offset or end overflows, or
-    /// when `len` exceeds `isize::MAX` so that no buffer can hold it. A representable end keeps
-    /// every partial read below `u64::MAX`, so no read reaches the current-position sentinel.
+    /// Fails with [Error::OffsetOverflow] when [super::read_offset] rejects the range. A
+    /// representable end keeps every partial read below `u64::MAX`, so no read reaches the
+    /// current-position sentinel.
     fn physical_offset(&self, offset: u64, len: usize) -> Result<u64, Error> {
-        let offset = offset
-            .checked_add(self.data_offset)
-            .ok_or(Error::OffsetOverflow)?;
-        offset
-            .checked_add(Widen::widen(len))
-            .ok_or(Error::OffsetOverflow)?;
-        alloc::Layout::array::<u8>(len).map_err(|_| Error::OffsetOverflow)?;
-        Ok(offset)
+        super::read_offset(self.data_offset, offset, len).ok_or(Error::OffsetOverflow)
     }
 
     /// Map the logical `ranges` of a batch to physical ranges.
@@ -607,8 +634,11 @@ impl crate::Blob for Blob {
         options: WriteOptions,
     ) -> Result<(), Error> {
         let bufs = bufs.into();
+
+        // Reject a start a file cannot represent, even for an empty write.
         let offset = offset
             .checked_add(self.data_offset)
+            .filter(|start| *start <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
 
         if !bufs.has_remaining() {
@@ -994,8 +1024,31 @@ mod tests {
         iouring::Runner::default().start(|_| async move {
             assert!(matches!(
                 blob.write_at(0, buf, WriteOptions::default()).await,
-                Err(Error::WriteFailed)
+                Err(Error::Io(error)) if error.raw_os_error() == Some(libc::ENOSPC)
             ));
+        });
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn test_kernel_errors_keep_their_code() {
+        let directory = create_test_directory();
+        let hold = Hold::acquire(&directory).unwrap();
+        let pending = Arc::new(Pending::default());
+        let open = |file, name: &[u8]| {
+            Blob::new(
+                file,
+                hold.clone(),
+                0,
+                pending.admit("partition", name, false).unwrap().0,
+            )
+        };
+        let path = directory.join("file");
+        iouring::Runner::default().start(|_| async {
+            shared::check_kernel_errors(&path, IOVEC_BATCH_SIZE, open, |blob| {
+                (blob.shared.is_dirty(), blob.shared.retained_failure())
+            })
+            .await;
         });
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -1592,8 +1645,62 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.to_string(), "blob missing: partition/6d697373696e67");
 
+            // A removal that fails for another reason is not reported as a missing blob.
+            std::fs::create_dir(storage_directory.join("partition").join(hex(b"directory")))
+                .unwrap();
+            let err = storage
+                .remove("partition", Some(b"directory"))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::Io(_)), "{err}");
+
             let _ = std::fs::remove_dir_all(&storage_directory);
         });
+    }
+
+    /// A blob removal releases the namespace lock before it closes the blob it unlinked, so
+    /// another thread's open and scan do not wait for that close.
+    #[test]
+    fn test_remove_releases_namespace_before_blob_closes() {
+        let (storage, storage_directory) = create_test_storage();
+        drop(futures::executor::block_on(storage.open("partition", b"blob")).unwrap());
+
+        // Hold the removal between releasing the lock and closing the blob.
+        let (mut entering, release) = storage.pending.pause_close();
+        let remover = thread::spawn({
+            let storage = storage.clone();
+            move || futures::executor::block_on(storage.remove("partition", Some(b"blob")))
+        });
+        while entering.try_recv().is_err() {
+            assert!(
+                !remover.is_finished(),
+                "removal must pause ahead of its close"
+            );
+            thread::yield_now();
+        }
+
+        // Another thread recreates the removed name and scans the partition while the blob is
+        // open.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opener = thread::spawn({
+            let storage = storage.clone();
+            move || {
+                let opened = futures::executor::block_on(storage.open("partition", b"blob"));
+                let names = futures::executor::block_on(storage.scan("partition"));
+                tx.send((opened.unwrap().1, names.unwrap())).unwrap();
+            }
+        });
+        let (len, names) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the namespace must be free while the removed blob is open");
+        assert_eq!(len, 0);
+        assert_eq!(names, vec![b"blob".to_vec()]);
+        assert!(!remover.is_finished());
+        release.send(()).unwrap();
+        remover.join().unwrap().unwrap();
+        opener.join().unwrap();
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&storage_directory);
     }
 
     #[test]
@@ -1736,9 +1843,10 @@ mod tests {
                     // The physical offset must never become io_uring's current
                     // file-position sentinel, including writes needing restaging.
                     let offset = u64::MAX - blob.data_offset;
-                    blob.write_at(offset, IoBufs::default(), options)
-                        .await
-                        .unwrap();
+                    assert!(matches!(
+                        blob.write_at(offset, IoBufs::default(), options).await,
+                        Err(Error::OffsetOverflow)
+                    ));
                     let bufs = (0..chunks).map(|_| IoBuf::from(b"x")).collect::<IoBufs>();
                     assert!(matches!(
                         blob.write_at(offset, bufs, options).await,
@@ -1846,7 +1954,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .to_string(),
-                "read failed"
+                "offset overflow"
             );
             assert_eq!(
                 blob.write_at(u64::MAX, b"x".to_vec(), WriteOptions::default())
@@ -2324,7 +2432,7 @@ mod tests {
 
             assert!(matches!(
                 storage.scan("partition").await,
-                Err(Error::ReadFailed)
+                Err(Error::Io(error)) if error.kind() == ErrorKind::NotADirectory
             ));
             assert!(matches!(
                 storage.scan("missing").await,
@@ -3346,9 +3454,10 @@ mod tests {
         }
     }
 
-    /// A batch maps its ranges to physical ones. A range whose physical offset or end overflows,
-    /// or that no buffer can hold, fails the batch before any read is registered, and a single
-    /// read of such a range fails the same way, cached or not.
+    /// A batch maps its ranges to physical ones. A range whose physical offset overflows, whose
+    /// nonempty physical end exceeds `i64::MAX`, or that no buffer can hold, fails the batch
+    /// before any read is registered, and a single read of such a range fails the same way,
+    /// cached or not.
     #[test]
     fn test_read_many_reports_unservable_range() {
         let (storage, directory) = create_test_storage();
@@ -3359,18 +3468,23 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Every range up to the largest representable end is valid, empty or not.
+            // A nonempty range can end at the signed limit. An empty one can start at u64::MAX.
             let data_offset = blob.data_offset;
             assert!(data_offset > 0);
+            let last = i64::MAX as u64;
             assert_eq!(
-                blob.physical_ranges(&[(0, 4096), (7, 0), (u64::MAX - data_offset - 1, 1)])
-                    .unwrap(),
-                [(data_offset, 4096), (data_offset + 7, 0), (u64::MAX - 1, 1)]
+                blob.physical_ranges(&[
+                    (0, 4096),
+                    (u64::MAX - data_offset, 0),
+                    (last - data_offset - 1, 1)
+                ])
+                .unwrap(),
+                [(data_offset, 4096), (u64::MAX, 0), (last - 1, 1)]
             );
 
-            // A physical offset or end past u64::MAX, or a length no buffer can hold, fails the
-            // mapping.
+            // An unrepresentable range or a length no buffer can hold fails the mapping.
             for ranges in [
+                vec![(0, 1), (last - data_offset, 1)],
                 vec![(0, 1), (u64::MAX, 1)],
                 vec![(0, 1), (u64::MAX - data_offset - 100, 101)],
                 vec![(0, isize::MAX as usize + 1)],

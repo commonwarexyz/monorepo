@@ -27,6 +27,9 @@
 //! takes its lock before any batch's lock, and holds batches weakly so a finished or dropped
 //! batch never needs the cache lock.
 //!
+//! Pages below a blob's pruning bound are never cached, and reads of them are not shared. A
+//! reader that needs one fetches it from the blob on its own ([CacheRef::read_uncached]).
+//!
 //! # Retired Blobs
 //!
 //! Each blob read through the cache has one [PageLease], shared by every handle to the blob.
@@ -47,8 +50,9 @@ use super::{
     CHECKSUM_SIZE, WarmError, get_page_with_checksum_from_blob, physical_page,
     validate_physical_page,
 };
-use crate::{BLOB_PAGE_SIZE, Blob, Error, IoBuf, IoBufMut, ReadOptions};
+use crate::{BLOB_PAGE_SIZE, Blob, Error, IoBuf, IoBufMut, IoBufsMut, ReadOptions};
 use ahash::{AHashMap, AHashSet};
+use bytes::buf::UninitSlice;
 use commonware_utils::{
     Widen, cache,
     futures::{Shared, WeakShared},
@@ -60,8 +64,9 @@ use futures::{
 };
 use std::{
     collections::{VecDeque, hash_map::Entry},
-    mem,
+    iter, mem,
     num::{NonZeroU16, NonZeroUsize},
+    ops::Range,
     pin::{Pin, pin},
     sync::{
         Arc, Weak,
@@ -157,6 +162,10 @@ impl Drop for PageFetchGuard<'_> {
 /// before this read registers its batch, so overlapping reads can read such a page more than once.
 const MISSES_PER_LOCK: usize = 64;
 
+/// The most pages or slots an eviction examines before it yields the cache's write lock to
+/// waiting threads. This keeps a large prune from blocking readers until it finishes.
+const PAGES_PER_LOCK: usize = 4096;
+
 /// Ranges [CacheRef::read_cached_many] resolves before copying any of them. Their resolved pages
 /// are held on the stack.
 ///
@@ -240,17 +249,15 @@ impl Batch {
         _retire: RetireGuard,
     ) -> Result<(), Error> {
         let result = async {
-            // CacheRef retains the pages, so the source pages need not remain in the OS page
-            // cache.
+            // Ask the OS not to keep these pages in its page cache. CacheRef keeps its own copy
+            // of every page at or above the blob's pruning bound.
             let mut stream = pin!(blob.read_many(&physical, ReadOptions::DONT_CACHE));
             while let Some((index, bufs)) = stream.try_next().await? {
                 // Each page is yielded exactly once (see Blob::read_many).
                 let Some(&page_num) = self.pages.get(index) else {
                     return Err(Error::ReadFailed);
                 };
-                let page = validate_physical_page(bufs.coalesce())
-                    .and_then(|(page, _)| cacheable_page(page, page_num, page_size))
-                    .inspect_err(|err| error!(page_num, ?err, "Batched page failed validation"));
+                let page = validated_page(bufs, page_num, page_size);
                 self.publish(&cache, index, page)?;
             }
             if self.state.lock().joiners.iter().any(Option::is_some) {
@@ -611,6 +618,21 @@ fn copy_page(page: &[u8], pieces: Pieces<'_, '_>) {
     }
 }
 
+/// Split an uninitialized slice at `mid` without forming `&mut [u8]` over unwritten bytes.
+fn split_uninit_at_mut(buf: &mut UninitSlice, mid: usize) -> (&mut UninitSlice, &mut UninitSlice) {
+    assert!(mid <= buf.len(), "split index out of bounds");
+    let len = buf.len();
+    let ptr = buf.as_mut_ptr();
+    // SAFETY: `mid <= len`, so `0..mid` and `mid..len` are disjoint subranges of `buf` sharing
+    // its lifetime.
+    unsafe {
+        (
+            UninitSlice::from_raw_parts_mut(ptr, mid),
+            UninitSlice::from_raw_parts_mut(ptr.add(mid), len - mid),
+        )
+    }
+}
+
 /// A [Cache] caches pages of [Blob] data in memory after verifying the integrity of each.
 ///
 /// A single page cache can be used to cache data from multiple blobs by assigning a unique id to
@@ -654,6 +676,10 @@ struct Cache {
     /// the cache.
     residency: Residency,
 
+    /// The pruning bound of each pruned blob. The entry is removed when the blob's last handle
+    /// drops.
+    pruned: AHashMap<u64, u64>,
+
     /// The blobs whose last handle dropped while they had resident pages, oldest first. No handle
     /// can read or cache their pages again, and each insert, and each resident page marked
     /// expected, removes one page of the first blob that still has one.
@@ -681,16 +707,25 @@ const UNLINKED: Link = Link {
     next: NONE,
 };
 
+/// The list of one blob's resident pages.
+struct List {
+    /// The list's first slot.
+    head: u32,
+
+    /// How many slots the list has, which is the number of pages the blob has cached.
+    len: u32,
+}
+
 /// One doubly linked list of resident cache slots per blob, stored in a shared array.
 ///
 /// `links[slot]` holds the indices of the previous and next slots in the same blob's list, and
-/// `heads[blob_id]` names its first slot. [NONE] marks either end. Two `u32` indices cost 8 bytes
-/// per cache slot, with no separate allocation for each list node. The slot's cache key supplies
-/// the blob id.
+/// `lists[blob_id]` names its first slot and counts its slots. [NONE] marks either end. Two `u32`
+/// indices cost 8 bytes per cache slot, with no separate allocation for each list node. The slot's
+/// cache key supplies the blob id.
 ///
 /// ```text
-/// heads[A] -> slot 3 <-> slot 8 <-> slot 1
-/// heads[B] -> slot 5 <-> slot 2
+/// lists[A] -> slot 3 <-> slot 8 <-> slot 1
+/// lists[B] -> slot 5 <-> slot 2
 ///
 /// links[8] = Link { prev: 3, next: 1 }
 /// ```
@@ -707,8 +742,8 @@ const UNLINKED: Link = Link {
 struct Residency {
     /// One link per cache slot, indexed by slot number.
     links: Vec<Link>,
-    /// First slot of each blob with at least one resident page.
-    heads: AHashMap<u64, u32>,
+    /// A list of cached pages for each blob that has at least one resident page.
+    lists: AHashMap<u64, List>,
 }
 
 impl Residency {
@@ -717,7 +752,7 @@ impl Residency {
     fn new(capacity: usize) -> Self {
         Self {
             links: vec![UNLINKED; capacity],
-            heads: AHashMap::new(),
+            lists: AHashMap::new(),
         }
     }
 
@@ -732,7 +767,12 @@ impl Residency {
             Some(prior) => self.unlink(slot, prior),
             None => {}
         }
-        let head = self.heads.insert(blob_id, index).unwrap_or(NONE);
+        let list = self
+            .lists
+            .entry(blob_id)
+            .or_insert(List { head: NONE, len: 0 });
+        let head = mem::replace(&mut list.head, index);
+        list.len += 1;
         if head != NONE {
             self.links[Widen::widen(head)].prev = index;
         }
@@ -742,38 +782,59 @@ impl Residency {
         };
     }
 
-    /// Record that `slot` no longer holds a page of `blob_id`.
+    /// Record that `slot` no longer holds a page of `blob_id`, with one map lookup.
     fn unlink(&mut self, slot: usize, blob_id: u64) {
         let Link { prev, next } = mem::replace(&mut self.links[slot], UNLINKED);
         if prev != NONE {
             self.links[Widen::widen(prev)].next = next;
-        } else if next != NONE {
-            self.heads.insert(blob_id, next);
-        } else {
-            self.heads.remove(&blob_id);
         }
         if next != NONE {
             self.links[Widen::widen(next)].prev = prev;
+        }
+        let Entry::Occupied(mut entry) = self.lists.entry(blob_id) else {
+            panic!("a listed slot's blob must have a list");
+        };
+        let list = entry.get_mut();
+        list.len -= 1;
+        if list.len == 0 {
+            entry.remove();
+        } else if prev == NONE {
+            list.head = next;
         }
     }
 
     /// The first slot of `blob_id`'s list.
     fn head(&self, blob_id: u64) -> Option<usize> {
-        self.heads.get(&blob_id).map(|&head| Widen::widen(head))
+        self.lists.get(&blob_id).map(|list| Widen::widen(list.head))
     }
 
-    /// Remove and return the first slot of `blob_id`'s list with one head-map lookup. The caller
-    /// must also remove the slot's cache entry.
+    /// How many of `blob_id`'s pages are resident.
+    fn len(&self, blob_id: u64) -> usize {
+        self.lists
+            .get(&blob_id)
+            .map_or(0, |list| Widen::widen(list.len))
+    }
+
+    /// The slot after `slot` in its list.
+    fn next(&self, slot: usize) -> Option<usize> {
+        let next = self.links[slot].next;
+        (next != NONE).then_some(Widen::widen(next))
+    }
+
+    /// Remove and return the first slot of `blob_id`'s list with one map lookup. The caller must
+    /// also remove the slot's cache entry.
     fn pop_head(&mut self, blob_id: u64) -> Option<usize> {
-        let Entry::Occupied(mut head) = self.heads.entry(blob_id) else {
+        let Entry::Occupied(mut entry) = self.lists.entry(blob_id) else {
             return None;
         };
-        let slot = Widen::widen(*head.get());
+        let slot = Widen::widen(entry.get().head);
         let Link { next, .. } = mem::replace(&mut self.links[slot], UNLINKED);
         if next == NONE {
-            head.remove();
+            entry.remove();
         } else {
-            head.insert(next);
+            let list = entry.get_mut();
+            list.head = next;
+            list.len -= 1;
             self.links[Widen::widen(next)].prev = NONE;
         }
         Some(slot)
@@ -865,10 +926,15 @@ impl CacheRef {
 
     /// Try to read the specified bytes from the page cache only. Returns the number of bytes
     /// successfully read from cache and copied to `buf` before a page fault, if any.
-    fn read_cached(&self, blob_id: u64, mut buf: &mut [u8], mut logical_offset: u64) -> usize {
+    fn read_cached(
+        &self,
+        blob_id: u64,
+        mut buf: &mut UninitSlice,
+        mut logical_offset: u64,
+    ) -> usize {
         let original_len = buf.len();
         let page_cache = self.cache.read();
-        while !buf.is_empty() {
+        while buf.len() != 0 {
             let count = page_cache.read_at(blob_id, buf, logical_offset);
             if count == 0 {
                 // Cache miss. Return how many bytes were read.
@@ -921,8 +987,11 @@ impl CacheRef {
                 buf[..src.len()].copy_from_slice(src);
                 let mut done = src.len();
                 while done < buf.len() {
-                    let count =
-                        page_cache.read_at(blob_id, &mut buf[done..], *offset + done as u64);
+                    let count = page_cache.read_at(
+                        blob_id,
+                        UninitSlice::new(&mut buf[done..]),
+                        *offset + done as u64,
+                    );
                     if count == 0 {
                         break;
                     }
@@ -945,19 +1014,19 @@ impl CacheRef {
         &self,
         blob: &Arc<B>,
         blob_id: u64,
-        mut buf: &mut [u8],
+        mut buf: &mut UninitSlice,
         mut offset: u64,
     ) -> Result<(), Error> {
         // Read from the page cache or `blob` until the requested data is fully read.
         // Fetch missing pages one at a time and copy consecutive cached pages together.
-        while !buf.is_empty() {
+        while buf.len() != 0 {
             // Resolve the missing page, rechecking for a concurrent fill before fetching.
             let count = self
                 .read_after_page_fault(blob, blob_id, buf, offset)
                 .await?;
             offset += count as u64;
             buf = &mut buf[count..];
-            if buf.is_empty() {
+            if buf.len() == 0 {
                 break;
             }
 
@@ -998,7 +1067,7 @@ impl CacheRef {
                         Cache::locate(self.page_size, offset);
                     let len = remaining.min(buf.len());
                     let (piece, rest) = std::mem::take(&mut buf).split_at_mut(len);
-                    if cache.read_at(blob_id, piece, offset) == 0 {
+                    if cache.read_at(blob_id, UninitSlice::new(piece), offset) == 0 {
                         waiting.push((page_num, offset_in_page, piece));
                     }
                     offset += Widen::widen(len);
@@ -1076,6 +1145,56 @@ impl CacheRef {
             .collect::<FuturesUnordered<_>>()
             .try_collect::<()>();
         futures::try_join!(fetches, reads)?;
+        Ok(())
+    }
+
+    /// Read `ranges` (each `(destination, logical offset)`, in ascending offset order) from `blob`
+    /// with one [Blob::read_many] call, validating each page they touch. The read takes no cache
+    /// lock: it caches no page and no other reader can join it. A page failing validation, or a
+    /// read that does not yield every page exactly once, returns an error.
+    async fn read_uncached<B: Blob>(
+        &self,
+        blob: &B,
+        ranges: impl IntoIterator<Item = (&mut UninitSlice, u64)>,
+    ) -> Result<(), Error> {
+        // Split every range at page boundaries.
+        let mut pieces = Vec::new();
+        for (mut buf, mut offset) in ranges {
+            while buf.len() != 0 {
+                let (page_num, offset_in_page, remaining) = Cache::locate(self.page_size, offset);
+                let len = remaining.min(buf.len());
+                let (piece, rest) = split_uninit_at_mut(buf, len);
+                pieces.push((page_num, offset_in_page, piece));
+                offset += Widen::widen(len);
+                buf = rest;
+            }
+        }
+
+        // Group the pieces by page, which the ranges' offset order keeps adjacent.
+        let page_size: u64 = self.page_size.widen();
+        let mut physical = Vec::new();
+        let mut pages = Vec::new();
+        for pieces in pieces.chunk_by_mut(|(a, _, _), (b, _, _)| a == b) {
+            physical.push(physical_page(pieces[0].0, page_size)?);
+            pages.push(Some(pieces));
+        }
+
+        // The cache retains none of these pages, and neither should the OS page cache.
+        let mut stream = pin!(blob.read_many(&physical, ReadOptions::DONT_CACHE));
+        while let Some((index, bufs)) = stream.try_next().await? {
+            let Some(pieces) = pages.get_mut(index).and_then(Option::take) else {
+                return Err(Error::ReadFailed);
+            };
+            let page_num = pieces[0].0;
+            let page = validated_page(bufs, page_num, self.page_size)?;
+            let page = page.as_ref();
+            for (_, offset, piece) in pieces {
+                piece.copy_from_slice(&page[*offset..*offset + piece.len()]);
+            }
+        }
+        if pages.iter().any(Option::is_some) {
+            return Err(Error::ReadFailed);
+        }
         Ok(())
     }
 
@@ -1266,10 +1385,10 @@ impl CacheRef {
         &self,
         blob: &Arc<B>,
         blob_id: u64,
-        buf: &mut [u8],
+        buf: &mut UninitSlice,
         offset: u64,
     ) -> Result<usize, Error> {
-        assert!(!buf.is_empty());
+        assert!(buf.len() != 0);
 
         let (page_num, offset_in_page, _) = Cache::locate(self.page_size, offset);
         trace!(page_num, blob_id, "page fault");
@@ -1369,39 +1488,128 @@ impl CacheRef {
         buf.len() - self.cache_pages(blob_id, buf.chunks_exact(page_size), offset)
     }
 
-    /// Insert whole logical pages under one cache lock, returning the number of bytes cached.
+    /// Insert whole logical pages under one cache lock and return the number of bytes consumed.
+    /// A page below the blob's pruning bound is not cached but still counts as consumed.
     fn cache_pages<'a>(
         &self,
         blob_id: u64,
         pages: impl Iterator<Item = &'a [u8]>,
         offset: u64,
     ) -> usize {
-        let (mut page_num, offset_in_page) = self.offset_to_page(offset);
+        let (page_num, offset_in_page) = self.offset_to_page(offset);
         assert_eq!(offset_in_page, 0);
-        let mut cached = 0;
-        let mut page_cache = self.cache.write();
-        for page in pages {
-            page_cache.cache(blob_id, page, page_num);
-            cached += page.len();
-            page_num = match page_num.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
-        }
-        cached
+        self.cache.write().cache_pages(blob_id, pages, page_num)
     }
 
-    /// Retire `blob_id` once no handle can read the blob again. Its resident pages are left for
-    /// later inserts to remove (see [Cache::reclaim]), so the cost of the call does not depend on
-    /// how many pages the blob has resident.
-    fn retire(&self, blob_id: u64) {
-        // No handle can cache a page of the blob again, so a blob without a resident page needs
-        // nothing more. Only a blob that has one takes the write lock.
-        let resident = self.cache.read().residency.head(blob_id).is_some();
-        if !resident {
+    /// Drop the cached pages of blob `blob_id` that lie entirely below logical offset `below`, and
+    /// never cache them again. The bytes remain readable from the blob.
+    ///
+    /// The call first records the blob's new pruning bound, which keeps those pages out from then
+    /// on. It returns at once if the bound does not advance.
+    ///
+    /// It then removes the pages between the previous bound and the new one. If the blob's list
+    /// of cached pages is short enough to walk in one lock hold, and no longer than that range,
+    /// it walks the list ([Cache::evict_resident]). Otherwise it looks up each page in the range
+    /// ([Self::evict_range]), or checks every slot once when the range has at least as many pages
+    /// as the cache has slots ([Self::evict_slots]). No call visits more pages or slots than the
+    /// cache has slots.
+    ///
+    /// The lookups and the pass over the slots yield the lock as they go, so an earlier call may
+    /// still be removing pages below the previous bound when this one returns.
+    fn evict(&self, blob_id: u64, below: u64) {
+        let page_size: u64 = self.page_size.widen();
+        let bound = below / page_size;
+
+        // A bound of zero covers no page, so skip the lock.
+        if bound == 0 {
+            return;
+        }
+
+        // Pages below the previous bound cannot return and the call that recorded it removes them,
+        // so a bound that does not advance adds nothing to evict. Check under the read lock
+        // first, and recheck under the write lock since another call may advance it in between.
+        if bound <= self.cache.read().pruning_bound(blob_id) {
             return;
         }
         let mut cache = self.cache.write();
+        let pruned = cache.pruned.entry(blob_id).or_insert(0);
+        let start = *pruned;
+        if bound <= start {
+            return;
+        }
+        *pruned = bound;
+
+        // A walk cannot yield the lock, since other threads could then change the list under it.
+        // So a list is walked only if one lock hold may visit all of it.
+        let covered = bound - start;
+        let resident = cache.residency.len(blob_id);
+        if resident <= PAGES_PER_LOCK && covered >= Widen::widen(resident) {
+            cache.evict_resident(blob_id, bound);
+        } else if covered < Widen::widen(cache.cache.capacity()) {
+            Self::evict_range(cache, blob_id, start..bound);
+        } else {
+            Self::evict_slots(cache, blob_id, bound);
+        }
+    }
+
+    /// Look up each page of `blob_id` numbered in `pages` and remove the ones that are cached,
+    /// yielding the lock after every [PAGES_PER_LOCK] lookups.
+    ///
+    /// The caller must record the blob's pruning bound first. Without it, another thread could
+    /// cache a page again after the removal has passed it.
+    fn evict_range(mut cache: RwLockWriteGuard<'_, Cache>, blob_id: u64, pages: Range<u64>) {
+        let end = pages.end;
+        for (visited, page_num) in (1usize..).zip(pages) {
+            if let Some(slot) = cache.cache.remove_returning_slot(&(blob_id, page_num)) {
+                cache.residency.unlink(slot, blob_id);
+            }
+            if visited.is_multiple_of(PAGES_PER_LOCK) && page_num + 1 < end {
+                RwLockWriteGuard::bump(&mut cache);
+                #[cfg(test)]
+                tests::eviction_yielded(&mut cache);
+            }
+        }
+    }
+
+    /// Check every slot in the cache once and remove each page of `blob_id` numbered below
+    /// `bound`, yielding the lock after every [PAGES_PER_LOCK] slots.
+    ///
+    /// The caller must record the blob's pruning bound first. Without it, another thread could
+    /// cache a matching page in a slot the pass has already checked, and the pass would miss it.
+    fn evict_slots(mut cache: RwLockWriteGuard<'_, Cache>, blob_id: u64, bound: u64) {
+        let capacity = cache.cache.capacity();
+        for slot in 0..capacity {
+            if let Some(&(owner, page_num)) = cache.cache.key_at(slot)
+                && owner == blob_id
+                && page_num < bound
+            {
+                cache.cache.remove_at(slot);
+                cache.residency.unlink(slot, owner);
+            }
+            if (slot + 1).is_multiple_of(PAGES_PER_LOCK) && slot + 1 < capacity {
+                RwLockWriteGuard::bump(&mut cache);
+                #[cfg(test)]
+                tests::eviction_yielded(&mut cache);
+            }
+        }
+    }
+
+    /// Retire `blob_id` once no handle can read the blob again. Its bound is dropped, and its
+    /// resident pages are left for later inserts to remove (see [Cache::reclaim]), so the cost
+    /// of the call does not depend on how many pages the blob has resident.
+    fn retire(&self, blob_id: u64) {
+        // A blob with no pruning bound and no cached page has nothing to retire, so return without
+        // taking the write lock. The check cannot go stale after the read lock is released, since
+        // no handle is left to prune the blob or cache one of its pages.
+        let tracked = {
+            let cache = self.cache.read();
+            cache.pruned.contains_key(&blob_id) || cache.residency.head(blob_id).is_some()
+        };
+        if !tracked {
+            return;
+        }
+        let mut cache = self.cache.write();
+        cache.pruned.remove(&blob_id);
         if cache.residency.head(blob_id).is_some() {
             cache.retired.push_back(blob_id);
         }
@@ -1439,6 +1647,7 @@ impl Cache {
             page_fetches: AHashMap::new(),
             batches: BatchRegistry::default(),
             residency: Residency::new(capacity.get()),
+            pruned: AHashMap::new(),
             retired: VecDeque::new(),
         }
     }
@@ -1465,7 +1674,7 @@ impl Cache {
     /// never more than `self.page_size` or the length of `buf`. The returned bytes won't cross a
     /// page boundary, so multiple reads may be required even if all data in the desired range is
     /// buffered.
-    fn read_at(&self, blob_id: u64, buf: &mut [u8], logical_offset: u64) -> usize {
+    fn read_at(&self, blob_id: u64, buf: &mut UninitSlice, logical_offset: u64) -> usize {
         let (page_num, offset_in_page, remaining) = Self::locate(self.page_size, logical_offset);
         let Some(page) = self.get_page(blob_id, page_num) else {
             return 0;
@@ -1479,24 +1688,51 @@ impl Cache {
     }
 
     /// Put the given `page` into the page cache, record its slot hint, and add its slot to the
-    /// blob's list. The insert first removes one page of a retired blob, if any remains.
+    /// blob's list, unless the page lies below its blob's pruning bound. The insert first
+    /// removes one page of a retired blob, if any remains.
     fn cache(&mut self, blob_id: u64, page: &[u8], page_num: u64) {
+        self.cache_pages(blob_id, iter::once(page), page_num);
+    }
+
+    /// [Self::cache] for each of the consecutive `pages` of `blob_id`, the first numbered
+    /// `page_num`, looking up the blob's pruning bound once. Returns the number of bytes consumed,
+    /// which counts the pages below the bound. Stops after the page numbered [u64::MAX].
+    fn cache_pages<'a>(
+        &mut self,
+        blob_id: u64,
+        pages: impl Iterator<Item = &'a [u8]>,
+        mut page_num: u64,
+    ) -> usize {
         let page_size: usize = self.page_size.widen();
-        assert_eq!(page.len(), page_size);
-        self.reclaim();
-        let cache::SlotEntry {
-            slot,
-            value: buf,
-            prior,
-        } = self
-            .cache
-            .get_or_insert_mut_with_prior_key((blob_id, page_num), || IoBufMut::zeroed(page_size));
-        buf.as_mut().copy_from_slice(page);
-        let index = u32::try_from(slot).expect("slot index must fit a u32");
-        let hint = self.hint_index(blob_id, page_num);
-        self.hints[hint] = index;
-        self.residency
-            .link(index, blob_id, prior.map(|(prior, _)| prior));
+        let bound = self.pruning_bound(blob_id);
+        let mut consumed = 0;
+        for page in pages {
+            assert_eq!(page.len(), page_size);
+            consumed += page_size;
+            if page_num >= bound {
+                self.reclaim();
+                let cache::SlotEntry {
+                    slot,
+                    value: buf,
+                    prior,
+                } = self
+                    .cache
+                    .get_or_insert_mut_with_prior_key((blob_id, page_num), || {
+                        IoBufMut::zeroed(page_size)
+                    });
+                buf.as_mut().copy_from_slice(page);
+                let index = u32::try_from(slot).expect("slot index must fit a u32");
+                let hint = self.hint_index(blob_id, page_num);
+                self.hints[hint] = index;
+                self.residency
+                    .link(index, blob_id, prior.map(|(prior, _)| prior));
+            }
+            let Some(next) = page_num.checked_add(1) else {
+                break;
+            };
+            page_num = next;
+        }
+        consumed
     }
 
     /// Remove one page of the oldest retired blob that still has a resident page, freeing its
@@ -1531,6 +1767,9 @@ impl Cache {
     fn cache_expected(&mut self, blob_id: u64, page: &[u8], page_num: u64) {
         let page_size: usize = self.page_size.widen();
         assert_eq!(page.len(), page_size);
+        if page_num < self.pruning_bound(blob_id) {
+            return;
+        }
         self.reclaim();
         let cache::ExpectedEntry {
             slot,
@@ -1585,6 +1824,32 @@ impl Cache {
         resident
     }
 
+    /// The first page `blob_id` may cache, which is zero for a blob never pruned.
+    fn pruning_bound(&self, blob_id: u64) -> u64 {
+        self.pruned.get(&blob_id).copied().unwrap_or(0)
+    }
+
+    /// Walk the list of `blob_id` and remove each page numbered below `bound`.
+    ///
+    /// The walk runs under one hold of the cache's lock, since other threads could change the
+    /// list if it yielded. The caller must use it only for a list of at most [PAGES_PER_LOCK]
+    /// pages.
+    fn evict_resident(&mut self, blob_id: u64, bound: u64) {
+        let mut cursor = self.residency.head(blob_id);
+        while let Some(slot) = cursor {
+            cursor = self.residency.next(slot);
+            let &(owner, page_num) = self
+                .cache
+                .key_at(slot)
+                .expect("a listed slot must hold a live page");
+            assert_eq!(owner, blob_id, "a listed slot must hold its blob's page");
+            if page_num < bound {
+                self.cache.remove_at(slot);
+                self.residency.unlink(slot, owner);
+            }
+        }
+    }
+
     /// The hint slot for `(blob_id, page_num)`: the page number offset by a per-blob salt,
     /// wrapped to the array.
     ///
@@ -1620,14 +1885,15 @@ impl Cache {
         self.page_fetches.clear();
         self.batches = BatchRegistry::default();
         self.residency.links.fill(UNLINKED);
-        self.residency.heads.clear();
+        self.residency.lists.clear();
         self.retired.clear();
     }
 }
 
-/// The page-cache identity of one blob, held by every handle that can read it through the cache.
-/// Dropping the last one retires the blob. Its cached pages, which no reader can reach again, are
-/// removed by later inserts.
+/// The page-cache identity of one blob, shared by every handle that can read the blob through
+/// the cache. Dropping the last handle drops the lease, which retires the blob: its pruning
+/// bound is forgotten, and its cached pages, which nothing can read again, are removed by later
+/// inserts.
 ///
 /// Handles reach the cache only through their lease and an id is leased once, so every page the
 /// cache holds belongs to a blob some handle still leases or to a retired blob. Dropping takes
@@ -1636,18 +1902,29 @@ impl Cache {
 pub(super) struct PageLease {
     cache_ref: CacheRef,
     id: u64,
+    /// The blob's pruning bound, kept here as well so reading it does not take the cache's lock.
+    bound: AtomicU64,
 }
 
 impl PageLease {
     /// Lease a fresh blob id from `cache_ref`.
     pub(super) fn new(cache_ref: CacheRef) -> Self {
         let id = cache_ref.next_id();
-        Self { cache_ref, id }
+        Self {
+            cache_ref,
+            id,
+            bound: AtomicU64::new(0),
+        }
     }
 
     /// The page cache this lease reads and fills.
     pub(super) const fn cache_ref(&self) -> &CacheRef {
         &self.cache_ref
+    }
+
+    /// The first page this blob may cache. A concurrent prune may raise it after this returns.
+    pub(super) fn pruning_bound(&self) -> u64 {
+        self.bound.load(Ordering::Relaxed)
     }
 
     /// The blob's page-cache id.
@@ -1657,7 +1934,7 @@ impl PageLease {
     }
 
     /// [CacheRef::read_cached] for this blob.
-    pub(super) fn read_cached(&self, buf: &mut [u8], offset: u64) -> usize {
+    pub(super) fn read_cached(&self, buf: &mut UninitSlice, offset: u64) -> usize {
         self.cache_ref.read_cached(self.id, buf, offset)
     }
 
@@ -1666,27 +1943,88 @@ impl PageLease {
         self.cache_ref.read_cached_many(self.id, ranges);
     }
 
-    /// [CacheRef::read_after_miss] for this blob, read from `blob`.
+    /// How many of the `len` bytes at logical `offset` lie below page `bound`.
+    fn pruned_prefix(&self, bound: u64, offset: u64, len: usize) -> usize {
+        let page_size: u64 = self.cache_ref.page_size.widen();
+        let below = bound.saturating_mul(page_size).saturating_sub(offset);
+        below.min(Widen::widen(len)) as usize
+    }
+
+    /// [CacheRef::read_after_miss] for this blob, read from `blob`. The bytes below the pruning
+    /// bound, whose pages are never cached, are read with [CacheRef::read_uncached] while the rest
+    /// are read through the cache.
     pub(super) async fn read_after_miss<B: Blob>(
         &self,
         blob: &Arc<B>,
-        buf: &mut [u8],
+        buf: &mut UninitSlice,
         offset: u64,
     ) -> Result<(), Error> {
-        self.cache_ref
-            .read_after_miss(blob, self.id, buf, offset)
-            .await
+        let len = self.pruned_prefix(self.pruning_bound(), offset, buf.len());
+        let (pruned, buf) = split_uninit_at_mut(buf, len);
+        if pruned.len() == 0 {
+            return self
+                .cache_ref
+                .read_after_miss(blob, self.id, buf, offset)
+                .await;
+        }
+        let pruned_len: u64 = Widen::widen(pruned.len());
+        let uncached = self
+            .cache_ref
+            .read_uncached(blob.as_ref(), [(pruned, offset)]);
+        if buf.len() == 0 {
+            return uncached.await;
+        }
+        futures::try_join!(
+            uncached,
+            self.cache_ref
+                .read_after_miss(blob, self.id, buf, offset + pruned_len),
+        )?;
+        Ok(())
     }
 
-    /// [CacheRef::read_after_misses] for this blob, read from `blob`.
+    /// [CacheRef::read_after_misses] for this blob, read from `blob`. The bytes below the pruning
+    /// bound, whose pages are never cached, are read with [CacheRef::read_uncached] while the rest
+    /// are read through the cache.
     pub(super) async fn read_after_misses<B: Blob>(
         &self,
         blob: &Arc<B>,
-        ranges: Vec<(&mut [u8], u64)>,
+        mut ranges: Vec<(&mut [u8], u64)>,
     ) -> Result<(), Error> {
-        self.cache_ref
-            .read_after_misses(blob, self.id, ranges)
-            .await
+        // Split every range at the same bound, so no page is read both ways. The ranges ascend,
+        // so those reaching below the bound come first.
+        let bound = self.pruning_bound();
+        let mut pruned = Vec::new();
+        for (buf, offset) in &mut ranges {
+            let len = self.pruned_prefix(bound, *offset, buf.len());
+            if len == 0 {
+                break;
+            }
+            let (head, rest) = std::mem::take(buf).split_at_mut(len);
+            pruned.push((head, *offset));
+            *offset += Widen::widen(len);
+            *buf = rest;
+        }
+        if pruned.is_empty() {
+            return self
+                .cache_ref
+                .read_after_misses(blob, self.id, ranges)
+                .await;
+        }
+        ranges.retain(|(buf, _)| !buf.is_empty());
+        let uncached = self.cache_ref.read_uncached(
+            blob.as_ref(),
+            pruned
+                .into_iter()
+                .map(|(buf, offset)| (UninitSlice::new(buf), offset)),
+        );
+        if ranges.is_empty() {
+            return uncached.await;
+        }
+        futures::try_join!(
+            uncached,
+            self.cache_ref.read_after_misses(blob, self.id, ranges),
+        )?;
+        Ok(())
     }
 
     /// [CacheRef::warm] for this blob, read from `blob`.
@@ -1711,6 +2049,15 @@ impl PageLease {
     ) -> usize {
         self.cache_ref.cache_pages(self.id, pages, offset)
     }
+
+    /// [CacheRef::evict] for this blob.
+    pub(super) fn evict(&self, below: u64) {
+        // Record the bound first, so a warm or a missed read that sees it during the eviction
+        // already treats the pages it covers as pruned.
+        let page_size: u64 = self.cache_ref.page_size.widen();
+        self.bound.fetch_max(below / page_size, Ordering::Relaxed);
+        self.cache_ref.evict(self.id, below);
+    }
 }
 
 impl Drop for PageLease {
@@ -1725,11 +2072,21 @@ async fn fetch_cacheable_page(
     page_num: u64,
     page_size: NonZeroU16,
 ) -> Result<IoBuf, Error> {
-    // CacheRef retains the page, so the source page need not remain in the OS page cache.
+    // Ask the OS not to keep this page in its page cache. CacheRef keeps its own copy unless the
+    // page lies below the blob's pruning bound.
     let width: u64 = page_size.widen();
     let (page, _) =
         get_page_with_checksum_from_blob(blob, page_num, width, ReadOptions::DONT_CACHE).await?;
     cacheable_page(page, page_num, page_size)
+}
+
+/// Validate the physical page `bufs` that [Blob::read_many] yielded for page `page_num` and return
+/// its logical bytes, logging a page that fails validation. Rejects a partial page, like
+/// [cacheable_page].
+fn validated_page(bufs: IoBufsMut, page_num: u64, page_size: NonZeroU16) -> Result<IoBuf, Error> {
+    validate_physical_page(bufs.coalesce())
+        .and_then(|(page, _)| cacheable_page(page, page_num, page_size))
+        .inspect_err(|err| error!(page_num, ?err, "Page read from blob failed validation"))
 }
 
 /// Return a validated page's logical bytes, rejecting partial pages because cache entries must
@@ -1779,8 +2136,10 @@ mod tests {
     use rand::{RngExt as _, seq::SliceRandom as _};
     use rstest::rstest;
     use std::{
+        cell::{Cell, RefCell},
         future::poll_fn,
         num::NonZeroU16,
+        rc::Rc,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -1934,17 +2293,17 @@ mod tests {
 
         // Cache stores logical-sized pages.
         let mut buf = vec![0; PAGE_SIZE.get() as usize];
-        let bytes_read = cache.read_at(0, &mut buf, 0);
+        let bytes_read = cache.read_at(0, UninitSlice::new(&mut buf), 0);
         assert_eq!(bytes_read, 0);
 
         cache.cache(0, &[1; PAGE_SIZE.get() as usize], 0);
-        let bytes_read = cache.read_at(0, &mut buf, 0);
+        let bytes_read = cache.read_at(0, UninitSlice::new(&mut buf), 0);
         assert_eq!(bytes_read, PAGE_SIZE.get() as usize);
         assert_eq!(buf, [1; PAGE_SIZE.get() as usize]);
 
         // Re-caching the same page overwrites it in place.
         cache.cache(0, &[2; PAGE_SIZE.get() as usize], 0);
-        let bytes_read = cache.read_at(0, &mut buf, 0);
+        let bytes_read = cache.read_at(0, UninitSlice::new(&mut buf), 0);
         assert_eq!(bytes_read, PAGE_SIZE.get() as usize);
         assert_eq!(buf, [2; PAGE_SIZE.get() as usize]);
 
@@ -1953,11 +2312,11 @@ mod tests {
             cache.cache(0, &[i as u8; PAGE_SIZE.get() as usize], i);
         }
         // Page 0 should have been evicted.
-        let bytes_read = cache.read_at(0, &mut buf, 0);
+        let bytes_read = cache.read_at(0, UninitSlice::new(&mut buf), 0);
         assert_eq!(bytes_read, 0);
         // Page 1-10 should be in the cache.
         for i in 1u64..11 {
-            let bytes_read = cache.read_at(0, &mut buf, i * PAGE_SIZE_U64);
+            let bytes_read = cache.read_at(0, UninitSlice::new(&mut buf), i * PAGE_SIZE_U64);
             assert_eq!(bytes_read, PAGE_SIZE.get() as usize);
             assert_eq!(buf, [i as u8; PAGE_SIZE.get() as usize]);
         }
@@ -1965,7 +2324,7 @@ mod tests {
         // Test reading from an unaligned offset by adding 2 to an aligned offset. The read
         // should be 2 bytes short of a full logical page.
         let mut buf = vec![0; PAGE_SIZE.get() as usize];
-        let bytes_read = cache.read_at(0, &mut buf, PAGE_SIZE_U64 + 2);
+        let bytes_read = cache.read_at(0, UninitSlice::new(&mut buf), PAGE_SIZE_U64 + 2);
         assert_eq!(bytes_read, PAGE_SIZE.get() as usize - 2);
         assert_eq!(
             &buf[..PAGE_SIZE.get() as usize - 2],
@@ -1989,7 +2348,7 @@ mod tests {
         cache.cache(blob_id, &vec![0xCC; page_size], 1);
         let mut buf = vec![0u8; page_size];
         assert_eq!(
-            cache.read_at(blob_id, &mut buf, PAGE_SIZE_U64),
+            cache.read_at(blob_id, UninitSlice::new(&mut buf), PAGE_SIZE_U64),
             page_size,
             "page 1 should be readable after re-cache"
         );
@@ -2001,7 +2360,7 @@ mod tests {
         // Slot 0 must still be reachable via its live index entry.
         let mut buf = vec![0u8; page_size];
         assert_eq!(
-            cache.read_at(blob_id, &mut buf, PAGE_SIZE_U64),
+            cache.read_at(blob_id, UninitSlice::new(&mut buf), PAGE_SIZE_U64),
             page_size,
             "live page 1 was orphaned by stale-slot eviction"
         );
@@ -2010,7 +2369,7 @@ mod tests {
         // And the newly cached page 2 is also reachable.
         let mut buf = vec![0u8; page_size];
         assert_eq!(
-            cache.read_at(blob_id, &mut buf, PAGE_SIZE_U64 * 2),
+            cache.read_at(blob_id, UninitSlice::new(&mut buf), PAGE_SIZE_U64 * 2),
             page_size
         );
         assert_eq!(buf, vec![0xDD; page_size]);
@@ -2052,7 +2411,7 @@ mod tests {
                 // Read expects logical bytes only (CRCs are stripped).
                 let mut buf = vec![0; PAGE_SIZE.get() as usize];
                 cache_ref
-                    .read_after_miss(&blob, 0, &mut buf, i * PAGE_SIZE_U64)
+                    .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), i * PAGE_SIZE_U64)
                     .await
                     .unwrap();
                 assert_eq!(buf, [i as u8; PAGE_SIZE.get() as usize]);
@@ -2063,7 +2422,7 @@ mod tests {
             for i in 1..11 {
                 let mut buf = vec![0; PAGE_SIZE.get() as usize];
                 cache_ref
-                    .read_after_miss(&blob, 0, &mut buf, i * PAGE_SIZE_U64)
+                    .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), i * PAGE_SIZE_U64)
                     .await
                     .unwrap();
                 assert_eq!(buf, [i as u8; PAGE_SIZE.get() as usize]);
@@ -2119,7 +2478,7 @@ mod tests {
                     let mut read = Box::pin(first_cache.read_after_miss(
                         &first_blob,
                         blob_id,
-                        &mut buf,
+                        UninitSlice::new(&mut buf),
                         0,
                     ));
 
@@ -2149,7 +2508,7 @@ mod tests {
                     .spawn(move |_| async move {
                         let mut buf = vec![0; PAGE_SIZE.get() as usize];
                         second_cache
-                            .read_after_miss(&second_blob, blob_id, &mut buf, 0)
+                            .read_after_miss(&second_blob, blob_id, UninitSlice::new(&mut buf), 0)
                             .await
                             .unwrap();
                         buf
@@ -2247,7 +2606,7 @@ mod tests {
 
             let mut buf = vec![0u8; page.len()];
             cache_ref
-                .read_after_miss(&blob, 0, &mut buf, 0)
+                .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), 0)
                 .await
                 .unwrap();
             assert_eq!(buf, page);
@@ -2255,7 +2614,7 @@ mod tests {
 
             let mut buf = vec![0u8; page.len()];
             cache_ref
-                .read_after_miss(&blob, 0, &mut buf, 0)
+                .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), 0)
                 .await
                 .unwrap();
             assert_eq!(buf, page);
@@ -2265,7 +2624,7 @@ mod tests {
 
             let mut buf = vec![0u8; page.len()];
             cache_ref
-                .read_after_miss(&blob, 0, &mut buf, 0)
+                .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), 0)
                 .await
                 .unwrap();
             assert_eq!(buf, page);
@@ -2296,7 +2655,7 @@ mod tests {
             // Reading from the cache should return the logical bytes.
             let mut buf = vec![0u8; PAGE_SIZE.get() as usize];
             let page_cache = cache_ref.cache.read();
-            let bytes_read = page_cache.read_at(0, &mut buf, aligned_max_offset);
+            let bytes_read = page_cache.read_at(0, UninitSlice::new(&mut buf), aligned_max_offset);
             assert_eq!(bytes_read, PAGE_SIZE.get() as usize);
             assert!(buf.iter().all(|b| *b == 42));
         });
@@ -2333,7 +2692,7 @@ mod tests {
             // range inside page 0, one straddling pages 3-4, and one ending in page 6.
             let mut buf = vec![0u8; page];
             cache_ref
-                .read_after_miss(&blob, 0, &mut buf, 2 * PAGE_SIZE_U64)
+                .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), 2 * PAGE_SIZE_U64)
                 .await
                 .unwrap();
             recordings.clear();
@@ -2366,7 +2725,7 @@ mod tests {
             for (offset, len) in ranges {
                 let mut buf = vec![0u8; len];
                 cache_ref
-                    .read_after_miss(&blob, 0, &mut buf, offset)
+                    .read_after_miss(&blob, 0, UninitSlice::new(&mut buf), offset)
                     .await
                     .unwrap();
             }
@@ -2418,7 +2777,10 @@ mod tests {
                 Err(Error::InvalidChecksum)
             ));
             let mut buf = [0u8; 1];
-            assert_eq!(cache_ref.read_cached(0, &mut buf, PAGE_SIZE_U64), 0);
+            assert_eq!(
+                cache_ref.read_cached(0, UninitSlice::new(&mut buf), PAGE_SIZE_U64),
+                0
+            );
 
             // The intact pages are served on their own.
             let mut bufs = [[0u8; 1]; 2];
@@ -2447,7 +2809,7 @@ mod tests {
             for page in 20..40 {
                 let mut buf = [0u8; 1];
                 lease
-                    .read_after_miss(&blob, &mut buf, page * PAGE_SIZE_U64)
+                    .read_after_miss(&blob, UninitSlice::new(&mut buf), page * PAGE_SIZE_U64)
                     .await
                     .unwrap();
             }
@@ -2487,7 +2849,7 @@ mod tests {
             let lease = PageLease::new(CacheRef::new(PAGE_SIZE, NZUsize!(2)));
             let mut buf = [0u8; 1];
             lease
-                .read_after_miss(&blob, &mut buf, PAGE_SIZE_U64)
+                .read_after_miss(&blob, UninitSlice::new(&mut buf), PAGE_SIZE_U64)
                 .await
                 .unwrap();
             recordings.clear();
@@ -2777,7 +3139,8 @@ mod tests {
     /// Whether page `page` of the blob cached under `id` is resident, holding that page's bytes.
     fn is_cached(cache_ref: &CacheRef, id: u64, page: u64) -> bool {
         let mut byte = [0u8];
-        cache_ref.read_cached(id, &mut byte, page * PAGE_SIZE_U64) == 1 && byte[0] == page as u8
+        cache_ref.read_cached(id, UninitSlice::new(&mut byte), page * PAGE_SIZE_U64) == 1
+            && byte[0] == page as u8
     }
 
     /// Fill a 20-page cache with pages of blob 1, after which it admits demand misses through a
@@ -2795,7 +3158,7 @@ mod tests {
     ) -> Result<u8, Error> {
         let mut buf = [0u8; 1];
         cache_ref
-            .read_after_miss(blob, 0, &mut buf, page * PAGE_SIZE_U64)
+            .read_after_miss(blob, 0, UninitSlice::new(&mut buf), page * PAGE_SIZE_U64)
             .await?;
         Ok(buf[0])
     }
@@ -3471,6 +3834,7 @@ mod tests {
     fn test_batch_checks_read_many_output(
         #[case] script: Vec<Step>,
         #[case] expected: Option<Error>,
+        #[values(false, true)] pruned: bool,
     ) {
         let executor = deterministic::Runner::default();
         executor.start(|_| async move {
@@ -3479,16 +3843,36 @@ mod tests {
                 ScriptedBlob::new(std::iter::once(Step::Wait(started)).chain(script).collect());
             let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(16));
 
-            // A batch of pages 0-2 starts reading, and a read of the same pages joins it.
-            let mut first = pin!(read_first_bytes(&blob, &cache_ref, &[0, 1, 2]));
-            assert!(poll!(first.as_mut()).is_pending());
-            let mut second = pin!(read_first_bytes(&blob, &cache_ref, &[0, 1, 2]));
-            assert!(poll!(second.as_mut()).is_pending());
+            let results = if pruned {
+                // Below the pruning bound, a read checks the output of its own batched read,
+                // which no other read can join, and caches none of its pages.
+                let lease = PageLease::new(cache_ref.clone());
+                lease.evict(3 * PAGE_SIZE_U64);
+                let view = full_view(&blob, &lease, 3);
+                let mut read = pin!(async {
+                    let mut buf = vec![0u8; 3];
+                    let ranges = [(0, 1), (PAGE_SIZE_U64, 1), (2 * PAGE_SIZE_U64, 1)];
+                    view.read_ranges_into(&mut buf, &ranges).await.map(|_| buf)
+                });
+                assert!(poll!(read.as_mut()).is_pending());
+                assert_idle(&cache_ref);
+                start.send(()).unwrap();
+                let result = read.await;
+                assert!((0..3).all(|page| !is_cached(&cache_ref, lease.id(), page)));
+                vec![result]
+            } else {
+                // A batch of pages 0-2 starts reading, and a read of the same pages joins it.
+                let mut first = pin!(read_first_bytes(&blob, &cache_ref, &[0, 1, 2]));
+                assert!(poll!(first.as_mut()).is_pending());
+                let mut second = pin!(read_first_bytes(&blob, &cache_ref, &[0, 1, 2]));
+                assert!(poll!(second.as_mut()).is_pending());
 
-            // Both reads see the batch's result.
-            start.send(()).unwrap();
-            let (first, second) = futures::join!(first, second);
-            for result in [first, second] {
+                // Both reads see the batch's result.
+                start.send(()).unwrap();
+                let (first, second) = futures::join!(first, second);
+                vec![first, second]
+            };
+            for result in results {
                 match &expected {
                     None => assert_eq!(result.unwrap(), [0, 1, 2]),
                     Some(expected) => assert_eq!(
@@ -4426,14 +4810,14 @@ mod tests {
             let mut buf = vec![0u8; MIN_PAGE_SIZE as usize];
             let page_cache = cache_ref.cache.read();
             assert_eq!(
-                page_cache.read_at(0, &mut buf, high_offset),
+                page_cache.read_at(0, UninitSlice::new(&mut buf), high_offset),
                 MIN_PAGE_SIZE as usize
             );
             assert!(buf.iter().all(|b| *b == 1));
 
             // Verify the second page was cached correctly.
             assert_eq!(
-                page_cache.read_at(0, &mut buf, high_offset + MIN_PAGE_SIZE),
+                page_cache.read_at(0, UninitSlice::new(&mut buf), high_offset + MIN_PAGE_SIZE),
                 MIN_PAGE_SIZE as usize
             );
             assert!(buf.iter().all(|b| *b == 1));
@@ -4458,7 +4842,7 @@ mod tests {
             let blob_for_task = blob.clone();
             let handle = context.spawn(move |_| async move {
                 let _ = cache_ref_for_task
-                    .read_after_miss(&blob_for_task, blob_id, &mut read_buf, 0)
+                    .read_after_miss(&blob_for_task, blob_id, UninitSlice::new(&mut read_buf), 0)
                     .await;
             });
 
@@ -4510,7 +4894,12 @@ mod tests {
             let blob_for_first = blob.clone();
             let first = context.child("first").spawn(move |_| async move {
                 let _ = cache_ref_for_first
-                    .read_after_miss(&blob_for_first, blob_id, &mut first_buf, 0)
+                    .read_after_miss(
+                        &blob_for_first,
+                        blob_id,
+                        UninitSlice::new(&mut first_buf),
+                        0,
+                    )
                     .await;
             });
             started_rx.await.expect("first read never started");
@@ -4521,7 +4910,12 @@ mod tests {
             let blob_for_second = blob.clone();
             let second = context.child("second").spawn(move |_| async move {
                 cache_ref_for_second
-                    .read_after_miss(&blob_for_second, blob_id, &mut second_buf, 0)
+                    .read_after_miss(
+                        &blob_for_second,
+                        blob_id,
+                        UninitSlice::new(&mut second_buf),
+                        0,
+                    )
                     .await
                     .expect("second read failed");
                 second_buf
@@ -4554,7 +4948,12 @@ mod tests {
             let blob_for_third = blob.clone();
             let third = context.child("third").spawn(move |_| async move {
                 cache_ref_for_third
-                    .read_after_miss(&blob_for_third, blob_id, &mut third_buf, 0)
+                    .read_after_miss(
+                        &blob_for_third,
+                        blob_id,
+                        UninitSlice::new(&mut third_buf),
+                        0,
+                    )
                     .await
                     .expect("third read failed");
                 third_buf
@@ -4591,7 +4990,7 @@ mod tests {
             // The successful fetch should populate the cache for later readers.
             let mut cached = vec![0u8; PAGE_SIZE.get() as usize];
             assert_eq!(
-                cache_ref.read_cached(blob_id, &mut cached, 0),
+                cache_ref.read_cached(blob_id, UninitSlice::new(&mut cached), 0),
                 PAGE_SIZE.get() as usize
             );
             assert_eq!(cached, logical_page);
@@ -4599,7 +4998,7 @@ mod tests {
             // A later read should hit the cached page and avoid touching the blob again.
             let mut fourth_buf = vec![0u8; PAGE_SIZE.get() as usize];
             cache_ref
-                .read_after_miss(&blob, blob_id, &mut fourth_buf, 0)
+                .read_after_miss(&blob, blob_id, UninitSlice::new(&mut fourth_buf), 0)
                 .await
                 .unwrap();
             assert_eq!(fourth_buf, logical_page);
@@ -4637,7 +5036,12 @@ mod tests {
             let blob_for_first = blob.clone();
             let first = context.child("first").spawn(move |_| async move {
                 cache_ref_for_first
-                    .read_after_miss(&blob_for_first, blob_id, &mut first_buf, 0)
+                    .read_after_miss(
+                        &blob_for_first,
+                        blob_id,
+                        UninitSlice::new(&mut first_buf),
+                        0,
+                    )
                     .await
             });
             started_rx.await.expect("first erroring read never started");
@@ -4648,7 +5052,12 @@ mod tests {
             let blob_for_second = blob.clone();
             let second = context.child("second").spawn(move |_| async move {
                 cache_ref_for_second
-                    .read_after_miss(&blob_for_second, blob_id, &mut second_buf, 0)
+                    .read_after_miss(
+                        &blob_for_second,
+                        blob_id,
+                        UninitSlice::new(&mut second_buf),
+                        0,
+                    )
                     .await
             });
 
@@ -4685,13 +5094,16 @@ mod tests {
                 );
             }
             let mut cached = vec![0u8; PAGE_SIZE.get() as usize];
-            assert_eq!(cache_ref.read_cached(blob_id, &mut cached, 0), 0);
+            assert_eq!(
+                cache_ref.read_cached(blob_id, UninitSlice::new(&mut cached), 0),
+                0
+            );
 
             // A later read should start a fresh fetch rather than reusing stale error state.
             let mut third_buf = vec![0u8; PAGE_SIZE.get() as usize];
             assert!(matches!(
                 cache_ref
-                    .read_after_miss(&blob, blob_id, &mut third_buf, 0)
+                    .read_after_miss(&blob, blob_id, UninitSlice::new(&mut third_buf), 0)
                     .await,
                 Err(Error::ReadFailed)
             ));
@@ -4717,11 +5129,21 @@ mod tests {
 
             // Keep the follower suspended while another waiter completes the failed fetch.
             let mut first_buf = vec![0; PAGE_SIZE.get() as usize];
-            let mut first = Box::pin(cache_ref.read_after_miss(&blob, blob_id, &mut first_buf, 0));
+            let mut first = Box::pin(cache_ref.read_after_miss(
+                &blob,
+                blob_id,
+                UninitSlice::new(&mut first_buf),
+                0,
+            ));
             assert!(poll!(&mut first).is_pending());
             started_rx.await.unwrap();
             let mut stale_buf = vec![0; PAGE_SIZE.get() as usize];
-            let mut stale = Box::pin(cache_ref.read_after_miss(&blob, blob_id, &mut stale_buf, 0));
+            let mut stale = Box::pin(cache_ref.read_after_miss(
+                &blob,
+                blob_id,
+                UninitSlice::new(&mut stale_buf),
+                0,
+            ));
             assert!(poll!(&mut stale).is_pending());
             assert_eq!(reads.load(Ordering::Relaxed), 1);
             release_tx.send(()).unwrap();
@@ -4733,7 +5155,12 @@ mod tests {
             *blob.started.lock() = Some(started_tx);
             *blob.release.lock() = Some(release_rx);
             let mut retry_buf = vec![0; PAGE_SIZE.get() as usize];
-            let mut retry = Box::pin(cache_ref.read_after_miss(&blob, blob_id, &mut retry_buf, 0));
+            let mut retry = Box::pin(cache_ref.read_after_miss(
+                &blob,
+                blob_id,
+                UninitSlice::new(&mut retry_buf),
+                0,
+            ));
             assert!(poll!(&mut retry).is_pending());
             started_rx.await.unwrap();
             assert_eq!(reads.load(Ordering::Relaxed), 2);
@@ -4741,8 +5168,12 @@ mod tests {
             // Cancelling the old follower must leave the retry available for new readers to join.
             drop(stale);
             let mut joined_buf = vec![0; PAGE_SIZE.get() as usize];
-            let mut joined =
-                Box::pin(cache_ref.read_after_miss(&blob, blob_id, &mut joined_buf, 0));
+            let mut joined = Box::pin(cache_ref.read_after_miss(
+                &blob,
+                blob_id,
+                UninitSlice::new(&mut joined_buf),
+                0,
+            ));
             assert!(poll!(&mut joined).is_pending());
             assert_eq!(reads.load(Ordering::Relaxed), 2);
             release_tx.send(()).unwrap();
@@ -4812,7 +5243,7 @@ mod tests {
             });
             for (remaining, offset) in ranges {
                 cache_ref
-                    .read_after_miss(&blob, blob_id, remaining, offset)
+                    .read_after_miss(&blob, blob_id, UninitSlice::new(remaining), offset)
                     .await
                     .unwrap();
             }
@@ -4830,7 +5261,10 @@ mod tests {
             let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(1));
             let blob_id = cache_ref.next_id();
             let mut buf = [0; 8];
-            assert_eq!(cache_ref.read_cached(blob_id, &mut buf, 3), 0);
+            assert_eq!(
+                cache_ref.read_cached(blob_id, UninitSlice::new(&mut buf), 3),
+                0
+            );
             let reads = Arc::new(AtomicUsize::new(0));
             let blob = Arc::new(ControlledBlob {
                 started: Mutex::new(None),
@@ -4840,7 +5274,8 @@ mod tests {
             });
 
             // Another reader may populate the page before the completion future is polled.
-            let completion = cache_ref.read_after_miss(&blob, blob_id, &mut buf, 3);
+            let completion =
+                cache_ref.read_after_miss(&blob, blob_id, UninitSlice::new(&mut buf), 3);
             cache_ref.cache(blob_id, &vec![0x44; PAGE_SIZE.get() as usize], 0);
             completion.await.unwrap();
             assert_eq!(reads.load(Ordering::Relaxed), 0);
@@ -5063,12 +5498,121 @@ mod tests {
         assert_eq!(buf, vec![0x5A; page_size]);
     }
 
+    #[test]
+    fn test_eviction_walks_resident_pages_only() {
+        // An insert that displaces a page takes its slot out of the old blob's list, so evicting
+        // a blob removes exactly its resident pages and leaves other blobs' pages in place. A
+        // partial eviction keeps the pages at or above its bound.
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(4));
+        let page_size: usize = PAGE_SIZE.widen();
+        let cached = |blob_id: u64, page: u64| {
+            let mut probe = vec![0u8; page_size];
+            cache_ref.read_cached(blob_id, UninitSlice::new(&mut probe), page * PAGE_SIZE_U64)
+                == page_size
+        };
+        let resident =
+            |blob_id: u64, pages: u64| (0..pages).filter(|&page| cached(blob_id, page)).count();
+        let list_len = |blob_id: u64| {
+            let cache = cache_ref.cache.read();
+            let mut len = 0;
+            let mut cursor = cache.residency.head(blob_id);
+            while let Some(slot) = cursor {
+                len += 1;
+                cursor = cache.residency.next(slot);
+            }
+            len
+        };
+
+        // Fill the cache with blob 0, then let blob 1 displace at least one of its pages. Each
+        // list's length equals its blob's resident page count.
+        for page in 0..4 {
+            cache_ref.cache(0, &vec![1; page_size], page * PAGE_SIZE_U64);
+        }
+        for page in 0..2 {
+            cache_ref.cache(1, &vec![2; page_size], page * PAGE_SIZE_U64);
+        }
+        let (blob0, blob1) = (resident(0, 4), resident(1, 2));
+        assert_eq!(blob0 + blob1, 4);
+        assert!(blob0 < 4);
+        assert_eq!((list_len(0), list_len(1)), (blob0, blob1));
+
+        // Evicting blob 0 leaves blob 1's pages, and blob 0's list is gone.
+        cache_ref.cache.write().evict_resident(0, u64::MAX);
+        assert_eq!(resident(0, 4), 0);
+        assert_eq!(resident(1, 2), blob1);
+        assert_eq!((list_len(0), list_len(1)), (0, blob1));
+
+        // A partial eviction of blob 2 below page 2 removes pages 0 and 1 and keeps page 2.
+        for page in 0..3 {
+            cache_ref.cache(2, &vec![3; page_size], page * PAGE_SIZE_U64);
+        }
+        assert!(cached(2, 0) && cached(2, 1) && cached(2, 2));
+        cache_ref.evict(2, 2 * PAGE_SIZE_U64);
+        assert!(!cached(2, 0) && !cached(2, 1) && cached(2, 2));
+        assert_eq!(list_len(2), resident(2, 3));
+
+        // The evicted pages stay out when cached again, a lower bound changes nothing, and
+        // retiring the blob drops its bound.
+        cache_ref.cache(2, &vec![3; page_size], 0);
+        assert!(!cached(2, 0));
+        cache_ref.evict(2, PAGE_SIZE_U64);
+        assert!(!cached(2, 0) && cached(2, 2));
+        cache_ref.cache(2, &vec![3; page_size], PAGE_SIZE_U64);
+        assert!(!cached(2, 1));
+        assert!(cache_ref.cache.read().pruned.contains_key(&2));
+        cache_ref.retire(2);
+        assert!(cache_ref.cache.read().pruned.is_empty());
+    }
+
+    /// Called with the lock released at each yield of an eviction.
+    type EvictionHook = Box<dyn FnMut()>;
+
+    thread_local! {
+        /// The hook for evictions on this thread.
+        static EVICTION_YIELD: RefCell<Option<EvictionHook>> = const { RefCell::new(None) };
+    }
+
+    /// Run this thread's [EVICTION_YIELD] hook, if any, with `cache` unlocked. Evictions the hook
+    /// starts do not run it again.
+    pub(super) fn eviction_yielded(cache: &mut RwLockWriteGuard<'_, Cache>) {
+        let Some(mut hook) = EVICTION_YIELD.take() else {
+            return;
+        };
+        RwLockWriteGuard::unlocked(cache, &mut hook);
+        EVICTION_YIELD.set(Some(hook));
+    }
+
+    /// Prune the pages of `blob_id` below `below` while `churn` changes the cache at each yield,
+    /// and return how often the prune yielded. Panics if it yields more often than a pass over
+    /// every slot of the cache would.
+    fn prune_with_churn(
+        cache_ref: &CacheRef,
+        blob_id: u64,
+        below: u64,
+        mut churn: impl FnMut() + 'static,
+    ) -> usize {
+        let max_yields = (cache_ref.cache.read().cache.capacity() - 1) / PAGES_PER_LOCK;
+        let yields = Rc::new(Cell::new(0));
+        let counted = yields.clone();
+        EVICTION_YIELD.set(Some(Box::new(move || {
+            counted.set(counted.get() + 1);
+            assert!(
+                counted.get() <= max_yields,
+                "a prune must yield at most {max_yields} times"
+            );
+            churn();
+        })));
+        cache_ref.evict(blob_id, below);
+        EVICTION_YIELD.set(None);
+        yields.get()
+    }
+
     impl CacheRef {
         /// Whether page `page` of blob `blob_id` is cached.
         pub(in super::super) fn is_cached(&self, blob_id: u64, page: u64) -> bool {
             let page_size: u64 = self.page_size.widen();
             let mut probe = vec![0u8; self.page_size.widen()];
-            self.read_cached(blob_id, &mut probe, page * page_size) == probe.len()
+            self.read_cached(blob_id, UninitSlice::new(&mut probe), page * page_size) == probe.len()
         }
 
         /// How many pages of retired blobs are still resident.
@@ -5077,9 +5621,191 @@ mod tests {
             cache
                 .retired
                 .iter()
-                .map(|&blob_id| cache.resident(blob_id))
+                .map(|&blob_id| cache.residency.len(blob_id))
                 .sum()
         }
+    }
+
+    #[test]
+    fn test_blob_eviction_yields_every_pages_per_lock() {
+        // The bound covers as many pages as the cache has slots, so the prune checks every slot.
+        // It yields after every PAGES_PER_LOCK slots and removes every page.
+        let pages = 3 * PAGES_PER_LOCK + 1;
+        let page_size: usize = PAGE_SIZE.widen();
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(pages));
+        cache_ref.cache(0, &vec![1; page_size * pages], 0);
+        let bound: u64 = Widen::widen(pages);
+        let yields = prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, || {});
+        assert_eq!(yields, 3);
+        assert!(cache_ref.cache.read().residency.head(0).is_none());
+        assert!((0..bound).all(|page| !cache_ref.is_cached(0, page)));
+    }
+
+    #[test]
+    fn test_cache_pages_across_bound_caches_pages_at_or_above_it() {
+        // One call inserts pages on both sides of the bound. Every page counts as consumed, but
+        // only the pages at or above the bound are cached.
+        let page_size: usize = PAGE_SIZE.widen();
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(8));
+        let lease = PageLease::new(cache_ref.clone());
+        lease.evict(2 * PAGE_SIZE_U64);
+        let data = vec![1; page_size * 4];
+        assert_eq!(
+            lease.cache_pages(data.chunks_exact(page_size), 0),
+            data.len()
+        );
+        for page in 0..4 {
+            assert_eq!(cache_ref.is_cached(lease.id(), page), page >= 2);
+        }
+        cache_ref.cache.read().check_residency();
+    }
+
+    #[test]
+    fn test_partial_eviction_refuses_inserts_below_bound_while_yielding() {
+        // Eviction records its bound before removing the blob's pages, so pages below the bound
+        // that another thread caches while the removal yields are refused. The blob's list is too
+        // long to walk and the bound covers as many pages as the cache has slots, so the eviction
+        // checks every slot.
+        let kept = PAGES_PER_LOCK + 1;
+        let bound: u64 = Widen::widen(kept + 2);
+        let page_size: usize = PAGE_SIZE.widen();
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(kept + 2));
+
+        // Fill every slot, then free slots 0 and 1. The scan passes both before yielding, so it
+        // cannot remove pages inserted into them during the yield.
+        cache_ref.cache(0, &vec![1; page_size * 2], 0);
+        cache_ref.cache(0, &vec![1; page_size * kept], bound * PAGE_SIZE_U64);
+        CacheRef::evict_range(cache_ref.cache.write(), 0, 0..2);
+        {
+            let cache = cache_ref.cache.read();
+            assert!(cache.cache.key_at(0).is_none());
+            assert!(cache.cache.key_at(1).is_none());
+        }
+        let kept_pages = || bound..bound + Widen::widen(kept);
+        assert!(kept_pages().all(|page| cache_ref.is_cached(0, page)));
+
+        // At the yield, another thread caches pages 0 and 1. Both lie below the bound, and the
+        // only vacant slots are behind the scan, so only the bound keeps them out.
+        let churn_ref = cache_ref.clone();
+        let yields = prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, move || {
+            churn_ref.cache(0, &vec![2; page_size * 2], 0);
+        });
+        assert_eq!(yields, 1);
+
+        // The pages below the bound stayed out, and every kept page remains.
+        assert!(!cache_ref.is_cached(0, 0) && !cache_ref.is_cached(0, 1));
+        assert!(kept_pages().all(|page| cache_ref.is_cached(0, page)));
+        cache_ref.cache.read().check_residency();
+    }
+
+    #[test]
+    fn test_prune_by_key_refuses_inserts_while_yielding() {
+        // The bound covers fewer pages than are resident, so the prune removes them by key and
+        // yields once halfway through.
+        let covered = PAGES_PER_LOCK + 1;
+        let resident = 2 * covered;
+        let bound: u64 = Widen::widen(covered);
+        let page_size: usize = PAGE_SIZE.widen();
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(resident + 2));
+        cache_ref.cache(0, &vec![1; page_size * resident], 0);
+
+        // At the yield, another thread caches a page the prune removed, evicts and caches again the
+        // last page it has yet to look up, and caches a page above the bound into a vacant slot.
+        let churn_ref = cache_ref.clone();
+        let above: u64 = Widen::widen(resident);
+        let yields = prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, move || {
+            churn_ref.cache(0, &vec![2; page_size], 0);
+            CacheRef::evict_range(churn_ref.cache.write(), 0, bound - 1..bound);
+            churn_ref.cache(0, &vec![2; page_size], (bound - 1) * PAGE_SIZE_U64);
+            churn_ref.cache(0, &vec![2; page_size], above * PAGE_SIZE_U64);
+        });
+        assert_eq!(yields, 1);
+
+        // Every page below the bound is gone, and every page at or above it remains.
+        assert!((0..bound).all(|page| !cache_ref.is_cached(0, page)));
+        assert!((bound..=above).all(|page| cache_ref.is_cached(0, page)));
+        cache_ref.cache.read().check_residency();
+    }
+
+    #[test]
+    fn test_prune_during_earlier_prune_yield_keeps_larger_bound() {
+        // The first prune removes its pages by key and yields once, with the last page it covers
+        // still to look up.
+        let covered = PAGES_PER_LOCK + 1;
+        let resident = 2 * covered;
+        let bound: u64 = Widen::widen(covered);
+        let page_size: usize = PAGE_SIZE.widen();
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(resident + 2));
+        cache_ref.cache(0, &vec![1; page_size * resident], 0);
+
+        // At the yield, a second prune advances the bound by two pages. It removes those two pages
+        // and returns while the first prune's last page is still cached.
+        let churn_ref = cache_ref.clone();
+        let later = bound + 2;
+        let yields = prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, move || {
+            churn_ref.evict(0, later * PAGE_SIZE_U64);
+            let cache = churn_ref.cache.read();
+            assert_eq!(cache.pruned.get(&0), Some(&later));
+            assert_eq!(cache.residency.len(0), resident - PAGES_PER_LOCK - 2);
+            assert!(cache.cache.contains(&(0, bound - 1)));
+        });
+        assert_eq!(yields, 1);
+
+        // The later bound stays recorded. Every page below it is gone, and every page at or above
+        // it remains.
+        assert_eq!(cache_ref.cache.read().pruned.get(&0), Some(&later));
+        assert!((0..later).all(|page| !cache_ref.is_cached(0, page)));
+        assert!((later..Widen::widen(resident)).all(|page| cache_ref.is_cached(0, page)));
+        cache_ref.cache.read().check_residency();
+    }
+
+    #[test]
+    fn test_prune_walks_only_lists_one_lock_hold_can_visit() {
+        let page_size: usize = PAGE_SIZE.widen();
+        let fail = || panic!("the prune must not yield");
+
+        // The blob has more resident pages than one lock hold may visit. A bound that advances by
+        // one page removes that page by key, without yielding.
+        let capacity = 3 * PAGES_PER_LOCK + 1;
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(capacity));
+        cache_ref.cache(0, &vec![1; page_size * capacity], 0);
+        for bound in 1..=2 {
+            assert_eq!(
+                prune_with_churn(&cache_ref, 0, bound * PAGE_SIZE_U64, fail),
+                0
+            );
+            assert!(!cache_ref.is_cached(0, bound - 1) && cache_ref.is_cached(0, bound));
+        }
+
+        // A bound far past a blob's only resident page walks its one-slot list instead of checking
+        // every slot, so the prune does not yield.
+        let far = 1u64 << 40;
+        cache_ref.cache(1, &vec![1; page_size], far * PAGE_SIZE_U64);
+        assert_eq!(
+            prune_with_churn(&cache_ref, 1, (far + 1) * PAGE_SIZE_U64, fail),
+            0
+        );
+        assert!(!cache_ref.is_cached(1, far));
+        cache_ref.cache.read().check_residency();
+
+        // Each bound below covers more pages than the cache has slots. A list of PAGES_PER_LOCK
+        // pages is walked without yielding. A list one page longer is not walked, so the prune
+        // checks every slot and yields.
+        let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(capacity));
+        let first: u64 = Widen::widen(capacity);
+        for (blob_id, resident, yields) in [(0, PAGES_PER_LOCK, 0), (1, PAGES_PER_LOCK + 1, 3)] {
+            cache_ref.cache(
+                blob_id,
+                &vec![1; page_size * resident],
+                first * PAGE_SIZE_U64,
+            );
+            assert_eq!(cache_ref.cache.read().residency.len(blob_id), resident);
+            let len: u64 = Widen::widen(resident);
+            let below = (first + len) * PAGE_SIZE_U64;
+            assert_eq!(prune_with_churn(&cache_ref, blob_id, below, || {}), yields);
+            assert_eq!(cache_ref.cache.read().residency.len(blob_id), 0);
+        }
+        cache_ref.cache.read().check_residency();
     }
 
     #[test]
@@ -5102,16 +5828,23 @@ mod tests {
 
     #[test]
     fn test_dropping_last_lease_removes_no_pages() {
-        // Dropping a blob's lease retires the blob without removing a page.
-        let pages = 16;
+        // The blob has more resident pages than an eviction visits between yields, and a pruning
+        // bound. Dropping its lease drops the bound without yielding or removing a page.
+        let pages = 3 * PAGES_PER_LOCK + 1;
         let page_size: usize = PAGE_SIZE.widen();
         let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(pages));
         let lease = PageLease::new(cache_ref.clone());
+        let id = lease.id();
         lease.cache(&vec![1; page_size * pages], 0);
+        lease.evict(PAGE_SIZE_U64);
+        assert_eq!(cache_ref.cache.read().residency.len(id), pages - 1);
         assert_eq!(cache_ref.retired_pages(), 0);
 
+        EVICTION_YIELD.set(Some(Box::new(|| panic!("the drop must not yield"))));
         drop(lease);
-        assert_eq!(cache_ref.retired_pages(), pages);
+        EVICTION_YIELD.set(None);
+        assert_eq!(cache_ref.retired_pages(), pages - 1);
+        assert!(cache_ref.cache.read().pruned.is_empty());
         cache_ref.cache.read().check_residency();
 
         // A blob with no resident page leaves nothing behind.
@@ -5200,14 +5933,14 @@ mod tests {
 
         // Page 0 moves to Main in the slot a retired page gave up.
         assert!(cache_ref.cache.write().expect(live_id, 0));
-        assert_eq!(cache_ref.cache.read().resident(live_id), 10);
+        assert_eq!(cache_ref.cache.read().residency.len(live_id), 10);
         assert_eq!(cache_ref.retired_pages(), 9);
         cache_ref.cache.read().check_residency();
 
         // A page that is not resident takes no slot, so the call removes no retired page.
         assert!(!cache_ref.cache.write().expect(live_id, 10));
         assert_eq!(cache_ref.retired_pages(), 9);
-        assert_eq!(cache_ref.cache.read().resident(live_id), 10);
+        assert_eq!(cache_ref.cache.read().residency.len(live_id), 10);
         cache_ref.cache.read().check_residency();
     }
 
@@ -5225,7 +5958,7 @@ mod tests {
         second.cache(&vec![1; page_size * 2], 0);
         drop(first);
         drop(second);
-        let resident = |blob_id| cache_ref.cache.read().resident(blob_id);
+        let resident = |blob_id| cache_ref.cache.read().residency.len(blob_id);
 
         let fresh = PageLease::new(cache_ref.clone());
         fresh.cache(&page, 0);
@@ -5235,6 +5968,18 @@ mod tests {
         fresh.cache(&page, 2 * PAGE_SIZE_U64);
         assert_eq!(cache_ref.retired_pages(), 0);
         assert!((0..3).all(|page| cache_ref.is_cached(fresh.id(), page)));
+
+        // An insert refused by its blob's pruning bound removes no retired page. An insert that
+        // rewrites a resident page still removes one.
+        let pruned = PageLease::new(cache_ref.clone());
+        pruned.cache(&vec![1; page_size * 2], 0);
+        let pruned_id = pruned.id();
+        drop(pruned);
+        fresh.evict(PAGE_SIZE_U64);
+        fresh.cache(&page, 0);
+        assert_eq!(resident(pruned_id), 2);
+        fresh.cache(&page, PAGE_SIZE_U64);
+        assert_eq!(resident(pruned_id), 1);
         cache_ref.cache.read().check_residency();
     }
 
@@ -5249,11 +5994,11 @@ mod tests {
             let mut byte = [0u8; 1];
             for page in 0..60 {
                 first
-                    .read_after_miss(&blob, &mut byte, page * PAGE_SIZE_U64)
+                    .read_after_miss(&blob, UninitSlice::new(&mut byte), page * PAGE_SIZE_U64)
                     .await
                     .unwrap();
             }
-            let resident = |blob_id| cache_ref.cache.read().resident(blob_id);
+            let resident = |blob_id| cache_ref.cache.read().residency.len(blob_id);
             assert_eq!(resident(first_id), 50);
 
             // Warming a page in Small moves it to Main, which evicts a page from another slot and
@@ -5282,16 +6027,239 @@ mod tests {
         });
     }
 
+    #[test_traced]
+    fn test_warm_leaves_pruned_pages_out() {
+        deterministic::Runner::default().start(|context| async move {
+            let blob = checksummed_blob(&context, 20).await;
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(64));
+            let lease = PageLease::new(cache_ref.clone());
+            let id = lease.id();
+            lease.evict(5 * PAGE_SIZE_U64);
+
+            // A warm below the bound reads nothing. A warm across it reads and caches only the
+            // pages at or above it.
+            let view = full_view(&blob, &lease, 20);
+            assert_eq!(view.warm(&[(0, 5 * PAGE_SIZE_U64)]).await.unwrap(), 0);
+            assert_eq!(view.warm(&[(0, 10 * PAGE_SIZE_U64)]).await.unwrap(), 5);
+            for page in 0..10 {
+                assert_eq!(is_cached(&cache_ref, id, page), page >= 5, "page {page}");
+            }
+            cache_ref.cache.read().check_residency();
+        });
+    }
+
+    #[test_traced]
+    fn test_warm_pruned_pages_do_not_consume_budget() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(64));
+            let limit: u64 = Widen::widen(cache_ref.main_capacity() / 2);
+            let bound = limit + 1;
+            let pages = bound + limit + 1;
+            let blob = checksummed_blob(&context, pages).await;
+            let lease = PageLease::new(cache_ref.clone());
+            let id = lease.id();
+            lease.evict(bound * PAGE_SIZE_U64);
+
+            // The pruned prefix exceeds the budget, but the warm spends it on the retained suffix.
+            let view = full_view(&blob, &lease, pages);
+            assert_eq!(
+                view.warm(&[(0, pages * PAGE_SIZE_U64)]).await.unwrap(),
+                limit as usize
+            );
+            for page in 0..pages {
+                assert_eq!(
+                    is_cached(&cache_ref, id, page),
+                    (bound..bound + limit).contains(&page),
+                    "page {page}"
+                );
+            }
+            cache_ref.cache.read().check_residency();
+        });
+    }
+
+    /// Assert that no reader could join a read of pages `pages` of the blob cached under `id`.
+    fn assert_unshared(cache_ref: &CacheRef, id: u64, pages: Range<u64>) {
+        let cache = cache_ref.cache.read();
+        for page in pages {
+            assert!(!cache.page_fetches.contains_key(&(id, page)));
+            assert!(cache.batches.find_unpublished(id, page).is_none());
+        }
+    }
+
+    #[test_traced]
+    fn test_read_below_pruning_bound_bypasses_cache() {
+        deterministic::Runner::default().start(|_| async move {
+            const PAGES: u64 = 6;
+            const BOUND: u64 = 3;
+            let (blob, mut opens) = GatedBlob::new(PAGES as usize);
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(16));
+            let lease = PageLease::new(cache_ref.clone());
+            let id = lease.id();
+            lease.evict(BOUND * PAGE_SIZE_U64);
+            let view = full_view(&blob, &lease, PAGES);
+
+            // A read from inside page 1 to inside page 4 crosses the bound. While it reads its
+            // pruned pages, the cache holds nothing another reader could join for them, and its
+            // fetch of page 3 is already in flight.
+            let start = PAGE_SIZE_U64 + 7;
+            let mut buf = vec![0u8; 3 * PAGE_SIZE.get() as usize];
+            {
+                let mut read = pin!(view.read_into(&mut buf, start));
+                assert!(poll!(read.as_mut()).is_pending());
+                assert_unshared(&cache_ref, id, 0..BOUND);
+                assert!(
+                    cache_ref
+                        .cache
+                        .read()
+                        .page_fetches
+                        .contains_key(&(id, BOUND))
+                );
+                open(&mut opens);
+                read.await.unwrap();
+            }
+            for (i, byte) in buf.iter().enumerate() {
+                assert_eq!(
+                    *byte,
+                    ((start + i as u64) / PAGE_SIZE_U64) as u8,
+                    "byte {i}"
+                );
+            }
+
+            // Only the pages at or above the bound were cached, and each page was read once.
+            for page in 0..PAGES {
+                assert_eq!(is_cached(&cache_ref, id, page), page == 3 || page == 4);
+                assert_eq!(
+                    blob.reads_of(page as usize),
+                    usize::from((1..=4).contains(&page))
+                );
+            }
+
+            // Reading the pruned pages again reads the blob again.
+            let mut buf = vec![0u8; 2 * PAGE_SIZE.get() as usize];
+            view.read_into(&mut buf, PAGE_SIZE_U64).await.unwrap();
+            assert_eq!(buf[0], 1);
+            assert_eq!(buf[buf.len() - 1], 2);
+            assert_eq!(blob.reads_of(1), 2);
+            assert_eq!(blob.reads_of(2), 2);
+            assert!(!is_cached(&cache_ref, id, 1));
+            cache_ref.cache.read().check_residency();
+        });
+    }
+
+    #[test_traced]
+    fn test_read_ranges_below_pruning_bound_bypass_cache() {
+        deterministic::Runner::default().start(|_| async move {
+            const PAGES: u64 = 6;
+            const BOUND: u64 = 3;
+            let (blob, mut opens) = GatedBlob::new(PAGES as usize);
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(16));
+            let lease = PageLease::new(cache_ref.clone());
+            let id = lease.id();
+            lease.evict(BOUND * PAGE_SIZE_U64);
+            let view = full_view(&blob, &lease, PAGES);
+
+            // Two ranges in pruned page 0, one crossing from pruned page 2 into page 3, and one
+            // in page 5.
+            let ranges = [
+                (3, 4),
+                (100, 8),
+                (3 * PAGE_SIZE_U64 - 5, 10),
+                (5 * PAGE_SIZE_U64 + 1, 6),
+            ];
+            let mut buf = vec![0u8; ranges.iter().map(|(_, len)| len).sum()];
+            {
+                let mut read = pin!(view.read_ranges_into(&mut buf, &ranges));
+                assert!(poll!(read.as_mut()).is_pending());
+                assert_unshared(&cache_ref, id, 0..BOUND);
+
+                // The batch reading pages 3 and 5 through the cache is already in flight.
+                {
+                    let cache = cache_ref.cache.read();
+                    assert!(cache.batches.find_unpublished(id, BOUND).is_some());
+                }
+                open(&mut opens);
+                assert_eq!(read.await.unwrap(), 0);
+            }
+            let expected: Vec<u8> = ranges
+                .iter()
+                .flat_map(|&(offset, len)| {
+                    (offset..offset + len as u64).map(|at| (at / PAGE_SIZE_U64) as u8)
+                })
+                .collect();
+            assert_eq!(buf, expected);
+
+            // The two ranges in page 0 shared one read of it, and no pruned page was cached.
+            for page in 0..PAGES {
+                assert_eq!(is_cached(&cache_ref, id, page), page == 3 || page == 5);
+                assert_eq!(
+                    blob.reads_of(page as usize),
+                    usize::from([0, 2, 3, 5].contains(&page))
+                );
+            }
+            cache_ref.cache.read().check_residency();
+        });
+    }
+
+    #[rstest]
+    #[case::read(false)]
+    #[case::read_ranges(true)]
+    fn test_prune_during_read_keeps_pruned_pages_out(#[case] batched: bool) {
+        deterministic::Runner::default().start(|_| async move {
+            const PAGES: u64 = 4;
+            const BOUND: u64 = 3;
+            let (blob, mut opens) = GatedBlob::new(PAGES as usize);
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(16));
+            let lease = PageLease::new(cache_ref.clone());
+            let id = lease.id();
+            let view = full_view(&blob, &lease, PAGES);
+
+            // The read starts before the prune, so it reads every page through the cache.
+            let page_len = PAGE_SIZE.get() as usize;
+            let mut buf = vec![0u8; PAGES as usize * page_len];
+            {
+                let mut read = pin!(async {
+                    if batched {
+                        let ranges: Vec<_> = (0..PAGES)
+                            .map(|page| (page * PAGE_SIZE_U64, page_len))
+                            .collect();
+                        view.read_ranges_into(&mut buf, &ranges).await.map(|_| ())
+                    } else {
+                        view.read_into(&mut buf, 0).await
+                    }
+                });
+                assert!(poll!(read.as_mut()).is_pending());
+                assert_eq!(blob.reads_of(0), 1);
+
+                // Prune while the read of page 0 is in flight, then let every read finish.
+                lease.evict(BOUND * PAGE_SIZE_U64);
+                open(&mut opens);
+                read.await.unwrap();
+            }
+            for (i, byte) in buf.iter().enumerate() {
+                assert_eq!(*byte, (i / page_len) as u8, "byte {i}");
+            }
+
+            // Only the page at the bound was cached.
+            for page in 0..PAGES {
+                assert_eq!(is_cached(&cache_ref, id, page), page == BOUND);
+                assert_eq!(blob.reads_of(page as usize), 1);
+            }
+            cache_ref.cache.read().check_residency();
+        });
+    }
+
     impl Cache {
         /// Check that the residency lists mirror the cache. Each list visits only live slots of
-        /// its blob and links each slot back to its predecessor. Every live slot is in exactly one
-        /// list, and every free slot is unlinked.
+        /// its blob, links each slot back to its predecessor, and spans its recorded length. Every
+        /// live slot is in exactly one list, every free slot is unlinked, no page lies below its
+        /// blob's pruning bound, and no retired blob keeps a bound.
         fn check_residency(&self) {
             let links = &self.residency.links;
             let mut listed = vec![false; links.len()];
-            for (&blob_id, &head) in &self.residency.heads {
+            for (&blob_id, list) in &self.residency.lists {
                 let mut prev = NONE;
-                let mut cursor = Some(Widen::widen(head));
+                let mut len = 0;
+                let mut cursor = Some(Widen::widen(list.head));
                 while let Some(slot) = cursor {
                     assert!(!listed[slot], "slot {slot} must be listed once");
                     listed[slot] = true;
@@ -5301,34 +6269,40 @@ mod tests {
                     );
                     assert_eq!(links[slot].prev, prev, "slot {slot} must link back");
                     prev = u32::try_from(slot).unwrap();
-                    cursor = (links[slot].next != NONE).then(|| Widen::widen(links[slot].next));
+                    len += 1;
+                    cursor = self.residency.next(slot);
                 }
+                assert_eq!(
+                    list.len, len,
+                    "blob {blob_id} must record its list's length"
+                );
             }
             for (slot, &link) in links.iter().enumerate() {
-                if self.cache.key_at(slot).is_some() {
+                if let Some(&(blob_id, page_num)) = self.cache.key_at(slot) {
                     assert!(listed[slot], "live slot {slot} must be in a list");
+                    let bound = self.pruning_bound(blob_id);
+                    assert!(page_num >= bound, "page {page_num} must not be pruned");
                 } else {
                     assert_eq!(link, UNLINKED, "free slot {slot} must be unlinked");
                 }
             }
-        }
-
-        /// How many of `blob_id`'s pages are resident.
-        fn resident(&self, blob_id: u64) -> usize {
-            (0..self.cache.capacity())
-                .filter_map(|slot| self.cache.key_at(slot))
-                .filter(|&&(owner, _)| owner == blob_id)
-                .count()
+            for blob_id in &self.retired {
+                assert!(
+                    !self.pruned.contains_key(blob_id),
+                    "retired blob {blob_id} must not keep a bound"
+                );
+            }
         }
     }
 
     #[test]
     fn test_residency_mirrors_cache_under_random_operations() {
-        // Random fills, prefetch fills, expectations, hits, retirements, and clears drive Clock2Q+
-        // through Ghost admission and eviction at several small capacities, so pages displace
-        // each other within and across blobs. A retired blob is replaced by one with a fresh id,
-        // as a reopened blob is. The lists must mirror the cache after each operation, and a
-        // retired blob's pages only leave.
+        // Random fills, prefetch fills, expectations, hits, removals, prunes, retirements, and
+        // clears drive Clock2Q+ through Ghost admission and eviction at several small capacities,
+        // so pages displace each other within and across blobs. Prunes both walk lists and remove
+        // pages by key. A retired blob is replaced by one with a fresh id, as a reopened blob is.
+        // The lists must mirror the cache after each operation, and a retired blob's pages only
+        // leave.
         const BLOBS: usize = 3;
         const PAGES: u64 = 12;
         let page = vec![0u8; PAGE_SIZE.widen()];
@@ -5354,9 +6328,17 @@ mod tests {
                     45..55 => {
                         cache_ref.cache.write().expect(blob_id, page_num);
                     }
-                    55..96 => {
+                    55..80 => {
                         cache_ref.is_cached(blob_id, page_num);
                     }
+                    80..92 => {
+                        CacheRef::evict_range(
+                            cache_ref.cache.write(),
+                            blob_id,
+                            page_num..page_num + 1,
+                        );
+                    }
+                    92..96 => cache_ref.evict(blob_id, page_num * PAGE_SIZE_U64),
                     96..99 => {
                         cache_ref.retire(blob_id);
                         retired.push((blob_id, capacity));
@@ -5367,7 +6349,7 @@ mod tests {
                 let cache = cache_ref.cache.read();
                 cache.check_residency();
                 for (blob_id, resident) in &mut retired {
-                    let now = cache.resident(*blob_id);
+                    let now = cache.residency.len(*blob_id);
                     assert!(now <= *resident, "retired blob {blob_id} must not grow");
                     *resident = now;
                 }
@@ -5384,7 +6366,7 @@ mod tests {
             assert!(
                 retired
                     .iter()
-                    .all(|&(blob_id, _)| cache.resident(blob_id) == 0)
+                    .all(|&(blob_id, _)| cache.residency.len(blob_id) == 0)
             );
         }
     }
@@ -5482,11 +6464,166 @@ mod tests {
         }
 
         let mut buf = vec![sentinel; len];
-        let count = cache_ref.read_cached(blob_id, &mut buf, logical_offset);
+        let count = cache_ref.read_cached(blob_id, UninitSlice::new(&mut buf), logical_offset);
         assert_eq!(count, expected_count);
 
         // The satisfied prefix holds cached bytes; everything past the first fault is untouched.
         assert_eq!(buf[..count], expected_cached_bytes(logical_offset, count));
         assert!(buf[count..].iter().all(|b| *b == sentinel));
+    }
+
+    /// Full pages below the tail of a [filled_view].
+    const FILLED_PAGES: u64 = 4;
+
+    /// Offset of the tail of a [filled_view].
+    const FILLED_TAIL_OFFSET: u64 = FILLED_PAGES * PAGE_SIZE_U64;
+
+    /// Byte no page or tail of these tests holds, used to prefill caller buffers.
+    const STALE: u8 = 0xEE;
+
+    /// The tail of a [filled_view].
+    fn filled_tail() -> Vec<u8> {
+        (0..300).map(|i| 0x80 + (i % 64) as u8).collect()
+    }
+
+    /// A view of [FILLED_PAGES] pages, page `i` filled with byte `i`, followed by `tail`.
+    fn filled_view<'a, B: Blob>(
+        blob: &'a Arc<B>,
+        lease: &'a PageLease,
+        tail: &'a [u8],
+    ) -> View<'a, B> {
+        View {
+            blob,
+            lease,
+            size: FILLED_TAIL_OFFSET + tail.len() as u64,
+            tail_offset: FILLED_TAIL_OFFSET,
+            tail: Tail::Sealed(tail),
+        }
+    }
+
+    /// The bytes a [filled_view] over `tail` holds at `offset..offset + len`.
+    fn filled_bytes(tail: &[u8], offset: u64, len: usize) -> Vec<u8> {
+        (offset..offset + len as u64)
+            .map(|o| {
+                o.checked_sub(FILLED_TAIL_OFFSET)
+                    .map_or((o / PAGE_SIZE_U64) as u8, |in_tail| tail[in_tail as usize])
+            })
+            .collect()
+    }
+
+    /// An empty buffer of `capacity` bytes that all hold [STALE], like a reused buffer.
+    fn stale_buf(capacity: usize) -> IoBufMut {
+        let mut buf = IoBufMut::from(vec![STALE; capacity]);
+        buf.clear();
+        buf
+    }
+
+    /// Compare every byte `read_at` returns for the range. An unwritten byte is an
+    /// uninitialized read, which Miri reports.
+    async fn assert_read_at<B: Blob>(view: View<'_, B>, tail: &[u8], offset: u64, len: usize) {
+        let got = view.read_at(offset, len).await.unwrap().coalesce();
+        assert_eq!(got.as_ref(), filled_bytes(tail, offset, len));
+    }
+
+    /// Compare every byte `read_up_to` returns when asked for more than the range, into a
+    /// buffer that holds [STALE] and into a new one. An unwritten byte keeps [STALE] in the
+    /// first and is an uninitialized read, which Miri reports, in the second.
+    async fn assert_read_up_to<B: Blob>(view: View<'_, B>, tail: &[u8], offset: u64, len: usize) {
+        let want = len + 5;
+        let available = (view.size - offset).min(want as u64) as usize;
+        for buf in [stale_buf(want), IoBufMut::with_capacity(want)] {
+            let result = view.read_up_to(offset, want, buf).await;
+            if available == 0 {
+                assert!(matches!(result, Err(Error::BlobInsufficientLength)));
+                continue;
+            }
+            let (buf, read) = result.unwrap();
+            assert_eq!(read, available);
+            assert_eq!(buf.as_ref(), filled_bytes(tail, offset, available));
+        }
+    }
+
+    /// Every byte `read_at` and `read_up_to` return was written, whichever of the tail, the
+    /// cache, and the blob served it.
+    #[commonware_macros::test_group("miri")]
+    #[rstest]
+    // A one-page cache evicts on every miss.
+    #[case::one_page(1, &[])]
+    // A larger cache starts cold.
+    #[case::cold(8, &[])]
+    // Alternate pages are cached, so hits and misses interleave within one read.
+    #[case::alternate_pages_cached(8, &[0, 2])]
+    #[test_traced]
+    fn test_view_reads_write_every_returned_byte(
+        #[case] capacity: usize,
+        #[case] cached: &'static [u64],
+    ) {
+        deterministic::Runner::default().start(|_| async move {
+            let tail = filled_tail();
+            let size = FILLED_TAIL_OFFSET + tail.len() as u64;
+            let ranges = [
+                // Inside the tail, inside one page, and across a page boundary.
+                (FILLED_TAIL_OFFSET + 7, 100),
+                (0, PAGE_SIZE.get() as usize),
+                (PAGE_SIZE_U64 - 3, 6),
+                // Across the last page and the tail, and the whole blob.
+                (FILLED_TAIL_OFFSET - 24, 74),
+                (0, size as usize),
+                // Empty, inside the blob and at its end.
+                (5, 0),
+                (size, 0),
+            ];
+
+            // Each read starts from a fresh cache holding only the `cached` pages.
+            for (offset, len) in ranges {
+                for up_to in [false, true] {
+                    let (blob, mut opens) = GatedBlob::new(FILLED_PAGES as usize);
+                    open(&mut opens);
+                    let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(capacity));
+                    let lease = PageLease::new(cache_ref.clone());
+                    for &page in cached {
+                        read_first_byte(&blob, &cache_ref, page).await.unwrap();
+                    }
+                    let view = filled_view(&blob, &lease, &tail);
+                    if up_to {
+                        assert_read_up_to(view, &tail, offset, len).await;
+                    } else {
+                        assert_read_at(view, &tail, offset, len).await;
+                    }
+                }
+            }
+        });
+    }
+
+    /// `read_at` served by another reader's fetch and batch still returns only written bytes.
+    #[commonware_macros::test_group("miri")]
+    #[test_traced]
+    fn test_view_read_at_joins_other_readers() {
+        deterministic::Runner::default().start(|_| async move {
+            let tail = filled_tail();
+            let len = FILLED_TAIL_OFFSET as usize + tail.len();
+            let (blob, mut opens) = GatedBlob::new(FILLED_PAGES as usize);
+            let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(8));
+            let lease = PageLease::new(cache_ref.clone());
+            let view = filled_view(&blob, &lease, &tail);
+
+            // A fetch of page 0 and a batch of pages 1-3 are in flight.
+            let mut fetch = pin!(read_first_byte(&blob, &cache_ref, 0));
+            assert!(poll!(fetch.as_mut()).is_pending());
+            let mut batch = pin!(read_first_bytes(&blob, &cache_ref, &[1, 2, 3]));
+            assert!(poll!(batch.as_mut()).is_pending());
+
+            // The read joins them instead of reading any page again.
+            let mut read = pin!(view.read_at(0, len));
+            assert!(poll!(read.as_mut()).is_pending());
+            open(&mut opens);
+            let got = read.await.unwrap().coalesce();
+            assert_eq!(got.as_ref(), filled_bytes(&tail, 0, len));
+            assert_eq!(fetch.await.unwrap(), 0);
+            assert_eq!(batch.await.unwrap(), [1, 2, 3]);
+            for page in 0..FILLED_PAGES as usize {
+                assert_eq!(blob.reads_of(page), 1);
+            }
+        });
     }
 }

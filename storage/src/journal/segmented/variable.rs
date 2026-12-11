@@ -2093,10 +2093,13 @@ mod tests {
             {
                 let fut = replay.next();
                 futures::pin_mut!(fut);
-                assert!(
-                    futures::poll!(fut.as_mut()).is_pending(),
-                    "repair must suspend on the gated sync"
-                );
+                while pending.calls() == 0 {
+                    assert!(
+                        futures::poll!(fut.as_mut()).is_pending(),
+                        "repair must suspend on the gated sync"
+                    );
+                    commonware_runtime::reschedule().await;
+                }
             }
             release_pending_syncs(&pending);
 
