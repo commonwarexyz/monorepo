@@ -2,9 +2,10 @@
 //! choices.
 //!
 //! A leader proposes, for each chain, the highest certificate this node holds above the parent's
-//! tip and, under the endorsed policy, its contiguous DA-voted suffix. A vote body answers a
-//! leader block chain by chain with the position this node's DA choices support and any extension
-//! beyond it, bounded by that chain's extension bound.
+//! tip and its contiguous DA-voted suffix, or under the tip-anchored policy the parent's tip and
+//! the suffix reaching the same block. A vote body answers a leader block chain by chain with the
+//! position this node's DA choices support and any extension beyond it, bounded by that chain's
+//! extension bound.
 
 use super::{
     chain::{ChainError, ChainState},
@@ -117,8 +118,9 @@ pub(crate) enum VoteBodyProgress<D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> ChainState<S, D> {
-    /// Builds a proposal from the highest held certificate and the policy's suffix, bounded by the
-    /// chain's pipeline depth.
+    /// Builds a proposal from the highest held certificate and its DA-voted suffix, bounded by the
+    /// chain's pipeline depth, anchored at `tip` instead under the tip-anchored policy when the
+    /// suffix from `tip` reaches the same block.
     pub(crate) fn propose_chain(
         &self,
         tip: BlockRef<D>,
@@ -137,18 +139,14 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
                     .map(|certificate| (certificate, certified.block))
             });
         let depth = self.chain_limits(tip.chain())?.pipeline_depth() as usize;
-        let budget = match self.proposal_policy {
-            ProposalPolicy::Endorsed | ProposalPolicy::TipAnchored => depth,
-            ProposalPolicy::Certified => 0,
-        };
         let (anchor, payloads) = match certified {
             Some((certificate, block)) => {
-                let (payloads, top) = Self::da_voted_path(&state.local_da_votes, block, budget);
+                let (payloads, top) = Self::da_voted_path(&state.local_da_votes, block, depth);
                 // The tip's path reaches the same block only through the certified one, since
                 // each block names its parent. Anchoring there proposes the same tip without
                 // carrying the certificate.
                 let from_tip = (self.proposal_policy == ProposalPolicy::TipAnchored)
-                    .then(|| Self::da_voted_path(&state.local_da_votes, tip, budget))
+                    .then(|| Self::da_voted_path(&state.local_da_votes, tip, depth))
                     .filter(|(_, reached)| *reached == top);
                 match from_tip {
                     Some((payloads, _)) => (Anchor::Tip(tip), payloads),
@@ -157,7 +155,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             }
             None => (
                 Anchor::Tip(tip),
-                Self::da_voted_path(&state.local_da_votes, tip, budget).0,
+                Self::da_voted_path(&state.local_da_votes, tip, depth).0,
             ),
         };
         ChainProposal::new(tip.chain(), anchor, payloads, depth).map_err(|_| ChainError::Context)
