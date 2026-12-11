@@ -46,12 +46,29 @@
 //! record on the worker's thread tracks its spawns, so the placement adds no
 //! state to the run queue.
 //!
-//! [`Shift`] checks the global queue first every [global queue interval] picks.
-//! Other picks try the local queue first. An empty local queue prompts a global
-//! take if its mirror is nonzero, and an empty global take falls back to the
-//! local queue. A global take appends a batch only when the run queue has room
-//! below half full. A worker whose run queue stays at least half full can take
-//! at most one global runnable per interval.
+//! [`Shift`] checks the global queue first on forced picks, at most [global
+//! queue interval] picks apart. A worker whose polls are long gets them sooner:
+//! each forced pick that finds the global queue nonempty reads the clock once,
+//! and the next countdown is scaled so that forced picks come about
+//! [`GLOBAL_CHECK`] apart, shrinking at once, growing at most to twice the
+//! picks since the last reading, and never below [`MIN_SPAN`] picks, so the run
+//! queue keeps every other pick. A forced pick that finds the global queue
+//! empty reads no clock, unless pacing has cut the span and an interval of
+//! picks has passed since the last reading, so a cut span recovers while the
+//! global queue stays empty. The first reading, and the first after an idle
+//! wait, only starts the measurement, and an idle wait doubles a cut span
+//! toward the interval. Other picks try the local queue first. An empty local
+//! queue prompts a global take if its mirror is nonzero, and an empty global
+//! take falls back to the local queue. A global take appends a batch only when
+//! the run queue has room below half full. A forced pick whose countdown a
+//! measured rate of long polls has cut below the interval, by a worker with
+//! peers whose run queue holds at most one runnable, takes only the runnable it
+//! polls next ([`Pool::take_one`]): what else it took would wait behind that
+//! runnable's next poll, alone where no thief takes it, while workers with
+//! shorter polls reach the global queue sooner. Its next take moves a share
+//! again, so a worker whose every poll is long still drains a stream of global
+//! work. A worker whose run queue stays at least half full can take at most one
+//! global runnable per forced pick.
 //!
 //! [global queue interval]: crate::iouring::Config::with_global_queue_interval
 //!
@@ -93,19 +110,22 @@
 //! share is one runnable more than an even split between the workers, within
 //! the cap above, and that cap also bounds a take's work under the lock to half
 //! a run queue and one runnable more. Runnables a thief offered (see
-//! [Stealing](#stealing)), or a poll's first two spawns exported as a pair
-//! (see [Placement](#placement)), form a range that a share stops before, and
-//! a take in that range moves only the runnable the caller polls next.
-//! Ordinary shares resume after it. The mirror is stored only under the lock,
-//! so its stores follow the queue's own order. A take stores it after its
-//! pushes into the run queue, so a worker that reads the length a take left
-//! also sees the runnables it moved.
+//! [Stealing](#stealing)), or a poll's first two spawns exported as a pair (see
+//! [Placement](#placement)), form a range that a share stops before, and a take
+//! in that range moves only the runnable the caller polls next. Ordinary shares
+//! resume after it. A paced take of one ([`Pool::take_one`]) pops only the
+//! oldest runnable (see [Placement](#placement)). The mirror is stored only
+//! under the lock, so its stores follow the queue's own order. A take stores it
+//! after its pushes into the run queue, so a worker that reads the length a
+//! take left also sees the runnables it moved.
 //!
 //! ```text
 //! push   lock, refuse if closed, append, store the length, unlock, fence,
 //!        wake
 //! take   load the length (zero: done), lock, move a share into the run queue,
 //!        or only one runnable in the offered range, store the length, unlock
+//! pop    load the length (zero: done), lock, take only the oldest, counting
+//!        it against the offered range, store the length, unlock
 //! offer  as push, into the offered range
 //! close  lock, refuse later pushes, store zero, take the rest, unlock,
 //!        discard what was taken
@@ -227,7 +247,11 @@ use crate::iouring::engine::{
     park::Parker,
 };
 use crossbeam_utils::CachePadded;
-use std::{iter, sync::Arc, time::Instant};
+use std::{
+    iter, mem,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "loom")] {
@@ -241,6 +265,18 @@ cfg_if::cfg_if! {
 /// lone runnable wakes no one, even a spawned one that a searching worker could
 /// steal: its owner usually polls it next, sooner than a woken peer could.
 pub const KICK: usize = 2;
+
+/// Time a busy pool worker aims to leave between forced checks of the global
+/// queue, so global work waits about as long behind long polls as behind short
+/// ones. The configured interval still bounds the picks between them.
+pub const GLOBAL_CHECK: Duration = Duration::from_micros(200);
+
+/// [`GLOBAL_CHECK`] in nanoseconds, for pacing's integer arithmetic.
+const GLOBAL_CHECK_NANOS: u64 = GLOBAL_CHECK.as_nanos() as u64;
+
+/// Fewest picks between forced checks of the global queue, so a worker keeps
+/// polling its own run queue at least every other pick while global work waits.
+pub const MIN_SPAN: u32 = 2;
 
 /// Why a runnable is delivered, which decides whether a pool worker keeps it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -473,6 +509,14 @@ impl Pool {
         !self.queues.global().is_empty()
     }
 
+    /// Take only the oldest global runnable, ordinary or offered, for the
+    /// caller to poll next, queueing nothing.
+    #[inline]
+    #[must_use]
+    pub fn take_one(&self) -> Option<Runnable> {
+        self.queues.global().pop()
+    }
+
     /// Take a share of the global queue: one runnable more than an even split
     /// between the workers, stopping before the range of offered runnables, or
     /// only the oldest within that range, as [`Global::take`] describes. The
@@ -684,69 +728,188 @@ pub enum Pick {
     Ready(Runnable),
     /// The run queue and the global queue's mirror were both empty.
     Empty,
-    /// Take a share of the global queue, through [`Shift::take_global`]: the
-    /// countdown ran out, or the run queue was empty and the mirror was not.
-    Global,
+    /// Take from the global queue, through [`Shift::take_global`]: the
+    /// countdown ran out or the run queue was empty, and the mirror was
+    /// nonzero.
+    Global {
+        /// Whether the countdown ran out after a measured rate of long polls
+        /// cut it below the interval.
+        paced: bool,
+    },
 }
 
 /// One pool worker's pick cadence for one drive loop: how many picks are left
-/// before the one that looks at the global queue first, and the policy of that
-/// fallback. It names no worker state, so the caller supplies the run queue pop
-/// and keeps its own borrow scope around it.
+/// before the one that looks at the global queue first, how far apart those
+/// forced picks come, and the policy of that fallback. It names no worker
+/// state, so the caller supplies the run queue pop and keeps its own borrow
+/// scope around it.
 pub struct Shift<'a> {
     /// The worker's pool.
     pool: &'a Pool,
     /// Picks left until the one that looks at the pool's global queue first.
     until_global: u32,
-    /// Configured interval between forced global checks. An empty run queue
-    /// can trigger an earlier check.
+    /// Configured interval, the most picks between forced global checks. An
+    /// empty run queue can trigger an earlier check.
     interval: u32,
+    /// Picks between the last forced check and the next, paced by time
+    /// between [`MIN_SPAN`] and `interval`.
+    span: u32,
+    /// When pacing last read the clock, or `None` before the first reading
+    /// and after an idle wait.
+    checked: Option<Instant>,
+    /// Picks of the forced checks since that reading that read no clock.
+    skipped: u64,
+    /// Whether the last global take moved only the runnable polled next, so
+    /// that the next one moves a share.
+    took_one: bool,
 }
 
 impl<'a> Shift<'a> {
     /// A cadence for a worker of `pool` that looks at the global queue first
-    /// every `interval` picks. `interval` must be nonzero.
+    /// at most every `interval` picks, and about every [`GLOBAL_CHECK`] when
+    /// its polls are long. `interval` must be nonzero.
     pub const fn new(pool: &'a Pool, interval: u32) -> Self {
         Self {
             pool,
             until_global: interval,
             interval,
+            span: interval,
+            checked: None,
+            skipped: 0,
+            took_one: false,
         }
     }
 
-    /// Pick what to poll next: the global queue every `interval` picks,
-    /// otherwise what `pop` returns from the worker's run queue, otherwise the
-    /// global queue if its mirror is nonzero. A forced pick neither pops nor
-    /// reads the mirror here, and a local hit reads no mirror.
+    /// Pick what to poll next: the global queue when the countdown runs out and
+    /// its mirror is nonzero, otherwise what `pop` returns from the worker's
+    /// run queue, otherwise the global queue if its mirror is nonzero. A forced
+    /// pick reads the mirror, and the clock only as [`Self::force`] describes.
+    /// A local hit between forced picks reads neither.
     // The worker's drive loop is instantiated in the caller's crate, so its
     // common pick path needs to be available for inlining there.
     #[inline]
     pub fn step(&mut self, pop: impl FnOnce() -> Option<Runnable>) -> Pick {
-        // The interval counts every pick, so runnables queued here cannot keep
+        // The countdown counts every pick, so runnables queued here cannot keep
         // the global queue waiting however fast they requeue. A countdown keeps
-        // a division off this path.
+        // a division and the clock off this path.
         self.until_global -= 1;
-        if self.until_global == 0 {
-            self.until_global = self.interval;
-            return Pick::Global;
+        if self.until_global == 0
+            && let Some(paced) = self.force()
+        {
+            return Pick::Global { paced };
         }
         if let Some(runnable) = pop() {
             return Pick::Ready(runnable);
         }
         if self.pool.has_global() {
-            Pick::Global
+            Pick::Global { paced: false }
         } else {
             Pick::Empty
         }
     }
 
+    /// The forced pick, once the countdown has run out: restart the countdown
+    /// from the span, and return whether the pick is paced if the global
+    /// queue's mirror is nonzero, so the pick takes from it, or `None` if it is
+    /// zero. A pick that finds the mirror nonzero reads the clock to pace the
+    /// span. One that finds it zero reads the clock only while pacing holds the
+    /// span below the interval and an interval of picks has passed since the
+    /// last reading, so a span cut by long polls recovers while the global
+    /// queue stays empty, and a span at the interval reads no clock. Out of
+    /// line, so the inlined pick stays a decrement, a branch and a pop.
+    #[cold]
+    #[inline(never)]
+    fn force(&mut self) -> Option<bool> {
+        let global = self.pool.has_global();
+        let overdue = self.span < self.interval
+            && self.skipped.saturating_add(u64::from(self.span)) >= u64::from(self.interval);
+        let paced = if global || overdue {
+            self.pace()
+        } else {
+            // Nothing to take and no reading due, so no clock. The span's picks
+            // count toward the next reading's rate.
+            self.skipped = self.skipped.saturating_add(u64::from(self.span));
+            false
+        };
+        self.until_global = self.span;
+        global.then_some(paced)
+    }
+
+    /// Read the clock and rescale the span from the picks per time since the
+    /// last reading, so that forced picks come about [`GLOBAL_CHECK`] apart.
+    /// Returns whether a measured rate is below the interval, so recent polls
+    /// were long. An interval of [`MIN_SPAN`] or less is never paced and reads
+    /// no clock.
+    fn pace(&mut self) -> bool {
+        if self.interval <= MIN_SPAN {
+            return false;
+        }
+        self.pace_at(Instant::now())
+    }
+
+    /// [`Self::pace`] with the clock read at `now`. The span shrinks at once,
+    /// grows at most to twice the picks since the last reading, and stays
+    /// between [`MIN_SPAN`] and the configured interval, so short polls keep
+    /// the interval and a cut span recovers at once after many short picks. The
+    /// first reading, and the first after an idle wait (see [`Self::rest`]),
+    /// only starts the measurement and keeps the span. Such a reading is not
+    /// paced.
+    fn pace_at(&mut self, now: Instant) -> bool {
+        let picks = mem::take(&mut self.skipped).saturating_add(u64::from(self.span));
+        let Some(checked) = self.checked.replace(now) else {
+            return false;
+        };
+
+        // Nanoseconds as u64 cover centuries, and the products saturate
+        // rather than wrap.
+        let elapsed = now.saturating_duration_since(checked).as_nanos();
+        let elapsed = u64::try_from(elapsed).unwrap_or(u64::MAX).max(1);
+        let rate = picks
+            .saturating_mul(GLOBAL_CHECK_NANOS)
+            .saturating_add(elapsed / 2)
+            / elapsed;
+        let span = rate.min(picks.saturating_mul(2));
+        self.span = span.clamp(MIN_SPAN.into(), self.interval.into()) as u32;
+        rate < u64::from(self.interval)
+    }
+
+    /// Forget the time since the last clock reading after an idle wait, whose
+    /// length says nothing about the polls, so the next reading only restarts
+    /// the measurement. The span doubles toward the interval and the countdown
+    /// restarts from it, so a worker idle between bursts returns to the
+    /// interval rather than keep a span it can no longer measure.
+    #[inline]
+    pub fn rest(&mut self) {
+        self.checked = None;
+        self.skipped = 0;
+        self.span = self.span.saturating_mul(2).min(self.interval);
+        self.until_global = self.span;
+    }
+
     /// Return the oldest global runnable and append the rest of its capped
-    /// share to `ready`, the worker's run queue. Fall back to the oldest run
-    /// queue runnable if the global queue was empty.
+    /// share to `ready`, the worker's run queue. A `paced` pick (see
+    /// [`Pick::Global`]) by a worker with peers whose run queue holds at most
+    /// one runnable takes only the oldest, unless its last take did so too.
+    /// Fall back to the oldest run queue runnable if the global queue was
+    /// empty.
     #[inline]
     #[must_use]
-    pub fn take_global(&self, ready: &mut Ready) -> Option<Runnable> {
-        self.pool.take(ready).or_else(|| ready.pop())
+    pub fn take_global(&mut self, ready: &mut Ready, paced: bool) -> Option<Runnable> {
+        // A share queued behind a lone runnable whose recent polls were long
+        // waits for that runnable's next poll, where no thief takes it, while
+        // a peer with shorter polls may reach the global queue sooner. Such a
+        // take moves only the runnable polled next. The take after it moves a
+        // share again, so a worker whose every poll is long still drains a
+        // stream of global work faster than one runnable per forced pick, and
+        // a worker without peers always takes a share.
+        let one = paced && !self.took_one && ready.len() <= 1 && self.pool.workers() > 1;
+        self.took_one = one;
+        let runnable = if one {
+            self.pool.take_one()
+        } else {
+            self.pool.take(ready)
+        };
+        runnable.or_else(|| ready.pop())
     }
 
     /// Both steps of a pick on a bare run queue, for models that drive the real
@@ -757,7 +920,7 @@ impl<'a> Shift<'a> {
         match self.step(|| ready.pop()) {
             Pick::Ready(runnable) => Some(runnable),
             Pick::Empty => None,
-            Pick::Global => self.take_global(ready),
+            Pick::Global { paced } => self.take_global(ready, paced),
         }
     }
 }
@@ -1133,6 +1296,10 @@ pub mod tests {
         }
         tasks.extend((0..2).map(|_| push(&pool, &set)));
         let mut shift = Shift::new(&pool, 3);
+
+        // A last check in the future reads as no time elapsed, so pacing keeps
+        // the interval however slowly this test runs.
+        shift.checked = Some(Instant::now() + Duration::from_secs(3600));
         let mut pick = |ready: &mut Ready| {
             shift
                 .next(ready)
@@ -1174,6 +1341,333 @@ pub mod tests {
         }
         pool.close();
         for task in tasks {
+            task.clear();
+        }
+    }
+
+    /// Pacing scales the countdown so forced picks come about
+    /// [`GLOBAL_CHECK`] apart: it shrinks at once after long polls, grows at
+    /// most to twice the picks since the last reading, and stays between
+    /// [`MIN_SPAN`] and the interval. An interval of [`MIN_SPAN`] or less is
+    /// never paced.
+    #[test]
+    fn test_pace_scales_the_countdown_by_time() {
+        let pool = pool(2);
+        let mut shift = Shift::new(&pool, 31);
+
+        // Each reading comes the given time after the last one.
+        let start = Instant::now();
+        let read = |shift: &mut Shift<'_>, micros| {
+            shift.checked = Some(start);
+            shift.pace_at(start + Duration::from_micros(micros));
+            shift.span
+        };
+
+        // Thirty-one polls of 100 us cut the countdown to two picks.
+        assert_eq!(read(&mut shift, 3_100), 2);
+
+        // Two short picks double it, not more.
+        assert_eq!(read(&mut shift, 20), 4);
+
+        // Polls of 25 us give eight picks for 200 us.
+        assert_eq!(read(&mut shift, 100), 8);
+
+        // Short polls grow it back to the interval and no further.
+        for expected in [16, 31, 31] {
+            assert_eq!(read(&mut shift, 10), expected);
+        }
+
+        // After a cut, many short picks restore the interval at once.
+        assert_eq!(read(&mut shift, 3_100), 2);
+        shift.skipped = 60;
+        assert_eq!(read(&mut shift, 10), 31);
+
+        // The first reading only starts the measurement.
+        let mut shift = Shift::new(&pool, 31);
+        shift.pace_at(start);
+        assert_eq!(shift.span, 31);
+        assert_eq!(shift.checked, Some(start));
+
+        // An interval of MIN_SPAN reads no clock: a reading would cut it.
+        let mut shift = Shift::new(&pool, MIN_SPAN);
+        shift.checked = Some(start - Duration::from_secs(1));
+        shift.pace();
+        assert_eq!(shift.span, MIN_SPAN);
+        assert_eq!(shift.checked, Some(start - Duration::from_secs(1)));
+
+        // Only a measured rate below the interval is paced.
+        let mut shift = Shift::new(&pool, 31);
+        assert!(!shift.pace_at(start));
+        assert!(shift.pace_at(start + Duration::from_micros(3_100)));
+        assert!(!shift.pace_at(start + Duration::from_micros(3_110)));
+    }
+
+    /// A forced pick that finds the global queue empty at the interval reads no
+    /// clock and keeps the span, and the next reading paces by the picks of
+    /// all the forced picks since the last one. An idle wait relaxes the span,
+    /// and the next reading only restarts the measurement.
+    #[test]
+    fn test_pace_counts_the_picks_of_skipped_checks() {
+        let pool = pool(2);
+        let mut shift = Shift::new(&pool, 31);
+
+        // Two forced picks find nothing: 62 picks counted, no reading.
+        let start = Instant::now();
+        shift.checked = Some(start);
+        for _ in 0..62 {
+            assert!(matches!(shift.step(|| None), Pick::Empty));
+        }
+        assert_eq!(shift.span, 31);
+        assert_eq!(shift.skipped, 62);
+        assert_eq!(shift.checked, Some(start));
+
+        // The next reading counts them: 93 picks in 1.86 ms give ten for
+        // 200 us, where the last span's 31 alone would give about three.
+        shift.pace_at(start + Duration::from_micros(1_860));
+        assert_eq!(shift.span, 10);
+        assert_eq!(shift.skipped, 0);
+
+        // An idle wait doubles the span toward the interval and restarts the
+        // countdown from it, and the next reading keeps the span.
+        shift.rest();
+        assert_eq!((shift.span, shift.until_global), (20, 20));
+        shift.pace();
+        assert_eq!(shift.span, 20);
+        assert!(shift.checked.is_some());
+    }
+
+    /// A span cut by long polls recovers while the global queue stays empty:
+    /// once an interval of picks has passed since the last reading, a forced
+    /// pick that finds nothing reads the clock, and short picks restore the
+    /// interval. At the interval, such picks read no clock.
+    #[test]
+    fn test_cut_span_recovers_while_the_global_queue_is_empty() {
+        let pool = pool(2);
+        let mut shift = Shift::new(&pool, 31);
+
+        // Long polls cut the span to two picks.
+        let start = Instant::now();
+        shift.checked = Some(start);
+        shift.pace_at(start + Duration::from_micros(3_100));
+        assert_eq!(shift.span, MIN_SPAN);
+        shift.until_global = MIN_SPAN;
+
+        // Short picks with nothing to take. A last reading in the future reads
+        // as no time elapsed, however slowly this test runs.
+        shift.checked = Some(Instant::now() + Duration::from_secs(3600));
+        for _ in 0..64 {
+            assert!(matches!(shift.step(|| None), Pick::Empty));
+        }
+        assert_eq!(shift.span, 31);
+
+        // At the interval, a forced pick that finds nothing reads no clock.
+        let checked = shift.checked;
+        for _ in 0..62 {
+            assert!(matches!(shift.step(|| None), Pick::Empty));
+        }
+        assert_eq!(shift.checked, checked);
+    }
+
+    /// An idle wait doubles a cut span toward the interval and restarts the
+    /// countdown from it, so a worker idle between bursts returns to the
+    /// interval.
+    #[test]
+    fn test_rest_relaxes_a_cut_span() {
+        let pool = pool(2);
+        let mut shift = Shift::new(&pool, 31);
+        let start = Instant::now();
+        shift.checked = Some(start);
+        shift.pace_at(start + Duration::from_micros(3_100));
+        assert_eq!(shift.span, MIN_SPAN);
+        for span in [4, 8, 16, 31, 31] {
+            shift.rest();
+            assert_eq!((shift.span, shift.until_global), (span, span));
+            assert_eq!(shift.checked, None);
+        }
+    }
+
+    /// A global pick whose queue another worker empties before the take falls
+    /// back to the run queue.
+    #[test]
+    fn test_global_pick_falls_back_to_the_run_queue() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let mut ready = ready(&pool, 0);
+        let mut shift = Shift::new(&pool, 31);
+        let (local, runnable) = task(&set);
+        queue(&mut ready, runnable);
+        let global = push(&pool, &set);
+
+        // The run queue looks empty to this pick, and the mirror is nonzero.
+        assert!(matches!(shift.step(|| None), Pick::Global { .. }));
+        pool.pop().expect("the push is queued").discard();
+        let runnable = shift
+            .take_global(&mut ready, false)
+            .expect("the run queue holds one");
+        assert_eq!(task_of(&runnable).as_ptr(), local.as_ptr());
+        runnable.discard();
+
+        pool.close();
+        local.clear();
+        global.clear();
+    }
+
+    /// A worker idle between bursts does not lock into taking one runnable at
+    /// a time: an idle wait relaxes a cut span toward the interval, and the
+    /// first forced pick after it is unmeasured, so it takes a share.
+    #[test]
+    fn test_forced_take_after_an_idle_wait_takes_a_share() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let mut ready = ready(&pool, 0);
+        let mut shift = Shift::new(&pool, 31);
+        let mut tasks = Vec::new();
+
+        // Long polls cut the span to two picks.
+        let start = Instant::now();
+        shift.checked = Some(start);
+        assert!(shift.pace_at(start + Duration::from_micros(3_100)));
+
+        // Bursts of eight, each after an idle wait and taken by a forced pick
+        // with a lone runnable queued.
+        for span in [4, 8, 16, 31, 31] {
+            shift.rest();
+            assert_eq!(shift.span, span);
+            let (task, runnable) = task(&set);
+            queue(&mut ready, runnable);
+            tasks.push(task);
+            tasks.extend((0..8).map(|_| push(&pool, &set)));
+            shift.until_global = 1;
+            let first = shift.next(&mut ready).expect("the burst is taken");
+
+            // A share of five: one returned and four behind the lone runnable.
+            assert_eq!(ready.len(), 5, "span {span}");
+            first.discard();
+            while let Some(runnable) = ready.pop() {
+                runnable.discard();
+            }
+            while let Some(runnable) = pool.pop() {
+                runnable.discard();
+            }
+        }
+
+        pool.close();
+        for task in tasks {
+            task.clear();
+        }
+    }
+
+    /// A forced pick while recent polls were long takes only the oldest global
+    /// runnable if the run queue holds at most one runnable, and an even share
+    /// otherwise. A forced pick after short polls keeps the even share.
+    #[test]
+    fn test_paced_take_behind_a_lone_runnable_takes_one() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let mut ready = ready(&pool, 0);
+        let mut tasks = Vec::new();
+        let mut taken = Vec::new();
+
+        // Each case: runnables in the run queue, whether recent polls were
+        // long, and how many the forced pick moves out of eight global ones.
+        for (queued, long, moved) in [(1, true, 1), (0, true, 1), (2, true, 5), (1, false, 5)] {
+            for _ in 0..queued {
+                let (task, runnable) = task(&set);
+                queue(&mut ready, runnable);
+                tasks.push(task);
+            }
+            tasks.extend((0..8).map(|_| push(&pool, &set)));
+
+            // The next pick is forced, after one interval of short or long
+            // polls.
+            let mut shift = Shift::new(&pool, 31);
+            shift.until_global = 1;
+            shift.checked =
+                Some(Instant::now() - Duration::from_micros(if long { 3_100 } else { 10 }));
+            taken.push(
+                shift
+                    .next(&mut ready)
+                    .expect("the global queue is nonempty"),
+            );
+            assert_eq!(
+                ready.len(),
+                queued + moved - 1,
+                "{queued} queued, long {long}"
+            );
+
+            while let Some(runnable) = ready.pop() {
+                taken.push(runnable);
+            }
+            while let Some(runnable) = pool.pop() {
+                taken.push(runnable);
+            }
+        }
+
+        for runnable in taken {
+            runnable.discard();
+        }
+        pool.close();
+        for task in tasks {
+            task.clear();
+        }
+    }
+
+    /// A paced forced take that moved only one runnable is followed by one that
+    /// moves a share, and a worker without peers always takes a share.
+    #[test]
+    fn test_paced_take_of_one_does_not_repeat() {
+        // Workers, global runnables, and how many each of three paced forced
+        // takes behind an empty run queue moves.
+        for (workers, queued, moved) in [(2, 16, [1, 8, 1]), (1, 4, [4, 0, 0])] {
+            let pool = pool(workers);
+            let set = Tasks::new(1);
+            let mut ready = ready(&pool, 0);
+            let tasks: Vec<Task> = (0..queued).map(|_| push(&pool, &set)).collect();
+            let mut shift = Shift::new(&pool, 31);
+            for (take, expected) in moved.into_iter().enumerate() {
+                // The next pick is forced, after one interval of long polls.
+                shift.until_global = 1;
+                shift.checked = Some(Instant::now() - Duration::from_micros(3_100));
+                let runnable = shift.next(&mut ready);
+                let mut count = 0;
+                for runnable in runnable.into_iter().chain(iter::from_fn(|| ready.pop())) {
+                    runnable.discard();
+                    count += 1;
+                }
+                assert_eq!(count, expected, "{workers} workers, take {take}");
+            }
+            pool.close();
+            for task in tasks {
+                task.clear();
+            }
+        }
+    }
+
+    /// A take of one keeps the offered range in place: after it takes the
+    /// runnable queued before a pair and then the pair's first, a take returns
+    /// the pair's second alone, and the pushes after the pair get their
+    /// ordinary share.
+    #[test]
+    fn test_take_one_keeps_the_offered_range() {
+        let pool = pool(2);
+        let set = Tasks::new(1);
+        let older = push(&pool, &set);
+        let (first, first_runnable) = task(&set);
+        let (second, second_runnable) = task(&set);
+        pool.inject_pair(first_runnable, second_runnable);
+        let later = [push(&pool, &set), push(&pool, &set)];
+
+        let mut ready = ready(&pool, 0);
+        for task in [&older, &first] {
+            let runnable = pool.take_one().unwrap();
+            assert_eq!(task_of(&runnable).as_ptr(), task.as_ptr());
+            runnable.discard();
+        }
+        take_expecting(&pool, &mut ready, &second, 0);
+        take_expecting(&pool, &mut ready, &later[0], 1);
+        ready.pop().unwrap().discard();
+
+        for task in [older, first, second].into_iter().chain(later) {
             task.clear();
         }
     }
