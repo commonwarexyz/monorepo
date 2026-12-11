@@ -141,23 +141,24 @@ pub fn supports_validators(validators: u16) -> bool {
 /// ```
 ///
 /// The first epochs strictly increase, so each upgrade moves to the era the peer sets of the
-/// epochs before it already name ([Plan::peer_sets]).
+/// epochs before it already name ([Plan::peer_sets]). Only [Plan::new] builds a plan, so every
+/// plan has passed its checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Plan {
-    /// Number of heights in an epoch. It must exceed one.
-    pub epoch_length: NonZeroU64,
+    /// Number of heights in an epoch. It exceeds one.
+    epoch_length: NonZeroU64,
 
     /// First epoch of [Era::MlDsa] and [Dissemination::Coding] (`A`).
-    pub ml_dsa_epoch: Epoch,
+    ml_dsa_epoch: Epoch,
 
     /// First epoch of [Era::FnDsa] (`B`).
-    pub fn_dsa_epoch: Epoch,
+    fn_dsa_epoch: Epoch,
 
     /// First epoch of [Era::Rekeyed] (`C`).
-    pub rekeyed_epoch: Epoch,
+    rekeyed_epoch: Epoch,
 
     /// First epoch of [Era::MlKem1024] (`D`).
-    pub ml_kem_1024_epoch: Epoch,
+    ml_kem_1024_epoch: Epoch,
 }
 
 impl Plan {
@@ -184,6 +185,11 @@ impl Plan {
             rekeyed_epoch: Epoch::new(c),
             ml_kem_1024_epoch: Epoch::new(d),
         }
+    }
+
+    /// Returns the number of heights in an epoch.
+    pub const fn epoch_length(&self) -> NonZeroU64 {
+        self.epoch_length
     }
 
     /// Returns the epocher that maps each height to its epoch.

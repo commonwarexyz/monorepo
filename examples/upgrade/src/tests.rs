@@ -267,7 +267,7 @@ impl World {
     /// of `ahead` has now, and returns that height.
     async fn catch_up(&self, nodes: &[u64], ahead: &[u64]) -> u64 {
         let tip = ahead.iter().map(|&index| self.tip(index)).max().unwrap();
-        let target = tip + self.plan.epoch_length.get();
+        let target = tip + self.plan.epoch_length().get();
         self.reach(nodes, target).await;
         target
     }
@@ -532,7 +532,7 @@ fn upgrade(seed: u64) -> String {
         // Once the validators run ML-DSA on the coding marshal, start a node that has never
         // run. It syncs every block from genesis across both marshals.
         world
-            .enter(&validators, UPGRADE_PLAN.ml_dsa_epoch.get())
+            .enter(&validators, UPGRADE_PLAN.start(Era::MlDsa).get())
             .await;
         world.launch(OBSERVER, Reach::Both).await;
 
