@@ -68,6 +68,9 @@
 //! other tasks the thread runs. A drained thread therefore hands jobs above the floor to the pool
 //! even when the pool is busy, where they wait behind its queue.
 //!
+//! An inline job that its caller awaits at once leaves nothing outstanding, so a batch of blocks
+//! that each spawn and await one job runs inline until one of those jobs is offloaded.
+//!
 //! On a pool with several groups, an admitted external root also learns whether its descendants run
 //! Local or Wide. That choice compares worker-measured job times, excluding queueing, late result
 //! polling, and the consumer's later work. Overflow roots run Wide without training it, and nested
