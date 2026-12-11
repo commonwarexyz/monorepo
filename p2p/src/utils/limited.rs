@@ -69,7 +69,7 @@ impl<P: PublicKey, E: Clock> State<P, E> {
     /// Refreshes the peers used for [`Recipients::All`] from the subscription.
     fn refresh_known_peers(&mut self) {
         if let Ok(peers) = self.peer_subscription.try_recv() {
-            self.known_peers = peers;
+            self.known_peers = unique(peers);
             self.prune();
         }
     }
@@ -85,7 +85,9 @@ impl<P: PublicKey, E: Clock> State<P, E> {
                 self.rate_limit.peek_key(&peer)?;
                 return Ok(Recipients::One(peer));
             }
-            Recipients::Some(peers) => filter_rate_limited(peers.iter(), &mut self.rate_limit),
+            Recipients::Some(peers) => {
+                filter_rate_limited(unique(peers).iter(), &mut self.rate_limit)
+            }
             Recipients::All => {
                 self.refresh_known_peers();
                 filter_rate_limited(self.known_peers.iter(), &mut self.rate_limit)
@@ -164,7 +166,7 @@ where
         let state = Arc::new(Mutex::new(State {
             rate_limit: KeyedRateLimiter::new(quota, clock),
             peer_subscription: peers.subscribe(),
-            known_peers: peers.peers(),
+            known_peers: unique(peers.peers()),
             prune_at: MIN_PRUNE_AT,
         }));
         Self { sender, state }
@@ -225,7 +227,16 @@ fn resolved<P: PublicKey>(recipients: &Recipients<P>) -> Vec<P> {
     }
 }
 
-/// Filters peers by rate limit without charging them, returning the unique peers that pass and
+/// Returns `peers` without repeats, keeping the first occurrence of each peer.
+fn unique<P: PublicKey>(mut peers: Vec<P>) -> Vec<P> {
+    if peers.len() > 1 {
+        let mut seen = HashSet::with_capacity(peers.len());
+        peers.retain(|peer| seen.insert(peer.clone()));
+    }
+    peers
+}
+
+/// Filters unique peers by rate limit without charging them, returning the peers that pass and
 /// the latest retry time among those that don't.
 fn filter_rate_limited<'a, K, C>(
     peers: impl Iterator<Item = &'a K>,
@@ -235,13 +246,9 @@ where
     K: PublicKey,
     C: Clock,
 {
-    let mut seen = HashSet::new();
     let mut allowed = Vec::new();
     let mut max_retry: Option<SystemTime> = None;
     for peer in peers {
-        if !seen.insert(peer) {
-            continue;
-        }
         match rate_limit.peek_key(peer) {
             Ok(()) => allowed.push(peer.clone()),
             Err(retry) => {
@@ -679,11 +686,13 @@ mod tests {
     fn duplicate_recipients_charged_once() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
-            let peers = MockPeers::new();
-            let mut limited =
-                LimitedSender::new(sender.clone(), quota_per_second(2), context, peers);
             let peer1 = key(1);
             let peer2 = key(2);
+
+            // The peer source repeats a peer
+            let peers = MockPeers::with_peers(vec![peer1.clone(), peer2.clone(), peer1.clone()]);
+            let mut limited =
+                LimitedSender::new(sender.clone(), quota_per_second(2), context, peers);
 
             // A repeated recipient is sent to once
             let recipients = Recipients::Some(vec![peer1.clone(), peer2.clone(), peer1.clone()]);
@@ -691,16 +700,16 @@ mod tests {
                 limited.try_send(recipients, IoBuf::from(b"first"), false),
                 Ok(vec![peer1.clone(), peer2.clone()])
             );
-            assert_sent_to(&sender, 0, &[peer1.clone(), peer2]);
+            assert_sent_to(&sender, 0, &[peer1.clone(), peer2.clone()]);
 
-            // Only one of the two messages in the burst was consumed
-            limited
-                .try_send(
-                    Recipients::One(peer1.clone()),
-                    IoBuf::from(b"second"),
-                    false,
-                )
-                .unwrap();
+            // A peer that the peer source repeats is sent to once
+            assert_eq!(
+                limited.try_send(Recipients::All, IoBuf::from(b"second"), false),
+                Ok(vec![peer1.clone(), peer2.clone()])
+            );
+            assert_sent_to(&sender, 1, &[peer1.clone(), peer2]);
+
+            // Each send consumed one of the two messages in the burst
             assert!(limited.available(Recipients::One(peer1)).is_err());
         });
     }
