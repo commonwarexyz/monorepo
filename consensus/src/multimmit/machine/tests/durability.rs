@@ -12,13 +12,14 @@ use crate::{
     multimmit::{
         config::{LeaderSchedule, Profile, ResourceLimits, Role},
         machine::{
-            ProposalParent,
+            MAX_BATCH_BYTES, MAX_STAGED_BARRIERS, ProposalParent,
             capability::{Capability, CryptoJob, TimerCommand},
+            core_state::{CoreState, CoreTurn},
             durability::{
                 BarrierAck, BatchId, Change, ChangeKind, Cursor, Discharge, DischargeKind,
                 DomainEvent, DurableEffect, DurableJob, DurableState, EffectCompletion, EffectId,
-                OutboxEntry, PersistDirective, ProposalPublication, Publication, SendRequest,
-                SignEffect, SignRequest, Snapshot, SnapshotReason, TransitionReason,
+                OutboxEntry, PersistDirective, PersistJob, ProposalPublication, Publication,
+                SendRequest, SignEffect, SignRequest, Snapshot, SnapshotReason, TransitionReason,
             },
             input::{Input, StepError, StepStatus},
             job::{Generation, Issued},
@@ -26,22 +27,29 @@ use crate::{
             scheduler::CORE_BUDGET,
             testing::{
                 CapabilitiesExt as _, CapabilityExt as _, Drive as _, EffectExt, MachineExt as _,
-                PersistSink, Until, fixtures::DischargeFamily,
+                PersistSink, Until,
+                fixtures::{DischargeFamily, symbolic_lqc, symbolic_vqc, vote},
             },
             view::ViewTimer,
         },
         mocks::Bls,
+        storage::{JournalConfig, JournalRecord},
         types::{
-            Artifact, BlockRef, ChainId, SignedLeaderBlock, SignedTransactionBlock,
-            TransactionBlockHeader, ViewMessage, ViewProof,
+            Anchor, Artifact, BlockRef, ChainId, ChainProposal, LeaderBlock, SignedLeaderBlock,
+            SignedTransactionBlock, TransactionBlockHeader, ViewMessage, ViewProof,
         },
     },
     types::{Height, Participant, Round, View, ViewDelta},
 };
+use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_runtime::buffer::paged::{self, CacheRef};
 use commonware_utils::NZUsize;
 use core::num::NonZeroUsize;
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Arc,
+};
 
 #[test]
 fn publication_signature_references_cover_every_shape() {
@@ -2742,4 +2750,297 @@ fn signing_reservations_count_toward_the_duties_their_publications_will_carry() 
             height: Height::new(bound + 1),
         },
     )]));
+}
+
+/// Builds a leader block for view whose encoded V-QC exceeds MAX_BATCH_BYTES.
+fn oversized_leader(
+    profile: &Profile<Digest>,
+    view: View,
+    tag: &[u8],
+) -> LeaderBlock<Bls<MinPk>, Digest> {
+    let protocol = profile.protocol();
+    let codec = protocol.codec_config();
+    let payloads_per_chain = MAX_BATCH_BYTES / (codec.chains() * 32) + 8;
+    assert!(payloads_per_chain <= codec.pipeline_depth());
+    let proposals = protocol
+        .genesis()
+        .tips()
+        .iter()
+        .map(|tip| {
+            let payload = digest(&[tag, &tip.chain().get().to_be_bytes()].concat());
+            ChainProposal::new(
+                tip.chain(),
+                Anchor::Tip(*tip),
+                vec![payload; payloads_per_chain],
+                codec.pipeline_depth(),
+            )
+            .expect("oversized test chain proposal is valid")
+        })
+        .collect();
+    LeaderBlock::new(
+        Round::new(protocol.epoch(), view),
+        protocol.genesis().vqc(),
+        super::fixtures::genesis_tip_history(protocol),
+        proposals,
+        codec,
+    )
+    .expect("oversized test leader block is valid")
+}
+
+/// Returns a profile admitting oversized (> MAX_BATCH_BYTES) artifacts for persistence tests.
+fn oversized_profile(role: Role) -> Profile<Digest> {
+    let resources = ResourceLimits::new(
+        NZUsize!(2 << 20),
+        NZUsize!(64),
+        NZUsize!(16),
+        NZUsize!(4),
+        2,
+        NZUsize!(8),
+        NZUsize!(8),
+        NZUsize!(32),
+        NZUsize!(64),
+    );
+    Harness::builder(role)
+        .participants(6)
+        .depth(6_000)
+        .resources(resources)
+        .profile()
+}
+
+/// Stages count unacknowledged single-event barriers, each exceeding MAX_BATCH_BYTES, and
+/// returns the journal barriers already emitted so callers can acknowledge them in order.
+fn stage_oversized_barriers(
+    machine: &mut TestMachine,
+    count: usize,
+) -> VecDeque<PersistJob<Bls<MinPk>, Digest>> {
+    let mut emitted = VecDeque::new();
+    for index in 0..count {
+        let block = oversized_leader(
+            machine.profile(),
+            View::new(100 + index as u64),
+            &index.to_be_bytes(),
+        );
+        let artifact = Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
+            block,
+            attestation(0),
+        )));
+        assert!(artifact.encode_size() > MAX_BATCH_BYTES);
+        let step = machine
+            .reserve_test_effect(DurableEffect::broadcast(artifact))
+            .expect("staging one oversized barrier within capacity succeeds");
+        for capability in step.into_capabilities() {
+            if let Capability::Journal(directive) = capability {
+                emitted.push_back(directive.job);
+            }
+        }
+    }
+    assert_eq!(machine.staged_barriers(), count);
+    emitted
+}
+
+#[test]
+fn oversized_exit_forwarding_does_not_hit_persistence_capacity() {
+    let profile = oversized_profile(Role::Observer);
+    let page_cache = CacheRef::new(paged::page_size(4_096), NZUsize!(8));
+    let journal = JournalConfig::from_profile(&profile, "oversized-exit".into(), page_cache);
+    let (mut machine, _) = start_profile(profile);
+
+    // Build a view-1 V-QC whose durable forwarding event alone exceeds MAX_BATCH_BYTES.
+    let block = oversized_leader(machine.profile(), View::new(1), b"exit-vqc");
+    let codec = machine.profile().codec();
+    let messages = (0..codec.view_quorum())
+        .map(|signer| ViewMessage::Vote(vote(&block, signer as u32, &[0; 6], codec)))
+        .collect::<Vec<_>>();
+    let exit_vqc = symbolic_vqc(block, &messages, codec);
+    let artifact = Artifact::Vqc(exit_vqc);
+    assert!(artifact.encode_size() > MAX_BATCH_BYTES);
+
+    // Fill the staging pipeline to one slot short of MAX_STAGED_BARRIERS so admission allows one
+    // more turn before blocking on persistence acknowledgements.
+    let mut pending = stage_oversized_barriers(&mut machine, MAX_STAGED_BARRIERS - 1);
+    assert!(machine.has_persistence_capacity());
+
+    // Observe and verify the oversized V-QC without running machine work yet, then drive through
+    // CoreState so drive_exit sees staged.len() == MAX_STAGED_BARRIERS - 1.
+    let verification = observe(&mut machine, artifact);
+    let verified = machine.verify(&verification, true, Until::Step);
+    assert!(matches!(
+        verified.status(),
+        StepStatus::Verified {
+            valid: 1,
+            invalid: 0
+        }
+    ));
+    assert_eq!(machine.staged_barriers(), MAX_STAGED_BARRIERS - 1);
+
+    let mut core = CoreState::new(machine).unwrap();
+    let mut exited = false;
+    for _ in 0..64 {
+        match core.next_action(|_| {}).unwrap() {
+            CoreTurn::Idle => {
+                let Some(job) = pending.pop_front() else {
+                    break;
+                };
+                assert!(
+                    JournalRecord::encoded_size(&job) <= journal.max_record_bytes.get(),
+                    "journal record limit must admit oversized single-event barriers",
+                );
+                core.enqueue(Input::Persisted(job.ack())).unwrap();
+            }
+            CoreTurn::YieldRequired => core.resume_after_yield().unwrap(),
+            CoreTurn::Input(serviced) => {
+                for capability in serviced.transition.into_capabilities() {
+                    if let Capability::Journal(directive) = capability {
+                        pending.push_back(directive.job);
+                    }
+                }
+            }
+            CoreTurn::Work(work) => {
+                for capability in work.into_capabilities() {
+                    if let Capability::Journal(directive) = capability {
+                        pending.push_back(directive.job);
+                    }
+                }
+            }
+        }
+        if core.machine().view() == View::new(2) {
+            exited = true;
+        }
+    }
+    assert!(
+        exited,
+        "the machine must advance to view 2 without PersistenceCapacity"
+    );
+    assert_eq!(core.machine().staged_barriers(), 0);
+}
+
+#[test]
+fn oversized_finality_floor_does_not_hit_persistence_capacity() {
+    let profile = oversized_profile(Role::Observer);
+    let page_cache = CacheRef::new(paged::page_size(4_096), NZUsize!(8));
+    let journal = JournalConfig::from_profile(&profile, "oversized-floor".into(), page_cache);
+    let (mut machine, _) = start_profile(profile);
+
+    let block = oversized_leader(machine.profile(), View::new(1), b"floor-lqc");
+    let codec = machine.profile().codec();
+    let votes = (0..codec.view_quorum())
+        .map(|signer| vote(&block, signer as u32, &[0; 6], codec))
+        .collect::<Vec<_>>();
+    let floor_lqc = symbolic_lqc(block, &votes, codec);
+    let artifact = Artifact::Lqc(floor_lqc);
+    assert!(artifact.encode_size() > MAX_BATCH_BYTES);
+
+    let mut pending = stage_oversized_barriers(&mut machine, MAX_STAGED_BARRIERS - 1);
+    assert!(machine.has_persistence_capacity());
+
+    let verification = observe(&mut machine, artifact);
+    let verified = machine.verify(&verification, true, Until::Step);
+    assert!(matches!(
+        verified.status(),
+        StepStatus::Verified {
+            valid: 1,
+            invalid: 0
+        }
+    ));
+
+    let mut core = CoreState::new(machine).unwrap();
+    for _ in 0..64 {
+        match core.next_action(|_| {}).unwrap() {
+            CoreTurn::Idle => {
+                let Some(job) = pending.pop_front() else {
+                    break;
+                };
+                assert!(
+                    JournalRecord::encoded_size(&job) <= journal.max_record_bytes.get(),
+                    "journal record limit must admit oversized single-event barriers",
+                );
+                core.enqueue(Input::Persisted(job.ack())).unwrap();
+            }
+            CoreTurn::YieldRequired => core.resume_after_yield().unwrap(),
+            CoreTurn::Input(serviced) => {
+                for capability in serviced.transition.into_capabilities() {
+                    if let Capability::Journal(directive) = capability {
+                        pending.push_back(directive.job);
+                    }
+                }
+            }
+            CoreTurn::Work(work) => {
+                for capability in work.into_capabilities() {
+                    if let Capability::Journal(directive) = capability {
+                        pending.push_back(directive.job);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(core.machine().view(), View::new(2));
+    assert_eq!(core.machine().signing_floor_view(), View::new(1));
+    assert_eq!(core.machine().staged_barriers(), 0);
+}
+
+#[test]
+fn multi_quantum_poll_stops_at_persistence_capacity_with_oversized_events() {
+    let profile = oversized_profile(Role::Validator(Participant::new(0)));
+    let (mut machine, _) = start_profile(profile);
+
+    // Reserve MAX_STAGED_BARRIERS + 2 leader-block signing requests whose signed artifacts each
+    // exceed MAX_BATCH_BYTES, acknowledge all reservations, then park every signing completion.
+    let count = MAX_STAGED_BARRIERS + 2;
+    let mut completions = Vec::with_capacity(count);
+    let my_views: Vec<View> = (1u64..)
+        .map(View::new)
+        .filter(|view| machine.profile().protocol().leader(*view) == Participant::new(0))
+        .take(count)
+        .collect();
+    for (index, view) in my_views.into_iter().enumerate() {
+        let block = oversized_leader(machine.profile(), view, &index.to_be_bytes());
+        let signed = Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
+            block.clone(),
+            attestation(0),
+        )));
+        assert!(signed.encode_size() > MAX_BATCH_BYTES);
+        let reserved = machine
+            .reserve_test_effect(DurableEffect::sign(SignRequest::LeaderBlock(
+                proposal_request(block),
+            )))
+            .unwrap();
+        let signing = sign_job(&reserved);
+        machine.persist(&reserved.persist_job(), Until::Step);
+        completions.push((signing.issued(), signed));
+    }
+    for (issued, artifact) in completions {
+        machine
+            .step(Input::EffectCompleted(EffectCompletion::signed(
+                issued,
+                vec![artifact],
+            )))
+            .unwrap();
+    }
+
+    // One multi-quantum poll must stop cleanly once MAX_STAGED_BARRIERS are staged instead of
+    // failing with StepError::PersistenceCapacity.
+    let mut pending = VecDeque::new();
+    let mut acked = 0usize;
+    for _ in 0..32 {
+        let result = machine.poll(NonZeroUsize::new(16).unwrap()).unwrap();
+        assert!(machine.staged_barriers() <= MAX_STAGED_BARRIERS);
+        for capability in result.into_capabilities() {
+            if let Capability::Journal(directive) = capability {
+                pending.push_back(directive.job);
+            }
+        }
+        if let Some(job) = pending.pop_front() {
+            acked += job.events().len();
+            let ack = machine.step(Input::Persisted(job.ack())).unwrap();
+            for capability in ack.into_capabilities() {
+                if let Capability::Journal(directive) = capability {
+                    pending.push_back(directive.job);
+                }
+            }
+        } else if !machine.work_remaining() {
+            break;
+        }
+    }
+    assert_eq!(acked, count);
+    assert_eq!(machine.staged_barriers(), 0);
 }

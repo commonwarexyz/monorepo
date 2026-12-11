@@ -574,8 +574,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 self.scheduler.enqueue(key);
             }
             // One component key owns one finite service cycle. Returning here ensures an actor
-            // observes ready work and yields before beginning another component quantum.
-            if matches!(key, WorkKey::Drive(_)) {
+            // observes ready work and yields before beginning another component quantum. Also stop
+            // once the staging pipeline reaches MAX_STAGED_BARRIERS so later completions wait for
+            // an acknowledgement instead of failing with PersistenceCapacity.
+            if matches!(key, WorkKey::Drive(_)) || !self.has_persistence_capacity() {
                 break;
             }
         }
