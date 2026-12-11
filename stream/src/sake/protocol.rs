@@ -773,7 +773,7 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
 ///   the two entries have                             the listener
 ///   ----------------------------------------------   ------------------------------------
 ///   one SAKE version and key type, and KEMs whose    answers with the KEM of the entry it
-///   keys and ciphertexts encode to the same sizes    prefers, which the dialer may not run
+///   encapsulation keys encode to the same size       prefers, which the dialer may not run
 ///   one handshake and two record protocols           runs the records of the entry it
 ///                                                    prefers
 /// ```
@@ -2234,17 +2234,37 @@ mod test {
     /// key, while a named suite takes the key it carries under any name.
     #[test]
     fn test_suite_key() {
-        let key = PrivateKey::from_seed(1).public_key();
+        let signer = PrivateKey::from_seed(1);
+        let key = signer.public_key();
         let other = PrivateKey::from_seed(2).public_key();
-        let keyed = Kind::<PublicKey>::Keyed { version: V1 };
-        assert_eq!(decode_key::<PublicKey>(&key.encode()).unwrap(), key);
-        assert_eq!(keyed.version(), sake::Version::V1);
-        assert!(decode_key::<PublicKey>(label().as_ref()).is_err());
-        let labeled = Kind::Named {
-            key: other,
-            scheme: 0,
+        let handshake = sake_handshake(key.clone(), signer);
+        let peer_key = |suite: &Suite, name: &[u8]| {
+            let mode = handshake.signers.default(&suite.id).unwrap();
+            suite
+                .peer_key(mode.as_ref(), name)
+                .map(|key| key.downcast_ref::<PublicKey>().unwrap().clone())
         };
-        assert_eq!(labeled.version(), sake::Version::V2(0));
+        let (key_name, other_name, label) = (key.encode(), other.encode(), label());
+
+        // A keyed suite gives each name the key it encodes, and a label no key.
+        let keyed = Suite::keyed::<PublicKey, _>(X25519, V1);
+        assert_eq!(peer_key(&keyed, &key_name).unwrap(), key);
+        assert_eq!(peer_key(&keyed, &other_name).unwrap(), other);
+        assert!(matches!(
+            peer_key(&keyed, label.as_ref()),
+            Err(Error::UnableToDecode(_))
+        ));
+        for name in [key_name.as_ref(), other_name.as_ref(), label.as_ref()] {
+            assert_eq!(keyed.key(name), name);
+        }
+
+        // A named suite gives the key it carries to the name that encodes another key and to
+        // a label.
+        let named = Suite::named(other.clone(), X25519, 0);
+        for name in [key_name.as_ref(), label.as_ref()] {
+            assert_eq!(peer_key(&named, name).unwrap(), other);
+            assert_eq!(named.key(name), other_name.as_ref());
+        }
     }
 
     /// Checks the version each pairing of names runs. Two peers whose names encode their keys
