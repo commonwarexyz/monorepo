@@ -16,6 +16,7 @@ pub mod knobs;
 pub(crate) mod mallory;
 #[cfg(any(feature = "mocks", test))]
 pub mod proposal_switch;
+pub mod rollback;
 pub mod state_cov;
 pub mod storage_copy;
 mod trusted;

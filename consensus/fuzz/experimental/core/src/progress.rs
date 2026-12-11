@@ -13,7 +13,8 @@
 //! caller's `on_stall` for the state only the caller can read, and panics with
 //! one message: the failure, the window, the phase and, for each watched node,
 //! `node<i>={baseline=.. target=.. current=..}`, then the caller's state and the
-//! gray-failure plan of the run, if one is active ([`crate::gray_failure`]). A
+//! gray-failure or rollback plan of the run, if one is active
+//! ([`crate::gray_failure`], [`crate::rollback`]). A
 //! wait whose waiters finish first reads nothing and calls nothing, so it adds
 //! no runtime event (no metrics encoding, no task) to a passing run.
 //!
@@ -21,7 +22,7 @@
 //! end of its last window, so this failure comes before the runtime's own
 //! `runtime timeout`.
 
-use crate::{clog, gray_failure, slow, state_bounds, utils::apply_partition};
+use crate::{clog, gray_failure, rollback, slow, state_bounds, utils::apply_partition};
 use commonware_cryptography::PublicKey;
 use commonware_macros::select;
 use commonware_p2p::simulated::{Link, Oracle};
@@ -253,7 +254,7 @@ where
 /// state: the message is `<failure> within <window>: phase=<name>;` and, for
 /// each watched node, ` node<i>={baseline=.. target=.. current=..}`, then the
 /// caller's state, then ` gray=<plan>` when a gray-failure plan is armed on
-/// this thread.
+/// this thread and ` rollback=<plan>` when a rollback plan is.
 pub fn conclude<C, S>(
     phase: &Phase<'_>,
     watched: &[Watch],
@@ -307,8 +308,11 @@ where
     let gray = gray_failure::describe()
         .map(|plan| format!(" gray={plan}"))
         .unwrap_or_default();
+    let rollback = rollback::describe()
+        .map(|plan| format!(" rollback={plan}"))
+        .unwrap_or_default();
     panic!(
-        "{} within {:?}: phase={};{}{state}{gray}",
+        "{} within {:?}: phase={};{}{state}{gray}{rollback}",
         phase.failure, phase.window, phase.name, stall.nodes
     );
 }
@@ -504,6 +508,35 @@ mod tests {
             message,
             "test: no progress within 10s: phase=phase-1; node2={baseline=1 target=5 current=4} extra=state"
         );
+    }
+
+    /// Under an armed rollback plan, a failed wait also names the plan.
+    #[test]
+    fn a_progress_wait_that_misses_names_the_rollback_plan() {
+        let plan = rollback::RollbackPlan {
+            term_offset: 2,
+            peer: 1,
+            cut: true,
+            isolate_peer: false,
+            crash: true,
+            stage_delay: Duration::from_millis(20),
+            down: Duration::ZERO,
+        };
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            rollback::run(plan, || run_wait(HealMode::Progress, None, false));
+        }))
+        .expect_err("the wait must fail");
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .expect("a formatted panic");
+        assert_eq!(
+            message,
+            format!(
+                "test: no progress within 10s: phase=phase-1; node2={{baseline=1 target=5 current=4}} extra=state rollback={plan}"
+            )
+        );
+        assert_eq!(rollback::armed(), None);
     }
 
     #[test]

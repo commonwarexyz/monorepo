@@ -11,6 +11,7 @@ pub mod gray_failure;
 pub mod network;
 pub mod progress;
 pub mod reach;
+pub mod rollback;
 pub mod simplex;
 pub mod simplex_audit;
 pub mod slow;
@@ -705,6 +706,7 @@ pub async fn setup_network_with_keys<P: simplex::Simplex>(
     network.start();
     clog::attach(context, &participants);
     gray_failure::attach::<PublicKeyOf<P>>();
+    rollback::attach::<PublicKeyOf<P>>();
     slow::attach(&slow::SIMPLEX_CLASSES);
 
     let registrations = register(&mut oracle, &participants).await;
