@@ -28,12 +28,11 @@
 //! multiply remainder by remainder (see [ntt]). Encryption transforms `y`, multiplies in that
 //! domain, and transforms each product back.
 use super::{
-    encode, ntt,
+    MlKem1024, encode, ntt,
     params::Parameters,
     poly::{self, Poly},
     stream::{self, Stream},
 };
-use crate::MlKem1024Simd;
 #[cfg(all(test, not(feature = "std")))]
 use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
@@ -49,10 +48,10 @@ const SEED: usize = 32;
 const KEY_SEED: usize = 2 * SEED;
 
 /// Largest number of rows of the matrix, that of ML-KEM-1024.
-const MAX_K: usize = <MlKem1024Simd as Parameters>::K;
+const MAX_K: usize = <MlKem1024 as Parameters>::K;
 
 /// Length in bytes of the longest ciphertext, that of ML-KEM-1024.
-const MAX_CIPHERTEXT: usize = <MlKem1024Simd as Parameters>::CIPHERTEXT;
+const MAX_CIPHERTEXT: usize = <MlKem1024 as Parameters>::CIPHERTEXT;
 
 /// Bits of a coefficient of a key.
 const KEY_BITS: u32 = 12;
@@ -463,7 +462,7 @@ pub mod fuzz {
     //! keys, ciphertexts, and secrets with the ACVP vectors of NIST and with known answers.
 
     use super::*;
-    use crate::{MlKem512Simd, MlKem768Simd, native::backends};
+    use crate::native::{MlKem512, MlKem768, backends};
     use arbitrary::{Arbitrary, Unstructured};
     use commonware_simd::Operation;
     use core::marker::PhantomData;
@@ -575,9 +574,9 @@ pub mod fuzz {
         /// Runs the check on inputs drawn from `u`.
         pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
             match self {
-                Self::MlKem512 => Exchange::<MlKem512Simd, 2>::arbitrary(u)?.check(),
-                Self::MlKem768 => Exchange::<MlKem768Simd, 3>::arbitrary(u)?.check(),
-                Self::MlKem1024 => Exchange::<MlKem1024Simd, 4>::arbitrary(u)?.check(),
+                Self::MlKem512 => Exchange::<MlKem512, 2>::arbitrary(u)?.check(),
+                Self::MlKem768 => Exchange::<MlKem768, 3>::arbitrary(u)?.check(),
+                Self::MlKem1024 => Exchange::<MlKem1024, 4>::arbitrary(u)?.check(),
             }
             Ok(())
         }
@@ -619,17 +618,17 @@ pub mod fuzz {
 
         #[test]
         fn rejects_every_flipped_bit_ml_kem_512() {
-            rejects_every_flipped_bit::<MlKem512Simd, 2>();
+            rejects_every_flipped_bit::<MlKem512, 2>();
         }
 
         #[test]
         fn rejects_every_flipped_bit_ml_kem_768() {
-            rejects_every_flipped_bit::<MlKem768Simd, 3>();
+            rejects_every_flipped_bit::<MlKem768, 3>();
         }
 
         #[test]
         fn rejects_every_flipped_bit_ml_kem_1024() {
-            rejects_every_flipped_bit::<MlKem1024Simd, 4>();
+            rejects_every_flipped_bit::<MlKem1024, 4>();
         }
 
         #[test]

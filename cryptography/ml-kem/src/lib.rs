@@ -35,10 +35,10 @@
 //! two variants of a parameter set share their encapsulation key and ciphertext types.
 //!
 //! ```text
-//!   variants                                    implementation   builds
-//!   -----------------------------------------   --------------   ----------------------------------
-//!   MlKem512, MlKem768, MlKem1024               aws-lc           ALPHA, x86_64 or aarch64, with std
-//!   MlKem512Simd, MlKem768Simd, MlKem1024Simd   this crate       WIP, with alloc
+//!   variants                                                implementation   builds
+//!   -----------------------------------------------------   --------------   ----------------------------------
+//!   MlKem512, MlKem768, MlKem1024                           aws-lc           ALPHA, x86_64 or aarch64, with std
+//!   native::MlKem512, native::MlKem768, native::MlKem1024   this crate       WIP, with alloc
 //! ```
 //!
 //! Builds inside this repository include `WIP`, and dependents build at `ALPHA`. A build in which
@@ -156,9 +156,9 @@ extern crate alloc;
 // `ALPHA` scope, which excludes the levels above `ALPHA`, that is
 // `all(commonware_stability_WIP, not(commonware_stability_ALPHA))`.
 
-// The implementation of this crate, which the `Simd` variants run.
+// The implementation of this crate, and the variants that run it.
 commonware_macros::stability_scope!(WIP {
-    mod native;
+    pub mod native;
 
     #[cfg(feature = "fuzz")]
     pub mod fuzz;
@@ -182,10 +182,6 @@ commonware_macros::stability_scope!(ALPHA, cfg(any(
 )) {
     mod scheme;
     pub use scheme::{Ciphertext, DecapsulationKey, EncapsulationKey, Variant};
-});
-
-commonware_macros::stability_scope!(WIP {
-    pub use scheme::{MlKem512Simd, MlKem768Simd, MlKem1024Simd};
 });
 
 commonware_macros::stability_scope!(ALPHA, cfg(all(

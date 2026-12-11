@@ -218,30 +218,35 @@ variant!(
     1568
 );
 
+// The variants on the implementation of this crate, which `native` exports.
 commonware_macros::stability_scope!(WIP {
-    variant!(
-        /// ML-KEM-512 on the implementation of this crate, NIST security category 1.
-        MlKem512Simd,
-        crate::native::Native,
-        800,
-        768
-    );
+    pub(crate) mod native {
+        use super::*;
 
-    variant!(
-        /// ML-KEM-768 on the implementation of this crate, NIST security category 3.
-        MlKem768Simd,
-        crate::native::Native,
-        1184,
-        1088
-    );
+        variant!(
+            /// ML-KEM-512 on the implementation of this crate, NIST security category 1.
+            MlKem512,
+            crate::native::Native,
+            800,
+            768
+        );
 
-    variant!(
-        /// ML-KEM-1024 on the implementation of this crate, NIST security category 5.
-        MlKem1024Simd,
-        crate::native::Native,
-        1568,
-        1568
-    );
+        variant!(
+            /// ML-KEM-768 on the implementation of this crate, NIST security category 3.
+            MlKem768,
+            crate::native::Native,
+            1184,
+            1088
+        );
+
+        variant!(
+            /// ML-KEM-1024 on the implementation of this crate, NIST security category 5.
+            MlKem1024,
+            crate::native::Native,
+            1568,
+            1568
+        );
+    }
 });
 
 #[cfg(test)]
@@ -530,7 +535,7 @@ mod tests {
     /// Runs every test of this module on the variants `$v512`, `$v768`, and `$v1024`, of
     /// ML-KEM-512, ML-KEM-768, and ML-KEM-1024.
     macro_rules! variant_tests {
-        ($name:ident, $v512:ident, $v768:ident, $v1024:ident) => {
+        ($name:ident, $v512:path, $v768:path, $v1024:path) => {
             mod $name {
                 use super::*;
 
@@ -608,7 +613,12 @@ mod tests {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     variant_tests!(aws_lc, MlKem512, MlKem768, MlKem1024);
     commonware_macros::stability_scope!(WIP {
-        variant_tests!(simd, MlKem512Simd, MlKem768Simd, MlKem1024Simd);
+        variant_tests!(
+            native,
+            crate::native::MlKem512,
+            crate::native::MlKem768,
+            crate::native::MlKem1024
+        );
     });
 
     /// Checks that aws-lc does not decapsulate with a key whose stored hash of the encapsulation

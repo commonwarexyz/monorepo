@@ -1,5 +1,7 @@
 //! Implementation of FIPS 203 in this crate, on the vector instructions of [commonware_simd].
 //!
+//! The variants [MlKem512], [MlKem768], and [MlKem1024] run it.
+//!
 //! [Native] runs key generation, encapsulation, and decapsulation, each as one [Operation] that
 //! [dispatch] runs on the backend of the CPU. The three share the kernels of these modules:
 //!
@@ -69,9 +71,11 @@
 //! every product of [field::mul_shoup], every input of [field::reduce], and every coefficient of
 //! [encode::compress] and of [encode::decompress]. Another test flips each bit of one ciphertext
 //! of each parameter set in turn and checks that decapsulation rejects it.
-use crate::{
-    MlKem512Simd, MlKem768Simd, MlKem1024Simd,
-    scheme::{ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH, private::Backend},
+// The documentation above describes the internals, so it links to the modules of the kernels.
+#![allow(rustdoc::private_intra_doc_links)]
+pub use crate::scheme::native::{MlKem512, MlKem768, MlKem1024};
+use crate::scheme::{
+    ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH, private::Backend,
 };
 #[cfg(all(test, not(feature = "std")))]
 use alloc::vec::Vec;
@@ -82,21 +86,26 @@ use kem::DecapsulationKey;
 use params::Parameters;
 use zeroize::Zeroizing;
 
-pub mod encode;
+pub(crate) mod encode;
 mod field;
-pub mod keccak;
-pub mod kem;
-pub mod ntt;
+pub(crate) mod keccak;
+pub(crate) mod kem;
+pub(crate) mod ntt;
 mod params;
-pub mod poly;
-pub mod sample;
-pub mod stream;
+pub(crate) mod poly;
+pub(crate) mod sample;
+pub(crate) mod stream;
 
 #[cfg(any(test, feature = "fuzz"))]
 mod backends;
 
-/// The implementation of FIPS 203 in this crate.
-pub struct Native;
+// The variants name [Native] as their backend, so it must be public, and the private module keeps
+// it out of the API.
+mod implementation {
+    /// The implementation of FIPS 203 in this crate.
+    pub struct Native;
+}
+pub(crate) use implementation::Native;
 
 /// [kem::generate] as an operation that [dispatch] runs on the backend of the CPU.
 struct Generate<'a, P, const K: usize> {
@@ -211,6 +220,6 @@ macro_rules! impl_backend {
     };
 }
 
-impl_backend!(MlKem512Simd, 2);
-impl_backend!(MlKem768Simd, 3);
-impl_backend!(MlKem1024Simd, 4);
+impl_backend!(MlKem512, 2);
+impl_backend!(MlKem768, 3);
+impl_backend!(MlKem1024, 4);

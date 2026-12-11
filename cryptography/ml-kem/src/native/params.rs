@@ -1,7 +1,6 @@
 //! The parameter sets of FIPS 203 (Table 2).
 
-use super::encode;
-use crate::{MlKem512Simd, MlKem768Simd, MlKem1024Simd};
+use super::{MlKem512, MlKem768, MlKem1024, encode};
 
 /// A parameter set.
 ///
@@ -29,7 +28,7 @@ pub trait Parameters: 'static {
     const CIPHERTEXT: usize = encode::bytes(Self::DU) * Self::K + encode::bytes(Self::DV);
 }
 
-impl Parameters for MlKem512Simd {
+impl Parameters for MlKem512 {
     const K: usize = 2;
     const ETA1: usize = 3;
     const ETA2: usize = 2;
@@ -37,7 +36,7 @@ impl Parameters for MlKem512Simd {
     const DV: u32 = 4;
 }
 
-impl Parameters for MlKem768Simd {
+impl Parameters for MlKem768 {
     const K: usize = 3;
     const ETA1: usize = 2;
     const ETA2: usize = 2;
@@ -45,7 +44,7 @@ impl Parameters for MlKem768Simd {
     const DV: u32 = 4;
 }
 
-impl Parameters for MlKem1024Simd {
+impl Parameters for MlKem1024 {
     const K: usize = 4;
     const ETA1: usize = 2;
     const ETA2: usize = 2;
@@ -63,19 +62,19 @@ mod tests {
     #[test]
     fn derived() {
         assert_eq!(
-            MlKem512Simd::ENCAPSULATION_KEY,
-            EncapsulationKey::<MlKem512Simd>::SIZE
+            MlKem512::ENCAPSULATION_KEY,
+            EncapsulationKey::<MlKem512>::SIZE
         );
         assert_eq!(
-            MlKem768Simd::ENCAPSULATION_KEY,
-            EncapsulationKey::<MlKem768Simd>::SIZE
+            MlKem768::ENCAPSULATION_KEY,
+            EncapsulationKey::<MlKem768>::SIZE
         );
         assert_eq!(
-            MlKem1024Simd::ENCAPSULATION_KEY,
-            EncapsulationKey::<MlKem1024Simd>::SIZE
+            MlKem1024::ENCAPSULATION_KEY,
+            EncapsulationKey::<MlKem1024>::SIZE
         );
-        assert_eq!(MlKem512Simd::CIPHERTEXT, Ciphertext::<MlKem512Simd>::SIZE);
-        assert_eq!(MlKem768Simd::CIPHERTEXT, Ciphertext::<MlKem768Simd>::SIZE);
-        assert_eq!(MlKem1024Simd::CIPHERTEXT, Ciphertext::<MlKem1024Simd>::SIZE);
+        assert_eq!(MlKem512::CIPHERTEXT, Ciphertext::<MlKem512>::SIZE);
+        assert_eq!(MlKem768::CIPHERTEXT, Ciphertext::<MlKem768>::SIZE);
+        assert_eq!(MlKem1024::CIPHERTEXT, Ciphertext::<MlKem1024>::SIZE);
     }
 }

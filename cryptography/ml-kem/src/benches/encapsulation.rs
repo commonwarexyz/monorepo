@@ -1,8 +1,8 @@
 use commonware_cryptography_ml_kem::Variant;
+#[cfg(commonware_stability_WIP)]
+use commonware_cryptography_ml_kem::native;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use commonware_cryptography_ml_kem::{MlKem512, MlKem768, MlKem1024};
-#[cfg(commonware_stability_WIP)]
-use commonware_cryptography_ml_kem::{MlKem512Simd, MlKem768Simd, MlKem1024Simd};
 use commonware_utils::test_rng;
 use criterion::{Criterion, criterion_group};
 use std::hint::black_box;
@@ -25,9 +25,9 @@ fn bench_all(c: &mut Criterion) {
     }
     #[cfg(commonware_stability_WIP)]
     {
-        bench_encapsulation::<MlKem512Simd>("MlKem512Simd", c);
-        bench_encapsulation::<MlKem768Simd>("MlKem768Simd", c);
-        bench_encapsulation::<MlKem1024Simd>("MlKem1024Simd", c);
+        bench_encapsulation::<native::MlKem512>("native::MlKem512", c);
+        bench_encapsulation::<native::MlKem768>("native::MlKem768", c);
+        bench_encapsulation::<native::MlKem1024>("native::MlKem1024", c);
     }
 }
 
