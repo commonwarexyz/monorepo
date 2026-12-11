@@ -114,19 +114,22 @@ impl<P: PublicKey> Participants<P> {
 enum Candidates {
     /// Uses the shared participant index.
     All,
-    /// Owns an index over the eligible targets listed in `peers`, in the same order.
-    Targets {
-        peers: Vec<usize>,
-        weights: WeightedIndex,
-    },
+    /// Uses the participant indices of the eligible targets, in public-key order.
+    Targets(Vec<usize>),
 }
 
 impl Candidates {
-    /// Starts one send loop, borrowing the shared index or consuming the target index.
+    /// Starts one send loop, borrowing the shared index or building an index over the targets.
     fn select(self, shared: &mut WeightedIndex) -> Selection<'_> {
         let (peers, draws) = match self {
             Self::All => (None, shared.without_replacement()),
-            Self::Targets { peers, weights } => (Some(peers), weights.into_without_replacement()),
+            Self::Targets(peers) => {
+                // Sample targets from their own index so weighted and uniform draws both stay
+                // within the target set. Building it and excluding failed sends touch only these
+                // peers and leave the shared index unchanged.
+                let weights = WeightedIndex::new(peers.iter().map(|&index| shared.weight(index)));
+                (Some(peers), weights.into_without_replacement())
+            }
         };
         Selection { peers, draws }
     }
@@ -345,16 +348,7 @@ where
             if peers.is_empty() {
                 return None;
             }
-
-            // Sample targets from their own index so weighted and uniform draws both stay within
-            // the target set. Building it and excluding failed sends touch only these peers and
-            // leave the shared index unchanged.
-            let weights = WeightedIndex::new(
-                peers
-                    .iter()
-                    .map(|&index| self.participants.weights.weight(index)),
-            );
-            Candidates::Targets { peers, weights }
+            Candidates::Targets(peers)
         } else {
             // Eligible peers always have positive weight, so a zero total here means the
             // peer set is empty or contains only self and blocked peers.
@@ -387,10 +381,11 @@ where
     /// to active. On failure, the key remains pending for retry.
     ///
     /// A call tries each peer at most once: a peer that is rate-limited or fails a send is
-    /// skipped for every later key. A call that sends nothing makes at most one send attempt per
-    /// peer, whatever the number of due keys. A failed submission counts against the peer, not
-    /// the key, so a sender that rejects by message content can keep later keys from reaching
-    /// that peer.
+    /// skipped for every later key, and a key whose eligible peers were all skipped draws no peer.
+    /// A call that sends nothing makes at most one send attempt per peer and draws peers for at
+    /// most one key per peer, whatever the number of due keys. A failed submission counts against
+    /// the peer, not the key, so a sender that rejects by message content can keep later keys from
+    /// reaching that peer.
     ///
     /// If no send succeeds, schedules the next scan for the earliest future key deadline,
     /// peer quota refill, or retry after a failed submission. A zero `retry_delay` uses 1ms
@@ -429,6 +424,17 @@ where
 
             // Mark that an eligible peer was found
             self.requests_created.inc(Status::Success);
+
+            // Skip selection when every eligible peer of the key failed for an earlier key. Every
+            // index in `tried` has positive weight, and each selection restores the shared index
+            // when it ends, so the test is exact. Each draw it skips would be discarded below.
+            let untried = match &candidates {
+                Candidates::All => tried.len() < self.participants.weights.positive(),
+                Candidates::Targets(peers) => peers.iter().any(|index| !tried.contains(index)),
+            };
+            if !untried {
+                continue;
+            }
 
             // If sending fails, try another eligible peer until one accepts the request.
             let mut selection = candidates.select(&mut self.participants.weights);
@@ -3346,6 +3352,47 @@ mod tests {
                 peers.iter().cloned().collect()
             );
         });
+    }
+
+    /// A key whose eligible peers all failed for an earlier key in the scan draws nothing.
+    #[test]
+    fn test_failed_scan_skips_keys_without_untried_peers() {
+        // Runs a scan in which every send fails and returns the next value of the random stream.
+        // The first key has no targets, so it tries every peer. Later keys have no targets or
+        // target two of the peers.
+        let scan = |later: Option<bool>| {
+            Runner::seeded(0).start(|context| async move {
+                let mut fetcher = create_test_fetcher(context.child("fetcher"));
+                let peers: Vec<_> = (1..=3)
+                    .map(|seed| PrivateKey::from_seed(seed).public_key())
+                    .collect();
+                fetcher.reconcile(&peers);
+                let state = Arc::new(RwLock::new(SendState {
+                    ready: AHashSet::new(),
+                    attempts: Vec::new(),
+                    closed: false,
+                }));
+                let mut sender = WrappedSender::new(RecordingSender(state.clone()));
+
+                fetcher.add_ready(MockKey(0));
+                if let Some(targeted) = later {
+                    for key in 1..=3 {
+                        if targeted {
+                            fetcher.add_targets(MockKey(key), peers[..2].iter().cloned());
+                        }
+                        fetcher.add_ready(MockKey(key));
+                    }
+                }
+                fetcher.fetch(&mut sender);
+                assert_eq!(state.read().attempts.len(), peers.len());
+                fetcher.context.next_u64()
+            })
+        };
+
+        // Later keys leave the random stream where the first key left it
+        let first_only = scan(None);
+        assert_eq!(scan(Some(false)), first_only);
+        assert_eq!(scan(Some(true)), first_only);
     }
 
     // Mock sender that accepts every request and submits it to one fixed peer
