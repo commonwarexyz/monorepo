@@ -128,9 +128,13 @@ pub fn norm<S: Simd>(simd: S, polys: &[Poly]) -> u32 {
                     largest = simd.u32_max(largest, simd.u32_min(value, negated));
                 }
             }
+            // The lanes hold the largest coefficients of secret polynomials, such as the product of
+            // the challenge and `t0` in signing, so the buffer is wiped after the reduction.
             let mut lanes = [0; MAX_LANES];
             simd.u32_store(largest, &mut lanes);
-            lanes.into_iter().fold(0, u32::max)
+            let largest = lanes.into_iter().fold(0, u32::max);
+            lanes.as_mut_slice().zeroize();
+            largest
         },
     )
 }

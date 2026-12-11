@@ -63,12 +63,15 @@
 //!
 //! Clones of a private key share one expansion, and the last clone to drop zeroizes the seed and
 //! the secret parts of the expansion. The `ml-dsa` crate does not wipe the intermediate values
-//! of key generation and signing from the stack. In the implementation of this crate, key
-//! generation and signing zeroize the buffers that hold
-//! seeds, private vectors, masks, and values computed from a mask. Signing leaves only what a
+//! of key generation and signing from the stack.
+//!
+//! In the implementation of this crate, key generation and signing also zeroize the buffers that
+//! hold seeds, private vectors, masks, and values computed from a mask. Signing leaves only what a
 //! signature reveals: the `z` and the hint of the attempt that passed, which the signature holds,
-//! and the `w1` of that attempt, which any verifier recomputes. Temporaries that the compiler
-//! spills on the stack and values left in vector registers are not cleared.
+//! and the `w1` of that attempt, which any verifier recomputes. A kernel does not clear the copies
+//! that it works on, such as a Keccak state while it permutes it or the coefficients that it packs.
+//! Temporaries that the compiler spills on the stack and values left in vector registers are not
+//! cleared either.
 //!
 //! # Example
 //! ```rust
