@@ -524,7 +524,7 @@ fn fuzz_family<F: Family, S: Strategy>(
                                     // A reopen starts at the oldest retained section, which can
                                     // hold commits below the pruning boundary.
                                     let start = *before_bounds.start;
-                                    let retained_start = start - start % ITEMS_PER_SECTION.get();
+                                    let retained_start = start - start % ITEMS_PER_SECTION;
                                     assert!(selected.is_none_or(|(end, _)| *end <= retained_start));
                                 }
                                 _ => unreachable!(),
