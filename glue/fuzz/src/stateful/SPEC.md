@@ -302,7 +302,9 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   and Probe-specific oracles.
 - `state_sync.rs` — the late-joiner driver of R25.
 - `db_sync.rs` — the database-set driver of R26: set shapes, the serving and divergent history,
-  the peer wrapper, and the convergence, prune, replay, and reopen checks.
+  the peer wrapper, and the convergence, prune, replay, crash, and reopen checks.
+- `torn_crash.rs` — the runtime crash with torn writes of §7.5: the crash plan, its fault
+  configuration, and the phase loop that crashes and recovers the runtime.
 - `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart, and
   database-adapter targets.
 - `invariants.rs` — the checks in §8.
@@ -470,8 +472,24 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    honestly eventually and the history is finite, so a timeout or a sync error is a failure. This
    is the one bounded liveness check in the feature, and it applies to this target only.
 4. **Use.** The synced set is checked against the recorded history (I11), pruned to its anchor,
-   advanced through the rest of the history by re-execution, rewound to the anchor, and advanced
+   and advanced through the rest of the history by re-execution. If the history ends at the
+   anchor, nothing is left to advance through, and the set is reopened there. Otherwise a runtime
+   crash comes in a second pass (step 5), and the set is then rewound to the anchor and advanced
    again. Every re-executed height MUST reproduce the recorded targets and roots.
+5. **Crash.** A height above the anchor and a crash point are drawn from the runtime RNG. The
+   set is reopened at the anchor on a context whose syncs suspend, a crash plan is drawn and
+   armed, and the set re-executes the heights below the drawn one, each finalization awaited,
+   then executes and applies the drawn height. In half the runs its finalization then starts.
+   After the plan's wait, at most one sync's suspension, the runtime crashes. A crash before that
+   finalization checks the durability barriers: a database's next write waits for its previous
+   sync, so once the drawn height's finalization flushes, the height before is durable whatever
+   its barrier reported. Nothing of the drawn height reaches storage there unless applying it
+   filled a blob. A crash after the finalization starts finds the flushed writes in flight. A
+   clean plan loses every write no completed sync covered; a torn plan keeps a prefix or a
+   scattered part of each.
+   On the recovered runtime the set reopens at the height before the crash height, the last
+   durable one, which MUST restore its recorded targets and roots; it then re-executes the rest
+   of the history and goes on with the rewind of step 4.
 
 ## 8. Invariants (must hold at the measurement point)
 

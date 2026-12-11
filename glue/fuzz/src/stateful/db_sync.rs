@@ -19,6 +19,15 @@
 //! re-executes forward again. That is the sequence a late joiner's database
 //! set goes through once the stateful actor hands it over.
 //!
+//! The first re-execution crashes the whole runtime at a height chosen from the
+//! runtime's random stream, once the height is applied and, in half the runs,
+//! once its finalization has started, so the crash can land while the set's
+//! syncs are in flight (the syncs of the set it lands on suspend) and the
+//! storage keeps the unsynced bytes the crash plan's write fault selects. The
+//! next runtime reopens the set at the last height made durable, requires that
+//! height's targets and roots, and re-executes forward from there before the
+//! reopen at the anchor.
+//!
 //! The set shapes cover the single-database implementation for every adapter
 //! class and the tuple implementation, whose generation coordinator regroups
 //! databases that reach their targets at different times.
@@ -32,6 +41,7 @@ use super::{
     },
     input::{DatabaseKind, SetShape, StatefulDbSyncFuzzInput},
     runner::{self, Reportable},
+    torn_crash::{self, Phase, TornCrash},
     yielding_sync::{self, YieldingSyncContext},
 };
 use commonware_consensus::types::{Epoch, Height, Round, View};
@@ -40,8 +50,7 @@ use commonware_glue::stateful::db::{
 };
 use commonware_macros::select;
 use commonware_runtime::{
-    Clock, Handle, Runner as _, Spawner as _, Supervisor as _, buffer::paged::CacheRef,
-    deterministic,
+    Clock, Handle, Spawner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_storage::qmdb::sync::{Feedback, Request, ResponseOf, Source, source};
 use commonware_utils::{
@@ -589,8 +598,28 @@ pub struct DbSyncReport {
     /// Divergent answers the engine rejected.
     pub rejected_divergent: usize,
     /// Heights re-executed on the synced set that reproduced the serving
-    /// set's targets, over both passes.
+    /// set's targets, over every pass.
     pub reproduced: usize,
+    /// Heights re-executed on the set the sync returned, before any reopen.
+    pub first_pass: usize,
+    /// The runtime crash of the first re-execution, if there was a height to
+    /// crash at.
+    pub crash: Option<DbSyncCrash>,
+}
+
+/// The runtime crash of one run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DbSyncCrash {
+    /// The height applied when the runtime crashed; the set reopens at the
+    /// height before, the last one made durable.
+    pub at: u64,
+    /// Whether that height's finalization had started.
+    pub finalizing: bool,
+    /// The crash plan.
+    pub plan: TornCrash,
+    /// The durability operations waiting out their turns at the crash, whose
+    /// bytes the crash finds in flight.
+    pub waiting: usize,
 }
 
 impl DbSyncReport {
@@ -605,7 +634,7 @@ impl fmt::Display for DbSyncReport {
         write!(
             f,
             "[{}] shape={} outcome={} served={} extra={} tip_updates={} converged={} answers={} \
-             peer_failures={} rejected_divergent={} reproduced={}{}",
+             peer_failures={} rejected_divergent={} reproduced={} first_pass={}{}{}",
             self.target,
             self.shape,
             self.outcome,
@@ -617,6 +646,21 @@ impl fmt::Display for DbSyncReport {
             self.peer_failures,
             self.rejected_divergent,
             self.reproduced,
+            self.first_pass,
+            match self.crash {
+                Some(crash) => format!(
+                    " crash_at={} finalizing={} torn={} mode={:?} retention={} wait={:?} \
+                     waiting={}",
+                    crash.at,
+                    crash.finalizing,
+                    crash.plan.torn,
+                    crash.plan.mode,
+                    crash.plan.retention,
+                    crash.plan.wait,
+                    crash.waiting,
+                ),
+                None => String::new(),
+            },
             if self.measured() {
                 ""
             } else {
@@ -663,19 +707,41 @@ pub fn run_stateful_db_sync(input: StatefulDbSyncFuzzInput) -> DbSyncReport {
 fn execute<S: Shape>(input: StatefulDbSyncFuzzInput) -> DbSyncReport {
     let entropy = input.raw_bytes.clone();
     let config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
-    deterministic::Runner::new(config).start(|context| run::<S>(context, input, entropy))
+    torn_crash::run(deterministic::Runner::new(config), |context, carry| {
+        run::<S>(context, input.clone(), entropy.clone(), carry)
+    })
 }
 
+/// What a run carries across its runtime crash.
+struct DbSyncCarry<S: Shape> {
+    heights: Vec<Served<S>>,
+    anchor: Height,
+    crash: DbSyncCrash,
+    /// The report so far.
+    report: DbSyncReport,
+}
+
+/// One runtime of a run: the whole run, or the part before or after the
+/// runtime crash.
 async fn run<S: Shape>(
     context: deterministic::Context,
     input: StatefulDbSyncFuzzInput,
     entropy: Vec<u8>,
-) -> DbSyncReport {
-    // Every set runs under the backend runtime; this driver turns no
-    // suspension on, so its syncs complete in the poll that starts them.
+    carry: Option<DbSyncCarry<S>>,
+) -> Phase<DbSyncCarry<S>, DbSyncReport> {
+    // Every set runs under the backend runtime. Only the set the crash lands
+    // on suspends its syncs, so the crash can land inside one; the others
+    // complete in the poll that starts them.
+    let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+    if let Some(carry) = carry {
+        let context = YieldingSyncContext::new(context, yielding_sync::turns());
+        return Phase::Done(recover::<S>(&context, page_cache, carry).await);
+    }
+    let mut crash_context = context.child("torn_crash");
+    let crashing =
+        YieldingSyncContext::new(context.child("crashing"), yielding_sync::SYNC_SUSPEND_TURNS);
     let context = YieldingSyncContext::new(context, yielding_sync::turns());
     let mut rng = FuzzRng::new(entropy);
-    let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     let sync_config = SyncEngineConfig {
         fetch_batch_size: input.sync.fetch_batch_size,
         apply_batch_size: input.sync.apply_batch_size,
@@ -844,9 +910,171 @@ async fn run<S: Shape>(
     for _ in 0..input.post_heights {
         history.advance().await;
     }
+    let mut report = DbSyncReport {
+        target: TARGET,
+        shape: S::NAME,
+        outcome: SyncOutcome::Converged,
+        served,
+        extra: history.heights.len() - served - usize::from(input.post_heights),
+        tip_updates,
+        converged: anchor.height.get(),
+        answers,
+        peer_failures: policy.failures.load(Ordering::Relaxed),
+        rejected_divergent,
+        reproduced: 0,
+        first_pass: 0,
+        crash: None,
+    };
+
+    // The set the sync returned re-executes every later height. A tuple set
+    // syncs each database in a task of its own, which aborts what its
+    // databases start once the sync returns, so a run that crashes reopens
+    // the set at the anchor on a context of this task whose syncs suspend,
+    // arms the plan's write fault, and re-executes the heights below the
+    // drawn crash height, each finalization awaited, so each is durable
+    // unless its barrier reported durability early. It then applies the
+    // crash height and, in half the runs, starts its finalization, and the
+    // runtime crashes after the plan's wait.
+    //
+    // A crash before that finalization checks the barriers: a database's
+    // next write waits for its previous sync, so once the crash height's
+    // finalization flushes, the height before is durable whatever its
+    // barrier reported. Nothing of the crash height reaches storage there
+    // unless applying it filled a blob, since the writers buffer the rest.
+    // A crash after the finalization starts finds the crash height's flushed
+    // writes in flight, so a torn plan tears them.
+    let above = history.heights.len() as u64 - anchor.height.get();
+    report.first_pass = replay::<S>(&synced, &history.heights, anchor.height).await;
+    report.reproduced = report.first_pass;
+    if above == 0 {
+        report.reproduced += reopen_at_anchor::<S>(
+            &context,
+            page_cache,
+            synced,
+            &history.heights,
+            anchor.height,
+        )
+        .await;
+        return Phase::Done(report);
+    }
+    let at = Height::new(anchor.height.get() + crash_context.random_range(1..=above));
+    let finalizing = crash_context.random_range(0..2u8) == 1;
+    let plan = TornCrash::draw(&mut crash_context, yielding_sync::SYNC_SUSPEND_TURNS);
+    let before = Height::new(at.get() - 1);
+    drop(synced);
     let reached = history.at(anchor.height);
-    let mut reproduced = 0;
-    reproduced += replay::<S>(&synced, &history, anchor.height).await;
+    let synced = S::Set::init(
+        crashing,
+        S::config("syncing", page_cache),
+        Some(reached.targets.clone()),
+    )
+    .await;
+    assert!(
+        synced.committed_targets().await == reached.targets,
+        "reopening at the anchor {} before the crash did not restore its targets",
+        anchor.height.get(),
+    );
+    assert_eq!(
+        S::roots(&synced).await,
+        reached.roots,
+        "reopening at the anchor {} before the crash did not restore its roots",
+        anchor.height.get(),
+    );
+    plan.arm(&crash_context);
+    report.reproduced += replay::<S>(
+        &synced,
+        &history.heights[..before.get() as usize],
+        anchor.height,
+    )
+    .await;
+    let served = history.at(at);
+    let batches = synced.new_batches().await;
+    let merkleized = S::execute(&served.transition, SERVED_BUMP, batches).await;
+    assert!(
+        S::targets(&merkleized) == served.targets,
+        "re-executing height {} on the synced set produced targets the serving set did not",
+        at.get(),
+    );
+    // The plan's wait is at most one sync's suspension, so a crash after the
+    // finalization starts lands while syncs it started may be in flight; the
+    // set reopens at the height before, which also holds if they completed.
+    synced.apply(merkleized).await;
+    let barrier = if finalizing {
+        Some(synced.finalize().await)
+    } else {
+        None
+    };
+    plan.wait(&context).await;
+    let waiting = yielding_sync::waiting();
+    drop(barrier);
+    let History { heights, .. } = history;
+    Phase::Crash(DbSyncCarry {
+        heights,
+        anchor: anchor.height,
+        crash: DbSyncCrash {
+            at: at.get(),
+            finalizing,
+            plan,
+            waiting,
+        },
+        report,
+    })
+}
+
+/// After the runtime crash: reopen the synced set at the last height made
+/// durable, require that height's targets and roots, re-execute the rest of
+/// the history, then reopen at the anchor.
+async fn recover<S: Shape>(
+    context: &Runtime,
+    page_cache: CacheRef,
+    carry: DbSyncCarry<S>,
+) -> DbSyncReport {
+    let DbSyncCarry {
+        heights,
+        anchor,
+        crash,
+        mut report,
+    } = carry;
+    let durable = Height::new(crash.at - 1);
+    let reached = &heights[durable.get() as usize - 1];
+    let synced = S::Set::init(
+        context.child("recovered"),
+        S::config("syncing", page_cache.clone()),
+        Some(reached.targets.clone()),
+    )
+    .await;
+    assert!(
+        synced.committed_targets().await == reached.targets,
+        "reopening at the last durable height {} after the crash at height {} did not restore \
+         its targets",
+        durable.get(),
+        crash.at,
+    );
+    assert_eq!(
+        S::roots(&synced).await,
+        reached.roots,
+        "reopening at the last durable height {} after the crash at height {} did not restore \
+         its roots",
+        durable.get(),
+        crash.at,
+    );
+    report.reproduced += replay::<S>(&synced, &heights, durable).await;
+    report.reproduced += reopen_at_anchor::<S>(context, page_cache, synced, &heights, anchor).await;
+    report.crash = Some(crash);
+    report
+}
+
+/// Reopen `synced`, which holds every served height, at the anchor, which
+/// recovers that checkpoint and discards the later heights, and re-execute
+/// them again. Returns the heights re-executed.
+async fn reopen_at_anchor<S: Shape>(
+    context: &Runtime,
+    page_cache: CacheRef,
+    synced: S::Set,
+    heights: &[Served<S>],
+    anchor: Height,
+) -> usize {
+    let reached = &heights[anchor.get() as usize - 1];
     drop(synced);
     let synced = S::Set::init(
         context.child("reopened"),
@@ -863,28 +1091,14 @@ async fn run<S: Shape>(
         reached.roots,
         "reopening at the converged anchor did not restore its roots"
     );
-    reproduced += replay::<S>(&synced, &history, anchor.height).await;
-
-    DbSyncReport {
-        target: TARGET,
-        shape: S::NAME,
-        outcome: SyncOutcome::Converged,
-        served,
-        extra: history.heights.len() - served - usize::from(input.post_heights),
-        tip_updates,
-        converged: anchor.height.get(),
-        answers,
-        peer_failures: policy.failures.load(Ordering::Relaxed),
-        rejected_divergent,
-        reproduced,
-    }
+    replay::<S>(&synced, heights, anchor).await
 }
 
-/// Re-execute the serving set's history above `from` on `set`, requiring every
+/// Re-execute the served `heights` above `from` on `set`, requiring every
 /// height to reproduce the serving set's targets and roots.
-async fn replay<S: Shape>(set: &S::Set, history: &History<S>, from: Height) -> usize {
+async fn replay<S: Shape>(set: &S::Set, heights: &[Served<S>], from: Height) -> usize {
     let mut reproduced = 0;
-    for served in &history.heights[from.get() as usize..] {
+    for served in &heights[from.get() as usize..] {
         let batches = set.new_batches().await;
         let merkleized = S::execute(&served.transition, SERVED_BUMP, batches).await;
         assert!(
@@ -975,6 +1189,47 @@ mod tests {
     fn every_shape_syncs_a_static_history() {
         for shape in SetShape::ALL {
             measured(input(shape, 4, 0, 4, 0, 0, 1));
+        }
+    }
+
+    /// Every shape re-executes every later height on the set the sync
+    /// returned, crashes the runtime in a re-execution after a reopen, both
+    /// before and after the crash height's finalization starts, and recovers
+    /// at the height before; over a few seeds some crashes with retention
+    /// armed find syncs in flight.
+    #[test]
+    fn every_shape_recovers_from_a_runtime_crash() {
+        for shape in SetShape::ALL {
+            let mut torn_in_flight = false;
+            let mut points = [false; 2];
+            for seed in 0..8 {
+                let before = torn_crash::torn_crashes();
+                let input = input(shape, 4, 0, 4, 0, 0, seed);
+                let post = usize::from(input.post_heights);
+                let report = measured(input);
+                let later = report.served + report.extra + post - report.converged as usize;
+                assert_eq!(report.first_pass, later, "{report}");
+                let crash = report
+                    .crash
+                    .expect("post_heights leaves a height to crash at");
+                assert!(crash.at > report.converged, "{report}");
+                let counted = crash.plan.torn && crash.plan.retention > 0;
+                assert_eq!(
+                    torn_crash::torn_crashes(),
+                    before + u64::from(counted),
+                    "{report}"
+                );
+                torn_in_flight |= counted && crash.waiting > 0;
+                points[usize::from(crash.finalizing)] = true;
+            }
+            assert!(
+                torn_in_flight,
+                "{shape:?}: no crash with retention armed found a sync in flight"
+            );
+            assert!(
+                points == [true; 2],
+                "{shape:?}: crashes before and after the finalization starts"
+            );
         }
     }
 

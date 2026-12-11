@@ -18,6 +18,7 @@ pub mod state_bounds;
 #[cfg(any(feature = "mocks", test))]
 pub use commonware_consensus::simplex::mocks::scheme as simplex_certificate_mock;
 pub mod strategy;
+pub mod torn_crash;
 mod twins_network;
 pub use twins_network::{resolver_view as twins_resolver_view, within_mask as twins_within_mask};
 pub mod continuation;
@@ -674,6 +675,22 @@ pub async fn setup_network<P: simplex::Simplex>(
     HashMap<PublicKeyOf<P>, NetworkChannels<PublicKeyOf<P>>>,
 ) {
     let (participants, schemes) = P::setup(context, NAMESPACE, input.configuration.n);
+    setup_network_with_keys::<P>(context, input, participants, schemes).await
+}
+
+/// [`setup_network`] for participants and schemes already drawn, such as those of a run
+/// that resumes after a runtime crash.
+pub async fn setup_network_with_keys<P: simplex::Simplex>(
+    context: &mut deterministic::Context,
+    input: &FuzzInput,
+    participants: Vec<PublicKeyOf<P>>,
+    schemes: Vec<P::Scheme>,
+) -> (
+    Oracle<PublicKeyOf<P>, deterministic::Context>,
+    Vec<PublicKeyOf<P>>,
+    Vec<P::Scheme>,
+    HashMap<PublicKeyOf<P>, NetworkChannels<PublicKeyOf<P>>>,
+) {
     let (network, mut oracle) = Network::new_with_peers(
         context.child("network"),
         NetworkConfig {
@@ -1086,6 +1103,37 @@ where
     /// This validator's current incarnation counter.
     pub fn generation(&self) -> u32 {
         self.generation
+    }
+
+    /// The voter journal read at this validator's last durable restart.
+    pub fn frontier(&self) -> durability::JournalFrontier {
+        self.frontier
+    }
+
+    /// A crash-stopped validator with no tasks, rebuilt after a runtime crash from what its
+    /// last incarnation left: its identity, partition, incarnation counter, reporter and
+    /// journal frontier. A durable restart then brings it back on its partition.
+    pub fn restored(
+        idx: usize,
+        validator: PublicKeyOf<P>,
+        scheme: P::Scheme,
+        partition: String,
+        generation: u32,
+        reporter: R,
+        frontier: durability::JournalFrontier,
+    ) -> Self {
+        Self {
+            idx,
+            validator,
+            scheme,
+            partition,
+            generation,
+            reporter,
+            app_handle: None,
+            engine_handle: None,
+            lifecycle: ValidatorLifecycle::Crashed,
+            frontier,
+        }
     }
 }
 

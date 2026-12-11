@@ -35,6 +35,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     SimplexCertificateMock,
     simplex::Simplex as _,
+    torn_crash::{self, Phase, TornCrash},
     yielding_sync::{self, YieldingSyncContext},
 };
 use commonware_cryptography::{
@@ -46,7 +47,7 @@ use commonware_p2p::{Recipients, simulated::Oracle};
 use commonware_parallel::Sequential;
 use commonware_resolver::Outcome;
 use commonware_runtime::{
-    Clock, Handle, Runner, Supervisor as _, buffer::paged::CacheRef, deterministic, reschedule,
+    Clock, Handle, Supervisor as _, buffer::paged::CacheRef, deterministic, reschedule,
     telemetry::metrics::histogram::Timed,
 };
 use commonware_storage::{
@@ -55,6 +56,7 @@ use commonware_storage::{
 };
 use commonware_utils::{FuzzRng, NZU64, NZUsize, non_empty, vec::NonEmptyVec};
 use futures::StreamExt as _;
+use rand::RngExt as _;
 use std::{
     collections::BTreeMap,
     num::NonZeroUsize,
@@ -987,6 +989,14 @@ pub(crate) enum StoreEvent {
         after: Option<Height>,
         survived: Vec<Height>,
     },
+    /// The abrupt restart of step `op` crashed the whole runtime under `plan`,
+    /// with `waiting` durability operations waiting out their turns, whose
+    /// bytes the crash finds in flight.
+    RuntimeCrash {
+        op: usize,
+        plan: TornCrash,
+        waiting: usize,
+    },
 }
 
 /// Events of a store run. Only test builds record them. The second field
@@ -1045,23 +1055,69 @@ pub fn fuzz_marshal_actor_store(input: MarshalActorStoreInput) {
     let _ = run_store(input, &StoreHooks::default());
 }
 
+/// What a store run carries across the runtime crash of an abrupt restart.
+struct StoreCarry {
+    trace: StoreTrace,
+    ledger: RestartLedger,
+    model: StoreModel,
+    participants: Vec<K>,
+    schemes: Vec<CertScheme>,
+    /// The step whose abrupt restart crashed the runtime.
+    crashed_at: usize,
+}
+
 /// Runs one store input and returns its trace (empty outside tests).
+///
+/// One abrupt restart of the input, chosen from the runtime's random stream,
+/// crashes the whole runtime instead of aborting the actor: the actor runs on
+/// for the crash plan's wait, so the crash can land inside a sync it has
+/// suspended, and the storage keeps the unsynced bytes the plan's write fault
+/// selects. The next runtime rebuilds the network, the harness archives and
+/// the actor from that storage and runs the restart's checks there. Every other
+/// restart stays inside the runtime.
 pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> StoreTrace {
     let rng = FuzzRng::new(input.raw_bytes.clone());
-    let unbuffered = input.unbuffered;
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
-    let hooks = hooks.clone();
     // Every input restarts the actor, so its syncs always suspend.
     let _suspend = yielding_sync::scope(STORE_SYNC_TURNS);
+    torn_crash::run(executor, |context, carry| {
+        store_phase(context, input.clone(), hooks.clone(), carry)
+    })
+}
 
-    executor.start(|mut context| async move {
-        let mut trace = StoreTrace::default();
-        let mut ledger = RestartLedger::default();
-        let mut model = StoreModel::default();
+/// One runtime of a store run: the whole run, or the part before or after the
+/// runtime crash.
+async fn store_phase(
+    mut context: deterministic::Context,
+    input: MarshalActorStoreInput,
+    hooks: StoreHooks,
+    carry: Option<StoreCarry>,
+) -> Phase<StoreCarry, StoreTrace> {
+    let unbuffered = input.unbuffered;
+    {
+        let resumed = carry.as_ref().map(|carry| carry.crashed_at);
+        let (mut trace, mut ledger, mut model, participants, schemes) = match carry {
+            None => {
+                let (participants, schemes) =
+                    SimplexCertificateMock::setup(&mut context, NAMESPACE, NUM_VALIDATORS);
+                (
+                    StoreTrace::default(),
+                    RestartLedger::default(),
+                    StoreModel::default(),
+                    participants,
+                    schemes,
+                )
+            }
+            Some(carry) => (
+                carry.trace,
+                carry.ledger,
+                carry.model,
+                carry.participants,
+                carry.schemes,
+            ),
+        };
         let mut newest_floor: Option<View> = None;
-        let (participants, schemes) =
-            SimplexCertificateMock::setup(&mut context, NAMESPACE, NUM_VALIDATORS);
         let oracle = setup_network_with_participants(
             context.child("network"),
             NZUsize!(1),
@@ -1139,10 +1195,12 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
             "ancestor_fetch_duration",
             "Time to fetch a parent through the ancestry stream",
         );
-        trace.record(|| StoreEvent::TimedRegistered { label: "ancestry" });
+        if resumed.is_none() {
+            trace.record(|| StoreEvent::TimedRegistered { label: "ancestry" });
+        }
         let clock = Arc::new(ancestry_context);
 
-        let mut steps = input
+        let steps: Vec<(usize, StoreOp)> = input
             .ops
             .into_iter()
             .flat_map(|op| match op {
@@ -1150,7 +1208,55 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
                 op => vec![op],
             })
             .enumerate()
+            .collect();
+
+        // The restart the runtime crash interrupted: its checks run on the
+        // rebuilt actor, and the model is recorded after them, as an abrupt
+        // restart inside the runtime does.
+        if let Some(crashed_at) = resumed {
+            let durable = ledger.check_processed(setup.5);
+            let survived = ledger.check_blocks(&mailbox).await;
+            trace.record(|| StoreEvent::Restarted {
+                abrupt: true,
+                before: durable,
+                after: setup.5,
+                survived,
+            });
+            model.verified_since_restart = [false; NUM_BLOCKS as usize];
+            trace.record(|| StoreEvent::Model {
+                op: crashed_at,
+                model: model.clone(),
+            });
+        }
+
+        // The first runtime picks one abrupt restart to crash it and arms the
+        // crash plan's write fault before any step runs.
+        let mut crash = None;
+        if resumed.is_none() {
+            let abrupt: Vec<usize> = steps
+                .iter()
+                .filter(|(_, op)| matches!(op, StoreOp::Restart { abrupt: true }))
+                .map(|(op_index, _)| *op_index)
+                .collect();
+            if !abrupt.is_empty() {
+                let at = abrupt[context.random_range(0..abrupt.len())];
+                let plan = TornCrash::draw(&mut context, STORE_SYNC_TURNS);
+                plan.arm(&context);
+                crash = Some((at, plan));
+            }
+        }
+
+        let mut steps = steps
+            .into_iter()
+            .skip(resumed.map_or(0, |crashed_at| crashed_at + 1))
             .peekable();
+        // The rebuilt actor settles after the interrupted restart, as it does
+        // after one inside the runtime.
+        if resumed.is_some()
+            && !matches!(steps.peek(), Some((_, StoreOp::Restart { abrupt: true })))
+        {
+            context.sleep(EVENT_SETTLE).await;
+        }
         while let Some((op_index, op)) = steps.next() {
             match op {
                 StoreOp::LagFloor { .. } => unreachable!("expanded into its steps"),
@@ -1421,6 +1527,31 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
                             );
                         }
                     }
+                }
+                StoreOp::Restart { abrupt: true }
+                    if crash.is_some_and(|(at, _)| at == op_index) =>
+                {
+                    // The actor runs on for the plan's wait, then the whole
+                    // runtime crashes with whatever it has in flight.
+                    let (_, plan) = crash.expect("the guard matched a crash");
+                    plan.wait(&context).await;
+                    let waiting = yielding_sync::waiting();
+                    ledger.stopped(&application);
+                    ledger.delivered.extend(hooks.forge_delivery);
+                    trace.record(|| StoreEvent::RuntimeCrash {
+                        op: op_index,
+                        plan,
+                        waiting,
+                    });
+                    trace.release_clocks();
+                    return Phase::Crash(StoreCarry {
+                        trace,
+                        ledger,
+                        model,
+                        participants,
+                        schemes,
+                        crashed_at: op_index,
+                    });
                 }
                 StoreOp::Restart { abrupt } => {
                     // An abrupt restart asks the actor nothing: an answer waits
@@ -1780,8 +1911,8 @@ pub(crate) fn run_store(input: MarshalActorStoreInput, hooks: &StoreHooks) -> St
             }
         }
         trace.release_clocks();
-        trace
-    })
+        Phase::Done(trace)
+    }
 }
 
 #[cfg(test)]
@@ -1791,6 +1922,7 @@ mod ancestry_acceptance;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_runtime::deterministic::PartialWriteMode;
 
     #[test]
     fn lag_floor_steps_are_the_recipe() {
@@ -1872,7 +2004,8 @@ mod tests {
     }
 
     /// Finalizes blocks 1..=4, then restarts abruptly one mailbox round trip
-    /// after the last report, while its sync is in flight; holds
+    /// after the last report, while its sync is in flight (with the seed of
+    /// [`run_ops`], this restart crashes the runtime); holds
     /// acknowledgements, finalizes blocks 5..=6 and restarts abruptly the same
     /// way; then a clamped prune and a graceful restart.
     fn bracket_ops() -> Vec<StoreOp> {
@@ -1902,20 +2035,136 @@ mod tests {
     /// Each restart starts at or above its durable processed height (answered,
     /// recovered, or implied by backpressure) and finds every delivered block
     /// above the prune request again. The values are those of a real run.
+    ///
+    /// The first abrupt restart (step 9) is the run's runtime crash (see
+    /// `bracket_run_crashes_its_first_abrupt_restart`). Its actor runs on for
+    /// the plan's 1 ms wait, so in the buffered run the processed height 4 its
+    /// suspended sync was writing is durable before the crash, and the actor
+    /// recovers 4, not 3. In the unbuffered run the steps after the crash run
+    /// in a second runtime with a rebuilt network and actor on a random stream
+    /// the crash draws moved on, and by the second abrupt restart the actor
+    /// has processed and delivered height 5.
     #[test]
     fn restarts_keep_processed_and_delivered_blocks() {
         let buffered = vec![
-            (true, Some(3), Some(3), vec![1, 2, 3, 4]),
+            (true, Some(3), Some(4), vec![1, 2, 3, 4]),
             (true, Some(4), Some(4), vec![1, 2, 3, 4, 5]),
             (false, Some(6), Some(6), vec![2, 3, 4, 5, 6]),
         ];
         assert_eq!(restarts(&run_ops(bracket_ops(), false)), buffered);
         let unbuffered = vec![
             (true, Some(2), Some(3), vec![1, 2, 3]),
-            (true, Some(3), Some(3), vec![1, 2, 3, 4]),
+            (true, Some(4), Some(4), vec![1, 2, 3, 4, 5]),
             (false, Some(6), Some(6), vec![2, 3, 4, 5, 6]),
         ];
         assert_eq!(restarts(&run_ops(bracket_ops(), true)), unbuffered);
+    }
+
+    /// The bracket run crashes the runtime at one of its two abrupt restarts,
+    /// with a torn plan, and runs the remaining steps in the next runtime.
+    #[test]
+    fn bracket_run_crashes_its_first_abrupt_restart() {
+        for unbuffered in [false, true] {
+            let before = torn_crash::torn_crashes();
+            let events = run_ops(bracket_ops(), unbuffered);
+            let crashes: Vec<(usize, TornCrash)> = events
+                .iter()
+                .filter_map(|event| match event {
+                    StoreEvent::RuntimeCrash { op, plan, .. } => Some((*op, *plan)),
+                    _ => None,
+                })
+                .collect();
+            let expected = TornCrash {
+                torn: true,
+                mode: PartialWriteMode::Subset,
+                retention: 68,
+                wait: Duration::from_millis(1),
+            };
+            assert_eq!(crashes, vec![(9, expected)]);
+            assert_eq!(torn_crash::torn_crashes(), before + 1);
+            assert_eq!(
+                restarts(&events).len(),
+                3,
+                "every restart passed its checks"
+            );
+        }
+    }
+
+    /// Holds acknowledgements while blocks 1..=8 are finalized, releases them
+    /// and restarts abruptly, so the runtime crashes while the actor works
+    /// through a backlog: it acknowledges one block, syncs its processed height
+    /// and only then hands out the next (backpressure of one). Over 64 crash
+    /// plans, some of them torn, every restart starts at or above the processed
+    /// height that backpressure makes durable.
+    #[test]
+    fn a_crash_during_a_delivery_backlog_keeps_the_durable_processed_height() {
+        let mut ops = seeds(0..=7);
+        ops.push(StoreOp::HoldAcks { hold: true });
+        ops.extend(finalizations(0..=7));
+        ops.push(StoreOp::GetBlock {
+            block_idx: 7,
+            by_digest: true,
+        });
+        ops.push(StoreOp::HoldAcks { hold: false });
+        ops.push(StoreOp::Restart { abrupt: true });
+        let before = torn_crash::torn_crashes();
+        let mut torn_in_flight = 0;
+        for seed in 0u8..64 {
+            let raw_bytes = (0..64u8)
+                .map(|i| seed.wrapping_mul(31).wrapping_add(i.wrapping_mul(7)))
+                .collect();
+            let events = run_store(
+                MarshalActorStoreInput {
+                    raw_bytes,
+                    ops: ops.clone(),
+                    unbuffered: false,
+                },
+                &StoreHooks::default(),
+            )
+            .0;
+            let crash = events
+                .iter()
+                .find_map(|event| match event {
+                    StoreEvent::RuntimeCrash { plan, waiting, .. } => Some((*plan, *waiting)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("seed {seed}: the abrupt restart crashes the runtime"));
+            if crash.0.torn && crash.0.retention > 0 && crash.1 > 0 {
+                torn_in_flight += 1;
+            }
+        }
+        assert!(
+            torn_crash::torn_crashes() > before,
+            "no crash ran with retention armed"
+        );
+        assert!(
+            torn_in_flight > 0,
+            "no crash with retention armed found a durability operation in flight"
+        );
+    }
+
+    /// A restart that crashes the runtime records the model after its checks,
+    /// in the next runtime, as an abrupt restart inside the runtime does.
+    #[test]
+    fn a_runtime_crash_restart_records_the_model_after_its_checks() {
+        for unbuffered in [false, true] {
+            let events = run_ops(bracket_ops(), unbuffered);
+            let at = events
+                .iter()
+                .position(|event| matches!(event, StoreEvent::RuntimeCrash { .. }))
+                .expect("the bracket run crashes the runtime");
+            let StoreEvent::RuntimeCrash { op, .. } = events[at] else {
+                unreachable!("matched a runtime crash");
+            };
+            assert!(matches!(
+                events[at + 1],
+                StoreEvent::Restarted { abrupt: true, .. }
+            ));
+            assert!(
+                matches!(&events[at + 2], StoreEvent::Model { op: model_op, .. } if *model_op == op),
+                "the crashed restart's model follows its checks"
+            );
+        }
     }
 
     /// Runs `bracket_ops` with a delivery the actor never stored, or stored

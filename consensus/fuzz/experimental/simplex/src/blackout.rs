@@ -40,23 +40,31 @@ use crate::{
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::{
     Handoff, IndexSubscription, Monitor as _,
-    simplex::{ForwardPolicy, mocks::relay},
+    simplex::{
+        ForwardPolicy,
+        mocks::{relay, reporter},
+    },
     types::{TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertifyChoice, N4F0C4, ReporterWiring, build_validator_with_reporter, clog,
-    setup_network,
+    BlockFilterChoice, CertifyChoice, N4F0C4, PublicKeyOf, ReporterWiring,
+    build_validator_with_reporter, clog,
+    durability::JournalFrontier,
+    gray_failure, setup_network, setup_network_with_keys,
     simplex::{Simplex, SimplexCertificateMock},
-    state_bounds,
+    simplex_audit::ReporterRecords,
+    slow, state_bounds,
     strategy::StrategyChoice,
+    torn_crash::{self, Phase, TornCrash},
     utils::Partition,
     yielding_sync,
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::simulated::{Link, Oracle};
-use commonware_runtime::{Clock, Metrics as _, Runner, Supervisor as _, deterministic};
+use commonware_runtime::{Clock, Metrics as _, Supervisor as _, deterministic};
 use commonware_utils::{FuzzRng, NZUsize, channel::ring, probability};
 use futures::future::join_all;
+use rand::RngExt as _;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write as _,
@@ -274,6 +282,19 @@ pub enum Observation {
     Isolated,
     /// The cut of step 3 was read.
     Cut,
+    /// The blackout's crash crashed the whole runtime under `plan`, right after the cut.
+    /// The next runtime resumes the blackout with every validator of the crash set crash-
+    /// stopped, and the restarts rebuild them on what the storage kept.
+    RuntimeCrashed {
+        plan: TornCrash,
+        /// The highest finalization any live validator reported before the
+        /// crash: the carried frontier the next runtime's liveness baseline
+        /// starts from.
+        baseline: u64,
+        /// The durability operations waiting out their turns at the crash, whose
+        /// bytes the crash finds in flight.
+        waiting: usize,
+    },
     /// Both task handles of `validator` were aborted; every validator of the
     /// crash set is aborted at one instant, before any handle is awaited.
     Aborted {
@@ -491,46 +512,192 @@ impl<K: commonware_cryptography::PublicKey> Links<K> {
     }
 }
 
-fn run_inner(input: FuzzInput, plant: Plant, observe: bool) -> (Report, Vec<Observed>) {
-    type P = SimplexCertificateMock;
+/// The backend of every blackout run.
+type P = SimplexCertificateMock;
 
-    let base = base_input(input.raw_bytes.clone());
+/// What a crash-stopped validator carries across the runtime crash.
+struct CrashedValidator {
+    idx: usize,
+    partition: String,
+    generation: u32,
+    frontier: JournalFrontier,
+    records: ReporterRecords<<P as Simplex>::Scheme, Sha256Digest>,
+}
+
+/// What a blackout run carries across its runtime crash.
+struct BlackoutCarry {
+    recorder: Recorder,
+    participants: Vec<PublicKeyOf<P>>,
+    schemes: Vec<<P as Simplex>::Scheme>,
+    validators: Vec<CrashedValidator>,
+    latest: Vec<u64>,
+    blackout_reports: Vec<BlackoutReport>,
+    /// The blackout whose crash crashed the runtime.
+    crashed: usize,
+}
+
+/// Runs the scenario.
+///
+/// When the run has a blackout whose crash set is every live validator, one of them, chosen
+/// from the runtime's random stream, crashes the whole runtime instead of aborting the
+/// validators: the first runtime arms the crash plan's write fault before any engine runs,
+/// and at that blackout runs on for the plan's wait, reads the cut and ends. The second
+/// runtime rebuilds the network on the same keys, with no link between live validators, and
+/// the validators crash-stopped around the records of their reporters; the blackout then
+/// goes on with its downtime and restarts, which open the partitions the crash left. Every
+/// other blackout stays inside a runtime, and a run that arms a clog, gray-failure or slow
+/// plan never crashes its runtime.
+fn run_inner(input: FuzzInput, plant: Plant, observe: bool) -> (Report, Vec<Observed>) {
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let executor = deterministic::Runner::new(deterministic::Config::new().with_rng(rng));
-    executor.start(|mut context| async move {
-        let mut recorder = Recorder {
-            enabled: observe,
-            start: context.current(),
-            events: Vec::new(),
-        };
-        let (oracle, participants, schemes, mut registrations) =
-            setup_network::<P>(&mut context, &base).await;
-        let live = live_validators(input.absent);
-        let term_length = P::effective_term_length(base.term_length);
-        let relay = Arc::new(relay::Relay::new());
+    torn_crash::run(executor, |context, carry| {
+        blackout_phase(context, input.clone(), plant, observe, carry)
+    })
+}
 
-        // Replace the default mesh of `setup_network`: links only between live validators,
-        // with the input's latency and jitter.
-        let links = Links {
-            oracle: oracle.clone(),
-            participants: participants.clone(),
-            live: live.clone(),
-            link: Link {
-                latency: Duration::from_millis(input.latency_ms),
-                jitter: Duration::from_millis(input.jitter_ms),
-                success_rate: probability!(1.0),
-            },
-        };
-        for from in 0..PARTICIPANTS {
-            for to in 0..PARTICIPANTS {
-                if from != to {
-                    links.remove(from, to, &mut recorder, &context).await;
-                }
+/// Brings `clock` up to every finalization the `live` reporters recorded. A monitor holds
+/// only the last view its reporter sent, and a reporter sends a finalization it admits
+/// after a higher one too, so the drained monitors can sit below what was reported.
+fn settle_frontier(
+    clock: &mut FinalizationClock,
+    reporters: &HashMap<usize, ChaosReporter<P>>,
+    live: &[usize],
+) {
+    clock.drain();
+    for &i in live {
+        if let Some(view) = reporters[&i].inner().finalizations.lock().keys().max() {
+            clock.latest[i] = clock.latest[i].max(view.get());
+        }
+    }
+}
+
+/// One runtime of a blackout run: the whole run, or the part before or after the runtime
+/// crash.
+async fn blackout_phase(
+    mut context: deterministic::Context,
+    input: FuzzInput,
+    plant: Plant,
+    observe: bool,
+    carry: Option<BlackoutCarry>,
+) -> Phase<BlackoutCarry, (Report, Vec<Observed>)> {
+    let base = base_input(input.raw_bytes.clone());
+    let live = live_validators(input.absent);
+    let term_length = P::effective_term_length(base.term_length);
+    let resumed = carry.as_ref().map(|carry| carry.crashed);
+    let (mut recorder, oracle, participants, schemes, mut registrations, carried) = match carry {
+        None => {
+            let recorder = Recorder {
+                enabled: observe,
+                start: context.current(),
+                events: Vec::new(),
+            };
+            let (oracle, participants, schemes, registrations) =
+                setup_network::<P>(&mut context, &base).await;
+            (recorder, oracle, participants, schemes, registrations, None)
+        }
+        Some(carry) => {
+            let (oracle, participants, schemes, registrations) = setup_network_with_keys::<P>(
+                &mut context,
+                &base,
+                carry.participants,
+                carry.schemes,
+            )
+            .await;
+            (
+                carry.recorder,
+                oracle,
+                participants,
+                schemes,
+                registrations,
+                Some((carry.validators, carry.latest, carry.blackout_reports)),
+            )
+        }
+    };
+    let relay = Arc::new(relay::Relay::new());
+
+    // The first runtime picks one whole-live-set blackout to crash the runtime and arms the
+    // crash plan's write fault before any engine runs.
+    let mut crash = None;
+    if resumed.is_none() && !clog::armed() && gray_failure::armed().is_none() && !slow::slowed_run()
+    {
+        let whole: Vec<usize> = input
+            .blackouts
+            .iter()
+            .enumerate()
+            .filter(|(_, blackout)| blackout.crash_set(input.absent) == live)
+            .map(|(index, _)| index)
+            .collect();
+        if !whole.is_empty() {
+            let at = whole[context.random_range(0..whole.len())];
+            // The wait covers the suspended syncs of the running mode: none outside the fuzz
+            // entry, whose scope suspends them.
+            let plan = TornCrash::draw(&mut context, yielding_sync::turns());
+            plan.arm(&context);
+            crash = Some((at, plan));
+        }
+    }
+
+    // Replace the default mesh of `setup_network`: links only between live validators,
+    // with the input's latency and jitter. A resumed run starts where the crash left it,
+    // with every link between live validators removed, and records no link change for it.
+    let links = Links {
+        oracle: oracle.clone(),
+        participants: participants.clone(),
+        live: live.clone(),
+        link: Link {
+            latency: Duration::from_millis(input.latency_ms),
+            jitter: Duration::from_millis(input.jitter_ms),
+            success_rate: probability!(1.0),
+        },
+    };
+    let recording = std::mem::replace(&mut recorder.enabled, observe && resumed.is_none());
+    for from in 0..PARTICIPANTS {
+        for to in 0..PARTICIPANTS {
+            if from != to {
+                links.remove(from, to, &mut recorder, &context).await;
             }
         }
+    }
+    recorder.enabled = recording;
+    if resumed.is_none() {
         links.relink(&mut recorder, &context).await;
+    }
 
-        let mut managed: HashMap<usize, ChaosValidator<P>> = HashMap::new();
+    let mut managed: HashMap<usize, ChaosValidator<P>> = HashMap::new();
+    let mut latest = vec![0u64; PARTICIPANTS];
+    let mut blackout_reports = Vec::with_capacity(input.blackouts.len());
+    if let Some((validators, carried_latest, carried_reports)) = carried {
+        for crashed in validators {
+            let validator = participants[crashed.idx].clone();
+            let reporter = ChaosReporter::<P>::resume(
+                context
+                    .child("validator")
+                    .with_attribute("public_key", &validator)
+                    .child("reporter"),
+                reporter::Config {
+                    participants: participants
+                        .as_slice()
+                        .try_into()
+                        .expect("public keys are unique"),
+                    scheme: schemes[crashed.idx].clone(),
+                    elector: P::elector(term_length, base.optimistic_views),
+                },
+                crashed.records,
+            );
+            let mv = ChaosValidator::<P>::restored(
+                crashed.idx,
+                validator,
+                schemes[crashed.idx].clone(),
+                crashed.partition,
+                crashed.generation,
+                reporter,
+                crashed.frontier,
+            );
+            managed.insert(crashed.idx, mv);
+        }
+        latest = carried_latest;
+        blackout_reports = carried_reports;
+    } else {
         for &i in &live {
             let validator = participants[i].clone();
             let (pending, recovered, resolver) = registrations
@@ -571,24 +738,31 @@ fn run_inner(input: FuzzInput, plant: Plant, observe: bool) -> (Report, Vec<Obse
             );
             managed.insert(i, mv);
         }
-        let reporters: HashMap<usize, ChaosReporter<P>> =
-            managed.iter().map(|(i, mv)| (*i, mv.reporter())).collect();
+    }
+    let reporters: HashMap<usize, ChaosReporter<P>> =
+        managed.iter().map(|(i, mv)| (*i, mv.reporter())).collect();
 
-        // Subscribe once per live reporter; a restart keeps the reporter, so its
-        // monitor keeps delivering.
-        let mut clock = FinalizationClock {
-            latest: vec![0u64; PARTICIPANTS],
-            monitors: Vec::with_capacity(live.len()),
-        };
-        for &i in &live {
-            let (latest, monitor): (View, IndexSubscription<View>) =
-                reporters[&i].clone().subscribe().await;
-            clock.latest[i] = latest.get();
-            clock.monitors.push((i, monitor));
-        }
+    // Subscribe once per live reporter; a restart keeps the reporter, so its
+    // monitor keeps delivering.
+    let mut clock = FinalizationClock {
+        latest,
+        monitors: Vec::with_capacity(live.len()),
+    };
+    for &i in &live {
+        let (reported, monitor): (View, IndexSubscription<View>) =
+            reporters[&i].clone().subscribe().await;
+        clock.latest[i] = clock.latest[i].max(reported.get());
+        clock.monitors.push((i, monitor));
+    }
 
-        let mut blackout_reports = Vec::with_capacity(input.blackouts.len());
-        for (index, blackout) in input.blackouts.iter().enumerate() {
+    for (index, blackout) in input
+        .blackouts
+        .iter()
+        .enumerate()
+        .skip(resumed.unwrap_or(0))
+    {
+        let crash_set = blackout.crash_set(input.absent);
+        if resumed != Some(index) {
             recorder.push(&context, Observation::BlackoutStarted { index });
             context
                 .sleep(Duration::from_millis(blackout.start_ms))
@@ -597,10 +771,13 @@ fn run_inner(input: FuzzInput, plant: Plant, observe: bool) -> (Report, Vec<Obse
             context
                 .sleep(Duration::from_millis(blackout.isolate_ms))
                 .await;
+            let runtime_crash = crash.filter(|(at, _)| *at == index).map(|(_, plan)| plan);
+            if let Some(plan) = runtime_crash {
+                plan.wait(&context).await;
+            }
 
             // The cut: one metrics snapshot and one reporter read per validator,
             // with no await in between, so every value is from one instant.
-            let crash_set = blackout.crash_set(input.absent);
             let metrics = context.encode();
             let cut: Vec<CutValue> = crash_set
                 .iter()
@@ -623,6 +800,52 @@ fn run_inner(input: FuzzInput, plant: Plant, observe: bool) -> (Report, Vec<Obse
                 all_nullified: all_nullified(&cut),
                 cut,
             });
+
+            // The runtime crash stops every validator at the instant of the cut.
+            if let Some(plan) = runtime_crash {
+                // The monitors' queued finalizations die with the runtime, and
+                // the next runtime's reporters subscribe from view zero, so the
+                // carried frontier must hold every finalization reported so far.
+                settle_frontier(&mut clock, &reporters, &live);
+                let baseline = live.iter().map(|&i| clock.latest[i]).max().unwrap_or(0);
+                let waiting = yielding_sync::waiting();
+                recorder.push(
+                    &context,
+                    Observation::RuntimeCrashed {
+                        plan,
+                        baseline,
+                        waiting,
+                    },
+                );
+                for &i in &crash_set {
+                    recorder.push(&context, Observation::Aborted { validator: i });
+                }
+                for &i in &crash_set {
+                    recorder.push(&context, Observation::Stopped { validator: i });
+                }
+                let validators = crash_set
+                    .iter()
+                    .map(|i| {
+                        let mv = &managed[i];
+                        CrashedValidator {
+                            idx: *i,
+                            partition: mv.partition().to_string(),
+                            generation: mv.generation(),
+                            frontier: mv.frontier(),
+                            records: mv.reporter().records(),
+                        }
+                    })
+                    .collect();
+                return Phase::Crash(BlackoutCarry {
+                    recorder,
+                    participants,
+                    schemes,
+                    validators,
+                    latest: clock.latest,
+                    blackout_reports,
+                    crashed: index,
+                });
+            }
 
             // Crash the whole set at one instant: abort every handle before
             // awaiting any of them.
@@ -650,245 +873,308 @@ fn run_inner(input: FuzzInput, plant: Plant, observe: bool) -> (Report, Vec<Obse
                     .mark_crashed();
                 recorder.push(&context, Observation::Stopped { validator: i });
             }
-
-            context.sleep(Duration::from_millis(blackout.down_ms)).await;
-            if blackout.relink_first {
-                links.relink(&mut recorder, &context).await;
-            }
-            // Restart `k` of the crash set starts `k * stagger_ms` after the
-            // first one, so the restarts run concurrently and a zero stagger
-            // starts every restart at one instant.
-            let participants_ref = &participants;
-            let relay_ref = &relay;
-            let base_ref = &base;
-            let context_ref = &context;
-            let restarts: Vec<_> = crash_set
-                .iter()
-                .enumerate()
-                .map(|(position, &i)| {
-                    let mut mv = managed.remove(&i).expect("crash set holds live validators");
-                    let mut oracle = oracle.clone();
-                    let offset = Duration::from_millis(blackout.stagger_ms * position as u64);
-                    async move {
-                        if !offset.is_zero() {
-                            context_ref.sleep(offset).await;
-                        }
-                        let started = context_ref.current();
-                        if index == 0
-                            && let Plant::UndurableVote { validator } = plant
-                            && validator == i
-                        {
-                            let reporter = mv.reporter();
-                            let reporter = reporter.inner();
-                            let highest = [
-                                reporter.notarizes.lock().keys().max().copied(),
-                                reporter.nullifies.lock().keys().max().copied(),
-                                reporter.finalizes.lock().keys().max().copied(),
-                            ]
-                            .into_iter()
-                            .flatten()
-                            .max()
-                            .map_or(0, |view| view.get());
-                            reporter
-                                .nullifies
-                                .lock()
-                                .entry(View::new(highest + PLANTED_VIEW_GAP))
-                                .or_default()
-                                .insert(participants_ref[validator].clone());
-                        }
-                        restart_durable::<P>(
-                            &mut mv,
-                            context_ref,
-                            &mut oracle,
-                            participants_ref,
-                            relay_ref,
-                            base_ref,
-                            Duration::ZERO,
-                        )
-                        .await;
-                        (i, mv, started, context_ref.current())
+        }
+        context.sleep(Duration::from_millis(blackout.down_ms)).await;
+        if blackout.relink_first {
+            links.relink(&mut recorder, &context).await;
+        }
+        // Restart `k` of the crash set starts `k * stagger_ms` after the
+        // first one, so the restarts run concurrently and a zero stagger
+        // starts every restart at one instant.
+        let participants_ref = &participants;
+        let relay_ref = &relay;
+        let base_ref = &base;
+        let context_ref = &context;
+        let restarts: Vec<_> = crash_set
+            .iter()
+            .enumerate()
+            .map(|(position, &i)| {
+                let mut mv = managed.remove(&i).expect("crash set holds live validators");
+                let mut oracle = oracle.clone();
+                let offset = Duration::from_millis(blackout.stagger_ms * position as u64);
+                async move {
+                    if !offset.is_zero() {
+                        context_ref.sleep(offset).await;
                     }
-                })
-                .collect();
-            let mut steps = Vec::with_capacity(crash_set.len() * 2);
-            for (i, mv, started, finished) in join_all(restarts).await {
-                let same_reporter = Arc::ptr_eq(
-                    &mv.reporter().inner().finalizes,
-                    &reporters[&i].inner().finalizes,
-                );
-                steps.push((started, Observation::Restarting { validator: i }));
-                steps.push((
-                    finished,
-                    Observation::Restarted {
-                        validator: i,
-                        generation: mv.generation(),
-                        partition: mv.partition().to_string(),
-                        same_reporter,
-                    },
-                ));
-                managed.insert(i, mv);
-            }
-            steps.sort_by_key(|(at, _)| *at);
-            for (at, what) in steps {
-                recorder.push_at(at, what);
-            }
-            if !blackout.relink_first {
-                links.relink(&mut recorder, &context).await;
-            }
-        }
-        clog::release_all().await;
-
-        // `T`. A planted silence replaces the validator's monitor with one whose
-        // sender is held and never used.
-        let mut _silenced = None;
-        if let Plant::SilenceFinalizations { validator } = plant {
-            let (sender, receiver) = ring::channel::<View>(NZUsize!(1));
-            let entry = clock
-                .monitors
-                .iter_mut()
-                .find(|(node, _)| *node == validator)
-                .expect("plant names a live validator");
-            entry.1 = receiver;
-            _silenced = Some(sender);
-        }
-        let live_set: HashSet<usize> = live.iter().copied().collect();
-        clock.drain();
-        let max_baseline = clock.baseline(&live_set);
-        let target = liveness_target(REQUIRED_CONTAINERS, max_baseline);
-        let healed = context.current();
-        let deadline = healed + LIVENESS_WINDOW;
-        recorder.push(
-            &context,
-            Observation::Healed {
-                max_baseline,
-                target,
-            },
-        );
-
-        let mut crossed: HashMap<usize, SystemTime> = HashMap::new();
-        loop {
-            clock.drain();
-            for &i in &live {
-                if clock.latest[i] >= target && !crossed.contains_key(&i) {
-                    crossed.insert(i, context.current());
-                    recorder.push(
-                        &context,
-                        Observation::Crossed {
-                            validator: i,
-                            view: clock.latest[i],
-                        },
-                    );
-                }
-            }
-            if crossed.len() == live.len() {
-                break;
-            }
-            let lagging: HashSet<usize> = live
-                .iter()
-                .copied()
-                .filter(|i| !crossed.contains_key(i))
-                .collect();
-            if matches!(
-                wait_for_step_boundary(
-                    &mut context,
-                    &mut clock,
-                    &lagging,
-                    target.saturating_sub(1),
-                    deadline,
-                )
-                .await,
-                StepBoundary::Timeout
-            ) {
-                clock.drain();
-                let mut diag = String::new();
-                for &i in &live {
-                    if clock.latest[i] >= target {
-                        continue;
+                    let started = context_ref.current();
+                    if index == 0
+                        && let Plant::UndurableVote { validator } = plant
+                        && validator == i
+                    {
+                        let reporter = mv.reporter();
+                        let reporter = reporter.inner();
+                        let highest = [
+                            reporter.notarizes.lock().keys().max().copied(),
+                            reporter.nullifies.lock().keys().max().copied(),
+                            reporter.finalizes.lock().keys().max().copied(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .max()
+                        .map_or(0, |view| view.get());
+                        reporter
+                            .nullifies
+                            .lock()
+                            .entry(View::new(highest + PLANTED_VIEW_GAP))
+                            .or_default()
+                            .insert(participants_ref[validator].clone());
                     }
-                    let reporter = reporters[&i].inner();
-                    let notarization = reporter
-                        .notarizations
-                        .lock()
-                        .keys()
-                        .copied()
-                        .max()
-                        .unwrap_or_else(View::zero);
-                    let nullification = reporter
-                        .nullifications
-                        .lock()
-                        .keys()
-                        .copied()
-                        .max()
-                        .unwrap_or_else(View::zero);
-                    let _ = write!(
-                        diag,
-                        " validator{i}={{finalization={} notarization={notarization} \
-                         nullification={nullification}}}",
-                        clock.latest[i],
-                    );
+                    restart_durable::<P>(
+                        &mut mv,
+                        context_ref,
+                        &mut oracle,
+                        participants_ref,
+                        relay_ref,
+                        base_ref,
+                        Duration::ZERO,
+                    )
+                    .await;
+                    (i, mv, started, context_ref.current())
                 }
-                panic!(
-                    "blackout-liveness: no fresh finalization from every live validator within \
-                     {LIVENESS_WINDOW:?} of the last heal (target={target} \
-                     max_baseline={max_baseline}); lagging:{diag}"
-                );
-            }
+            })
+            .collect();
+        let mut steps = Vec::with_capacity(crash_set.len() * 2);
+        for (i, mv, started, finished) in join_all(restarts).await {
+            let same_reporter = Arc::ptr_eq(
+                &mv.reporter().inner().finalizes,
+                &reporters[&i].inner().finalizes,
+            );
+            steps.push((started, Observation::Restarting { validator: i }));
+            steps.push((
+                finished,
+                Observation::Restarted {
+                    validator: i,
+                    generation: mv.generation(),
+                    partition: mv.partition().to_string(),
+                    same_reporter,
+                },
+            ));
+            managed.insert(i, mv);
         }
-        let last = crossed
-            .values()
-            .copied()
-            .max()
-            .expect("every live validator crossed");
-        let recovery = last
-            .duration_since(healed)
-            .expect("a crossing never precedes the heal");
-
-        context.sleep(CHAOS_FINISH_SETTLE).await;
-        clock.drain();
-        recorder.push(&context, Observation::Settled);
-
-        if let Plant::ConflictingFinalization { validator } = plant {
-            let reporter = reporters[&validator].inner();
-            let mut finalizes = reporter.finalizes.lock();
-            let view = *finalizes
-                .keys()
-                .max()
-                .expect("plant needs a finalize vote at the validator");
-            finalizes
-                .entry(view)
-                .or_default()
-                .entry(Sha256Digest::from([0xb7; 32]))
-                .or_default()
-                .insert(participants[validator].clone());
+        steps.sort_by_key(|(at, _)| *at);
+        for (at, what) in steps {
+            recorder.push_at(at, what);
         }
+        if !blackout.relink_first {
+            links.relink(&mut recorder, &context).await;
+        }
+    }
+    clog::release_all().await;
 
-        let live_reporters: Vec<ChaosReporter<P>> =
-            live.iter().map(|i| reporters[i].clone()).collect();
-        let mut checker = Checker::new();
-        check_safety::<P>(
-            &mut checker,
-            &live_reporters,
-            term_length,
-            base.optimistic_views,
-            base.handoff,
-        );
-        recorder.push(
-            &context,
-            Observation::SafetyChecked {
-                validators: live.clone(),
-            },
-        );
-
-        let full_restart_after_nullify = input.absent
-            && blackout_reports
-                .iter()
-                .any(|report| report.all_nullified && report.crash_set == live);
-        let report = Report {
-            blackouts: blackout_reports,
+    // `T`. A planted silence replaces the validator's monitor with one whose
+    // sender is held and never used.
+    let mut _silenced = None;
+    if let Plant::SilenceFinalizations { validator } = plant {
+        let (sender, receiver) = ring::channel::<View>(NZUsize!(1));
+        let entry = clock
+            .monitors
+            .iter_mut()
+            .find(|(node, _)| *node == validator)
+            .expect("plant names a live validator");
+        entry.1 = receiver;
+        _silenced = Some(sender);
+    }
+    let live_set: HashSet<usize> = live.iter().copied().collect();
+    settle_frontier(&mut clock, &reporters, &live);
+    let max_baseline = clock.baseline(&live_set);
+    let target = liveness_target(REQUIRED_CONTAINERS, max_baseline);
+    let healed = context.current();
+    let deadline = healed + LIVENESS_WINDOW;
+    recorder.push(
+        &context,
+        Observation::Healed {
             max_baseline,
-            recovery,
-            full_restart_after_nullify,
-        };
-        (report, recorder.events)
-    })
+            target,
+        },
+    );
+
+    let mut crossed: HashMap<usize, SystemTime> = HashMap::new();
+    loop {
+        clock.drain();
+        for &i in &live {
+            if clock.latest[i] >= target && !crossed.contains_key(&i) {
+                crossed.insert(i, context.current());
+                recorder.push(
+                    &context,
+                    Observation::Crossed {
+                        validator: i,
+                        view: clock.latest[i],
+                    },
+                );
+            }
+        }
+        if crossed.len() == live.len() {
+            break;
+        }
+        let lagging: HashSet<usize> = live
+            .iter()
+            .copied()
+            .filter(|i| !crossed.contains_key(i))
+            .collect();
+        if matches!(
+            wait_for_step_boundary(
+                &mut context,
+                &mut clock,
+                &lagging,
+                target.saturating_sub(1),
+                deadline,
+            )
+            .await,
+            StepBoundary::Timeout
+        ) {
+            clock.drain();
+            let mut diag = String::new();
+            for &i in &live {
+                if clock.latest[i] >= target {
+                    continue;
+                }
+                let reporter = reporters[&i].inner();
+                let notarization = reporter
+                    .notarizations
+                    .lock()
+                    .keys()
+                    .copied()
+                    .max()
+                    .unwrap_or_else(View::zero);
+                let nullification = reporter
+                    .nullifications
+                    .lock()
+                    .keys()
+                    .copied()
+                    .max()
+                    .unwrap_or_else(View::zero);
+                let _ = write!(
+                    diag,
+                    " validator{i}={{finalization={} notarization={notarization} \
+                     nullification={nullification}}}",
+                    clock.latest[i],
+                );
+            }
+            panic!(
+                "blackout-liveness: no fresh finalization from every live validator within \
+                 {LIVENESS_WINDOW:?} of the last heal (target={target} \
+                 max_baseline={max_baseline}); lagging:{diag}"
+            );
+        }
+    }
+    let last = crossed
+        .values()
+        .copied()
+        .max()
+        .expect("every live validator crossed");
+    let recovery = last
+        .duration_since(healed)
+        .expect("a crossing never precedes the heal");
+
+    context.sleep(CHAOS_FINISH_SETTLE).await;
+    clock.drain();
+    recorder.push(&context, Observation::Settled);
+
+    if let Plant::ConflictingFinalization { validator } = plant {
+        let reporter = reporters[&validator].inner();
+        let mut finalizes = reporter.finalizes.lock();
+        let view = *finalizes
+            .keys()
+            .max()
+            .expect("plant needs a finalize vote at the validator");
+        finalizes
+            .entry(view)
+            .or_default()
+            .entry(Sha256Digest::from([0xb7; 32]))
+            .or_default()
+            .insert(participants[validator].clone());
+    }
+
+    let live_reporters: Vec<ChaosReporter<P>> = live.iter().map(|i| reporters[i].clone()).collect();
+    let mut checker = Checker::new();
+    check_safety::<P>(
+        &mut checker,
+        &live_reporters,
+        term_length,
+        base.optimistic_views,
+        base.handoff,
+    );
+    recorder.push(
+        &context,
+        Observation::SafetyChecked {
+            validators: live.clone(),
+        },
+    );
+
+    let full_restart_after_nullify = input.absent
+        && blackout_reports
+            .iter()
+            .any(|report| report.all_nullified && report.crash_set == live);
+    let report = Report {
+        blackouts: blackout_reports,
+        max_baseline,
+        recovery,
+        full_restart_after_nullify,
+    };
+    Phase::Done((report, recorder.events))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_consensus::{
+        Reporter as _,
+        simplex::types::{Activity, Finalization, Finalize, Proposal},
+        types::{Epoch, Round},
+    };
+    use commonware_consensus_fuzz_core::EPOCH;
+    use commonware_parallel::Sequential;
+    use commonware_runtime::Runner as _;
+    use commonware_utils::non_empty;
+
+    /// A reporter that admits a finalization below one it reported leaves its monitor on the
+    /// lower view; the settled frontier keeps the higher one.
+    #[test]
+    fn settled_frontier_keeps_a_finalization_reported_before_a_lower_one() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let base = base_input(Vec::new());
+            let (_oracle, participants, schemes, _registrations) =
+                setup_network::<P>(&mut context, &base).await;
+            let me = live_validators(true)[0];
+            let mut reporter = ChaosReporter::<P>::new(
+                context.child("reporter"),
+                participants[me].clone(),
+                0,
+                reporter::Config {
+                    participants: participants
+                        .as_slice()
+                        .try_into()
+                        .expect("public keys are unique"),
+                    scheme: schemes[me].clone(),
+                    elector: P::elector(
+                        P::effective_term_length(base.term_length),
+                        base.optimistic_views,
+                    ),
+                },
+            );
+            let (_, monitor) = reporter.clone().subscribe().await;
+            let finalization = |view: u64| {
+                let proposal = Proposal::new(
+                    Round::new(Epoch::new(EPOCH), View::new(view)),
+                    View::new(view - 1),
+                    Sha256Digest::from([view as u8; 32]),
+                );
+                let votes: Vec<_> = schemes
+                    .iter()
+                    .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("signs"))
+                    .collect();
+                Finalization::from_finalizes(&schemes[0], non_empty![@votes.iter()], &Sequential)
+                    .expect("a quorum assembles")
+            };
+            reporter.report(Activity::Finalization(finalization(3)));
+            reporter.report(Activity::Finalization(finalization(2)));
+            let mut clock = FinalizationClock {
+                latest: vec![0; PARTICIPANTS],
+                monitors: vec![(me, monitor)],
+            };
+            let reporters = HashMap::from([(me, reporter)]);
+            settle_frontier(&mut clock, &reporters, &[me]);
+            assert_eq!(clock.latest[me], 3, "the frontier lost view 3");
+        });
+    }
 }

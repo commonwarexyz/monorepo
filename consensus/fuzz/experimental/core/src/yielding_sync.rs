@@ -2,9 +2,11 @@
 //!
 //! The deterministic runtime completes a blob sync in the poll that starts it, so a task can
 //! never be aborted while a sync is in flight. [`YieldingSyncContext`] wraps a context and makes
-//! every [`Blob::sync`], and every [`Blob::write_at`] with [`WriteOptions::SYNC`], return
-//! `Pending` a fixed number of times before the wrapped blob receives the call. An abort that
-//! lands inside that wait leaves the wrapped blob untouched, as a crash during a real sync does.
+//! every [`Blob::sync`] return `Pending` a fixed number of times before the wrapped blob receives
+//! the call, and every [`Blob::write_at`] with [`WriteOptions::SYNC`] hand its bytes to the
+//! wrapped blob unsynced, wait as long, and only then write them synced. An abort that lands
+//! inside a wait makes nothing durable, and a runtime crash inside one finds the synced write's
+//! bytes in flight, as a crash during a real sync does.
 //! A [`Blob::start_sync`] returns at once and syncs in a task of its own after the same wait, so
 //! the caller runs on while the sync is in flight, and an abort of the task that owns the blob
 //! drops that sync unmade.
@@ -58,8 +60,35 @@ impl Drop for Scope {
 
 /// Returns `Pending` `turns` times, waking itself each time, then completes.
 async fn suspend(turns: u32) {
+    let _waiting = Waiting::enter();
     for _ in 0..turns {
         reschedule().await;
+    }
+}
+
+thread_local! {
+    static WAITING: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The durability operations on this thread that are waiting out their turns now: a runtime
+/// crash at this instant finds each of them in flight.
+pub fn waiting() -> usize {
+    WAITING.with(Cell::get)
+}
+
+/// Counts one durability operation as waiting until it is dropped.
+struct Waiting;
+
+impl Waiting {
+    fn enter() -> Self {
+        WAITING.with(|waiting| waiting.set(waiting.get() + 1));
+        Self
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING.with(|waiting| waiting.set(waiting.get() - 1));
     }
 }
 
@@ -231,9 +260,11 @@ where
 
 /// Blob of a [`YieldingSyncContext`].
 ///
-/// [`Blob::sync`] and a [`Blob::write_at`] whose options contain [`WriteOptions::SYNC`] return
-/// `Pending` exactly `turns` times before the wrapped blob receives any call; a future dropped
-/// during that wait makes no call.
+/// [`Blob::sync`] returns `Pending` exactly `turns` times before the wrapped blob receives any
+/// call; a future dropped during that wait makes no call. A [`Blob::write_at`] whose options
+/// contain [`WriteOptions::SYNC`] writes its bytes to the wrapped blob without the flag, returns
+/// `Pending` exactly `turns` times, and then writes them again with it; a future dropped during
+/// that wait leaves them unsynced.
 ///
 /// With `turns > 0`, [`Blob::start_sync`] completes in the poll that starts it: it spawns a task
 /// from a child of the context the blob was opened with, and that task waits `turns` turns and then
@@ -291,7 +322,13 @@ where
         bufs: impl Into<IoBufs> + Send,
         options: WriteOptions,
     ) -> Result<(), Error> {
-        if options.contains(WriteOptions::SYNC) {
+        let bufs = bufs.into();
+        if self.turns > 0 && options.contains(WriteOptions::SYNC) {
+            // The bytes reach the blob unsynced before the wait, so a runtime crash in the wait
+            // finds them in flight, as a crash during a real synced write does.
+            self.inner
+                .write_at(offset, bufs.clone(), options.without(WriteOptions::SYNC))
+                .await?;
             suspend(self.turns).await;
         }
         self.inner.write_at(offset, bufs, options).await
@@ -367,12 +404,51 @@ mod tests {
         });
     }
 
+    /// A synced write cut by a runtime crash in its wait is in flight: its bytes reached the
+    /// blob unsynced, so a torn crash keeps part of them and a clean one loses them all.
     #[test]
-    fn dropped_wait_makes_no_call() {
+    fn a_synced_write_cut_in_its_wait_is_torn_by_the_crash() {
+        use crate::torn_crash::{self as torn_crash, Phase, TornCrash};
+        use commonware_runtime::deterministic::PartialWriteMode;
+        const LEN: usize = 4096;
+        let kept = |torn: bool| {
+            let plan = TornCrash {
+                torn,
+                mode: PartialWriteMode::Prefix,
+                retention: 99,
+                wait: Duration::ZERO,
+            };
+            let runner = deterministic::Runner::new(deterministic::Config::new().with_seed(7));
+            torn_crash::run(runner, move |context, carry: Option<()>| async move {
+                let (blob, len) = context.open("yielding", b"torn").await.unwrap();
+                if carry.is_none() {
+                    plan.arm(&context);
+                    let blob = YieldingSyncBlob::new(Arc::new(blob), context.child("blob"), 8);
+                    let mut write = pin!(blob.write_at(0, vec![0xbb; LEN], WriteOptions::SYNC));
+                    assert!(poll!(write.as_mut()).is_pending());
+                    return Phase::Crash(());
+                }
+                let read = blob
+                    .read_at(0, len as usize, ReadOptions::default())
+                    .await
+                    .unwrap()
+                    .coalesce();
+                Phase::Done(read.as_ref().iter().filter(|byte| **byte == 0xbb).count())
+            })
+        };
+        let torn = kept(true);
+        assert!(
+            torn > 0 && torn < LEN,
+            "a torn crash keeps part of the write ({torn})"
+        );
+        assert_eq!(kept(false), 0, "a clean crash loses the whole write");
+    }
+
+    #[test]
+    fn dropped_wait_makes_nothing_durable() {
         deterministic::Runner::default().start(|context| async move {
             let (inner, _) = context.open("yielding", b"blob").await.unwrap();
-            let inner = Arc::new(inner);
-            let blob = YieldingSyncBlob::new(inner.clone(), context.child("blob"), 2);
+            let blob = YieldingSyncBlob::new(Arc::new(inner), context.child("blob"), 2);
             {
                 let mut write = pin!(blob.write_at(0, b"abcd".to_vec(), WriteOptions::SYNC));
                 assert!(poll!(write.as_mut()).is_pending());
@@ -381,9 +457,10 @@ mod tests {
                 let mut sync = pin!(blob.sync());
                 assert!(poll!(sync.as_mut()).is_pending());
             }
+            drop(blob);
             assert!(
-                inner.read_at(0, 4, ReadOptions::default()).await.is_err(),
-                "a dropped wait must not reach the wrapped blob"
+                durable(&context, b"blob").await.is_empty(),
+                "a dropped wait must make nothing durable"
             );
         });
     }

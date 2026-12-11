@@ -55,6 +55,8 @@
 //!   marshal with, shared with the DKG probe driver.
 //! - `invariants` records what each engine delivered, committed, and verified,
 //!   and holds the checks.
+//! - `torn_crash` crashes a whole runtime so unsynced writes can tear, and
+//!   resumes the driver on what the storage kept.
 //! - `yielding_sync` wraps every engine's storage so the restart drivers can
 //!   crash a node while a sync is in flight.
 
@@ -88,6 +90,7 @@ pub(crate) mod runner;
 pub(crate) mod stack;
 #[cfg(feature = "stateful-cert-mock-state-sync")]
 mod state_sync;
+mod torn_crash;
 #[cfg(any(
     feature = "stateful-cert-mock-twins",
     feature = "stateful-cert-mock-twins-coding"
@@ -101,7 +104,9 @@ use commonware_utils::{NZU16, NZU64, NZUsize};
 #[cfg(feature = "stateful-cert-mock-restarts-db")]
 pub use db_restarts::{fuzz_stateful_cert_mock_restarts_db, run_stateful_db_restarts};
 #[cfg(feature = "stateful-db-sync")]
-pub use db_sync::{DbSyncReport, SyncOutcome, fuzz_stateful_db_sync, run_stateful_db_sync};
+pub use db_sync::{
+    DbSyncCrash, DbSyncReport, SyncOutcome, fuzz_stateful_db_sync, run_stateful_db_sync,
+};
 pub use input::{
     DatabaseKind, PeerControls, ProbeEvent, PruneControls, SetShape, StatefulDbRestartsFuzzInput,
     StatefulDbSyncFuzzInput, StatefulProbeFuzzInput, StatefulRestartsFuzzInput,
@@ -123,6 +128,8 @@ use std::{
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     time::Duration,
 };
+#[cfg(feature = "stateful-db-sync")]
+pub use torn_crash::TornCrash;
 #[cfg(feature = "stateful-cert-mock-twins")]
 pub use twins::{fuzz_stateful_cert_mock_twins, run_stateful_twins};
 #[cfg(feature = "stateful-cert-mock-twins-coding")]
