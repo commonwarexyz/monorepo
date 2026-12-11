@@ -107,19 +107,32 @@ impl<T: Blocks> Blocks for Recording<T> {
     }
 }
 
-/// Wraps a certificate store so its syncs never complete. A crash then loses every
+/// Wraps a certificate store so its syncs never reach the disk. A crash then loses every
 /// finalization it buffered, and the block store keeps its synced writes.
 pub(crate) struct WithheldSync<T> {
     inner: T,
     sync_started: Arc<AtomicBool>,
+    /// Whether a sync reports that it finished. Marshal writes a certificate only after the
+    /// previous certificate sync finishes, so a sync that stays pending admits one write.
+    finishes: bool,
 }
 
 impl<T> WithheldSync<T> {
-    /// Wraps the store without changing its reads or buffered writes.
+    /// Wraps the store so its syncs never complete.
     pub(crate) fn new(inner: T) -> Self {
         Self {
             inner,
             sync_started: Arc::default(),
+            finishes: false,
+        }
+    }
+
+    /// Wraps the store so each sync reports that it finished, although it wrote nothing.
+    pub(crate) fn finishing(inner: T) -> Self {
+        Self {
+            inner,
+            sync_started: Arc::default(),
+            finishes: true,
         }
     }
 
@@ -147,16 +160,23 @@ impl<T: Certificates> Certificates for WithheldSync<T> {
 
     async fn sync(self) -> Result<Self, Self::Error> {
         // Record that the sync began, so a test can tell a stalled sync from one that never
-        // started, and never complete it.
+        // started.
         self.sync_started.store(true, Ordering::Release);
+        if self.finishes {
+            return Ok(self);
+        }
         std::future::pending().await
     }
 
     async fn start_sync(self) -> Result<(Self, Handle<()>), Self::Error> {
-        // Polling the returned handle marks the sync as started. The handle then stays pending.
+        // Polling the returned handle marks the sync as started.
         let started = self.sync_started.clone();
+        let finishes = self.finishes;
         let handle = Handle::from_future(async move {
             started.store(true, Ordering::Release);
+            if finishes {
+                return Ok(());
+            }
             std::future::pending().await
         });
         Ok((self, handle))

@@ -11704,17 +11704,10 @@ mod tests {
         });
     }
 
-    /// Overlapping pooled syncs must release the dispatch gate per batch.
-    ///
-    /// Two finalizations arrive 50ms apart, each starting its own paced 100ms
-    /// sync. The first sync covers only the first write, so block 1 must
-    /// dispatch as soon as that sync completes while block 2 stays held until
-    /// the second sync completes. This pins the batch accounting in
-    /// `start_finalized_sync`: if the second write were folded into the first
-    /// sync's batch, that sync's completion would release a write it never
-    /// covered.
+    /// The second finalization arrives during the first batch's sync. Its write waits for
+    /// that sync, and each block becomes eligible for dispatch when its own batch is durable.
     #[test_traced("WARN")]
-    fn test_standard_overlapping_finalized_syncs_release_per_batch() {
+    fn test_standard_finalized_sync_releases_dispatch_per_batch() {
         const PACE: Duration = Duration::from_millis(100);
         const STAGGER: Duration = Duration::from_millis(50);
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
@@ -11747,8 +11740,7 @@ mod tests {
             )
             .await;
 
-            // Store both verified blocks, then finalize them one STAGGER
-            // apart so their pooled syncs overlap.
+            // Send the second finalization while the first batch is syncing.
             let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
             let first_round = Round::new(Epoch::zero(), View::new(1));
             let first = make_raw_block(genesis.digest(), Height::new(1), 100);
@@ -11805,12 +11797,9 @@ mod tests {
                 !application.blocks().contains_key(&Height::new(2)),
                 "block dispatched before its sync completed"
             );
-            wait_until(
-                &context,
-                Duration::from_millis(50),
-                "second block dispatched",
-                || application.blocks().contains_key(&Height::new(2)),
-            )
+            wait_until(&context, PACE, "second block dispatched", || {
+                application.blocks().contains_key(&Height::new(2))
+            })
             .await;
             let second_dispatched = context
                 .current()
@@ -11818,8 +11807,9 @@ mod tests {
                 .expect("time went backwards");
             tracing::info!(?second_dispatched, "second block dispatched");
             assert!(
-                second_dispatched >= STAGGER + PACE,
-                "block dispatched before its sync completed: {second_dispatched:?}"
+                second_dispatched >= PACE * 2,
+                "second write did not wait for the first sync, or its block was dispatched \
+                 before its own sync completed: {second_dispatched:?}"
             );
         });
     }

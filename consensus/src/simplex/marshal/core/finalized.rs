@@ -6,6 +6,10 @@
 //! The server and actor loop are polled concurrently in one task, so cancellation drops both
 //! futures and releases the stores before the actor's handle completes.
 //!
+//! A write waits for its store's previous data sync before requesting the write lock. Even a
+//! queued writer would block later readers. Split data syncs can finish outside the lock.
+//! Stores with a blocking `start_sync` still flush under it.
+//!
 //! The submission channel is bounded. A request that overflows is dropped. Peers can retry.
 
 use super::Variant;
@@ -30,6 +34,7 @@ use commonware_runtime::{
 use commonware_storage::archive::Identifier as ArchiveID;
 use commonware_utils::{
     channel::{fallible::OneshotExt as _, mpsc, oneshot},
+    futures::Shared,
     sync::{AsyncRwLockReadGuard, TracedAsyncRwLock},
 };
 use std::{future::Future, num::NonZeroUsize, sync::Arc};
@@ -51,10 +56,24 @@ struct Request {
     response_tx: oneshot::Sender<Bytes>,
 }
 
+/// Stop before reusing a store whose sync failed.
+async fn settle(pending: &mut Option<Shared<Handle<()>>>) {
+    // Kept until the wait succeeds, so a dropped future leaves it for the next writer.
+    if let Some(sync) = pending.clone() {
+        sync.await
+            .unwrap_or_else(|e| panic!("failed to sync finalized store: {e}"));
+        *pending = None;
+    }
+}
+
 /// The certificate and block stores behind one lock.
 pub(super) struct Storage<C, B> {
     // The underlying block and certificate stores.
     inner: Arc<TracedAsyncRwLock<Option<(C, B)>>>,
+    /// Pooled flush the next certificate mutation must await before taking the write lock.
+    certificate_sync: Option<Shared<Handle<()>>>,
+    /// Pooled flush the next block mutation must await before taking the write lock.
+    block_sync: Option<Shared<Handle<()>>>,
     /// Requests to the backfill server.
     submission_tx: mpsc::Sender<Request>,
     /// Requests dropped because the submission channel was full.
@@ -120,12 +139,17 @@ where
 {
     /// Store a finalized block and, when consensus supplied one, its certificate.
     pub async fn put(
-        &self,
+        &mut self,
         height: Height,
         digest: C::BlockDigest,
         block: B::Block,
         finalization: Option<Finalization<C::Scheme, C::Commitment>>,
     ) {
+        if finalization.is_some() {
+            self.settle_both().await;
+        } else {
+            settle(&mut self.block_sync).await;
+        }
         self.mutate(|finalizations, blocks| async move {
             // The stores are independent, so write them together.
             let (blocks, finalizations) = futures::join!(
@@ -152,49 +176,55 @@ where
 
     /// Store and durably persist a certificate without touching the block store.
     pub async fn put_finalization(
-        &self,
+        &mut self,
         height: Height,
         digest: C::BlockDigest,
         finalization: Finalization<C::Scheme, C::Commitment>,
     ) {
-        self.mutate(|finalizations, blocks| async move {
-            let finalizations = finalizations
-                .put(height, digest, &finalization)
-                .await
-                .unwrap_or_else(|e| panic!("failed to store finalization: {e}"))
-                .sync()
-                .await
-                .unwrap_or_else(|e| panic!("failed to sync finalization: {e}"));
-            (finalizations, blocks, ())
-        })
-        .await
+        settle(&mut self.certificate_sync).await;
+        let handle = self
+            .mutate(|finalizations, blocks| async move {
+                let (finalizations, handle) = finalizations
+                    .put(height, digest, &finalization)
+                    .await
+                    .unwrap_or_else(|e| panic!("failed to store finalization: {e}"))
+                    .start_sync()
+                    .await
+                    .unwrap_or_else(|e| panic!("failed to start finalization sync: {e}"));
+                (finalizations, blocks, handle)
+            })
+            .await;
+        handle
+            .await
+            .unwrap_or_else(|e| panic!("failed to sync finalization: {e}"));
     }
 
     /// Durably persist both stores, blocking until durable.
-    pub async fn sync(&self) {
-        self.mutate(|finalizations, blocks| async move {
-            let (blocks, finalizations) = futures::join!(
-                async {
-                    blocks
-                        .sync()
-                        .await
-                        .unwrap_or_else(|e| panic!("failed to sync finalized blocks: {e}"))
-                },
-                async {
-                    finalizations
-                        .sync()
-                        .await
-                        .unwrap_or_else(|e| panic!("failed to sync finalizations: {e}"))
-                }
-            );
-            (finalizations, blocks, ())
-        })
-        .await
+    pub async fn sync(&mut self) {
+        let (finalizations, blocks) = self.flush().await;
+        futures::try_join!(finalizations, blocks)
+            .unwrap_or_else(|e| panic!("failed to sync finalized stores: {e}"));
     }
 
-    /// Begin flushing both stores, returning per-store handles (certificates, blocks)
-    /// that complete when durable.
-    pub async fn start_sync(&self) -> (Handle<()>, Handle<()>) {
+    /// Share each store's flush completion with the next writer and the dispatch gate.
+    pub async fn start_sync(&mut self) -> (Shared<Handle<()>>, Shared<Handle<()>>) {
+        let (certificates, blocks) = self.flush().await;
+        let certificates = Shared::new(certificates);
+        let blocks = Shared::new(blocks);
+        self.certificate_sync = Some(certificates.clone());
+        self.block_sync = Some(blocks.clone());
+        (certificates, blocks)
+    }
+
+    async fn settle_both(&mut self) {
+        futures::join!(
+            settle(&mut self.certificate_sync),
+            settle(&mut self.block_sync)
+        );
+    }
+
+    async fn flush(&mut self) -> (Handle<()>, Handle<()>) {
+        // No wait here. A store with new data has no flush running, since its write waited.
         self.mutate(|finalizations, blocks| async move {
             let ((blocks, blocks_handle), (finalizations, finalizations_handle)) = futures::join!(
                 async {
@@ -216,7 +246,8 @@ where
     }
 
     /// Prune certificates below `finalizations_height` and blocks below `blocks_height`.
-    pub async fn prune(&self, finalizations_height: Height, blocks_height: Height) {
+    pub async fn prune(&mut self, finalizations_height: Height, blocks_height: Height) {
+        self.settle_both().await;
         self.mutate(|finalizations, blocks| async move {
             let (blocks, finalizations) = futures::join!(
                 async {
@@ -364,6 +395,8 @@ where
     };
     Storage {
         inner,
+        certificate_sync: None,
+        block_sync: None,
         submission_tx,
         dropped,
         server: Some(server),
@@ -480,8 +513,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        Heightable as _,
+        simplex::{
+            marshal::{
+                mocks::harness::{self, TestHarness as _},
+                standard::Standard,
+            },
+            scheme::bls12381_threshold::vrf,
+            types::Proposal,
+        },
+        types::{Epoch, Round, View},
+    };
+    use commonware_cryptography::certificate::mocks::Fixture;
     use commonware_macros::test_traced;
-    use commonware_runtime::{Runner, deterministic, telemetry::metrics::has_metric_value};
+    use commonware_runtime::{
+        Runner, Spawner as _, Supervisor as _,
+        buffer::paged::CacheRef,
+        deterministic,
+        mocks::{DelayedSyncContext, PendingSyncs, fail_pending_syncs},
+        telemetry::metrics::has_metric_value,
+    };
+    use commonware_storage::{archive::prunable, translator::EightCap};
+    use commonware_utils::{NZU64, NZUsize};
+    use futures::FutureExt as _;
+    use std::{panic::AssertUnwindSafe, time::Duration};
 
     /// Storage with a submission channel of `capacity`. The archives are never touched,
     /// so the slot stays empty and the receiver is handed back to the test.
@@ -492,11 +548,120 @@ mod tests {
         let (submission_tx, submission_rx) = mpsc::channel(capacity);
         let storage = Storage {
             inner: Arc::new(TracedAsyncRwLock::new("test", None)),
+            certificate_sync: None,
+            block_sync: None,
             submission_tx,
             dropped: context.counter("dropped", "dropped"),
             server: None,
         };
         (storage, submission_rx)
+    }
+
+    #[test_traced("ERROR")]
+    fn test_peer_read_during_overlapping_certificate_sync() {
+        fn config(partition: &str) -> prunable::Config<EightCap, ()> {
+            prunable::Config {
+                translator: EightCap,
+                metadata_partition: format!("{partition}-meta"),
+                key_partition: format!("{partition}-keys"),
+                value_partition: format!("{partition}-values"),
+                key_page_cache: CacheRef::new(harness::PAGE_SIZE, harness::PAGE_CACHE_SIZE),
+                compression: None,
+                codec_config: (),
+                items_per_section: NZU64!(10),
+                key_write_buffer: NZUsize!(1024),
+                value_write_buffer: NZUsize!(1024),
+                replay_buffer: NZUsize!(1024),
+            }
+        }
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            let Fixture { schemes, .. } = vrf::fixture::<harness::V, _>(
+                &mut context,
+                harness::NAMESPACE,
+                harness::NUM_VALIDATORS,
+            );
+            let genesis = harness::StandardHarness::genesis_block(harness::NUM_VALIDATORS as u16);
+            let block = harness::make_raw_block(genesis.digest(), Height::new(1), 1);
+            let proof = |view, digest| {
+                harness::StandardHarness::make_finalization(
+                    Proposal::new(
+                        Round::new(Epoch::zero(), View::new(view)),
+                        View::new(view - 1),
+                        digest,
+                    ),
+                    &schemes,
+                    harness::QUORUM,
+                )
+            };
+            let pending = PendingSyncs::default();
+            let certificates: prunable::Archive<
+                _,
+                _,
+                harness::D,
+                Finalization<harness::S, harness::D>,
+            > = prunable::Archive::init(
+                DelayedSyncContext {
+                    inner: context.child("certificates"),
+                    pending: pending.clone(),
+                },
+                config("certificates"),
+            )
+            .await
+            .unwrap();
+            let blocks: prunable::Archive<_, _, harness::D, Arc<harness::B>> =
+                prunable::Archive::init(context.child("blocks"), config("blocks"))
+                    .await
+                    .unwrap();
+            let mut storage = new::<_, Standard<harness::B>, _, _>(
+                context.child("storage"),
+                certificates,
+                blocks,
+                NZUsize!(1),
+            );
+            let server = storage.take_server();
+            let _server = context
+                .child("server")
+                .spawn(|_| run::<Standard<harness::B>, _, _>(server));
+            let height = block.height();
+            let digest = block.digest();
+            storage
+                .put(height, digest, Arc::new(block), Some(proof(1, digest)))
+                .await;
+            let (_certificate_sync, block_sync) = storage.start_sync().await;
+            block_sync.await.unwrap();
+
+            // A block-only write and its flush do not wait for the held certificate flush.
+            let next = harness::make_raw_block(digest, Height::new(2), 2);
+            storage
+                .put(next.height(), next.digest(), Arc::new(next.clone()), None)
+                .await;
+            let (_held_certificate_sync, block_sync) = storage.start_sync().await;
+            block_sync.await.unwrap();
+
+            // Queue a peer read before the writer borrows the storage.
+            let (response, read) = oneshot::channel();
+            storage.serve(height, response);
+            let writer =
+                storage.put_finalization(next.height(), next.digest(), proof(2, next.digest()));
+            let mut writer = std::pin::pin!(AssertUnwindSafe(writer).catch_unwind());
+            assert!(futures::poll!(&mut writer).is_pending());
+            // The writer waits for the held flush before it buffers its certificate.
+            assert!(has_metric_value(
+                &context.encode(),
+                "certificates_items_tracked",
+                1
+            ));
+            assert!(read.await.is_ok());
+
+            // The failed prerequisite must stop the writer before it buffers the second certificate.
+            fail_pending_syncs(&pending);
+            assert!(writer.await.is_err());
+            assert!(has_metric_value(
+                &context.encode(),
+                "certificates_items_tracked",
+                1
+            ));
+        });
     }
 
     #[test_traced("ERROR")]
