@@ -98,6 +98,66 @@ impl Simd for NativeX86V3 {
         unsafe { x86_u32x4::blend::<MASK>(a, b) }
     }
 
+    #[inline]
+    fn u32x4_load_le(self, input: &[u8]) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::load_le(input) }
+    }
+
+    #[inline]
+    fn u32x4_store_le(self, value: __m128i, output: &mut [u8]) {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::store_le(value, output) }
+    }
+
+    #[inline]
+    fn u32x4_xor(self, a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::xor(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_rotate_right<const N: u32>(self, value: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::rotate_right::<N>(value) }
+    }
+
+    #[inline]
+    fn u32x4_unpacklo32(self, a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::unpacklo32(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_unpackhi32(self, a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::unpackhi32(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_unpacklo64(self, a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::unpacklo64(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_unpackhi64(self, a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::unpackhi64(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_shuffle2<const MASK: i32>(self, a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: Token construction established the entry's required features.
+        unsafe { x86_u32x4::shuffle2::<MASK>(a, b) }
+    }
+
+    #[inline]
+    fn prefetch_read(self, data: &[u8]) {
+        // SAFETY: Token construction established SSE2.
+        unsafe { x86_u32x4::prefetch_read(data) }
+    }
+
     type U8 = __m256i;
     type U32 = __m256i;
     type U64 = __m256i;
@@ -432,6 +492,20 @@ impl Simd for NativeX86V3 {
     }
 
     #[inline]
+    fn u32_load_le(self, input: &[u8]) -> __m256i {
+        assert!(input.len() >= 32);
+        // SAFETY: x86-64 is little-endian, AVX2 is established, and input has 32 bytes.
+        unsafe { _mm256_loadu_si256(input.as_ptr().cast()) }
+    }
+
+    #[inline]
+    fn u32_store_le(self, value: __m256i, output: &mut [u8]) {
+        assert!(output.len() >= 32);
+        // SAFETY: x86-64 is little-endian, AVX2 is established, and output has 32 bytes.
+        unsafe { _mm256_storeu_si256(output.as_mut_ptr().cast(), value) }
+    }
+
+    #[inline]
     fn u32_splat(self, value: u32) -> __m256i {
         // SAFETY: Token construction established AVX2 support.
         unsafe { _mm256_set1_epi32(value as i32) }
@@ -452,16 +526,41 @@ impl Simd for NativeX86V3 {
     #[inline]
     fn u32_rotate_right<const N: u32>(self, value: __m256i) -> __m256i {
         assert!(N < 32);
-
-        // VPSLLVD zeroes lanes whose count exceeds 31, so N = 0 leaves the value unchanged.
-        // LLVM folds the constant counts into immediate shifts.
-        // SAFETY: Token construction established AVX2 support.
-        unsafe {
-            _mm256_or_si256(
-                _mm256_srlv_epi32(value, _mm256_set1_epi32(N as i32)),
-                _mm256_sllv_epi32(value, _mm256_set1_epi32((32 - N) as i32)),
-            )
+        macro_rules! rot_imm {
+            ($($k:literal => $rev:literal),* $(,)?) => {
+                // SAFETY: Token construction established AVX2 support.
+                unsafe {
+                    match N {
+                        0 => value,
+                        8 => _mm256_shuffle_epi8(
+                            value,
+                            _mm256_setr_epi8(
+                                1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12,
+                                1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12,
+                            ),
+                        ),
+                        16 => _mm256_shuffle_epi8(
+                            value,
+                            _mm256_setr_epi8(
+                                2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+                                2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+                            ),
+                        ),
+                        $($k => _mm256_or_si256(
+                            _mm256_srli_epi32::<$k>(value),
+                            _mm256_slli_epi32::<$rev>(value),
+                        ),)*
+                        _ => unreachable!(),
+                    }
+                }
+            };
         }
+        rot_imm!(
+            1 => 31, 2 => 30, 3 => 29, 4 => 28, 5 => 27, 6 => 26, 7 => 25,
+            9 => 23, 10 => 22, 11 => 21, 12 => 20, 13 => 19, 14 => 18, 15 => 17,
+            17 => 15, 18 => 14, 19 => 13, 20 => 12, 21 => 11, 22 => 10, 23 => 9,
+            24 => 8, 25 => 7, 26 => 6, 27 => 5, 28 => 4, 29 => 3, 30 => 2, 31 => 1,
+        )
     }
 
     #[inline]

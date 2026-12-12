@@ -37,7 +37,7 @@ These platforms are:
 
 - **x86v4c**: x86-64-v4 (AVX-512) plus crypto instructions (AVX-512IFMA, GFNI,
   SHA-NI, VAES, and VPCLMULQDQ). We target Intel Ice Lake and AMD Zen 4 and
-  later CPUs with AVX-512. Today we check only AVX-512F, AVX-512BW, GFNI,
+  later CPUs with AVX-512. Today we check only AVX-512F, AVX-512BW, AVX-512VL, GFNI,
   AVX-512IFMA, SHA-NI, VAES, and VPCLMULQDQ, but we may come to require other
   instructions those generations provide.
 - **NEON**: AArch64 with NEON and SHA2.

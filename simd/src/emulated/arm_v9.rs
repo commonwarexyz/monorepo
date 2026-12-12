@@ -28,6 +28,11 @@ impl ArmV9 for EmulatedArmV9 {
     }
 
     #[inline]
+    fn u32x4_xor_rotate_right<const N: u32>(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.u32_xor_rotate_right::<N>(a, b)
+    }
+
+    #[inline]
     fn u64_xor_rotate_right<const N: u32>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         assert!(N < 64);
         core::array::from_fn(|i| (a[i] ^ b[i]).rotate_right(N))

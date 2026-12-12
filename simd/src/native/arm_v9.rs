@@ -170,6 +170,51 @@ impl Simd for NativeArmV9 {
         self.0.u32x4_blend::<MASK>(a, b)
     }
 
+    #[inline]
+    fn u32x4_load_le(self, input: &[u8]) -> Self::U32x4 {
+        self.0.u32x4_load_le(input)
+    }
+
+    #[inline]
+    fn u32x4_store_le(self, value: Self::U32x4, output: &mut [u8]) {
+        self.0.u32x4_store_le(value, output)
+    }
+
+    #[inline]
+    fn u32x4_xor(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_xor(a, b)
+    }
+
+    #[inline]
+    fn u32x4_rotate_right<const N: u32>(self, value: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_rotate_right::<N>(value)
+    }
+
+    #[inline]
+    fn u32x4_unpacklo32(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_unpacklo32(a, b)
+    }
+
+    #[inline]
+    fn u32x4_unpackhi32(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_unpackhi32(a, b)
+    }
+
+    #[inline]
+    fn u32x4_unpacklo64(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_unpacklo64(a, b)
+    }
+
+    #[inline]
+    fn u32x4_unpackhi64(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_unpackhi64(a, b)
+    }
+
+    #[inline]
+    fn u32x4_shuffle2<const MASK: i32>(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_shuffle2::<MASK>(a, b)
+    }
+
     type U8 = <NativeNeon as Simd>::U8;
     const U8_LANES: usize = 16;
     type U32 = <NativeNeon as Simd>::U32;
@@ -327,6 +372,16 @@ impl Simd for NativeArmV9 {
     #[inline]
     fn u32_store(self, value: Self::U32, output: &mut [u32]) {
         self.0.u32_store(value, output)
+    }
+
+    #[inline]
+    fn u32_load_le(self, input: &[u8]) -> Self::U32 {
+        self.0.u32_load_le(input)
+    }
+
+    #[inline]
+    fn u32_store_le(self, value: Self::U32, output: &mut [u8]) {
+        self.0.u32_store_le(value, output)
     }
 
     #[inline]
@@ -630,6 +685,11 @@ impl ArmV9 for NativeArmV9 {
                 self.sve2_xar::<32, N>(vreinterpretq_u64_u32(a), vreinterpretq_u64_u32(b)),
             )
         }
+    }
+
+    #[inline]
+    fn u32x4_xor_rotate_right<const N: u32>(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.u32_xor_rotate_right::<N>(a, b)
     }
 
     #[inline]
