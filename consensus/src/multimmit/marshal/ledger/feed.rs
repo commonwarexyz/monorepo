@@ -381,10 +381,12 @@ where
     ) {
         if let Verify::Fetched(id, _) = &verify {
             self.verifying_lqcs.remove(id);
-            if verified.is_none() && !self.certificate_waiters.contains_key(id) {
-                // An invalid response would otherwise keep the resolver retrying forever.
+            if verified.is_none() {
+                // Invalid tells the resolver to retry. Return ownership to the normal
+                // cancellation path even if the last caller left during verification.
                 let key = Key::Lqc { id: *id };
-                let _ = self.resolver.retain(move |other, _| *other != key);
+                self.public_fetches.insert(key);
+                self.asked.issue(key, 0, self.context.current());
             }
         }
         let Some((proof, fact)) = verified else {
