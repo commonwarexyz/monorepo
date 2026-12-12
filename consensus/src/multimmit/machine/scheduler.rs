@@ -88,7 +88,7 @@ impl Scheduler {
         Some(key)
     }
 
-    fn mark_queued(&mut self, key: WorkKey) -> bool {
+    const fn mark_queued(&mut self, key: WorkKey) -> bool {
         match key {
             WorkKey::CompleteEffect(_) => true,
             WorkKey::CompleteCrypto => !core::mem::replace(&mut self.crypto_queued, true),
@@ -99,7 +99,7 @@ impl Scheduler {
         }
     }
 
-    fn mark_ready(&mut self, key: WorkKey) -> bool {
+    const fn mark_ready(&mut self, key: WorkKey) -> bool {
         match key {
             WorkKey::CompleteEffect(_) => true,
             WorkKey::CompleteCrypto => core::mem::replace(&mut self.crypto_queued, false),

@@ -684,7 +684,6 @@ impl<S: Scheme, D: Digest> DurableJob<S, D> {
     }
 
     /// Returns the immutable action.
-    #[cfg(any(test, feature = "mocks"))]
     pub(crate) const fn request(&self) -> &DurableEffect<S, D> {
         &self.request
     }
