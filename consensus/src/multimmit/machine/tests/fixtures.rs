@@ -7,7 +7,6 @@ pub(super) use crate::multimmit::machine::testing::fixtures::{
 use crate::{
     Epochable as _, Viewable as _,
     multimmit::{
-        actors::voter::validation_parallelism,
         algebra::VqcExtraction,
         config::{LeaderSchedule, Profile, ResourceLimits, Role},
         machine::{
@@ -22,7 +21,6 @@ use crate::{
                 EffectId, PersistDirective, PersistJob, ProposalParent, ProposalRequest,
                 ReplayError, SignRequest, SnapshotReason, TransitionReason,
             },
-            eligibility::{BlockValidity, ChainEligibility, ValidationCompletion},
             finality::LqcAggregateJob,
             input::{DaVotesOffer, Input, ObservationStatus, Step, StepStatus},
             job::Generation,
@@ -34,6 +32,7 @@ use crate::{
                 CapabilitiesExt as _, Drive as _, Driver, EffectExt, MachineExt as _, StepExt as _,
                 SymbolicPersistence, Until, VerifyJobExt as _, cohort,
                 fixtures::{genesis_leader, symbolic_lqc, symbolic_vqc, vote},
+                inline::InlineChain,
                 start,
             },
             verification::{Observation, VerifyJob},
@@ -680,39 +679,24 @@ pub(super) fn plane_eligible_run(
     routed: &[RoutedBlock],
 ) -> (Vec<Arc<SignedTransactionBlock<Suite, Digest>>>, Height) {
     let chain_id = ChainId::new(chain);
-    // Like the chain's plane, the validator works within the chain's own pipeline window.
-    let window = machine
-        .profile()
-        .protocol()
-        .chain_limits()
-        .get(chain_id)
-        .expect("the chain is in the epoch")
-        .pipeline_window();
-    let items_limit = validation_parallelism(machine.profile());
-    let bytes_limit =
-        items_limit.saturating_mul(machine.profile().resources().max_artifact_bytes());
-    let mut validator = ChainEligibility::<Bls<MinPk>, Digest>::new(
-        chain_id,
-        u64::from(window),
-        items_limit,
-        bytes_limit,
+    let mut plane = InlineChain::new(
+        machine.profile(),
         machine.certified_anchor(chain_id),
         machine.generation(),
     );
-    validator.note_chosen(machine.chosen_choices(chain_id));
+    plane.apply(ValidatorCommand::Chosen(machine.chosen_choices(chain_id)));
     for (id, observation, block, custodied) in routed {
         if block.header().chain() == chain_id {
-            validator.observe::<Sha256>(*id, *observation, Arc::clone(block), *custodied);
+            plane.apply(ValidatorCommand::Observe(ObservedBlock {
+                id: *id,
+                observation: *observation,
+                block: Arc::clone(block),
+                custodied: *custodied,
+            }));
         }
     }
-    while let Some(job) = validator.ready_validation() {
-        validator.complete_validation(ValidationCompletion::new(
-            job.issued(),
-            BlockValidity::Valid,
-        ));
-    }
-    let run = validator.eligible_run(window as usize);
-    (run.run, run.ready_through)
+    let run = plane.offer(machine.generation());
+    (run.candidates, run.ready_through)
 }
 
 /// Offers the machine the eligible DA-vote run its chain's validator task would from `routed`, then
