@@ -767,18 +767,18 @@ macro_rules! impl_certificate_bls12381_threshold {
             }
         }
 
-        /// Verifier of the certificates of [§Scheme§], built from the group key alone.
+        /// Verifier of the certificates of [`Scheme`], built from the group key alone.
         ///
         /// The group key stays constant across reshares, so one instance verifies the
         /// certificates of every committee that shares it. It knows no committee:
         ///
-        /// §§§text
+        /// ```text
         ///   type                  Verifier  Roster  Scheme
         ///   Scheme                yes       yes     yes
         ///   CertificateVerifier   yes       no      no
-        /// §§§
+        /// ```
         ///
-        /// Build one with [§Scheme::certificate_verifier§].
+        /// Build one with [`Scheme::certificate_verifier`].
         #[derive(Clone, Debug)]
         pub struct CertificateVerifier<
             N: commonware_utils::Array,
