@@ -1,6 +1,6 @@
 //! Metrics registered by the resolver actor.
 
-use crate::multimmit::actors::Depth;
+use crate::multimmit::actors::{BudgetMetrics, Depth};
 use commonware_runtime::{
     Metrics as MetricsTrait,
     telemetry::metrics::{Counter, Histogram, MetricsExt as _, histogram},
@@ -11,6 +11,8 @@ pub(super) struct Metrics {
     pub(super) subscribers: Depth,
     pub(super) pending_local: Depth,
     pub(super) codec_jobs: Depth,
+    pub(super) serving: BudgetMetrics,
+    pub(super) serve_busy: Counter,
     pub(super) pending_verdicts: Depth,
     /// Machine resolution requests accepted.
     pub(crate) requests: Counter,
@@ -39,6 +41,8 @@ impl Metrics {
                 "pending_local",
                 "local proofs awaiting materialization",
             ),
+            serving: BudgetMetrics::new(context, "serving", "peer responses being encoded"),
+            serve_busy: context.counter("serve_busy", "peer requests refused at the encode limit"),
             codec_jobs: Depth::new(context, "codec_jobs", "codec jobs awaiting completion"),
             pending_verdicts: Depth::new(
                 context,

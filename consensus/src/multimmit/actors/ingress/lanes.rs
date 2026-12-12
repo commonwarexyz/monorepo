@@ -713,8 +713,12 @@ mod tests {
             Err(DropReason::Lane)
         );
 
-        // Draining the lane restores peer budgets exactly.
+        // Rejections cannot inflate a peak, and a flush cannot erase it.
+        assert_eq!(lanes.lane_peak, (2, novote.encoded_len() * 2));
+        assert_eq!(lanes.peer_peak, (1, novote.encoded_len()));
         assert_eq!(flushed(&mut lanes, 16).len(), 2);
+        assert_eq!(lanes.lane_peak, (2, novote.encoded_len() * 2));
+        assert_eq!(lanes.peer_peak, (1, novote.encoded_len()));
         lanes
             .push_group(
                 LaneId::Consensus,
