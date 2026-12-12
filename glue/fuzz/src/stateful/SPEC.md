@@ -252,7 +252,7 @@ produces, and on whether a block verifies.
   the serving nodes, sync its database set through the real p2p sync source from their resolvers,
   and hand off to marshal-driven processing through the real Stateful actor. Every node serves
   floors and sync operations. The input MUST control the sync batch size, an optional crash of the
-  joiner at a chosen delay after it starts, the general restart schedule over every node, and
+  joiner at a chosen stage of its sync and handoff, the general restart schedule over every node, and
   pruning per R24. A restarted joiner MUST request state sync again and leave the startup plan to
   decide: an interrupted sync resumes from its persisted floor or a newer discovered one, and a
   completed sync is never repeated.
@@ -488,7 +488,16 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    its structured input.
 2. **Execution and restarts.** Correct nodes execute the real stack, pruning per the input (R24),
    while a bounded schedule crashes and restarts at most one identity at a time. Storage
-   partitions are retained, forcing reconciliation and lazy recovery.
+   partitions are retained, forcing reconciliation and lazy recovery. Each restart is paced by
+   its victim's progress rather than by time: an event drawn with a delay of 50 to 800 ms
+   restarts its victim once the victim has applied one to four heights (one per 200 ms of the
+   delay past 50 ms) above the highest it had applied, across restarts, when the event before it
+   ended, or after 3 s when it has not, so a stalled node never hangs the run. The schedule then waits, for at most 3 s,
+   until the restarted node has recorded its new start, so the checks of that start (I10, I13)
+   see every restart, even one paced past the run's goal.
+   Every run reports how many of its restarts met a victim with state from its current start: it
+   had been delivered a block above genesis (applied or still in flight) or applied a height since
+   that start, or that start chose peer state sync.
 3. **Measurement.** The run ends when every correct node applies the required heights or the bounded
    timeout expires. I1-I4 and I9 are checked using the same observations and predicates as
    before, and I14 for every adapter but the compact ones. A stalled run is not a liveness
@@ -517,9 +526,13 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 2. **Join.** Once the first serving node has applied the input's join height, the fourth engine
    starts requesting peer state sync (R25). Its probe subscribes for a floor, the plan attaches
    it, the database set syncs from the serving nodes' resolvers, and the actor hands off.
-3. **Crashes.** If the input names a joiner crash delay, the joiner is crashed that long after it
-   started, so an in-flight sync is interrupted and resumed; the general restart schedule then
-   runs over every node.
+3. **Crashes.** If the input names a joiner crash, its steps pick the stage of the joiner's life
+   it meets: below 14 steps, during its sync, that many steps of 10 ms after it started, so an
+   in-flight sync is interrupted and resumed; below 28, at its handoff, its first applied height;
+   from 28 on, once it has applied two to five heights, at most one fewer than the run requires
+   (at once, during the sync, when the run requires one height). A stage the joiner has not
+   reached within 3 s crashes it where it is. The general restart schedule then runs over every
+   node, paced as in §7.2.
 4. **Measurement.** The run ends when every node, the joiner included, has applied the required
    heights, or the bounded timeout expires. I1-I4, I9, I10, and I14 are checked. The joiner's
    first read-back, at the height above its sync anchor, reads every key the sync brought in. A
@@ -629,6 +642,9 @@ Twins observations MUST be keyed by engine because the compromised halves share 
      within about 10 s. The clogs keep their strict order of start and of end (two that end
      together may end up to 1 ns apart). A held message waits at its receiver and is delivered,
      in arrival order, when no clog holds it any longer.
+   - No clog holds anything before the cluster's first applied height, or before 1 s after the
+     network's start when that comes later. Then the clogs active at that time start together,
+     and every clog keeps its drawn end, so one drawn to end before then holds nothing.
    - The slow plan gives each directed pair one of four classes of added latency and jitter (the
      marshal classes, up to 300 ms / 59 ms more than the 10 ms / 1 ms link), for the whole run.
      It also gives some pairs spells of up to 5 s more latency, each lasting 5 to 100 ms and

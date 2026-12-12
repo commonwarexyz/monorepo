@@ -22,9 +22,16 @@
 //! A pair hold ([`attach_pairs`]) uses the same receivers without a plan or a
 //! clogger: its owner holds and releases single directed pairs, an origin at
 //! one receiver, for as long as it wants ([`crate::gray_failure`]).
+//!
+//! A run inside [`gated`] holds nothing before its first progress: its clogger
+//! waits until the runner calls [`progressed`], or until the fallback of
+//! [`gated`] passes, and only then applies the clogs active at that time. Each
+//! clog keeps its drawn end, so a clog drawn to end before the gate opens never
+//! holds anything, and no clog holds anything later than it would ungated.
 
 use crate::{FAULT_PHASE, FUZZ_LOG_ENV};
 use arbitrary::{Arbitrary, Unstructured};
+use commonware_consensus::Monitor;
 use commonware_cryptography::PublicKey;
 use commonware_macros::select;
 use commonware_p2p::{
@@ -37,6 +44,7 @@ use commonware_utils::{
     channel::{fallible::OneshotExt as _, mpsc, oneshot},
     sync::Mutex,
 };
+use futures::StreamExt as _;
 use rand::RngExt as _;
 use std::{
     any::Any,
@@ -59,6 +67,11 @@ pub const CLOG_STEP: Duration = Duration::from_millis(100);
 
 /// The longest clog.
 pub const MAX_CLOG_LENGTH: Duration = Duration::from_secs(10);
+
+/// The longest a run of a compound target waits for its first progress before
+/// its clogs start: a run whose first finalization takes longer, such as one
+/// cut without a quorum on either side, gets its clogs from then on.
+pub const ONSET_FALLBACK: Duration = Duration::from_secs(1);
 
 /// [`ClogPlan::draw`] reads at most this many bytes, from the end of the input.
 pub const PLAN_TAIL_BYTES: usize = 16;
@@ -422,6 +435,14 @@ impl<P: PublicKey> Hold<P> {
 thread_local! {
     static ARMED: RefCell<Option<ClogPlan>> = const { RefCell::new(None) };
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
+    /// The fallback of the onset gate of the current run, inside [`gated`].
+    static GATE: Cell<Option<Duration>> = const { Cell::new(None) };
+    /// Opens the onset gate of the clogger of the current run, until
+    /// [`progressed`] takes it. Kept apart from [`ACTIVE`], so that a
+    /// progress watch can still open it while [`settle`] waits; [`settle`],
+    /// [`release_all`] and the end of the armed plan clear it once the clogger
+    /// has ended.
+    static GATE_OPEN: RefCell<Option<oneshot::Sender<()>>> = const { RefCell::new(None) };
     static CLOGGED: Cell<bool> = const { Cell::new(false) };
     static LOG: RefCell<Vec<HoldCall>> = const { RefCell::new(Vec::new()) };
     static HELD: Cell<usize> = const { Cell::new(0) };
@@ -436,6 +457,7 @@ impl Armed {
     fn new(plan: ClogPlan) -> Self {
         ARMED.set(Some(plan));
         ACTIVE.set(None);
+        GATE_OPEN.set(None);
         CLOGGED.set(false);
         Self
     }
@@ -445,6 +467,7 @@ impl Drop for Armed {
     fn drop(&mut self) {
         ARMED.set(None);
         ACTIVE.set(None);
+        GATE_OPEN.set(None);
         CLOGGED.set(false);
     }
 }
@@ -461,7 +484,7 @@ impl Drop for Armed {
 /// node, wakes every wrapped receiver after each change, and ends after the
 /// last clog ends, with nothing held. A later [`attach`] in the same run
 /// replaces the task and the hold as the ones that [`release_all`], [`settle`]
-/// and [`wrap`] reach.
+/// and [`wrap`] reach. Inside [`gated`], the task first waits for the gate.
 pub fn attach<P: PublicKey>(context: &deterministic::Context, participants: &[P]) {
     let Some(plan) = ARMED.with_borrow(|armed| armed.clone()) else {
         return;
@@ -474,11 +497,114 @@ pub fn attach<P: PublicKey>(context: &deterministic::Context, participants: &[P]
     let hold = Arc::new(Hold::<P>::new());
     let participants = participants.to_vec();
     let origin = context.current();
+    let (gate, opened) = match GATE.get() {
+        Some(fallback) => {
+            let (gate, opened) = oneshot::channel();
+            (Some(gate), Some((opened, fallback)))
+        }
+        None => (None, None),
+    };
+    GATE_OPEN.set(gate);
     let handle = context.child("clogger").spawn({
         let hold = hold.clone();
-        move |context| clogger(context, hold, participants, plan, origin, stopped)
+        move |context| clogger(context, hold, participants, plan, origin, opened, stopped)
     });
     ACTIVE.set(Some(Active { stop, handle, hold }));
+}
+
+/// Runs `f` with the onset of every clog of the armed plan gated on progress:
+/// the clogger of each [`attach`] that `f` reaches holds nothing until
+/// [`progressed`] is called, or until `fallback` after [`attach`], whichever
+/// comes first. A run that never reaches the gate keeps the plan ungated.
+///
+/// # Panics
+///
+/// Panics if `fallback` is longer than [`CLOG_WINDOW`], past which no clog
+/// holds anything.
+pub fn gated<R>(fallback: Duration, f: impl FnOnce() -> R) -> R {
+    assert!(
+        fallback <= CLOG_WINDOW,
+        "the onset gate must open within the clog window"
+    );
+    struct Gate(Option<Duration>, Option<oneshot::Sender<()>>);
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            GATE.set(self.0);
+            GATE_OPEN.set(self.1.take());
+        }
+    }
+    let _gate = Gate(GATE.replace(Some(fallback)), GATE_OPEN.take());
+    f()
+}
+
+/// Opens the onset gate of this run's clogger: called by a runner at the
+/// run's first progress. Without a clogger waiting on a gate it does nothing.
+pub fn progressed() {
+    if let Some(gate) = GATE_OPEN.take() {
+        gate.send_lossy(());
+    }
+}
+
+/// Opens this run's onset gate ([`progressed`]) from a task spawned on
+/// `context` once the future of `progress` completes, such as at a run's first
+/// finalized view or delivered block. The task gives up at the gate's
+/// fallback. Unless this run's clogger waits on a gate it calls nothing and
+/// spawns nothing, so an ungated run is unchanged.
+pub fn open_when<F>(context: &deterministic::Context, progress: impl FnOnce() -> F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let Some(fallback) = GATE.get().filter(|_| gate_waits()) else {
+        return;
+    };
+    let progress = progress();
+    context
+        .child("clog_onset")
+        .spawn(move |context| async move {
+            select! {
+                _ = progress => progressed(),
+                _ = context.sleep(fallback) => {},
+            }
+        });
+}
+
+/// [`open_when`] at the first index any of `monitors` reports after the call,
+/// such as a reporter's next finalized view. With no monitors, or once every
+/// subscription has closed without an index, the gate opens at its fallback.
+pub async fn open_on_progress<M>(
+    context: &deterministic::Context,
+    monitors: impl IntoIterator<Item = M>,
+) where
+    M: Monitor,
+    M::Index: Send + 'static,
+{
+    if !gate_waits() {
+        return;
+    }
+    let mut subscriptions = Vec::new();
+    for mut monitor in monitors {
+        subscriptions.push(monitor.subscribe().await.1);
+    }
+    if subscriptions.is_empty() {
+        return;
+    }
+    open_when(context, || async move {
+        if futures::stream::select_all(subscriptions)
+            .next()
+            .await
+            .is_none()
+        {
+            std::future::pending::<()>().await;
+        }
+    });
+}
+
+/// Whether this run's clogger waits on an onset gate that [`progressed`] has
+/// not opened and its fallback has not passed. A runner spawns its progress
+/// watch only then.
+pub fn gate_waits() -> bool {
+    GATE.get().is_some()
+        && GATE_OPEN.with_borrow(|gate| gate.as_ref().is_some_and(|gate| !gate.is_closed()))
 }
 
 /// Stops the clogs of this run at once and releases everything held; a clog
@@ -492,6 +618,7 @@ pub async fn release_all() {
     };
     stop.send_lossy(());
     let _ = handle.await;
+    GATE_OPEN.set(None);
 }
 
 /// Waits until the clogger of this run has applied its last event and released
@@ -506,6 +633,7 @@ pub async fn settle() {
     };
     let _ = handle.await;
     drop(stop);
+    GATE_OPEN.set(None);
 }
 
 /// Whether a plan with at least one clog is armed on this thread, so that
@@ -648,6 +776,7 @@ async fn clogger<P: PublicKey>(
     participants: Vec<P>,
     plan: ClogPlan,
     origin: SystemTime,
+    gate: Option<(oneshot::Receiver<()>, Duration)>,
     mut stopped: oneshot::Receiver<()>,
 ) {
     let nodes = participants.len();
@@ -662,6 +791,39 @@ async fn clogger<P: PublicKey>(
     let mut active = vec![false; plan.clogs().len()];
     let mut current = vec![(false, false); nodes];
     let mut next = 0;
+    if let Some((opened, fallback)) = gate {
+        // Nothing is held before the gate opens; the events up to then only
+        // decide which clogs are active when it does. A gate dropped unopened,
+        // by a later attach or the end of the run, opens at the fallback.
+        let opened = async move {
+            if opened.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let stop = select! {
+            _ = &mut stopped => true,
+            _ = opened => false,
+            _ = context.sleep_until(origin + fallback) => false,
+        };
+        if stop {
+            return;
+        }
+        let now = context.current().duration_since(origin).unwrap_or_default();
+        while next < events.len() && events[next].0 <= now {
+            let (_, index, on) = events[next];
+            active[index] = on;
+            next += 1;
+        }
+        let wanted = holds(&plan, &active, nodes);
+        apply(
+            &context,
+            &hold,
+            &participants,
+            origin,
+            &mut current,
+            &wanted,
+        );
+    }
     while next < events.len() {
         let at = events[next].0;
         let stop = select! {
@@ -927,7 +1089,6 @@ mod tests {
         spawn_filtered_honest_validator,
         utils::{Action, Partition, link_peers},
     };
-    use commonware_consensus::Monitor as _;
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_p2p::{
         Manager as _, Provider as _, Receiver as _, Recipients, Sender as _,
@@ -1202,6 +1363,115 @@ mod tests {
             settle().await;
             assert_eq!(world.now(), settled);
         });
+    }
+
+    /// Inside [`gated`], the clogger holds nothing until the run's first
+    /// progress ([`open_when`]) and then applies the clogs active at that
+    /// time; each keeps its drawn end.
+    #[test]
+    fn a_gated_plan_starts_at_the_first_progress() {
+        let plan = ClogPlan::new(vec![clog(1, Dir::Send, 0, 2), clog(1, Dir::Receive, 1, 3)]);
+        gated(SECOND * 3, || {
+            armed(plan, |world| async move {
+                assert!(gate_waits());
+                let (clock, at) = (
+                    world.context.child("progress"),
+                    world.origin + Duration::from_millis(1_500),
+                );
+                open_when(&world.context, || async move {
+                    clock.sleep_until(at).await;
+                });
+                world.sleep_to(Duration::from_millis(1_400)).await;
+                assert!(log().is_empty(), "{:?}", log());
+                settle().await;
+                assert!(near(world.now(), SECOND * 4));
+                assert!(!gate_waits());
+                assert_log(&[
+                    (Duration::from_millis(1_500), 1, true, true),
+                    (SECOND * 2, 1, false, true),
+                    (SECOND * 4, 1, false, false),
+                ]);
+            });
+        });
+        assert!(!gate_waits());
+    }
+
+    /// A gated run without progress gets its clogs at the gate's fallback: a
+    /// clog that ended before it never holds anything, and the rest end as
+    /// drawn.
+    #[test]
+    fn a_stalled_gated_plan_starts_at_its_fallback() {
+        let plan = ClogPlan::new(vec![clog(1, Dir::Send, 0, 2), clog(1, Dir::Receive, 1, 3)]);
+        gated(Duration::from_millis(2_500), || {
+            armed(plan, |world| async move {
+                assert!(gate_waits());
+                world.sleep_to(Duration::from_millis(2_600)).await;
+                assert!(!gate_waits());
+                settle().await;
+                assert!(near(world.now(), SECOND * 4));
+                assert!(!gate_waits());
+                assert_log(&[
+                    (Duration::from_millis(2_500), 1, false, true),
+                    (SECOND * 4, 1, false, false),
+                ]);
+            });
+        });
+    }
+
+    /// A monitor whose subscription is closed before it reports an index.
+    #[derive(Clone)]
+    struct Closed;
+
+    impl commonware_consensus::Monitor for Closed {
+        type Index = u64;
+
+        async fn subscribe(&mut self) -> (u64, commonware_consensus::IndexSubscription<u64>) {
+            let (_, subscription) =
+                commonware_utils::channel::ring::channel(std::num::NonZeroUsize::MIN);
+            (0, subscription)
+        }
+    }
+
+    /// Neither no monitors nor monitors that close without an index open the
+    /// gate: the clogs start at its fallback, as in a stalled run.
+    #[test]
+    fn closed_or_absent_progress_leaves_the_gate_to_its_fallback() {
+        let plan = ClogPlan::new(vec![clog(1, Dir::Send, 0, 2), clog(1, Dir::Receive, 1, 3)]);
+        gated(Duration::from_millis(2_500), || {
+            armed(plan, |world| async move {
+                open_on_progress(&world.context, Vec::<Closed>::new()).await;
+                open_on_progress(&world.context, [Closed, Closed]).await;
+                settle().await;
+                assert_log(&[
+                    (Duration::from_millis(2_500), 1, false, true),
+                    (SECOND * 4, 1, false, false),
+                ]);
+            });
+        });
+    }
+
+    /// A nested gate restores the outer gate's sender, and a disarmed plan
+    /// leaves no gate waiting.
+    #[test]
+    fn a_gate_is_scoped_to_its_run() {
+        let (outer, _opened) = oneshot::channel();
+        gated(SECOND, || {
+            GATE_OPEN.set(Some(outer));
+            gated(SECOND, || {
+                assert!(!gate_waits());
+            });
+            assert!(gate_waits());
+            let _armed = Armed::new(ClogPlan::default());
+            assert!(!gate_waits());
+        });
+        assert!(!gate_waits());
+    }
+
+    /// The gate's fallback must lie inside the clog window.
+    #[test]
+    #[should_panic(expected = "the onset gate must open within the clog window")]
+    fn a_gate_past_the_clog_window_is_refused() {
+        gated(CLOG_WINDOW + Duration::from_millis(1), || {});
     }
 
     #[test]

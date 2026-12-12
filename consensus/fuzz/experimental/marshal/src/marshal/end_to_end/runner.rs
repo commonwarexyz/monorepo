@@ -1251,6 +1251,15 @@ where
             };
             honest_apps.push((idx, application));
         }
+        // The clogs of a compound run start at its first delivered block.
+        clog::open_when(&context, || {
+            let (clock, apps) = (context.child("clog_progress"), honest_apps.clone());
+            async move {
+                while !apps.iter().any(|(_, app)| highest_delivered(app) > 0) {
+                    clock.sleep(POLL).await;
+                }
+            }
+        });
 
         // A run with a crash or with slow links lasts until GST.
         let gst = (crash.is_some() || slow::slowed_run()).then(|| context.current() + FAULT_PHASE);
@@ -1265,7 +1274,7 @@ where
             (schedule.as_mut(), crashed)
         {
             let idx = schedule.victim();
-            schedule.lead_in(&context).await;
+            schedule.lead_in(&context, &application).await;
             let before = Observed::read(&context, &mailbox, &application).await;
             // A mailbox of an aborted actor would keep the requests queued to it, and
             // their callers waiting, alive.
@@ -1290,6 +1299,7 @@ where
             plant_reported(&reported, plant);
             check_reported_durable(&participants[idx], &reported.lock(), &journaled);
             reschedule().await;
+            crash::note_crash(highest_delivered(&application) > 0);
             #[allow(unused_mut, reason = "planted into by tests")]
             let mut crashed = before.at_crash(crashed_at, &application, max_pending_acks);
             #[cfg(test)]
@@ -2441,6 +2451,15 @@ where
             honest_apps.push((idx, application));
             honest_shards.push((idx, shards));
         }
+        // The clogs of a compound run start at its first delivered block.
+        clog::open_when(&context, || {
+            let (clock, apps) = (context.child("clog_progress"), honest_apps.clone());
+            async move {
+                while !apps.iter().any(|(_, app)| highest_delivered(app) > 0) {
+                    clock.sleep(POLL).await;
+                }
+            }
+        });
 
         // RB-2 judges only blocks a node's shard engine held. A node can also
         // certify with a block marshal fetched by round, which never enters its
@@ -2509,7 +2528,7 @@ where
             (schedule.as_mut(), crashed)
         {
             let idx = schedule.victim();
-            schedule.lead_in(&context).await;
+            schedule.lead_in(&context, &application).await;
             let before = Observed::read(&context, &mailbox, &application).await;
             // A mailbox of an aborted actor would keep the requests queued to it, and
             // their callers waiting, alive.
@@ -2547,6 +2566,7 @@ where
             plant_reported(&reported, plant);
             check_reported_durable(&participants[idx], &reported.lock(), &journaled);
             reschedule().await;
+            crash::note_crash(highest_delivered(&application) > 0);
             #[allow(unused_mut, reason = "planted into by tests")]
             let mut crashed = before.at_crash(crashed_at, &application, max_pending_acks);
             #[cfg(test)]
@@ -2890,19 +2910,38 @@ mod tests {
         let (node, restarted_at, restart, delivered) = restarted(&honest, &restarts);
         assert_eq!(node, plan.victim);
         assert!(
-            restarted_at >= crash.start + crash.isolate + crash.down && restarted_at < FAULT_PHASE,
+            restarted_at >= crash.isolate + crash.down && restarted_at < FAULT_PHASE,
             "{restarted_at:?}"
         );
         assert!(end > FAULT_PHASE, "{end:?}");
-        // The old incarnation delivered blocks above genesis in the lead-in, so
-        // the node crashed with state to recover; the new one delivers from the
-        // recovered height and past the old tip.
+        // The old incarnation delivered blocks above genesis in the lead-in,
+        // which waits for the victim's deliveries, so the node crashed with
+        // state to recover; the new one delivers from the recovered height and
+        // past the old tip.
         assert!(tip(&delivered[..restart.at]).get() > 0, "{delivered:?}");
+        assert_eq!(crash::crashed_with_state(), Some(true));
         assert_eq!(delivered[restart.at].0, restart.from, "{delivered:?}");
         assert!(
             tip(&delivered[restart.at..]) > tip(&delivered[..restart.at]),
             "{delivered:?}"
         );
+    }
+
+    /// A crash drawn at zero cuts at once: its victim has delivered only the
+    /// genesis anchor, which is no state, though the anchor is in its delivery
+    /// log.
+    #[test]
+    fn a_crash_at_zero_meets_a_victim_without_state() {
+        let crash = crash(
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        );
+        let (honest, _, restarts) = crash_run(false, smoke_input(vec![0], 3), crash);
+        let (_, _, restart, delivered) = restarted(&honest, &restarts);
+        assert!(restart.at > 0, "{delivered:?}");
+        assert_eq!(tip(&delivered[..restart.at]).get(), 0, "{delivered:?}");
+        assert_eq!(crash::crashed_with_state(), Some(false));
     }
 
     /// Under the input's own 2-2 cut, {0,1} | {2,3}, no side holds a quorum. The

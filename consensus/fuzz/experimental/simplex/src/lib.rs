@@ -1334,6 +1334,12 @@ fn run_standard_once_with<P: simplex::Simplex>(
             };
             reporters.push((validator, reporter));
         }
+        // The clogs of a compound run start at its first finalization.
+        clog::open_on_progress(
+            &context,
+            reporters.iter().map(|(_, reporter)| reporter.clone()),
+        )
+        .await;
 
         let (rebase, initial_partition) = match runner.as_mut() {
             Some(runner) => {
@@ -1833,6 +1839,12 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             };
             reporters.push((validator, reporter));
         }
+        // The clogs of a compound run start at its first finalization.
+        clog::open_on_progress(
+            &context,
+            reporters.iter().map(|(_, reporter)| reporter.clone()),
+        )
+        .await;
 
         let (rebase, initial_partition) = match runner.as_mut() {
             Some(runner) => {

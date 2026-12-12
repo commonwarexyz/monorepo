@@ -66,6 +66,10 @@ pub struct Report {
     pub slowed: usize,
     /// The validators the budget recorded as faulty before GST.
     pub faulty_before_gst: usize,
+    /// Whether the crash met a victim that had delivered a block above the
+    /// genesis anchor ([`super::crashed_with_state`]); `None` without a crash.
+    /// Left out of the display, which pins the run.
+    pub crashed_with_state: Option<bool>,
     /// The budget at the end of the run.
     pub budget: FaultBudget,
 }
@@ -127,8 +131,9 @@ fn run_prepared(
 ) -> Report {
     let axes = envelope.axes;
     let faulty_before_gst = budget.faulty();
-    let (held, slowed, budget) = envelope.run(budget, |inner| {
+    let (held, slowed, budget, crashed_with_state) = envelope.run(budget, |inner| {
         Crashed { inner, crash }.run(f);
+        let crashed_with_state = super::crashed_with_state();
         let slowed = slow::log()
             .iter()
             .filter(|call| {
@@ -138,7 +143,7 @@ fn run_prepared(
             })
             .count();
         let budget = fault_budget::peek().expect("the budget is armed");
-        (clog::held_this_run(), slowed, budget)
+        (clog::held_this_run(), slowed, budget, crashed_with_state)
     });
     Report {
         axes,
@@ -146,6 +151,7 @@ fn run_prepared(
         held,
         slowed,
         faulty_before_gst,
+        crashed_with_state,
         budget,
     }
 }
@@ -196,7 +202,7 @@ pub(crate) fn prepare(
         .filter(|crash| {
             let plan = crash.plan(&input.partition);
             let restart = Lifetime::Temporary {
-                heal_by: plan.start + plan.isolate + plan.down,
+                heal_by: super::MAX_START + plan.isolate + plan.down,
             };
             budget.request(plan.victim, Fault::Crashed, restart) == fault_budget::Decision::Granted
         });
@@ -330,7 +336,9 @@ mod tests {
     /// Each pinned run arms all three axes, and each fires: the clogs hold
     /// messages, the slow classes change links, the victim crashes and restarts
     /// once (its durability bracket judged at the crash and at the restart,
-    /// which the restart event follows). More than `f` validators are faulty
+    /// which the restart event follows), and the run records whether the crash
+    /// met a victim with a delivered block above genesis (pinned in
+    /// `fixed_inputs_measure_as_pinned`). More than `f` validators are faulty
     /// before GST, and the measured window opens with only the Byzantine node
     /// faulty.
     #[test]
@@ -343,6 +351,7 @@ mod tests {
                     Axes::new(Axes::CLOG | Axes::SLOW | Axes::THIRD)
                 );
                 assert!(report.crash.is_some() && restarts == 1, "{report}");
+                assert!(report.crashed_with_state.is_some(), "{report}");
                 assert!(report.held > 0 && report.slowed > 0, "{report}");
                 assert!(report.faulty_before_gst > 1, "{report}");
                 assert_eq!(report.budget.phase(), Phase::MeasuredProgress, "{report}");
@@ -356,33 +365,46 @@ mod tests {
         let rows = |coding| -> Vec<String> {
             std::iter::once(entry(&[], coding))
                 .chain(PINNED.map(|seed| checked_run(seed, coding)))
-                .map(|(report, restarts)| format!("{report} restarts={restarts}"))
+                .map(|(report, restarts)| {
+                    format!(
+                        "{report} restarts={restarts} with_state={:?}",
+                        report.crashed_with_state
+                    )
+                })
                 .collect()
         };
         assert_eq!(
             rows(false),
             [
                 "axes=none crash=false held=0 slowed=0 faulty_before_gst=1 \
-                 phase=pre-gst faulty=1/4 f=1 granted=1 refused=0 restarts=0",
-                "axes=clog+slow+third crash=true held=137 slowed=13 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 restarts=1",
-                "axes=clog+slow+third crash=true held=98 slowed=14 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=12 refused=0 restarts=1",
-                "axes=clog+slow+third crash=true held=390 slowed=13 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 restarts=1",
+                 phase=pre-gst faulty=1/4 f=1 granted=1 refused=0 \
+                 restarts=0 with_state=None",
+                "axes=clog+slow+third crash=true held=126 slowed=13 faulty_before_gst=4 \
+                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 \
+                 restarts=1 with_state=Some(true)",
+                "axes=clog+slow+third crash=true held=95 slowed=14 faulty_before_gst=4 \
+                 phase=measured-progress faulty=1/4 f=1 granted=12 refused=0 \
+                 restarts=1 with_state=Some(true)",
+                "axes=clog+slow+third crash=true held=359 slowed=13 faulty_before_gst=4 \
+                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 \
+                 restarts=1 with_state=Some(false)",
             ]
         );
         assert_eq!(
             rows(true),
             [
                 "axes=none crash=false held=0 slowed=0 faulty_before_gst=1 \
-                 phase=pre-gst faulty=1/4 f=1 granted=1 refused=0 restarts=0",
+                 phase=pre-gst faulty=1/4 f=1 granted=1 refused=0 \
+                 restarts=0 with_state=None",
                 "axes=clog+slow+third crash=true held=4 slowed=13 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 restarts=1",
-                "axes=clog+slow+third crash=true held=77 slowed=14 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=12 refused=0 restarts=1",
-                "axes=clog+slow+third crash=true held=4881 slowed=13 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 restarts=1",
+                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 \
+                 restarts=1 with_state=Some(true)",
+                "axes=clog+slow+third crash=true held=11 slowed=14 faulty_before_gst=4 \
+                 phase=measured-progress faulty=1/4 f=1 granted=12 refused=0 \
+                 restarts=1 with_state=Some(true)",
+                "axes=clog+slow+third crash=true held=1690 slowed=13 faulty_before_gst=4 \
+                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 \
+                 restarts=1 with_state=Some(true)",
             ]
         );
     }
@@ -531,7 +553,9 @@ mod tests {
 
     /// The checked sweep: decoded inputs rarely check progress, so seeds 0 to
     /// 399 also run with the checked input and the plans of their 64 bytes.
-    /// Every run must pass, a measured one included.
+    /// Every run must pass, a measured one included. A crash drawn at zero,
+    /// or whose victim delivers nothing before the lead-in's fallback, meets
+    /// a victim without delivered blocks; the sweep counts the others.
     #[test]
     #[ignore]
     fn checked_sweep() {
@@ -543,6 +567,10 @@ mod tests {
                     ("clog_held", report.held > 0),
                     ("slow_changed", report.slowed > 0),
                     ("restarted", restarts > 0),
+                    (
+                        "crashed_with_state",
+                        report.crashed_with_state == Some(true),
+                    ),
                     ("all_axes", report.axes.bits() == 7),
                     ("measured", report.budget.phase() == Phase::MeasuredProgress),
                 ] {

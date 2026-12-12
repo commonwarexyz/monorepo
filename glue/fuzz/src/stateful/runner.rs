@@ -31,7 +31,7 @@ use commonware_glue::stateful::{PruneConfig, db::SyncEngineConfig};
 use commonware_p2p::simulated::{
     Config as NetworkConfig, Link, Network as SimulatedNetwork, Oracle,
 };
-use commonware_runtime::{Handle, Spawner as _, Supervisor as _, deterministic};
+use commonware_runtime::{Clock as _, Handle, Spawner as _, Supervisor as _, deterministic};
 use commonware_utils::{
     FuzzRng, NZUsize, probability,
     sync::{Mutex, Once},
@@ -132,6 +132,7 @@ impl RunReport {
                 sync_starts: 0,
                 synced_nodes: 0,
                 restarts: 0,
+                live_restarts: 0,
                 fold_checks: if keyed { Some(0) } else { None },
                 fold_keys: 0,
             },
@@ -150,7 +151,8 @@ impl fmt::Display for RunReport {
             f,
             "[{}] database={} marshal={} outcome={} correct_nodes={} chain_heights={} \
              unlinked_anchors={} state_comparisons={} verdict_comparisons={} retention_checks={} \
-             prunes={} sync_starts={} synced_nodes={} restarts={} fold_checks={} fold_keys={}{}",
+             prunes={} sync_starts={} synced_nodes={} restarts={} live_restarts={} fold_checks={} \
+             fold_keys={}{}",
             self.target,
             self.database,
             self.marshal,
@@ -165,6 +167,7 @@ impl fmt::Display for RunReport {
             self.counts.sync_starts,
             self.counts.synced_nodes,
             self.counts.restarts,
+            self.counts.live_restarts,
             self.counts
                 .fold_checks
                 .map_or_else(|| "-".to_string(), |checks| checks.to_string()),
@@ -613,6 +616,7 @@ where
     ) {
         // Wait until every task of the old engine is gone, and with it every
         // sync it started, before the same partitions reopen.
+        let live = self.observations.live();
         self.handle.abort();
         let _ = (&mut self.handle).await;
         commonware_runtime::Clock::sleep(context, downtime).await;
@@ -627,7 +631,7 @@ where
             &self.observations,
         )
         .await;
-        self.observations.note_restart();
+        self.observations.note_restart(live);
     }
 }
 
@@ -788,6 +792,10 @@ pub(super) fn measure<B: Backend, M: Marshal, EC>(
         sync_starts,
         synced_nodes,
         restarts: observations.iter().map(EngineObservations::restarts).sum(),
+        live_restarts: observations
+            .iter()
+            .map(EngineObservations::live_restarts)
+            .sum(),
         fold_checks: B::READS_BACK.then_some(fold_checks),
         fold_keys,
     };
@@ -803,6 +811,93 @@ pub(super) fn measure<B: Backend, M: Marshal, EC>(
 /// The downtime a scheduled restart waits between abort and rejoin.
 pub(super) const fn downtime() -> Duration {
     RESTART_DOWNTIME
+}
+
+/// The longest a scheduled restart waits for its victim's progress: long
+/// enough for a node that has just started, or has just restarted, to apply
+/// its next height, and well inside the 30 s run timeout.
+pub(super) const MAX_RESTART_WAIT: Duration = Duration::from_secs(3);
+
+/// Milliseconds of a drawn restart delay per height the victim applies
+/// before the restart: a delay of 50 ms to 800 ms waits for one to four new
+/// heights.
+const DELAY_MS_PER_HEIGHT: u64 = 200;
+
+/// How often a progress wait reads the applied heights.
+const PROGRESS_POLL: Duration = Duration::from_millis(10);
+
+/// Waits until `reached` holds or `fallback` has passed, reading it every
+/// [`PROGRESS_POLL`], and returns whether it held.
+pub(super) async fn wait_for_progress(
+    context: &deterministic::Context,
+    fallback: Duration,
+    mut reached: impl FnMut() -> bool,
+) -> bool {
+    let deadline = context.current() + fallback;
+    loop {
+        if reached() {
+            return true;
+        }
+        let Ok(remaining) = deadline.duration_since(context.current()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        context.sleep(PROGRESS_POLL.min(remaining)).await;
+    }
+}
+
+/// Runs a [`restart_schedule`] over `nodes`, one event at a time, each paced
+/// by its victim's progress rather than by time: an event drawn with delay
+/// `d` restarts its victim once the victim has applied `1 + (d - 50 ms) /
+/// 200 ms` heights above the highest it had applied when the event before it
+/// ended (when the schedule started, for the first), or after
+/// [`MAX_RESTART_WAIT`] when it has not, so a stalled node never hangs the
+/// run. The highest counts across restarts, so a restarted victim must apply
+/// new heights. Each restart waits for its new start ([`restart_observed`]).
+pub(super) async fn paced_restarts<B, M, EC>(
+    context: &deterministic::Context,
+    cluster: &Cluster<M>,
+    nodes: &mut [CorrectEngine<B, M, EC>],
+    observations: &[EngineObservations],
+    events: Vec<(Duration, usize)>,
+) where
+    B: Backend,
+    M: Marshal,
+    MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+    EC: ElectorConfig,
+{
+    for (delay, victim) in events {
+        let heights = 1 + (delay.as_millis() as u64).saturating_sub(50) / DELAY_MS_PER_HEIGHT;
+        let target = observations[victim].max_applied() + heights;
+        wait_for_progress(context, MAX_RESTART_WAIT, || {
+            observations[victim].max_applied() >= target
+        })
+        .await;
+        restart_observed(context, cluster, &mut nodes[victim]).await;
+    }
+}
+
+/// Restarts `node` and waits until its new start is recorded, or
+/// [`MAX_RESTART_WAIT`] when it is not, so the checks of that start see every
+/// restart, even one that comes when the run has met its goal.
+pub(super) async fn restart_observed<B, M, EC>(
+    context: &deterministic::Context,
+    cluster: &Cluster<M>,
+    node: &mut CorrectEngine<B, M, EC>,
+) where
+    B: Backend,
+    M: Marshal,
+    MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+    EC: ElectorConfig,
+{
+    let starts = node.observations.starts();
+    node.restart(context, cluster, downtime()).await;
+    wait_for_progress(context, MAX_RESTART_WAIT, || {
+        node.observations.starts() > starts
+    })
+    .await;
 }
 
 /// The message of the panic `run` must raise, without the preamble of a
@@ -879,6 +974,32 @@ pub(super) mod pins {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_runtime::Runner as _;
+
+    /// A progress wait returns as soon as its condition holds, read every
+    /// [`PROGRESS_POLL`], and a stalled one at its fallback, never later.
+    #[test]
+    fn a_progress_wait_ends_at_progress_or_its_fallback() {
+        deterministic::Runner::default().start(|context| async move {
+            let begun = context.current();
+            assert!(wait_for_progress(&context, MAX_RESTART_WAIT, || true).await);
+            assert_eq!(context.current(), begun);
+
+            assert!(!wait_for_progress(&context, MAX_RESTART_WAIT, || false).await);
+            let stalled = context.current();
+            assert_eq!(stalled.duration_since(begun).unwrap(), MAX_RESTART_WAIT);
+
+            let reached = stalled + Duration::from_millis(255);
+            assert!(
+                wait_for_progress(&context, MAX_RESTART_WAIT, || context.current() >= reached)
+                    .await
+            );
+            assert_eq!(
+                context.current().duration_since(stalled).unwrap(),
+                Duration::from_millis(260)
+            );
+        });
+    }
 
     /// A report whose every count is above zero, with `fold_checks` read-backs.
     fn report(fold_checks: Option<usize>) -> RunReport {
@@ -898,6 +1019,7 @@ mod tests {
                 sync_starts: 0,
                 synced_nodes: 0,
                 restarts: 0,
+                live_restarts: 0,
                 fold_checks,
                 fold_keys: 2,
             },

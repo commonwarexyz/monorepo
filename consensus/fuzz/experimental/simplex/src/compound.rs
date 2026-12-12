@@ -206,9 +206,12 @@ mod tests {
     }
 
     /// Three decoded inputs that stack all three axes and check progress: two
-    /// adaptive cuts, and a connected input the cut axis cuts.
+    /// adaptive cuts, and a connected input the cut axis cuts. Many connected
+    /// inputs the cut axis cuts hold nothing: they finalize nothing before
+    /// GST, so their clogs start at the onset gate's fallback, behind the cut.
+    /// The third input's clogs still hold.
     fn pinned() -> [Vec<u8>; 3] {
-        [bytes(23, 64), bytes(30, 64), bytes(31, 64)]
+        [bytes(23, 64), bytes(30, 64), bytes(102, 64)]
     }
 
     #[test]
@@ -278,8 +281,8 @@ mod tests {
                  phase=measured-progress faulty=1/4 f=1 granted=12 refused=0",
                 "axes=clog+slow+third cut=true held=3 slowed=13 faulty_before_gst=4 \
                  phase=measured-progress faulty=1/4 f=1 granted=12 refused=0",
-                "axes=clog+slow+third cut=true held=4 slowed=5 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=10 refused=0",
+                "axes=clog+slow+third cut=true held=19 slowed=9 faulty_before_gst=4 \
+                 phase=measured-progress faulty=1/4 f=1 granted=11 refused=0",
             ]
         );
     }

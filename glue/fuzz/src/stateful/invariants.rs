@@ -55,6 +55,9 @@ struct Records {
     verdicts: BTreeMap<Digest, Verdicts>,
     /// Restarts this engine completed.
     restarts: usize,
+    /// Those of them that crashed the engine with state from its start
+    /// before ([`EngineObservations::live`]).
+    live_restarts: usize,
     /// The location pruning to each applied height's sync target retains
     /// from, for adapters whose retention is observable.
     floors: BTreeMap<Height, u64>,
@@ -218,8 +221,60 @@ impl EngineObservations {
         (records.max_applied, fresh)
     }
 
-    pub(super) fn note_restart(&self) {
-        self.0.lock().restarts += 1;
+    /// Record a completed restart, `live` when the crash met state from the
+    /// start before it ([`Self::live`]).
+    pub(super) fn note_restart(&self, live: bool) {
+        let mut records = self.0.lock();
+        records.restarts += 1;
+        records.live_restarts += usize::from(live);
+    }
+
+    /// Whether this engine holds state from its current start: it was
+    /// delivered a block above genesis (applied or still in flight) or
+    /// applied a height since it last started, or that start chose peer state
+    /// sync, so a sync was in flight or had handed off. A genesis delivery
+    /// alone is no state.
+    pub(super) fn live(&self) -> bool {
+        self.0
+            .lock()
+            .timeline
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::Startup(startup) => Some(startup.should_sync),
+                Event::Applied(_) => Some(true),
+                Event::Delivered(height, _) if height.get() > 0 => Some(true),
+                Event::Delivered(..) => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// The highest height this engine has applied, across restarts; zero
+    /// before its first.
+    pub(super) fn max_applied(&self) -> u64 {
+        self.0.lock().max_applied.map_or(0, |height| height.get())
+    }
+
+    /// How many starts this engine has recorded.
+    pub(super) fn starts(&self) -> usize {
+        self.0
+            .lock()
+            .timeline
+            .iter()
+            .filter(|event| matches!(event, Event::Startup(_)))
+            .count()
+    }
+
+    /// How many heights this engine has applied since it last started.
+    pub(super) fn applied_since_start(&self) -> usize {
+        self.0
+            .lock()
+            .timeline
+            .iter()
+            .rev()
+            .take_while(|event| !matches!(event, Event::Startup(_)))
+            .filter(|event| matches!(event, Event::Applied(_)))
+            .count()
     }
 
     /// Record what the startup plan decided when the engine started.
@@ -241,6 +296,10 @@ impl EngineObservations {
 
     pub(super) fn restarts(&self) -> usize {
         self.0.lock().restarts
+    }
+
+    pub(super) fn live_restarts(&self) -> usize {
+        self.0.lock().live_restarts
     }
 
     fn delivered(&self) -> Vec<(Height, Digest)> {
@@ -413,6 +472,10 @@ pub struct Counts {
     pub synced_nodes: usize,
     /// Restarts executed.
     pub restarts: usize,
+    /// Restarts whose victim had state from its current start when it
+    /// crashed: it had been delivered a block above genesis or applied a
+    /// height since that start, or that start chose peer state sync.
+    pub live_restarts: usize,
     /// Read-backs of the applied state judged under I14, or `None` for a
     /// compact adapter, which supports no historical reads.
     pub fold_checks: Option<usize>,
@@ -1177,6 +1240,29 @@ mod tests {
         Event::Delivered(Height::new(height), digest(b"block"))
     }
 
+    /// A restart is live once its victim holds state from its start: a
+    /// delivery above genesis, applied or still in flight, an applied height,
+    /// or a start that syncs. A genesis delivery alone is no state, and a new
+    /// start without sync clears it.
+    #[test]
+    fn in_flight_deliveries_above_genesis_are_state() {
+        let node = EngineObservations::new();
+        let push = |event| node.0.lock().timeline.push(event);
+        assert!(!node.live());
+        push(start(None, None));
+        assert!(!node.live());
+        push(handed(0));
+        assert!(!node.live());
+        push(handed(1));
+        assert!(node.live());
+        push(start(None, Some(1)));
+        assert!(!node.live());
+        push(applied_at(2));
+        assert!(node.live());
+        push(synced(3));
+        assert!(node.live());
+    }
+
     fn applied_at(height: u64) -> Event {
         Event::Applied(AppliedEvent {
             height: Height::new(height),
@@ -1544,6 +1630,7 @@ mod tests {
             sync_starts: 1,
             synced_nodes: 0,
             restarts: 0,
+            live_restarts: 0,
             fold_checks: None,
             fold_keys: 0,
         };
@@ -1736,6 +1823,7 @@ mod tests {
             sync_starts: 0,
             synced_nodes: 0,
             restarts: 0,
+            live_restarts: 0,
             fold_checks,
             fold_keys: 0,
         };

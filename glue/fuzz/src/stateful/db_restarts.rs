@@ -89,6 +89,10 @@ mod tests {
             report.counts.restarts > 0,
             "restart schedule executed nothing: {report}"
         );
+        assert!(
+            report.counts.live_restarts > 0,
+            "no restart met a node with state from its start: {report}"
+        );
         assert_eq!(report.counts.correct_nodes, NUM_IDENTITIES as usize);
         assert_eq!(report.target, "glue-stateful-db-restarts");
         assert_eq!(report.database, label(database));
@@ -194,25 +198,25 @@ mod tests {
         runner::pins::assert_pinned(
             &measured,
             &[
-                "suffix 4 13 0 32 22 44 28 0 0 2",
-                "suffix 4 15 0 39 28 53 0 0 0 2",
-                "suffix 4 10 0 25 18 34 0 0 0 2",
-                "suffix 4 6 0 13 10 0 0 0 0 2",
-                "suffix 4 13 0 31 21 43 0 0 0 2",
-                "suffix 4 13 0 33 24 0 0 0 0 2",
-                "suffix 4 23 0 61 40 83 0 0 0 3",
-                "suffix 4 25 0 65 46 88 0 0 0 3",
-                "suffix 4 21 0 57 41 0 0 0 0 3",
-                "suffix 4 16 0 43 30 58 0 0 0 3",
-                "suffix 4 21 0 55 37 0 0 0 0 3",
-                "suffix 4 7 0 14 8 20 6 0 0 1",
-                "suffix 4 11 0 25 18 35 0 0 0 1",
-                "suffix 4 11 0 23 16 32 0 0 0 1",
-                "suffix 4 5 0 8 9 0 0 0 0 1",
+                "suffix 4 13 0 32 22 45 27 0 0 2",
+                "suffix 4 15 0 38 26 53 0 0 0 2",
+                "suffix 4 10 0 22 16 31 0 0 0 2",
+                "suffix 4 10 0 24 17 0 0 0 0 2",
+                "suffix 4 9 0 22 16 31 0 0 0 2",
+                "suffix 4 10 0 25 16 0 0 0 0 2",
+                "suffix 4 21 0 53 37 74 0 0 0 3",
+                "suffix 4 17 0 46 34 64 0 0 0 3",
+                "suffix 4 15 0 38 27 0 0 0 0 3",
+                "suffix 4 15 0 40 28 56 0 0 0 3",
+                "suffix 4 17 0 44 32 0 0 0 0 3",
+                "suffix 4 7 0 14 9 20 6 0 0 1",
+                "suffix 4 7 0 16 12 22 0 0 0 1",
+                "suffix 4 10 0 20 15 28 0 0 0 1",
+                "suffix 4 8 0 15 13 0 0 0 0 1",
                 "suffix 4 7 0 14 9 20 0 0 0 1",
-                "suffix 4 10 0 22 15 0 0 0 0 1",
-                "suffix 4 8 0 17 12 24 9 0 0 2",
-                "suffix 4 8 0 17 12 24 9 0 0 2",
+                "suffix 4 8 0 17 12 0 0 0 0 1",
+                "suffix 4 11 0 23 17 35 18 0 0 2",
+                "suffix 4 11 0 23 17 35 18 0 0 2",
             ],
         );
     }

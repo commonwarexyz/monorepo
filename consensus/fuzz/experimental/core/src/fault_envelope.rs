@@ -27,7 +27,7 @@
 
 use crate::{
     MAX_RAW_BYTES,
-    clog::{CLOG_WINDOW, Clog, ClogPlan, Clogged, PLAN_TAIL_BYTES},
+    clog::{self, CLOG_WINDOW, Clog, ClogPlan, Clogged, ONSET_FALLBACK, PLAN_TAIL_BYTES},
     fault_budget::{self, Decision, Fault, FaultBudget, Lifetime},
     slow::{self, SlowPlan, Slowed},
 };
@@ -316,7 +316,10 @@ impl<I> FaultEnvelope<I> {
 
     /// Runs `f` on the inner input with `budget` armed ([`fault_budget::arm`])
     /// and, inside it, the clogs and the slow links armed as
-    /// [`Clogged::run`] and [`Slowed::run`] arm them. Everything is disarmed
+    /// [`Clogged::run`] and [`Slowed::run`] arm them, with the clogs' onset
+    /// gated on the run's first progress ([`clog::gated`], at most
+    /// [`ONSET_FALLBACK`] after the clogs attach): a clog keeps its drawn end
+    /// and so stays inside what `budget` recorded. Everything is disarmed
     /// when `f` returns or unwinds.
     pub fn run<R>(self, budget: FaultBudget, f: impl FnOnce(I) -> R) -> R {
         let _armed = fault_budget::arm(budget);
@@ -325,11 +328,13 @@ impl<I> FaultEnvelope<I> {
             plan: self.clogs,
         }
         .run(|inner| {
-            Slowed {
-                inner,
-                plan: self.slow,
-            }
-            .run(f)
+            clog::gated(ONSET_FALLBACK, || {
+                Slowed {
+                    inner,
+                    plan: self.slow,
+                }
+                .run(f)
+            })
         })
     }
 }

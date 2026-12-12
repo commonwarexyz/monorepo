@@ -9,7 +9,10 @@
 //!
 //! The schedule has Blackout's shape: the cluster runs connected, a cut starts,
 //! one honest node on a side without a quorum crashes, it restarts on its own
-//! storage behind the cut, and the network heals at GST. Before the crash that
+//! storage behind the cut, and the network heals at GST. The connected lead-in
+//! is paced by the victim's progress rather than by time: the cut starts once
+//! the victim has delivered the heights its drawn lead-in names, so that the
+//! crash meets a node with state, or at [`MAX_START`] when it has not. Before the crash that
 //! node's application may be slow to acknowledge, so that the node crashes with
 //! deliveries its marshal has not processed and replays them after the restart.
 
@@ -28,6 +31,11 @@ use std::{cell::Cell, time::Duration};
 /// connected cluster reaches the epoch's last height within ten seconds, after
 /// which a restarted node has nothing left to catch up.
 pub const MAX_START: Duration = Duration::from_secs(3);
+
+/// Lead-in steps of [`CLOG_STEP`] per height the victim delivers before the
+/// cut: a drawn lead-in of `s` steps waits for `s / STEPS_PER_HEIGHT` heights,
+/// rounded up, so a lead-in of zero cuts at once.
+const STEPS_PER_HEIGHT: u32 = 5;
 
 /// The longest from the cut to the crash, as in Blackout.
 pub const MAX_ISOLATE: Duration = Duration::from_secs(5);
@@ -54,8 +62,10 @@ const _: () = assert!(
 /// the clog plan's and the runtime's streams over the same bytes.
 const PLAN_TAG: u8 = 0xc5;
 
-/// One crash, as drawn: the run is connected for `start` after its setup, a cut
-/// starts, an honest node on a side of the cut without a quorum crashes
+/// One crash, as drawn: the run is connected after its setup until the victim
+/// has delivered the heights `start` names, one per five clog steps, or for
+/// [`MAX_START`] at most, a cut starts, an honest node on a side of the cut
+/// without a quorum crashes
 /// `isolate` later and restarts on its own storage `down` after that, before
 /// GST. `Crash::plan` picks the cut and the node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +76,9 @@ pub struct Crash {
     /// Picks the cut among the cuts that leave an honest node without a quorum,
     /// modulo their number, when the input's own cut leaves none (or it has none).
     pub cut: u8,
-    /// How long the run is connected, counted from the end of its setup.
+    /// The run's connected lead-in, drawn as a time: the victim's heights to
+    /// deliver before the cut, one per five steps of [`CLOG_STEP`], rounded
+    /// up.
     pub start: Duration,
     /// The time from the cut to the crash.
     pub isolate: Duration,
@@ -82,10 +94,11 @@ pub struct Crash {
 pub(crate) struct Plan {
     /// The participant index of the crashed node.
     pub(crate) victim: usize,
-    /// The cut the run holds from `start` to GST.
+    /// The cut the run holds from the end of the lead-in to GST.
     pub(crate) cut: SetPartition,
-    /// How long the run is connected, counted from the end of its setup.
-    pub(crate) start: Duration,
+    /// The heights the victim delivers, connected, before the cut, waited for
+    /// at most [`MAX_START`] from the end of the setup.
+    pub(crate) lead_in: u64,
     /// The time from the cut to the crash.
     pub(crate) isolate: Duration,
     /// How long the node stays down.
@@ -144,7 +157,7 @@ impl Crash {
         Plan {
             victim: victims[usize::from(self.node) % victims.len()],
             cut,
-            start: self.start,
+            lead_in: u64::from(steps(self.start).div_ceil(STEPS_PER_HEIGHT)),
             isolate: self.isolate,
             down: self.down,
             ack_delay: self.ack_delay,
@@ -224,7 +237,8 @@ impl<'a, I: Arbitrary<'a>> Arbitrary<'a> for Crashed<I> {
 
 impl<I> Crashed<I> {
     /// Runs `f` on the inner input with the crash armed on this thread; it is
-    /// disarmed when `f` returns or unwinds.
+    /// disarmed when `f` returns or unwinds. [`crashed_with_state`] then tells
+    /// whether its crash met a victim with state.
     pub fn run<R>(self, f: impl FnOnce(I) -> R) -> R {
         let _armed = Armed::new(self.crash);
         f(self.inner)
@@ -233,6 +247,9 @@ impl<I> Crashed<I> {
 
 thread_local! {
     static ARMED: Cell<Option<Crash>> = const { Cell::new(None) };
+    /// Whether the crash of the last [`Crashed::run`] on this thread met a
+    /// victim with state; `None` until it crashes.
+    static WITH_STATE: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
 /// Arms a crash for the life of the guard.
@@ -241,6 +258,7 @@ struct Armed;
 impl Armed {
     fn new(crash: Option<Crash>) -> Self {
         ARMED.set(crash);
+        WITH_STATE.set(None);
         Self
     }
 }
@@ -254,6 +272,19 @@ impl Drop for Armed {
 /// The crash armed on this thread, if any.
 pub(crate) fn armed() -> Option<Crash> {
     ARMED.get()
+}
+
+/// Records, at the crash, whether its victim had delivered a block above
+/// genesis.
+pub(crate) fn note_crash(with_state: bool) {
+    WITH_STATE.set(Some(with_state));
+}
+
+/// Whether the crash of the last [`Crashed::run`] on this thread met a victim
+/// that had delivered a block above the genesis anchor; `None` when that run
+/// crashed nothing. It stays readable after the run.
+pub fn crashed_with_state() -> Option<bool> {
+    WITH_STATE.get()
 }
 
 #[cfg(test)]

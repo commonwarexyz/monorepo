@@ -16,12 +16,15 @@
 //! exactly as the database-adapter target's does. The clogs are drawn for the
 //! consensus fuzzers' 30 s fault phase, and a restart run here ends within
 //! about 10 s, so every clog's start and length are divided by
-//! [`CLOG_SCALE`].
+//! [`CLOG_SCALE`]. No clog holds anything before the cluster's first applied
+//! height, or before [`clog::ONSET_FALLBACK`] when it comes later
+//! ([`clog::gated`]); each clog keeps its drawn end.
 
 use super::{
     PublicKey,
     db_restarts::run_stateful_db_restarts,
     input::StatefulDbRestartsFuzzInput,
+    invariants::EngineObservations,
     runner::{self, LINK, Reportable, RunReport},
 };
 use arbitrary::{Arbitrary, Unstructured};
@@ -128,9 +131,11 @@ impl<I> NetFaults<I> {
     pub fn run(self, f: impl FnOnce(I) -> RunReport) -> NetFaultsReport {
         let Self { inner, clogs, slow } = self;
         Clogged { inner, plan: clogs }.run(|inner| {
-            let (run, slowed) = Slowed { inner, plan: slow }.run(|inner| {
-                let run = f(inner);
-                (run, slowed())
+            let (run, slowed) = clog::gated(clog::ONSET_FALLBACK, || {
+                Slowed { inner, plan: slow }.run(|inner| {
+                    let run = f(inner);
+                    (run, slowed())
+                })
             });
             NetFaultsReport {
                 run,
@@ -208,6 +213,28 @@ pub(super) fn attach(clogs: Option<&deterministic::Context>, participants: &[Pub
         clog::attach(clogs, participants);
     }
     slow::attach(&slow::MARSHAL_CLASSES);
+}
+
+/// Start this run's clogs at the first height any of `observations` applies,
+/// when its clog plan waits on its first progress ([`clog::gated`]).
+pub(super) fn open_on_progress(
+    context: &deterministic::Context,
+    observations: &[EngineObservations],
+) {
+    clog::open_when(context, || {
+        let (clock, observations) = (context.child("clog_progress"), observations.to_vec());
+        async move {
+            // The gate's own fallback ends the watch; a wait that gives up
+            // first must not open the gate.
+            if !runner::wait_for_progress(&clock, clog::CLOG_WINDOW, || {
+                observations.iter().any(|node| node.max_applied() > 0)
+            })
+            .await
+            {
+                std::future::pending::<()>().await;
+            }
+        }
+    });
 }
 
 /// The link to install from participant `sender` to participant `receiver`
@@ -349,6 +376,31 @@ mod tests {
     fn decode(bytes: &[u8]) -> StatefulDbRestartsClogFuzzInput {
         StatefulDbRestartsClogFuzzInput::arbitrary_take_rest(Unstructured::new(bytes))
             .expect("every input decodes")
+    }
+
+    /// No clog holds anything before the cluster's first applied height: a
+    /// clog drawn from the run's start is applied only then, within the
+    /// gate's fallback, and still ends as drawn.
+    #[test]
+    fn a_clog_starts_at_the_first_applied_height() {
+        let report = NetFaults {
+            inner: inner(DatabaseKind::Any, 4, 1, 3),
+            clogs: ClogPlan::new(vec![clog(1, Dir::Both, 0, 2_000)]),
+            slow: SlowPlan::default(),
+        }
+        .run(run_stateful_db_restarts);
+        assert!(report.measured(), "{report}");
+        let log = clog::log();
+        assert_eq!(log.len(), 2, "{log:?}");
+        assert!(
+            log[0].0 > Duration::ZERO && log[0].0 < clog::ONSET_FALLBACK,
+            "{log:?}"
+        );
+        assert_eq!((log[0].2, log[0].3), (true, true), "{log:?}");
+        assert!(
+            log[1].0 >= Duration::from_millis(2_000) && log[1].0 < Duration::from_millis(2_100),
+            "{log:?}"
+        );
     }
 
     /// The explicit plans, one per adapter: clogs of each direction, every
@@ -493,6 +545,7 @@ mod tests {
             assert!(spells > 0, "no spell installed: {report}");
             assert!(report.slowed > spells, "no class link slowed: {report}");
             assert!(report.run.counts.restarts > 0, "{report}");
+            assert!(report.run.counts.live_restarts > 0, "{report}");
             // Every plan prunes; only `any` moves its oldest retained height
             // within so short a run.
             if report.run.database == "any" {
@@ -539,14 +592,14 @@ mod tests {
         runner::pins::assert_pinned(
             &measured,
             &[
-                "suffix 4 5 0 8 10 12 0 0 0 1 held=0 slowed=0 spells=0",
-                "suffix 4 7 0 18 14 24 8 0 0 2 held=48 slowed=14 spells=2",
-                "suffix 4 5 0 12 10 16 0 0 0 2 held=31 slowed=16 spells=4",
-                "suffix 4 6 0 15 11 21 0 0 0 3 held=55 slowed=12 spells=2",
-                "suffix 4 8 0 18 16 25 0 0 0 2 held=34 slowed=14 spells=2",
-                "suffix 4 5 0 12 8 0 0 0 0 2 held=36 slowed=12 spells=2",
-                "suffix 4 6 0 15 12 0 0 0 0 2 held=14 slowed=14 spells=2",
-                "suffix 4 10 0 27 20 36 19 0 0 2 held=182 slowed=33 spells=22",
+                "suffix 4 4 0 7 6 10 0 0 0 1 held=0 slowed=0 spells=0",
+                "suffix 4 8 0 20 16 29 12 0 0 2 held=57 slowed=14 spells=2",
+                "suffix 4 7 0 15 12 23 0 0 0 2 held=33 slowed=16 spells=4",
+                "suffix 4 6 0 15 13 22 0 0 0 3 held=71 slowed=12 spells=2",
+                "suffix 4 10 0 25 18 35 0 0 0 2 held=45 slowed=14 spells=2",
+                "suffix 4 6 0 15 11 0 0 0 0 2 held=45 slowed=12 spells=2",
+                "suffix 4 5 0 12 10 0 0 0 0 2 held=37 slowed=14 spells=2",
+                "suffix 4 10 0 27 20 37 15 0 0 2 held=163 slowed=31 spells=20",
             ],
         );
     }

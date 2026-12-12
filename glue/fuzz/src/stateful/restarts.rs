@@ -2,7 +2,8 @@
 //!
 //! Every identity runs one engine of the correct application, the network is
 //! whole for the whole run, and the only fault is environmental: correct
-//! identities are crashed and restarted on a schedule drawn from the tape. A
+//! identities are crashed and restarted on a schedule drawn from the tape, each
+//! restart paced by its victim's progress ([`runner::paced_restarts`]). A
 //! restart retains the node's storage, so the rebuilt engine reconciles its
 //! database set against marshal's processed anchor and comes back with an empty
 //! pending map, forcing lazy recovery on its next proposal or verification.
@@ -86,6 +87,10 @@ async fn run<B: Backend>(
         );
     }
 
+    // The clogs of a clogged run start at its first applied height.
+    #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+    super::net_faults::open_on_progress(&context, &observations);
+
     // The scheduler runs the events one at a time, so at most one correct
     // identity is ever down.
     let mut restart_rng = FuzzRng::new(entropy);
@@ -100,12 +105,7 @@ async fn run<B: Backend>(
     );
     let outcome = {
         let run = async {
-            for (delay, victim) in events {
-                context.sleep(delay).await;
-                correct[victim]
-                    .restart(&context, &cluster, runner::downtime())
-                    .await;
-            }
+            runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
             join_all(waiters).await;
         };
         select! {
@@ -170,6 +170,10 @@ mod tests {
         assert!(
             report.counts.restarts > 0,
             "restart schedule executed nothing: {report}"
+        );
+        assert!(
+            report.counts.live_restarts > 0,
+            "no restart met a node with state from its start: {report}"
         );
         report
     }
@@ -249,13 +253,13 @@ mod tests {
         runner::pins::assert_pinned(
             &measured,
             &[
-                "suffix 4 6 0 10 9 14 0 0 0 1",
-                "suffix 4 21 0 57 42 77 59 0 0 3",
-                "suffix 4 13 0 34 26 46 29 0 0 2",
-                "suffix 4 13 0 36 26 49 33 0 0 2",
-                "suffix 4 12 0 30 25 42 26 0 0 2",
-                "suffix 4 7 0 16 12 22 0 0 0 1",
-                "suffix 4 8 0 17 12 24 9 0 0 2",
+                "suffix 4 6 0 12 13 18 3 0 0 1",
+                "suffix 4 17 0 45 31 63 45 0 0 3",
+                "suffix 4 12 0 26 20 37 20 0 0 2",
+                "suffix 4 10 0 25 19 35 16 0 0 2",
+                "suffix 4 10 0 26 18 38 19 0 0 2",
+                "suffix 4 7 0 16 15 23 0 0 0 1",
+                "suffix 4 11 0 23 16 35 18 0 0 2",
             ],
         );
     }
@@ -414,8 +418,8 @@ mod tests {
         assert_eq!(
             message,
             format!(
-                "I13 violated: engine1 started at event 2 from sync height Some(0) and marshal \
-                 processed height Some({}), above its in-flight height 0",
+                "I13 violated: engine1 started at event 4 from sync height Some(0) and marshal \
+                 processed height Some({}), above its in-flight height 1",
                 plant::INFLATION
             )
         );
