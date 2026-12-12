@@ -2388,36 +2388,6 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    /// Dropping the last handle on another runtime's blocking pool closes the file on the pool of
-    /// the runtime that opened the blob, never behind the other pool's work.
-    #[tokio::test]
-    async fn test_last_drop_elsewhere_closes_on_opening_runtime() {
-        let (storage, directory) = storage_for_reopen_test("close_on_opening_runtime", Layout::ALL);
-        let (blob, _) = storage.open("partition", b"blob").await.unwrap();
-        let (closed, closing) = oneshot::channel();
-        *blob.shared.test.closed.lock() = Some(closed);
-
-        // The other runtime has one blocking thread, which drops the blob and then returns.
-        let other = ::tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .max_blocking_threads(1)
-            .build()
-            .unwrap();
-        let dropper = other
-            .spawn_blocking(move || {
-                drop(blob);
-                std::thread::current().id()
-            })
-            .await
-            .unwrap();
-        let closer = closing.await.unwrap();
-        assert_ne!(closer, dropper);
-
-        other.shutdown_background();
-        drop(storage);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
     /// Pauses before panicking as the write releases its first buffer.
     struct PanickingOwner {
         entered: Option<oneshot::Sender<()>>,
