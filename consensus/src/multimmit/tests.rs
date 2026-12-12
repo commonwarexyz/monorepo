@@ -960,24 +960,44 @@ fn certificate_first_delivery_preserves_other_chain_progress() {
         DeterministicRunner::seeded(617).start(|context| async move {
             let mut cluster = Cluster::<Mock>::new_with_producers(
                 &context,
-                ClusterOptions::new(617, 6),
+                ClusterOptions {
+                    extras: 1,
+                    ..ClusterOptions::new(617, 6)
+                },
                 vec![Participant::new(0), Participant::new(1)],
             )
             .await;
             cluster.set_proposal_policy(policy);
             cluster.start_all().await;
-            // The producer sends both its block and DA certificate on the data
-            // plane. The laggard must learn the certificate through a proposal.
+            // Block the producer's data plane to the laggard, then relay only
+            // the certificate of the block the other validators just certified.
             cluster.block(Plane::Data, 0, 5);
             cluster.set_directed_success_rate(2, 5, 0.75).await;
             cluster.app(0).permit_builds(1);
-            let reached = cluster
-                .wait_until(
-                    &[5],
-                    Duration::from_secs(30),
-                    Duration::from_millis(10),
-                    |state| state.chain_progress()[0].certified().get() >= 1,
+            let certified =
+                |state: &Inspection<Sha256Digest>| state.chain_progress()[0].certified().get() >= 1;
+            let timeout = Duration::from_secs(5);
+            assert!(
+                cluster
+                    .wait_until(&[0], timeout, Duration::from_millis(10), certified)
+                    .await
+            );
+            let fixture = cluster.fixture();
+            let commitment = cluster.app(0).log().lock().builds[0].1;
+            let certificate =
+                fixture.da_certificate(fixture.transaction_header(ChainId::new(0), commitment));
+            let (mut relay, _receiver) = cluster.tap(6, 0).await;
+            let _ = relay.send(
+                Recipients::One(cluster.identity(5)),
+                Envelope::new(
+                    fixture.config.epoch(),
+                    DataMessage::DaCertificate(certificate),
                 )
+                .encode(),
+                true,
+            );
+            let reached = cluster
+                .wait_until(&[5], timeout, Duration::from_millis(10), certified)
                 .await;
             assert!(reached, "{policy:?} did not deliver the certificate");
             // The DA-vote watermark also advances on retirement. Check the actual

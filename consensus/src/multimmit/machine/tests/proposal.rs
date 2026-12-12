@@ -918,6 +918,11 @@ fn maximum_signed_batch_preempts_without_partial_exposure() {
         .take_while(|batch| batch.issued())
         .map(|batch| batch.job.ack())
         .collect::<Vec<_>>();
+    let covering = composer.machine().pipeline.staged.iter().find(|batch| {
+        batch.job.events().iter().any(|event| {
+            matches!(event.change(), Change::SignedArtifacts { sign, .. } if *sign == signing.issued().id())
+        })
+    }).expect("the signed batch remains staged").job.last_cursor();
     // Only the covering acknowledgement can make this batch visible.
     for ack in acknowledgements {
         let ticket = composer.enqueue(Input::Persisted(ack)).unwrap();
@@ -936,9 +941,10 @@ fn maximum_signed_batch_preempts_without_partial_exposure() {
                 CoreTurn::Idle => panic!("the acknowledgement must be serviced"),
             }
         }
-        if !accepted.is_empty() {
+        if ack.cursor() == covering {
             break;
         }
+        assert!(accepted.is_empty(), "a preceding barrier exposed the batch");
     }
     assert_eq!(
         accepted, expected,

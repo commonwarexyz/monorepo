@@ -155,6 +155,7 @@ fn record_feed_accepts_exact_fit_and_discards_everything_on_overflow() {
     assert_eq!(Arc::strong_count(record), before);
     assert!(feed.lane.take().is_none());
     assert_eq!(reporters.report(single), Feedback::Closed);
+    assert_eq!(reporters.report(pair), Feedback::Closed);
     assert!(feed.lane.take().is_none());
 }
 
