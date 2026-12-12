@@ -1,5 +1,5 @@
 use crate::{Error, IoBufs, SinkOf, StreamOf, deterministic::Auditor};
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, num::NonZeroUsize, sync::Arc};
 
 /// A sink that audits network operations.
 pub struct Sink<S: crate::Sink> {
@@ -25,6 +25,31 @@ impl<S: crate::Sink> crate::Sink for Sink<S> {
 
         self.auditor.event(b"send_success", |hasher| {
             hasher.update(self.remote_addr.to_string().as_bytes());
+        });
+        Ok(())
+    }
+}
+
+impl<S: crate::Shutdown> crate::Shutdown for Sink<S> {
+    async fn shutdown(self) -> Result<(), Error> {
+        let Self {
+            auditor,
+            inner,
+            remote_addr,
+        } = self;
+        auditor.event(b"shutdown_attempt", |hasher| {
+            hasher.update(remote_addr.to_string().as_bytes());
+        });
+
+        inner.shutdown().await.inspect_err(|e| {
+            auditor.event(b"shutdown_failure", |hasher| {
+                hasher.update(remote_addr.to_string().as_bytes());
+                hasher.update(e.to_string().as_bytes());
+            });
+        })?;
+
+        auditor.event(b"shutdown_success", |hasher| {
+            hasher.update(remote_addr.to_string().as_bytes());
         });
         Ok(())
     }
@@ -61,6 +86,33 @@ impl<S: crate::Stream> crate::Stream for Stream<S> {
 
     fn peek(&self, max_len: usize) -> &[u8] {
         self.inner.peek(max_len)
+    }
+}
+
+impl<S: crate::RecvSome> crate::RecvSome for Stream<S> {
+    async fn recv_some(&mut self, max: NonZeroUsize) -> Result<Option<IoBufs>, Error> {
+        self.auditor.event(b"recv_some_attempt", |hasher| {
+            hasher.update(self.remote_addr.to_string().as_bytes());
+            hasher.update(max.get().to_be_bytes());
+        });
+
+        let bufs = self.inner.recv_some(max).await.inspect_err(|e| {
+            self.auditor.event(b"recv_some_failure", |hasher| {
+                hasher.update(self.remote_addr.to_string().as_bytes());
+                hasher.update(e.to_string().as_bytes());
+            });
+        })?;
+
+        match &bufs {
+            Some(bufs) => self.auditor.event(b"recv_some_success", |hasher| {
+                hasher.update(self.remote_addr.to_string().as_bytes());
+                hasher.update_bufs(bufs);
+            }),
+            None => self.auditor.event(b"recv_some_eof", |hasher| {
+                hasher.update(self.remote_addr.to_string().as_bytes());
+            }),
+        }
+        Ok(bufs)
     }
 }
 
@@ -187,8 +239,8 @@ impl<N: crate::Network> crate::Network for Network<N> {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Clock, Error, IoBuf, IoBufs, Listener as _, Network as _, Runner, Sink as _, Spawner,
-        Stream as _,
+        Clock, Error, IoBuf, IoBufs, Listener as _, Network as _, RecvSome as _, Runner,
+        Shutdown as _, Sink as _, Spawner, Stream as _,
         deterministic::Auditor,
         network::{
             audited::Network as AuditedNetwork, deterministic::Network as DeterministicNetwork,
@@ -196,7 +248,8 @@ mod tests {
         },
     };
     use commonware_macros::test_group;
-    use commonware_utils::{iter::zip_eq, sync::Mutex};
+    use commonware_utils::{NZUsize, iter::zip_eq, sync::Mutex};
+    use futures::FutureExt as _;
     use rstest::rstest;
     use std::{net::SocketAddr, sync::Arc};
 
@@ -329,6 +382,76 @@ mod tests {
             assert!(result.is_err());
         }
         verify_auditors("after failed dial attempts");
+    }
+
+    /// How the client in [run_byte_stream_exchange] ends its write half.
+    #[derive(Clone, Copy)]
+    enum Ending {
+        Shutdown,
+        Drop,
+        CanceledSend,
+    }
+
+    /// Run a short-receive exchange on a fresh audited network and return the
+    /// auditor's final state.
+    async fn run_byte_stream_exchange(ending: Ending) -> String {
+        let auditor = Arc::new(Auditor::default());
+        let network = AuditedNetwork::new(DeterministicNetwork::default(), auditor.clone());
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1234));
+        let mut listener = network.bind(addr).await.unwrap();
+        let (mut client_sink, _client_stream) = network.dial(addr).await.unwrap();
+        let (_, _server_sink, mut server_stream) = listener.accept().await.unwrap();
+
+        client_sink.send(b"abc".as_slice()).await.unwrap();
+        match ending {
+            Ending::Shutdown => client_sink.shutdown().await.unwrap(),
+            Ending::Drop => drop(client_sink),
+            Ending::CanceledSend => {
+                // Buffer past the backpressure limit so a send stays pending.
+                assert!(
+                    client_sink
+                        .send(vec![0u8; 128 * 1024])
+                        .now_or_never()
+                        .is_none()
+                );
+                assert!(matches!(client_sink.shutdown().await, Err(Error::Closed)));
+            }
+        }
+
+        let first = server_stream.recv_some(NZUsize!(2)).await.unwrap().unwrap();
+        assert_eq!(first.coalesce(), b"ab");
+        let second = server_stream.recv_some(NZUsize!(1)).await.unwrap().unwrap();
+        assert_eq!(second.coalesce(), b"c");
+        match ending {
+            Ending::Shutdown => {
+                assert!(matches!(
+                    server_stream.recv_some(NZUsize!(2)).await,
+                    Ok(None)
+                ));
+            }
+            Ending::Drop => assert!(matches!(
+                server_stream.recv_some(NZUsize!(2)).await,
+                Err(Error::RecvFailed)
+            )),
+            Ending::CanceledSend => {}
+        }
+        auditor.state()
+    }
+
+    #[tokio::test]
+    async fn test_audit_recv_some_and_shutdown() {
+        // The same exchange produces the same events.
+        let orderly = run_byte_stream_exchange(Ending::Shutdown).await;
+        assert_eq!(orderly, run_byte_stream_exchange(Ending::Shutdown).await);
+
+        // An orderly close, an abortive close, and a rejected shutdown are
+        // recorded differently.
+        let abortive = run_byte_stream_exchange(Ending::Drop).await;
+        let rejected = run_byte_stream_exchange(Ending::CanceledSend).await;
+        assert_eq!(abortive, run_byte_stream_exchange(Ending::Drop).await);
+        assert_ne!(orderly, abortive);
+        assert_ne!(orderly, rejected);
+        assert_ne!(abortive, rejected);
     }
 
     #[tokio::test]

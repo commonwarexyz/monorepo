@@ -125,6 +125,8 @@ use std::{
     task::{self, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(not(target_arch = "wasm32"))]
+use std::{sync::OnceLock, time::Instant};
 use tracing::trace;
 
 #[derive(Debug)]
@@ -377,6 +379,12 @@ pub struct Executor {
     shutdown: Mutex<Stopper>,
     panicker: Panicker,
     dns: Mutex<HashMap<String, Vec<IpAddr>>>,
+    /// Host instant paired with the simulated time at which it was first read.
+    ///
+    /// Captured on first use, so runs that never read a monotonic instant
+    /// never read the host clock.
+    #[cfg(not(target_arch = "wasm32"))]
+    monotonic_origin: OnceLock<(Instant, SystemTime)>,
 }
 
 impl Executor {
@@ -999,6 +1007,8 @@ impl Context {
             shutdown: Mutex::new(Stopper::default()),
             panicker,
             dns: Mutex::new(HashMap::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            monotonic_origin: OnceLock::new(),
         });
 
         (
@@ -1067,6 +1077,8 @@ impl Context {
             sleeping: Mutex::new(BinaryHeap::new()),
             shutdown: Mutex::new(Stopper::default()),
             panicker,
+            #[cfg(not(target_arch = "wasm32"))]
+            monotonic_origin: OnceLock::new(),
         });
         (
             Self {
@@ -1423,6 +1435,32 @@ impl Clock for Context {
     }
 }
 
+/// Reports simulated time as a monotonic instant.
+///
+/// Instants read from any context of one runtime share an origin and advance
+/// exactly as [Clock::current] does. They are not comparable across runtimes,
+/// including one recovered from a [Checkpoint]. Not available on `wasm32`,
+/// where the host clock may not be readable.
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::MonotonicClock for Context {
+    fn monotonic_now(&self) -> Instant {
+        let executor = self.executor();
+        let (origin, start) = *executor
+            .monotonic_origin
+            .get_or_init(|| (Instant::now(), *executor.time.lock()));
+
+        // Read the time after the origin exists, so it cannot precede it.
+        let elapsed = executor
+            .time
+            .lock()
+            .duration_since(start)
+            .expect("simulated time never moves backwards");
+        origin
+            .checked_add(elapsed)
+            .expect("monotonic instant overflowed")
+    }
+}
+
 /// A future that resolves when a given target time is reached.
 ///
 /// If the future is not ready at the target time, the future is blocked until the target time is reached.
@@ -1680,6 +1718,50 @@ mod tests {
         rc::Rc,
         sync::atomic::{AtomicUsize, Ordering},
     };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_monotonic_now_tracks_simulated_time() {
+        let cfg = Config::default().with_start_time(UNIX_EPOCH + Duration::from_secs(1_000));
+        Runner::new(cfg).start(|context| async move {
+            use crate::MonotonicClock as _;
+
+            // Time stands still within a poll.
+            let start = context.monotonic_now();
+            let start_time = context.current();
+            assert_eq!(context.monotonic_now(), start);
+
+            // A long simulated sleep advances the instant by exactly the simulated
+            // time, which is skipped rather than waited for.
+            let wall = Instant::now();
+            context.sleep(Duration::from_secs(3_600)).await;
+            let elapsed = context.monotonic_now() - start;
+            assert!(elapsed >= Duration::from_secs(3_600));
+            assert_eq!(
+                elapsed,
+                context.current().duration_since(start_time).unwrap()
+            );
+            assert!(wall.elapsed() < Duration::from_secs(3_600));
+
+            // Every context of the runtime shares one origin, including tasks
+            // that read the instant after sleeping on their own.
+            let child = context.child("child");
+            let before = context.monotonic_now();
+            let after = child
+                .child("sleeper")
+                .spawn(|context| async move {
+                    context.sleep(Duration::from_millis(250)).await;
+                    context.monotonic_now()
+                })
+                .await
+                .unwrap();
+            assert!(after - before >= Duration::from_millis(250));
+            assert_eq!(
+                child.monotonic_now() - start,
+                context.current().duration_since(start_time).unwrap()
+            );
+        });
+    }
 
     #[rstest::rstest]
     #[case::open_named(true, true)]

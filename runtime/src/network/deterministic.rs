@@ -139,6 +139,16 @@ mod tests {
         });
     }
 
+    #[test]
+    fn test_byte_stream_trait_in_simulation() {
+        // Short receives and shutdown also behave on the deterministic runner,
+        // whose sleeps and timeouts use simulated time.
+        crate::deterministic::Runner::default().start(|context| async move {
+            tests::test_network_byte_stream_trait(context, DeterministicNetwork::Network::default)
+                .await;
+        });
+    }
+
     #[rstest]
     #[case::tokio(crate::tokio::Runner::default())]
     #[cfg_attr(target_os = "linux", case::iouring(crate::iouring::Runner::default()))]

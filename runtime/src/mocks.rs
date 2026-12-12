@@ -23,6 +23,7 @@ use std::{
     collections::VecDeque,
     future::{Future, poll_fn},
     mem,
+    num::NonZeroUsize,
     sync::Arc,
     task::Poll,
 };
@@ -133,6 +134,10 @@ pub struct Channel {
     /// Tracks whether the sink is still alive and able to send messages.
     sink_alive: bool,
 
+    /// Tracks whether the sink closed in an orderly way through
+    /// [crate::Shutdown], rather than by being dropped or failing.
+    sink_finished: bool,
+
     /// Tracks whether the stream is still alive and able to receive messages.
     stream_alive: bool,
 }
@@ -151,6 +156,7 @@ impl Channel {
             buffer_size,
             drain_waiter: None,
             sink_alive: true,
+            sink_finished: false,
             stream_alive: true,
         }));
         (
@@ -184,6 +190,22 @@ impl Channel {
 
         // If there is a waiter, resolve it by dropping the oneshot sender.
         self.waiter.take();
+    }
+
+    /// Moves up to [Self::buffer_size] bytes (at least one, if any) from the
+    /// shared buffer into an empty local `buffer`, waking a blocked sender if
+    /// the shared buffer drained below the limit.
+    fn pull_some(&mut self, buffer: &mut BytesMut) {
+        let pull_amount = self.buffer.len().min(self.buffer_size.max(1));
+        if pull_amount == 0 {
+            return;
+        }
+        buffer.extend_from_slice(&self.buffer.split_to(pull_amount));
+        if self.buffer.len() <= self.buffer_size
+            && let Some(sender) = self.drain_waiter.take()
+        {
+            sender.send_lossy(());
+        }
     }
 }
 
@@ -238,6 +260,25 @@ impl Sink {
         }
         self.channel.lock().close_sink();
         self.state = SinkState::Closed;
+    }
+}
+
+impl crate::Shutdown for Sink {
+    async fn shutdown(mut self) -> Result<(), Error> {
+        // A canceled or failed send leaves the sink unusable. Dropping it
+        // closes the sink abortively.
+        if !matches!(self.state, SinkState::Open) {
+            return Err(Error::Closed);
+        }
+
+        // Unlike dropping the sink, an orderly close lets the stream report the
+        // end-of-stream after every byte already sent.
+        let mut channel = self.channel.lock();
+        channel.sink_finished = true;
+        channel.close_sink();
+        drop(channel);
+        self.state = SinkState::Closed;
+        Ok(())
     }
 }
 
@@ -407,6 +448,78 @@ impl crate::Stream for Stream {
     }
 }
 
+/// Splits off at most `max` bytes from the front of `buffer`, if it has any.
+fn take_some(buffer: &mut BytesMut, max: NonZeroUsize) -> Option<IoBufs> {
+    if buffer.is_empty() {
+        return None;
+    }
+    let len = buffer.len().min(max.get());
+    Some(IoBufs::from(buffer.split_to(len).freeze()))
+}
+
+impl crate::RecvSome for Stream {
+    async fn recv_some(&mut self, max: NonZeroUsize) -> Result<Option<IoBufs>, Error> {
+        if self.poisoned {
+            return Err(Error::Closed);
+        }
+
+        let os_recv = {
+            let mut channel = self.channel.lock();
+
+            // Buffered bytes, local first, precede the end-of-stream.
+            if self.buffer.is_empty() {
+                channel.pull_some(&mut self.buffer);
+            }
+            if let Some(bufs) = take_some(&mut self.buffer, max) {
+                return Ok(Some(bufs));
+            }
+
+            // Only an orderly close by the sink ends the stream cleanly.
+            if !channel.sink_alive {
+                if channel.sink_finished {
+                    return Ok(None);
+                }
+                self.poisoned = true;
+                return Err(Error::RecvFailed);
+            }
+
+            // Wait for the first byte. The sink may deliver more than `max`,
+            // and the surplus stays buffered.
+            assert!(channel.waiter.is_none());
+            let (os_send, os_recv) = oneshot::channel();
+            channel.waiter = Some((1, os_send));
+            os_recv
+        };
+
+        let mut waiter_guard = RecvWaiterGuard::new(self.channel.clone());
+
+        // Pre-poison so that cancellation leaves the stream permanently closed.
+        self.poisoned = true;
+
+        let result = os_recv.await;
+        waiter_guard.disarm();
+        match result {
+            Ok(data) => self.buffer.extend_from_slice(&data),
+            Err(_) => {
+                // The sink closed while this call waited.
+                let mut channel = self.channel.lock();
+                channel.pull_some(&mut self.buffer);
+                if self.buffer.is_empty() {
+                    if !channel.sink_finished {
+                        return Err(Error::RecvFailed);
+                    }
+                    self.poisoned = false;
+                    return Ok(None);
+                }
+            }
+        }
+        self.poisoned = false;
+        Ok(Some(
+            take_some(&mut self.buffer, max).expect("a resolved waiter delivers at least one byte"),
+        ))
+    }
+}
+
 impl Drop for Stream {
     fn drop(&mut self) {
         let mut channel = self.channel.lock();
@@ -488,9 +601,10 @@ impl State {
     }
 }
 
-/// Forwards [Supervisor], [Clock], [GovernorClock], [ReasonablyRealtime],
-/// [Metrics], [TryRng], and [TryCryptoRng] to the wrapped context for test
-/// context wrappers with one extra field (named by the second argument).
+/// Forwards [Supervisor], [Clock], [crate::MonotonicClock], [GovernorClock],
+/// [ReasonablyRealtime], [Metrics], [TryRng], and [TryCryptoRng] to the wrapped
+/// context for test context wrappers with one extra field (named by the second
+/// argument).
 macro_rules! forward_context {
     ($wrapper:ident, $field:ident) => {
         impl<E: Supervisor> Supervisor for $wrapper<E> {
@@ -530,6 +644,12 @@ macro_rules! forward_context {
                 deadline: std::time::SystemTime,
             ) -> impl Future<Output = ()> + Send + 'static + use<E> {
                 self.inner.sleep_until(deadline)
+            }
+        }
+
+        impl<E: crate::MonotonicClock> crate::MonotonicClock for $wrapper<E> {
+            fn monotonic_now(&self) -> std::time::Instant {
+                self.inner.monotonic_now()
             }
         }
 

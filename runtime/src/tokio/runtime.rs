@@ -730,6 +730,14 @@ impl Clock for Context {
     }
 }
 
+#[stability(ALPHA)]
+impl crate::MonotonicClock for Context {
+    fn monotonic_now(&self) -> std::time::Instant {
+        // Read Tokio's clock, which its sleeps use, so a paused clock applies.
+        tokio::time::Instant::now().into_std()
+    }
+}
+
 #[cfg(feature = "external")]
 impl Pacer for Context {
     fn pace<'a, F, T>(

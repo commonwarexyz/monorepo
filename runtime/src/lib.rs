@@ -1359,6 +1359,79 @@ stability_scope!(BETA {
         })
     }
 });
+stability_scope!(ALPHA {
+    /// A [Stream] that can also receive whatever bytes are available.
+    ///
+    /// Byte-stream protocols whose messages do not carry a length prefix (such
+    /// as HTTP) need to receive data as soon as any arrives and to tell a clean
+    /// close by the peer from a failure, which [Stream::recv] cannot express.
+    pub trait RecvSome: Stream {
+        /// Receive between one and `max` bytes, in order.
+        ///
+        /// Returns buffered bytes without performing I/O, or waits for the next
+        /// transfer from the peer. Implementations may return fewer bytes than
+        /// are available and may cap the size of any single receive.
+        ///
+        /// Returns `Ok(None)` once the peer has cleanly closed its write half and
+        /// every byte it sent has been received. Later calls keep returning
+        /// `Ok(None)`, and the local [Sink] remains usable. A reset or any other
+        /// failure is an error, never `Ok(None)`. After the end-of-stream,
+        /// [Stream::recv] of more bytes than are buffered fails as before.
+        ///
+        /// Unlike [Stream::recv], this call has no deadline of its own: callers
+        /// that need one race it against a [Clock] sleep and drop the stream when
+        /// it fires.
+        ///
+        /// # Warning
+        ///
+        /// If this returns an error, or its future is dropped after it was polled
+        /// and before it completed, the stream is no longer usable: later calls to
+        /// this method and to [Stream::recv] return [`Error::Closed`]. Dropping
+        /// the future before it is first polled has no effect.
+        fn recv_some(
+            &mut self,
+            max: NonZeroUsize,
+        ) -> impl Future<Output = Result<Option<IoBufs>, Error>> + Send;
+    }
+
+    /// A [Sink] that can close its write half in an orderly way.
+    pub trait Shutdown: Sink {
+        /// Close the write half after every byte previously sent.
+        ///
+        /// Disables any abortive close (zero linger) configured for the
+        /// connection, so that closing it later lets the kernel deliver the bytes
+        /// already sent, followed by an end-of-stream, instead of resetting the
+        /// connection. The peer can still observe a reset if the connection is
+        /// closed while data it sent remains unread.
+        ///
+        /// Dropping a sink without calling this method may close the connection
+        /// abortively, so a peer receiving with [RecvSome::recv_some] can observe
+        /// an error instead of the end-of-stream. Callers that need an orderly
+        /// close must await this method.
+        ///
+        /// Success does not mean the peer received the bytes. Returns
+        /// [`Error::Closed`] if the sink is unusable because an earlier send
+        /// failed or was canceled, and an error if the write half could not be
+        /// closed.
+        fn shutdown(self) -> impl Future<Output = Result<(), Error>> + Send;
+    }
+
+    /// A [Clock] that also reports a monotonic instant.
+    pub trait MonotonicClock: Clock {
+        /// Returns the current monotonic instant.
+        ///
+        /// Instants advance in the same time domain as [Clock::sleep]: an instant
+        /// read before `sleep(d)` and one read after it completes are at least
+        /// `d` apart, including in simulated time.
+        ///
+        /// Instants need not follow the host's clock. Measure elapsed time by
+        /// comparing two instants from this method (for example with
+        /// [`std::time::Instant::saturating_duration_since`]), never with
+        /// [`std::time::Instant::elapsed`] or [`std::time::Instant::now`], and
+        /// compare only instants read from the same runtime.
+        fn monotonic_now(&self) -> std::time::Instant;
+    }
+});
 stability_scope!(BETA, cfg(feature = "external") {
     /// Interface that runtimes can implement to constrain the execution latency of a future.
     pub trait Pacer: Clock + Send + Sync + 'static {
@@ -1532,6 +1605,53 @@ mod tests {
             let end = context.current();
             assert!(end.duration_since(start).unwrap() >= sleep_duration);
         });
+    }
+
+    #[rstest]
+    #[case::deterministic(deterministic::Runner::default())]
+    #[case::tokio(tokio::Runner::default())]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
+    fn test_clock_monotonic_now<R: Runner>(#[case] runner: R)
+    where
+        R::Context: Spawner + MonotonicClock,
+    {
+        runner.start(|context| async move {
+            // Instants never move backwards and advance across a sleep by at
+            // least its duration, including from a task that moved workers.
+            let start = context.monotonic_now();
+            assert!(context.monotonic_now() >= start);
+            let sleep_duration = Duration::from_millis(10);
+            context.sleep(sleep_duration).await;
+            let slept = context.monotonic_now();
+            assert!(slept - start >= sleep_duration);
+
+            let child = context
+                .child("sleeper")
+                .spawn(move |context| async move {
+                    context.sleep(sleep_duration).await;
+                    context.monotonic_now()
+                })
+                .await
+                .unwrap();
+            assert!(child - slept >= sleep_duration);
+        });
+    }
+
+    /// Require a network's connections to support short receives and orderly
+    /// shutdown.
+    const fn assert_byte_stream_network<N: Network>()
+    where
+        SinkOf<N>: Shutdown,
+        StreamOf<N>: RecvSome,
+    {
+    }
+
+    #[test]
+    fn test_runtime_networks_support_byte_streams() {
+        assert_byte_stream_network::<deterministic::Context>();
+        assert_byte_stream_network::<tokio::Context>();
+        #[cfg(target_os = "linux")]
+        assert_byte_stream_network::<iouring::Context>();
     }
 
     #[rstest]

@@ -1,5 +1,12 @@
+#[stability(ALPHA)]
+use crate::IoBuf;
 use crate::{Error, IoBufMut, IoBufs};
+use commonware_macros::stability;
+#[stability(ALPHA)]
+use std::num::NonZeroUsize;
 use std::{net::SocketAddr, time::Duration};
+#[stability(ALPHA)]
+use tokio::io::AsyncBufReadExt as _;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader},
     net::{
@@ -9,6 +16,11 @@ use tokio::{
     time::timeout,
 };
 use tracing::warn;
+
+/// Largest buffer allocated by one [crate::RecvSome::recv_some] call (64 KB),
+/// independent of the caller's limit.
+#[stability(ALPHA)]
+const MAX_RECV_SOME: usize = 64 * 1024;
 
 /// Implementation of [crate::Sink] for the [tokio] runtime.
 pub struct Sink {
@@ -92,6 +104,31 @@ impl crate::Sink for Sink {
     }
 }
 
+#[stability(ALPHA)]
+impl crate::Shutdown for Sink {
+    async fn shutdown(mut self) -> Result<(), Error> {
+        // A canceled or failed send leaves the sink unusable. Dropping it
+        // performs the best-effort close.
+        if !matches!(self.state, SinkState::Open) {
+            return Err(Error::Closed);
+        }
+
+        // Clear any zero linger first, so closing the socket later lets the
+        // kernel deliver queued bytes and the end-of-stream instead of resetting
+        // the connection. Clearing linger cannot block a later close.
+        #[allow(
+            deprecated,
+            reason = "only a nonzero linger blocks on close, and this clears it"
+        )]
+        self.sink.as_ref().set_linger(None)?;
+        self.sink.shutdown().await?;
+
+        // The write half is closed, so dropping the sink does nothing more.
+        self.state = SinkState::Closed;
+        Ok(())
+    }
+}
+
 /// Implementation of [crate::Stream] for the [tokio] runtime.
 ///
 /// Uses a [`BufReader`] to reduce syscall overhead. Multiple small reads
@@ -100,6 +137,8 @@ pub struct Stream {
     read_timeout: Duration,
     stream: BufReader<OwnedReadHalf>,
     poisoned: bool,
+    /// Whether [crate::RecvSome::recv_some] observed the peer's end-of-stream.
+    eof: bool,
 }
 
 impl crate::Stream for Stream {
@@ -117,6 +156,11 @@ impl crate::Stream for Stream {
             // full. Its length grows only over bytes a read wrote.
             let mut buf = IoBufMut::with_capacity(len);
             while buf.len() < len {
+                // A short receive already observed the end-of-stream, so no
+                // more bytes can arrive once the read-ahead buffer is empty.
+                if self.eof && self.stream.buffer().is_empty() {
+                    return Err(Error::RecvFailed);
+                }
                 let read = self
                     .stream
                     .read_buf(&mut buf)
@@ -146,6 +190,48 @@ impl crate::Stream for Stream {
         let buffered = self.stream.buffer();
         let len = std::cmp::min(buffered.len(), max_len);
         &buffered[..len]
+    }
+}
+
+#[stability(ALPHA)]
+impl crate::RecvSome for Stream {
+    async fn recv_some(&mut self, max: NonZeroUsize) -> Result<Option<IoBufs>, Error> {
+        if self.poisoned {
+            return Err(Error::Closed);
+        }
+
+        // Bytes read ahead by exact receives precede the end-of-stream and need
+        // no I/O.
+        let buffered = self.stream.buffer();
+        if !buffered.is_empty() {
+            let len = buffered.len().min(max.get());
+            let bytes = IoBuf::copy_from_slice(&buffered[..len]);
+            self.stream.consume(len);
+            return Ok(Some(IoBufs::from(bytes)));
+        }
+        if self.eof {
+            return Ok(None);
+        }
+
+        // Pre-poison so that cancellation leaves the stream permanently closed.
+        self.poisoned = true;
+
+        // The read-ahead buffer is empty, so read once from the socket directly
+        // into a bounded buffer, with no deadline.
+        let mut buffer = IoBufMut::with_capacity(max.get().min(MAX_RECV_SOME));
+        let read = self
+            .stream
+            .get_mut()
+            .read_buf(&mut buffer)
+            .await
+            .map_err(|_| Error::RecvFailed)?;
+        self.poisoned = false;
+
+        if read == 0 {
+            self.eof = true;
+            return Ok(None);
+        }
+        Ok(Some(IoBufs::from(buffer.freeze())))
     }
 }
 
@@ -190,6 +276,7 @@ impl crate::Listener for Listener {
                 read_timeout: self.cfg.read_timeout,
                 stream: BufReader::with_capacity(self.cfg.read_buffer_size, stream),
                 poisoned: false,
+                eof: false,
             },
         ))
     }
@@ -376,6 +463,7 @@ impl crate::Network for Network {
                 read_timeout: self.cfg.read_timeout,
                 stream: BufReader::with_capacity(self.cfg.read_buffer_size, stream),
                 poisoned: false,
+                eof: false,
             },
         ))
     }
@@ -384,11 +472,13 @@ impl crate::Network for Network {
 #[cfg(test)]
 mod tests {
     use crate::{
-        Listener as _, Network as _, Runner as _, Sink as _, Stream as _,
+        Listener as _, Network as _, RecvSome as _, Runner as _, Shutdown as _, Sink as _,
+        Stream as _,
         network::{tests, tokio as TokioNetwork},
         tokio::Runner,
     };
     use commonware_macros::test_group;
+    use commonware_utils::NZUsize;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -402,6 +492,55 @@ mod tests {
                 )
             })
             .await;
+        });
+    }
+
+    #[test]
+    fn test_recv_some_unbuffered() {
+        Runner::default().start(|context| async move {
+            // Short receives do not depend on the read-ahead buffer.
+            tests::test_network_byte_stream_trait(context, || {
+                TokioNetwork::Network::new(
+                    TokioNetwork::Config::default()
+                        .with_read_buffer_size(0)
+                        .with_read_timeout(Duration::from_secs(15))
+                        .with_write_timeout(Duration::from_secs(15)),
+                )
+            })
+            .await;
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_recv_some_fin_and_reset() {
+        Runner::default().start(|context| async move {
+            tests::test_network_recv_some_fin_and_reset(
+                context,
+                TokioNetwork::Network::new(TokioNetwork::Config::default()),
+            )
+            .await;
+        });
+    }
+
+    #[test]
+    fn test_shutdown_clears_zero_linger() {
+        Runner::default().start(|_| async move {
+            let network = TokioNetwork::Network::new(TokioNetwork::Config::default());
+            let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (client_sink, client_stream) = network.dial(addr).await.unwrap();
+            let (_, _server_sink, mut server_stream) = listener.accept().await.unwrap();
+
+            // The default policy closes abortively until the sink shuts down.
+            let linger = || client_stream.stream.get_ref().as_ref().linger().unwrap();
+            assert_eq!(linger(), Some(Duration::ZERO));
+            client_sink.shutdown().await.unwrap();
+            assert_eq!(linger(), None);
+            assert!(matches!(
+                server_stream.recv_some(NZUsize!(8)).await,
+                Ok(None)
+            ));
         });
     }
 
