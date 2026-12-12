@@ -4,7 +4,7 @@
 //! covering it is durable. A subscription resolves when the exact block is held durably; the
 //! broadcast buffer can supply it, but a subscription never starts a peer fetch.
 
-use super::{Error, Event, Ledger, PartKey};
+use super::{Error, Event, Ledger, PartKey, Waiters};
 use crate::{
     Reporter,
     multimmit::{
@@ -27,6 +27,8 @@ use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use commonware_utils::channel::oneshot;
 use std::sync::Arc;
+
+const OUTSIDE_RETENTION: &str = "the block is outside the retained chain range";
 
 /// A certificate request waiting for its L-QC.
 pub(super) struct CertificateWaiter<S: Scheme, D: commonware_cryptography::Digest> {
@@ -84,25 +86,16 @@ where
                 }
                 let _ = reply.send(Ok(custody));
             }
-            Message::Get { block, reply } => self.lookup(block, false, reply),
-            Message::Fetch { block, reply } => {
-                let (sender, receiver) = commonware_utils::channel::oneshot::channel();
-                self.lookup(block, true, sender);
-                // A fetch always answers with a block: forward once it is found.
-                self.spawn(
-                    "fetch_reply",
-                    async move {
-                        let result = match receiver.await {
-                            Ok(Ok(Some(block))) => Ok(block),
-                            Ok(Ok(None)) | Err(_) => Err(Error::Closed),
-                            Ok(Err(error)) => Err(error),
-                        };
-                        let _ = reply.send(result);
-                    },
-                    |()| Event::Nothing,
-                );
-            }
+            Message::Lookup {
+                block,
+                fetch,
+                reply,
+            } => self.lookup(block, fetch, reply),
             Message::Subscribe { block, reply } => {
+                if !self.blocks.index().admits(block) {
+                    let _ = reply.send(Err(Error::Rejected(OUTSIDE_RETENTION)));
+                    return Ok(());
+                }
                 if self.blocks.durable(block)
                     && let Some(body) = self.hot.get(block).cloned()
                 {
@@ -197,6 +190,14 @@ where
         fetch: bool,
         reply: Reply<Option<Arc<TransactionBlock<H, B>>>>,
     ) {
+        if !self.blocks.index().admits(block) {
+            let _ = reply.send(if fetch {
+                Err(Error::Rejected(OUTSIDE_RETENTION))
+            } else {
+                Ok(None)
+            });
+            return;
+        }
         if let Some(body) = self.hot.get(block).or_else(|| self.blocks.pending(block)) {
             let _ = reply.send(Ok(Some(Arc::clone(body))));
             return;
@@ -218,6 +219,21 @@ where
     pub(super) fn fetch_block(&mut self, block: BlockRef<H::Digest>) {
         self.fetching.insert(block);
         self.fetch_range(block, block.height());
+    }
+
+    /// A durable floor permanently excludes these blocks, even if a read is still in flight.
+    pub(super) fn prune_waiters(&mut self) {
+        let index = self.blocks.index();
+        reject_pruned(&mut self.custody, |block| index.admits(block));
+        reject_pruned(&mut self.subscribers, |block| index.admits(block));
+        reject_pruned(&mut self.waiting, |block| index.admits(block));
+        self.subscribing.retain(|block, _| index.admits(*block));
+        self.fetching.retain(|block| index.admits(*block));
+        let canceled = self.asked.prune_blocks(|block| index.admits(block));
+        if !canceled.is_empty() {
+            let _ = self.resolver.retain(move |key, _| !canceled.contains(key));
+        }
+        self.issue_deferred();
     }
 
     /// Resolves custody tokens and subscriptions whose blocks are durable, and answers
@@ -249,6 +265,10 @@ where
             }
         }
         // Dropped callers no longer wait.
+        self.custody.retain(|_, tokens| {
+            tokens.retain(|token| !token.is_closed());
+            !tokens.is_empty()
+        });
         self.subscribers.retain(|_, replies| {
             replies.retain(|reply| !reply.is_closed());
             !replies.is_empty()
@@ -260,6 +280,9 @@ where
             replies.retain(|reply| !reply.is_closed());
             !replies.is_empty()
         });
+
+        self.fetching
+            .retain(|block| self.waiting.contains_key(block));
 
         let waiters = std::mem::take(&mut self.certificate_waiters);
         for waiter in waiters {
@@ -297,6 +320,9 @@ where
             Some(_) => self.buffering.remove(&block),
             None => self.subscribing.remove(&block).is_some(),
         };
+        if !self.blocks.index().admits(block) {
+            return;
+        }
         match found {
             Some(body) if body.reference() == block => {
                 self.metrics.buffered_blocks.inc();
@@ -309,4 +335,19 @@ where
             }
         }
     }
+}
+
+fn reject_pruned<D: commonware_cryptography::Digest, T>(
+    waiting: &mut Waiters<D, T>,
+    admits: impl Fn(BlockRef<D>) -> bool,
+) {
+    waiting.retain(|block, replies| {
+        if admits(*block) {
+            return true;
+        }
+        for reply in replies.drain(..) {
+            let _ = reply.send(Err(Error::Rejected(OUTSIDE_RETENTION)));
+        }
+        false
+    });
 }

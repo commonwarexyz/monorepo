@@ -135,6 +135,25 @@ impl<D: Digest> Requests<D> {
         true
     }
 
+    /// Retires block requests whose heads can no longer be stored, returning the
+    /// in-flight keys to cancel at the resolver.
+    pub(super) fn prune_blocks(&mut self, admits: impl Fn(BlockRef<D>) -> bool) -> HashSet<Key<D>> {
+        let keep = |key: &Key<D>| !matches!(key, Key::Blocks { head, .. } if !admits(*head));
+        let mut canceled = HashSet::new();
+        self.inflight.retain(|key, (bytes, _)| {
+            if keep(key) {
+                return true;
+            }
+            self.bytes -= *bytes;
+            canceled.insert(*key);
+            false
+        });
+        self.waiting.retain(keep);
+        self.deferred.retain(|(key, _)| keep(key));
+        self.heads.retain(|head, _| admits(*head));
+        canceled
+    }
+
     /// Returns the requests in flight since before `before`, in key order, marking them asked at
     /// `now`.
     pub(super) fn stale(&mut self, before: SystemTime, now: SystemTime) -> Vec<Key<D>> {
@@ -196,6 +215,26 @@ mod tests {
         requests.take_deferred();
         assert!(!requests.requests_head(&head));
         assert!(requests.idle() && requests.bytes() == 0);
+    }
+
+    #[test]
+    fn pruning_releases_the_fetch_budget_and_only_drops_excluded_heads() {
+        let mut requests = Requests::new(4);
+        let old = blocks(2, 1);
+        let Key::Blocks { head, .. } = old else {
+            unreachable!()
+        };
+        requests.issue(old, 10, at(0));
+        requests.defer(blocks(2, 2), 20);
+        requests.issue(blocks(3, 1), 10, at(1));
+        requests.defer(blocks(4, 1), 10);
+        let canceled = requests.prune_blocks(|block| block.height() >= Height::new(3));
+        assert_eq!(canceled, HashSet::from([old]));
+        assert!(!requests.requests_head(&head));
+        assert!(!requests.settle(&old));
+        assert_eq!(requests.bytes(), 10);
+        assert!(requests.in_flight(&blocks(3, 1)));
+        assert_eq!(requests.next_deferred(), Some((blocks(4, 1), 10)));
     }
 
     #[test]
