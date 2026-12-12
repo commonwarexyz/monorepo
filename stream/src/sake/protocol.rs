@@ -780,6 +780,12 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
 ///
 /// Such a change takes a V2 entry, whose scheme byte names it in the claim.
 ///
+/// A legacy handshake commits neither its signatures nor its entry. Two legacy entries over
+/// one key whose signatures convert into each other without the private key complete a
+/// handshake across a party on the path that converts them, each end under its own entry. The
+/// same keys are authenticated, but the two ends do not agree on the entry. Such a change
+/// takes a V2 entry too.
+///
 /// # Errors
 ///
 /// A dial fails with [Error::Unsupported] before sending anything when its suite selects no

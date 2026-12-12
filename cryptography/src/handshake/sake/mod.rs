@@ -39,7 +39,9 @@
 //! version's protocol namespace. V1 then commits a single-byte mode packet containing `1`, and
 //! V2 one containing `2`. V0 omits it. Each field below is committed as a separate encoded
 //! packet, in order. Signatures authenticate the transcript at the indicated point and are not
-//! themselves committed.
+//! themselves committed. V0 and V1 do not commit the signature scheme either, so two schemes
+//! over one key whose signatures convert into each other without the private key are not told
+//! apart against a party on the path. V2 commits a scheme byte.
 //!
 //! | Version | Fields before `sig_D` | Fields before `sig_L` |
 //! |---------|-----------------------|-----------------------|
