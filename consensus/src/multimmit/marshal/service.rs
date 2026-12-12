@@ -2,7 +2,7 @@
 
 use super::{
     config::{Config, ConfigError, Limits},
-    input::{Bridge, Lane, Message},
+    input::{Bridge, Feed, Message},
     ledger::{Inputs, Ledger, Services, Stores},
     mailbox::Mailbox,
     relay::{Relay, Staged},
@@ -204,7 +204,7 @@ where
     .await?;
 
     let (sender, mailbox) = mpsc::channel(limits.mailbox_size.get());
-    let (lane, signal) = Lane::new(chains, limits.max_record_backlog_bytes.get());
+    let feed = Feed::new(chains, limits.max_record_backlog_bytes.get());
     let (deliveries_sender, deliveries) = mpsc::channel(PEER_QUEUE);
     let (requests_sender, requests) = mpsc::channel(PEER_QUEUE);
     let bridge = Bridge::new(
@@ -226,8 +226,7 @@ where
             },
             inputs: Inputs {
                 mailbox,
-                lane,
-                signal,
+                feed,
                 deliveries,
                 requests,
             },
@@ -274,7 +273,7 @@ where
     {
         let mailbox = Mailbox::new(
             self.sender,
-            Arc::clone(&self.inputs.lane),
+            Arc::clone(&self.inputs.feed.lane),
             self.staged,
             self.limits.max_pending_acks,
         );
