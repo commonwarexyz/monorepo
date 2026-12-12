@@ -132,3 +132,31 @@ path = "fuzz_targets/simplex_secp256r1.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "simplex_ml_dsa"
+path = "fuzz_targets/simplex_ml_dsa.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "simplex_ml_dsa_twin"
+path = "fuzz_targets/simplex_ml_dsa_twin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "simplex_fn_dsa"
+path = "fuzz_targets/simplex_fn_dsa.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "simplex_fn_dsa_twin"
+path = "fuzz_targets/simplex_fn_dsa_twin.rs"
+test = false
+doc = false
+bench = false

@@ -57,7 +57,7 @@ MINIFUZZ_BRANCH=0x... cargo test -p commonware-consensus minifuzz_ed25519_connec
 
 #### Continuous Fuzzing
 
-The `consensus` target runs the shared Simplex property plan across signature schemes:
+The `consensus` target runs the shared Simplex property plan across the Ed25519, Secp256r1 and BLS12-381 signature schemes:
 ```bash
 cargo fuzz run consensus
 ```
@@ -74,6 +74,8 @@ Available fuzz targets (standard mode):
 - `simplex_bls12381_multisig_minsig`
 - `simplex_bls12381_threshold_minpk`
 - `simplex_bls12381_threshold_minsig`
+- `simplex_ml_dsa`
+- `simplex_fn_dsa` (runs wait for at most 15 finalized containers)
 
 Available fuzz targets (twin mode with mutating adversary):
 - `simplex_ed25519_twin`
@@ -82,6 +84,8 @@ Available fuzz targets (twin mode with mutating adversary):
 - `simplex_bls12381_multisig_minsig_twin`
 - `simplex_bls12381_threshold_minpk_twin`
 - `simplex_bls12381_threshold_minsig_twin`
+- `simplex_ml_dsa_twin`
+- `simplex_fn_dsa_twin` (runs wait for at most 15 finalized containers)
 
 Reproduce a failure from a crash file:
 ```bash
