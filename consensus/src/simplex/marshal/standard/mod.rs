@@ -111,8 +111,8 @@ mod tests {
             },
             scheme::bls12381_threshold::vrf as bls12381_threshold_vrf,
             types::{
-                Activity, Certificate, Finalization, Notarization, Notarize, Nullification,
-                Nullify, Proposal, Vote,
+                Activity, Certificate, CertificateActivity, Finalization, Notarization, Notarize,
+                Nullification, Nullify, Proposal, Vote,
             },
         },
         types::{
@@ -125,7 +125,7 @@ mod tests {
     use commonware_codec::{Buf, DecodeExt as _, Encode, FixedSize, Read, Write};
     use commonware_cryptography::{
         Digested, Digestible, Hasher as _,
-        certificate::{ConstantProvider, Provider, Scoped, Verifier as _, mocks::Fixture},
+        certificate::{ConstantProvider, Provider, Scoped, Verifier, mocks::Fixture},
         ed25519::PublicKey,
         sha256::Sha256,
     };
@@ -338,10 +338,16 @@ mod tests {
 
     impl Provider for VerifierProvider {
         type Scope = Epoch;
-        type Scheme = S;
+        type Verifier = S;
 
         fn scoped(&self, _: Epoch) -> Option<Scoped<S>> {
             Some(Scoped::verifier(self.scheme.clone()))
+        }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
+            S::certificate_codec_config_unbounded()
         }
     }
 
@@ -371,14 +377,20 @@ mod tests {
 
     impl Provider for RetiringProvider {
         type Scope = Epoch;
-        type Scheme = S;
+        type Verifier = S;
 
         fn scoped(&self, epoch: Epoch) -> Option<Scoped<S>> {
             let (scheme, remaining) = self.scopes.get(&epoch)?;
             remaining
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
                 .ok()?;
-            Some(Scoped::scheme(Arc::clone(scheme)))
+            Some(Scoped::full(Arc::clone(scheme)))
+        }
+
+        fn certificate_codec_config_unbounded(
+            &self,
+        ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
+            S::certificate_codec_config_unbounded()
         }
     }
 
@@ -795,6 +807,7 @@ mod tests {
                 key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             },
             (),
+            (),
         )
         .await
     }
@@ -1172,6 +1185,66 @@ mod tests {
         #[case] _harness: PhantomData<H>,
     ) {
         harness::restart_restores_finalization_below_gap_before_floor::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_start_anchor_starts_above_anchor_and_closes_epoch<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::start_anchor_starts_above_anchor_and_closes_epoch::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_set_anchor_advances_floor_and_keeps_history<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::set_anchor_advances_floor_and_keeps_history::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_pending_anchor_completes_on_restart_without_walkback<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::pending_anchor_completes_on_restart_without_walkback::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_pending_anchor_without_block_clears_on_restart<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::pending_anchor_without_block_clears_on_restart::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_conflicting_set_anchor_keeps_processed_height<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::conflicting_set_anchor_keeps_processed_height::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_genesis_restart_after_height_one_floor_stores_genesis<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::genesis_restart_after_height_one_floor_stores_genesis::<H>();
     }
 
     #[rstest]
@@ -2013,6 +2086,7 @@ mod tests {
                     context.child("write"),
                     make_cfg(),
                     (),
+                    (),
                 )
                 .await;
                 let (_mgr, handle) = mgr.put_notarized(round, digest, &block).await;
@@ -2021,9 +2095,13 @@ mod tests {
 
             // Re-init the cache (simulating restart). find_block should fail
             // before loading persisted epochs.
-            let mut mgr =
-                cache::Manager::<_, Standard<B>, S>::init(context.child("read"), make_cfg(), ())
-                    .await;
+            let mut mgr = cache::Manager::<_, Standard<B>, S>::init(
+                context.child("read"),
+                make_cfg(),
+                (),
+                (),
+            )
+            .await;
             assert_eq!(
                 mgr.find_block_matching(digest, |_| true).await,
                 None,
@@ -2073,14 +2151,19 @@ mod tests {
                     context.child("write"),
                     make_cfg(),
                     (),
+                    (),
                 )
                 .await;
                 let _mgr = mgr.put_finalization(round, digest, &finalization).await;
             }
 
-            let mgr =
-                cache::Manager::<_, Standard<B>, S>::init(context.child("read"), make_cfg(), ())
-                    .await;
+            let mgr = cache::Manager::<_, Standard<B>, S>::init(
+                context.child("read"),
+                make_cfg(),
+                (),
+                (),
+            )
+            .await;
             let mgr = mgr.load_persisted_epochs().await;
             assert!(
                 mgr.get_finalization_for(digest).await.is_some(),
@@ -2194,6 +2277,7 @@ mod tests {
                     context.child("write"),
                     make_cfg(),
                     (),
+                    (),
                 )
                 .await;
                 let _mgr = mgr
@@ -2202,11 +2286,15 @@ mod tests {
             }
 
             // The restart skips the empty epochs below 64.
-            let mgr =
-                cache::Manager::<_, Standard<B>, S>::init(context.child("reopen"), make_cfg(), ())
-                    .await
-                    .load_persisted_epochs()
-                    .await;
+            let mgr = cache::Manager::<_, Standard<B>, S>::init(
+                context.child("reopen"),
+                make_cfg(),
+                (),
+                (),
+            )
+            .await
+            .load_persisted_epochs()
+            .await;
             assert_eq!(opened_cache_epochs(&context, "reopen"), vec![64]);
 
             // A late notarization for skipped epoch 10 opens that epoch's cache.
@@ -2226,11 +2314,15 @@ mod tests {
             drop(mgr);
 
             // The next restart finds both written epochs.
-            let mgr =
-                cache::Manager::<_, Standard<B>, S>::init(context.child("again"), make_cfg(), ())
-                    .await
-                    .load_persisted_epochs()
-                    .await;
+            let mgr = cache::Manager::<_, Standard<B>, S>::init(
+                context.child("again"),
+                make_cfg(),
+                (),
+                (),
+            )
+            .await
+            .load_persisted_epochs()
+            .await;
             assert_eq!(opened_cache_epochs(&context, "again"), vec![10, 64]);
             assert!(mgr.get_notarization(old_round).await.is_some());
             assert!(mgr.get_finalization_for(far.digest()).await.is_some());
@@ -2300,6 +2392,7 @@ mod tests {
                         context.child("write"),
                         make_cfg(),
                         (),
+                        (),
                     )
                     .await;
                     let _mgr = mgr.put_finalization(round, digest, &finalization).await;
@@ -2335,6 +2428,7 @@ mod tests {
                 let mgr = cache::Manager::<_, Standard<B>, S>::init(
                     context.child("reopen"),
                     make_cfg(),
+                    (),
                     (),
                 )
                 .await
@@ -2410,6 +2504,7 @@ mod tests {
                         context.child("write"),
                         make_cfg(),
                         (),
+                        (),
                     )
                     .await
                     .put_finalization(round, digest, &finalization)
@@ -2439,6 +2534,7 @@ mod tests {
                 let _mgr = cache::Manager::<_, Standard<B>, S>::init(
                     context.child("restart"),
                     make_cfg(),
+                    (),
                     (),
                 )
                 .await
@@ -2501,6 +2597,7 @@ mod tests {
                     context.child("write"),
                     make_cfg(),
                     (),
+                    (),
                 )
                 .await;
                 let (mgr, handle) = mgr.put_notarization(round, digest, &notarization).await;
@@ -2509,9 +2606,13 @@ mod tests {
                 sync.await.expect("failed to sync notarizations");
             }
 
-            let mgr =
-                cache::Manager::<_, Standard<B>, S>::init(context.child("read"), make_cfg(), ())
-                    .await;
+            let mgr = cache::Manager::<_, Standard<B>, S>::init(
+                context.child("read"),
+                make_cfg(),
+                (),
+                (),
+            )
+            .await;
             let mgr = mgr.load_persisted_epochs().await;
             assert!(
                 mgr.get_notarization(round).await.is_some(),
@@ -2560,6 +2661,14 @@ mod tests {
     fn test_standard_broadcast_caches_block() {
         harness::broadcast_caches_block::<InlineHarness>();
         harness::broadcast_caches_block::<DeferredHarness>();
+    }
+
+    /// Runs [harness::scheme_change] once for the standard marshal. The inline and deferred
+    /// harnesses would run the same steps, since each method the case calls is a trait default
+    /// or forwards to [StandardHarness].
+    #[test_traced("WARN")]
+    fn test_standard_scheme_change() {
+        harness::scheme_change::<StandardHarness>();
     }
 
     #[test_traced("INFO")]
@@ -3280,6 +3389,13 @@ mod tests {
             }
         }
 
+        fn report_certificate(&mut self, activity: CertificateActivity<S, D>) -> Feedback {
+            match self {
+                Self::Inline(inline) => inline.report_certificate(activity),
+                Self::Deferred(deferred) => deferred.report_certificate(activity),
+            }
+        }
+
         async fn propose(&mut self, context: Ctx) -> oneshot::Receiver<D> {
             match self {
                 Self::Inline(inline) => inline.propose(context).await,
@@ -3337,7 +3453,7 @@ mod tests {
 
     impl Relay for Wrapper {
         type Digest = D;
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
         type Plan = Plan<PublicKey>;
 
         fn broadcast(&mut self, digest: Self::Digest, plan: Self::Plan) -> Feedback {
@@ -4149,7 +4265,10 @@ mod tests {
     /// Stages a proposal, which also registers its certification gate, at view 5 of epoch 0
     /// and at `notarized`, has a `kind` wrapper report a notarization at `notarized`, and
     /// returns whether the proposal and gate at view 5 of epoch 0 remain.
-    fn epoch_zero_entries_remain(kind: WrapperKind, notarized: Round) -> bool {
+    ///
+    /// The wrapper takes the notarization as the activity of an engine, or with `certificate`
+    /// as a certificate alone.
+    fn epoch_zero_entries_remain(kind: WrapperKind, notarized: Round, certificate: bool) -> bool {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture {
@@ -4191,7 +4310,11 @@ mod tests {
                 &schemes,
                 QUORUM,
             );
-            wrapper.report(Activity::Notarization(notarization));
+            if certificate {
+                wrapper.report_certificate(CertificateActivity::Notarization(notarization));
+            } else {
+                wrapper.report(Activity::Notarization(notarization));
+            }
 
             // Certification of the notarized round follows its notarization, so the report
             // must keep both of its entries.
@@ -4220,7 +4343,11 @@ mod tests {
     #[test_traced("WARN")]
     fn test_inline_later_epoch_activity_releases_earlier_epoch() {
         let notarized = Round::new(Epoch::new(1), View::new(1));
-        assert!(!epoch_zero_entries_remain(WrapperKind::Inline, notarized));
+        assert!(!epoch_zero_entries_remain(
+            WrapperKind::Inline,
+            notarized,
+            false
+        ));
     }
 
     /// An activity of a later epoch shows that the engine of every earlier epoch was retired,
@@ -4229,7 +4356,11 @@ mod tests {
     #[test_traced("WARN")]
     fn test_deferred_later_epoch_activity_releases_earlier_epoch() {
         let notarized = Round::new(Epoch::new(1), View::new(1));
-        assert!(!epoch_zero_entries_remain(WrapperKind::Deferred, notarized));
+        assert!(!epoch_zero_entries_remain(
+            WrapperKind::Deferred,
+            notarized,
+            false
+        ));
     }
 
     /// Within an epoch only a finalization prunes, so a notarization at a later view keeps
@@ -4237,7 +4368,11 @@ mod tests {
     #[test_traced("WARN")]
     fn test_inline_same_epoch_activity_keeps_gates() {
         let notarized = Round::new(Epoch::zero(), View::new(7));
-        assert!(epoch_zero_entries_remain(WrapperKind::Inline, notarized));
+        assert!(epoch_zero_entries_remain(
+            WrapperKind::Inline,
+            notarized,
+            false
+        ));
     }
 
     /// Within an epoch only a finalization prunes, so a notarization at a later view keeps
@@ -4245,7 +4380,23 @@ mod tests {
     #[test_traced("WARN")]
     fn test_deferred_same_epoch_activity_keeps_gates() {
         let notarized = Round::new(Epoch::zero(), View::new(7));
-        assert!(epoch_zero_entries_remain(WrapperKind::Deferred, notarized));
+        assert!(epoch_zero_entries_remain(
+            WrapperKind::Deferred,
+            notarized,
+            false
+        ));
+    }
+
+    /// A certificate reported alone releases what the same certificate releases as the activity
+    /// of an engine: every earlier epoch, and nothing within its own epoch.
+    #[test_traced("WARN")]
+    fn test_standard_certificate_report_releases_earlier_epoch_only() {
+        for kind in wrapper_kinds() {
+            let later_epoch = Round::new(Epoch::new(1), View::new(1));
+            assert!(!epoch_zero_entries_remain(kind, later_epoch, true));
+            let same_epoch = Round::new(Epoch::zero(), View::new(7));
+            assert!(epoch_zero_entries_remain(kind, same_epoch, true));
+        }
     }
 
     #[test_traced("WARN")]
@@ -6721,7 +6872,7 @@ mod tests {
     }
 
     impl crate::simplex::marshal::core::Buffer<Standard<B>> for RecordingBuffer {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
         async fn find_by_digest(&self, digest: D) -> Option<Digested<B>> {
             self.find(digest)
@@ -6892,12 +7043,12 @@ mod tests {
     }
 
     impl TargetedResolver for RecordingResolver {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
         fn fetch_targeted(
             &mut self,
             fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
-            targets: NonEmptyVec<Self::PublicKey>,
+            targets: NonEmptyVec<Self::Name>,
         ) -> Feedback {
             self.targeted.lock().push((fetch.into().key, targets));
             Feedback::Ok
@@ -6905,7 +7056,7 @@ mod tests {
 
         fn fetch_all_targeted<F>(
             &mut self,
-            fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::PublicKey>)>,
+            fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::Name>)>,
         ) -> Feedback
         where
             F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
@@ -7020,17 +7171,20 @@ mod tests {
         provider: P,
         application: R,
         buffer: Option<Buf>,
-        start: Start<S, D, Digested<B>>,
+        start: Start<P::Verifier, D, Digested<B>>,
     ) -> (
-        Mailbox<S, Standard<B>>,
+        Mailbox<P::Verifier, Standard<B>>,
         Option<Buf>,
         RecordingResolver,
         commonware_runtime::Handle<()>,
     )
     where
         R: Reporter<Activity = Update<B>>,
-        P: Provider<Scope = Epoch, Scheme = S>,
-        Buf: crate::simplex::marshal::core::Buffer<Standard<B>, PublicKey = PublicKey>,
+        P: Provider<
+                Scope = Epoch,
+                Verifier: simplex::scheme::CertificateVerifier<D> + Verifier<Name = PublicKey>,
+            >,
+        Buf: crate::simplex::marshal::core::Buffer<Standard<B>, Name = PublicKey>,
     {
         let config = Config {
             provider,
@@ -7070,7 +7224,7 @@ mod tests {
                 freezer_value_compression: None,
                 ordinal_partition: format!("{partition_prefix}-finalizations-by-height-ordinal"),
                 items_per_section: NZU64!(10),
-                codec_config: S::certificate_codec_config_unbounded(),
+                codec_config: config.provider.certificate_codec_config_unbounded(),
                 replay_buffer: config.replay_buffer,
                 freezer_key_write_buffer: config.key_write_buffer,
                 freezer_value_write_buffer: config.value_write_buffer,
@@ -7121,6 +7275,94 @@ mod tests {
             actor.start_unbuffered(application, (resolver_rx, resolver.clone()))
         };
         (mailbox, buffer, resolver, actor_handle)
+    }
+
+    /// The standard marshal runs on a provider of the group-key verifier, which names no
+    /// participant. It checks a delivered finalization against the group key alone.
+    ///
+    /// ```text
+    ///   another group   --finalization, block-->  marshal on the group key  --> invalid
+    ///   the group       --finalization, block-->  marshal on the group key  --> application
+    /// ```
+    #[test_traced("WARN")]
+    fn test_standard_runs_on_group_key_verifier() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|mut context| async move {
+            // Two groups finalize the same block.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let Fixture { schemes: other, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            assert_ne!(schemes[0].identity(), other[0].identity());
+            let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
+            let height = Height::new(1);
+            let block = make_raw_block(genesis.digest(), height, 100);
+            let proposal = Proposal::new(
+                Round::new(Epoch::zero(), View::new(1)),
+                View::zero(),
+                block.digest(),
+            );
+            let finalization =
+                StandardHarness::make_finalization(proposal.clone(), &schemes, QUORUM);
+            let forged = StandardHarness::make_finalization(proposal, &other, QUORUM);
+
+            // Start marshal on the group key of the first group.
+            let application = Application::<B>::default();
+            let (mailbox, _buffer, resolver, _handle) = start_standard_actor(
+                context.child("validator"),
+                "group-key-verifier",
+                ConstantProvider::new(S::certificate_verifier(NAMESPACE, *schemes[0].identity())),
+                application.clone(),
+                Some(RecordingBuffer::default()),
+                Start::Genesis(genesis),
+            )
+            .await;
+            let deliver = |finalization: &Finalization<S, D>| {
+                let (response, response_rx) = oneshot::channel();
+                assert!(
+                    resolver
+                        .enqueue(handler::Message::Deliver {
+                            delivery: Delivery {
+                                key: handler::Key::Finalized { height },
+                                subscribers: NonEmptyVec::new((
+                                    handler::Annotation::Finalized(handler::Finalized::ByHeight {
+                                        height
+                                    }),
+                                    tracing::Span::none(),
+                                )),
+                            },
+                            value: (finalization.clone(), block.clone()).encode(),
+                            response,
+                        })
+                        .accepted()
+                );
+                response_rx
+            };
+
+            // The other group's certificate does not verify against the group key.
+            assert_eq!(
+                deliver(&forged).await.expect("delivery response missing"),
+                Outcome::Invalid
+            );
+            assert!(mailbox.get_finalization(height).await.is_none());
+            assert!(application.tip().is_none());
+
+            // The group's own certificate verifies, and the application receives the block.
+            assert_eq!(
+                deliver(&finalization)
+                    .await
+                    .expect("delivery response missing"),
+                Outcome::Resolved(Resolution::Complete)
+            );
+            while application.tip() != Some((height, block.digest())) {
+                reschedule().await;
+            }
+            let kept = mailbox
+                .get_finalization(height)
+                .await
+                .expect("the finalization must be stored");
+            assert_eq!(kept.proposal, finalization.proposal);
+        });
     }
 
     #[test_traced("WARN")]
@@ -10602,7 +10844,7 @@ mod tests {
             .expect("failed to initialize finalized blocks archive");
 
             let broadcast_config = buffered::Config {
-                public_key: me.clone(),
+                name: me.clone(),
                 mailbox_size: NZUsize!(100),
                 deque_size: 10,
                 priority: false,
@@ -10836,7 +11078,7 @@ mod tests {
     }
 
     /// Builds a marshal actor configuration for tests.
-    fn test_config<P: Provider<Scope = Epoch, Scheme = S>>(
+    fn test_config<P: Provider<Scope = Epoch, Verifier = S>>(
         partition_prefix: &str,
         provider: P,
         max_pending_acks: NonZeroUsize,
@@ -12949,7 +13191,7 @@ mod tests {
     impl ConsensusApplication<Runtime> for PipelineApp {
         type Block = B;
         type Context = Ctx;
-        type SigningScheme = S;
+        type Verifier = S;
         type Input = ();
 
         async fn prepare(
@@ -12994,7 +13236,7 @@ mod tests {
 
     /// Receives the next vote from `victim`.
     async fn next_vote(
-        receiver: &mut impl Receiver<PublicKey = PublicKey>,
+        receiver: &mut impl Receiver<Name = PublicKey>,
         victim: &PublicKey,
     ) -> Vote<S, D> {
         let (sender, message) = receiver.recv().await.unwrap();
@@ -13362,7 +13604,7 @@ mod tests {
     }
 
     /// Builds a configuration that starts from `floor` with every test height in epoch zero.
-    fn configured_floor_config<P: Provider<Scope = Epoch, Scheme = S>>(
+    fn configured_floor_config<P: Provider<Scope = Epoch, Verifier = S>>(
         partition_prefix: &str,
         provider: P,
         floor: Finalization<S, D>,
@@ -13476,7 +13718,7 @@ mod tests {
     const REPROPOSAL_EPOCH_LENGTH: NonZeroU64 = NZU64!(11);
 
     /// Builds a configuration that starts from `floor` with [`REPROPOSAL_EPOCH_LENGTH`] epochs.
-    fn reproposal_floor_config<P: Provider<Scope = Epoch, Scheme = S>>(
+    fn reproposal_floor_config<P: Provider<Scope = Epoch, Verifier = S>>(
         partition_prefix: &str,
         provider: P,
         floor: Finalization<S, D>,
@@ -13544,7 +13786,7 @@ mod tests {
     }
 
     /// Rebuilds `config` with `epocher` in place of its fixed-length epocher.
-    fn with_epocher<P: Provider<Scope = Epoch, Scheme = S>, ES: Epocher>(
+    fn with_epocher<P: Provider<Scope = Epoch, Verifier = S>, ES: Epocher>(
         config: Config<P, FixedEpocher, Sequential, B, Digested<B>, D>,
         epocher: ES,
     ) -> Config<P, ES, Sequential, B, Digested<B>, D> {

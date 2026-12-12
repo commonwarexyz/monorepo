@@ -2,10 +2,11 @@
 
 use commonware_codec::{DecodeExt as _, Encode};
 use commonware_cryptography::{
-    Signer,
+    ChaCha20Poly1305, Signer,
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_formatting::{from_hex, hex};
+use commonware_stream::{Entry as _, SakeCups, cups, sake};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use std::{fs, net::SocketAddr, path::Path};
 
@@ -73,15 +74,40 @@ impl NetworkConfig {
         Ok(())
     }
 
-    /// Dial addresses for every peer except `local`.
-    pub fn bootstrappers(&self, local: &PublicKey) -> Vec<(PublicKey, commonware_p2p::Ingress)> {
+    /// Returns the registry entry shared by bootstrappers and tracked peer sets, from the
+    /// handshake of `upgrader`.
+    pub fn entry(upgrader: &SakeCups<PublicKey, ChaCha20Poly1305>) -> Legacy {
+        upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+    }
+
+    /// Dial addresses and suites for every peer except `local`, under `entry`.
+    pub fn bootstrappers(
+        &self,
+        local: &PublicKey,
+        entry: &Legacy,
+    ) -> Vec<
+        commonware_p2p::authenticated::discovery::Bootstrapper<
+            PublicKey,
+            commonware_stream::SakeCupsSuite,
+        >,
+    > {
+        let suite = entry.suite(&());
         self.peers
             .iter()
             .filter(|peer| &peer.public_key != local)
-            .map(|peer| (peer.public_key.clone(), peer.dial.into()))
+            .map(|peer| (peer.public_key.clone(), peer.dial.into(), suite.clone()))
             .collect()
     }
 }
+
+/// Registry entry every peer runs: peers named by their Ed25519 keys at SAKE V1 and CUPS V1.
+pub type Legacy = cups::Entry<sake::Keyed<PublicKey, sake::X25519>>;
+
+/// Discovery oracle that registers every epoch peer under [`NetworkConfig::entry`].
+pub type Oracle = commonware_p2p::FixedEntry<
+    commonware_p2p::authenticated::discovery::Oracle<PublicKey, commonware_stream::SakeCupsSuite>,
+    Legacy,
+>;
 
 /// Dial address for one participant.
 #[derive(Clone, Debug, Serialize, Deserialize)]

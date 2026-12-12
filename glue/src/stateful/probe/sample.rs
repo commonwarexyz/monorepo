@@ -14,7 +14,7 @@ use commonware_consensus::{
             Identifier,
             core::{Mailbox as MarshalMailbox, Variant},
         },
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::Finalization,
     },
     types::Epoch,
@@ -34,20 +34,20 @@ use std::collections::BTreeMap;
 ///
 /// Callers must verify replies and enforce committee membership before
 /// recording them, and judge at selection time which recorded replies are
-/// usable (a reply becomes unjudgeable if its epoch's scheme is forgotten).
+/// usable (a reply becomes unjudgeable if its epoch's verifier is forgotten).
 pub(crate) struct Sample<S, D>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
 {
     minimum_epoch: Epoch,
-    replies: BTreeMap<S::PublicKey, Finalization<S, D>>,
+    replies: BTreeMap<S::Name, Finalization<S, D>>,
     floor: Option<Finalization<S, D>>,
 }
 
 impl<S, D> Sample<S, D>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D>,
     D: Digest,
 {
     /// Creates an empty sample that ignores replies below `minimum_epoch`.
@@ -75,7 +75,7 @@ where
     ///
     /// Callers should check this before decoding or verifying a reply, so a
     /// duplicate costs no verification and is never treated as a fault.
-    pub(crate) fn awaits(&self, peer: &S::PublicKey) -> bool {
+    pub(crate) fn awaits(&self, peer: &S::Name) -> bool {
         self.floor.is_none() && !self.replies.contains_key(peer)
     }
 
@@ -87,7 +87,7 @@ where
     /// [`Sample::minimum_epoch`] without treating them as faults: the chain has
     /// reached the minimum epoch, so such replies are stale rather than
     /// evidence of misbehavior.
-    pub(crate) fn record(&mut self, peer: S::PublicKey, finalization: Finalization<S, D>) {
+    pub(crate) fn record(&mut self, peer: S::Name, finalization: Finalization<S, D>) {
         self.replies.entry(peer).or_insert(finalization);
     }
 
@@ -143,7 +143,7 @@ pub(crate) async fn latest_finalization<S, V>(
     marshal: &MarshalMailbox<S, V>,
 ) -> Option<Finalization<S, V::Commitment>>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
 {
     let (height, _) = marshal.get_info(Identifier::Latest).await?;

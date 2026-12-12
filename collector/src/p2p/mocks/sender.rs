@@ -2,19 +2,18 @@
 
 use commonware_actor::{Feedback, Unreliable};
 use commonware_codec::ReadExt as _;
-use commonware_cryptography::PublicKey;
 use commonware_p2p::{CheckedSender, LimitedSender, Recipients};
 use commonware_runtime::IoBufs;
-use commonware_utils::sync::Mutex;
+use commonware_utils::{Array, sync::Mutex};
 use std::{sync::Arc, time::SystemTime};
 
 /// A sender that always returns [Feedback::Closed].
 #[derive(Clone, Debug)]
-pub struct Failing<P: PublicKey> {
-    _phantom: std::marker::PhantomData<P>,
+pub struct Failing<N: Array> {
+    _phantom: std::marker::PhantomData<N>,
 }
 
-impl<P: PublicKey> Failing<P> {
+impl<N: Array> Failing<N> {
     /// Creates a new failing sender.
     pub fn new() -> Self {
         Self {
@@ -23,11 +22,11 @@ impl<P: PublicKey> Failing<P> {
     }
 }
 
-impl<P: PublicKey> LimitedSender for Failing<P> {
-    type PublicKey = P;
-    type Checked<'a> = CheckedFailing<P>;
+impl<N: Array> LimitedSender for Failing<N> {
+    type Name = N;
+    type Checked<'a> = CheckedFailing<N>;
 
-    fn check(&mut self, _recipients: Recipients<P>) -> Result<Self::Checked<'_>, SystemTime> {
+    fn check(&mut self, _recipients: Recipients<N>) -> Result<Self::Checked<'_>, SystemTime> {
         Ok(CheckedFailing {
             _phantom: std::marker::PhantomData,
         })
@@ -35,14 +34,14 @@ impl<P: PublicKey> LimitedSender for Failing<P> {
 }
 
 /// The [CheckedSender] of a [Failing] sender.
-pub struct CheckedFailing<P: PublicKey> {
-    _phantom: std::marker::PhantomData<P>,
+pub struct CheckedFailing<N: Array> {
+    _phantom: std::marker::PhantomData<N>,
 }
 
-impl<P: PublicKey> CheckedSender for CheckedFailing<P> {
-    type PublicKey = P;
+impl<N: Array> CheckedSender for CheckedFailing<N> {
+    type Name = N;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         Vec::new()
     }
 
@@ -52,28 +51,28 @@ impl<P: PublicKey> CheckedSender for CheckedFailing<P> {
 }
 
 /// Recipients, first payload byte, and priority of each send made through a [Recording] sender.
-pub type Sent<P> = Arc<Mutex<Vec<(Recipients<P>, u8, bool)>>>;
+pub type Sent<N> = Arc<Mutex<Vec<(Recipients<N>, u8, bool)>>>;
 
 /// A sender that records the recipients, first payload byte, and priority of every send and
 /// reports each explicitly named recipient as sent to.
 #[derive(Clone, Debug)]
-pub struct Recording<P: PublicKey> {
-    sent: Sent<P>,
+pub struct Recording<N: Array> {
+    sent: Sent<N>,
 }
 
-impl<P: PublicKey> Recording<P> {
+impl<N: Array> Recording<N> {
     /// Creates a recording sender and the log it appends to.
-    pub fn new() -> (Self, Sent<P>) {
-        let sent = Sent::<P>::default();
+    pub fn new() -> (Self, Sent<N>) {
+        let sent = Sent::<N>::default();
         (Self { sent: sent.clone() }, sent)
     }
 }
 
-impl<P: PublicKey> LimitedSender for Recording<P> {
-    type PublicKey = P;
-    type Checked<'a> = CheckedRecording<P>;
+impl<N: Array> LimitedSender for Recording<N> {
+    type Name = N;
+    type Checked<'a> = CheckedRecording<N>;
 
-    fn check(&mut self, recipients: Recipients<P>) -> Result<Self::Checked<'_>, SystemTime> {
+    fn check(&mut self, recipients: Recipients<N>) -> Result<Self::Checked<'_>, SystemTime> {
         Ok(CheckedRecording {
             sent: self.sent.clone(),
             recipients,
@@ -82,15 +81,15 @@ impl<P: PublicKey> LimitedSender for Recording<P> {
 }
 
 /// The [CheckedSender] of a [Recording] sender.
-pub struct CheckedRecording<P: PublicKey> {
-    sent: Sent<P>,
-    recipients: Recipients<P>,
+pub struct CheckedRecording<N: Array> {
+    sent: Sent<N>,
+    recipients: Recipients<N>,
 }
 
-impl<P: PublicKey> CheckedSender for CheckedRecording<P> {
-    type PublicKey = P;
+impl<N: Array> CheckedSender for CheckedRecording<N> {
+    type Name = N;
 
-    fn recipients(&self) -> Vec<Self::PublicKey> {
+    fn recipients(&self) -> Vec<Self::Name> {
         match &self.recipients {
             Recipients::All => Vec::new(),
             Recipients::Some(peers) => peers.clone(),

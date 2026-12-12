@@ -20,14 +20,13 @@ use crate::{
     subscribers,
 };
 use commonware_actor::{Feedback, mailbox};
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell,
     telemetry::metrics::{MetricsExt as _, status, status::Status},
 };
 use commonware_utils::{
-    Span,
+    Array, Span,
     futures::{AbortablePool, Aborter},
     vec::NonEmptyVec,
 };
@@ -58,21 +57,21 @@ pub trait Fetcher {
 }
 
 /// Handle to an opaque-fetcher resolver actor.
-pub struct Resolver<K, S, P>
+pub struct Resolver<K, S, N>
 where
     K: Span,
     S: Clone + Eq + Send + 'static,
-    P: PublicKey,
+    N: Array,
 {
     mailbox: mailbox::Sender<Message<K, S>>,
-    _peer: PhantomData<P>,
+    _peer: PhantomData<N>,
 }
 
-impl<K, S, P> Clone for Resolver<K, S, P>
+impl<K, S, N> Clone for Resolver<K, S, N>
 where
     K: Span,
     S: Clone + Eq + Send + 'static,
-    P: PublicKey,
+    N: Array,
 {
     fn clone(&self) -> Self {
         Self {
@@ -82,11 +81,11 @@ where
     }
 }
 
-impl<K, S, P> crate::Resolver for Resolver<K, S, P>
+impl<K, S, N> crate::Resolver for Resolver<K, S, N>
 where
     K: Span,
     S: Clone + Eq + Send + 'static,
-    P: PublicKey,
+    N: Array,
 {
     type Key = K;
     type Subscriber = S;
@@ -120,25 +119,25 @@ where
     }
 }
 
-impl<K, S, P> TargetedResolver for Resolver<K, S, P>
+impl<K, S, N> TargetedResolver for Resolver<K, S, N>
 where
     K: Span,
     S: Clone + Eq + Send + 'static,
-    P: PublicKey,
+    N: Array,
 {
-    type PublicKey = P;
+    type Name = N;
 
     fn fetch_targeted(
         &mut self,
         fetch: impl Into<Fetch<Self::Key, Self::Subscriber>> + Send,
-        _targets: NonEmptyVec<Self::PublicKey>,
+        _targets: NonEmptyVec<Self::Name>,
     ) -> Feedback {
         <Self as crate::Resolver>::fetch(self, fetch)
     }
 
     fn fetch_all_targeted<F>(
         &mut self,
-        fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::PublicKey>)>,
+        fetches: impl IntoIterator<Item = (F, NonEmptyVec<Self::Name>)>,
     ) -> Feedback
     where
         F: Into<Fetch<Self::Key, Self::Subscriber>> + Send,
@@ -147,11 +146,11 @@ where
     }
 }
 
-impl<K, S, P> Resolver<K, S, P>
+impl<K, S, N> Resolver<K, S, N>
 where
     K: Span,
     S: Clone + Eq + Send + 'static,
-    P: PublicKey,
+    N: Array,
 {
     const fn new(mailbox: mailbox::Sender<Message<K, S>>) -> Self {
         Self {
@@ -166,20 +165,20 @@ where
 }
 
 /// Spawn an opaque-fetcher resolver actor.
-pub fn init<E, F, Con, P>(
+pub fn init<E, F, Con, N>(
     context: E,
     fetcher: F,
     consumer: Con,
     mailbox_size: NonZeroUsize,
     fetch_retry_delay: Duration,
-) -> Resolver<F::Key, Con::Subscriber, P>
+) -> Resolver<F::Key, Con::Subscriber, N>
 where
     E: Clock + Spawner + Metrics,
     F: Fetcher + Clone + Send + 'static,
     F::Value: Clone + Send + 'static,
     Con: Consumer<Key = F::Key, Value = F::Value>,
     Con::Subscriber: Ord,
-    P: PublicKey,
+    N: Array,
 {
     let (mailbox_tx, mailbox_rx) = mailbox::new(context.child("mailbox"), mailbox_size);
     Actor::new(

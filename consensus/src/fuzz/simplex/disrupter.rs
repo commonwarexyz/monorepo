@@ -173,18 +173,9 @@ where
 
     pub fn start(
         mut self,
-        vote_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
-        certificate_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
-        resolver_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
+        vote_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        certificate_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        resolver_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
     ) -> Handle<()> {
         spawn_cell!(
             self.context,
@@ -194,18 +185,9 @@ where
 
     async fn run(
         mut self,
-        vote_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
-        certificate_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
-        resolver_network: (
-            impl Sender<PublicKey = S::PublicKey>,
-            impl Receiver<PublicKey = S::PublicKey>,
-        ),
+        vote_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        certificate_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
+        resolver_network: (impl Sender<Name = S::Name>, impl Receiver<Name = S::Name>),
     ) {
         let (mut vote_sender, mut vote_receiver) = vote_network;
         let (mut cert_sender, mut cert_receiver) = certificate_network;
@@ -385,7 +367,7 @@ where
         }
     }
 
-    fn flood_victim(&mut self, sender: &mut impl Sender<PublicKey = S::PublicKey>) {
+    fn flood_victim(&mut self, sender: &mut impl Sender<Name = S::Name>) {
         if !self.is_faulty_view(self.current_view()) {
             return;
         }
@@ -450,14 +432,14 @@ where
         let _ = sender.send(Recipients::All, IoBuf::from(cert), true);
     }
 
-    fn send_random_vote(&mut self, sender: &mut impl Sender<PublicKey = S::PublicKey>) {
+    fn send_random_vote(&mut self, sender: &mut impl Sender<Name = S::Name>) {
         self.send_random_vote_to(sender, Recipients::All);
     }
 
     fn send_random_vote_to(
         &mut self,
-        sender: &mut impl Sender<PublicKey = S::PublicKey>,
-        recipients: Recipients<S::PublicKey>,
+        sender: &mut impl Sender<Name = S::Name>,
+        recipients: Recipients<S::Name>,
     ) {
         if !self.is_faulty_view(self.current_view()) {
             return;

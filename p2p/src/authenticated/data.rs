@@ -197,8 +197,8 @@ mod tests {
     #[test]
     fn test_max_size_bounds() {
         assert_eq!(
-            max_size::<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305>>() + MAX_PAYLOAD_OVERHEAD,
-            SakeCups::<ed25519::PrivateKey, ChaCha20Poly1305>::MAX_SIZE
+            max_size::<SakeCups<ed25519::PublicKey, ChaCha20Poly1305>>() + MAX_PAYLOAD_OVERHEAD,
+            SakeCups::<ed25519::PublicKey, ChaCha20Poly1305>::MAX_SIZE
         );
     }
 

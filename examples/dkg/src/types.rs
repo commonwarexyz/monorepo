@@ -25,7 +25,7 @@ use commonware_cryptography::{
             variant::{MinSig, Variant},
         },
     },
-    certificate::{Provider as CertificateProvider, Scoped},
+    certificate::{Provider as CertificateProvider, Scoped, Verifier},
     ed25519, sha256,
     transcript::Summary,
 };
@@ -66,6 +66,9 @@ use tracing::info;
 
 /// Threshold certificate scheme used for consensus votes and certificates.
 pub type Scheme = simplex::scheme::bls12381_threshold::vrf::Scheme<ed25519::PublicKey, MinSig>;
+/// Verifier of the certificates of every epoch, built from the group key the reshares keep.
+pub type CertificateVerifier =
+    simplex::scheme::bls12381_threshold::vrf::CertificateVerifier<ed25519::PublicKey, MinSig>;
 /// QMDB holding the application state.
 pub type Qmdb<E> = fixed::Db<mmr::Family, E, U64, U64, Sha256, TwoCap, Sequential>;
 /// Shared handle to the application QMDB.
@@ -280,14 +283,20 @@ impl DynamicProvider {
 
 impl CertificateProvider for DynamicProvider {
     type Scope = Epoch;
-    type Scheme = Scheme;
+    type Verifier = Scheme;
 
-    fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Scheme>> {
-        self.schemes.lock().get(&scope).cloned().map(Scoped::scheme)
+    fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Verifier>> {
+        self.schemes.lock().get(&scope).cloned().map(Scoped::full)
     }
 
-    fn scheme(&self, scope: Self::Scope) -> Option<Arc<Self::Scheme>> {
+    fn verifier(&self, scope: Self::Scope) -> Option<Arc<Self::Verifier>> {
         self.schemes.lock().get(&scope).cloned()
+    }
+
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Self::Verifier as Verifier>::Certificate as Read>::Cfg {
+        Scheme::certificate_codec_config_unbounded()
     }
 }
 

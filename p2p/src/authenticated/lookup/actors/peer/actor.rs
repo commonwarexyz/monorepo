@@ -8,14 +8,13 @@ use crate::authenticated::{
     throttle::Throttle,
 };
 use commonware_codec::Decode;
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_runtime::{
     Clock, IoBufs, Metrics, Quota, RateLimiter, Spawner, iobuf::EncodeExt,
     telemetry::metrics::CounterFamily,
 };
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Widen, channel::ring, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{Array, Widen, channel::ring, time::SYSTEM_TIME_PRECISION};
 use futures::{FutureExt as _, StreamExt as _};
 use rand_core::CryptoRng;
 use std::{future::Future, time::Duration};
@@ -39,7 +38,7 @@ impl connection::Control for ring::Receiver<Message> {
     }
 }
 
-pub struct Actor<E: Spawner + Clock + Metrics, C: PublicKey> {
+pub struct Actor<E: Spawner + Clock + Metrics, N: Array> {
     context: E,
 
     ping_frequency: Duration,
@@ -49,13 +48,13 @@ pub struct Actor<E: Spawner + Clock + Metrics, C: PublicKey> {
     control: ring::Receiver<Message>,
     receivers: Receivers<EncodedData>,
 
-    sent_messages: CounterFamily<metrics::Message<C>>,
-    received_messages: CounterFamily<metrics::Message<C>>,
-    rate_limited: CounterFamily<metrics::Message<C>>,
+    sent_messages: CounterFamily<metrics::Message<N>>,
+    received_messages: CounterFamily<metrics::Message<N>>,
+    rate_limited: CounterFamily<metrics::Message<N>>,
 }
 
-impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
-    pub fn new(context: E, cfg: Config<C>) -> (Self, Mailbox, Relay<EncodedData>) {
+impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
+    pub fn new(context: E, cfg: Config<N>) -> (Self, Mailbox, Relay<EncodedData>) {
         let (control_sender, control_receiver) = Mailbox::new(cfg.mailbox_size);
         let (relay, receivers) = Relay::new(context.child("relay"), cfg.mailbox_size);
         (
@@ -77,9 +76,9 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
 
     pub async fn run<S: Sender, R: Receiver>(
         self,
-        peer: C,
+        peer: N,
         (mut conn_sender, mut conn_receiver): (S, R),
-        channels: Channels<C>,
+        channels: Channels<N>,
     ) -> Result<(), Error<S::Error, R::Error>> {
         // Create per-connection counters and rate limiters
         let sent_messages = &self.sent_messages;
@@ -196,7 +195,7 @@ mod tests {
         mocks, telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{
-        SakeCups, Upgrader as _,
+        SakeCups, SakeCupsSuite, Upgrader as _,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -244,16 +243,14 @@ mod tests {
         }
     }
 
-    fn handshake<S: Signer>(signer: S) -> Timeout<SakeCups<S, ChaCha20Poly1305>> {
+    fn handshake<S: Signer>(signer: S) -> Timeout<SakeCups<S::PublicKey, ChaCha20Poly1305>> {
         let handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer,
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(10),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
+            Sake::new(
+                signer.public_key(),
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+            )
+            .with(signer, sake::X25519),
         );
         Timeout::new(handshake, Duration::from_secs(10))
     }
@@ -294,12 +291,20 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async move {
+                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                    sake::X25519,
+                                    sake::Legacy::V1,
+                                    cups::Version::V1,
+                                )]
+                                .into()
+                            },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(peer, suite, _, sender, receiver)| (peer, suite, sender, receiver))
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -312,10 +317,17 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Legacy::V1,
+                        cups::Version::V1,
+                    ),
+                    None,
                     local_stream,
                     local_sink,
                 )
                 .await
+                .map(|(_, sender, receiver)| (sender, receiver))
                 .expect("dial failed");
 
             let (remote_sender, remote_receiver) = listener_handle
@@ -424,12 +436,20 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async move {
+                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                    sake::X25519,
+                                    sake::Legacy::V1,
+                                    cups::Version::V1,
+                                )]
+                                .into()
+                            },
                             remote_stream,
                             CountingSink::new(remote_sink, sends),
                         )
                         .await
-                        .map(|(pk, sender, receiver)| {
+                        .map(|(peer, suite, _, sender, receiver)| (peer, suite, sender, receiver))
+                        .map(|(pk, _, sender, receiver)| {
                             assert_eq!(pk, local_pk_clone);
                             (sender, receiver)
                         })
@@ -442,10 +462,17 @@ mod tests {
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
                     remote_pk.clone(),
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Legacy::V1,
+                        cups::Version::V1,
+                    ),
+                    None,
                     local_stream,
                     local_sink,
                 )
                 .await
+                .map(|(_, sender, receiver)| (sender, receiver))
                 .expect("dial failed");
 
             let (remote_sender, remote_receiver) = listener_handle
@@ -575,12 +602,20 @@ mod tests {
                             ctx,
                             STREAM_NAMESPACE,
                             MAX_MESSAGE_SIZE,
-                            |_| async { true },
+                            |_| async move {
+                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                                    sake::X25519,
+                                    sake::Legacy::V1,
+                                    cups::Version::V1,
+                                )]
+                                .into()
+                            },
                             remote_stream,
                             remote_sink,
                         )
                         .await
-                        .map(|(_, sender, receiver)| (sender, receiver))
+                        .map(|(peer, suite, _, sender, receiver)| (peer, suite, sender, receiver))
+                        .map(|(_, _, sender, receiver)| (sender, receiver))
                 }
             });
             let (mut local_sender, _local_receiver) = local_handshake
@@ -588,11 +623,18 @@ mod tests {
                     context.child("dialer"),
                     STREAM_NAMESPACE,
                     MAX_MESSAGE_SIZE,
-                    remote_pk,
+                    remote_pk.clone(),
+                    SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Legacy::V1,
+                        cups::Version::V1,
+                    ),
+                    None,
                     local_stream,
                     local_sink,
                 )
                 .await
+                .map(|(_, sender, receiver)| (sender, receiver))
                 .expect("dial failed");
             let (remote_sender, remote_receiver) = listener_handle
                 .await

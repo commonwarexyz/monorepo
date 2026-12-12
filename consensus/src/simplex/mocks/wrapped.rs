@@ -7,8 +7,8 @@ use commonware_codec::{Encode, Read, types::lazy::Lazy};
 use commonware_cryptography::{
     Digest, Hasher as _,
     certificate::{
-        self, AssemblyError, Attestation, Membership, Scheme as CertificateScheme, Verification,
-        Verifier,
+        self, AssemblyError, Attestation, Membership, Roster, Scheme as CertificateScheme,
+        Verification, Verifier,
     },
     sha256::Sha256,
 };
@@ -122,7 +122,7 @@ where
 
     fn build(
         self,
-        participants: &commonware_utils::ordered::Set<<Scheme<S> as Verifier>::PublicKey>,
+        participants: &commonware_utils::ordered::Set<<Scheme<S> as Verifier>::Name>,
     ) -> Self::Elector {
         Elector {
             inner: self.0.build(participants),
@@ -149,11 +149,11 @@ where
 
 impl<S> Verifier for Scheme<S>
 where
-    S: CertificateScheme,
+    S: Verifier,
 {
     type Subject<'a, D: Digest> = S::Subject<'a, D>;
     type Faults = S::Faults;
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
     type Certificate = S::Certificate;
 
     fn verify_certificate<R, D>(
@@ -182,9 +182,18 @@ where
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
         self.inner.certificate_codec_config()
     }
+}
 
-    fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
-        S::certificate_codec_config_unbounded()
+impl<S> Roster for Scheme<S>
+where
+    S: Roster,
+{
+    fn me(&self) -> Option<Membership> {
+        self.inner.me()
+    }
+
+    fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
+        self.inner.participants()
     }
 }
 
@@ -193,14 +202,6 @@ where
     S: CertificateScheme,
 {
     type Signature = S::Signature;
-
-    fn me(&self) -> Option<Membership> {
-        self.inner.me()
-    }
-
-    fn participants(&self) -> &commonware_utils::ordered::Set<Self::PublicKey> {
-        self.inner.participants()
-    }
 
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
         let attestation = self.inner.sign(subject.clone())?;
@@ -317,5 +318,72 @@ where
 
     fn is_attributable() -> bool {
         S::is_attributable()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        simplex::{
+            scheme::{bls12381_multisig, ed25519},
+            types::{Finalization, Finalize, Proposal},
+        },
+        types::{Epoch, View},
+    };
+    use commonware_codec::Decode as _;
+    use commonware_cryptography::{
+        bls12381::primitives::variant::MinPk,
+        certificate::{ConstantProvider, Provider as _, indexed},
+        ed25519::PublicKey as Ed25519PublicKey,
+        sha256::Digest as Sha256Digest,
+    };
+
+    mod both {
+        use super::*;
+
+        commonware_cryptography::impl_certificate_indexed!(
+            Epoch;
+            Ed25519 => ed25519::Scheme,
+            Multisig => bls12381_multisig::Scheme<Ed25519PublicKey, MinPk>,
+        );
+    }
+
+    /// Checks that a wrapped scheme inherits epoch-driven decoding automatically through its
+    /// certificate's `ScopeCfg`, without forwarding any hook on `Verifier`.
+    #[test]
+    fn test_wrapped_scheme_decodes_by_scope() {
+        let mut rng = test_rng();
+        let left = ed25519::fixture(&mut rng, b"wrapped", 4);
+        let right = bls12381_multisig::fixture::<MinPk, _>(&mut rng, b"wrapped", 4);
+        let schedule = indexed::Index::new();
+        schedule.set(Epoch::new(0), both::Kind::Ed25519);
+        schedule.set(Epoch::new(1), both::Kind::Multisig);
+        let cfg = both::Provider::new(
+            schedule,
+            ConstantProvider::<_, Epoch>::new(left.verifier),
+            ConstantProvider::<_, Epoch>::new(right.verifier),
+        )
+        .certificate_codec_config_unbounded();
+
+        // Finalize a proposal of epoch 1 with the second scheme and decode it wrapped.
+        let proposal = Proposal::new(
+            Round::new(Epoch::new(1), View::new(1)),
+            View::new(0),
+            Sha256::hash(&[b"payload"]),
+        );
+        let finalizes: Vec<_> = right
+            .schemes
+            .iter()
+            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .collect();
+        let finalization =
+            Finalization::from_finalizes(&right.schemes[0], non_empty![@&finalizes], &Sequential)
+                .unwrap();
+        let encoded = finalization.encode();
+        let decoded =
+            Finalization::<Scheme<both::Verifier>, Sha256Digest>::decode_cfg(encoded.clone(), &cfg)
+                .unwrap();
+        assert_eq!(decoded.encode(), encoded);
     }
 }

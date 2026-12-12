@@ -4,16 +4,16 @@ use commonware_actor::{
     mailbox::{Overflow, Policy, Sender},
 };
 use commonware_codec::Codec;
-use commonware_cryptography::{Digested, Digestible, PublicKey};
+use commonware_cryptography::{Digested, Digestible};
 use commonware_p2p::Recipients;
-use commonware_utils::channel::oneshot;
+use commonware_utils::{Array, channel::oneshot};
 use std::collections::{BTreeMap, VecDeque};
 
 /// Message types that can be sent to the `Mailbox`
-pub(crate) enum Message<P: PublicKey, M: Digestible> {
+pub(crate) enum Message<N: Array, M: Digestible> {
     /// Broadcast a [crate::Broadcaster::Message] to the network.
     Broadcast {
-        recipients: Recipients<P>,
+        recipients: Recipients<N>,
         message: Digested<M>,
     },
 
@@ -30,7 +30,7 @@ pub(crate) enum Message<P: PublicKey, M: Digestible> {
     },
 }
 
-impl<P: PublicKey, M: Digestible> Message<P, M> {
+impl<N: Array, M: Digestible> Message<N, M> {
     fn response_closed(&self) -> bool {
         match self {
             Self::Subscribe { responder, .. } => responder.is_closed(),
@@ -41,23 +41,23 @@ impl<P: PublicKey, M: Digestible> Message<P, M> {
 }
 
 /// A queued request with broadcast recipients stored separately for coalescing.
-enum PendingEntry<P: PublicKey, M: Digestible> {
+enum PendingEntry<N: Array, M: Digestible> {
     /// A get or subscription request.
-    Message(Message<P, M>),
+    Message(Message<N, M>),
     /// A broadcast whose recipients are held in [`Pending::broadcasts`].
     Broadcast(Digested<M>),
 }
 
 /// Requests waiting for room in the engine's inbox. Each pending broadcast digest occurs exactly
 /// once in both `queue` and `broadcasts`.
-pub(crate) struct Pending<P: PublicKey, M: Digestible> {
+pub(crate) struct Pending<N: Array, M: Digestible> {
     /// Requests in arrival order, with coalesced broadcasts at their first position.
-    queue: VecDeque<PendingEntry<P, M>>,
+    queue: VecDeque<PendingEntry<N, M>>,
     /// Recipients of each queued broadcast.
-    broadcasts: BTreeMap<M::Digest, Recipients<P>>,
+    broadcasts: BTreeMap<M::Digest, Recipients<N>>,
 }
 
-impl<P: PublicKey, M: Digestible> Default for Pending<P, M> {
+impl<N: Array, M: Digestible> Default for Pending<N, M> {
     fn default() -> Self {
         Self {
             queue: VecDeque::new(),
@@ -66,9 +66,9 @@ impl<P: PublicKey, M: Digestible> Default for Pending<P, M> {
     }
 }
 
-impl<P: PublicKey, M: Digestible> Pending<P, M> {
+impl<N: Array, M: Digestible> Pending<N, M> {
     /// Restores a rejected message and its recipient index at the front of the queue.
-    fn requeue_front(&mut self, rejected: Message<P, M>) {
+    fn requeue_front(&mut self, rejected: Message<N, M>) {
         match rejected {
             Message::Broadcast {
                 recipients,
@@ -82,14 +82,14 @@ impl<P: PublicKey, M: Digestible> Pending<P, M> {
     }
 }
 
-impl<P: PublicKey, M: Digestible> Overflow<Message<P, M>> for Pending<P, M> {
+impl<N: Array, M: Digestible> Overflow<Message<N, M>> for Pending<N, M> {
     fn is_empty(&self) -> bool {
         self.queue.is_empty()
     }
 
     fn drain<F>(&mut self, mut push: F)
     where
-        F: FnMut(Message<P, M>) -> Option<Message<P, M>>,
+        F: FnMut(Message<N, M>) -> Option<Message<N, M>>,
     {
         while let Some(entry) = self.queue.pop_front() {
             // Skip canceled requests and rebuild broadcasts with their coalesced recipients.
@@ -121,8 +121,8 @@ impl<P: PublicKey, M: Digestible> Overflow<Message<P, M>> for Pending<P, M> {
     }
 }
 
-impl<P: PublicKey, M: Digestible> Policy for Message<P, M> {
-    type Overflow = Pending<P, M>;
+impl<N: Array, M: Digestible> Policy for Message<N, M> {
+    type Overflow = Pending<N, M>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
         if message.response_closed() {
@@ -152,12 +152,12 @@ impl<P: PublicKey, M: Digestible> Policy for Message<P, M> {
 
 /// Ingress mailbox for [super::Engine].
 #[derive(Clone)]
-pub struct Mailbox<P: PublicKey, M: Digestible + Codec> {
-    sender: Sender<Message<P, M>>,
+pub struct Mailbox<N: Array, M: Digestible + Codec> {
+    sender: Sender<Message<N, M>>,
 }
 
-impl<P: PublicKey, M: Digestible + Codec> Mailbox<P, M> {
-    pub(super) const fn new(sender: Sender<Message<P, M>>) -> Self {
+impl<N: Array, M: Digestible + Codec> Mailbox<N, M> {
+    pub(super) const fn new(sender: Sender<Message<N, M>>) -> Self {
         Self { sender }
     }
 
@@ -186,8 +186,8 @@ impl<P: PublicKey, M: Digestible + Codec> Mailbox<P, M> {
     }
 }
 
-impl<P: PublicKey, M: Digestible + Codec> Broadcaster for Mailbox<P, M> {
-    type Recipients = Recipients<P>;
+impl<N: Array, M: Digestible + Codec> Broadcaster for Mailbox<N, M> {
+    type Recipients = Recipients<N>;
     type Message = Digested<M>;
 
     /// Broadcast a message to recipients.

@@ -41,10 +41,10 @@ where
     pub resolvers: R,
 
     /// Selected state sync floor.
-    pub finalization: Finalization<A::SigningScheme, V::Commitment>,
+    pub finalization: Finalization<A::Verifier, V::Commitment>,
 
     /// Marshal mailbox and the durable floor returned with it during initialization.
-    pub marshal: (MarshalMailbox<A::SigningScheme, V>, Floor),
+    pub marshal: (MarshalMailbox<A::Verifier, V>, Floor),
 
     /// Delivers the converged [`Artifact`] to [`Stateful`](crate::stateful::Stateful).
     pub completion: oneshot::Sender<Artifact<E, A>>,
@@ -70,9 +70,9 @@ where
     /// Per-database resolvers used to fetch state from peers.
     resolvers: R,
     /// Requested state sync floor used to select the starting block.
-    finalization: Finalization<A::SigningScheme, V::Commitment>,
+    finalization: Finalization<A::Verifier, V::Commitment>,
     /// Marshal mailbox and the durable floor returned during initialization.
-    marshal: (MarshalMailbox<A::SigningScheme, V>, Floor),
+    marshal: (MarshalMailbox<A::Verifier, V>, Floor),
     completion: Option<oneshot::Sender<Artifact<E, A>>>,
 }
 
@@ -334,7 +334,7 @@ mod tests {
     struct WedgeApp;
 
     impl Application<deterministic::Context> for WedgeApp {
-        type SigningScheme = TestScheme;
+        type Verifier = TestScheme;
         type Context = SimplexContext<Sha256Digest, ed25519::PublicKey>;
         type Block = TestBlock;
         type Databases = WedgeSet;
@@ -534,15 +534,19 @@ mod tests {
                 let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                     context.child("select"),
                     &partition,
+                    (),
                 )
                 .await
                 .set_floor(selected)
                 .await;
                 drop(plan);
 
-                let plan =
-                    SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), &partition)
-                        .await;
+                let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
+                    context.child("plan"),
+                    &partition,
+                    (),
+                )
+                .await;
                 assert!(plan.floor().is_some());
                 plan.floor().expect("persisted selected floor").clone()
             } else {
@@ -710,6 +714,7 @@ mod tests {
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 "syncer-floor-install",
+                (),
             )
             .await;
             let startup = open::<deterministic::Context, WedgeApp, TestVariant>(
@@ -736,10 +741,11 @@ mod tests {
             let selected = fixtures::finalization(&fixture, 2, block.digest());
 
             // Select the floor, let marshal durably install it, and stop before Stateful starts.
-            let plan = SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix)
-                .await
-                .set_floor(selected)
-                .await;
+            let plan =
+                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
+                    .await
+                    .set_floor(selected)
+                    .await;
             let marshal = fixtures::prunable_marshal_fixture(
                 context.child("marshal"),
                 prefix,
@@ -759,7 +765,8 @@ mod tests {
             // Restart without a request. The empty database matches only the genesis target, so
             // recovering from marshal's installed floor would fail startup.
             let plan =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix).await;
+                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
+                    .await;
             let marshal = fixtures::prunable_marshal_fixture(
                 context.child("marshal"),
                 prefix,
@@ -796,7 +803,8 @@ mod tests {
             actor.abort();
             let _ = actor.await;
             let plan =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix).await;
+                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
+                    .await;
             assert_eq!(plan.completed(), Some(block.height()));
             marshal.abort().await;
         });

@@ -63,6 +63,7 @@ use commonware_p2p::{
 };
 use commonware_runtime::{Quota, Runner as _, Supervisor as _, tokio};
 use commonware_stream::{
+    Entry as _,
     cups::{self, Cups},
     sake::{self, Sake},
 };
@@ -147,7 +148,21 @@ fn main() {
         .try_collect()
         .expect("public keys are unique");
 
+    // Configure the handshake and the registry entry every peer runs: peers named by their
+    // Ed25519 keys at SAKE V1 and CUPS V1.
+    let upgrader = Cups::<_, ChaCha20Poly1305>::new(
+        Sake::new(
+            signer.public_key(),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .with(signer.clone(), sake::X25519),
+    );
+    let legacy =
+        upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+
     // Configure bootstrappers (if provided)
+    let suite = legacy.suite(&());
     let bootstrappers = matches.get_many::<String>("bootstrappers");
     let mut bootstrapper_identities = Vec::new();
     if let Some(bootstrappers) = bootstrappers {
@@ -159,7 +174,7 @@ fn main() {
             let verifier = ed25519::PrivateKey::from_seed(bootstrapper_key).public_key();
             let bootstrapper_address =
                 SocketAddr::from_str(parts[1]).expect("Bootstrapper address not well-formed");
-            bootstrapper_identities.push((verifier, bootstrapper_address.into()));
+            bootstrapper_identities.push((verifier, bootstrapper_address.into(), suite.clone()));
         }
     }
 
@@ -170,16 +185,7 @@ fn main() {
     const MAX_MESSAGE_SIZE: u32 = 16 * 1024; // 16 KB
     let max_peers_per_set = authenticated::peer_set_limit(&recipients, &signer.public_key());
     let p2p_cfg = discovery::Config::local(
-        Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: signer.clone(),
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
-        ),
+        upgrader,
         APPLICATION_NAMESPACE,
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
@@ -198,7 +204,7 @@ fn main() {
         //
         // In a real-world scenario, this would be updated as new peer sets are created (like when
         // the composition of a validator set changes).
-        oracle.track(0, recipients);
+        oracle.track(0, legacy.peers(recipients));
 
         // Initialize chat
         let message_rate = Quota::per_second(NZU32!(128));

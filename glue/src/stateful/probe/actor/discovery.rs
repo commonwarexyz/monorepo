@@ -6,21 +6,18 @@ use commonware_consensus::{
     Epochable,
     simplex::{
         marshal::core::Variant,
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::{Finalization, Proposal},
     },
     types::Epoch,
 };
-use commonware_cryptography::{
-    PublicKey,
-    certificate::{Provider, Verifier},
-};
+use commonware_cryptography::certificate::{Provider, Roster, Verifier};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Recipients, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Metrics, Spawner};
 use commonware_utils::{
-    NonZeroDuration,
+    Array, NonZeroDuration,
     channel::{fallible::OneshotExt, oneshot},
 };
 use futures::future::{self, Either};
@@ -32,15 +29,15 @@ use tracing::debug;
 /// Solicits peers' latest finalizations and selects the floor from a peer sample. It never answers
 /// requests. See the [module documentation](crate::stateful::probe#lifecycle) for when it hands
 /// off to [`Service`].
-pub(super) struct Discovery<E, S, D, V, T, P, B>
+pub(super) struct Discovery<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, PublicKey = P>,
-    D: Provider<Scope = Epoch, Scheme = S>,
+    S: CertificateVerifier<V::Commitment, Name = N> + Roster,
+    D: Provider<Scope = Epoch, Verifier = S>,
     V: Variant,
     T: Strategy,
-    P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    N: Array,
+    B: Blocker<Name = N>,
 {
     pub(super) context: ContextCell<E>,
     pub(super) mailbox: ActorReceiver<Message<S, V>>,
@@ -52,15 +49,15 @@ where
     pub(super) subscribers: Vec<oneshot::Sender<Finalization<S, V::Commitment>>>,
 }
 
-impl<E, S, D, V, T, P, B> Discovery<E, S, D, V, T, P, B>
+impl<E, S, D, V, T, N, B> Discovery<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: Scheme<V::Commitment, PublicKey = P>,
-    D: Provider<Scope = Epoch, Scheme = S>,
+    S: CertificateVerifier<V::Commitment, Name = N> + Roster,
+    D: Provider<Scope = Epoch, Verifier = S>,
     V: Variant,
     T: Strategy,
-    P: PublicKey,
-    B: Blocker<PublicKey = P>,
+    N: Array,
+    B: Blocker<Name = N>,
 {
     /// Runs discovery until a marshal is attached and no subscriber awaits a floor, then runs
     /// [`Service`] in place.
@@ -68,8 +65,8 @@ where
     /// Returns early if the actor stops or the mailbox or network receiver closes.
     pub(super) async fn run(
         mut self,
-        sender: &mut impl Sender<PublicKey = P>,
-        receiver: &mut impl Receiver<PublicKey = P>,
+        sender: &mut impl Sender<Name = N>,
+        receiver: &mut impl Receiver<Name = N>,
     ) {
         let mut deadline = self.context.current() + self.retry_timeout.get();
         let mut marshal = None;
@@ -170,7 +167,7 @@ where
     /// its [`Proposal`].
     ///
     /// Returns `Ok(None)` for a request, for a finalization below the minimum epoch, and for an
-    /// epoch with no known scheme. Returns an error if the message is malformed.
+    /// epoch with no known verifier. Returns an error if the message is malformed.
     fn decode_finalization(
         &self,
         mut message: impl Buf,
@@ -197,17 +194,17 @@ where
     /// Returns whether `finalization` from `peer` may join the sample.
     ///
     /// Blocks `peer` if it is not a participant of the minimum epoch's committee or if
-    /// `finalization` does not verify under its own epoch's scheme. Returns `false` without
-    /// blocking if either scheme is unavailable, because the reply cannot be judged.
+    /// `finalization` does not verify under its own epoch's verifier. Returns `false` without
+    /// blocking if either verifier is unavailable, because the reply cannot be judged.
     fn verify_finalization(
         &mut self,
-        peer: &P,
+        peer: &N,
         finalization: &Finalization<S, V::Commitment>,
     ) -> bool {
-        let Some(scheme) = self.provider.scheme(self.sample.minimum_epoch()) else {
+        let Some(verifier) = self.provider.verifier(self.sample.minimum_epoch()) else {
             return false;
         };
-        if scheme.participants().position(peer).is_none() {
+        if verifier.participants().position(peer).is_none() {
             commonware_p2p::block!(
                 self.blocker,
                 peer.clone(),
@@ -228,13 +225,13 @@ where
 
     /// Selects the floor once the sample resolves and delivers it to every waiting subscriber.
     fn select(&mut self) {
-        let Some(scheme) = self.provider.scheme(self.sample.minimum_epoch()) else {
+        let Some(verifier) = self.provider.verifier(self.sample.minimum_epoch()) else {
             return;
         };
         let provider = &self.provider;
         let Some(floor) = self
             .sample
-            .select(scheme.participants().len(), |finalization| {
+            .select(verifier.participants().len(), |finalization| {
                 provider.scoped(finalization.epoch()).is_some()
             })
         else {
@@ -247,14 +244,14 @@ where
     }
 
     /// Starts a new request round: clears the sample and solicits the minimum epoch's committee
-    /// (nothing is sent if that epoch has no known scheme).
-    fn request_latest(&mut self, sender: &mut impl Sender<PublicKey = P>) {
+    /// (nothing is sent if that epoch has no known verifier).
+    fn request_latest(&mut self, sender: &mut impl Sender<Name = N>) {
         self.sample.reset();
-        let Some(scheme) = self.provider.scheme(self.sample.minimum_epoch()) else {
+        let Some(verifier) = self.provider.verifier(self.sample.minimum_epoch()) else {
             return;
         };
         sender.send(
-            Recipients::Some(scheme.participants().iter().cloned().collect()),
+            Recipients::Some(verifier.participants().iter().cloned().collect()),
             wire::Message::<S, V>::Request.encode(),
             false,
         );

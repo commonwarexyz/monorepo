@@ -13,6 +13,7 @@ use commonware_runtime::{
     deterministic::{self, Context},
 };
 use commonware_stream::{
+    Entry as _, SakeCupsSuite,
     cups::{self, Cups},
     sake::{self, Sake},
 };
@@ -127,6 +128,26 @@ impl<'a> Arbitrary<'a> for FuzzInput {
     }
 }
 
+/// Builds the handshake of a peer that holds only `signer`.
+fn handshake(signer: &ed25519::PrivateKey) -> Cups<Sake<ed25519::PublicKey>, ChaCha20Poly1305> {
+    Cups::new(
+        Sake::new(
+            signer.public_key(),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .with(signer.clone(), sake::X25519),
+    )
+}
+
+/// Returns the entry every fuzzed peer registers its sets under: Ed25519 names at SAKE V1 and
+/// CUPS V1.
+fn legacy(
+    signer: &ed25519::PrivateKey,
+) -> cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>> {
+    handshake(signer).keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+}
+
 /// Information about a peer in the network.
 #[derive(Clone)]
 pub struct PeerInfo {
@@ -167,13 +188,13 @@ pub struct Peer<S, R, O> {
 /// a common interface for network creation and peer registration.
 pub trait NetworkScheme: Send + 'static {
     /// The sender type for this network implementation.
-    type Sender: Sender<PublicKey = ed25519::PublicKey>;
+    type Sender: Sender<Name = ed25519::PublicKey>;
 
     /// The receiver type for this network implementation.
-    type Receiver: Receiver<PublicKey = ed25519::PublicKey>;
+    type Receiver: Receiver<Name = ed25519::PublicKey>;
 
     /// The oracle type for this network implementation.
-    type Oracle: Blocker<PublicKey = ed25519::PublicKey>;
+    type Oracle: Blocker<Name = ed25519::PublicKey>;
 
     /// Creates and initializes a network instance for a single peer.
     ///
@@ -212,7 +233,7 @@ pub struct Discovery;
 impl NetworkScheme for Discovery {
     type Sender = discovery::Sender<ed25519::PublicKey, deterministic::Context>;
     type Receiver = discovery::Receiver<ed25519::PublicKey>;
-    type Oracle = discovery::Oracle<ed25519::PublicKey>;
+    type Oracle = discovery::Oracle<ed25519::PublicKey, SakeCupsSuite>;
 
     async fn create_network(
         mut context: Context,
@@ -231,6 +252,7 @@ impl NetworkScheme for Discovery {
             vec![(
                 peer.topo.peers[0].public_key.clone(),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), peer.topo.base_port).into(),
+                legacy(&peer.info.signer).suite(&()),
             )]
         } else {
             Vec::new()
@@ -238,16 +260,7 @@ impl NetworkScheme for Discovery {
 
         // Create config with recommended defaults
         let mut config = discovery::Config::recommended(
-            Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: peer.info.signer.clone(),
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
-            ),
+            handshake(&peer.info.signer),
             b"fuzz_namespace",
             peer.info.address,
             peer.info.address,
@@ -278,7 +291,7 @@ impl NetworkScheme for Discovery {
                 .cloned()
                 .try_collect()
                 .expect("public keys are unique");
-            oracle.track(index as u64, subset);
+            oracle.track(index as u64, legacy(&peer.info.signer).peers(subset));
         }
 
         let quota = Quota::per_second(NZU32!(100));
@@ -307,7 +320,7 @@ impl NetworkScheme for Discovery {
             .map(|&id| topo.peers[id as usize].public_key.clone())
             .try_collect()
             .expect("public keys are unique");
-        let _ = oracle.track(index, peer_pks);
+        let _ = oracle.track(index, legacy(&topo.peers[0].signer).peers(peer_pks));
     }
 }
 
@@ -317,7 +330,7 @@ pub struct Lookup;
 impl NetworkScheme for Lookup {
     type Sender = lookup::Sender<ed25519::PublicKey, deterministic::Context>;
     type Receiver = lookup::Receiver<ed25519::PublicKey>;
-    type Oracle = lookup::Oracle<ed25519::PublicKey>;
+    type Oracle = lookup::Oracle<ed25519::PublicKey, SakeCupsSuite>;
 
     async fn create_network(
         mut context: Context,
@@ -325,16 +338,7 @@ impl NetworkScheme for Lookup {
     ) -> PeerNetwork<Self::Sender, Self::Receiver, Self::Oracle> {
         // Create the lookup config without bootstrappers, since addresses are registered directly
         let mut config = lookup::Config::recommended(
-            Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: peer.info.signer.clone(),
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
-            ),
+            handshake(&peer.info.signer),
             b"fuzz_namespace",
             peer.info.address,
             peer.topo
@@ -366,7 +370,9 @@ impl NetworkScheme for Lookup {
         for index in 0..peer.topo.tracked_peer_sets.get() {
             oracle.track(
                 index as u64,
-                Map::<_, Address>::try_from(peer_list.clone()).expect("public keys are unique"),
+                legacy(&peer.info.signer).peers(
+                    Map::<_, Address>::try_from(peer_list.clone()).expect("public keys are unique"),
+                ),
             );
         }
 
@@ -379,7 +385,7 @@ impl NetworkScheme for Lookup {
                 .cloned()
                 .try_collect()
                 .expect("public keys are unique");
-            oracle.track(index as u64, subset);
+            oracle.track(index as u64, legacy(&peer.info.signer).peers(subset));
         }
 
         let quota = Quota::per_second(NZU32!(100));
@@ -411,7 +417,7 @@ impl NetworkScheme for Lookup {
             })
             .try_collect()
             .expect("public keys are unique");
-        oracle.track(index, peer_list);
+        oracle.track(index, legacy(&topo.peers[0].signer).peers(peer_list));
     }
 }
 

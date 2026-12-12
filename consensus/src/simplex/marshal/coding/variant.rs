@@ -7,9 +7,10 @@ use crate::{
                 shards,
                 types::{CodedBlock, Shard, StoredCodedBlock, coding_config_for_participants},
             },
-            core::{Buffer, CommitmentFallback, ExpectedCommitment, Mailbox, Variant},
+            core::{
+                Buffer, CheckPayload, CommitmentFallback, ExpectedCommitment, Mailbox, Variant,
+            },
         },
-        scheme::Scheme as SimplexScheme,
         types::Context,
     },
     types::{Round, coding::Commitment},
@@ -17,12 +18,13 @@ use crate::{
 use commonware_codec::{Codec, Decode as _, Error as CodecError, Input, Read};
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
 use commonware_cryptography::{
-    Committable, Digested, Digestible, Hasher, PublicKey, certificate::Scheme,
+    Committable, Digested, Digestible, Hasher,
+    certificate::{Roster, Verifier},
 };
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, telemetry::metrics::histogram::Timed};
-use commonware_utils::channel::oneshot;
+use commonware_utils::{Array, channel::oneshot};
 use std::{future::Future, sync::Arc};
 
 /// The coding variant of Marshal, which uses erasure coding for block dissemination.
@@ -30,40 +32,40 @@ use std::{future::Future, sync::Arc};
 /// This variant distributes blocks as erasure-coded shards, allowing reconstruction
 /// from a subset of shards. This reduces bandwidth requirements for block propagation.
 #[derive(Default)]
-pub struct Coding<B, C, H, P>(std::marker::PhantomData<(B, C, H, P)>)
+pub struct Coding<B, C, H, N>(std::marker::PhantomData<(B, C, H, N)>)
 where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey;
+    N: Array;
 
-impl<B, C, H, P> Clone for Coding<B, C, H, P>
+impl<B, C, H, N> Clone for Coding<B, C, H, N>
 where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    N: Array,
 {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<B, C, H, P> Copy for Coding<B, C, H, P>
+impl<B, C, H, N> Copy for Coding<B, C, H, N>
 where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    N: Array,
 {
 }
 
-impl<B, C, H, P> Variant for Coding<B, C, H, P>
+impl<B, C, H, N> Variant for Coding<B, C, H, N>
 where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    N: Array,
 {
     type ApplicationBlock = B;
     type Block = Arc<CodedBlock<B, C, H>>;
@@ -86,15 +88,6 @@ where
 
     fn stored_parent_commitment(block: &Self::StoredBlock) -> Self::Commitment {
         block.context().parent.1
-    }
-
-    fn check_payload<S>(scheme: &S, payload: Self::Commitment) -> bool
-    where
-        S: SimplexScheme<Self::Commitment>,
-    {
-        let n_participants = u16::try_from(scheme.participants().len())
-            .expect("scheme must have at most 2^16-1 participants");
-        payload.config() == coding_config_for_participants(n_participants)
     }
 
     fn decode_block(
@@ -167,14 +160,31 @@ where
     }
 }
 
-impl<B, C, H, P> Buffer<Coding<B, C, H, P>> for shards::Mailbox<B, C, H>
+/// The payload of a coding certificate names its coding configuration, which must be the one
+/// of the committee size. The check reads the participants, so the verifier is a [Roster].
+impl<B, C, H, N, S> CheckPayload<S> for Coding<B, C, H, N>
 where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    N: Array,
+    S: Roster,
 {
-    type PublicKey = P;
+    fn check_payload(roster: &S, payload: Self::Commitment) -> bool {
+        let n_participants = u16::try_from(roster.participants().len())
+            .expect("roster must have at most 2^16-1 participants");
+        payload.config() == coding_config_for_participants(n_participants)
+    }
+}
+
+impl<B, C, H, N> Buffer<Coding<B, C, H, N>> for shards::Mailbox<B, C, H>
+where
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
+    C: CodingScheme,
+    H: Hasher,
+    N: Array,
+{
+    type Name = N;
 
     async fn find_by_digest(
         &self,
@@ -204,19 +214,19 @@ where
         Some(self.subscribe(commitment))
     }
 
-    fn send(&self, round: Round, block: Arc<CodedBlock<B, C, H>>, _recipients: Recipients<P>) {
+    fn send(&self, round: Round, block: Arc<CodedBlock<B, C, H>>, _recipients: Recipients<N>) {
         // Targeted forwarding is not supported by the coding variant.
         self.disperse_shared(round, block);
     }
 }
 
-impl<S, B, C, H, P> BlockProvider for Mailbox<S, Coding<B, C, H, P>>
+impl<S, B, C, H, N> BlockProvider for Mailbox<S, Coding<B, C, H, N>>
 where
-    S: Scheme,
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    S: Verifier,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    N: Array,
 {
     type Block = B;
 
@@ -245,13 +255,13 @@ where
     }
 }
 
-impl<S, B, C, H, P> Mailbox<S, Coding<B, C, H, P>>
+impl<S, B, C, H, N> Mailbox<S, Coding<B, C, H, N>>
 where
-    S: Scheme,
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, P>> + Codec,
+    S: Verifier,
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
     C: CodingScheme,
     H: Hasher,
-    P: PublicKey,
+    N: Array,
 {
     /// Returns a stream over the ancestry of `initial` (see [`AncestorStream::new`]).
     ///

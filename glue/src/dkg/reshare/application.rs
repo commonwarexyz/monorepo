@@ -113,7 +113,7 @@ where
     C: Signer,
     I: Send,
 {
-    type SigningScheme = A::SigningScheme;
+    type Verifier = A::Verifier;
     type Context = A::Context;
     type Block = A::Block;
     type Input = I;
@@ -413,7 +413,7 @@ mod tests {
     where
         E: Send,
     {
-        type SigningScheme = TestScheme;
+        type Verifier = TestScheme;
         type Context = TestContext;
         type Block = TestBlock;
         type Input = Input<(), TestBlsVariant, PrivateKey>;

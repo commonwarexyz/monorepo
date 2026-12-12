@@ -73,9 +73,9 @@ where
     /// Provider cloned into each proposal after state sync.
     pub(super) provider: A::Provider,
     /// Marshal actor mailbox.
-    pub(super) marshal: MarshalMailbox<A::SigningScheme, V>,
+    pub(super) marshal: MarshalMailbox<A::Verifier, V>,
     /// Startup plan carrying the durable sync decision and selected floor.
-    pub(super) plan: SyncPlan<E, A::SigningScheme, V>,
+    pub(super) plan: SyncPlan<E, A::Verifier, V>,
     /// Syncer actor mailbox.
     pub(super) syncer: syncer::Mailbox<E, A>,
 
@@ -108,7 +108,7 @@ where
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
     R: AttachableResolverSet<A::Databases>,
-    MarshalMailbox<A::SigningScheme, V>: BlockProvider<Block = A::Block>,
+    MarshalMailbox<A::Verifier, V>: BlockProvider<Block = A::Block>,
     T: Strategy,
 {
     pub async fn run(mut self) {
@@ -568,7 +568,7 @@ mod tests {
                     application: TestApp::default(),
                     provider: (),
                     marshal,
-                    plan: SyncPlan::init(context.child("plan"), "syncing-test").await,
+                    plan: SyncPlan::init(context.child("plan"), "syncing-test", ()).await,
                     syncer: syncer::Mailbox::new(syncer_sender),
                     deferred_verifications: Vec::new(),
                     database_subscribers: Vec::new(),
@@ -826,9 +826,12 @@ mod tests {
             );
 
             // The completed height is durable: reopen the metadata partition.
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), Some(Height::new(9)));
         });
     }
@@ -865,9 +868,12 @@ mod tests {
                 0,
                 "an aborted handoff must not report completion",
             );
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), None);
         });
     }
@@ -1053,6 +1059,7 @@ mod tests {
                 let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                     context.child("plan"),
                     "syncing-test",
+                    (),
                 )
                 .await;
                 assert!(plan.floor().is_some());
@@ -1202,9 +1209,12 @@ mod tests {
                 assert!(waiter.await.is_ok());
             }
 
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), Some(Height::new(9)));
         });
     }
@@ -1299,9 +1309,12 @@ mod tests {
             drop(mailbox);
             actor.await.expect("syncing actor failed");
 
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), Some(Height::new(9)));
         });
     }
@@ -1344,9 +1357,12 @@ mod tests {
             drop(mailbox);
             actor.await.expect("syncing actor failed");
 
-            let reopened =
-                SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), "syncing-test")
-                    .await;
+            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                context.child("plan"),
+                "syncing-test",
+                (),
+            )
+            .await;
             assert_eq!(reopened.completed(), Some(Height::new(10)));
         });
     }
@@ -1385,6 +1401,7 @@ mod tests {
             let plan = syncer::SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 "syncing-test",
+                (),
             )
             .await;
             assert!(

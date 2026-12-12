@@ -295,7 +295,7 @@ impl App {
 }
 
 impl<E: Spawner + StorageContext> Application<E> for App {
-    type SigningScheme = MockScheme<ed25519::PublicKey>;
+    type Verifier = MockScheme<ed25519::PublicKey>;
     type Context = Context<sha256::Digest, ed25519::PublicKey>;
     type Block = Block;
     type Databases = MultiDatabaseSet<E>;
@@ -452,11 +452,11 @@ impl MultiDbEngine {
 }
 
 impl EngineDefinition for MultiDbEngine {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
     type Engine = Handle<()>;
     type State = MockValidatorState<Standard<Block>>;
 
-    fn participants(&self) -> Vec<Self::PublicKey> {
+    fn participants(&self) -> Vec<Self::Name> {
         self.participants.clone()
     }
 
@@ -496,12 +496,12 @@ impl EngineDefinition for MultiDbEngine {
         ])
     }
 
-    async fn init(&self, ctx: InitContext<'_, Self::PublicKey>) -> (Self::Engine, Self::State) {
+    async fn init(&self, ctx: InitContext<'_, Self::Name>) -> (Self::Engine, Self::State) {
         let InitContext {
             context,
             index,
             delayed,
-            public_key,
+            name: public_key,
             oracle,
             channels,
             participants: _,
@@ -537,7 +537,7 @@ impl EngineDefinition for MultiDbEngine {
 
         // Marshal resolver
         let resolver_cfg = marshal_resolver::Config {
-            public_key: public_key.clone(),
+            name: public_key.clone(),
             peer_provider: oracle.manager(),
             blocker: oracle.control(public_key.clone()),
             mailbox_size: NZUsize!(100),
@@ -554,7 +554,7 @@ impl EngineDefinition for MultiDbEngine {
 
         // Buffered broadcast engine
         let broadcast_config = buffered::Config {
-            public_key: public_key.clone(),
+            name: public_key.clone(),
             mailbox_size: NZUsize!(100),
             deque_size: 10,
             priority: false,
@@ -594,6 +594,7 @@ impl EngineDefinition for MultiDbEngine {
         let mut plan = SyncPlan::init(
             stateful_startup_context.child("plan"),
             partition_prefix.clone(),
+            (),
         )
         .await;
         let requested = self.enable_state_sync && delayed;

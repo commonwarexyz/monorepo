@@ -185,7 +185,9 @@ use crate::dkg::{
     types::{EpochInfo, Participants},
 };
 use commonware_consensus::{
-    simplex::{marshal::core::Variant as MarshalVariant, scheme::Scheme, types::Finalization},
+    simplex::{
+        marshal::core::Variant as MarshalVariant, scheme::CertificateVerifier, types::Finalization,
+    },
     types::Epoch,
 };
 use commonware_cryptography::{
@@ -236,10 +238,10 @@ pub(crate) type ActorArtifact<S, V> = Artifact<
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Artifact<S, D, V, Dir = Unit>
 where
-    S: Scheme<D>,
+    S: CertificateVerifier<D, Name: PublicKey>,
     D: Digest,
     V: BlsVariant,
-    Dir: Directory<S::PublicKey>,
+    Dir: Directory<S::Name>,
 {
     /// Finalization of the boundary block that carried the epoch info.
     ///
@@ -247,7 +249,7 @@ where
     pub finalization: Option<Finalization<S, D>>,
     /// Public epoch information for the epoch of [`Artifact::floor`] (the genesis
     /// information for epoch zero).
-    pub info: EpochInfo<V, S::PublicKey, Dir>,
+    pub info: EpochInfo<V, S::Name, Dir>,
     /// Highest finalization from the `f + 1` peer sample.
     ///
     /// This is the sampled state-sync floor, at least as recent as the freshest
@@ -430,6 +432,8 @@ mod tests {
                     max_participants: NZU32!(16),
                     max_supported_mode: max_supported_mode(),
                     block_codec_config: (),
+                    certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(
+                    ),
                 },
                 None,
             )
@@ -704,7 +708,7 @@ mod tests {
         let resolver = marshal_resolver::init(
             context.child("marshal_resolver"),
             marshal_resolver::Config {
-                public_key: public_key.clone(),
+                name: public_key.clone(),
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(public_key.clone()),
                 mailbox_size: NZUsize!(16),
@@ -1141,6 +1145,7 @@ mod tests {
             let plan = SyncPlan::<_, mocks::TestScheme, mocks::TestMarshalVariant>::init(
                 context.child("plan"),
                 "floor",
+                (),
             )
             .await
             .set_floor(persisted.clone())
@@ -1149,6 +1154,7 @@ mod tests {
             let plan = SyncPlan::<_, mocks::TestScheme, mocks::TestMarshalVariant>::init(
                 context.child("restart"),
                 "floor",
+                (),
             )
             .await;
             assert_eq!(plan.floor(), Some(&persisted));
@@ -1204,6 +1210,8 @@ mod tests {
                     max_participants: NZU32!(16),
                     max_supported_mode: max_supported_mode(),
                     block_codec_config: (),
+                    certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(
+                    ),
                 },
                 Some(StateSync {
                     info: artifact.info,

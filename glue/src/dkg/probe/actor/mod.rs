@@ -7,9 +7,10 @@ use commonware_actor::mailbox::{self as actor_mailbox, Receiver as ActorReceiver
 use commonware_codec::Read;
 use commonware_consensus::{
     Epochable as _,
-    simplex::{marshal::core::Variant, scheme::Scheme, types::Finalization},
+    simplex::{marshal::core::Variant, scheme::CertificateVerifier, types::Finalization},
     types::FixedEpocher,
 };
+use commonware_cryptography::PublicKey;
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell};
@@ -22,25 +23,23 @@ mod discovery;
 mod service;
 
 /// Configuration for the DKG probe actor.
-pub struct Config<E, M, S, V, T, B>
+pub struct Config<E, M, S, V, T, B, C = S>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<
-            PublicKey = S::PublicKey,
-            Directory = <V::ApplicationBlock as ReshareBlock>::Directory,
-        >,
-    S: Scheme<V::Commitment>,
+    M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
+    C: CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
 {
     /// Runtime context.
     pub context: E,
     /// Peer manager that activates the bootstrap snapshot when discovery begins.
     pub manager: M,
     /// The weakly subjective checkpoint to bootstrap from.
-    pub bootstrap: Bootstrap<S::PublicKey, <V::ApplicationBlock as ReshareBlock>::Directory>,
+    pub bootstrap: Bootstrap<S::Name, <V::ApplicationBlock as ReshareBlock>::Directory>,
     /// State-sync floor persisted by an interrupted sync, if any.
     ///
     /// Pass it on restart so discovery ignores earlier epochs and returns info
@@ -49,11 +48,14 @@ where
     /// on a floor paired with info from an older epoch.
     pub floor: Option<Finalization<S, V::Commitment>>,
     /// All-epoch certificate verifier built from the constant BLS identity.
-    pub verifier: S,
+    ///
+    /// It verifies the certificates of `S` and need not be `S`: the scheme of an epoch has a
+    /// roster and may sign, and this verifier holds the group key alone.
+    pub verifier: C,
     /// Public epoch information carried by genesis.
     pub genesis: EpochInfo<
         <V::ApplicationBlock as ReshareBlock>::Variant,
-        S::PublicKey,
+        S::Name,
         <V::ApplicationBlock as ReshareBlock>::Directory,
     >,
     /// Strategy for certificate verification and block decoding.
@@ -72,28 +74,26 @@ where
 
 /// Discovers and serves DKG bootstrap material (see the
 /// [module docs](crate::dkg::probe)).
-pub struct Actor<E, M, S, V, T, B>
+pub struct Actor<E, M, S, V, T, B, C = S>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<
-            PublicKey = S::PublicKey,
-            Directory = <V::ApplicationBlock as ReshareBlock>::Directory,
-        >,
-    S: Scheme<V::Commitment>,
+    M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
+    C: CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
 {
     context: ContextCell<E>,
     mailbox: ActorReceiver<Message<S, V>>,
     manager: M,
-    bootstrap: Bootstrap<S::PublicKey, <V::ApplicationBlock as ReshareBlock>::Directory>,
+    bootstrap: Bootstrap<S::Name, <V::ApplicationBlock as ReshareBlock>::Directory>,
     floor: Option<Finalization<S, V::Commitment>>,
-    verifier: S,
+    verifier: C,
     genesis: EpochInfo<
         <V::ApplicationBlock as ReshareBlock>::Variant,
-        S::PublicKey,
+        S::Name,
         <V::ApplicationBlock as ReshareBlock>::Directory,
     >,
     strategy: T,
@@ -103,21 +103,19 @@ where
     block_codec_config: <V::ApplicationBlock as Read>::Cfg,
 }
 
-impl<E, M, S, V, T, B> Actor<E, M, S, V, T, B>
+impl<E, M, S, V, T, B, C> Actor<E, M, S, V, T, B, C>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<
-            PublicKey = S::PublicKey,
-            Directory = <V::ApplicationBlock as ReshareBlock>::Directory,
-        >,
-    S: Scheme<V::Commitment>,
+    M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
+    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
+    C: CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
 {
     /// Creates a probe actor and its mailbox.
-    pub fn new(config: Config<E, M, S, V, T, B>) -> (Self, Mailbox<S, V>) {
+    pub fn new(config: Config<E, M, S, V, T, B, C>) -> (Self, Mailbox<S, V>) {
         let (sender, mailbox) =
             actor_mailbox::new(config.context.child("mailbox"), config.mailbox_size);
         let mailbox_handle = Mailbox::new(sender);
@@ -146,16 +144,16 @@ where
     /// this node's discovery and its service to other joining peers.
     pub fn start<BSE, BRE>(mut self, boundaries: (BSE, BRE)) -> Handle<()>
     where
-        BSE: Sender<PublicKey = S::PublicKey>,
-        BRE: Receiver<PublicKey = S::PublicKey>,
+        BSE: Sender<Name = S::Name>,
+        BRE: Receiver<Name = S::Name>,
     {
         spawn_cell!(self.context, self.run(boundaries,))
     }
 
     async fn run<BSE, BRE>(self, (boundary_sender, boundary_receiver): (BSE, BRE))
     where
-        BSE: Sender<PublicKey = S::PublicKey>,
-        BRE: Receiver<PublicKey = S::PublicKey>,
+        BSE: Sender<Name = S::Name>,
+        BRE: Receiver<Name = S::Name>,
     {
         // Ignore replies below the bootstrap epoch or the persisted floor's epoch.
         let minimum = self

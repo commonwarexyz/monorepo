@@ -13,9 +13,12 @@ use commonware_consensus::{
         },
         types::Finalization,
     },
-    types::Height,
+    types::{Epoch, Height},
 };
-use commonware_cryptography::{Digest, Digested, certificate::Scheme};
+use commonware_cryptography::{
+    Digest, Digested,
+    certificate::{ScopeCfg, Verifier},
+};
 use commonware_runtime::BufMut;
 
 mod actor;
@@ -31,7 +34,7 @@ pub use plan::SyncPlan;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SyncState<S, C>
 where
-    S: Scheme,
+    S: Verifier,
     C: Digest,
 {
     /// A floor is selected and state sync has not completed.
@@ -42,7 +45,7 @@ where
 
 impl<S, C> Write for SyncState<S, C>
 where
-    S: Scheme,
+    S: Verifier,
     C: Digest,
 {
     fn write(&self, writer: &mut impl BufMut) {
@@ -61,7 +64,7 @@ where
 
 impl<S, C> EncodeSize for SyncState<S, C>
 where
-    S: Scheme,
+    S: Verifier,
     C: Digest,
 {
     fn encode_size(&self) -> usize {
@@ -75,7 +78,7 @@ where
 
 impl<S, C> Read for SyncState<S, C>
 where
-    S: Scheme,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
     C: Digest,
 {
     type Cfg = <S::Certificate as Read>::Cfg;
@@ -92,7 +95,7 @@ where
 #[cfg(feature = "arbitrary")]
 impl<'a, S, C> arbitrary::Arbitrary<'a> for SyncState<S, C>
 where
-    S: Scheme,
+    S: Verifier,
     S::Certificate: for<'b> arbitrary::Arbitrary<'b>,
     C: Digest + for<'b> arbitrary::Arbitrary<'b>,
 {
@@ -140,7 +143,7 @@ pub(crate) async fn resolve<S, V>(
     finalization: &Finalization<S, V::Commitment>,
 ) -> Digested<V::ApplicationBlock>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
 {
     // Marshal skips a startup floor whose round its durable round floor covers. That floor's
@@ -193,7 +196,7 @@ where
 /// be opened at its target (for example, because corruption or excessive pruning lost it).
 pub(crate) async fn open<E, A, V>(
     context: E,
-    marshal: &MarshalMailbox<A::SigningScheme, V>,
+    marshal: &MarshalMailbox<A::Verifier, V>,
     db_config: <A::Databases as DatabaseSet<E>>::Config,
     completed: Option<Height>,
 ) -> Artifact<E, A>

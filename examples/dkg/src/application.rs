@@ -51,7 +51,7 @@ impl<E> Application<E> for App
 where
     E: Spawner + Metrics + Clock + Storage,
 {
-    type SigningScheme = Scheme;
+    type Verifier = Scheme;
     type Context = Context<sha256::Digest, ed25519::PublicKey>;
     type Block = Block;
     type Databases = Database<E>;

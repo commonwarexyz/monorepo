@@ -1,18 +1,18 @@
-use commonware_cryptography::PublicKey;
 use commonware_p2p::{Blocker, Provider};
 use commonware_parallel::Strategy;
+use commonware_utils::Array;
 use std::num::NonZeroUsize;
 
 /// Configuration for the [super::Engine].
-pub struct Config<P, MCfg, D, B, T>
+pub struct Config<N, MCfg, D, B, T>
 where
-    P: PublicKey,
-    D: Provider<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    N: Array,
+    D: Provider<Name = N>,
+    B: Blocker<Name = N>,
     T: Strategy,
 {
-    /// The public key of the participant.
-    pub public_key: P,
+    /// The name of the participant.
+    pub name: N,
 
     /// Capacity of the application inbox.
     ///

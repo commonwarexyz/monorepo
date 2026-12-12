@@ -3,14 +3,14 @@ use commonware_consensus::simplex::{
     marshal::core::{Mailbox as MarshalMailbox, Variant},
     types::Finalization,
 };
-use commonware_cryptography::certificate::Scheme;
+use commonware_cryptography::certificate::Verifier;
 use commonware_utils::channel::oneshot;
 use std::collections::VecDeque;
 
 /// A message that can be sent to the [`Probe`](super::Probe).
 pub(crate) enum Message<S, V>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
 {
     /// A subscription to the floor (see [`Mailbox::subscribe`]).
@@ -24,7 +24,7 @@ where
 
 impl<S, V> Policy for Message<S, V>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
 {
     type Overflow = VecDeque<Self>;
@@ -38,7 +38,7 @@ where
 #[derive(Clone)]
 pub struct Mailbox<S, V>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
 {
     sender: Sender<Message<S, V>>,
@@ -46,7 +46,7 @@ where
 
 impl<S, V> Mailbox<S, V>
 where
-    S: Scheme,
+    S: Verifier,
     V: Variant,
 {
     pub(crate) const fn new(sender: Sender<Message<S, V>>) -> Self {

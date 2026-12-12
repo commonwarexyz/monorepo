@@ -176,7 +176,7 @@ where
     E: Spawner + Clock,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
-    MarshalMailbox<A::SigningScheme, V>: BlockProvider<Block = A::Block>,
+    MarshalMailbox<A::Verifier, V>: BlockProvider<Block = A::Block>,
 {
     assert!(
         durability.needs_barrier(),
@@ -205,7 +205,7 @@ where
     /// Provider cloned into each proposal.
     pub(super) provider: A::Provider,
     /// Marshal mailbox used for lazy block lookup.
-    pub(super) marshal: MarshalMailbox<A::SigningScheme, V>,
+    pub(super) marshal: MarshalMailbox<A::Verifier, V>,
     /// The processing state of the actor.
     pub(super) processor: Processor<E, A, T>,
 
@@ -218,7 +218,7 @@ where
     E: Spawner + Clock,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
-    MarshalMailbox<A::SigningScheme, V>: BlockProvider<Block = A::Block>,
+    MarshalMailbox<A::Verifier, V>: BlockProvider<Block = A::Block>,
     T: Strategy,
 {
     /// Serves requests until the mailbox closes or the actor stops.
@@ -594,7 +594,7 @@ mod tests {
     }
 
     impl Application<deterministic::Context> for GatedApp {
-        type SigningScheme = TestScheme;
+        type Verifier = TestScheme;
         type Context = <TestApp as Application<deterministic::Context>>::Context;
         type Block = TestBlock;
         type Databases = TestDatabases;
@@ -681,7 +681,7 @@ mod tests {
     }
 
     impl Application<deterministic::Context> for ReadGatedApp {
-        type SigningScheme = TestScheme;
+        type Verifier = TestScheme;
         type Context = <TestApp as Application<deterministic::Context>>::Context;
         type Block = TestBlock;
         type Databases = TestDatabases;
@@ -791,7 +791,7 @@ mod tests {
     }
 
     impl Application<deterministic::Context> for ReplayGatedApp {
-        type SigningScheme = TestScheme;
+        type Verifier = TestScheme;
         type Context = <TestApp as Application<deterministic::Context>>::Context;
         type Block = TestBlock;
         type Databases = TestDatabases;

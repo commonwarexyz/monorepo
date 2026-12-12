@@ -7,7 +7,7 @@ use crate::{
     simplex::marshal::core::{Mailbox, Variant},
     types::{Epoch, Epocher, Height, Round},
 };
-use commonware_cryptography::certificate::Scheme;
+use commonware_cryptography::certificate::Verifier;
 
 /// Which marshal cache should hold a structurally valid candidate.
 ///
@@ -27,7 +27,7 @@ pub(crate) enum Stage {
 impl Stage {
     /// Store `block` in the marshal cache for the provided stage, returning once it
     /// is durably persisted (`false` if marshal could not accept it).
-    pub(crate) async fn store<S: Scheme, V: Variant>(
+    pub(crate) async fn store<S: Verifier, V: Variant>(
         self,
         marshal: &Mailbox<S, V>,
         round: Round,

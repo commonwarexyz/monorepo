@@ -33,31 +33,31 @@ use std::{
 
 // Records which validators have participated in a given view/payload pair.
 type Participation<P, D> = HashMap<View, HashMap<D, HashSet<P>>>;
-type Faults<S, D> = HashMap<<S as Verifier>::PublicKey, HashMap<View, HashSet<Activity<S, D>>>>;
+type Faults<S, D> = HashMap<<S as Verifier>::Name, HashMap<View, HashSet<Activity<S, D>>>>;
 type Finalizations<S, D> = HashMap<View, (Finalization<S, D>, usize)>;
 
 /// Reporter configuration used in tests.
 #[derive(Clone, Debug)]
 pub struct Config<S: Scheme, L: elector::Config<S>> {
-    pub participants: Set<S::PublicKey>,
+    pub participants: Set<S::Name>,
     pub scheme: S,
     pub elector: L,
 }
 
 pub struct Reporter<E: CryptoRng, S: Scheme, L: elector::Config<S>, D: Digest> {
     context: Arc<Mutex<E>>,
-    pub participants: Set<S::PublicKey>,
+    pub participants: Set<S::Name>,
     scheme: S,
     elector: L::Elector,
 
-    pub leaders: Arc<Mutex<HashMap<View, S::PublicKey>>>,
+    pub leaders: Arc<Mutex<HashMap<View, S::Name>>>,
     pub certified: Arc<Mutex<HashSet<View>>>,
-    pub notarizes: Arc<Mutex<Participation<S::PublicKey, D>>>,
+    pub notarizes: Arc<Mutex<Participation<S::Name, D>>>,
     pub notarizations: Arc<Mutex<HashMap<View, Notarization<S, D>>>>,
     pub certifications: Arc<Mutex<HashMap<View, Notarization<S, D>>>>,
-    pub nullifies: Arc<Mutex<HashMap<View, HashSet<S::PublicKey>>>>,
+    pub nullifies: Arc<Mutex<HashMap<View, HashSet<S::Name>>>>,
     pub nullifications: Arc<Mutex<HashMap<View, Nullification<S>>>>,
-    pub finalizes: Arc<Mutex<Participation<S::PublicKey, D>>>,
+    pub finalizes: Arc<Mutex<Participation<S::Name, D>>>,
     pub finalizations: Arc<Mutex<Finalizations<S, D>>>,
     pub faults: Arc<Mutex<Faults<S, D>>>,
     pub invalid_votes: Arc<Mutex<usize>>,

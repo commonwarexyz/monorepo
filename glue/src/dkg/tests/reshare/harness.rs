@@ -59,9 +59,7 @@ use commonware_cryptography::{
         dkg::feldman_desmedt::{Reveal, deal},
         primitives::{group::Share, sharing::Mode, variant::MinPk},
     },
-    certificate::{
-        ConstantProvider, Membership, Provider as CertificateProvider, Scheme as _, Scoped,
-    },
+    certificate::{Membership, Provider as CertificateProvider, Roster as _, Scoped},
     ed25519,
     sha256::{self, Digest as Sha256Digest},
 };
@@ -221,16 +219,16 @@ enum TestManager {
 }
 
 impl Provider for TestManager {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
 
-    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Self::PublicKey>> {
+    async fn peer_set(&mut self, id: u64) -> Option<TrackedPeers<Set<Self::Name>>> {
         match self {
             Self::Discovery(manager) => manager.peer_set(id).await,
             Self::Lookup(manager) => manager.peer_set(id).await,
         }
     }
 
-    async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::PublicKey> {
+    async fn subscribe(&mut self) -> commonware_p2p::PeerSetSubscription<Self::Name> {
         match self {
             Self::Discovery(manager) => manager.subscribe().await,
             Self::Lookup(manager) => manager.subscribe().await,
@@ -245,7 +243,7 @@ impl DkgManager for TestManager {
     fn track(
         &mut self,
         epoch: Epoch,
-        peers: TrackedPeers<Self::PublicKey>,
+        peers: TrackedPeers<Set<Self::Name>>,
         directory: &Self::Directory,
     ) -> Result<(), Self::Error> {
         match (self, &directory.0) {
@@ -266,14 +264,14 @@ impl DkgManager for TestManager {
 struct Swap<R: Receiver> {
     inner: R,
     reply: Option<IoBuf>,
-    swapped: HashSet<R::PublicKey>,
+    swapped: HashSet<R::Name>,
 }
 
 impl<R: Receiver> Receiver for Swap<R> {
     type Error = R::Error;
-    type PublicKey = R::PublicKey;
+    type Name = R::Name;
 
-    async fn recv(&mut self) -> Result<P2pMessage<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<P2pMessage<Self::Name>, Self::Error> {
         let (peer, message) = self.inner.recv().await?;
         let Some(reply) = &self.reply else {
             return Ok((peer, message));
@@ -434,7 +432,7 @@ impl App {
 }
 
 impl<E: Spawner + Metrics + Clock + Storage> Application<E> for App {
-    type SigningScheme = Scheme;
+    type Verifier = Scheme;
     type Context = Context<sha256::Digest, ed25519::PublicKey>;
     type Block = Block;
     type Databases = Database<E>;
@@ -537,14 +535,57 @@ impl DynamicProvider {
 
 impl CertificateProvider for DynamicProvider {
     type Scope = Epoch;
-    type Scheme = Scheme;
+    type Verifier = Scheme;
 
-    fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Scheme>> {
-        self.schemes.lock().get(&scope).cloned().map(Scoped::scheme)
+    fn scoped(&self, scope: Self::Scope) -> Option<Scoped<Self::Verifier>> {
+        self.schemes.lock().get(&scope).cloned().map(Scoped::full)
     }
 
-    fn scheme(&self, scope: Self::Scope) -> Option<Arc<Self::Scheme>> {
+    fn verifier(&self, scope: Self::Scope) -> Option<Arc<Self::Verifier>> {
         self.schemes.lock().get(&scope).cloned()
+    }
+
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Self::Verifier as commonware_cryptography::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
+{
+        Scheme::certificate_codec_config_unbounded()
+    }
+}
+
+/// Provider of a node's marshal.
+///
+/// A reshare keeps the group key, so the verifier of the initial epoch verifies the
+/// certificates of every epoch. Marshal gets it as a verify-only scope, which hides its
+/// roster, and gets the scheme of an epoch itself once the epoch is registered:
+///
+/// ```text
+///   scoped(epoch)     verify-only scope around the initial verifier, for every epoch
+///   verifier(epoch)   the scheme registered for the epoch, if any
+/// ```
+#[derive(Clone)]
+struct MarshalProvider {
+    initial: Arc<Scheme>,
+    epochs: DynamicProvider,
+}
+
+impl CertificateProvider for MarshalProvider {
+    type Scope = Epoch;
+    type Verifier = Scheme;
+
+    fn scoped(&self, _: Self::Scope) -> Option<Scoped<Self::Verifier>> {
+        Some(Scoped::verifier(self.initial.clone()))
+    }
+
+    fn verifier(&self, scope: Self::Scope) -> Option<Arc<Self::Verifier>> {
+        self.epochs.verifier(scope)
+    }
+
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Self::Verifier as commonware_cryptography::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
+{
+        Scheme::certificate_codec_config_unbounded()
     }
 }
 
@@ -587,7 +628,7 @@ impl Registrar for TestRegistrar {
 /// Returns the membership reported by the scheme `provider` serves for `epoch`.
 fn installed_membership(provider: &DynamicProvider, epoch: Epoch) -> Option<Membership> {
     provider
-        .scheme(epoch)
+        .verifier(epoch)
         .expect("registered epoch must have a scheme")
         .me()
 }
@@ -920,11 +961,11 @@ impl ReshareEngine {
 }
 
 impl EngineDefinition for ReshareEngine {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
     type Engine = ValidatorEngine;
     type State = ValidatorState;
 
-    fn participants(&self) -> Vec<Self::PublicKey> {
+    fn participants(&self) -> Vec<Self::Name> {
         self.participants.clone()
     }
 
@@ -956,12 +997,12 @@ impl EngineDefinition for ReshareEngine {
         ])
     }
 
-    async fn init(&self, ctx: InitContext<'_, Self::PublicKey>) -> (Self::Engine, Self::State) {
+    async fn init(&self, ctx: InitContext<'_, Self::Name>) -> (Self::Engine, Self::State) {
         let InitContext {
             context,
             index,
             delayed,
-            public_key,
+            name: public_key,
             oracle,
             channels,
             participants: _,
@@ -1002,7 +1043,7 @@ impl EngineDefinition for ReshareEngine {
         let resolver = marshal_resolver::init(
             context.child("marshal_resolver"),
             marshal_resolver::Config {
-                public_key: public_key.clone(),
+                name: public_key.clone(),
                 peer_provider: dkg_manager.clone(),
                 blocker: oracle.control(public_key.clone()),
                 mailbox_size: NZUsize!(100),
@@ -1015,7 +1056,7 @@ impl EngineDefinition for ReshareEngine {
         );
 
         let broadcast_config = buffered::Config {
-            public_key: public_key.clone(),
+            name: public_key.clone(),
             mailbox_size: NZUsize!(100),
             deque_size: 10,
             priority: false,
@@ -1080,6 +1121,7 @@ impl EngineDefinition for ReshareEngine {
         let mut plan = SyncPlan::init(
             stateful_startup_context.child("plan"),
             partition_prefix.clone(),
+            (),
         )
         .await;
         let (probe_actor, probe_mailbox) = dkg_probe::Actor::new(dkg_probe::Config {
@@ -1195,10 +1237,14 @@ impl EngineDefinition for ReshareEngine {
             finalizations_by_height,
             finalized_blocks,
             marshal::Config {
-                provider: ConstantProvider::<_, Epoch>::new(Scheme::certificate_verifier(
-                    NAMESPACE,
-                    *self.initial.info.output.public().public(),
-                )),
+                provider: MarshalProvider {
+                    initial: Arc::new(Scheme::verifier(
+                        NAMESPACE,
+                        self.initial.info.output.players().clone(),
+                        self.initial.info.output.public().clone(),
+                    )),
+                    epochs: provider.clone(),
+                },
                 epocher: FixedEpocher::new(EPOCH_LENGTH),
                 start: plan.marshal_start(genesis.clone()),
                 partition_prefix: partition_prefix.clone(),
@@ -1341,6 +1387,7 @@ impl EngineDefinition for ReshareEngine {
                 max_participants: MAX_PARTICIPANTS,
                 max_supported_mode: max_supported_mode(),
                 block_codec_config: (),
+                certificate_codec_config: Scheme::certificate_codec_config_unbounded(),
             },
             state_sync,
         )

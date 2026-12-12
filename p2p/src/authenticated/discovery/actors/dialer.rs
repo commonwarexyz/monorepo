@@ -1,7 +1,8 @@
 //! Actor responsible for dialing peers and establishing connections.
 
 use crate::authenticated::{
-    Mailbox,
+    Mailbox, Suite,
+    dialing::Pair,
     discovery::{
         actors::{
             spawner,
@@ -11,14 +12,13 @@ use crate::authenticated::{
     },
     stream::Config as StreamConfig,
 };
-use commonware_cryptography::PublicKey;
 use commonware_macros::{select, select_loop};
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Network, Resolver, SinkOf, Spawner, StreamOf, spawn_cell,
     telemetry::metrics::{CounterFamily, MetricsExt as _},
 };
 use commonware_stream::Upgrader;
-use commonware_utils::SystemTimeExt;
+use commonware_utils::{Array, SystemTimeExt};
 use rand::seq::{IndexedRandom, SliceRandom};
 use rand_core::CryptoRng;
 use std::{sync::Arc, time::Duration};
@@ -29,7 +29,8 @@ type SupervisorMailbox<E, U> = Mailbox<
     spawner::Message<
         <U as Upgrader>::Sender<StreamOf<E>, SinkOf<E>>,
         <U as Upgrader>::Receiver<StreamOf<E>, SinkOf<E>>,
-        <U as Upgrader>::PublicKey,
+        <U as Upgrader>::Name,
+        <U as Upgrader>::Suite,
     >,
 >;
 
@@ -45,9 +46,10 @@ pub struct Config<U: Upgrader> {
     /// which we attempt to dial peers in general.
     pub dial_frequency: Duration,
 
-    /// The maximum interval between tracker queries when the queue is empty. This tracks the
-    /// configured peer connection cooldown, since that is the soonest any peer could become
-    /// reservable again.
+    /// The maximum interval between tracker queries when the queue is empty. The dialer queries
+    /// sooner when the tracker reports an earlier time at which a waiting peer becomes dialable.
+    /// A peer that becomes dialable for another reason, such as a newly tracked peer set, waits
+    /// for the next query.
     pub peer_connection_cooldown: Duration,
 
     /// Whether to allow dialing private IP addresses after DNS resolution.
@@ -57,12 +59,12 @@ pub struct Config<U: Upgrader> {
 /// Actor responsible for dialing peers and establishing outgoing connections.
 pub struct Actor<E: Spawner + Clock + Network + Resolver + Metrics, U: Upgrader>
 where
-    U::PublicKey: PublicKey,
+    U::Name: Array,
 {
     context: ContextCell<E>,
 
     /// The list of peers to dial.
-    queue: Vec<U::PublicKey>,
+    queue: Vec<U::Name>,
 
     stream: Arc<StreamConfig<U>>,
     dial_timeout: Duration,
@@ -71,12 +73,13 @@ where
     allow_private_ips: bool,
 
     /// The number of dial attempts made to each peer.
-    attempts: CounterFamily<metrics::Peer<U::PublicKey>>,
+    attempts: CounterFamily<metrics::Peer<U::Name>>,
 }
 
 impl<E: Spawner + Clock + Network + Resolver + CryptoRng + Metrics, U: Upgrader> Actor<E, U>
 where
-    U::PublicKey: PublicKey,
+    U::Name: Array,
+    U::Suite: Suite,
 {
     pub fn new(context: E, cfg: Config<U>) -> Self {
         let attempts = context.family("attempts", "The number of dial attempts made to each peer");
@@ -92,10 +95,12 @@ where
         }
     }
 
-    /// Dial a peer for which we have a reservation.
+    /// Dial a peer for which we have a reservation, under the pair the tracker chose: the suite
+    /// registered for the peer and the own suite to authenticate with.
     fn dial_peer(
         &mut self,
-        reservation: Reservation<U::PublicKey>,
+        reservation: Reservation<U::Name, U::Suite>,
+        pair: Pair<U::Suite>,
         supervisor: &mut SupervisorMailbox<E, U>,
     ) {
         // Extract metadata from the reservation
@@ -137,18 +142,27 @@ where
                     debug!(?peer, ?ingress, "dialed peer");
 
                     // Upgrade connection
-                    let connection = stream.dial(context, peer.clone(), raw_stream, sink).await;
-                    let connection = match connection {
+                    let connection = stream
+                        .dial(
+                            context,
+                            peer.clone(),
+                            pair.peer.clone(),
+                            pair.own.clone(),
+                            raw_stream,
+                            sink,
+                        )
+                        .await;
+                    let (own, send, recv) = match connection {
                         Ok(connection) => connection,
                         Err(err) => {
-                            debug!(?err, "failed to upgrade connection");
+                            debug!(?err, ?peer, ?pair, "failed to upgrade connection");
                             return;
                         }
                     };
                     debug!(?peer, ?ingress, "upgraded connection");
 
                     // Start peer to handle messages
-                    let _ = supervisor.spawn(connection, reservation);
+                    let _ = supervisor.spawn((send, recv), reservation, pair.peer, own);
                 };
 
                 select! {
@@ -164,7 +178,7 @@ where
     /// Start the dialer actor.
     pub fn start(
         mut self,
-        tracker: tracker::Mailbox<U::PublicKey>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         supervisor: SupervisorMailbox<E, U>,
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(tracker, supervisor))
@@ -172,7 +186,7 @@ where
 
     async fn run(
         mut self,
-        tracker: tracker::Mailbox<U::PublicKey>,
+        tracker: tracker::Mailbox<U::Name, U::Suite>,
         mut supervisor: SupervisorMailbox<E, U>,
     ) {
         let mut dial_deadline = self.context.current();
@@ -205,8 +219,8 @@ where
 
                 // Pop through peers until we can reserve and dial one.
                 while let Some(peer) = self.queue.pop() {
-                    if let Some(reservation) = tracker.dial(peer).await {
-                        self.dial_peer(reservation, &mut supervisor);
+                    if let Some((reservation, pair)) = tracker.dial(peer).await {
+                        self.dial_peer(reservation, pair, &mut supervisor);
                         break;
                     }
                 }
@@ -233,6 +247,7 @@ mod tests {
     use commonware_macros::select;
     use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
     use commonware_stream::{
+        SakeCupsSuite,
         cups::{self, Cups},
         sake::{self, Sake},
         utils::Timeout,
@@ -264,14 +279,12 @@ mod tests {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
-                                Sake {
-                                    signer,
-                                    kem: sake::X25519,
-                                    synchrony_bound: Duration::from_secs(5),
-                                    max_handshake_age: Duration::from_secs(10),
-                                    version: sake::Version::V1,
-                                },
-                                cups::Version::V1,
+                                Sake::new(
+                                    signer.public_key(),
+                                    Duration::from_secs(5),
+                                    Duration::from_secs(10),
+                                )
+                                .with(signer, sake::X25519),
                             ),
                             Duration::from_secs(5),
                         ),
@@ -285,21 +298,35 @@ mod tests {
                 },
             );
 
-            let (releaser, mut releases) =
-                mailbox::new::<tracker::Message<PublicKey>>(context.child("releaser"), NZUsize!(1));
+            let (releaser, mut releases) = mailbox::new::<tracker::Message<PublicKey, _>>(
+                context.child("releaser"),
+                NZUsize!(1),
+            );
             let ingress = Ingress::from(address);
             let reservation = Reservation::new(
                 Metadata::Dialer(peer.clone(), ingress),
+                0,
                 Releaser::new(releaser),
             );
             let (mut supervisor, _supervisor_rx) =
-                Mailbox::<spawner::Message<_, _, PublicKey>>::new(
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
                     context.child("supervisor_mailbox"),
                     NZUsize!(1),
                 );
 
             let start = context.current();
-            dialer.dial_peer(reservation, &mut supervisor);
+            dialer.dial_peer(
+                reservation,
+                Pair {
+                    own: None,
+                    peer: SakeCupsSuite::keyed::<PublicKey, _>(
+                        sake::X25519,
+                        sake::Legacy::V1,
+                        cups::Version::V1,
+                    ),
+                },
+                &mut supervisor,
+            );
 
             // The outer dial timeout must cancel the pending handshake and drop its reservation
             // before the much longer handshake timeout can fire.
@@ -308,11 +335,11 @@ mod tests {
                 message = releases.recv() => message.expect("Releaser mailbox closed"),
                 _ = context.sleep_until(deadline) => panic!("Dial reservation was not released"),
             };
-            let tracker::Message::Release { metadata } = message else {
+            let tracker::Message::Release { metadata, .. } = message else {
                 panic!("Unexpected releaser message");
             };
 
-            assert_eq!(metadata.public_key(), &peer);
+            assert_eq!(metadata.name(), &peer);
             assert!(
                 context.current().duration_since(start).unwrap() >= dial_timeout,
                 "Reservation released before the dial timeout"
@@ -331,14 +358,12 @@ mod tests {
                 stream: Arc::new(StreamConfig::new(
                     Timeout::new(
                         Cups::<_, ChaCha20Poly1305>::new(
-                            Sake {
-                                signer,
-                                kem: sake::X25519,
-                                synchrony_bound: Duration::from_secs(5),
-                                max_handshake_age: Duration::from_secs(10),
-                                version: sake::Version::V1,
-                            },
-                            cups::Version::V1,
+                            Sake::new(
+                                signer.public_key(),
+                                Duration::from_secs(5),
+                                Duration::from_secs(10),
+                            )
+                            .with(signer, sake::X25519),
                         ),
                         Duration::from_secs(5),
                     ),
@@ -353,13 +378,13 @@ mod tests {
 
             let dialer = Actor::new(context.child("dialer"), dialer_cfg);
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
 
             // Create a releaser for reservations
-            let (sender, _receiver) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (sender, _receiver) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("releaser"),
                 NZUsize!(1024),
             );
@@ -371,10 +396,11 @@ mod tests {
                 .collect();
 
             // Create a supervisor that just drops spawn messages
-            let (supervisor, mut supervisor_rx) = Mailbox::<spawner::Message<_, _, PublicKey>>::new(
-                context.child("supervisor_mailbox"),
-                NZUsize!(100),
-            );
+            let (supervisor, mut supervisor_rx) =
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
+                    context.child("supervisor_mailbox"),
+                    NZUsize!(100),
+                );
             context
                 .child("supervisor")
                 .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });
@@ -395,15 +421,24 @@ mod tests {
                             });
                         }
                         Some(tracker::Message::Dial {
-                            public_key,
+                            name,
                             reservation,
                         }) => {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let metadata = Metadata::Dialer(public_key, ingress);
-                            let res = tracker::Reservation::new(metadata, releaser.clone());
-                            let _ = reservation.send(Some(res));
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Legacy::V1,
+                                cups::Version::V1,
+                            );
+                            let metadata = Metadata::Dialer(name, ingress);
+                            let res = tracker::Reservation::new(metadata, 0, releaser.clone());
+                            let pair = Pair {
+                                own: None,
+                                peer: suite,
+                            };
+                            let _ = reservation.send(Some((res, pair)));
                         }
                         _ => {}
                     },
@@ -433,14 +468,12 @@ mod tests {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
-                                Sake {
-                                    signer,
-                                    kem: sake::X25519,
-                                    synchrony_bound: Duration::from_secs(5),
-                                    max_handshake_age: Duration::from_secs(10),
-                                    version: sake::Version::V1,
-                                },
-                                cups::Version::V1,
+                                Sake::new(
+                                    signer.public_key(),
+                                    Duration::from_secs(5),
+                                    Duration::from_secs(10),
+                                )
+                                .with(signer, sake::X25519),
                             ),
                             Duration::from_secs(5),
                         ),
@@ -454,14 +487,15 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
-            let (supervisor, mut supervisor_rx) = Mailbox::<spawner::Message<_, _, PublicKey>>::new(
-                context.child("supervisor_mailbox"),
-                NZUsize!(100),
-            );
+            let (supervisor, mut supervisor_rx) =
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
+                    context.child("supervisor_mailbox"),
+                    NZUsize!(100),
+                );
             context
                 .child("supervisor")
                 .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });
@@ -509,14 +543,12 @@ mod tests {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
-                                Sake {
-                                    signer,
-                                    kem: sake::X25519,
-                                    synchrony_bound: Duration::from_secs(5),
-                                    max_handshake_age: Duration::from_secs(10),
-                                    version: sake::Version::V1,
-                                },
-                                cups::Version::V1,
+                                Sake::new(
+                                    signer.public_key(),
+                                    Duration::from_secs(5),
+                                    Duration::from_secs(10),
+                                )
+                                .with(signer, sake::X25519),
                             ),
                             Duration::from_secs(5),
                         ),
@@ -530,12 +562,12 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
 
-            let (sender, _receiver) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (sender, _receiver) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("releaser"),
                 NZUsize!(1024),
             );
@@ -545,10 +577,11 @@ mod tests {
                 .map(|i| PrivateKey::from_seed(i).public_key())
                 .collect();
 
-            let (supervisor, mut supervisor_rx) = Mailbox::<spawner::Message<_, _, PublicKey>>::new(
-                context.child("supervisor_mailbox"),
-                NZUsize!(100),
-            );
+            let (supervisor, mut supervisor_rx) =
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
+                    context.child("supervisor_mailbox"),
+                    NZUsize!(100),
+                );
             context
                 .child("supervisor")
                 .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });
@@ -567,15 +600,24 @@ mod tests {
                             });
                         }
                         Some(tracker::Message::Dial {
-                            public_key,
+                            name,
                             reservation,
                         }) => {
                             dial_count += 1;
                             let ingress: Ingress =
                                 SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 8000).into();
-                            let metadata = Metadata::Dialer(public_key, ingress);
-                            let res = tracker::Reservation::new(metadata, releaser.clone());
-                            let _ = reservation.send(Some(res));
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                                sake::X25519,
+                                sake::Legacy::V1,
+                                cups::Version::V1,
+                            );
+                            let metadata = Metadata::Dialer(name, ingress);
+                            let res = tracker::Reservation::new(metadata, 0, releaser.clone());
+                            let pair = Pair {
+                                own: None,
+                                peer: suite,
+                            };
+                            let _ = reservation.send(Some((res, pair)));
                         }
                         _ => {}
                     },
@@ -604,14 +646,12 @@ mod tests {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
-                                Sake {
-                                    signer,
-                                    kem: sake::X25519,
-                                    synchrony_bound: Duration::from_secs(5),
-                                    max_handshake_age: Duration::from_secs(10),
-                                    version: sake::Version::V1,
-                                },
-                                cups::Version::V1,
+                                Sake::new(
+                                    signer.public_key(),
+                                    Duration::from_secs(5),
+                                    Duration::from_secs(10),
+                                )
+                                .with(signer, sake::X25519),
                             ),
                             Duration::from_secs(5),
                         ),
@@ -625,14 +665,15 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
-            let (supervisor, mut supervisor_rx) = Mailbox::<spawner::Message<_, _, PublicKey>>::new(
-                context.child("supervisor_mailbox"),
-                NZUsize!(100),
-            );
+            let (supervisor, mut supervisor_rx) =
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
+                    context.child("supervisor_mailbox"),
+                    NZUsize!(100),
+                );
             context
                 .child("supervisor")
                 .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });
@@ -678,14 +719,12 @@ mod tests {
                     stream: Arc::new(StreamConfig::new(
                         Timeout::new(
                             Cups::<_, ChaCha20Poly1305>::new(
-                                Sake {
-                                    signer,
-                                    kem: sake::X25519,
-                                    synchrony_bound: Duration::from_secs(5),
-                                    max_handshake_age: Duration::from_secs(10),
-                                    version: sake::Version::V1,
-                                },
-                                cups::Version::V1,
+                                Sake::new(
+                                    signer.public_key(),
+                                    Duration::from_secs(5),
+                                    Duration::from_secs(10),
+                                )
+                                .with(signer, sake::X25519),
                             ),
                             Duration::from_secs(5),
                         ),
@@ -699,14 +738,15 @@ mod tests {
                 },
             );
 
-            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey>>(
+            let (tracker_mailbox, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, _>>(
                 context.child("tracker_mailbox"),
                 NZUsize!(1024),
             );
-            let (supervisor, mut supervisor_rx) = Mailbox::<spawner::Message<_, _, PublicKey>>::new(
-                context.child("supervisor_mailbox"),
-                NZUsize!(100),
-            );
+            let (supervisor, mut supervisor_rx) =
+                Mailbox::<spawner::Message<_, _, PublicKey, _>>::new(
+                    context.child("supervisor_mailbox"),
+                    NZUsize!(100),
+                );
             context
                 .child("supervisor")
                 .spawn(|_| async move { while supervisor_rx.recv().await.is_some() {} });

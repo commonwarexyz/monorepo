@@ -506,11 +506,11 @@ macro_rules! impl_certificate_ed25519 {
             /// Builds a committee member that verifies like [`Self::verifier`] but also knows
             /// its own place in the participant set.
             ///
-            /// The instance cannot sign, and [`Scheme::me`] returns [`Membership::Member`] at
+            /// The instance cannot sign, and [`Roster::me`] returns [`Membership::Member`] at
             /// the position of `public_key` in the participant set. Returns `None` if
             /// `public_key` is not a participant.
             ///
-            /// [`Scheme::me`]: commonware_cryptography::certificate::Scheme::me
+            /// [`Roster::me`]: commonware_cryptography::certificate::Roster::me
             /// [`Membership::Member`]: commonware_cryptography::certificate::Membership::Member
             pub fn member(
                 namespace: &[u8],
@@ -526,12 +526,26 @@ macro_rules! impl_certificate_ed25519 {
                     member: Some(member),
                 })
             }
+
+            /// Encoding configuration that allows unbounded certificate decoding from trusted local
+            /// storage.
+            pub const fn certificate_codec_config_unbounded(
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
+                $crate::ed25519::certificate::Generic::<$namespace>::certificate_codec_config_unbounded()
+            }
+        }
+
+        impl $crate::certificate::UnboundedCodec for Scheme {
+            fn certificate_codec_config_unbounded(
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
+                $crate::ed25519::certificate::Generic::<$namespace>::certificate_codec_config_unbounded()
+            }
         }
 
         impl $crate::certificate::Verifier for Scheme {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type PublicKey = $crate::ed25519::PublicKey;
+            type Name = $crate::ed25519::PublicKey;
             type Certificate = $crate::ed25519::certificate::Certificate;
 
             fn verify_certificate<R, D>(
@@ -577,16 +591,9 @@ macro_rules! impl_certificate_ed25519 {
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 self.generic.certificate_codec_config()
             }
-
-            fn certificate_codec_config_unbounded(
-            ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::ed25519::certificate::Generic::<$namespace>::certificate_codec_config_unbounded()
-            }
         }
 
-        impl $crate::certificate::Scheme for Scheme {
-            type Signature = $crate::ed25519::Signature;
-
+        impl $crate::certificate::Roster for Scheme {
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
                     .signer_index()
@@ -594,9 +601,13 @@ macro_rules! impl_certificate_ed25519 {
                     .or(self.member.map($crate::certificate::Membership::Member))
             }
 
-            fn participants(&self) -> &commonware_utils::ordered::Set<Self::PublicKey> {
+            fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
                 &self.generic.participants
             }
+        }
+
+        impl $crate::certificate::Scheme for Scheme {
+            type Signature = $crate::ed25519::Signature;
 
             fn sign<D: $crate::Digest>(
                 &self,
@@ -679,7 +690,7 @@ macro_rules! impl_certificate_ed25519 {
 mod tests {
     use super::*;
     use crate::{
-        certificate::{Membership, Scheme as _, Verifier as _},
+        certificate::{Membership, Roster as _, Scheme as _, Verifier as _},
         sha256::Digest as Sha256Digest,
     };
     use bytes::Bytes;

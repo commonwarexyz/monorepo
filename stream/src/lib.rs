@@ -10,7 +10,8 @@
 )]
 
 commonware_macros::stability_scope!(BETA {
-    use commonware_cryptography::transcript::Transcript;
+    use commonware_cryptography::{Cipher, Kem, PublicKey, transcript::Transcript};
+    use commonware_utils::Array;
     use commonware_runtime::{Clock, IoBufs, Sink, Stream};
     use rand_core::CryptoRng;
     use std::{error::Error, future::Future};
@@ -19,17 +20,214 @@ commonware_macros::stability_scope!(BETA {
     pub mod sake;
     pub mod utils;
 
-    /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake with KEM `K`.
-    pub type SakeCups<S, C, K = sake::X25519> = cups::Cups<sake::Sake<S, K>, C>;
+    /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake between peers
+    /// named by `N`.
+    pub type SakeCups<N, C> = cups::Cups<sake::Sake<N>, C>;
+
+    /// [Suite](Upgrader::Suite) of [SakeCups]: how the peer is named, which configuration it runs,
+    /// and the SAKE and CUPS versions to run with it.
+    pub type SakeCupsSuite = cups::Suite<sake::Suite>;
+
+    #[cfg(any(test, feature = "test-utils"))]
+    impl SakeCupsSuite {
+        /// Returns the suite of a peer named by its key of type `P` that runs the KEM `K` at
+        /// `sake` and `cups`, as the entry of [SakeCups::keyed] makes it. No handshake checks
+        /// that it holds a signer for the suite, so only tests build a suite this way.
+        pub fn keyed<P: PublicKey, K: Kem>(
+            kem: K,
+            sake: sake::Legacy,
+            cups: cups::Version,
+        ) -> Self {
+            Self::new(sake::Suite::keyed::<P, K>(kem, sake), cups)
+        }
+
+        /// Returns the suite of a peer whose name is a label for `key`, authenticated under `key`
+        /// with KEM `K` at SAKE V2 with `scheme` and `cups`, as the entry of [SakeCups::named]
+        /// makes it. No handshake checks that it holds a signer for the suite, so only tests
+        /// build a suite this way.
+        pub fn named<P: PublicKey, K: Kem>(
+            key: P,
+            kem: K,
+            scheme: u8,
+            cups: cups::Version,
+        ) -> Self {
+            Self::new(sake::Suite::named(key, kem, scheme), cups)
+        }
+    }
+
+    impl<N: Array, C: Cipher> SakeCups<N, C> {
+        /// Returns the [Entry] of a protocol in which a peer's name is a label for its key of type
+        /// `P`, run with the KEM `K` at SAKE V2 with `scheme`, then with records of `cups`.
+        /// The KEM value only names its type.
+        ///
+        /// # Panics
+        ///
+        /// Panics if the handshake holds no signer of `P` with `K` ([sake::Sake::named]).
+        pub fn named<P: PublicKey, K: Kem>(
+            &self,
+            kem: K,
+            scheme: u8,
+            cups: cups::Version,
+        ) -> cups::Entry<sake::Named<P, K>> {
+            self.entry(self.handshake.named(kem, scheme), cups)
+        }
+
+        /// Returns the [Entry] of a protocol in which a peer is named by its key of type `P`, run
+        /// with the KEM `K` at the legacy SAKE version `sake`, then with records of `cups`. The
+        /// KEM value only names its type.
+        ///
+        /// # Panics
+        ///
+        /// Panics unless the handshake holds the signer of `P` with `K` whose public key the
+        /// local name encodes ([sake::Sake::keyed]).
+        pub fn keyed<P: PublicKey, K: Kem>(
+            &self,
+            kem: K,
+            sake: sake::Legacy,
+            cups: cups::Version,
+        ) -> cups::Entry<sake::Keyed<P, K>> {
+            self.entry(self.handshake.keyed(kem, sake), cups)
+        }
+    }
+
+    /// One entry of the application's protocol registry: a key type, a KEM, and the version or
+    /// scheme byte of the handshake (and the record version under [cups]).
+    ///
+    /// A peer set registers all of its peers under one entry, and gives each peer one
+    /// [Key](Self::Key). The entry turns that key into the [Suite](Self::Suite) the network
+    /// connects to the peer under. [Entry::peers] binds the peers of a set to one entry, so a
+    /// set cannot mix entries. A peer set index is an immutable record, so a key or entry change
+    /// takes a new index. A key the node holds serves every entry of its key type and KEM.
+    ///
+    /// An entry is the only way to make a suite. The handshake entries of this crate come from
+    /// a configured handshake ([sake::Sake::named], [sake::Sake::keyed]), which panics when it
+    /// holds no key that can run the entry, so a node that creates its entries when it starts
+    /// finds out then. [cups::Cups::entry] adds a record version to a handshake entry and checks nothing
+    /// more. [SakeCups::named] and [SakeCups::keyed] do both steps. An entry value belongs to
+    /// the node whose handshake created it. Nothing checks it where it is used, so an entry
+    /// given to a node that lacks it shows as failed handshakes there. Two entries that share a
+    /// scheme byte make the registry inconsistent, and nothing detects it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+    /// use commonware_stream::{Entry as _, SakeCups, cups, sake};
+    /// use std::time::Duration;
+    ///
+    /// let signer = ed25519::PrivateKey::from_seed(0);
+    /// let key = signer.public_key();
+    /// let handshake: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
+    ///     sake::Sake::new(key.clone(), Duration::from_secs(5), Duration::from_secs(10))
+    ///         .with(signer, sake::X25519),
+    /// );
+    ///
+    /// // A label for a key, at SAKE V2 with scheme byte 1. Each key has its own suite.
+    /// let named = handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+    /// let other = ed25519::PrivateKey::from_seed(1).public_key();
+    /// assert_eq!(named.suite(&key), named.suite(&key));
+    /// assert_ne!(named.suite(&key), named.suite(&other));
+    ///
+    /// // A name that is the key, at SAKE V1. Every peer has the same suite.
+    /// let legacy = handshake.keyed::<ed25519::PublicKey, _>(
+    ///     sake::X25519,
+    ///     sake::Legacy::V1,
+    ///     cups::Version::V1,
+    /// );
+    /// assert_eq!(legacy.suite(&()), legacy.suite(&()));
+    /// assert_ne!(legacy.suite(&()), named.suite(&key));
+    /// ```
+    pub trait Entry: Clone + Send + Sync + 'static {
+        /// Suite a peer set registers for a peer under this entry.
+        type Suite;
+
+        /// What a peer set gives each peer besides its name: its public key, or `()` when the
+        /// name is the key.
+        type Key;
+
+        /// Returns the suite of a peer that a set gives `key` under this entry.
+        fn suite(&self, key: &Self::Key) -> Self::Suite;
+
+        /// Binds `peers` to this entry.
+        fn peers<T>(&self, peers: T) -> Peers<Self, T> {
+            Peers {
+                entry: self.clone(),
+                peers,
+            }
+        }
+    }
+
+    /// A collection of peers bound to one [Entry], made by [Entry::peers].
+    ///
+    /// A network that registers peers under entries takes it in place of per-peer suites.
+    #[derive(Clone, Debug)]
+    pub struct Peers<E, T> {
+        entry: E,
+        peers: T,
+    }
+
+    impl<E, T> Peers<E, T> {
+        /// Returns the entry and the peers bound to it.
+        pub fn into_parts(self) -> (E, T) {
+            (self.entry, self.peers)
+        }
+    }
+
+    /// What a listener's bouncer answers for the peer that claims to dial: the pairs of suites
+    /// a connection with that peer may run under.
+    ///
+    /// ```text
+    ///   pair               the listener completes a handshake in which
+    ///   ----------------   --------------------------------------------------------------
+    ///   (peer, Some(o))    the peer authenticates under peer and dialed the credential the
+    ///                      own suite o names
+    ///   (peer, None)       the peer authenticates under peer and dialed any credential the
+    ///                      local peer holds
+    /// ```
+    ///
+    /// A dial under any other pair is refused before the listener answers it. The own suite of
+    /// a pair must pair with its peer suite ([Upgrader::pairs]). A pair that does not is an
+    /// error of the caller, and a listener may panic on it. `P` is what the bouncer returns
+    /// for the suite of the peer, and `O` for the own suite.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Admission<P, O = P> {
+        /// Admitted pairs, most preferred first. An empty list rejects the claim.
+        pub pairs: Vec<(P, Option<O>)>,
+    }
+
+    impl<P, O> Admission<P, O> {
+        /// Returns an admission of `pairs`.
+        pub const fn new(pairs: Vec<(P, Option<O>)>) -> Self {
+            Self { pairs }
+        }
+    }
+
+    /// Accepts the peer under the given suites, whichever credential of the local peer it
+    /// dialed.
+    impl<P, O> From<Vec<P>> for Admission<P, O> {
+        fn from(peer: Vec<P>) -> Self {
+            Self::new(peer.into_iter().map(|peer| (peer, None)).collect())
+        }
+    }
 
     /// Authenticates a raw connection and upgrades it to an ordered message stream.
     ///
-    /// Implementations must authenticate each peer's declared identity and bind the supplied
-    /// application namespace, both peer identities, and both message directions to the established
-    /// session. The returned sender and receiver must preserve message boundaries and protect message
-    /// integrity. Confidentiality depends on the implementation. A successful dial must authenticate
-    /// the expected peer. A listen may succeed only if the bouncer returns `true` for the same
-    /// authenticated peer that is returned.
+    /// Implementations must authenticate each peer under its suite and bind the supplied
+    /// application namespace, both peers' [names](Self::Name) in role order, what both peers
+    /// authenticated with, and both message directions to the established session. A name that is
+    /// injectively determined by the authenticated credential is bound by committing that
+    /// credential. The returned sender and receiver must preserve message boundaries and protect
+    /// message integrity. Confidentiality depends on the implementation.
+    ///
+    /// A successful dial must authenticate the expected peer under the supplied suite. A listen
+    /// may succeed only under a suite the bouncer returns for the peer the dialer claims to be,
+    /// and returns that peer.
+    ///
+    /// The local peer may hold several credentials. An own suite is a suite that peers hold for
+    /// the local peer, and it names the credential the local peer authenticates with. A dialer may
+    /// supply one, and a listener's bouncer admits exact pairs of a peer suite and an own suite,
+    /// or leaves the own credential of a pair open ([Admission]). Both report the own suite the
+    /// connection uses, so a caller can compare it with the own suites it knows.
     ///
     /// `max_message_size` sets the plaintext message limit for the returned streams. Callers must
     /// supply a limit no greater than [`Self::MAX_SIZE`]. Implementations must reject larger outbound
@@ -43,8 +241,21 @@ commonware_macros::stability_scope!(BETA {
         /// Largest plaintext message supported by the established streams, in bytes.
         const MAX_SIZE: u32;
 
-        /// Public key identifying an authenticated peer.
-        type PublicKey;
+        /// Name identifying a peer. An implementation may use the public key a peer authenticates
+        /// with, or a label that its [Suite](Self::Suite) maps to one.
+        type Name;
+
+        /// How to connect to one peer, fixed by the caller before any connection.
+        ///
+        /// A caller learns a peer's suite out of band, for example with the peer's address. The
+        /// dialer supplies the suite of the peer it dials. The listener's bouncer returns the
+        /// suites accepted from the peer that claims to dial, most preferred first. The listener
+        /// authenticates the peer under one of them, preferring the earliest when more than one
+        /// applies. Nothing is negotiated on the connection. An upgrader with one way to connect
+        /// uses `()`.
+        ///
+        /// The suite peers hold for the local peer is an own suite of the local peer.
+        type Suite;
 
         /// Error returned when authentication or stream setup fails.
         type Error: Error + Send + Sync + 'static;
@@ -55,40 +266,68 @@ commonware_macros::stability_scope!(BETA {
         /// Receiver returned for a connection using raw stream `I` and sink `O`.
         type Receiver<I: Stream, O: Sink>: Receiver;
 
-        /// Returns the local authenticated identity.
+        /// Returns the name of the local peer.
         ///
-        /// The identity must remain stable across attempts and clones of this upgrader.
-        fn public_key(&self) -> Self::PublicKey;
+        /// The name must remain stable across attempts and clones of this upgrader.
+        fn name(&self) -> Self::Name;
 
-        /// Authenticates an outbound connection to `peer`.
+        /// Returns whether `own` and `peer` can be the two suites of one connection: a dial to a
+        /// peer under `peer` can take `own` as its own suite.
+        ///
+        /// The answer depends on the two suites alone. It does not say whether the local peer holds
+        /// the credential `own` names.
+        fn pairs(own: &Self::Suite, peer: &Self::Suite) -> bool;
+
+        /// Authenticates an outbound connection to `peer` under `suite` and returns the own suite
+        /// the connection uses.
+        ///
+        /// `own` names the credential the local peer authenticates with. With `None`, the
+        /// implementation chooses it. An own suite must pair with `suite` ([Self::pairs]). A
+        /// dial whose own suite names a credential the local peer does not hold fails before
+        /// sending anything.
         ///
         /// # Panics
         ///
-        /// Implementations may panic if `max_message_size` exceeds [`Self::MAX_SIZE`].
-        #[allow(clippy::type_complexity)]
+        /// Implementations may panic if `max_message_size` exceeds [`Self::MAX_SIZE`], or if
+        /// `own` does not pair with `suite`.
+        #[allow(clippy::type_complexity, clippy::too_many_arguments)]
         fn dial<C, I, O>(
             self,
             context: C,
             namespace: &[u8],
             max_message_size: u32,
-            peer: Self::PublicKey,
+            peer: Self::Name,
+            suite: Self::Suite,
+            own: Option<Self::Suite>,
             stream: I,
             sink: O,
-        ) -> impl Future<Output = Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>> + Send
+        ) -> impl Future<
+            Output = Result<(Self::Suite, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>,
+        > + Send
         where
             C: Clock + CryptoRng,
             I: Stream,
             O: Sink;
 
-        /// Authenticates an inbound connection accepted by `bouncer`.
+        /// Authenticates an inbound connection accepted by `bouncer` and returns the peer, the
+        /// suite it was authenticated under, and the own suite the connection uses, in that
+        /// order.
         ///
         /// The bouncer may receive an unverified identity claim before authentication completes.
-        /// Accepting this claim permits authentication to continue. Only a successful listen
-        /// proves the returned peer's identity.
+        /// It returns the suites accepted from that peer, most preferred first, or an empty list
+        /// to reject the claim. On success, the listener returns the suite that authenticated the
+        /// peer. For a label, that suite determines which key authenticates the claimed name.
+        ///
+        /// The bouncer returns the pairs it admits ([Admission]). The listener answers with the
+        /// credential the dialer dialed if an admitted pair allows it, and refuses the dial
+        /// before it answers otherwise. The returned own suite is the own suite of the admitted
+        /// pair. If that pair leaves the credential open, the implementation makes a suite that
+        /// names the credential it answered with.
         ///
         /// # Panics
         ///
-        /// Implementations may panic if `max_message_size` exceeds [`Self::MAX_SIZE`].
+        /// Implementations may panic if `max_message_size` exceeds [`Self::MAX_SIZE`], or if the
+        /// own suite of an admitted pair does not pair with its peer suite.
         #[allow(clippy::type_complexity)]
         fn listen<C, I, O, B, F>(
             self,
@@ -100,7 +339,13 @@ commonware_macros::stability_scope!(BETA {
             sink: O,
         ) -> impl Future<
             Output = Result<
-                (Self::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>),
+                (
+                    Self::Name,
+                    Self::Suite,
+                    Self::Suite,
+                    Self::Sender<I, O>,
+                    Self::Receiver<I, O>,
+                ),
                 Self::Error,
             >,
         > + Send
@@ -108,8 +353,8 @@ commonware_macros::stability_scope!(BETA {
             C: Clock + CryptoRng,
             I: Stream,
             O: Sink,
-            B: FnOnce(Self::PublicKey) -> F + Send,
-            F: Future<Output = bool> + Send;
+            B: FnOnce(Self::Name) -> F + Send,
+            F: Future<Output = Admission<Self::Suite>> + Send;
     }
 
     /// Sends ordered, authenticated messages on an established connection.
@@ -159,64 +404,119 @@ commonware_macros::stability_scope!(BETA {
 
     /// Authenticates a raw connection and agrees on a secret [Transcript].
     ///
-    /// Let `D` and `L` be the identities authenticated for the dialer and the listener. A
-    /// successful handshake returns the same transcript `T` to both peers, where:
+    /// Let `D` and `L` be what the dialer and the listener authenticate with, as their suites
+    /// name it, and let `N_D` and `N_L` be their [names](Self::Name). A successful handshake
+    /// returns the same transcript `T` to both peers, where:
     ///
-    /// 1. `T` commits to `namespace`, to `D` as dialer, and to `L` as listener.
+    /// 1. `T` commits to `namespace`, to `D` and `N_D` as dialer, and to `L` and `N_L` as
+    ///    listener. When a peer's name is injectively determined by its credential, committing the
+    ///    credential binds the name.
     /// 2. `T` is fresh for each handshake and unpredictable to any party other than `D` and `L`.
     /// 3. Each peer returns `T` only after verifying that the other peer holds `T`.
     ///
-    /// A dial to `peer` succeeds only if `L` is `peer`. A listen succeeds only if `bouncer`
-    /// returns `true` for `D`, and returns `D`.
+    /// A dial to `peer` succeeds only if the listener authenticates as `suite` requires. A listen
+    /// succeeds only under a suite that `bouncer` returns for the peer the dialer claims to be,
+    /// and returns that peer with that suite.
+    ///
+    /// The local peer may hold several credentials. An own suite is a suite that peers hold for
+    /// the local peer, and it names the credential the local peer authenticates with. Both roles
+    /// return the own suite the handshake used.
     ///
     /// Implementations must not read from `stream` beyond the final handshake message. Callers
     /// must enforce a deadline. Dropping the returned future cancels the attempt.
     pub trait Handshake: Clone + Send + Sync + 'static {
-        /// Public key identifying an authenticated peer.
-        type PublicKey: Send;
+        /// Name identifying a peer. An implementation may use the public key a peer authenticates
+        /// with, or a label that its [Suite](Self::Suite) maps to one.
+        type Name: Send;
+
+        /// How to authenticate one peer, fixed by the caller before any connection.
+        ///
+        /// This is the handshake's part of an [Upgrader::Suite].
+        type Suite;
 
         /// Error returned when authentication fails.
         type Error: Error + Send + Sync + 'static;
 
-        /// Returns the local authenticated identity.
+        /// Returns the name of the local peer.
         ///
-        /// The identity must remain stable across attempts and clones of this handshake.
-        fn public_key(&self) -> Self::PublicKey;
+        /// The name must remain stable across attempts and clones of this handshake.
+        fn name(&self) -> Self::Name;
 
-        /// Authenticates an outbound connection to `peer` and returns its secret transcript.
+        /// Returns whether `own` and `peer` can be the two suites of one connection: a dial to a
+        /// peer under `peer` can take `own` as its own suite.
+        ///
+        /// The answer depends on the two suites alone. It does not say whether the local peer holds
+        /// the credential `own` names.
+        fn pairs(own: &Self::Suite, peer: &Self::Suite) -> bool;
+
+        /// Authenticates an outbound connection to `peer` under `suite` and returns the own suite
+        /// the handshake used and its secret transcript.
+        ///
+        /// `own` names the credential the local peer authenticates with. With `None`, the
+        /// implementation chooses it. An own suite must pair with `suite` ([Self::pairs]). A
+        /// dial whose own suite names a credential the local peer does not hold fails before
+        /// sending anything.
+        ///
+        /// # Panics
+        ///
+        /// Implementations may panic if `own` does not pair with `suite`.
+        #[allow(clippy::too_many_arguments)]
         fn dial<E, I, O>(
             self,
             context: E,
             namespace: &[u8],
-            peer: Self::PublicKey,
+            peer: Self::Name,
+            suite: Self::Suite,
+            own: Option<Self::Suite>,
             stream: &mut I,
             sink: &mut O,
-        ) -> impl Future<Output = Result<Transcript, Self::Error>> + Send
+        ) -> impl Future<Output = Result<(Self::Suite, Transcript), Self::Error>> + Send
         where
             E: Clock + CryptoRng,
             I: Stream,
             O: Sink;
 
-        /// Authenticates an inbound connection accepted by `bouncer` and returns the peer with the
-        /// secret transcript.
+        /// Authenticates an inbound connection accepted by `bouncer` and returns the peer, the
+        /// suite it was authenticated under with the value the bouncer attached to it, the own
+        /// suite the handshake used, and the secret transcript, in that order.
         ///
         /// The bouncer may receive an unverified identity claim before authentication completes.
-        /// Accepting this claim permits authentication to continue. Only a successful handshake
-        /// proves the returned peer's identity.
-        fn listen<E, I, O, B, F>(
+        /// It returns the suites accepted from that peer, most preferred first, or an empty list
+        /// to reject the claim. It attaches a value of its choice to each suite, and the handshake
+        /// returns the value of the suite it authenticated under.
+        ///
+        /// On success, the listener returns the suite that authenticated the peer. For a label,
+        /// that suite determines which key authenticates the claimed name.
+        ///
+        /// Each admitted pair ([Admission]) also names the credential the dialer must have
+        /// dialed, or leaves it open. The listener answers with the credential the dialer dialed
+        /// if an admitted pair allows it, and refuses the dial before it answers otherwise. The
+        /// returned own suite is the own suite of the admitted pair. If that pair leaves the
+        /// credential open, the implementation makes a suite that names the credential it
+        /// answered with.
+        ///
+        /// # Panics
+        ///
+        /// Implementations may panic if the own suite of an admitted pair does not pair with its
+        /// peer suite ([Self::pairs]).
+        #[allow(clippy::type_complexity)]
+        fn listen<E, I, O, B, F, T>(
             self,
             context: E,
             namespace: &[u8],
             bouncer: B,
             stream: &mut I,
             sink: &mut O,
-        ) -> impl Future<Output = Result<(Self::PublicKey, Transcript), Self::Error>> + Send
+        ) -> impl Future<
+            Output = Result<(Self::Name, Self::Suite, T, Self::Suite, Transcript), Self::Error>,
+        > + Send
         where
             E: Clock + CryptoRng,
             I: Stream,
             O: Sink,
-            B: FnOnce(Self::PublicKey) -> F + Send,
-            F: Future<Output = bool> + Send;
+            B: FnOnce(Self::Name) -> F + Send,
+            F: Future<Output = Admission<(Self::Suite, T), Self::Suite>> + Send,
+            T: Send;
     }
 
     #[cfg(test)]
@@ -326,13 +626,18 @@ commonware_macros::stability_scope!(BETA {
         impl Upgrader for OpaqueHandshake {
             const MAX_SIZE: u32 = u32::MAX;
 
-            type PublicKey = OpaqueIdentity;
+            type Name = OpaqueIdentity;
+            type Suite = OpaqueIdentity;
             type Error = Rejected;
             type Sender<I: Stream, O: Sink> = SharedHalf<I, O>;
             type Receiver<I: Stream, O: Sink> = SharedHalf<I, O>;
 
-            fn public_key(&self) -> Self::PublicKey {
+            fn name(&self) -> Self::Name {
                 OpaqueIdentity(PhantomData)
+            }
+
+            fn pairs(_own: &Self::Suite, _peer: &Self::Suite) -> bool {
+                true
             }
 
             fn dial<C, I, O>(
@@ -340,10 +645,14 @@ commonware_macros::stability_scope!(BETA {
                 _context: C,
                 namespace: &[u8],
                 max_message_size: u32,
-                _peer: Self::PublicKey,
+                _peer: Self::Name,
+                _suite: Self::Suite,
+                _own: Option<Self::Suite>,
                 stream: I,
                 sink: O,
-            ) -> impl Future<Output = Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>> + Send
+            ) -> impl Future<
+                Output = Result<(Self::Suite, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>,
+            > + Send
             where
                 C: Clock + CryptoRng,
                 I: Stream,
@@ -353,7 +662,11 @@ commonware_macros::stability_scope!(BETA {
                     namespace: namespace.to_vec(),
                     max_message_size,
                 });
-                self.establish(stream, sink)
+                let established = self.establish(stream, sink);
+                async move {
+                    let (sender, receiver) = established.await?;
+                    Ok((OpaqueIdentity(PhantomData), sender, receiver))
+                }
             }
 
             fn listen<C, I, O, B, F>(
@@ -366,7 +679,13 @@ commonware_macros::stability_scope!(BETA {
                 sink: O,
             ) -> impl Future<
                 Output = Result<
-                    (Self::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>),
+                    (
+                        Self::Name,
+                        Self::Suite,
+                        Self::Suite,
+                        Self::Sender<I, O>,
+                        Self::Receiver<I, O>,
+                    ),
                     Self::Error,
                 >,
             > + Send
@@ -374,27 +693,33 @@ commonware_macros::stability_scope!(BETA {
                 C: Clock + CryptoRng,
                 I: Stream,
                 O: Sink,
-                B: FnOnce(Self::PublicKey) -> F + Send,
-                F: Future<Output = bool> + Send,
+                B: FnOnce(Self::Name) -> F + Send,
+                F: Future<Output = Admission<Self::Suite>> + Send,
             {
                 self.received.lock().push(HandshakeParameters {
                     namespace: namespace.to_vec(),
                     max_message_size,
                 });
-                let accepted = bouncer(self.public_key());
+                let accepted = bouncer(self.name());
                 async move {
-                    if !accepted.await {
+                    if accepted.await.pairs.is_empty() {
                         return Err(Rejected);
                     }
                     let (sender, receiver) = self.establish(stream, sink).await?;
-                    Ok((OpaqueIdentity(PhantomData), sender, receiver))
+                    Ok((
+                        OpaqueIdentity(PhantomData),
+                        OpaqueIdentity(PhantomData),
+                        OpaqueIdentity(PhantomData),
+                        sender,
+                        receiver,
+                    ))
                 }
             }
         }
 
         /// Checks that [Timeout] dial and listen futures remain Send when the handshake's identity
-        /// is not Send and its halves share one session, and that each call forwards its namespace
-        /// and maximum message size.
+        /// and suite are not Send and its halves share one session, and that each call forwards its
+        /// namespace and maximum message size.
         #[test]
         fn handshake_supports_opaque_identity_and_shared_session() {
             fn assert_send<T: Send>(_: T) {}
@@ -407,7 +732,7 @@ commonware_macros::stability_scope!(BETA {
                     let handshake = OpaqueHandshake::new(Outcome::Success);
                     let received = handshake.received.clone();
                     let handshake = Timeout::new(handshake, Duration::from_secs(1));
-                    let _: OpaqueIdentity = handshake.public_key();
+                    let _: OpaqueIdentity = handshake.name();
 
                     // Reuse one handshake for multiple connections in each direction.
                     for _ in 0..2 {
@@ -417,16 +742,17 @@ commonware_macros::stability_scope!(BETA {
                             &namespace,
                             max_message_size,
                             OpaqueIdentity(PhantomData),
+                            OpaqueIdentity(PhantomData),
+                            None,
                             stream,
                             sink,
                         ));
                         let (sink, stream) = mocks::Channel::init();
-                        let accepted = true;
                         assert_send(handshake.clone().listen(
                             context.child("listener"),
                             &namespace,
                             max_message_size,
-                            |_| async { accepted },
+                            |_| async { vec![OpaqueIdentity(PhantomData)].into() },
                             stream,
                             sink,
                         ));
@@ -453,14 +779,20 @@ commonware_macros::stability_scope!(BETA {
                     let handshake =
                         Timeout::new(OpaqueHandshake::new(Outcome::Pending), Duration::from_millis(50));
                     let attempt = if dialer {
-                        Either::Left(handshake.dial(
-                            context.child("handshake"),
-                            b"timeout",
-                            1,
-                            OpaqueIdentity(PhantomData),
-                            stream,
-                            sink,
-                        ))
+                        Either::Left(
+                            handshake
+                                .dial(
+                                    context.child("handshake"),
+                                    b"timeout",
+                                    1,
+                                    OpaqueIdentity(PhantomData),
+                                    OpaqueIdentity(PhantomData),
+                                    None,
+                                    stream,
+                                    sink,
+                                )
+                                .map(|result| result.map(|(_, sender, receiver)| (sender, receiver))),
+                        )
                     } else {
                         Either::Right(
                             handshake
@@ -468,11 +800,11 @@ commonware_macros::stability_scope!(BETA {
                                     context.child("handshake"),
                                     b"timeout",
                                     1,
-                                    |_| async { true },
+                                    |_| async { vec![OpaqueIdentity(PhantomData)].into() },
                                     stream,
                                     sink,
                                 )
-                                .map(|result| result.map(|(_, sender, receiver)| (sender, receiver))),
+                                .map(|result| result.map(|(_, _, _, sender, receiver)| (sender, receiver))),
                         )
                     };
                     let mut attempt = Box::pin(attempt);
@@ -508,22 +840,25 @@ commonware_macros::stability_scope!(BETA {
                                             b"timeout",
                                             1,
                                             OpaqueIdentity(PhantomData),
+                                            OpaqueIdentity(PhantomData),
+                                            None,
                                             stream,
                                             sink,
                                         )
                                         .await
+                                        .map(|(_, sender, receiver)| (sender, receiver))
                                 } else {
                                     handshake
                                         .listen(
                                             context.child("handshake"),
                                             b"timeout",
                                             1,
-                                            |_| async { true },
+                                            |_| async { vec![OpaqueIdentity(PhantomData)].into() },
                                             stream,
                                             sink,
                                         )
                                         .await
-                                        .map(|(_, sender, receiver)| (sender, receiver))
+                                        .map(|(_, _, _, sender, receiver)| (sender, receiver))
                                 };
                                 match outcome {
                                     Outcome::Success => assert!(result.is_ok()),
@@ -574,7 +909,7 @@ commonware_macros::stability_scope!(BETA {
                         |_| async move {
                             future::pending::<()>().await;
                             drop(admission);
-                            true
+                            vec![OpaqueIdentity(PhantomData)].into()
                         },
                         stream,
                         sink,

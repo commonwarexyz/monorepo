@@ -255,7 +255,7 @@ fn fuzz(input: FuzzInput) {
 
             // Create mailbox
             let config = Config {
-                public_key: public_key.clone(),
+                name: public_key.clone(),
                 mailbox_size: NZUsize!(1024),
                 deque_size: input.cache_size,
                 priority: false,

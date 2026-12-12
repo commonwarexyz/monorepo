@@ -1,12 +1,12 @@
 use super::{Processed, Variant, durability::Durable as _};
 use crate::{
-    Reporter,
+    Heightable as _, Reporter,
     simplex::{
         marshal::{
             Identifier,
             ancestry::{AncestorStream, Ancestry, BlockProvider},
         },
-        types::{Activity, Finalization, Notarization},
+        types::{Activity, CertificateActivity, Finalization, Notarization},
     },
     types::{Height, Round},
 };
@@ -14,7 +14,10 @@ use commonware_actor::{
     Feedback,
     mailbox::{Overflow, Policy, Sender},
 };
-use commonware_cryptography::{Digestible, certificate::Scheme};
+use commonware_cryptography::{
+    Digestible,
+    certificate::{Scheme, Verifier},
+};
 use commonware_p2p::Recipients;
 use commonware_runtime::{
     Clock, Handle,
@@ -32,7 +35,7 @@ use tracing::{Span, info_span};
 ///
 /// These messages are sent from the consensus engine and other parts of the
 /// system to drive the state of the marshal.
-pub(crate) enum Message<S: Scheme, V: Variant> {
+pub(crate) enum Message<S: Verifier, V: Variant> {
     /// A request to retrieve the `(height, digest)` of a block by its identifier.
     /// The block must be finalized; returns `None` if the block is not finalized.
     GetInfo {
@@ -101,7 +104,7 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The height of the finalization to fetch.
         height: Height,
         /// Target peers to fetch from. Added to any existing targets for this height.
-        targets: NonEmptyVec<S::PublicKey>,
+        targets: NonEmptyVec<S::Name>,
     },
     /// A request to subscribe to a block by its digest.
     SubscribeByDigest {
@@ -155,7 +158,7 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The commitment of the block to forward.
         commitment: V::Commitment,
         /// The recipients to forward the block to.
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
     },
     /// A request to broadcast a locally proposed block and persist it.
     Proposed {
@@ -166,7 +169,7 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The proposed block.
         block: V::Block,
         /// The recipients to broadcast the block to.
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
         /// A channel sent once the block sync has started.
         ack: oneshot::Sender<Handle<()>>,
     },
@@ -179,7 +182,7 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The candidate block.
         block: V::Block,
         /// The recipients to broadcast the block to.
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
     },
     /// A notification that a block reached the verify stage. Persisting it
     /// does not imply application validity.
@@ -220,6 +223,15 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         span: Span,
         /// The candidate floor finalization, verified by the actor before use.
         finalization: Finalization<S, V::Commitment>,
+    },
+    /// Installs a locally trusted, already-processed anchor block without pruning.
+    SetAnchor {
+        /// The span carried with this request.
+        span: Span,
+        /// The locally trusted anchor block.
+        anchor: V::Block,
+        /// Completed once the anchor and updated floor are durable.
+        ack: oneshot::Sender<()>,
     },
     /// Requests pruning finalized blocks and certificates below the given height.
     ///
@@ -325,7 +337,7 @@ pub enum CommitmentFallback {
     },
 }
 
-impl<S: Scheme, V: Variant> Message<S, V> {
+impl<S: Verifier, V: Variant> Message<S, V> {
     /// Returns the span carried with this message.
     pub(crate) const fn span(&self) -> &Span {
         match self {
@@ -348,6 +360,7 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             | Self::HintFinalized { span, .. }
             | Self::HintNotarized { span, .. }
             | Self::SetFloor { span, .. }
+            | Self::SetAnchor { span, .. }
             | Self::Prune { span, .. } => span,
         }
     }
@@ -371,6 +384,7 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             Self::Verified { .. } => "verified",
             Self::Certified { .. } => "certified",
             Self::SetFloor { .. } => "set_floor",
+            Self::SetAnchor { .. } => "set_anchor",
             Self::Prune { .. } => "prune",
             Self::Notarization { .. } => "notarization",
             Self::Finalization { .. } => "finalization",
@@ -412,6 +426,7 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             | Self::Forward { .. }
             | Self::Prepared { .. }
             | Self::SetFloor { .. }
+            | Self::SetAnchor { .. }
             | Self::Prune { .. }
             | Self::Notarization { .. }
             | Self::Finalization { .. }
@@ -438,6 +453,7 @@ impl<S: Scheme, V: Variant> Message<S, V> {
             | Self::Verified { .. }
             | Self::Certified { .. }
             | Self::SetFloor { .. }
+            | Self::SetAnchor { .. }
             | Self::Prune { .. }
             | Self::Notarization { .. }
             | Self::Finalization { .. }
@@ -446,19 +462,19 @@ impl<S: Scheme, V: Variant> Message<S, V> {
     }
 }
 
-pub(crate) struct Pending<S: Scheme, V: Variant> {
+pub(crate) struct Pending<S: Verifier, V: Variant> {
     floor: Option<(Span, Finalization<S, V::Commitment>)>,
     prune: Option<(Span, Height)>,
-    hints: BTreeMap<Height, (Span, NonEmptyVec<S::PublicKey>)>,
+    hints: BTreeMap<Height, (Span, NonEmptyVec<S::Name>)>,
     messages: VecDeque<PendingMessage<S, V>>,
 }
 
-enum PendingMessage<S: Scheme, V: Variant> {
+enum PendingMessage<S: Verifier, V: Variant> {
     Message(Message<S, V>),
     HintFinalized(Height),
 }
 
-impl<S: Scheme, V: Variant> Default for Pending<S, V> {
+impl<S: Verifier, V: Variant> Default for Pending<S, V> {
     fn default() -> Self {
         Self {
             floor: None,
@@ -469,7 +485,7 @@ impl<S: Scheme, V: Variant> Default for Pending<S, V> {
     }
 }
 
-impl<S: Scheme, V: Variant> Pending<S, V> {
+impl<S: Verifier, V: Variant> Pending<S, V> {
     // Only prune advances are usable for height staleness checks. A pending
     // floor finalization does not carry the block height until the block is decoded.
     fn height(&self) -> Option<Height> {
@@ -512,10 +528,7 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
         self.retain();
     }
 
-    fn extend_hint_targets(
-        pending: &mut NonEmptyVec<S::PublicKey>,
-        targets: NonEmptyVec<S::PublicKey>,
-    ) {
+    fn extend_hint_targets(pending: &mut NonEmptyVec<S::Name>, targets: NonEmptyVec<S::Name>) {
         for target in targets {
             if !pending.contains(&target) {
                 pending.push(target);
@@ -523,7 +536,7 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
         }
     }
 
-    fn hint_finalized(&mut self, span: Span, height: Height, targets: NonEmptyVec<S::PublicKey>) {
+    fn hint_finalized(&mut self, span: Span, height: Height, targets: NonEmptyVec<S::Name>) {
         // The finalized height is already covered by the floor or prune point.
         let current = self.height();
         if current.is_some_and(|current| height <= current) {
@@ -542,7 +555,7 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
         }
     }
 
-    fn restore_hint(&mut self, span: Span, height: Height, targets: NonEmptyVec<S::PublicKey>) {
+    fn restore_hint(&mut self, span: Span, height: Height, targets: NonEmptyVec<S::Name>) {
         match self.hints.entry(height) {
             Entry::Vacant(entry) => {
                 entry.insert((span, targets));
@@ -579,7 +592,7 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
     }
 }
 
-impl<S: Scheme, V: Variant> Overflow<Message<S, V>> for Pending<S, V> {
+impl<S: Verifier, V: Variant> Overflow<Message<S, V>> for Pending<S, V> {
     fn is_empty(&self) -> bool {
         self.floor.is_none()
             && self.prune.is_none()
@@ -635,7 +648,7 @@ impl<S: Scheme, V: Variant> Overflow<Message<S, V>> for Pending<S, V> {
 
 /// Coalesces `HintFinalized`, `SetFloor`, and `Prune`. Other overflowed messages
 /// retain FIFO order.
-impl<S: Scheme, V: Variant> Policy for Message<S, V> {
+impl<S: Verifier, V: Variant> Policy for Message<S, V> {
     type Overflow = Pending<S, V>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
@@ -674,12 +687,12 @@ impl<S: Scheme, V: Variant> Policy for Message<S, V> {
 
 /// A mailbox for sending messages to the marshal [Actor](super::Actor).
 #[derive(Clone)]
-pub struct Mailbox<S: Scheme, V: Variant> {
+pub struct Mailbox<S: Verifier, V: Variant> {
     sender: Sender<Message<S, V>>,
     max_pending_acks: usize,
 }
 
-impl<S: Scheme, V: Variant> Mailbox<S, V> {
+impl<S: Verifier, V: Variant> Mailbox<S, V> {
     /// Creates a new mailbox.
     pub(crate) const fn new(sender: Sender<Message<S, V>>, max_pending_acks: NonZeroUsize) -> Self {
         Self {
@@ -784,7 +797,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     /// The height must be covered by both the epocher and the provider. If the
     /// epocher cannot map the height to an epoch, or the provider cannot verify
     /// certificates for that epoch, any response to the hinted fetch is ignored.
-    pub fn hint_finalized(&self, height: Height, targets: NonEmptyVec<S::PublicKey>) {
+    pub fn hint_finalized(&self, height: Height, targets: NonEmptyVec<S::Name>) {
         let _ = self.sender.enqueue(Message::HintFinalized {
             span: info_span!("marshal.mailbox.hint_finalized", height = height.traced()),
             height,
@@ -949,7 +962,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         &self,
         round: Round,
         block: impl Into<V::Block>,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
         ack: oneshot::Sender<Handle<()>>,
     ) -> Feedback {
         self.sender.enqueue(Message::Proposed {
@@ -970,7 +983,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         &self,
         round: Round,
         block: impl Into<V::Block>,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
     ) -> Feedback {
         self.sender.enqueue(Message::Prepared {
             span: info_span!("marshal.mailbox.prepared", round = %round),
@@ -1055,6 +1068,35 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         });
     }
 
+    /// Installs a locally trusted, already-processed anchor block without a finalization
+    /// certificate or pruning.
+    ///
+    /// If the anchor's height is above the processed height, marshal stores and syncs the
+    /// anchor, records it as processed, clears any pending floor transition, raises the round
+    /// floor over any epoch ending at or below it, and resumes delivery and gap repair from the
+    /// next height. Existing data below the anchor is kept. Installing the anchor does not advance
+    /// `Identifier::Latest`, which reads the highest stored finalization. `Latest` trails the
+    /// anchor when no finalization at or above it is stored, and may already be above it when a
+    /// successor is finalized. If a block is already stored at the anchor's height, its commitment
+    /// must match. The anchor height must be less than `u64::MAX`.
+    ///
+    /// Returns `true` once the actor has handled the anchor (including stale or idempotent
+    /// anchors), or `false` if the actor stopped.
+    #[must_use = "callers must check that the actor handled the anchor before proceeding"]
+    pub async fn set_anchor(&self, anchor: impl Into<V::Block>) -> bool {
+        let anchor = anchor.into();
+        let (ack, receiver) = oneshot::channel();
+        let _ = self.sender.enqueue(Message::SetAnchor {
+            span: info_span!(
+                "marshal.mailbox.set_anchor",
+                height = anchor.height().traced()
+            ),
+            anchor,
+            ack,
+        });
+        receiver.await.is_ok()
+    }
+
     /// Requests pruning finalized blocks and certificates below the given height.
     ///
     /// The block at the given height is kept, and storage may keep some older blocks.
@@ -1074,7 +1116,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         &self,
         round: Round,
         commitment: V::Commitment,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
     ) -> Feedback {
         self.sender.enqueue(Message::Forward {
             span: info_span!("marshal.mailbox.forward", round = %round, commitment = %commitment),
@@ -1083,28 +1125,42 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
             recipients,
         })
     }
+
+    /// Reports a certificate of consensus.
+    ///
+    /// A marshal on the scheme of its engine is that engine's [Reporter] and receives the
+    /// certificates through it. A marshal on a type that only verifies cannot name the activity
+    /// of an engine, so it takes the certificates here.
+    pub fn report_certificate(
+        &mut self,
+        activity: CertificateActivity<S, V::Commitment>,
+    ) -> Feedback {
+        let message = match activity {
+            CertificateActivity::Notarization(notarization) => Message::Notarization {
+                span: info_span!("marshal.mailbox.notarization", round = %notarization.round()),
+                notarization,
+            },
+            CertificateActivity::Finalization(finalization) => Message::Finalization {
+                span: info_span!("marshal.mailbox.finalization", round = %finalization.round()),
+                finalization,
+            },
+            CertificateActivity::Certification(notarization) => Message::Certification {
+                span: info_span!("marshal.mailbox.certification", round = %notarization.round()),
+                notarization,
+            },
+            CertificateActivity::Nullification(_) => return Feedback::Ok,
+        };
+        self.sender.enqueue(message)
+    }
 }
 
 impl<S: Scheme, V: Variant> Reporter for Mailbox<S, V> {
     type Activity = Activity<S, V::Commitment>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
-        let message = match activity {
-            Activity::Notarization(notarization) => Message::Notarization {
-                span: info_span!("marshal.mailbox.notarization", round = %notarization.round()),
-                notarization,
-            },
-            Activity::Finalization(finalization) => Message::Finalization {
-                span: info_span!("marshal.mailbox.finalization", round = %finalization.round()),
-                finalization,
-            },
-            Activity::Certification(notarization) => Message::Certification {
-                span: info_span!("marshal.mailbox.certification", round = %notarization.round()),
-                notarization,
-            },
-            _ => return Feedback::Ok,
-        };
-        self.sender.enqueue(message)
+        activity.certificate().map_or(Feedback::Ok, |certificate| {
+            self.report_certificate(certificate)
+        })
     }
 }
 

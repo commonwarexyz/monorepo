@@ -189,11 +189,11 @@ impl DkgEngine {
 }
 
 impl EngineDefinition for DkgEngine {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
     type Engine = StartedNode;
     type State = NodeState;
 
-    fn participants(&self) -> Vec<Self::PublicKey> {
+    fn participants(&self) -> Vec<Self::Name> {
         self.signers
             .iter()
             .map(|signer| signer.public_key())
@@ -218,11 +218,11 @@ impl EngineDefinition for DkgEngine {
         )])
     }
 
-    async fn init(&self, ctx: InitContext<'_, Self::PublicKey>) -> (Self::Engine, Self::State) {
+    async fn init(&self, ctx: InitContext<'_, Self::Name>) -> (Self::Engine, Self::State) {
         let InitContext {
             context,
             index,
-            public_key,
+            name: public_key,
             oracle,
             mut channels,
             ..
@@ -530,7 +530,7 @@ fn complete<M>(
     idle: Duration,
 ) -> (Option<Info>, deterministic::Checkpoint)
 where
-    M: crate::dkg::network::Manager<PublicKey = ed25519::PublicKey, Directory = Unit>,
+    M: crate::dkg::network::Manager<Name = ed25519::PublicKey, Directory = Unit>,
 {
     let runner = deterministic::Runner::timed(Duration::from_secs(120));
     runner.start_and_recover({
@@ -564,7 +564,7 @@ fn restart<M>(
     + 'static,
 ) -> (Option<Info>, bool, deterministic::Checkpoint)
 where
-    M: crate::dkg::network::Manager<PublicKey = ed25519::PublicKey, Directory = Unit>,
+    M: crate::dkg::network::Manager<Name = ed25519::PublicKey, Directory = Unit>,
 {
     let runner = deterministic::Runner::from(checkpoint);
     let engine = engine.clone();
@@ -745,7 +745,7 @@ fn boot<M>(
     mut channels: Vec<ChannelPair<ed25519::PublicKey>>,
 ) -> (Handle<()>, oneshot::Receiver<bootstrap::Completion<MinPk>>)
 where
-    M: crate::dkg::network::Manager<PublicKey = ed25519::PublicKey, Directory = Unit>,
+    M: crate::dkg::network::Manager<Name = ed25519::PublicKey, Directory = Unit>,
 {
     let public_key = engine.participant(0);
     let bootstrap = bootstrap::Engine::<_, MinPk, _, _, _, _, _>::new(

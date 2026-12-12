@@ -1,5 +1,5 @@
 use super::{
-    Buffer, ExpectedCommitment, Variant,
+    Buffer, CheckPayload, ExpectedCommitment, Variant,
     acks::{PendingAck, PendingAcks},
     cache,
     certified::Certified,
@@ -20,7 +20,7 @@ use crate::{
             resolver::handler::{self, Annotation, Key, Request},
             store::{Blocks, Certificates},
         },
-        scheme::Scheme,
+        scheme::CertificateVerifier,
         types::{Finalization, Notarization, Subject, verify_certificates},
     },
     types::{Epoch, Epocher, Height, Round, ViewDelta},
@@ -96,11 +96,11 @@ pub struct Actor<E, V, P, FC, FB, ES, T, A = Exact>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    P: Provider<Scope = Epoch, Scheme: Scheme<V::Commitment>>,
+    P: Provider<Scope = Epoch, Verifier: CertificateVerifier<V::Commitment>>,
     FC: Certificates<
             BlockDigest = <V::Block as Digestible>::Digest,
             Commitment = V::Commitment,
-            Scheme = P::Scheme,
+            Verifier = P::Verifier,
         >,
     FB: Blocks<Block = V::StoredBlock>,
     ES: Epocher,
@@ -110,9 +110,9 @@ where
     context: ContextCell<E>,
 
     // Mailbox
-    mailbox: mailbox::Receiver<Message<P::Scheme, V>>,
+    mailbox: mailbox::Receiver<Message<P::Verifier, V>>,
 
-    // Provider for epoch-specific signing schemes
+    // Provider of the verifier of each epoch
     provider: P,
     // Epoch configuration
     epocher: ES,
@@ -126,7 +126,7 @@ where
     strategy: T,
 
     // Durable floor and floor updates not yet applied
-    floor: FloorState<P::Scheme, V::Commitment>,
+    floor: FloorState<P::Verifier, V::Commitment>,
     // Application delivery cursor
     stream: Stream<E>,
     // Pending application acknowledgements
@@ -145,7 +145,7 @@ where
     staged: Staged<V::Block>,
 
     // Prunable cache
-    cache: cache::Manager<E, V, P::Scheme>,
+    cache: cache::Manager<E, V, P::Verifier>,
     // Finalizations stored by height
     finalizations_by_height: FC,
     // Finalized blocks stored by height
@@ -160,12 +160,12 @@ where
 impl<E, V, P, FC, FB, ES, T, A> Actor<E, V, P, FC, FB, ES, T, A>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
-    V: Variant,
-    P: Provider<Scope = Epoch, Scheme: Scheme<V::Commitment>>,
+    V: CheckPayload<P::Verifier>,
+    P: Provider<Scope = Epoch, Verifier: CertificateVerifier<V::Commitment>>,
     FC: Certificates<
             BlockDigest = <V::Block as Digestible>::Digest,
             Commitment = V::Commitment,
-            Scheme = P::Scheme,
+            Verifier = P::Verifier,
         >,
     FB: Blocks<Block = V::StoredBlock>,
     ES: Epocher,
@@ -190,7 +190,7 @@ where
         finalizations_by_height: FC,
         mut finalized_blocks: FB,
         config: Config<P, ES, T, V::ApplicationBlock, V::Block, V::Commitment>,
-    ) -> (Self, Mailbox<P::Scheme, V>, Floor) {
+    ) -> (Self, Mailbox<P::Verifier, V>, Floor) {
         // Initialize cache
         let prunable_config = cache::Config {
             partition_prefix: format!("{}-cache", config.partition_prefix),
@@ -204,6 +204,7 @@ where
             context.child("cache"),
             prunable_config,
             config.block_codec_config.clone(),
+            config.provider.certificate_codec_config_unbounded(),
         )
         .await;
 
@@ -212,27 +213,77 @@ where
             format!("{}-application-metadata", config.partition_prefix);
         let mut stream =
             Stream::new(context.child("stream"), &application_metadata_partition).await;
-        let last_processed_height = stream.processed_height();
+        let mut last_processed_height = stream.processed_height();
 
-        // Genesis is a local anchor. A floor finalization is verified and
+        // Finish or clear any local anchor write interrupted before stream metadata synced.
+        // If the anchor block made it to disk, advancing processed height here ensures gap
+        // repair never walks back from an uncertified local anchor.
+        if let Some(pending) = stream.pending_anchor() {
+            if last_processed_height.is_none_or(|existing| existing < pending)
+                && finalized_blocks.next_gap(pending).0.is_some()
+            {
+                stream.acknowledge(pending);
+                last_processed_height = Some(pending);
+            }
+            stream.clear_pending_anchor();
+        }
+
+        // Genesis and Anchor are local anchors. A floor finalization is verified and
         // resolved after `run` receives the resolver and buffer.
-        let configured = match config.start {
+        let (configured, last_processed_height) = match config.start {
             Start::Genesis(anchor) => {
                 assert_eq!(
                     anchor.height(),
                     Height::zero(),
                     "genesis anchor must be at height zero"
                 );
-                finalized_blocks = Self::ensure_genesis_anchor(
+                let stale = last_processed_height.filter(|height| anchor.height() < *height);
+                (finalized_blocks, stream) = Self::ensure_local_anchor(
                     finalized_blocks,
+                    stream,
                     anchor,
-                    last_processed_height,
+                    stale,
+                    false,
                     &config.strategy,
                 )
                 .await;
-                None
+                (None, last_processed_height)
             }
-            Start::Floor(finalization) => Some(finalization),
+            Start::Anchor(anchor) => {
+                let anchor_height = anchor.height();
+                assert!(
+                    anchor_height.get() < u64::MAX,
+                    "anchor height must have a successor"
+                );
+
+                // Store and sync the local anchor block in finalized storage. A startup anchor at
+                // the processed height is not stale, so a block a floor left absent there is
+                // written before the processed position is classified.
+                let advances =
+                    last_processed_height.is_none_or(|existing| existing < anchor_height);
+                let stale = last_processed_height.filter(|height| anchor_height < *height);
+                (finalized_blocks, stream) = Self::ensure_local_anchor(
+                    finalized_blocks,
+                    stream,
+                    anchor,
+                    stale,
+                    advances,
+                    &config.strategy,
+                )
+                .await;
+
+                // Buffer the advanced processed height and clear the pending marker.
+                // The metadata sync below persists both updates together.
+                let processed = if advances {
+                    stream.acknowledge(anchor_height);
+                    stream.clear_pending_anchor();
+                    Some(anchor_height)
+                } else {
+                    last_processed_height
+                };
+                (None, processed)
+            }
+            Start::Floor(finalization) => (Some(finalization), last_processed_height),
         };
 
         // The metadata's round floor can be lower than what the archives and the epocher justify.
@@ -243,8 +294,8 @@ where
         // find the next block archived with its finalization.
         //
         // That archived block raises the floor to its finalization round and covers the epochs
-        // ending at or below it. Init syncs a higher floor to the metadata, so a later start reads
-        // it even after the application retires those epochs.
+        // ending at or below it. Init syncs any buffered processed height or higher round floor to
+        // the metadata, so a later start reads them even after earlier epochs are retired.
         let (derived, witnessed) = Self::derive_cutoff(
             &finalizations_by_height,
             &finalized_blocks,
@@ -255,8 +306,14 @@ where
         .await;
         if derived > stream.cutoff() {
             stream.set_cutoff(derived);
-            stream = stream.sync().await.expect("restored round floor must sync");
         }
+
+        // Flush any buffered pending-anchor recovery, anchor advancement, or raised
+        // round floor in one sync. No-op when nothing was buffered.
+        stream = stream
+            .sync()
+            .await
+            .expect("restored stream metadata must sync");
         let last_processed =
             last_processed_height.map(|height| Self::processed(&finalized_blocks, height));
 
@@ -307,14 +364,28 @@ where
         )
     }
 
-    async fn ensure_genesis_anchor(
+    /// Stores and syncs `anchor` in finalized storage unless a matching block is already stored.
+    ///
+    /// A block already stored at the anchor's height must match it and is kept. A missing block is
+    /// skipped when `stale` holds the processed height that supersedes it. Otherwise, if
+    /// `pending`, the pending anchor marker is synced before the block is written, so a crash
+    /// before the caller syncs the advanced processed height finishes advancing on restart without
+    /// walking back from an uncertified local anchor.
+    async fn ensure_local_anchor(
         mut finalized_blocks: FB,
+        mut stream: Stream<E>,
         anchor: V::Block,
-        last_processed_height: Option<Height>,
+        stale: Option<Height>,
+        pending: bool,
         strategy: &T,
-    ) -> FB {
+    ) -> (FB, Stream<E>) {
         let anchor_height = anchor.height();
         let anchor_commitment = V::commitment(&anchor);
+        let kind = if anchor_height.is_zero() {
+            "genesis"
+        } else {
+            "anchor"
+        };
         match finalized_blocks
             .get(ArchiveID::Index(anchor_height.get()))
             .await
@@ -324,37 +395,40 @@ where
                 assert_eq!(
                     stored.height(),
                     anchor_height,
-                    "stored genesis block height mismatch"
+                    "stored {kind} block height mismatch"
                 );
                 assert!(
                     V::commitment(&stored) == anchor_commitment,
-                    "stored genesis block does not match configured anchor"
+                    "stored {kind} block does not match configured anchor"
                 );
+                (finalized_blocks, stream)
             }
             Ok(None) => {
-                if let Some(existing) =
-                    last_processed_height.filter(|height| anchor_height < *height)
-                {
+                if let Some(existing) = stale {
                     warn!(
                         height = %anchor_height,
                         %existing,
                         "ignoring stale anchor"
                     );
-                    return finalized_blocks;
+                    return (finalized_blocks, stream);
                 }
 
+                if pending {
+                    stream.set_pending_anchor(anchor_height);
+                    stream = stream.sync().await.expect("failed to sync pending anchor");
+                }
                 finalized_blocks = finalized_blocks
                     .put(anchor.digest(), &anchor.into())
                     .await
-                    .expect("failed to store startup anchor")
+                    .expect("failed to store local anchor")
                     .sync()
                     .await
-                    .expect("failed to sync startup anchor");
-                debug!(height = %anchor_height, "stored genesis block");
+                    .expect("failed to sync local anchor");
+                debug!(height = %anchor_height, kind, "stored local anchor");
+                (finalized_blocks, stream)
             }
-            Err(err) => panic!("failed to check startup anchor: {err}"),
+            Err(err) => panic!("failed to check local anchor: {err}"),
         }
-        finalized_blocks
     }
 
     /// Start the actor.
@@ -368,9 +442,9 @@ where
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                PublicKey = <P::Scheme as Verifier>::PublicKey,
+                Name = <P::Verifier as Verifier>::Name,
             >,
-        Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
     {
         let mut actor = Box::new(self);
         spawn_cell!(actor.context, actor.run(application, buffer, resolver))
@@ -386,12 +460,12 @@ where
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                PublicKey = <P::Scheme as Verifier>::PublicKey,
+                Name = <P::Verifier as Verifier>::Name,
             >,
     {
         self.start(
             application,
-            NoBuffer::<<P::Scheme as Verifier>::PublicKey>::new(),
+            NoBuffer::<<P::Verifier as Verifier>::Name>::new(),
             resolver,
         )
     }
@@ -406,9 +480,9 @@ where
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                PublicKey = <P::Scheme as Verifier>::PublicKey,
+                Name = <P::Verifier as Verifier>::Name,
             >,
-        Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
     {
         // Create a local pool for waiter futures.
         let mut waiters = AbortablePool::<Result<V::Block, SubscriptionKeyFor<V>>>::default();
@@ -631,7 +705,7 @@ where
     /// Handles a single mailbox message from local consensus/application callers.
     async fn handle_mailbox_message<Buf, R>(
         mut self: Box<Self>,
-        message: Message<P::Scheme, V>,
+        message: Message<P::Verifier, V>,
         resolver: &mut R,
         waiters: &mut AbortablePool<'_, Result<V::Block, SubscriptionKeyFor<V>>>,
         syncs: &mut Pool<'_, PooledSync>,
@@ -639,11 +713,11 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
         R: TargetedResolver<
                 Key = ResolverRequestFor<V>,
                 Subscriber = Annotation,
-                PublicKey = <P::Scheme as Verifier>::PublicKey,
+                Name = <P::Verifier as Verifier>::Name,
             >,
     {
         if message.response_closed() {
@@ -993,6 +1067,12 @@ where
                     .install_floor(finalization, resolver, buffer, waiters, application)
                     .await;
             }
+            Message::SetAnchor { anchor, ack, .. } => {
+                self = self
+                    .install_anchor(anchor, resolver, buffer, application)
+                    .await;
+                ack.send_lossy(());
+            }
             Message::Prune { height, .. } => {
                 // Only allow pruning at or below the current floor.
                 if height > self.floor.processed_height() {
@@ -1018,7 +1098,7 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
         R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     {
         let mut handled = false;
@@ -1254,17 +1334,97 @@ where
             .insert(span, key, response, waiters, buffer);
     }
 
+    /// Stores a locally trusted anchor block and advances the processed floor without pruning.
+    async fn install_anchor<Buf, R>(
+        mut self: Box<Self>,
+        anchor: V::Block,
+        resolver: &mut R,
+        buffer: &mut Buf,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+    ) -> Box<Self>
+    where
+        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
+        R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+    {
+        let height = anchor.height();
+        assert!(
+            height.get() < u64::MAX,
+            "anchor height must have a successor"
+        );
+
+        // Store the local anchor block in finalized storage. A live anchor at or below the
+        // processed height changes nothing once any block stored at its height matches it.
+        let existing_processed = self.floor.processed().map(Processed::height);
+        let advances = existing_processed.is_none_or(|existing| height > existing);
+        (self.finalized_blocks, self.stream) = Self::ensure_local_anchor(
+            self.finalized_blocks,
+            self.stream,
+            anchor.clone(),
+            existing_processed.filter(|existing| height <= *existing),
+            advances,
+            &self.strategy,
+        )
+        .await;
+
+        if !advances {
+            return self;
+        }
+
+        // Make both finalization archives durable before deriving the round floor. The anchor may
+        // already be present as a buffered write, and a buffered finalization above it must not
+        // raise the persisted floor before it is durable.
+        self = self.sync_finalized().await;
+        self.block_subscriptions.notify(&anchor);
+
+        // Supersede any pending floor transition and drop acks, staged blocks, and certified
+        // entries at or below the anchor while preserving in-flight acks strictly above it.
+        self.floor.clear_pending();
+        self.pending_acks.retain_above(height);
+        self.staged.retain(height.next());
+        self.certified.retain(height.next());
+        self.stream.clear_pending_anchor();
+        self.update_processed(Processed::Block(height), resolver);
+
+        // Derive the round floor from the archives as a restart does, so both agree.
+        let (derived, witnessed) = Self::derive_cutoff(
+            &self.finalizations_by_height,
+            &self.finalized_blocks,
+            Some(height),
+            &self.epocher,
+            &self.strategy,
+        )
+        .await;
+        self = self
+            .witness_round(height, witnessed, buffer, application, resolver)
+            .await
+            .raise_cutoff(derived, buffer, application, resolver)
+            .await;
+        self.stream = self
+            .stream
+            .sync()
+            .await
+            .expect("failed to sync anchor metadata");
+
+        // Repair any gaps now reachable above the anchor and dispatch ready blocks.
+        let repaired;
+        (self, repaired) = self.try_repair_gaps(buffer, resolver, application).await;
+        if repaired {
+            self = self.sync_finalized().await;
+        }
+        self.try_dispatch_blocks(application).await
+    }
+
     /// Verifies and installs a floor, awaiting the anchor block from the buffer or peers if needed.
     async fn install_floor<Buf, R>(
         mut self: Box<Self>,
-        finalization: Finalization<P::Scheme, V::Commitment>,
+        finalization: Finalization<P::Verifier, V::Commitment>,
         resolver: &mut R,
         buffer: &mut Buf,
         waiters: &mut AbortablePool<'_, Result<V::Block, SubscriptionKeyFor<V>>>,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, PublicKey = <P::Scheme as Verifier>::PublicKey>,
+        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
         R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     {
         let round = finalization.round();
@@ -1391,7 +1551,7 @@ where
     /// Applies the floor transition that `finalization` announces using its anchor block.
     async fn apply_floor<Buf: Buffer<V>>(
         mut self: Box<Self>,
-        finalization: Finalization<P::Scheme, V::Commitment>,
+        finalization: Finalization<P::Verifier, V::Commitment>,
         block: V::Block,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
@@ -1499,7 +1659,7 @@ where
     async fn handle_deliver<Buf: Buffer<V>>(
         mut self: Box<Self>,
         message: ResolverDelivery<V>,
-        delivers: &mut Vec<PendingVerification<P::Scheme, V>>,
+        delivers: &mut Vec<PendingVerification<P::Verifier, V>>,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
@@ -1660,10 +1820,10 @@ where
                 });
             }
             Key::Notarized { round } => {
-                // The payload check below needs the epoch's participant set, so a
-                // scope without the full scheme counts as unavailable and the key is
+                // The payload check below reads the epoch's own verifier, so a
+                // verify-only scope counts as unavailable and the key is
                 // retired without crediting or blaming its source.
-                let Some(scheme) = self.provider.scheme(round.epoch()) else {
+                let Some(verifier) = self.provider.verifier(round.epoch()) else {
                     debug!(
                         ?round,
                         floor = %self.floor.processed_height(),
@@ -1672,7 +1832,7 @@ where
                     response.send_lossy(Outcome::Ignored);
                     return self;
                 };
-                let certificate_codec_config = scheme.certificate_codec_config();
+                let certificate_codec_config = verifier.certificate_codec_config();
                 let Ok(notarization) =
                     Notarization::read_cfg(&mut value, &certificate_codec_config)
                 else {
@@ -1687,13 +1847,13 @@ where
                     return self;
                 }
 
-                // The payload must be valid under the epoch's scheme.
-                if !V::check_payload(scheme.as_ref(), notarization.proposal.payload) {
+                // The payload must be valid under the epoch's verifier.
+                if !V::check_payload(verifier.as_ref(), notarization.proposal.payload) {
                     response.send_lossy(Outcome::Invalid);
                     return self;
                 }
                 delivers.push(PendingVerification::Notarized {
-                    scoped: Scoped::scheme(scheme),
+                    scoped: Scoped::full(verifier),
                     notarization,
                     block: value,
                     response,
@@ -1707,7 +1867,7 @@ where
     #[tracing::instrument(name = "marshal.actor.verify_delivered", level = "info", skip_all, fields(count = delivers.len().traced()))]
     async fn verify_delivered<Buf: Buffer<V>>(
         mut self: Box<Self>,
-        mut delivers: Vec<PendingVerification<P::Scheme, V>>,
+        mut delivers: Vec<PendingVerification<P::Verifier, V>>,
         buffer: &mut Buf,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
@@ -1894,7 +2054,7 @@ where
     }
 
     /// Returns the epoch containing `height` and the scope that verifies its certificates.
-    fn scoped_for_height(&self, height: Height) -> Option<(Epoch, Scoped<P::Scheme>)> {
+    fn scoped_for_height(&self, height: Height) -> Option<(Epoch, Scoped<P::Verifier>)> {
         let epoch = self.epocher.containing(height)?.epoch();
         let scoped = self.provider.scoped(epoch)?;
         Some((epoch, scoped))
@@ -2115,7 +2275,7 @@ where
     async fn get_finalization_by_height(
         &self,
         height: Height,
-    ) -> Option<Finalization<P::Scheme, V::Commitment>> {
+    ) -> Option<Finalization<P::Verifier, V::Commitment>> {
         match self
             .finalizations_by_height
             .get(ArchiveID::Index(height.get()))
@@ -2139,7 +2299,7 @@ where
     async fn find_finalization(
         &self,
         height: Height,
-    ) -> Option<Finalization<P::Scheme, V::Commitment>> {
+    ) -> Option<Finalization<P::Verifier, V::Commitment>> {
         if let Some(proof) = self.get_finalization_by_height(height).await {
             return Some(proof);
         }
@@ -2200,7 +2360,7 @@ where
         mut self: Box<Self>,
         height: Height,
         block: &V::Block,
-        finalization: Option<Finalization<P::Scheme, V::Commitment>>,
+        finalization: Option<Finalization<P::Verifier, V::Commitment>>,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> (Box<Self>, bool) {
         let digest = block.digest();

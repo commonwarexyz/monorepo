@@ -1,9 +1,12 @@
 #![no_main]
 
-use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519::PrivateKey};
+use commonware_cryptography::{
+    ChaCha20Poly1305, Signer,
+    ed25519::{PrivateKey, PublicKey},
+};
 use commonware_runtime::{Runner, Spawner, Supervisor as _, deterministic, mocks};
 use commonware_stream::{
-    Upgrader as _,
+    Entry as _, SakeCups, SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
     sake::{self, Sake, X25519},
     utils::Timeout,
@@ -94,6 +97,29 @@ impl<'a> arbitrary::Arbitrary<'a> for FuzzInput {
     }
 }
 
+/// Returns the suite `upgrader` holds for a peer named by its key `peer` at the given SAKE and
+/// CUPS versions: the suite of a keyed entry at V0 and V1, and under V2 the suite a named entry
+/// makes with the key.
+fn suite_of(
+    upgrader: &SakeCups<PublicKey, ChaCha20Poly1305>,
+    peer: PublicKey,
+    sake: sake::Version,
+    cups: cups::Version,
+) -> SakeCupsSuite {
+    let keyed = |sake| {
+        upgrader
+            .keyed::<PublicKey, _>(X25519, sake, cups)
+            .suite(&())
+    };
+    match sake {
+        sake::Version::V0 => keyed(sake::Legacy::V0),
+        sake::Version::V1 => keyed(sake::Legacy::V1),
+        sake::Version::V2(scheme) => upgrader
+            .named::<PublicKey, _>(X25519, scheme, cups)
+            .suite(&peer),
+    }
+}
+
 fn fuzz(input: FuzzInput) {
     let executor = deterministic::Runner::default();
     executor.start(|context| async move {
@@ -109,25 +135,33 @@ fn fuzz(input: FuzzInput) {
         let (listener_sink, dialer_stream) = mocks::Channel::init();
 
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: dialer_signer.clone(),
-                kem: X25519,
+            Sake::new(
+                dialer_signer.public_key(),
                 synchrony_bound,
                 max_handshake_age,
-                version: input.sake,
-            },
+            )
+            .with(dialer_signer.clone(), X25519),
+        );
+        let suite = suite_of(
+            &dialer_handshake,
+            listener_signer.public_key(),
+            input.sake,
             input.cups,
         );
         let dialer_handshake = Timeout::new(dialer_handshake, handshake_timeout);
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: listener_signer.clone(),
-                kem: X25519,
+            Sake::new(
+                listener_signer.public_key(),
                 synchrony_bound,
                 max_handshake_age,
-                version: input.sake,
-            },
+            )
+            .with(listener_signer.clone(), X25519),
+        );
+        let listener_suite = suite_of(
+            &listener_handshake,
+            dialer_signer.public_key(),
+            input.sake,
             input.cups,
         );
         let listener_handshake = Timeout::new(listener_handshake, handshake_timeout);
@@ -140,7 +174,7 @@ fn fuzz(input: FuzzInput) {
                         context,
                         &listener_namespace,
                         max_message_size,
-                        |_| async { true },
+                        |_| async move { vec![listener_suite].into() },
                         listener_stream,
                         listener_sink,
                     )
@@ -148,19 +182,21 @@ fn fuzz(input: FuzzInput) {
             }
         });
 
-        let (mut dialer_sender, mut dialer_receiver) = dialer_handshake
+        let (_, mut dialer_sender, mut dialer_receiver) = dialer_handshake
             .dial(
                 context.child("dialer"),
                 &input.namespace,
                 max_message_size,
                 listener_signer.public_key(),
+                suite,
+                None,
                 dialer_stream,
                 dialer_sink,
             )
             .await
             .unwrap();
 
-        let (listener_peer, mut listener_sender, mut listener_receiver) =
+        let (listener_peer, _, _, mut listener_sender, mut listener_receiver) =
             listener_handle.await.unwrap().unwrap();
         assert_eq!(listener_peer, dialer_signer.public_key());
 

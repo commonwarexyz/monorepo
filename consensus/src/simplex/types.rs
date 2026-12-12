@@ -8,22 +8,22 @@ use crate::{
 use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, Write};
 use commonware_cryptography::{
-    Digest, PublicKey,
-    certificate::{AssemblyError, Attestation, Scheme},
+    Digest,
+    certificate::{AssemblyError, Attestation, Scheme, ScopeCfg, Verifier},
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{iter::NonEmpty, max, non_empty};
+use commonware_utils::{Array, iter::NonEmpty, max, non_empty};
 use rand_core::CryptoRng;
 use std::{fmt::Debug, hash::Hash};
 
 /// Context is a collection of metadata from consensus about a given payload.
 /// It provides information about the current epoch/view and the parent payload that new proposals are built on.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Context<D: Digest, P: PublicKey> {
+pub struct Context<D: Digest, N: Array> {
     /// Current round of consensus.
     pub round: Round,
     /// Leader of the current round.
-    pub leader: P,
+    pub leader: N,
     /// Parent the payload is built on.
     ///
     /// When the current view is not a term start, the parent must be the immediately
@@ -44,19 +44,19 @@ pub struct Context<D: Digest, P: PublicKey> {
     pub parent: (View, D),
 }
 
-impl<D: Digest, P: PublicKey> Epochable for Context<D, P> {
+impl<D: Digest, N: Array> Epochable for Context<D, N> {
     fn epoch(&self) -> Epoch {
         self.round.epoch()
     }
 }
 
-impl<D: Digest, P: PublicKey> Viewable for Context<D, P> {
+impl<D: Digest, N: Array> Viewable for Context<D, N> {
     fn view(&self) -> View {
         self.round.view()
     }
 }
 
-impl<D: Digest, P: PublicKey> Write for Context<D, P> {
+impl<D: Digest, N: Array> Write for Context<D, N> {
     fn write(&self, buf: &mut impl BufMut) {
         self.round.write(buf);
         self.leader.write(buf);
@@ -64,22 +64,22 @@ impl<D: Digest, P: PublicKey> Write for Context<D, P> {
     }
 }
 
-impl<D: Digest, P: PublicKey> EncodeSize for Context<D, P> {
+impl<D: Digest, N: Array> EncodeSize for Context<D, N> {
     fn encode_size(&self) -> usize {
         self.round.encode_size() + self.leader.encode_size() + self.parent.encode_size()
     }
 }
 
-impl<D: Digest, P: PublicKey> MaxEncodeSize for Context<D, P> {
-    const MAX_ENCODE_SIZE: usize = Round::MAX_ENCODE_SIZE + P::SIZE + <(View, D)>::MAX_ENCODE_SIZE;
+impl<D: Digest, N: Array> MaxEncodeSize for Context<D, N> {
+    const MAX_ENCODE_SIZE: usize = Round::MAX_ENCODE_SIZE + N::SIZE + <(View, D)>::MAX_ENCODE_SIZE;
 }
 
-impl<D: Digest, P: PublicKey> Read for Context<D, P> {
+impl<D: Digest, N: Array> Read for Context<D, N> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, Error> {
         let round = Round::read(reader)?;
-        let leader = P::read(reader)?;
+        let leader = N::read(reader)?;
         let parent = <(View, D)>::read_cfg(reader, &((), ()))?;
 
         Ok(Self {
@@ -91,15 +91,15 @@ impl<D: Digest, P: PublicKey> Read for Context<D, P> {
 }
 
 #[cfg(feature = "arbitrary")]
-impl<D: Digest, P: PublicKey> arbitrary::Arbitrary<'_> for Context<D, P>
+impl<D: Digest, N: Array> arbitrary::Arbitrary<'_> for Context<D, N>
 where
     D: for<'a> arbitrary::Arbitrary<'a>,
-    P: for<'a> arbitrary::Arbitrary<'a>,
+    N: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         Ok(Self {
             round: Round::arbitrary(u)?,
-            leader: P::arbitrary(u)?,
+            leader: N::arbitrary(u)?,
             parent: (View::arbitrary(u)?, D::arbitrary(u)?),
         })
     }
@@ -423,7 +423,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Certificate<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Read for Certificate<S, D> {
+impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Certificate<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -564,7 +564,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Artifact<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Read for Artifact<S, D> {
+impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Artifact<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -939,14 +939,14 @@ where
 /// randomness seed in the certificate. For threshold signatures, the seed can be accessed
 /// via [`super::scheme::bls12381_threshold::vrf::Seedable::seed`].
 #[derive(Clone, Debug)]
-pub struct Notarization<S: Scheme, D: Digest> {
+pub struct Notarization<S: Verifier, D: Digest> {
     /// The proposal that has been notarized.
     pub proposal: Proposal<D>,
     /// The recovered certificate for the proposal.
     pub certificate: S::Certificate,
 }
 
-impl<S: Scheme, D: Digest> Notarization<S, D> {
+impl<S: Verifier, D: Digest> Notarization<S, D> {
     /// Returns an upper bound on the encoded size of a notarization for a committee of at most
     /// `participants`.
     pub fn max_encode_size(participants: u32) -> usize {
@@ -961,6 +961,7 @@ impl<S: Scheme, D: Digest> Notarization<S, D> {
         strategy: &impl Strategy,
     ) -> Result<Self, AssemblyError>
     where
+        S: Scheme,
         I: Iterator<Item = Notarize<S, D>> + Send,
     {
         let (first, notarizes) = notarizes.into_parts();
@@ -985,6 +986,7 @@ impl<S: Scheme, D: Digest> Notarization<S, D> {
         strategy: &impl Strategy,
     ) -> Result<Self, AssemblyError>
     where
+        S: Scheme,
         I: Iterator<Item = &'a Notarize<S, D>> + Send,
     {
         Self::from_owned_notarizes(
@@ -994,7 +996,7 @@ impl<S: Scheme, D: Digest> Notarization<S, D> {
         )
     }
 
-    /// Verifies the notarization certificate against the provided signing scheme.
+    /// Verifies the notarization certificate with the provided verifier.
     ///
     /// This ensures that the certificate is valid for the claimed proposal.
     pub fn verify<R: CryptoRng>(
@@ -1019,40 +1021,42 @@ impl<S: Scheme, D: Digest> Notarization<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> PartialEq for Notarization<S, D> {
+impl<S: Verifier, D: Digest> PartialEq for Notarization<S, D> {
     fn eq(&self, other: &Self) -> bool {
         self.proposal == other.proposal && self.certificate == other.certificate
     }
 }
 
-impl<S: Scheme, D: Digest> Eq for Notarization<S, D> {}
+impl<S: Verifier, D: Digest> Eq for Notarization<S, D> {}
 
-impl<S: Scheme, D: Digest> Hash for Notarization<S, D> {
+impl<S: Verifier, D: Digest> Hash for Notarization<S, D> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.proposal.hash(state);
         self.certificate.hash(state);
     }
 }
 
-impl<S: Scheme, D: Digest> Write for Notarization<S, D> {
+impl<S: Verifier, D: Digest> Write for Notarization<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         self.proposal.write(writer);
         self.certificate.write(writer);
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for Notarization<S, D> {
+impl<S: Verifier, D: Digest> EncodeSize for Notarization<S, D> {
     fn encode_size(&self) -> usize {
         self.proposal.encode_size() + self.certificate.encode_size()
     }
 }
 
-impl<S: Scheme, D: Digest> Read for Notarization<S, D> {
+impl<S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Notarization<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
+        // The proposal names the epoch. A multi-era config resolves it before reading the cert.
         let proposal = Proposal::read(reader)?;
-        let certificate = S::Certificate::read_cfg(reader, cfg)?;
+        let cfg = cfg.for_scope(proposal.round.epoch())?;
+        let certificate = S::Certificate::read_cfg(reader, &cfg)?;
 
         Ok(Self {
             proposal,
@@ -1061,20 +1065,20 @@ impl<S: Scheme, D: Digest> Read for Notarization<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Epochable for Notarization<S, D> {
+impl<S: Verifier, D: Digest> Epochable for Notarization<S, D> {
     fn epoch(&self) -> Epoch {
         self.proposal.epoch()
     }
 }
 
-impl<S: Scheme, D: Digest> Viewable for Notarization<S, D> {
+impl<S: Verifier, D: Digest> Viewable for Notarization<S, D> {
     fn view(&self) -> View {
         self.proposal.view()
     }
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for Notarization<S, D>
+impl<S: Verifier, D: Digest> arbitrary::Arbitrary<'_> for Notarization<S, D>
 where
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
     D: for<'a> arbitrary::Arbitrary<'a>,
@@ -1210,14 +1214,14 @@ where
 /// term without finalizing a block (the next view when `term_length` is 1);
 /// a nullification covers the nullified view and the rest of its term.
 #[derive(Clone, Debug)]
-pub struct Nullification<S: Scheme> {
+pub struct Nullification<S: Verifier> {
     /// The round in which this nullification is made.
     pub round: Round,
     /// The recovered certificate for the nullification.
     pub certificate: S::Certificate,
 }
 
-impl<S: Scheme> Nullification<S> {
+impl<S: Verifier> Nullification<S> {
     /// Returns an upper bound on the encoded size of a nullification for a committee of at most
     /// `participants`.
     pub fn max_encode_size(participants: u32) -> usize {
@@ -1232,6 +1236,7 @@ impl<S: Scheme> Nullification<S> {
         strategy: &impl Strategy,
     ) -> Result<Self, AssemblyError>
     where
+        S: Scheme,
         I: Iterator<Item = Nullify<S>> + Send,
     {
         let (first, nullifies) = nullifies.into_parts();
@@ -1252,6 +1257,7 @@ impl<S: Scheme> Nullification<S> {
         strategy: &impl Strategy,
     ) -> Result<Self, AssemblyError>
     where
+        S: Scheme,
         I: Iterator<Item = &'a Nullify<S>> + Send,
     {
         Self::from_owned_nullifies(
@@ -1261,7 +1267,7 @@ impl<S: Scheme> Nullification<S> {
         )
     }
 
-    /// Verifies the nullification certificate against the provided signing scheme.
+    /// Verifies the nullification certificate with the provided verifier.
     ///
     /// This ensures that the certificate is valid for the claimed round.
     pub fn verify<R: CryptoRng, D: Digest>(
@@ -1284,59 +1290,61 @@ impl<S: Scheme> Nullification<S> {
     }
 }
 
-impl<S: Scheme> PartialEq for Nullification<S> {
+impl<S: Verifier> PartialEq for Nullification<S> {
     fn eq(&self, other: &Self) -> bool {
         self.round == other.round && self.certificate == other.certificate
     }
 }
 
-impl<S: Scheme> Eq for Nullification<S> {}
+impl<S: Verifier> Eq for Nullification<S> {}
 
-impl<S: Scheme> Hash for Nullification<S> {
+impl<S: Verifier> Hash for Nullification<S> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.round.hash(state);
         self.certificate.hash(state);
     }
 }
 
-impl<S: Scheme> Write for Nullification<S> {
+impl<S: Verifier> Write for Nullification<S> {
     fn write(&self, writer: &mut impl BufMut) {
         self.round.write(writer);
         self.certificate.write(writer);
     }
 }
 
-impl<S: Scheme> EncodeSize for Nullification<S> {
+impl<S: Verifier> EncodeSize for Nullification<S> {
     fn encode_size(&self) -> usize {
         self.round.encode_size() + self.certificate.encode_size()
     }
 }
 
-impl<S: Scheme> Read for Nullification<S> {
+impl<S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>> Read for Nullification<S> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
+        // The round names the epoch. A multi-era config resolves it before reading the cert.
         let round = Round::read(reader)?;
-        let certificate = S::Certificate::read_cfg(reader, cfg)?;
+        let cfg = cfg.for_scope(round.epoch())?;
+        let certificate = S::Certificate::read_cfg(reader, &cfg)?;
 
         Ok(Self { round, certificate })
     }
 }
 
-impl<S: Scheme> Epochable for Nullification<S> {
+impl<S: Verifier> Epochable for Nullification<S> {
     fn epoch(&self) -> Epoch {
         self.round.epoch()
     }
 }
 
-impl<S: Scheme> Viewable for Nullification<S> {
+impl<S: Verifier> Viewable for Nullification<S> {
     fn view(&self) -> View {
         self.round.view()
     }
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme> arbitrary::Arbitrary<'_> for Nullification<S>
+impl<S: Verifier> arbitrary::Arbitrary<'_> for Nullification<S>
 where
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
 {
@@ -1486,14 +1494,14 @@ where
 /// randomness seed in the certificate. For threshold signatures, the seed can be accessed
 /// via [`super::scheme::bls12381_threshold::vrf::Seedable::seed`].
 #[derive(Clone, Debug)]
-pub struct Finalization<S: Scheme, D: Digest> {
+pub struct Finalization<S: Verifier, D: Digest> {
     /// The proposal that has been finalized.
     pub proposal: Proposal<D>,
     /// The recovered certificate for the proposal.
     pub certificate: S::Certificate,
 }
 
-impl<S: Scheme, D: Digest> Finalization<S, D> {
+impl<S: Verifier, D: Digest> Finalization<S, D> {
     /// Returns an upper bound on the encoded size of a finalization for a committee of at most
     /// `participants`.
     pub fn max_encode_size(participants: u32) -> usize {
@@ -1508,6 +1516,7 @@ impl<S: Scheme, D: Digest> Finalization<S, D> {
         strategy: &impl Strategy,
     ) -> Result<Self, AssemblyError>
     where
+        S: Scheme,
         I: Iterator<Item = Finalize<S, D>> + Send,
     {
         let (first, finalizes) = finalizes.into_parts();
@@ -1532,6 +1541,7 @@ impl<S: Scheme, D: Digest> Finalization<S, D> {
         strategy: &impl Strategy,
     ) -> Result<Self, AssemblyError>
     where
+        S: Scheme,
         I: Iterator<Item = &'a Finalize<S, D>> + Send,
     {
         Self::from_owned_finalizes(
@@ -1541,7 +1551,7 @@ impl<S: Scheme, D: Digest> Finalization<S, D> {
         )
     }
 
-    /// Verifies the finalization certificate against the provided signing scheme.
+    /// Verifies the finalization certificate with the provided verifier.
     ///
     /// This ensures that the certificate is valid for the claimed proposal.
     pub fn verify<R: CryptoRng>(
@@ -1566,40 +1576,42 @@ impl<S: Scheme, D: Digest> Finalization<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> PartialEq for Finalization<S, D> {
+impl<S: Verifier, D: Digest> PartialEq for Finalization<S, D> {
     fn eq(&self, other: &Self) -> bool {
         self.proposal == other.proposal && self.certificate == other.certificate
     }
 }
 
-impl<S: Scheme, D: Digest> Eq for Finalization<S, D> {}
+impl<S: Verifier, D: Digest> Eq for Finalization<S, D> {}
 
-impl<S: Scheme, D: Digest> Hash for Finalization<S, D> {
+impl<S: Verifier, D: Digest> Hash for Finalization<S, D> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.proposal.hash(state);
         self.certificate.hash(state);
     }
 }
 
-impl<S: Scheme, D: Digest> Write for Finalization<S, D> {
+impl<S: Verifier, D: Digest> Write for Finalization<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         self.proposal.write(writer);
         self.certificate.write(writer);
     }
 }
 
-impl<S: Scheme, D: Digest> EncodeSize for Finalization<S, D> {
+impl<S: Verifier, D: Digest> EncodeSize for Finalization<S, D> {
     fn encode_size(&self) -> usize {
         self.proposal.encode_size() + self.certificate.encode_size()
     }
 }
 
-impl<S: Scheme, D: Digest> Read for Finalization<S, D> {
+impl<S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Finalization<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
+        // The proposal names the epoch. A multi-era config resolves it before reading the cert.
         let proposal = Proposal::read(reader)?;
-        let certificate = S::Certificate::read_cfg(reader, cfg)?;
+        let cfg = cfg.for_scope(proposal.round.epoch())?;
+        let certificate = S::Certificate::read_cfg(reader, &cfg)?;
 
         Ok(Self {
             proposal,
@@ -1608,20 +1620,20 @@ impl<S: Scheme, D: Digest> Read for Finalization<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Epochable for Finalization<S, D> {
+impl<S: Verifier, D: Digest> Epochable for Finalization<S, D> {
     fn epoch(&self) -> Epoch {
         self.proposal.epoch()
     }
 }
 
-impl<S: Scheme, D: Digest> Viewable for Finalization<S, D> {
+impl<S: Verifier, D: Digest> Viewable for Finalization<S, D> {
     fn view(&self) -> View {
         self.proposal.view()
     }
 }
 
 #[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for Finalization<S, D>
+impl<S: Verifier, D: Digest> arbitrary::Arbitrary<'_> for Finalization<S, D>
 where
     S::Certificate: for<'a> arbitrary::Arbitrary<'a>,
     D: for<'a> arbitrary::Arbitrary<'a>,
@@ -1633,6 +1645,52 @@ where
             proposal,
             certificate,
         })
+    }
+}
+
+/// The certificates among the activities of [Activity], for a reporter on a type that only
+/// verifies.
+///
+/// ```text
+///   Activity<S: Scheme, D>          CertificateActivity<S: Verifier, D>
+///   Notarization                    Notarization
+///   Certification                   Certification
+///   Nullification                   Nullification
+///   Finalization                    Finalization
+///   votes and faults                (none: they carry signatures of S)
+/// ```
+///
+/// A verifier has no signature type, so it cannot name an [Activity]. [Activity::certificate]
+/// converts.
+#[derive(Clone, Debug)]
+pub enum CertificateActivity<S: Verifier, D: Digest> {
+    /// A recovered certificate for a notarization.
+    Notarization(Notarization<S, D>),
+    /// A notarization was locally certified.
+    Certification(Notarization<S, D>),
+    /// A recovered certificate for a nullification.
+    Nullification(Nullification<S>),
+    /// A recovered certificate for a finalization.
+    Finalization(Finalization<S, D>),
+}
+
+impl<S: Verifier, D: Digest> Epochable for CertificateActivity<S, D> {
+    fn epoch(&self) -> Epoch {
+        match self {
+            Self::Notarization(v) | Self::Certification(v) => v.epoch(),
+            Self::Nullification(v) => v.epoch(),
+            Self::Finalization(v) => v.epoch(),
+        }
+    }
+}
+
+impl<S: Verifier, D: Digest> Viewable for CertificateActivity<S, D> {
+    fn view(&self) -> View {
+        match self {
+            Self::Notarization(v) | Self::Certification(v) => v.view(),
+            Self::Nullification(v) => v.view(),
+            Self::Finalization(v) => v.view(),
+        }
     }
 }
 
@@ -1745,6 +1803,17 @@ impl<S: Scheme, D: Digest> Hash for Activity<S, D> {
 }
 
 impl<S: Scheme, D: Digest> Activity<S, D> {
+    /// Returns the certificate this activity carries, or None for a vote or a fault.
+    pub fn certificate(self) -> Option<CertificateActivity<S, D>> {
+        match self {
+            Self::Notarization(v) => Some(CertificateActivity::Notarization(v)),
+            Self::Certification(v) => Some(CertificateActivity::Certification(v)),
+            Self::Nullification(v) => Some(CertificateActivity::Nullification(v)),
+            Self::Finalization(v) => Some(CertificateActivity::Finalization(v)),
+            _ => None,
+        }
+    }
+
     /// Indicates whether the activity is guaranteed to have been verified by consensus.
     pub const fn verified(&self) -> bool {
         match self {
@@ -1849,7 +1918,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Activity<S, D> {
     }
 }
 
-impl<S: Scheme, D: Digest> Read for Activity<S, D> {
+impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Activity<S, D> {
     type Cfg = <S::Certificate as Read>::Cfg;
 
     fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, Error> {
@@ -2401,6 +2470,67 @@ mod tests {
     {
         let mut rng = TestRng::new(seed);
         fixture(&mut rng, namespace, n)
+    }
+
+    /// Checks that each certificate of an activity converts to the variant of its name in its
+    /// round, and that a vote converts to nothing.
+    #[test]
+    fn test_activity_certificate() {
+        let fixture = setup_seeded(5, 0, ed25519::fixture);
+        let schemes = &fixture.schemes;
+        let round = Round::new(Epoch::new(3), View::new(10));
+        let proposal = Proposal::new(round, View::new(5), sample_digest(1));
+
+        // Certify the proposal and the round with the votes of every participant.
+        let notarizes: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .collect();
+        let nullifies: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Nullify::sign::<Sha256>(scheme, round).unwrap())
+            .collect();
+        let finalizes: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .collect();
+        let notarization =
+            Notarization::from_notarizes(&schemes[0], non_empty![@notarizes.iter()], &Sequential)
+                .unwrap();
+        let nullification =
+            Nullification::from_nullifies(&schemes[0], non_empty![@nullifies.iter()], &Sequential)
+                .unwrap();
+        let finalization =
+            Finalization::from_finalizes(&schemes[0], non_empty![@finalizes.iter()], &Sequential)
+                .unwrap();
+
+        // Each certificate keeps its variant, its contents and its round.
+        let converted = [
+            Activity::Notarization(notarization.clone()).certificate(),
+            Activity::Certification(notarization.clone()).certificate(),
+            Activity::Nullification(nullification.clone()).certificate(),
+            Activity::Finalization(finalization.clone()).certificate(),
+        ]
+        .map(|certificate| certificate.expect("a certificate must convert"));
+        for certificate in &converted {
+            assert_eq!(certificate.epoch(), round.epoch());
+            assert_eq!(certificate.view(), round.view());
+        }
+        let [first, second, third, fourth] = converted;
+        assert!(matches!(first, CertificateActivity::Notarization(n) if n == notarization));
+        assert!(matches!(second, CertificateActivity::Certification(n) if n == notarization));
+        assert!(matches!(third, CertificateActivity::Nullification(n) if n == nullification));
+        assert!(matches!(fourth, CertificateActivity::Finalization(f) if f == finalization));
+
+        // A vote carries no certificate.
+        let votes = [
+            Activity::Notarize(notarizes[0].clone()),
+            Activity::Nullify(nullifies[0].clone()),
+            Activity::Finalize(finalizes[0].clone()),
+        ];
+        for vote in votes {
+            assert!(vote.certificate().is_none());
+        }
     }
 
     #[test]

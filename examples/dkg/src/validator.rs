@@ -3,13 +3,13 @@
 use crate::{
     application::App,
     bootstrap,
-    config::{NetworkConfig, NodeConfig},
+    config::{NetworkConfig, NodeConfig, Oracle},
     types::{
         self, BACKFILL_CHANNEL, BLOCKS_PER_EPOCH, BROADCAST_CHANNEL, Block, CERTIFICATE_CHANNEL,
-        DKG_CHANNEL, DKG_PROBE_CHANNEL, DynamicProvider, IO_BUFFER_SIZE, ITEMS_PER_SECTION,
-        LogReporter, MAILBOX_SIZE, MAX_PARTICIPANTS, MAX_SUPPORTED_MODE, MESSAGE_RATE, NAMESPACE,
-        PAGE_CACHE_SIZE, PAGE_SIZE, Participants, Partition, QMDB_CHANNEL, RESOLVER_CHANNEL,
-        REVEAL, Registrar, SHARING_MODE, Scheme, Secrets, VOTE_CHANNEL,
+        CertificateVerifier, DKG_CHANNEL, DKG_PROBE_CHANNEL, DynamicProvider, IO_BUFFER_SIZE,
+        ITEMS_PER_SECTION, LogReporter, MAILBOX_SIZE, MAX_PARTICIPANTS, MAX_SUPPORTED_MODE,
+        MESSAGE_RATE, NAMESPACE, PAGE_CACHE_SIZE, PAGE_SIZE, Participants, Partition, QMDB_CHANNEL,
+        RESOLVER_CHANNEL, REVEAL, Registrar, SHARING_MODE, Scheme, Secrets, VOTE_CHANNEL,
     },
 };
 use clap::Args;
@@ -30,7 +30,8 @@ use commonware_consensus::{
     types::{Epoch, FixedEpocher, ViewDelta},
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305, Digested, bls12381::primitives::variant::MinSig, ed25519, sha256::Sha256,
+    ChaCha20Poly1305, Digested, Signer as _, bls12381::primitives::variant::MinSig, ed25519,
+    sha256::Sha256,
 };
 use commonware_glue::{
     dkg::{
@@ -46,15 +47,12 @@ use commonware_glue::{
     },
 };
 use commonware_macros::boxed;
-use commonware_p2p::authenticated::{
-    self,
-    discovery::{self, Oracle},
-};
+use commonware_p2p::authenticated::{self, discovery};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Handle, Spawner, Supervisor as _, buffer::paged::CacheRef, tokio};
 use commonware_storage::{archive::prunable, translator::TwoCap};
 use commonware_stream::{
-    cups::{self, Cups},
+    cups::Cups,
     sake::{self, Sake},
 };
 use commonware_utils::{NZDuration, NZUsize, sequence::Unit};
@@ -96,20 +94,20 @@ pub async fn run(context: tokio::Context, args: Validator) {
     let local = node.public_key();
     let partition_prefix = "validator";
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
-    let bootstrappers = network.bootstrappers(&local);
+    let upgrader = Cups::<_, ChaCha20Poly1305>::new(
+        Sake::new(
+            node.signer.public_key(),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .with(node.signer.clone(), sake::X25519),
+    );
+    let entry = NetworkConfig::entry(&upgrader);
+    let bootstrappers = network.bootstrappers(&local, &entry);
     let max_peers_per_set = authenticated::peer_set_limit(&network.participants, &local);
 
     let p2p_config = discovery::Config::local(
-        Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: node.signer.clone(),
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
-        ),
+        upgrader,
         &[NAMESPACE, b"_P2P"].concat(),
         node.listen,
         node.dial,
@@ -120,6 +118,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
     );
 
     let (mut p2p, oracle) = discovery::Network::new(context.child("network"), p2p_config);
+    let oracle = Oracle::new(oracle, entry);
 
     // Channel rates are enforced independently per peer. The network derives each shared inbound
     // mailbox capacity from the retained-peer bound and quota burst size.
@@ -149,7 +148,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
     let resolver = marshal_resolver::init(
         context.child("marshal_resolver"),
         marshal_resolver::Config {
-            public_key: local.clone(),
+            name: local.clone(),
             peer_provider: oracle.clone(),
             blocker: oracle.clone(),
             mailbox_size: MAILBOX_SIZE,
@@ -164,7 +163,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
     let (broadcast_engine, buffer) = buffered::Engine::new(
         context.child("broadcast"),
         buffered::Config {
-            public_key: local.clone(),
+            name: local.clone(),
             mailbox_size: MAILBOX_SIZE,
             deque_size: 16,
             priority: false,
@@ -201,7 +200,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
     )
     .await;
     let stateful_startup = context.child("stateful_startup");
-    let mut plan = SyncPlan::init(stateful_startup.child("plan"), partition_prefix).await;
+    let mut plan = SyncPlan::init(stateful_startup.child("plan"), partition_prefix, ()).await;
     let (probe_actor, probe_mailbox) = probe::Actor::new(probe_config(
         context.child("dkg_probe"),
         oracle.clone(),
@@ -287,6 +286,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
             max_participants: MAX_PARTICIPANTS,
             max_supported_mode: MAX_SUPPORTED_MODE,
             block_codec_config: (),
+            certificate_codec_config: Scheme::certificate_codec_config_unbounded(),
         },
         state_sync,
     )
@@ -418,17 +418,10 @@ pub async fn run(context: tokio::Context, args: Validator) {
 /// Configure the DKG probe with `plan`'s persisted state sync floor.
 fn probe_config<E>(
     context: E,
-    oracle: Oracle<ed25519::PublicKey>,
+    oracle: Oracle,
     genesis: &EpochInfo<MinSig, ed25519::PublicKey>,
     plan: &SyncPlan<E, Scheme, Standard<Block>>,
-) -> probe::Config<
-    E,
-    Oracle<ed25519::PublicKey>,
-    Scheme,
-    Standard<Block>,
-    Sequential,
-    Oracle<ed25519::PublicKey>,
->
+) -> probe::Config<E, Oracle, Scheme, Standard<Block>, Sequential, Oracle, CertificateVerifier>
 where
     E: Spawner + CryptoRng + commonware_storage::Context,
 {
@@ -481,7 +474,7 @@ mod tests {
         types::{Round, View},
     };
     use commonware_cryptography::{
-        ChaCha20Poly1305, Hasher as _, Signer as _, bls12381::dkg::feldman_desmedt::deal,
+        ChaCha20Poly1305, Hasher as _, bls12381::dkg::feldman_desmedt::deal,
     };
     use commonware_glue::dkg::types::EpochOutcome;
     use commonware_runtime::{Runner as _, deterministic};
@@ -586,26 +579,27 @@ mod tests {
             };
 
             // Persist the floor, then reload the plan as a restarted node.
-            let plan = SyncPlan::<_, Scheme, Standard<Block>>::init(context.child("plan"), "probe")
-                .await
-                .set_floor(floor.clone())
-                .await;
+            let plan =
+                SyncPlan::<_, Scheme, Standard<Block>>::init(context.child("plan"), "probe", ())
+                    .await
+                    .set_floor(floor.clone())
+                    .await;
             drop(plan);
-            let plan = SyncPlan::init(context.child("restart"), "probe").await;
+            let plan = SyncPlan::init(context.child("restart"), "probe", ()).await;
 
             // The probe carries the persisted floor.
             let address = SocketAddr::from(([127, 0, 0, 1], 3000));
+            let upgrader = Cups::<_, ChaCha20Poly1305>::new(
+                Sake::new(
+                    signers[0].public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(signers[0].clone(), sake::X25519),
+            );
+            let entry = NetworkConfig::entry(&upgrader);
             let p2p_config = discovery::Config::local(
-                Cups::<_, ChaCha20Poly1305>::new(
-                    Sake {
-                        signer: signers[0].clone(),
-                        kem: sake::X25519,
-                        synchrony_bound: Duration::from_secs(5),
-                        max_handshake_age: Duration::from_secs(10),
-                        version: sake::Version::V1,
-                    },
-                    cups::Version::V1,
-                ),
+                upgrader,
                 NAMESPACE,
                 address,
                 address,
@@ -615,7 +609,12 @@ mod tests {
                 MAILBOX_SIZE,
             );
             let (_, oracle) = discovery::Network::new(context.child("network"), p2p_config);
-            let config = probe_config(context.child("probe"), oracle, &genesis, &plan);
+            let config = probe_config(
+                context.child("probe"),
+                Oracle::new(oracle, entry),
+                &genesis,
+                &plan,
+            );
             assert_eq!(config.floor, Some(floor));
         });
     }

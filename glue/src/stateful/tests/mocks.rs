@@ -367,7 +367,7 @@ impl TestApp {
 }
 
 impl<E: Send + Sync> Application<E> for TestApp {
-    type SigningScheme = TestScheme;
+    type Verifier = TestScheme;
     type Context = SimplexContext<Sha256Digest, ed25519::PublicKey>;
     type Block = TestBlock;
     type Databases = TestDatabases;

@@ -15,7 +15,6 @@
 pub mod mocks;
 
 use crate::{
-    PublicKey,
     bls12381::primitives::{
         group::Private,
         ops::{self, aggregate, batch},
@@ -31,7 +30,7 @@ use commonware_codec::{
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
-    Participant, Widen,
+    Array, Participant, Widen,
     iter::NonEmpty,
     non_empty,
     ordered::{BiMap, Quorum, Set},
@@ -46,8 +45,8 @@ use std::collections::BTreeSet;
 /// context types. It can be reused across different protocols (simplex, aggregation, etc.)
 /// by wrapping it with protocol-specific trait implementations via the macro.
 #[derive(Clone, Debug)]
-pub struct Generic<P: PublicKey, V: Variant, N: Namespace> {
-    /// Participants' identity keys and BLS signing keys.
+pub struct Generic<P: Array, V: Variant, N: Namespace> {
+    /// Participants' names and BLS signing keys.
     ///
     /// Every signing key must have a verified proof of possession.
     pub participants: BiMap<P, V::Public>,
@@ -57,7 +56,7 @@ pub struct Generic<P: PublicKey, V: Variant, N: Namespace> {
     pub namespace: N,
 }
 
-impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
+impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
     /// Creates a new scheme instance with the provided key material.
     ///
     /// Participants have both an identity key and a signing key. The identity key
@@ -475,19 +474,19 @@ macro_rules! impl_certificate_bls12381_multisig {
         /// scheme is constructed.
         #[derive(Clone, Debug)]
         pub struct Scheme<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
         > {
             /// Verification state, plus the signing material of a signer.
-            generic: $crate::bls12381::certificate::multisig::Generic<P, V, $namespace>,
-            /// Index of the local identity key for an instance built with [`Self::member`].
+            generic: $crate::bls12381::certificate::multisig::Generic<N, V, $namespace>,
+            /// Index of the local participant name for an instance built with [`Self::member`].
             member: Option<commonware_utils::Participant>,
         }
 
         impl<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > Scheme<P, V> {
+        > Scheme<N, V> {
             /// Creates a new scheme instance with the provided key material.
             ///
             /// # Security
@@ -496,7 +495,7 @@ macro_rules! impl_certificate_bls12381_multisig {
             /// for every BLS public key in `participants` before constructing the scheme.
             pub fn signer(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::BiMap<P, V::Public>,
+                participants: commonware_utils::ordered::BiMap<N, V::Public>,
                 private_key: $crate::bls12381::primitives::group::Private,
             ) -> Option<Self> {
                 Some(Self {
@@ -520,7 +519,7 @@ macro_rules! impl_certificate_bls12381_multisig {
             /// for every BLS public key in `participants` before constructing the scheme.
             pub fn verifier(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::BiMap<P, V::Public>,
+                participants: commonware_utils::ordered::BiMap<N, V::Public>,
             ) -> Self {
                 Self {
                     generic: $crate::bls12381::certificate::multisig::Generic::verifier(
@@ -534,24 +533,24 @@ macro_rules! impl_certificate_bls12381_multisig {
             /// Builds a committee member that verifies like [`Self::verifier`] but also knows
             /// its own place in the participant set.
             ///
-            /// The instance cannot sign, and [`Scheme::me`] returns [`Membership::Member`] at
-            /// the position of the identity key `public_key` in the participant set. Returns
-            /// `None` if `public_key` is not a participant identity key.
+            /// The instance cannot sign, and [`Roster::me`] returns [`Membership::Member`] at
+            /// the position of `name` in the participant set. Returns `None` if `name` is not a
+            /// participant.
             ///
             /// # Security
             ///
             /// This function does not verify proofs of possession. The caller must verify a PoP
             /// for every BLS public key in `participants` before constructing the scheme.
             ///
-            /// [`Scheme::me`]: commonware_cryptography::certificate::Scheme::me
+            /// [`Roster::me`]: commonware_cryptography::certificate::Roster::me
             /// [`Membership::Member`]: commonware_cryptography::certificate::Membership::Member
             pub fn member(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::BiMap<P, V::Public>,
-                public_key: &P,
+                participants: commonware_utils::ordered::BiMap<N, V::Public>,
+                name: &N,
             ) -> Option<Self> {
                 let member =
-                    commonware_utils::ordered::Quorum::index(participants.keys(), public_key)?;
+                    commonware_utils::ordered::Quorum::index(participants.keys(), name)?;
                 Some(Self {
                     generic: $crate::bls12381::certificate::multisig::Generic::verifier(
                         namespace,
@@ -560,15 +559,32 @@ macro_rules! impl_certificate_bls12381_multisig {
                     member: Some(member),
                 })
             }
+
+            /// Encoding configuration that allows unbounded certificate decoding from trusted local
+            /// storage.
+            pub const fn certificate_codec_config_unbounded(
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
+                $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()
+            }
         }
 
         impl<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::Verifier for Scheme<P, V> {
+        > $crate::certificate::UnboundedCodec for Scheme<N, V> {
+            fn certificate_codec_config_unbounded(
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
+                $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()
+            }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::Verifier for Scheme<N, V> {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type PublicKey = P;
+            type Name = N;
             type Certificate = $crate::bls12381::certificate::multisig::Certificate<V>;
 
             fn verify_certificate<R, D>(
@@ -602,11 +618,11 @@ macro_rules! impl_certificate_bls12381_multisig {
             }
 
             fn is_batchable() -> bool {
-                $crate::bls12381::certificate::multisig::Generic::<P, V, $namespace>::is_batchable()
+                $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::is_batchable()
             }
 
             fn max_certificate_size(participants: u32) -> usize {
-                $crate::bls12381::certificate::multisig::Generic::<P, V, $namespace>::max_certificate_size(participants)
+                $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::max_certificate_size(participants)
             }
 
             fn certificate_codec_config(
@@ -614,18 +630,12 @@ macro_rules! impl_certificate_bls12381_multisig {
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 self.generic.certificate_codec_config()
             }
-
-            fn certificate_codec_config_unbounded() -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::bls12381::certificate::multisig::Generic::<P, V, $namespace>::certificate_codec_config_unbounded()
-            }
         }
 
         impl<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::Scheme for Scheme<P, V> {
-            type Signature = V::Signature;
-
+        > $crate::certificate::Roster for Scheme<N, V> {
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
                     .signer_index()
@@ -633,9 +643,16 @@ macro_rules! impl_certificate_bls12381_multisig {
                     .or(self.member.map($crate::certificate::Membership::Member))
             }
 
-            fn participants(&self) -> &commonware_utils::ordered::Set<Self::PublicKey> {
+            fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
                 self.generic.participants()
             }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::Scheme for Scheme<N, V> {
+            type Signature = V::Signature;
 
             fn sign<D: $crate::Digest>(
                 &self,
@@ -709,7 +726,7 @@ macro_rules! impl_certificate_bls12381_multisig {
             }
 
             fn is_attributable() -> bool {
-                $crate::bls12381::certificate::multisig::Generic::<P, V, $namespace>::is_attributable()
+                $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::is_attributable()
             }
         }
     };
@@ -725,7 +742,9 @@ mod tests {
             ops::compute_public,
             variant::{MinPk, MinSig, Variant},
         },
-        certificate::{Attestation, Membership, Scheme as _, Verifier as _},
+        certificate::{
+            Attestation, Membership, Roster as _, Scheme as _, UnboundedCodec, Verifier as _,
+        },
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
     };
@@ -733,7 +752,9 @@ mod tests {
     use commonware_codec::{Decode, Encode};
     use commonware_math::algebra::{CryptoGroup, Random};
     use commonware_parallel::Sequential;
-    use commonware_utils::{Faults, N3f1, Participant, TryCollect, ordered::BiMap, test_rng};
+    use commonware_utils::{
+        Faults, N3f1, Participant, TryCollect, ordered::BiMap, sequence::FixedBytes, test_rng,
+    };
     use scheme::Scheme;
 
     const NAMESPACE: &[u8] = b"test-bls12381-multisig";
@@ -1171,9 +1192,19 @@ mod tests {
                 u32::try_from(schemes.len()).unwrap()
             )
         );
-        let decoded =
-            Certificate::<V>::decode_cfg(encoded, &schemes.len()).expect("decode certificate");
+        let decoded = Certificate::<V>::decode_cfg(encoded.clone(), &schemes.len())
+            .expect("decode certificate");
         assert_eq!(decoded, certificate);
+
+        // The storage configuration, named on the type or through the trait, reads it too.
+        for cfg in [
+            Scheme::<ed25519::PublicKey, V>::certificate_codec_config_unbounded(),
+            <Scheme<ed25519::PublicKey, V> as UnboundedCodec>::certificate_codec_config_unbounded(),
+        ] {
+            let decoded =
+                Certificate::<V>::decode_cfg(encoded.clone(), &cfg).expect("decode certificate");
+            assert_eq!(decoded, certificate);
+        }
     }
 
     #[test]
@@ -1686,6 +1717,53 @@ mod tests {
     fn test_verify_attestations_rejects_malleability_variants() {
         test_verify_attestations_rejects_malleability::<MinPk>();
         test_verify_attestations_rejects_malleability::<MinSig>();
+    }
+
+    #[test]
+    fn test_opaque_participant_names() {
+        // Generate signing keys paired with opaque FixedBytes<32> participant names.
+        let mut rng = test_rng();
+        let keys: Vec<Private> = (0..4).map(|_| Private::random(&mut rng)).collect();
+        let participants: BiMap<FixedBytes<32>, <MinSig as Variant>::Public> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, sk)| {
+                let mut label = [0u8; 32];
+                label[0] = i as u8;
+                (FixedBytes::new(label), compute_public::<MinSig>(sk))
+            })
+            .try_collect()
+            .unwrap();
+
+        // Construct signer schemes and verify member lookup by opaque name.
+        let schemes: Vec<Scheme<FixedBytes<32>, MinSig>> = keys
+            .into_iter()
+            .map(|sk| Scheme::signer(NAMESPACE, participants.clone(), sk).unwrap())
+            .collect();
+        let member = Scheme::<FixedBytes<32>, MinSig>::member(
+            NAMESPACE,
+            participants,
+            &FixedBytes::new([0u8; 32]),
+        );
+        assert!(member.is_some());
+
+        // Sign, assemble, and verify a certificate with a quorum of opaque-named signers.
+        let subject = TestSubject {
+            message: Bytes::from_static(MESSAGE),
+        };
+        let attestations = NonEmpty::try_new(
+            schemes[..3]
+                .iter()
+                .map(|s| s.sign::<Sha256Digest>(subject.clone()).unwrap()),
+        )
+        .unwrap();
+        let cert = schemes[0].assemble(attestations, &Sequential).unwrap();
+        assert!(schemes[0].verify_certificate::<_, Sha256Digest>(
+            &mut rng,
+            subject,
+            &cert,
+            &Sequential,
+        ));
     }
 
     #[cfg(feature = "arbitrary")]

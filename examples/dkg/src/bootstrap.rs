@@ -1,7 +1,7 @@
 //! `bootstrap` subcommand: one-shot glue DKG for the epoch-0 committee.
 
 use crate::{
-    config::{NetworkConfig, NodeConfig},
+    config::{NetworkConfig, NodeConfig, Oracle},
     types::{
         self, BACKFILL_CHANNEL, BLOCKS_PER_EPOCH, BROADCAST_CHANNEL, CERTIFICATE_CHANNEL,
         DKG_CHANNEL, IO_BUFFER_SIZE, ITEMS_PER_SECTION, MAILBOX_SIZE, MAX_SUPPORTED_MODE,
@@ -13,7 +13,7 @@ use crate::{
 use clap::Args;
 use commonware_consensus::types::Epoch;
 use commonware_cryptography::{
-    ChaCha20Poly1305, bls12381::primitives::variant::MinSig, ed25519::PublicKey,
+    ChaCha20Poly1305, Signer as _, bls12381::primitives::variant::MinSig, ed25519::PublicKey,
 };
 use commonware_glue::dkg::{
     SecretStore as _, bootstrap,
@@ -25,7 +25,7 @@ use commonware_p2p::{
 };
 use commonware_runtime::{Handle, Strategizer, Supervisor as _, buffer::paged::CacheRef, tokio};
 use commonware_stream::{
-    cups::{self, Cups},
+    cups::Cups,
     sake::{self, Sake},
 };
 use commonware_utils::{NZDuration, NZU32, NZUsize, sequence::Unit};
@@ -58,7 +58,16 @@ pub async fn run(context: tokio::Context, args: Bootstrap) {
     network.validate().expect("invalid network config");
     let participants = Participants::new(&network).expect("invalid participants");
     let local = node.public_key();
-    let bootstrappers = network.bootstrappers(&local);
+    let upgrader = Cups::<_, ChaCha20Poly1305>::new(
+        Sake::new(
+            node.signer.public_key(),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+        )
+        .with(node.signer.clone(), sake::X25519),
+    );
+    let entry = NetworkConfig::entry(&upgrader);
+    let bootstrappers = network.bootstrappers(&local, &entry);
     let max_peers_per_set = authenticated::peer_set_limit(&network.participants, &local);
     let committee = participants.get(Epoch::zero());
     let committee_size =
@@ -66,16 +75,7 @@ pub async fn run(context: tokio::Context, args: Bootstrap) {
     let payload = bootstrap::max_payload_size::<MinSig, Unit>(committee_size, MAX_SUPPORTED_MODE);
 
     let p2p_config = discovery::Config::local(
-        Cups::<_, ChaCha20Poly1305>::new(
-            Sake {
-                signer: node.signer.clone(),
-                kem: sake::X25519,
-                synchrony_bound: Duration::from_secs(5),
-                max_handshake_age: Duration::from_secs(10),
-                version: sake::Version::V1,
-            },
-            cups::Version::V1,
-        ),
+        upgrader,
         &[NAMESPACE, b"_P2P"].concat(),
         node.listen,
         node.dial,
@@ -86,6 +86,7 @@ pub async fn run(context: tokio::Context, args: Bootstrap) {
     );
 
     let (mut p2p, oracle) = discovery::Network::new(context.child("network"), p2p_config);
+    let oracle = Oracle::new(oracle, entry);
 
     // Channel rates are enforced independently per peer. The network derives each shared inbound
     // mailbox capacity from the retained-peer bound and quota burst size.
@@ -206,9 +207,7 @@ fn write_genesis_to_sibling_validators(
 mod tests {
     use super::*;
     use crate::config::{self, PeerConfig};
-    use commonware_cryptography::{
-        Signer as _, bls12381::dkg::feldman_desmedt::deal, ed25519::PrivateKey,
-    };
+    use commonware_cryptography::{bls12381::dkg::feldman_desmedt::deal, ed25519::PrivateKey};
     use commonware_math::algebra::Random;
     use commonware_utils::{N3f1, ordered::Set, test_rng};
 

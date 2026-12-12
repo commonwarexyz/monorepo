@@ -1,21 +1,21 @@
 //! Metrics for the shard engine.
 
-use commonware_cryptography::PublicKey;
 use commonware_runtime::{
     Metrics as MetricsTrait,
     telemetry::metrics::{
         Counter, CounterFamily, EncodeStruct, Gauge, Histogram, MetricsExt as _, histogram::Buckets,
     },
 };
+use commonware_utils::Array;
 
 /// Per-peer label.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeStruct)]
-pub struct Peer<P: PublicKey> {
-    pub peer: P,
+pub struct Peer<N: Array> {
+    pub peer: N,
 }
 
 /// Metrics for the shard engine.
-pub struct ShardMetrics<P: PublicKey> {
+pub struct ShardMetrics<N: Array> {
     /// Histogram of successful block reconstruction duration in seconds.
     pub reconstruction_duration: Histogram,
     /// Number of blocks in the reconstructed blocks cache.
@@ -23,14 +23,14 @@ pub struct ShardMetrics<P: PublicKey> {
     /// Number of active reconstruction states.
     pub reconstruction_states_count: Gauge,
     /// Number of shards received per peer.
-    pub shards_received: CounterFamily<Peer<P>>,
+    pub shards_received: CounterFamily<Peer<N>>,
     /// Total number of blocks successfully reconstructed.
     pub blocks_reconstructed_total: Counter,
     /// Total number of block reconstruction failures.
     pub reconstruction_failures_total: Counter,
 }
 
-impl<P: PublicKey> ShardMetrics<P> {
+impl<N: Array> ShardMetrics<N> {
     /// Create and register metrics with the given context.
     pub fn new(context: &impl MetricsTrait) -> Self {
         let reconstruction_duration = context.histogram(

@@ -1,0 +1,935 @@
+//! End-to-end runs of the five eras on the deterministic runtime, over real lookup networking.
+//!
+//! # Timing
+//!
+//! No check depends on which node of a pair dials first, or on the seed of a run:
+//!
+//! - A step waits for chain progress (a node processed a height) or for a fact that stays true
+//!   once it holds (a handshake completed). It never waits for a state that later progress can
+//!   undo, such as the suite of the latest handshake of a pair in an era that ends.
+//! - A node is stopped in an era by its own tip. Blocks are at least 250 ms apart and backfill is
+//!   rate limited, so the poll that first sees the tip in the era sees it a few blocks in.
+//! - [Reach] fixes which end of a pair can dial where a check is about one direction.
+//!
+//! One bound on time remains. A node that is behind must complete a first handshake before the
+//! others evict the peer sets it shares with them. Each plan leaves that window at least five
+//! epochs of chain time, 25 seconds or more, and a first handshake takes a few dials about a
+//! second apart.
+
+use crate::{
+    config::{Dissemination, Era, Plan},
+    handshake::{Completed, Connections, Role},
+    keys::{Identity, Keys, Network, Suite},
+    types::{Certificate, Committee, Digest, Provider, PublicKey, Verifier},
+    validator::{self, Started},
+};
+use commonware_consensus::{
+    Epochable as _,
+    simplex::types::Finalization,
+    types::{Epoch, Epocher as _, Height},
+};
+use commonware_cryptography::{
+    Digest as DigestTrait, Digestible as _,
+    certificate::{Provider as _, indexed},
+};
+use commonware_cryptography_ml_kem::{MlKem768, MlKem1024};
+use commonware_parallel::Sequential;
+use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic};
+use commonware_stream::{cups, sake};
+use commonware_utils::{NZU64, test_rng};
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    time::Duration,
+};
+
+/// Number of validators. They take positions zero to three.
+const VALIDATORS: u64 = 4;
+
+/// Position of the validator that stops, restarts, or falls behind.
+const RESTARTED: u64 = 3;
+
+/// Position of the node that does not vote.
+const OBSERVER: u64 = 4;
+
+/// Position of every node.
+const NODES: [u64; 5] = [0, 1, 2, RESTARTED, OBSERVER];
+
+/// Plan of [upgrade]: epochs of ten heights and eras of two epochs.
+///
+/// ```text
+///   epoch          0 .. 1      2 .. 3    4 .. 5    6 .. 7    8 ..
+///   era            Classical   MlDsa     FnDsa     Rekeyed   MlKem1024
+///   committee      Classical   MlDsa     FnDsa     Rekeyed   Rekeyed
+///   dissemination  Standard    Coding
+/// ```
+const UPGRADE_PLAN: Plan = Plan::new(NZU64!(10), [2, 4, 6, 8]);
+
+/// Plan of [two_eras_behind]: [Era::FnDsa] from epoch 2, and no later era within the run.
+const BEHIND_PLAN: Plan = Plan::new(NZU64!(20), [1, 2, 1_000, 2_000]);
+
+/// Epoch of [BEHIND_PLAN] the validators reach before a node starts from genesis, two eras behind
+/// them. The node shares two suites with them: the classical one of epoch 0 and the ML-DSA one
+/// of epochs 0 and 1. The validators track the sets of their last eight epochs, so they track
+/// the first through epoch 7 and the second through epoch 8.
+const BEHIND_JOIN_EPOCH: u64 = 3;
+
+/// How a node and its peers can reach each other during one run of the node.
+///
+/// The deterministic network never frees a bound port and a peer set names one address for a
+/// node, so a node is dialed in at most one of its runs. The runs choose which:
+///
+/// ```text
+///   reach        the node listens on         the peer sets of the node name
+///   Both         the port its peers dial     the port every peer listens on
+///   Dials        a port no peer set names    the port every peer listens on
+///   Listens      the port its peers dial     ports nobody listens on
+///   DialsOne(p)  a port no peer set names    the port p listens on now, no other
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    /// The node dials its peers and they dial it.
+    Both,
+    /// The node dials its peers. They cannot dial it.
+    Dials,
+    /// The peers of the node dial it. It cannot dial them.
+    Listens,
+    /// The node dials one peer. No other connection of the node can form.
+    DialsOne(u64),
+}
+
+/// Returns the port the peer sets of the validators name for the node at position `index`.
+const fn named(index: u64) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9_000 + index as u16)
+}
+
+/// Returns a port no peer set names, for the `run`-th run of the node at position `index`.
+fn unnamed(index: u64, run: u64) -> SocketAddr {
+    let port = 9_100 + 10 * u16::try_from(run).unwrap() + index as u16;
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+}
+
+/// Returns a port nobody listens on, in place of the address of the node at position `index`.
+const fn dead(index: u64) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8_000 + index as u16)
+}
+
+/// The nodes of one test network and what they share.
+struct World {
+    context: deterministic::Context,
+    plan: Plan,
+    connections: Connections,
+    nodes: Vec<Option<(Handle<()>, Started)>>,
+
+    /// Public keys of each node.
+    identities: Vec<Identity>,
+
+    /// Committee of each epoch a check has read a certificate of, and the provider that
+    /// verifies certificates with it. They are built from the keys of the network alone.
+    schedule: indexed::Index<Epoch, Committee>,
+    provider: Provider,
+
+    /// Number of times each node was started.
+    runs: Vec<u64>,
+
+    /// Address each node listened on in its last run.
+    listening: Vec<Option<SocketAddr>>,
+}
+
+impl World {
+    /// Returns a network of [VALIDATORS] validators and one observer on `plan`, with no node
+    /// running.
+    fn new(context: deterministic::Context, plan: Plan) -> Self {
+        let network = Network::from_seeds(plan, VALIDATORS, 1, named);
+        let schedule = indexed::Index::new();
+        Self {
+            context,
+            plan,
+            connections: Connections::default(),
+            nodes: NODES.iter().map(|_| None).collect(),
+            identities: network.peers().map(|peer| peer.identity.clone()).collect(),
+            provider: network.provider(&Keys::from_seed(OBSERVER), schedule.clone()),
+            schedule,
+            runs: vec![0; NODES.len()],
+            listening: vec![None; NODES.len()],
+        }
+    }
+
+    /// Returns the network whose nodes are reached at `address`.
+    fn network(&self, address: impl Fn(u64) -> SocketAddr) -> Network {
+        Network::from_seeds(self.plan, VALIDATORS, 1, address)
+    }
+
+    /// Returns the first height of `epoch`.
+    fn first(&self, epoch: u64) -> u64 {
+        self.plan.epocher().first(Epoch::new(epoch)).unwrap().get()
+    }
+
+    /// Returns the last height of `epoch`.
+    fn last(&self, epoch: u64) -> u64 {
+        self.plan.epocher().last(Epoch::new(epoch)).unwrap().get()
+    }
+
+    /// Starts the node at position `index` with `reach` and waits until it runs.
+    async fn launch(&mut self, index: u64, reach: Reach) {
+        let run = self.runs[index as usize];
+        self.runs[index as usize] += 1;
+        let listen = match reach {
+            Reach::Both | Reach::Listens => named(index),
+            Reach::Dials | Reach::DialsOne(_) => unnamed(index, run),
+        };
+        let network = match reach {
+            Reach::Both | Reach::Dials => self.network(named),
+            Reach::Listens => self.network(dead),
+            Reach::DialsOne(peer) => {
+                let address = self.listening[peer as usize].expect("peer must have run");
+                self.network(|index| if index == peer { address } else { dead(index) })
+            }
+        };
+        let context = self
+            .context
+            .child("node")
+            .with_attribute("index", index)
+            .with_attribute("run", run);
+        let config = validator::Config {
+            keys: Keys::from_seed(index),
+            network,
+            listen,
+            connections: self.connections.clone(),
+        };
+        let (handle, started) = validator::start(context, config);
+        let started = started.await.expect("node must start");
+        self.nodes[index as usize] = Some((handle, started));
+        self.listening[index as usize] = Some(listen);
+    }
+
+    /// Stops the node at position `index`, as a crash would.
+    async fn stop(&mut self, index: u64) {
+        let (handle, _) = self.nodes[index as usize]
+            .take()
+            .expect("node must be running");
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// Returns the handles of the running node at position `index`.
+    fn node(&self, index: u64) -> &Started {
+        let (_, started) = self.nodes[index as usize]
+            .as_ref()
+            .expect("node must be running");
+        started
+    }
+
+    /// Returns the height of the last finalized block the application of `index` processed.
+    fn tip(&self, index: u64) -> u64 {
+        self.node(index)
+            .application
+            .tip()
+            .map_or(0, |(height, _)| height.get())
+    }
+
+    /// Waits until the application of each of `nodes` has processed the block at `height`.
+    async fn reach(&self, nodes: &[u64], height: u64) {
+        while nodes.iter().any(|&index| self.tip(index) < height) {
+            self.context.sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits until the application of one of `nodes` has processed the block at `height`.
+    /// Blocks are at least 250 ms apart, so no node is more than a block past `height` then.
+    async fn reach_any(&self, nodes: &[u64], height: u64) {
+        while nodes.iter().all(|&index| self.tip(index) < height) {
+            self.context.sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Waits until each of `nodes` has entered `epoch` and processed a block of it. A node
+    /// registers the peer sets of an epoch before it starts the engine that finalizes its
+    /// blocks.
+    async fn enter(&self, nodes: &[u64], epoch: u64) {
+        self.reach(nodes, self.first(epoch) + 1).await;
+    }
+
+    /// Stops the node at position `index` once it has entered `era`, and checks that it is
+    /// still in the first epoch of it.
+    async fn stop_in(&mut self, index: u64, era: Era) {
+        let epoch = self.plan.start(era).get();
+        self.enter(&[index], epoch).await;
+        let tip = self.tip(index);
+        assert!(
+            tip < self.last(epoch),
+            "node {index} must be stopped in the first epoch of {era:?}, not at height {tip}"
+        );
+        self.stop(index).await;
+    }
+
+    /// Waits until each of `nodes` has processed the blocks of one more epoch than the furthest
+    /// of `ahead` has now, and returns that height.
+    async fn catch_up(&self, nodes: &[u64], ahead: &[u64]) -> u64 {
+        let tip = ahead.iter().map(|&index| self.tip(index)).max().unwrap();
+        let target = tip + self.plan.epoch_length().get();
+        self.reach(nodes, target).await;
+        target
+    }
+
+    /// Returns the name of the node at position `index`.
+    fn name(&self, index: u64) -> PublicKey {
+        self.identities[index as usize].name.clone()
+    }
+
+    /// Returns the suite peers connect to the node at position `index` under in `era`: the
+    /// handshake, key exchange, key, scheme byte, and record protocol the README lists.
+    fn suite(&self, index: u64, era: Era) -> Suite {
+        let identity = self.identities[index as usize].clone();
+        match era {
+            Era::Classical => {
+                Suite::keyed::<PublicKey, _>(sake::X25519, sake::Legacy::V0, cups::Version::V0)
+            }
+            Era::MlDsa => Suite::named(identity.ml_dsa, MlKem768, 0, cups::Version::V1),
+            Era::FnDsa => Suite::named(identity.fn_dsa, MlKem768, 1, cups::Version::V1),
+            Era::Rekeyed => Suite::named(identity.rekeyed, MlKem768, 1, cups::Version::V1),
+            Era::MlKem1024 => Suite::named(identity.rekeyed, MlKem1024, 2, cups::Version::V1),
+        }
+    }
+
+    /// Returns the number of handshakes `local` completed with `peer` in `role` under the pair
+    /// of `era`: its own suite and the suite of the peer of that era.
+    fn handshakes(&self, local: u64, peer: u64, role: Role, era: Era) -> u64 {
+        let completed = Completed {
+            local: self.name(local),
+            peer: self.name(peer),
+            role,
+            own: Some(era),
+            era: Some(era),
+        };
+        self.connections.count(|handshake| *handshake == completed)
+    }
+
+    /// Returns the number of handshakes any of `locals` completed with `peer` in `role` under
+    /// the pair of `era`.
+    fn handshakes_of(&self, locals: &[u64], peer: u64, role: Role, era: Era) -> u64 {
+        locals
+            .iter()
+            .map(|&local| self.handshakes(local, peer, role, era))
+            .sum()
+    }
+
+    /// Returns the number of handshakes the nodes at `a` and `b` completed with each other.
+    fn between(&self, a: u64, b: u64) -> u64 {
+        let (a, b) = (self.name(a), self.name(b));
+        self.connections.count(|handshake| {
+            (handshake.local == a && handshake.peer == b)
+                || (handshake.local == b && handshake.peer == a)
+        })
+    }
+
+    /// Returns the number of handshakes completed so far under a suite of `era`.
+    fn count(&self, era: Era) -> u64 {
+        self.connections
+            .count(|handshake| handshake.era == Some(era) || handshake.own == Some(era))
+    }
+
+    /// Returns whether the last handshake each of `nodes` completed with every other was under
+    /// its suite of `era`.
+    fn all_latest_in(&self, nodes: &[u64], era: Era) -> bool {
+        let latest = self.connections.latest();
+        nodes.iter().all(|&local| {
+            nodes.iter().filter(|&&peer| peer != local).all(|&peer| {
+                let (from, to) = (self.name(local), self.name(peer));
+                latest
+                    .iter()
+                    .find(|(local, peer, _)| *local == from && *peer == to)
+                    .is_some_and(|(_, _, suite)| *suite == self.suite(peer, era))
+            })
+        })
+    }
+
+    /// Returns the first epoch in which a node that ran from genesis tracks no set of `era`, so
+    /// it accepts no handshake under a suite of it.
+    fn evicted(&self, era: Era) -> u64 {
+        (self.plan.start(era).get()..)
+            .find(|&epoch| {
+                let tracked = self.plan.tracked(Epoch::new(epoch));
+                tracked.iter().all(|(_, named)| *named != era)
+            })
+            .unwrap()
+    }
+
+    /// Checks that `finalization` carries a certificate of the committee of its epoch and
+    /// verifies under the keys of that committee, and returns the committee.
+    fn check_certificate<D: DigestTrait>(
+        &self,
+        index: u64,
+        finalization: &Finalization<Verifier, D>,
+    ) -> Committee {
+        let epoch = finalization.epoch();
+        let committee = self.plan.era(epoch).committee();
+        let payload = finalization.proposal.payload;
+        self.schedule.set(epoch, committee);
+        let scheme = self
+            .provider
+            .verifier(epoch)
+            .expect("schedule must name the epoch");
+        assert!(
+            matches!(
+                (committee, &finalization.certificate),
+                (Committee::Classical, Certificate::Classical(_))
+                    | (Committee::MlDsa, Certificate::MlDsa(_))
+                    | (Committee::FnDsa, Certificate::FnDsa(_))
+                    | (Committee::Rekeyed, Certificate::Rekeyed(_))
+            ),
+            "node {index} must store a certificate of {committee:?} for {payload:?} in {epoch}"
+        );
+        assert!(
+            finalization.verify(&mut test_rng(), scheme.as_ref(), &Sequential),
+            "certificate of node {index} for {payload:?} in {epoch} must verify under {committee:?}"
+        );
+        committee
+    }
+
+    /// Checks that every finalization node `index` stores up to `through` lives in the marshal
+    /// of its epoch (`standard` or `coding`), carries a certificate of the committee of its
+    /// epoch, and verifies under the keys of that committee. Returns the committees and
+    /// dissemination modes seen.
+    async fn check_finalizations(
+        &self,
+        index: u64,
+        through: u64,
+    ) -> (Vec<Committee>, BTreeSet<Dissemination>) {
+        let epocher = self.plan.epocher();
+        let mut committees = Vec::new();
+        let mut modes = BTreeSet::new();
+        for height in (1..=through).map(Height::new) {
+            let epoch = epocher.containing(height).unwrap().epoch();
+            let mode = self.plan.dissemination(epoch);
+            let standard = self.node(index).standard.get_finalization(height).await;
+            let coding = self.node(index).coding.get_finalization(height).await;
+            let committee = match mode {
+                Dissemination::Standard => {
+                    assert!(
+                        coding.is_none(),
+                        "node {index} must not store a coding finalization for standard height {height}"
+                    );
+                    let Some(finalization) = standard else {
+                        continue;
+                    };
+                    assert_eq!(finalization.epoch(), epoch);
+                    self.check_certificate(index, &finalization)
+                }
+                Dissemination::Coding => {
+                    assert!(
+                        standard.is_none(),
+                        "node {index} must not store a standard finalization for coding height {height}"
+                    );
+                    let Some(finalization) = coding else {
+                        continue;
+                    };
+                    assert_eq!(finalization.epoch(), epoch);
+                    self.check_certificate(index, &finalization)
+                }
+            };
+            if !committees.contains(&committee) {
+                committees.push(committee);
+            }
+            modes.insert(mode);
+        }
+        (committees, modes)
+    }
+
+    /// Returns the finalized block digest at `height` on node `index`.
+    async fn block_digest(&self, index: u64, height: u64) -> Digest {
+        let height = Height::new(height);
+        let epoch = self.plan.epocher().containing(height).unwrap().epoch();
+        match self.plan.dissemination(epoch) {
+            Dissemination::Standard => {
+                self.node(index)
+                    .standard
+                    .get_info(height)
+                    .await
+                    .expect("node must hold standard block at target height")
+                    .1
+            }
+            Dissemination::Coding => {
+                self.node(index)
+                    .coding
+                    .get_info(height)
+                    .await
+                    .expect("node must hold coding block at target height")
+                    .1
+            }
+        }
+    }
+
+    /// Waits until each of `nodes` has processed the block at `height`, checks that they hold the
+    /// same block there, and returns its digest.
+    async fn agree(&self, nodes: &[u64], height: u64) -> Digest {
+        self.reach(nodes, height).await;
+        let mut digests = Vec::new();
+        for &index in nodes {
+            digests.push(self.block_digest(index, height).await);
+        }
+        assert!(digests.iter().all(|digest| *digest == digests[0]));
+        digests[0]
+    }
+
+    /// Checks that the coding marshal of node `index` holds the blocks around the start of
+    /// `epoch` as one chain, so no anchor stands in for the last block of the epoch before.
+    async fn coding_chain_continues(&self, index: u64, epoch: u64) {
+        let last = self.last(epoch - 1);
+        let mut parent = None;
+        for height in (last - 1..=last + 1).map(Height::new) {
+            let block = self
+                .node(index)
+                .coding
+                .get_block(height)
+                .await
+                .expect("node must hold coding block around the epoch boundary");
+            if let Some(parent) = parent {
+                assert_eq!(
+                    block.inner().parent,
+                    parent,
+                    "node {index} must hold one chain across epoch {epoch} at {height}"
+                );
+            }
+            parent = Some(block.digest());
+        }
+    }
+}
+
+/// Returns the runner of a run with `seed`.
+fn runner(seed: u64) -> deterministic::Runner {
+    let config = deterministic::Config::default()
+        .with_seed(seed)
+        .with_timeout(Some(Duration::from_secs(1_800)));
+    deterministic::Runner::new(config)
+}
+
+/// Runs the network of [UPGRADE_PLAN] through every upgrade with `seed` and returns a digest of
+/// the run.
+///
+/// ```text
+///   epoch          0     2     4     6     8          11        15        19        23
+///   validators     ====================================================================
+///   observer             ==============================================================
+///   era            Clas. MlDsa FnDsa Rekey MlKem1024
+///   marshal        std   coding
+///   evicted                                           ^Clas.    ^MlDsa    ^FnDsa    ^Rekeyed
+/// ```
+fn upgrade(seed: u64) -> String {
+    runner(seed).start(|context| async move {
+        // Start the validators. No node registers a set of an era before it enters the era
+        // before, so no handshake runs under a later suite until then.
+        let mut world = World::new(context, UPGRADE_PLAN);
+        let validators: Vec<u64> = (0..VALIDATORS).collect();
+        for &index in &validators {
+            world.launch(index, Reach::Both).await;
+        }
+        world.reach_any(&validators, 2).await;
+        for era in [Era::FnDsa, Era::Rekeyed, Era::MlKem1024] {
+            assert_eq!(world.count(era), 0, "no node registered a set of {era:?}");
+        }
+
+        // Once the validators run ML-DSA on the coding marshal, start a node that has never
+        // run. It syncs every block from genesis across both marshals.
+        world
+            .enter(&validators, UPGRADE_PLAN.start(Era::MlDsa).get())
+            .await;
+        world.launch(OBSERVER, Reach::Both).await;
+
+        // Run through the remaining upgrades. Once every node has evicted the last set of an
+        // era, sample the handshakes completed under its suites.
+        let mut samples = Vec::new();
+        for era in [Era::Classical, Era::MlDsa, Era::FnDsa, Era::Rekeyed] {
+            world.enter(&NODES, world.evicted(era)).await;
+            samples.push((era, world.count(era)));
+        }
+        let target = world.catch_up(&NODES, &validators).await;
+        assert_eq!(
+            world.node(OBSERVER).application.first(),
+            Some(Height::zero()),
+            "the observer must be delivered every block from genesis"
+        );
+
+        // Only sets of the last era are tracked now, so every pair ends on its suite.
+        while !world.all_latest_in(&NODES, Era::MlKem1024) {
+            world.context.sleep(Duration::from_millis(10)).await;
+        }
+        for (era, sample) in samples {
+            assert_eq!(
+                world.count(era),
+                sample,
+                "no {era:?} handshake may complete after its sets are evicted"
+            );
+        }
+
+        // Every node stores certificates of every committee in the right marshal, each valid
+        // under the keys of its epoch, holds one coding chain across each upgrade after the
+        // first, and agrees on the tip.
+        for &index in &NODES {
+            let (committees, modes) = world.check_finalizations(index, target).await;
+            assert_eq!(
+                committees,
+                [
+                    Committee::Classical,
+                    Committee::MlDsa,
+                    Committee::FnDsa,
+                    Committee::Rekeyed
+                ]
+            );
+            assert_eq!(modes.len(), 2);
+            for era in [Era::FnDsa, Era::Rekeyed, Era::MlKem1024] {
+                let epoch = UPGRADE_PLAN.start(era).get();
+                world.coding_chain_continues(index, epoch).await;
+            }
+        }
+        let digest = world.agree(&NODES, target).await;
+        format!("{}-{digest}", world.context.auditor().state())
+    })
+}
+
+/// Runs four validators of [BEHIND_PLAN] into the FN-DSA era, then starts a node from genesis,
+/// two eras behind them, and returns a digest of the run.
+fn two_eras_behind(seed: u64) -> String {
+    runner(seed).start(|context| async move {
+        // Start the validators and let them finalize into the FN-DSA era.
+        let mut world = World::new(context, BEHIND_PLAN);
+        let validators: Vec<u64> = (0..VALIDATORS).collect();
+        for &index in &validators {
+            world.launch(index, Reach::Both).await;
+        }
+        world.enter(&validators, BEHIND_JOIN_EPOCH).await;
+
+        // Start a node from genesis. It tracks a classical and an ML-DSA set, so it connects
+        // under one of those suites: its classical dials are answered, and the validators fall
+        // back to the ML-DSA suite it registers one era ahead. It syncs every block across
+        // both upgrades and both marshals.
+        let older = world.count(Era::Classical) + world.count(Era::MlDsa);
+        world.launch(OBSERVER, Reach::Both).await;
+        let target = world.catch_up(&NODES, &validators).await;
+        assert!(
+            world.count(Era::Classical) + world.count(Era::MlDsa) > older,
+            "the node that is behind must connect under a suite older than FN-DSA"
+        );
+        assert_eq!(
+            world.node(OBSERVER).application.first(),
+            Some(Height::zero()),
+            "the observer must be delivered every block from genesis"
+        );
+
+        // Every link of the node moves to the FN-DSA suite.
+        for &index in &validators {
+            let roles = [Role::Dialer, Role::Listener];
+            while roles
+                .iter()
+                .all(|&role| world.handshakes(index, OBSERVER, role, Era::FnDsa) == 0)
+            {
+                world.context.sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        // The observer stores certificates of all three committees in the right marshal, and
+        // every node agrees on the tip.
+        let (committees, modes) = world.check_finalizations(OBSERVER, target).await;
+        assert_eq!(
+            committees,
+            [Committee::Classical, Committee::MlDsa, Committee::FnDsa]
+        );
+        assert_eq!(modes.len(), 2);
+        let digest = world.agree(&NODES, target).await;
+        format!("{}-{digest}", world.context.auditor().state())
+    })
+}
+
+/// A validator that falls behind and returns in a run of [rejoin].
+struct Rejoin {
+    /// Plan of the network.
+    plan: Plan,
+
+    /// Era the validator is stopped in.
+    behind: Era,
+
+    /// Era the others have entered when it returns.
+    ahead: Era,
+
+    /// Which end can dial once it returns: [Reach::Dials] or [Reach::Listens].
+    reach: Reach,
+
+    /// Era of the pair it must connect under.
+    shared: Era,
+
+    /// An era whose last set the others must have evicted before it returns. No handshake may
+    /// then complete under the pair of that era.
+    retired: Option<Era>,
+}
+
+/// Runs a validator that falls behind and returns once the others are ahead, with `seed`. Checks
+/// that it connects under the pair of the shared era, catches up, and moves its links to the
+/// pair of the era the others are in.
+///
+/// ```text
+///   Reach::Dials     the node dials the pair of its own era, and the others answer under it
+///   Reach::Listens   the others dial their newest pair, which the node refuses, and then
+///                    fall back to an older pair that a set of the node also names
+/// ```
+///
+/// Only one end can dial, so every connection of the node is made in that direction. With a
+/// retired era, the node returns after the others evicted the last set of that era, and the run
+/// also checks that no handshake completes under its pair.
+fn rejoin(seed: u64, run: Rejoin) {
+    let Rejoin {
+        plan,
+        behind,
+        ahead,
+        reach,
+        shared,
+        retired,
+    } = run;
+    runner(seed).start(|context| async move {
+        // Start every validator. The one that falls behind takes the port its peers dial in
+        // the run that needs it. The others are listeners when it dials and dialers when it
+        // listens.
+        let mut world = World::new(context, plan);
+        let others = [0, 1, 2];
+        for &index in &others {
+            world.launch(index, Reach::Both).await;
+        }
+        let (first, role) = match reach {
+            Reach::Dials => (Reach::Both, Role::Listener),
+            Reach::Listens => (Reach::Dials, Role::Dialer),
+            _ => unreachable!("rejoin isolates one direction"),
+        };
+        world.launch(RESTARTED, first).await;
+
+        // Stop it in its era and let the others enter theirs. Count the handshakes the others
+        // completed with it so far: under the shared pair in their role, and in the other role
+        // under any pair.
+        world.stop_in(RESTARTED, behind).await;
+        world.enter(&others, plan.start(ahead).get()).await;
+        if let Some(era) = retired {
+            world.enter(&others, world.evicted(era)).await;
+        }
+        let name = world.name(RESTARTED);
+        let under = |world: &World, era: Era| {
+            world.connections.count(|handshake| {
+                (handshake.local == name || handshake.peer == name)
+                    && (handshake.own == Some(era) || handshake.era == Some(era))
+            })
+        };
+        let refused = retired.map(|era| under(&world, era));
+        let reverse = |world: &World| {
+            world.connections.count(|handshake| {
+                handshake.local != name && handshake.peer == name && handshake.role != role
+            })
+        };
+        let under_shared = world.handshakes_of(&others, RESTARTED, role, shared);
+        let reversed = reverse(&world);
+
+        // Start it again. It connects under the shared pair and catches up.
+        world.launch(RESTARTED, reach).await;
+        world.catch_up(&[RESTARTED], &others).await;
+        assert!(
+            world.handshakes_of(&others, RESTARTED, role, shared) > under_shared,
+            "the node must connect under the {shared:?} pair"
+        );
+
+        // Each of its links moves to the pair of the era the network is in.
+        for &index in &others {
+            while world.handshakes(index, RESTARTED, role, ahead) == 0 {
+                world.context.sleep(Duration::from_millis(10)).await;
+            }
+        }
+        assert_eq!(reverse(&world), reversed, "only one end can dial");
+        if let Some(era) = retired {
+            assert_eq!(
+                Some(under(&world, era)),
+                refused,
+                "no handshake may complete under the {era:?} pair after its sets are evicted"
+            );
+        }
+
+        // It stores valid certificates of the eras it missed and agrees with the others.
+        let target = world.catch_up(&[RESTARTED], &others).await;
+        let (committees, _) = world.check_finalizations(RESTARTED, target).await;
+        assert!(committees.contains(&ahead.committee()));
+        world.agree(&[0, 1, 2, RESTARTED], target).await;
+    });
+}
+
+/// Runs a validator that restarts in `era` on `plan`, and checks that it registers the sets a
+/// node that kept running tracks: a node one era behind, which can dial no other node, dials
+/// it under the pair of its own era, is answered, and catches up through it alone.
+fn restart(seed: u64, plan: Plan, era: Era, behind: Era) {
+    runner(seed).start(|context| async move {
+        // Start every node, stop the observer in its era, and let the validators enter theirs.
+        let mut world = World::new(context, plan);
+        let validators: Vec<u64> = (0..VALIDATORS).collect();
+        for &index in &NODES {
+            world.launch(index, Reach::Both).await;
+        }
+        world.stop_in(OBSERVER, behind).await;
+        world.enter(&validators, plan.start(era).get()).await;
+
+        // Restart a validator. The network kept none of its peer sets.
+        world.stop(RESTARTED).await;
+        let answered = world.handshakes(RESTARTED, OBSERVER, Role::Listener, behind);
+        world.launch(RESTARTED, Reach::Dials).await;
+
+        // The certificates it stored before the restart still decode as the committee of
+        // their epoch and verify under the keys of that committee.
+        let stored = world.first(plan.start(era).get());
+        let (committees, _) = world.check_finalizations(RESTARTED, stored).await;
+        assert!(committees.contains(&Committee::FnDsa));
+        assert!(committees.contains(&behind.committee()));
+
+        // Start the observer where it can dial only the restarted validator. The validator
+        // answers under the pair of the era the observer is in, which only an earlier set
+        // names, and serves it every block it missed.
+        let others: Vec<u64> = [0, 1, 2]
+            .iter()
+            .map(|&index| world.between(OBSERVER, index))
+            .collect();
+        world.launch(OBSERVER, Reach::DialsOne(RESTARTED)).await;
+        let target = world.catch_up(&[OBSERVER, RESTARTED], &validators).await;
+        assert!(
+            world.handshakes(RESTARTED, OBSERVER, Role::Listener, behind) > answered,
+            "the restarted validator must answer under the {behind:?} pair"
+        );
+        for (index, before) in [0, 1, 2].into_iter().zip(others) {
+            assert_eq!(
+                world.between(OBSERVER, index),
+                before,
+                "the observer can reach only the restarted validator"
+            );
+        }
+        let (committees, _) = world.check_finalizations(OBSERVER, target).await;
+        assert!(committees.contains(&era.committee()));
+        world.agree(&NODES, target).await;
+    });
+}
+
+/// Plan of the runs across the key change: epochs of twenty heights, [Era::FnDsa] in epochs 2
+/// and 3, and [Era::Rekeyed] from epoch 4 to the end of the run.
+///
+/// The validators enter [Era::Rekeyed] in epoch 4 and track the sets of [Era::FnDsa] through
+/// epoch 10.
+const KEY_CHANGE_PLAN: Plan = Plan::new(NZU64!(20), [1, 2, 4, 20]);
+
+/// Plan of the runs across the entry change: epochs of twenty heights, [Era::Rekeyed] in epochs
+/// 3 and 4, and [Era::MlKem1024] from epoch 5.
+///
+/// The validators enter [Era::MlKem1024] in epoch 5 and track the sets of [Era::Rekeyed] through
+/// epoch 19.
+const ENTRY_CHANGE_PLAN: Plan = Plan::new(NZU64!(20), [1, 2, 3, 5]);
+
+/// Checks that a network of four validators finalizes through all five eras without stopping:
+/// it changes its handshake, record protocol, certificate scheme, and marshal dissemination
+/// (`standard` -> `coding`) at one epoch boundary, its handshake and certificate scheme at a
+/// second, the keys of both at a third, and the entry of its handshake at a fourth. No handshake
+/// completes under a suite after its sets are evicted, and the run is deterministic.
+#[test]
+fn network_upgrades_without_stopping() {
+    let state = upgrade(0);
+    assert_eq!(state, upgrade(0));
+}
+
+/// Checks that validators in the FN-DSA era reach a node that starts from genesis, two eras
+/// behind them, and that it catches up.
+#[test]
+fn network_reaches_a_node_two_eras_behind() {
+    let state = two_eras_behind(0);
+    assert_eq!(state, two_eras_behind(0));
+}
+
+/// Checks that a validator one era behind across the key change dials the keys it knows and is
+/// answered under them by validators that have moved to new keys under the same scheme byte.
+#[test]
+fn node_behind_dials_across_the_key_change() {
+    let run = Rejoin {
+        plan: KEY_CHANGE_PLAN,
+        behind: Era::FnDsa,
+        ahead: Era::Rekeyed,
+        reach: Reach::Dials,
+        shared: Era::FnDsa,
+        retired: None,
+    };
+    rejoin(0, run);
+}
+
+/// Checks that validators refuse the old keys of a validator once they evicted the last set
+/// that names them. The validator is stopped in the FN-DSA era and returns after that eviction.
+/// It dials the pair of its own era first, as in [node_behind_dials_across_the_key_change], and
+/// no handshake completes under it. It connects under the new keys, which it registered one era
+/// ahead, and catches up.
+#[test]
+fn node_behind_is_refused_under_evicted_keys() {
+    let run = Rejoin {
+        plan: KEY_CHANGE_PLAN,
+        behind: Era::FnDsa,
+        ahead: Era::Rekeyed,
+        reach: Reach::Dials,
+        shared: Era::Rekeyed,
+        retired: Some(Era::FnDsa),
+    };
+    rejoin(0, run);
+}
+
+/// Checks that a validator one era behind across the entry change dials the entry it knows and
+/// is answered under it by validators that have moved to another entry.
+#[test]
+fn node_behind_dials_across_the_entry_change() {
+    let run = Rejoin {
+        plan: ENTRY_CHANGE_PLAN,
+        behind: Era::Rekeyed,
+        ahead: Era::MlKem1024,
+        reach: Reach::Dials,
+        shared: Era::Rekeyed,
+        retired: None,
+    };
+    rejoin(0, run);
+}
+
+/// Checks that validators on new keys reach a validator that cannot dial and has not registered
+/// those keys: they fall back to the old keys of the same scheme byte.
+#[test]
+fn nodes_ahead_fall_back_across_the_key_change() {
+    let run = Rejoin {
+        plan: KEY_CHANGE_PLAN,
+        behind: Era::MlDsa,
+        ahead: Era::Rekeyed,
+        reach: Reach::Listens,
+        shared: Era::FnDsa,
+        retired: None,
+    };
+    rejoin(0, run);
+}
+
+/// Checks that validators on a new entry reach a validator that cannot dial and has not
+/// registered that entry: they fall back to the entry before.
+#[test]
+fn nodes_ahead_fall_back_across_the_entry_change() {
+    let run = Rejoin {
+        plan: ENTRY_CHANGE_PLAN,
+        behind: Era::FnDsa,
+        ahead: Era::MlKem1024,
+        reach: Reach::Listens,
+        shared: Era::Rekeyed,
+        retired: None,
+    };
+    rejoin(0, run);
+}
+
+/// Checks that a validator restarted after the key change registers its tracked window again:
+/// its stored FN-DSA certificates verify under the old keys, and a node one era behind reaches
+/// it under the old keys.
+#[test]
+fn restart_after_the_key_change_registers_the_tracked_window() {
+    restart(0, KEY_CHANGE_PLAN, Era::Rekeyed, Era::FnDsa);
+}
+
+/// Checks that a validator restarted after the entry change registers its tracked window again:
+/// its stored FN-DSA certificates verify under the keys of their epoch, and a node one era
+/// behind reaches it under the entry before.
+#[test]
+fn restart_after_the_entry_change_registers_the_tracked_window() {
+    restart(0, ENTRY_CHANGE_PLAN, Era::MlKem1024, Era::Rekeyed);
+}

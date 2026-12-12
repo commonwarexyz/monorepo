@@ -216,7 +216,7 @@ where
     V: Variant,
 {
     /// Source of blocks for acquisition and for ancestry reads during execution.
-    marshal: MarshalMailbox<A::SigningScheme, V>,
+    marshal: MarshalMailbox<A::Verifier, V>,
     /// Template for the application instance each execution step runs on.
     verifier: Verifier<E, A>,
     /// Runtime context for acquisition and shared processing. Shared processing may outlive
@@ -233,10 +233,10 @@ where
     E: Supervisor + Clock,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
-    MarshalMailbox<A::SigningScheme, V>: BlockProvider<Block = A::Block>,
+    MarshalMailbox<A::Verifier, V>: BlockProvider<Block = A::Block>,
 {
     pub(super) fn new(
-        marshal: MarshalMailbox<A::SigningScheme, V>,
+        marshal: MarshalMailbox<A::Verifier, V>,
         verifier: Verifier<E, A>,
         context: E,
     ) -> Self {

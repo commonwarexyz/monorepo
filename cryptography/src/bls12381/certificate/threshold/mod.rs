@@ -3,6 +3,16 @@
 //! This module provides both the generic BLS12-381 threshold implementation and a macro to generate
 //! protocol-specific wrappers.
 //!
+//! The macro generates two types. The scheme knows the committee. The certificate verifier
+//! knows the group key alone, which stays constant across reshares, so it verifies the
+//! certificates of every committee that shares the key:
+//!
+//! ```text
+//!   generated type        built from                          Verifier  Roster  Scheme
+//!   Scheme                participants, polynomial (, share)  yes       yes     yes
+//!   CertificateVerifier   group key                           yes       no      no
+//! ```
+//!
 //! Unlike multi-signature schemes, threshold signatures:
 //! - Use partial signatures that can be combined to form a threshold signature
 //! - Require a quorum of signatures to recover the full signature
@@ -24,7 +34,6 @@
 pub mod mocks;
 
 use crate::{
-    PublicKey,
     bls12381::primitives::{
         group::Share,
         ops::{self, batch, threshold},
@@ -39,7 +48,7 @@ use bytes::BufMut;
 use commonware_codec::{Buf, Error, FixedSize, Read, ReadExt, Write, types::lazy::Lazy};
 use commonware_parallel::Strategy;
 use commonware_utils::{
-    Faults, Participant,
+    Array, Faults, Participant,
     iter::NonEmpty,
     non_empty,
     ordered::{Quorum, Set},
@@ -55,11 +64,11 @@ use std::collections::BTreeSet;
 /// context types. It can be reused across different protocols (simplex, aggregation, etc.)
 /// by wrapping it with protocol-specific trait implementations via the macro.
 ///
-/// An instance plays one of the following roles: a signer (with its share),
-/// a verifier (with evaluated public polynomial), or an external verifier that
-/// only checks recovered certificates.
+/// An instance plays one of the following roles: a signer (with its share) or
+/// a verifier (with evaluated public polynomial). [`GenericCertificateVerifier`]
+/// checks recovered certificates without either.
 #[derive(Clone, Debug)]
-pub enum Generic<P: PublicKey, V: Variant, N: Namespace> {
+pub enum Generic<P: Array, V: Variant, N: Namespace> {
     Signer {
         /// Participants in the committee.
         participants: Set<P>,
@@ -78,15 +87,9 @@ pub enum Generic<P: PublicKey, V: Variant, N: Namespace> {
         /// Pre-computed namespace(s) for this subject type.
         namespace: N,
     },
-    CertificateVerifier {
-        /// Public identity of the committee (constant across reshares).
-        identity: V::Public,
-        /// Pre-computed namespace(s) for this subject type.
-        namespace: N,
-    },
 }
 
-impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
+impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
     /// Constructs a signer instance with a private share and evaluated public polynomial
     /// compatible with the specified fault model.
     ///
@@ -179,26 +182,11 @@ impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
         }
     }
 
-    /// Creates a verifier that only checks recovered certificates.
-    ///
-    /// This lightweight verifier can authenticate recovered threshold certificates but cannot
-    /// verify individual signatures or partial signatures.
-    ///
-    /// * `namespace`: base namespace for domain separation
-    /// * `identity`: public identity of the committee (constant across reshares)
-    pub fn certificate_verifier(namespace: &[u8], identity: V::Public) -> Self {
-        Self::CertificateVerifier {
-            identity,
-            namespace: N::derive(namespace),
-        }
-    }
-
     /// Returns the ordered set of participant public identity keys in the committee.
-    pub fn participants(&self) -> &Set<P> {
+    pub const fn participants(&self) -> &Set<P> {
         match self {
             Self::Signer { participants, .. } => participants,
             Self::Verifier { participants, .. } => participants,
-            _ => panic!("can only be called for signer and verifier"),
         }
     }
 
@@ -207,7 +195,6 @@ impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
         match self {
             Self::Signer { polynomial, .. } => polynomial.public(),
             Self::Verifier { polynomial, .. } => polynomial.public(),
-            Self::CertificateVerifier { identity, .. } => identity,
         }
     }
 
@@ -220,11 +207,10 @@ impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
     }
 
     /// Returns the evaluated public polynomial for validating partial signatures produced by committee members.
-    fn polynomial(&self) -> &Sharing<V> {
+    const fn polynomial(&self) -> &Sharing<V> {
         match self {
             Self::Signer { polynomial, .. } => polynomial,
             Self::Verifier { polynomial, .. } => polynomial,
-            _ => panic!("can only be called for signer and verifier"),
         }
     }
 
@@ -233,7 +219,6 @@ impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
         match self {
             Self::Signer { namespace, .. } => namespace,
             Self::Verifier { namespace, .. } => namespace,
-            Self::CertificateVerifier { namespace, .. } => namespace,
         }
     }
 
@@ -385,16 +370,7 @@ impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
     where
         R: CryptoRng,
     {
-        let Some(signature) = certificate.get() else {
-            return false;
-        };
-        ops::verify_message::<V>(
-            self.identity(),
-            subject.namespace(self.namespace()),
-            &subject.message(),
-            signature,
-        )
-        .is_ok()
+        verify_certificate(self.identity(), self.namespace(), subject, certificate)
     }
 
     /// Verifies multiple certificates in a batch.
@@ -409,26 +385,13 @@ impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
         T: Subject<Namespace = N>,
         I: Iterator<Item = (T, &'a Certificate<V>)>,
     {
-        let mut entries: Vec<_> = Vec::new();
-
-        for (subject, certificate) in certificates {
-            let Some(signature) = certificate.get() else {
-                return false;
-            };
-            let namespace = subject.namespace(self.namespace());
-            let message = subject.message();
-            entries.push((namespace, message, *signature));
-        }
-
-        batch::verify_same_signer::<_, V, _>(
-            rng,
+        verify_certificates(
             self.identity(),
-            non_empty![@entries
-                .iter()
-                .map(|(ns, msg, sig)| (*ns, msg.as_ref(), *sig))],
+            self.namespace(),
+            rng,
+            certificates,
             strategy,
         )
-        .is_ok()
     }
 
     pub const fn is_attributable() -> bool {
@@ -442,6 +405,128 @@ impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
     pub const fn certificate_codec_config(&self) {}
 
     pub const fn certificate_codec_config_unbounded() {}
+}
+
+/// Verifies a certificate with the group key `identity`.
+fn verify_certificate<V: Variant, N: Namespace>(
+    identity: &V::Public,
+    namespace: &N,
+    subject: impl Subject<Namespace = N>,
+    certificate: &Certificate<V>,
+) -> bool {
+    let Some(signature) = certificate.get() else {
+        return false;
+    };
+    ops::verify_message::<V>(
+        identity,
+        subject.namespace(namespace),
+        &subject.message(),
+        signature,
+    )
+    .is_ok()
+}
+
+/// Verifies multiple certificates with the group key `identity` in a batch.
+fn verify_certificates<'a, V, N, R, T, I>(
+    identity: &V::Public,
+    namespace: &N,
+    rng: &mut R,
+    certificates: NonEmpty<I>,
+    strategy: &impl Strategy,
+) -> bool
+where
+    V: Variant,
+    N: Namespace,
+    R: CryptoRng,
+    T: Subject<Namespace = N>,
+    I: Iterator<Item = (T, &'a Certificate<V>)>,
+{
+    let mut entries: Vec<_> = Vec::new();
+
+    for (subject, certificate) in certificates {
+        let Some(signature) = certificate.get() else {
+            return false;
+        };
+        let namespace = subject.namespace(namespace);
+        let message = subject.message();
+        entries.push((namespace, message, *signature));
+    }
+
+    batch::verify_same_signer::<_, V, _>(
+        rng,
+        identity,
+        non_empty![@entries
+            .iter()
+            .map(|(ns, msg, sig)| (*ns, msg.as_ref(), *sig))],
+        strategy,
+    )
+    .is_ok()
+}
+
+/// Generic verifier of recovered BLS12-381 threshold certificates.
+///
+/// It holds the group key of a committee and nothing of the committee itself. The group key
+/// stays constant across reshares, so one instance verifies the certificates of every
+/// committee that shares it. It verifies a certificate as [`Generic`] does:
+///
+/// ```text
+///   holds                      Generic          GenericCertificateVerifier
+///   group key                  yes              yes
+///   participants, polynomial   yes              no
+///   share                      a signer only    no
+/// ```
+#[derive(Clone, Debug)]
+pub struct GenericCertificateVerifier<V: Variant, N: Namespace> {
+    /// Public identity of the committee (constant across reshares).
+    identity: V::Public,
+    /// Pre-computed namespace(s) for this subject type.
+    namespace: N,
+}
+
+impl<V: Variant, N: Namespace> GenericCertificateVerifier<V, N> {
+    /// Creates a verifier of the certificates recovered under `identity`.
+    ///
+    /// * `namespace`: base namespace for domain separation
+    /// * `identity`: public identity of the committee (constant across reshares)
+    pub fn new(namespace: &[u8], identity: V::Public) -> Self {
+        Self {
+            identity,
+            namespace: N::derive(namespace),
+        }
+    }
+
+    /// Returns the public identity of the committee (constant across reshares).
+    pub const fn identity(&self) -> &V::Public {
+        &self.identity
+    }
+
+    /// Verifies a certificate.
+    pub fn verify_certificate<R>(
+        &self,
+        _rng: &mut R,
+        subject: impl Subject<Namespace = N>,
+        certificate: &Certificate<V>,
+    ) -> bool
+    where
+        R: CryptoRng,
+    {
+        verify_certificate(&self.identity, &self.namespace, subject, certificate)
+    }
+
+    /// Verifies multiple certificates in a batch.
+    pub fn verify_certificates<'a, R, T, I>(
+        &self,
+        rng: &mut R,
+        certificates: NonEmpty<I>,
+        strategy: &impl Strategy,
+    ) -> bool
+    where
+        R: CryptoRng,
+        T: Subject<Namespace = N>,
+        I: Iterator<Item = (T, &'a Certificate<V>)>,
+    {
+        verify_certificates(&self.identity, &self.namespace, rng, certificates, strategy)
+    }
 }
 
 /// Certificate for BLS12-381 threshold signatures.
@@ -505,7 +590,8 @@ where
 ///
 /// This macro creates a complete wrapper struct with constructors, `Scheme` trait
 /// implementation, and a `fixture` function for testing when this crate's `mocks` feature is
-/// enabled.
+/// enabled. It also creates `CertificateVerifier`, which verifies the certificates of the
+/// scheme from the group key alone and implements neither `Roster` nor `Scheme`.
 ///
 /// # Parameters
 ///
@@ -563,24 +649,24 @@ macro_rules! impl_certificate_bls12381_threshold {
         /// BLS12-381 threshold signature scheme wrapper.
         #[derive(Clone, Debug)]
         pub struct Scheme<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
         > {
             /// Verification state, plus the signing material of a signer.
-            generic: $crate::bls12381::certificate::threshold::Generic<P, V, $namespace>,
-            /// Index of the local identity key for an instance built with [`Self::member`].
+            generic: $crate::bls12381::certificate::threshold::Generic<N, V, $namespace>,
+            /// Index of the local participant name for an instance built with [`Self::member`].
             member: Option<commonware_utils::Participant>,
         }
 
         impl<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > Scheme<P, V> {
+        > Scheme<N, V> {
             /// Creates a new signer instance with a private share and evaluated public polynomial
             /// compatible with the configured fault model.
             pub fn signer(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::Set<P>,
+                participants: commonware_utils::ordered::Set<N>,
                 polynomial: $crate::bls12381::primitives::sharing::Sharing<V>,
                 share: $crate::bls12381::primitives::group::Share,
             ) -> Option<Self> {
@@ -602,7 +688,7 @@ macro_rules! impl_certificate_bls12381_threshold {
             /// scheme reports its membership.
             pub fn verifier(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::Set<P>,
+                participants: commonware_utils::ordered::Set<N>,
                 polynomial: $crate::bls12381::primitives::sharing::Sharing<V>,
             ) -> Self {
                 Self {
@@ -618,24 +704,24 @@ macro_rules! impl_certificate_bls12381_threshold {
             /// Creates a committee member that verifies like [`Self::verifier`] but also knows
             /// its own place in the participant set.
             ///
-            /// The instance cannot sign, and [`Scheme::me`] returns [`Membership::Member`] at
-            /// the position of `public_key` in the participant set. Returns `None` if
-            /// `public_key` is not a participant.
+            /// The instance cannot sign, and [`Roster::me`] returns [`Membership::Member`] at
+            /// the position of `name` in the participant set. Returns `None` if
+            /// `name` is not a participant.
             ///
             /// # Panics
             ///
-            /// Panics if `public_key` is a participant and the polynomial's participant count or
+            /// Panics if `name` is a participant and the polynomial's participant count or
             /// degree does not match the committee and the configured fault model.
             ///
-            /// [`Scheme::me`]: commonware_cryptography::certificate::Scheme::me
+            /// [`Roster::me`]: commonware_cryptography::certificate::Roster::me
             /// [`Membership::Member`]: commonware_cryptography::certificate::Membership::Member
             pub fn member(
                 namespace: &[u8],
-                participants: commonware_utils::ordered::Set<P>,
+                participants: commonware_utils::ordered::Set<N>,
                 polynomial: $crate::bls12381::primitives::sharing::Sharing<V>,
-                public_key: &P,
+                name: &N,
             ) -> Option<Self> {
-                let member = commonware_utils::ordered::Quorum::index(&participants, public_key)?;
+                let member = commonware_utils::ordered::Quorum::index(&participants, name)?;
                 Some(Self {
                     generic: $crate::bls12381::certificate::threshold::Generic::verifier::<$faults>(
                         namespace,
@@ -647,13 +733,19 @@ macro_rules! impl_certificate_bls12381_threshold {
             }
 
             /// Creates a lightweight verifier that only checks recovered certificates.
-            pub fn certificate_verifier(namespace: &[u8], identity: V::Public) -> Self {
-                Self {
-                    generic: $crate::bls12381::certificate::threshold::Generic::certificate_verifier(
+            ///
+            /// It is built from the group key alone, so it is not a scheme: it names no
+            /// participant and verifies no partial signature.
+            pub fn certificate_verifier(
+                namespace: &[u8],
+                identity: V::Public,
+            ) -> CertificateVerifier<N, V> {
+                CertificateVerifier {
+                    generic: $crate::bls12381::certificate::threshold::GenericCertificateVerifier::new(
                         namespace,
                         identity,
                     ),
-                    member: None,
+                    _name: ::core::marker::PhantomData,
                 }
             }
 
@@ -666,15 +758,65 @@ macro_rules! impl_certificate_bls12381_threshold {
             pub const fn share(&self) -> Option<&$crate::bls12381::primitives::group::Share> {
                 self.generic.share()
             }
+
+            /// Encoding configuration that allows unbounded certificate decoding from trusted local
+            /// storage.
+            pub const fn certificate_codec_config_unbounded(
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
+                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()
+            }
+        }
+
+        /// Verifier of the certificates of [`Scheme`], built from the group key alone.
+        ///
+        /// The group key stays constant across reshares, so one instance verifies the
+        /// certificates of every committee that shares it. It knows no committee:
+        ///
+        /// ```text
+        ///   type                  Verifier  Roster  Scheme
+        ///   Scheme                yes       yes     yes
+        ///   CertificateVerifier   yes       no      no
+        /// ```
+        ///
+        /// Build one with [`Scheme::certificate_verifier`].
+        #[derive(Clone, Debug)]
+        pub struct CertificateVerifier<
+            N: commonware_utils::Array,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > {
+            /// The group key and the namespace certificates are verified under.
+            generic: $crate::bls12381::certificate::threshold::GenericCertificateVerifier<V, $namespace>,
+            /// Type of the participant names of the committees whose certificates it verifies.
+            _name: ::core::marker::PhantomData<N>,
         }
 
         impl<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::Verifier for Scheme<P, V> {
+        > CertificateVerifier<N, V> {
+            /// Returns the public identity of the committee (constant across reshares).
+            pub const fn identity(&self) -> &V::Public {
+                self.generic.identity()
+            }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::UnboundedCodec for CertificateVerifier<N, V> {
+            fn certificate_codec_config_unbounded(
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
+                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()
+            }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::Verifier for CertificateVerifier<N, V> {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type PublicKey = P;
+            type Name = N;
             type Certificate = $crate::bls12381::certificate::threshold::Certificate<V>;
 
             fn verify_certificate<R, D>(
@@ -708,7 +850,71 @@ macro_rules! impl_certificate_bls12381_threshold {
             }
 
             fn is_batchable() -> bool {
-                $crate::bls12381::certificate::threshold::Generic::<P, V, $namespace>::is_batchable()
+                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_batchable()
+            }
+
+            fn max_certificate_size(_participants: u32) -> usize {
+                <Self::Certificate as commonware_codec::FixedSize>::SIZE
+            }
+
+            fn certificate_codec_config(
+                &self,
+            ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
+                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()
+            }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::UnboundedCodec for Scheme<N, V> {
+            fn certificate_codec_config_unbounded(
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
+                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()
+            }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::Verifier for Scheme<N, V> {
+            type Subject<'a, D: $crate::Digest> = $subject;
+            type Faults = $faults;
+            type Name = N;
+            type Certificate = $crate::bls12381::certificate::threshold::Certificate<V>;
+
+            fn verify_certificate<R, D>(
+                &self,
+                rng: &mut R,
+                subject: Self::Subject<'_, D>,
+                certificate: &Self::Certificate,
+                _strategy: &impl commonware_parallel::Strategy,
+            ) -> bool
+            where
+                R: rand_core::CryptoRng,
+                D: $crate::Digest,
+            {
+                self.generic
+                    .verify_certificate(rng, subject, certificate)
+            }
+
+            fn verify_certificates<'a, R, D, I>(
+                &self,
+                rng: &mut R,
+                certificates: commonware_utils::iter::NonEmpty<I>,
+                strategy: &impl commonware_parallel::Strategy,
+            ) -> bool
+            where
+                R: rand_core::CryptoRng,
+                D: $crate::Digest,
+                I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
+            {
+                self.generic
+                    .verify_certificates(rng, certificates, strategy)
+            }
+
+            fn is_batchable() -> bool {
+                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_batchable()
             }
 
             fn max_certificate_size(_participants: u32) -> usize {
@@ -720,19 +926,12 @@ macro_rules! impl_certificate_bls12381_threshold {
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 self.generic.certificate_codec_config()
             }
-
-            fn certificate_codec_config_unbounded(
-            ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::bls12381::certificate::threshold::Generic::<P, V, $namespace>::certificate_codec_config_unbounded()
-            }
         }
 
         impl<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::Scheme for Scheme<P, V> {
-            type Signature = V::Signature;
-
+        > $crate::certificate::Roster for Scheme<N, V> {
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
                     .signer_index()
@@ -740,9 +939,16 @@ macro_rules! impl_certificate_bls12381_threshold {
                     .or(self.member.map($crate::certificate::Membership::Member))
             }
 
-            fn participants(&self) -> &commonware_utils::ordered::Set<Self::PublicKey> {
+            fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
                 self.generic.participants()
             }
+        }
+
+        impl<
+            N: commonware_utils::Array,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::Scheme for Scheme<N, V> {
+            type Signature = V::Signature;
 
             fn sign<D: $crate::Digest>(
                 &self,
@@ -816,7 +1022,7 @@ macro_rules! impl_certificate_bls12381_threshold {
             }
 
             fn is_attributable() -> bool {
-                $crate::bls12381::certificate::threshold::Generic::<P, V, $namespace>::is_attributable()
+                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_attributable()
             }
         }
     };
@@ -835,12 +1041,12 @@ mod tests {
                 variant::{MinPk, MinSig, Variant},
             },
         },
-        certificate::{Membership, Scheme as _, Verifier as _},
+        certificate::{Membership, Roster as _, Scheme as _, UnboundedCodec, Verifier as _},
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
     };
     use bytes::Bytes;
-    use commonware_codec::{DecodeExt, Encode, types::lazy::Lazy};
+    use commonware_codec::{Decode, DecodeExt, Encode, types::lazy::Lazy};
     use commonware_math::algebra::{Additive, Random};
     use commonware_parallel::Sequential;
     use commonware_utils::{
@@ -989,9 +1195,6 @@ mod tests {
         assert_eq!(member.me().unwrap().signer(), None);
         assert!(member.sign::<Sha256Digest>(subject.clone()).is_none());
         assert_eq!(verifier.me(), None);
-        let certificate_verifier =
-            Scheme::<ed25519::PublicKey, V>::certificate_verifier(NAMESPACE, *verifier.identity());
-        assert_eq!(certificate_verifier.me(), None);
         for scheme in &schemes {
             let Some(Membership::Signer(signer)) = scheme.me() else {
                 panic!("signer must report signing membership");
@@ -1232,8 +1435,18 @@ mod tests {
                 u32::try_from(schemes.len()).unwrap()
             )
         );
-        let decoded = Certificate::<V>::decode(encoded).expect("decode certificate");
+        let decoded = Certificate::<V>::decode(encoded.clone()).expect("decode certificate");
         assert_eq!(decoded, certificate);
+
+        // The storage configuration, named on the type or through the trait, reads it too.
+        for cfg in [
+            Scheme::<ed25519::PublicKey, V>::certificate_codec_config_unbounded(),
+            <Scheme<ed25519::PublicKey, V> as UnboundedCodec>::certificate_codec_config_unbounded(),
+        ] {
+            let decoded =
+                Certificate::<V>::decode_cfg(encoded.clone(), &cfg).expect("decode certificate");
+            assert_eq!(decoded, certificate);
+        }
     }
 
     #[test]
@@ -1496,24 +1709,68 @@ mod tests {
         let cert_verifier =
             Scheme::<ed25519::PublicKey, V>::certificate_verifier(NAMESPACE, *identity);
 
-        // Should be able to verify certificates
+        assert_eq!(cert_verifier.identity(), identity);
+
+        // It verifies a certificate, alone and in a batch, as the scheme does.
+        let subject = TestSubject {
+            message: Bytes::from_static(MESSAGE),
+        };
         assert!(cert_verifier.verify_certificate::<_, Sha256Digest>(
             &mut rng,
-            TestSubject {
-                message: Bytes::from_static(MESSAGE),
-            },
+            subject.clone(),
+            &certificate,
+            &Sequential,
+        ));
+        assert!(cert_verifier.verify_certificates::<_, Sha256Digest, _>(
+            &mut rng,
+            non_empty![(subject.clone(), &certificate)],
+            &Sequential,
+        ));
+
+        // It rejects a certificate over another message, and one under another group key.
+        let other = TestSubject {
+            message: Bytes::from_static(b"other message"),
+        };
+        assert!(!cert_verifier.verify_certificate::<_, Sha256Digest>(
+            &mut rng,
+            other.clone(),
+            &certificate,
+            &Sequential,
+        ));
+        assert!(!cert_verifier.verify_certificates::<_, Sha256Digest, _>(
+            &mut rng,
+            non_empty![(subject.clone(), &certificate), (other, &certificate)],
+            &Sequential,
+        ));
+        let (unrelated, _, _) = setup_signers::<V>(&mut rng, 4);
+        let stranger = Scheme::<ed25519::PublicKey, V>::certificate_verifier(
+            NAMESPACE,
+            *unrelated[0].identity(),
+        );
+        assert!(!stranger.verify_certificate::<_, Sha256Digest>(
+            &mut rng,
+            subject,
             &certificate,
             &Sequential,
         ));
 
-        // Should not be able to sign
-        assert!(
-            cert_verifier
-                .sign::<Sha256Digest>(TestSubject {
-                    message: Bytes::from_static(MESSAGE),
-                })
-                .is_none()
+        // It decodes and bounds certificates as the scheme does.
+        type Verifier<V> = scheme::CertificateVerifier<ed25519::PublicKey, V>;
+        assert_eq!(
+            Verifier::<V>::max_certificate_size(4),
+            Scheme::<ed25519::PublicKey, V>::max_certificate_size(4)
         );
+        assert_eq!(
+            Verifier::<V>::is_batchable(),
+            Scheme::<ed25519::PublicKey, V>::is_batchable()
+        );
+        for cfg in [
+            cert_verifier.certificate_codec_config(),
+            <Verifier<V> as UnboundedCodec>::certificate_codec_config_unbounded(),
+        ] {
+            let decoded = Certificate::<V>::decode_cfg(certificate.encode(), &cfg);
+            assert_eq!(decoded.unwrap(), certificate);
+        }
     }
 
     #[test]
@@ -1593,43 +1850,6 @@ mod tests {
     fn test_scheme_clone_and_verifier_variants() {
         test_scheme_clone_and_verifier::<MinPk>();
         test_scheme_clone_and_verifier::<MinSig>();
-    }
-
-    fn certificate_verifier_panics_on_vote<V: Variant>() {
-        let mut rng = test_rng();
-        let (schemes, _, _) = setup_signers::<V>(&mut rng, 4);
-        let certificate_verifier = Scheme::<ed25519::PublicKey, V>::certificate_verifier(
-            NAMESPACE,
-            *schemes[0].identity(),
-        );
-
-        let vote = schemes[1]
-            .sign::<Sha256Digest>(TestSubject {
-                message: Bytes::from_static(MESSAGE),
-            })
-            .unwrap();
-
-        // CertificateVerifier should panic when trying to verify a vote
-        certificate_verifier.verify_attestation::<_, Sha256Digest>(
-            &mut rng,
-            TestSubject {
-                message: Bytes::from_static(MESSAGE),
-            },
-            &vote,
-            &Sequential,
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "can only be called for signer and verifier")]
-    fn test_certificate_verifier_panics_on_vote_min_pk() {
-        certificate_verifier_panics_on_vote::<MinPk>();
-    }
-
-    #[test]
-    #[should_panic(expected = "can only be called for signer and verifier")]
-    fn test_certificate_verifier_panics_on_vote_min_sig() {
-        certificate_verifier_panics_on_vote::<MinSig>();
     }
 
     fn signer_shares_must_match_participant_indices<V: Variant>() {

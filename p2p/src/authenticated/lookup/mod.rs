@@ -1,7 +1,7 @@
 //! Communicate with a fixed set of authenticated peers with known addresses.
 //!
 //! `lookup` provides multiplexed communication between fully-connected peers
-//! identified by a developer-specified cryptographic identity (i.e. BLS, ed25519, etc.).
+//! identified by a developer-specified name, usually a public key (i.e. BLS, ed25519, etc.).
 //! Unlike `discovery`, peers in `lookup` don't use a discovery mechanism to find each other;
 //! each peer's address is supplied by the application layer.
 //!
@@ -16,26 +16,227 @@
 //!
 //! [`Config`] and [`Network`] are generic over [`commonware_stream::Upgrader`], which
 //! authenticates peers and supplies their message streams. The upgrader defines the
-//! public key type and supplies the local identity.
+//! type that names a peer and supplies the local identity.
+//!
+//! A name is how the application addresses a peer, what a peer set maps to an address and a
+//! suite, and what a dialer claims before it authenticates:
+//!
+//! ```text
+//!   name --(tracked peer sets)--> address, suites --(upgrader)--> authenticated connection
+//! ```
+//!
+//! `lookup` only compares, orders, and encodes a name, so any fixed-size byte string
+//! ([`Array`](commonware_utils::Array)) can be one. With
+//! [`SakeCups`](commonware_stream::SakeCups) the suite says which key the peer must hold. The
+//! name is that key, or it is a label and the suite carries the key, so a peer can keep its name
+//! while its key changes:
+//!
+//! ```text
+//!   name    address          suite
+//!   K       1.2.3.4:9000     keyed, versions
+//!   N       1.2.3.4:9001     named, key K', scheme
+//! ```
+//!
+//! The peer sets are the only source of the key for a label, so every peer must register the
+//! same one. A listener accepts a dialer only under a suite that one of its tracked peer sets
+//! gives the name the dialer claims.
+//!
+//! Peer sets may map several names to one key, and p2p does not check this. An application that
+//! needs one name per key, or that takes keys from parties it does not trust, must check that keys
+//! are unique and verify a proof of possession for each before it calls
+//! [`track`](crate::AddressableManager::track).
+//!
+//! SAKE V0 and V1 leave names out of the handshake, so a connection completes under them only
+//! between two peers whose name bytes equal the encoding of their signing keys. A connection with
+//! a label on either side requires SAKE V2, which commits both names and the scheme byte
+//! ([`sake::Suite`](commonware_stream::sake::Suite)). Two peers connect only when the suites they
+//! hold for each other name the same configuration, SAKE version, and scheme byte.
 //!
 //! ## Discovery
 //!
 //! This module operates under the assumption that all peers are aware of and synchronized on
-//! the composition of peer sets at specific, user-provided indices (`u64`). Each index maps to a
-//! list of peer `PublicKey`/`SocketAddr` pairs (`(u64, Vec<(PublicKey, SocketAddr)>)`).
+//! the composition of peer sets at specific, user-provided indices (`u64`). Each index maps peer
+//! names (`Array`) to addresses (`Address`) and handshake suites
+//! ([`Suite`](commonware_stream::Upgrader::Suite)).
 //!
-//! On startup, the application supplies the initial set of peers. The [`Oracle`] implements
-//! [`AddressableManager`](crate::AddressableManager) which provides two ways to update peer addresses:
+//! On startup, the application supplies the initial set of peers. [`Oracle`] implements
+//! [`AddressableManager`](crate::AddressableManager) which provides two ways to update peers:
 //!
 //! - [`AddressableManager::track`](crate::AddressableManager::track): Track a new peer set at a
-//!   monotonically increasing index. Use this when the peer set composition changes (peers added/removed).
-//!   This accepts either a list of primary peers or an
-//!   [`AddressableTrackedPeers`](crate::AddressableTrackedPeers) value containing both primary and
-//!   secondary peers.
+//!   monotonically increasing index, pairing each peer with its address and handshake suite. Use
+//!   this when the peer set composition or suites change. This accepts either a map of primary
+//!   peers or a [`TrackedPeers`](crate::TrackedPeers) value containing both primary and secondary
+//!   peers, bound to one registry entry ([`Entry`](commonware_stream::Entry)) that makes the
+//!   suite of each peer from the key the set gives it.
 //! - [`AddressableManager::overwrite`](crate::AddressableManager::overwrite): Update multiple
-//!   peers' addresses in-place without creating a new peer set. Use this when only peer IPs change but
-//!   the peer set composition stays the same. Peers not in the directory (or unchanged) are silently skipped (so the application doesn't
-//!   need to remember what their last submitted peer set was).
+//!   peers' addresses in-place without creating a new peer set. Each peer keeps its suites. Use
+//!   this when only peer IPs change while the peer set composition stays the same. Peers not in
+//!   the directory (or unchanged) are silently skipped.
+//!
+//! Each peer set registers a [`Suite`](commonware_stream::Upgrader::Suite) alongside the peer's
+//! address, so two peers agree on how to connect without negotiating:
+//!
+//! ```text
+//!   dialer                                   listener
+//!     | pair = (own suite, suite of listener) |
+//!     |-- claimed name ----------------------->| suites = tracked sets[claimed name]
+//!     |<------- handshake under the pair ----->| finds the suites the dialer used
+//! ```
+//!
+//! A peer set keeps the suite it registers for a peer until the set is evicted. A peer is
+//! accepted under the suite of any tracked set, so two peers that register a new suite at
+//! different times stay connected.
+//!
+//! ## Keys and Links
+//!
+//! A node holds every key when it starts, and may hold several keys of one entry. A key serves
+//! every entry of its key type and KEM. A set gives each member one key. A later set may give a
+//! peer a new key under the same scheme byte, or move it to another entry. A node starts using a
+//! key it holds once a tracked set gives it, with no restart. A key the node does not hold fails
+//! only the handshakes that need it. Each tracked set registers its members under one registry
+//! entry, through an [`Entry`](commonware_stream::Entry) value created from the node's
+//! handshake. The network keeps no peer set across a restart, so after a restart the
+//! application registers the sets it tracks again.
+//!
+//! A link is identified by its pair: the own suite and the peer suite, the keys the two ends
+//! authenticated under. A peer is dialed under its candidate pairs in order:
+//!
+//! ```text
+//!   tracked sets    set 10: local a0, peer b0    set 11: local a1    set 12: peer b2
+//!
+//!   candidates      (a1, b2)   preferred: the peer's newest suite, the newest own suite
+//!                   (a0, b0)   the pair of each tracked set that names both, newest first
+//!
+//!   no link         dial (a1, b2). A failed dial moves to (a0, b0), then wraps around
+//!   link (a0, b0)   dial (a1, b2) to replace it. A connection returns to the first pair
+//!   link (a1, b2)   nothing to dial
+//! ```
+//!
+//! A node that is ahead of its peer reaches it under a pair the peer tracks, and a node that is
+//! behind dials the pairs it knows, which the node ahead accepts while it tracks them. A pair that
+//! several sets register is tried once. New sets that change the candidates return the next dial
+//! to the preferred pair, and sets that leave them unchanged keep its place. Each try is an
+//! ordinary dial, paced by `dial_frequency` and `peer_connection_cooldown`.
+//!
+//! ### Every Failed Dial Moves to the Next Pair
+//!
+//! A failed dial moves the next dial to the next pair, whatever made it fail. That includes a
+//! dial that failed because the peer was dialing at the same moment:
+//!
+//! ```text
+//!   A, candidates (a1, b1) (a0, b0)                B
+//!     dial (a1, b1)  ------x      x--------------  dial     each end refuses the other while
+//!                                                           its own dial is reserved
+//!     dial (a0, b0)  --------------------------->           the next pair, not (a1, b1) again
+//! ```
+//!
+//! A node learns that the peer is dialing from the first frame of a connection, which only
+//! carries a name and proves nothing. If that frame could hold the dial order in place, anyone
+//! who sends it could stop a node from falling back, and the node would not reach a peer that is
+//! behind. So two nodes that dial each other at the same moment may connect under an older pair
+//! first and then move to the preferred one.
+//!
+//! While a link is live, a node dials only the pairs ranked ahead of the link's pair, to replace
+//! it. It never connects again under the pair it has or under an older one:
+//!
+//! ```text
+//!   candidates       (a2, b2)   (a1, b1)   (a0, b0)
+//!
+//!   link (a2, b2)    nothing to dial
+//!   link (a1, b1)    one pair ahead: dial (a2, b2), and (a2, b2) again after each failed dial
+//!   link (a0, b0)    two pairs ahead: dial (a2, b2), (a1, b1), (a2, b2), ... one step for
+//!                    each failed dial, starting again at the newest
+//! ```
+//!
+//! The next dial follows the pair tried last, not a count of failed dials. If the link closes
+//! after the dial of (a2, b2) failed, the next dial runs under (a1, b1), the pair after it. A
+//! registration that changes the pairs returns the next dial to the first, also when a dial that
+//! was running then fails.
+//!
+//! ### A Claim Writes No Tracker State
+//!
+//! A listener decides before the handshake which pairs it admits. Without a link, it admits every
+//! suite a tracked set registers for the dialer, under any key it holds. With a link, it admits
+//! exactly the candidates ahead of the link's pair, the pairs that would replace it, and nothing
+//! during the cooldown or while a replacement is reserved. A dial it refuses never costs the
+//! link.
+//!
+//! A node that no tracked set names under the entry of a peer's suite prefers no own key for
+//! that suite. With a link, it admits each such suite ahead of the link's peer suite under any
+//! key it holds, so a peer that has not learned the newest set yet still moves its link:
+//!
+//! ```text
+//!   suites of P      v2   v1   v0       newest first, no tracked set names the local node
+//!   link under v0    admits v2 and v1
+//!   link under v1    admits v2
+//! ```
+//!
+//! The first frame of a dialer claims a name and is not authenticated, so the tracker answers it
+//! without writing anything. The decision travels with the handshake, and the listener hands it
+//! back when it reserves the connection:
+//!
+//! ```text
+//!   listener                               tracker
+//!     claim of P  ----- acceptable ----->  decides, writes nothing
+//!                 <---- decision --------
+//!     handshake under an admitted pair
+//!     reserve     ----- decision ------->  reserves under that decision
+//! ```
+//!
+//! If a claim wrote tracker state, a party that only sends the name of a peer could keep the
+//! real peer from connecting, or undo the decision taken for a handshake of that peer while it
+//! runs.
+//!
+//! ### A Replacement Is Judged Once at Each End
+//!
+//! The dialer judges a replacement when it reserves the dial, and the listener before it answers
+//! the handshake. Neither judges it again when the handshake completes, whatever sets were
+//! registered meanwhile, so the dialer installs what it dialed:
+//!
+//! ```text
+//!   dialer, link (a0, b0)                         listener, link (a0, b0)
+//!     reserves (a1, b0): ahead of (a0, b0)
+//!     ---------- handshake under (a1, b0) ------->  admits (a1, b0): ahead of (a0, b0)
+//!                                                   installs (a1, b0), closes (a0, b0)
+//!     installs (a1, b0), closes (a0, b0)
+//! ```
+//!
+//! The listener switches to the replacement when the handshake completes, without hearing from
+//! the dialer again. A dialer that judged the replacement again at that point, and dropped it
+//! because a set registered meanwhile ranks it behind, would leave both ends without a link. If
+//! the sets now prefer another pair, the node upgrades again as it does from any link: it dials
+//! the pairs ahead of the one it has.
+//!
+//! A replacement connects while the old connection carries traffic:
+//!
+//! ```text
+//!   link to P         (a0, b0)
+//!   dial or accept    (a1, b0), a candidate ahead of (a0, b0)
+//!   (a1, b0) up       each end installs it in its router, then its tracker closes (a0, b0)
+//! ```
+//!
+//! Only eviction of the peer's suite closes a link. The own suite leaving the tracked sets never
+//! does, and the node keeps moving the link to its newest own key. A link whose pair is no longer
+//! a candidate ranks last. Peers never named together in a tracked set have no assurance of
+//! connecting.
+//!
+//! When a replacement takes over, this end's router has installed it before the tracker asks the
+//! old connection to close. The tracker asks only if the replacement is still its pending
+//! replacement when it learns of the installation. A replacement that the tracker refused or
+//! withdrew before then, or that the listener refused before the handshake completed, leaves the
+//! old connection open. This does not cover:
+//!
+//! - A replacement that ends on its own once installed, as when the far end dropped it right
+//!   after the handshake because both peers dialed at once, or on an error. The old connection is
+//!   still asked to close, and this end can be without a connection to P until the two connect
+//!   again, after `peer_connection_cooldown`.
+//! - The far end, which closes the old connection at its own step and can be first.
+//! - A block, a peer suite that no tracked set registers any more, or a changed address, which
+//!   close a connection at once, whatever the state of a replacement.
+//!
+//! Through a replacement, an end's router keeps a connection to P as long as the replacement stays
+//! registered until the old connection is released. Messages queued on a connection when it
+//! closes may be dropped.
 //!
 //! Secondary peers remain visible in [`PeerSetUpdate`](crate::PeerSetUpdate)
 //! notifications, are accepted for inbound connections, and may receive
@@ -44,6 +245,69 @@
 //!
 //! Any inbound connection attempts from an IP address that is not in the union of all registered
 //! primary or secondary peers will be rejected.
+//!
+//! ## Suite Overlap
+//!
+//! A suite stays accepted for a peer while a tracked set registers it, whatever suites newer
+//! sets register, and no timer ends this overlap. With `tracked_peer_sets = n`, a set is
+//! evicted when the `n`-th set after it is tracked:
+//!
+//! ```text
+//!   n = 2      tracked sets              accepted from P while P has no connection
+//!   track 5    5: P -> A                 A
+//!   track 6    5: P -> A    6: P -> B    B, A
+//!   track 7    6: P -> B    7: P -> B    B
+//! ```
+//!
+//! During the overlap:
+//!
+//! - A peer without a connection is accepted under every suite a tracked set registers for it,
+//!   so its name is as strong as the weakest of those suites. Whoever can complete the handshake
+//!   of an accepted old suite from an address the peer is accepted from can connect under the
+//!   name while the peer has no connection.
+//! - A party on the network path can keep two peers on the old suite by dropping the handshakes
+//!   of the new one, which can differ in size. Once the old suite is evicted, the peers stay
+//!   apart while it drops them.
+//! - A node that is ahead reaches a node that is behind only under a pair that one of them
+//!   dials and the other admits. A set both track always gives such a pair. Sets with different
+//!   indexes that register the same entry and keys give one too, as a handshake carries no set
+//!   index. Once the node ahead evicts every set that gives one, the two stay apart until the
+//!   node behind tracks the newer sets. So register the next suite in a newer set while the
+//!   set that carries the current suite is still tracked, and track enough sets to keep both
+//!   until the nodes behind have caught up. The network keeps no peer set across a restart, so
+//!   after a restart register the tracked sets again, including the one that gives the peer
+//!   the next suite.
+//!
+//! A suite carries what the two ends of a connection must run alike. With `SakeCups`, the
+//! cipher is fixed by the upgrader type and the suite carries the key type, KEM, SAKE version
+//! (and V2 scheme byte), and CUPS version. Each end uses the suites it registers for the other:
+//!
+//! ```text
+//!   X dials Y      X runs the suite X registers for Y
+//!                  Y accepts under a suite Y registers for X
+//! ```
+//!
+//! All peers sharing a peer set index must agree on its membership and suites, and any two peers
+//! connecting under a set must share the same configuration, version, and scheme byte. A listener
+//! runs the record version of the suite it selects, and it cannot tell apart two suites that
+//! differ only in CUPS version. Changing only the CUPS record version of a peer therefore also
+//! requires a different handshake suite, for example a new V2 scheme byte. Upgrade node software
+//! so every peer configures the new suite locally before registering a shared set that introduces
+//! it, using the overlap procedure above. A mismatch fails the handshake, often with the error a
+//! wrong key gives. Two ends that differ only in CUPS version complete the handshake and then
+//! fail to open each other's records. The listener logs a failed handshake with the claimed name
+//! and the suites it offered, and the dialer with the suite it ran, both at debug level.
+//!
+//! ## Known Limits
+//!
+//! - Two legacy entries of the same SAKE version (V0 or V1) and key type cannot coexist when
+//!   their KEMs have encapsulation keys of the same encoded length, so that their first
+//!   handshake frames have the same length, or when they differ only in their record protocol.
+//!   Their bytes are fixed and a listener cannot tell their handshakes apart. Such a change
+//!   needs a SAKE V2 entry with its own scheme byte.
+//! - A listener reads a first frame of up to the size of a SAKE V2 claim before it refuses one of
+//!   any other length, even when it accepts only legacy suites. Valid V0 and V1 peers see no
+//!   difference.
 //!
 //! ## Messages
 //!
@@ -83,9 +347,10 @@
 //! - `allowed_handshake_rate_per_ip`: The rate limit for handshake attempts originating from a single IP address.
 //! - `allowed_handshake_rate_per_subnet`: The rate limit for handshake attempts originating from a single IP subnet.
 //! - `peer_connection_cooldown`: The per-peer rate limit for inbound and outbound connection reservations, expressed as a minimum cooldown between attempts.
-//! - `rate` (per channel and peer): The same quota is enforced independently for inbound traffic
-//!   from each peer and outbound traffic to each recipient. Aggregate inbound traffic can scale
-//!   with the number of connected peers.
+//! - `rate` (per channel): The same quota is enforced independently for inbound traffic on each
+//!   connection and outbound traffic to each recipient. A peer has one connection, and two while
+//!   one replaces the other, so its inbound traffic can use two quotas for that time. Aggregate
+//!   inbound traffic can scale with the number of connected peers.
 //!
 //! _Users should consider these rate limits as best-effort protection against moderate abuse. Targeted abuse (e.g. DDoS)
 //! must be mitigated with an external proxy (that limits inbound connection attempts to authorized IPs)._
@@ -123,7 +388,7 @@
 //! use commonware_p2p::{authenticated::lookup::{self, Network}, Address, AddressableManager, Sender, Recipients};
 //! use commonware_cryptography::{ed25519, ChaCha20Poly1305, Signer, PrivateKey as _, PublicKey as _, };
 //! use commonware_runtime::{deterministic, IoBuf, Metrics, Quota, Runner, Spawner, Supervisor};
-//! use commonware_stream::{cups::{self, Cups}, sake::{self, Sake}};
+//! use commonware_stream::{Entry as _, cups::{self, Cups}, sake::{self, Sake}};
 //! use commonware_utils::{NZU32, NZUsize, ordered::Map};
 //! use std::{net::{IpAddr, Ipv4Addr, SocketAddr}, time::Duration};
 //!
@@ -158,17 +423,28 @@
 //! // In production, use a more conservative configuration like `Config::recommended`.
 //! const MAX_MESSAGE_SIZE: u32 = 1_024; // 1KB
 //! let max_peers_per_set = NZUsize!(4); // Local identity and three peers
+//! let handshake = Cups::<_, ChaCha20Poly1305>::new(
+//!     Sake::new(
+//!         signer.public_key(),
+//!         Duration::from_secs(5),
+//!         Duration::from_secs(10),
+//!     )
+//!     .with(signer.clone(), sake::X25519),
+//! );
+//!
+//! // Create the registry entries the handshake runs
+//! //
+//! // A legacy entry names each peer by its key. A named entry makes each name a label for the
+//! // key a peer set gives it, at SAKE V2 with its scheme byte. Creating an entry the handshake
+//! // holds no key for panics.
+//! let legacy = handshake.keyed::<ed25519::PublicKey, _>(
+//!     sake::X25519,
+//!     sake::Legacy::V1,
+//!     cups::Version::V1,
+//! );
+//! let named = handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
 //! let p2p_cfg = lookup::Config::local(
-//!     Cups::<_, ChaCha20Poly1305>::new(
-//!         Sake {
-//!             signer: signer.clone(),
-//!             kem: sake::X25519,
-//!             synchrony_bound: Duration::from_secs(5),
-//!             max_handshake_age: Duration::from_secs(10),
-//!             version: sake::Version::V1,
-//!         },
-//!         cups::Version::V1,
-//!     ),
+//!     handshake,
 //!     application_namespace,
 //!     my_addr,
 //!     max_peers_per_set,
@@ -184,14 +460,20 @@
 //!     // Register authorized peers
 //!     //
 //!     // In production, this would be updated as new peer sets are created (like when
-//!     // the composition of a validator set changes).
+//!     // the composition of a validator set changes). Each set registers all of its peers
+//!     // under one entry: addresses alone for the legacy entry, the address and key of each name
+//!     // for a named one.
 //!     let peers: Map<_, Address> = [
 //!         (signer.public_key(), my_addr.into()),
 //!         (peer1, peer1_addr.into()),
 //!         (peer2, peer2_addr.into()),
 //!         (peer3, peer3_addr.into()),
 //!     ].try_into().unwrap();
-//!     oracle.track(0, peers);
+//!     oracle.track(0, legacy.peers(peers.clone()));
+//!     let keys = Map::from_iter_dedup(
+//!         peers.into_iter().map(|(name, address)| (name.clone(), (address, name))),
+//!     );
+//!     oracle.track(1, named.peers(keys));
 //!
 //!     // Register a channel
 //!     let (mut sender, receiver) = network.register(0, Quota::per_second(NZU32!(1)));
@@ -214,6 +496,7 @@ mod network;
 mod types;
 
 pub use crate::authenticated::{
+    Suite,
     channels::{Error, Receiver, Sender},
     max_size,
 };
@@ -225,8 +508,8 @@ pub use network::Network;
 mod tests {
     use super::*;
     use crate::{
-        Address, AddressableManager, AddressableTrackedPeers, CheckedSender as _, Ingress,
-        LimitedSender as _, Provider, Receiver, Recipients, Sender,
+        Address, AddressableManager, CheckedSender as _, FixedEntry, Ingress, LimitedSender as _,
+        Provider, Receiver, Recipients, Sender, TrackedPeers,
         authenticated::{
             MAX_PAYLOAD_OVERHEAD, channels,
             relay::Relay,
@@ -243,7 +526,8 @@ mod tests {
         tokio,
     };
     use commonware_stream::{
-        Receiver as StreamReceiver, SakeCups, Sender as StreamSender, Upgrader,
+        Admission, Entry as _, Peers, Receiver as StreamReceiver, SakeCups, SakeCupsSuite,
+        Sender as StreamSender, Upgrader,
         cups::{self, Cups},
         sake::{self, Sake},
     };
@@ -276,6 +560,30 @@ mod tests {
     }
 
     const MAX_MESSAGE_SIZE: u32 = 1_024 * 1_024; // 1MB
+
+    /// Entry every peer runs under the upgrader of [Config::test]: peers named by their Ed25519
+    /// keys at SAKE V1 and CUPS V1.
+    type Legacy = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
+
+    /// Returns the [Legacy] entry, from a handshake configured as [Config::test] configures
+    /// every node.
+    fn legacy() -> Legacy {
+        let signer = ed25519::PrivateKey::from_seed(0);
+        let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        Config::test(signer, address, 0).handshake.keyed(
+            sake::X25519,
+            sake::Legacy::V1,
+            cups::Version::V1,
+        )
+    }
+
+    /// Binds every peer address in `peers` to the [Legacy] entry.
+    fn keyed_peers<R>(peers: R) -> Peers<Legacy, TrackedPeers<Map<ed25519::PublicKey, Address>>>
+    where
+        R: Into<TrackedPeers<Map<ed25519::PublicKey, Address>>>,
+    {
+        legacy().peers(peers.into())
+    }
 
     #[test]
     fn test_drop_before_start_closes_channels() {
@@ -371,7 +679,7 @@ mod tests {
             let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
             // Register peers
-            oracle.track(0, Map::try_from(peers.clone()).unwrap());
+            oracle.track(0, keyed_peers(Map::try_from(peers.clone()).unwrap()));
 
             // Register basic application
             let (mut sender, mut receiver) = network.register(0, Quota::per_second(NZU32!(100)));
@@ -587,19 +895,21 @@ mod tests {
                 let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
                 // Register peers at separate indices
-                oracle.track(0, Map::try_from([peers[0].clone()]).unwrap());
+                oracle.track(0, keyed_peers(Map::try_from([peers[0].clone()]).unwrap()));
                 oracle.track(
                     1,
-                    Map::try_from([peers[1].clone(), peers[2].clone()]).unwrap(),
+                    keyed_peers(Map::try_from([peers[1].clone(), peers[2].clone()]).unwrap()),
                 );
                 oracle.track(
                     2,
-                    peers
-                        .iter()
-                        .skip(2)
-                        .cloned()
-                        .try_collect::<Map<_, _>>()
-                        .unwrap(),
+                    keyed_peers(
+                        peers
+                            .iter()
+                            .skip(2)
+                            .cloned()
+                            .try_collect::<Map<_, _>>()
+                            .unwrap(),
+                    ),
                 );
 
                 // Register basic application
@@ -662,7 +972,7 @@ mod tests {
 
     #[test]
     fn test_max_message_size_stream_boundary() {
-        let limit = max_size::<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305>>();
+        let limit = max_size::<SakeCups<ed25519::PublicKey, ChaCha20Poly1305>>();
         for size in [0, limit] {
             deterministic::Runner::default().start(|context| async move {
                 let config = Config::test(
@@ -679,7 +989,7 @@ mod tests {
     #[should_panic(expected = "maximum message size exceeds stream limit")]
     fn test_max_message_size_above_stream_boundary() {
         deterministic::Runner::default().start(|context| async move {
-            let limit = max_size::<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305>>();
+            let limit = max_size::<SakeCups<ed25519::PublicKey, ChaCha20Poly1305>>();
             let config = Config::test(
                 ed25519::PrivateKey::from_seed(0),
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -724,7 +1034,7 @@ mod tests {
             let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
             // Register peers
-            oracle.track(0, peers.clone());
+            oracle.track(0, keyed_peers(peers.clone()));
 
             // Register basic application
             let (mut sender, _) = network.register(0, Quota::per_second(NZU32!(10)));
@@ -771,7 +1081,7 @@ mod tests {
             let config0 = Config::test(signer0, addr0, 1_024 * 1_024); // 1MB
             let (mut network0, mut oracle0) =
                 Network::new(context.child("peer").with_attribute("index", 0), config0);
-            oracle0.track(0, peers.clone());
+            oracle0.track(0, keyed_peers(peers.clone()));
             let (mut sender0, _receiver0) = network0.register(0, Quota::per_minute(NZU32!(1)));
             network0.start();
 
@@ -779,7 +1089,7 @@ mod tests {
             let config1 = Config::test(signer1, addr1, 1_024 * 1_024); // 1MB
             let (mut network1, mut oracle1) =
                 Network::new(context.child("peer").with_attribute("index", 1), config1);
-            oracle1.track(0, peers.clone());
+            oracle1.track(0, keyed_peers(peers.clone()));
             let (_sender1, _receiver1) = network1.register(0, Quota::per_minute(NZU32!(1)));
             network1.start();
 
@@ -838,7 +1148,7 @@ mod tests {
                 .map(|(_, pk, addr)| (pk.clone(), (*addr).into()))
                 .try_collect()
                 .unwrap();
-            oracle.track(10, set10.clone());
+            oracle.track(10, keyed_peers(set10.clone()));
             let update = subscription.recv().await.unwrap();
             assert_eq!(update.index, 10);
             assert_eq!(&update.latest.primary, set10.keys());
@@ -853,7 +1163,7 @@ mod tests {
                 .map(|(_, pk, addr)| (pk.clone(), (*addr).into()))
                 .try_collect()
                 .unwrap();
-            oracle.track(9, set9.clone());
+            oracle.track(9, keyed_peers(set9.clone()));
 
             // Add new peer set
             let set11: Map<_, _> = nodes
@@ -862,7 +1172,7 @@ mod tests {
                 .map(|(_, pk, addr)| (pk.clone(), (*addr).into()))
                 .try_collect()
                 .unwrap();
-            oracle.track(11, set11.clone());
+            oracle.track(11, keyed_peers(set11.clone()));
             let update = subscription.recv().await.unwrap();
             assert_eq!(update.index, 11);
             assert_eq!(&update.latest.primary, set11.keys());
@@ -907,7 +1217,7 @@ mod tests {
                 let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
 
                 // Register peer set
-                oracle.track(0, peers.clone());
+                oracle.track(0, keyed_peers(peers.clone()));
 
                 let (mut sender, mut receiver) =
                     network.register(0, Quota::per_second(NZU32!(100)));
@@ -1013,6 +1323,49 @@ mod tests {
         });
     }
 
+    /// Checks that a set tracked through [FixedEntry] reaches the oracle under the entry with
+    /// its primary and secondary peers.
+    #[test_traced]
+    fn test_fixed_entry_tracks_both_roles() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let address = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            let signer = ed25519::PrivateKey::from_seed(0);
+            let config = Config::test(signer, address(3000), 1_024 * 1_024);
+            let entry: Legacy =
+                config
+                    .handshake
+                    .keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+            let (network, oracle) = Network::new(context.child("network"), config);
+            network.start();
+            let mut fixed = FixedEntry::new(oracle, entry);
+            let mut subscription = fixed.subscribe().await;
+
+            // Track one primary and one secondary peer as a network without suites takes them.
+            let primary = ed25519::PrivateKey::from_seed(1).public_key();
+            let secondary = ed25519::PrivateKey::from_seed(2).public_key();
+            let peers: TrackedPeers<Map<_, Address>> = TrackedPeers::new(
+                [(primary.clone(), address(3001).into())]
+                    .try_into()
+                    .unwrap(),
+                [(secondary.clone(), address(3002).into())]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert!(AddressableManager::track(&mut fixed, 1, peers).accepted());
+
+            // The oracle reports the set with both roles.
+            let expected = TrackedPeers::new(
+                Set::from_iter_dedup([primary]),
+                Set::from_iter_dedup([secondary]),
+            );
+            let update = subscription.recv().await.unwrap();
+            assert_eq!(update.index, 1);
+            assert_eq!(update.latest, expected);
+            assert_eq!(fixed.peer_set(1).await, Some(expected));
+        });
+    }
+
     #[test_traced]
     fn test_subscription_includes_self_when_registered() {
         let base_port = 3000;
@@ -1036,7 +1389,7 @@ mod tests {
 
             // Register a peer set that does NOT include self
             let peer_set: Map<_, _> = [(other_pk.clone(), other_addr.into())].try_into().unwrap();
-            oracle.track(1, peer_set.clone());
+            oracle.track(1, keyed_peers(peer_set.clone()));
 
             // Receive subscription notification
             let update = subscription.recv().await.unwrap();
@@ -1076,7 +1429,7 @@ mod tests {
             ]
             .try_into()
             .unwrap();
-            oracle.track(2, peer_set.clone());
+            oracle.track(2, keyed_peers(peer_set.clone()));
 
             // Receive subscription notification
             let update = subscription.recv().await.unwrap();
@@ -1161,7 +1514,7 @@ mod tests {
                 let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
                 // Register peers with DNS addresses
-                oracle.track(0, Map::try_from(peers.clone()).unwrap());
+                oracle.track(0, keyed_peers(Map::try_from(peers.clone()).unwrap()));
 
                 // Register channel
                 let (mut sender, mut receiver) =
@@ -1292,7 +1645,7 @@ mod tests {
                 let (mut network, mut oracle) = Network::new(context.child("network"), config);
 
                 // Register peers with mixed addresses
-                oracle.track(0, Map::try_from(peers.clone()).unwrap());
+                oracle.track(0, keyed_peers(Map::try_from(peers.clone()).unwrap()));
 
                 // Register channel
                 let (mut sender, mut receiver) =
@@ -1397,7 +1750,7 @@ mod tests {
                 (signer0.public_key(), Address::Symmetric(socket0)),
                 (signer1.public_key(), Address::Symmetric(socket1)),
             ];
-            oracle0.track(0, Map::try_from(peers0).unwrap());
+            oracle0.track(0, keyed_peers(Map::try_from(peers0).unwrap()));
 
             let (_sender0, mut receiver0) = network0.register(0, Quota::per_second(NZU32!(100)));
             network0.start();
@@ -1422,7 +1775,7 @@ mod tests {
                 ),
                 (signer1.public_key(), Address::Symmetric(socket1)),
             ];
-            oracle1.track(0, Map::try_from(peers1).unwrap());
+            oracle1.track(0, keyed_peers(Map::try_from(peers1).unwrap()));
 
             let (mut sender1, _receiver1) = network1.register(0, Quota::per_second(NZU32!(100)));
             network1.start();
@@ -1516,7 +1869,7 @@ mod tests {
                 let config0 = Config::test(signer0.clone(), socket0, 1_024 * 1_024);
                 let (mut network0, mut oracle0) =
                     Network::new(context.child("peer").with_attribute("index", 0), config0);
-                oracle0.track(0, Map::try_from(peers.clone()).unwrap());
+                oracle0.track(0, keyed_peers(Map::try_from(peers.clone()).unwrap()));
                 let (_sender0, mut receiver0) =
                     network0.register(0, Quota::per_second(NZU32!(100)));
                 network0.start();
@@ -1525,7 +1878,7 @@ mod tests {
                 let config1 = Config::test(signer1.clone(), socket1, 1_024 * 1_024);
                 let (mut network1, mut oracle1) =
                     Network::new(context.child("peer").with_attribute("index", 1), config1);
-                oracle1.track(0, Map::try_from(peers.clone()).unwrap());
+                oracle1.track(0, keyed_peers(Map::try_from(peers.clone()).unwrap()));
                 let (mut sender1, _receiver1) =
                     network1.register(0, Quota::per_second(NZU32!(100)));
                 network1.start();
@@ -1567,7 +1920,8 @@ mod tests {
             // Track senders/receivers/oracles/handles across restarts
             let mut senders: Vec<Option<channels::Sender<_, _>>> = (0..n).map(|_| None).collect();
             let mut receivers: Vec<Option<channels::Receiver<_>>> = (0..n).map(|_| None).collect();
-            let mut oracles: Vec<Option<Oracle<_>>> = (0..n).map(|_| None).collect();
+            let mut oracles: Vec<Option<Oracle<ed25519::PublicKey, SakeCupsSuite>>> =
+                (0..n).map(|_| None).collect();
             let mut handles: Vec<Option<commonware_runtime::Handle<()>>> =
                 (0..n).map(|_| None).collect();
 
@@ -1601,7 +1955,7 @@ mod tests {
                 let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
 
                 // Register peer set
-                oracle.track(0, Map::try_from(peer_set.clone()).unwrap());
+                oracle.track(0, keyed_peers(Map::try_from(peer_set.clone()).unwrap()));
 
                 let (sender, receiver) = network.register(0, Quota::per_second(NZU32!(100)));
                 senders[i] = Some(sender);
@@ -1675,7 +2029,7 @@ mod tests {
                     for oracle in oracles.iter_mut().flatten() {
                         oracle.track(
                             (round * (n - 1) + restart_peer_idx) as u64,
-                            Map::try_from(updated_peer_set.clone()).unwrap(),
+                            keyed_peers(Map::try_from(updated_peer_set.clone()).unwrap()),
                         );
                     }
 
@@ -1694,7 +2048,7 @@ mod tests {
 
                     oracle.track(
                         (round * (n - 1) + restart_peer_idx) as u64,
-                        Map::try_from(updated_peer_set.clone()).unwrap(),
+                        keyed_peers(Map::try_from(updated_peer_set.clone()).unwrap()),
                     );
 
                     let (sender, receiver) = network.register(0, Quota::per_second(NZU32!(100)));
@@ -1788,7 +2142,8 @@ mod tests {
             // Track senders/receivers/oracles/handles across restarts
             let mut senders: Vec<Option<channels::Sender<_, _>>> = (0..n).map(|_| None).collect();
             let mut receivers: Vec<Option<channels::Receiver<_>>> = (0..n).map(|_| None).collect();
-            let mut oracles: Vec<Option<Oracle<_>>> = (0..n).map(|_| None).collect();
+            let mut oracles: Vec<Option<Oracle<ed25519::PublicKey, SakeCupsSuite>>> =
+                (0..n).map(|_| None).collect();
             let mut handles: Vec<Option<commonware_runtime::Handle<()>>> =
                 (0..n).map(|_| None).collect();
 
@@ -1804,7 +2159,7 @@ mod tests {
                 let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
 
                 // Register peer set
-                oracle.track(0, Map::try_from(peer_set.clone()).unwrap());
+                oracle.track(0, keyed_peers(Map::try_from(peer_set.clone()).unwrap()));
 
                 let (sender, receiver) = network.register(0, Quota::per_second(NZU32!(100)));
                 senders[i] = Some(sender);
@@ -1876,10 +2231,10 @@ mod tests {
                 .collect();
 
             // Update oracle on peer 0 (the only running peer)
-            oracles[0]
-                .as_mut()
-                .unwrap()
-                .track(1, Map::try_from(updated_peer_set.clone()).unwrap());
+            oracles[0].as_mut().unwrap().track(
+                1,
+                keyed_peers(Map::try_from(updated_peer_set.clone()).unwrap()),
+            );
 
             // Restart all shutdown peers with new ports
             for &idx in &restart_peers {
@@ -1891,7 +2246,10 @@ mod tests {
                 );
                 let (mut network, mut oracle) = Network::new(peer_context.child("network"), config);
 
-                oracle.track(1, Map::try_from(updated_peer_set.clone()).unwrap());
+                oracle.track(
+                    1,
+                    keyed_peers(Map::try_from(updated_peer_set.clone()).unwrap()),
+                );
 
                 let (sender, receiver) = network.register(0, Quota::per_second(NZU32!(100)));
                 senders[idx] = Some(sender);
@@ -1953,7 +2311,7 @@ mod tests {
                 Address::Symmetric(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5200));
             let peers: Map<ed25519::PublicKey, Address> =
                 vec![(address.clone(), peer_addr)].try_into().unwrap();
-            oracle.track(0, peers.clone());
+            oracle.track(0, keyed_peers(peers.clone()));
 
             // Start and immediately abort the network
             let handle = network.start();
@@ -1963,7 +2321,7 @@ mod tests {
             context.sleep(Duration::from_millis(100)).await;
 
             // Oracle operations should not panic even after shutdown
-            oracle.track(1, peers.clone());
+            oracle.track(1, keyed_peers(peers.clone()));
             let _ = oracle.peer_set(0).await;
             let _ = oracle.subscribe().await;
             crate::block_peer(&mut oracle, address.clone());
@@ -1996,7 +2354,7 @@ mod tests {
                 Address::Symmetric(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5200));
             let peers: Map<ed25519::PublicKey, Address> =
                 vec![(signer.public_key(), peer_addr)].try_into().unwrap();
-            oracle.track(0, peers);
+            oracle.track(0, keyed_peers(peers));
 
             // Start the network
             let handle = network.start();
@@ -2058,7 +2416,7 @@ mod tests {
                 (signer1.public_key(), Address::Symmetric(socket1)),
                 (signer2.public_key(), Address::Symmetric(socket1)),
             ];
-            oracle0.track(0, Map::try_from(peer_set0).unwrap());
+            oracle0.track(0, keyed_peers(Map::try_from(peer_set0).unwrap()));
 
             // Wait for connections to be attempted
             context.sleep(Duration::from_secs(30)).await;
@@ -2084,7 +2442,7 @@ mod tests {
                 (signer1.public_key(), Address::Symmetric(socket1)),
                 (signer2.public_key(), Address::Symmetric(socket1)),
             ];
-            oracle1.track(0, Map::try_from(peer_set1).unwrap());
+            oracle1.track(0, keyed_peers(Map::try_from(peer_set1).unwrap()));
 
             // Wait for connections to be made
             context.sleep(Duration::from_secs(30)).await;
@@ -2148,8 +2506,8 @@ mod tests {
                 (signer1.public_key(), Address::Symmetric(socket1)),
                 (signer2.public_key(), Address::Symmetric(socket1)),
             ];
-            oracle0.track(0, Map::try_from(peer_set.clone()).unwrap());
-            oracle2.track(0, Map::try_from(peer_set).unwrap());
+            oracle0.track(0, keyed_peers(Map::try_from(peer_set.clone()).unwrap()));
+            oracle2.track(0, keyed_peers(Map::try_from(peer_set).unwrap()));
 
             // Wait for connections to be made
             context.sleep(Duration::from_secs(30)).await;
@@ -2183,7 +2541,7 @@ mod tests {
                 (signer1.public_key(), Address::Symmetric(socket1)),
                 (signer2.public_key(), Address::Symmetric(socket1)),
             ];
-            oracle1.track(0, Map::try_from(peer_set1).unwrap());
+            oracle1.track(0, keyed_peers(Map::try_from(peer_set1).unwrap()));
 
             // Wait for connections to be made
             context.sleep(Duration::from_secs(30)).await;
@@ -2236,7 +2594,7 @@ mod tests {
             let (slow_relay, _slow_receivers) =
                 Relay::new(context.child("slow_relay"), NZUsize!(10));
             assert!(
-                mailbox.ready(slow_peer, slow_relay).await.is_some(),
+                mailbox.ready(slow_peer, 0, slow_relay).await.is_some(),
                 "Failed to register slow peer"
             );
 
@@ -2244,7 +2602,7 @@ mod tests {
             let (fast_relay, mut fast_receivers) =
                 Relay::new(context.child("fast_relay"), NZUsize!(100));
             assert!(
-                mailbox.ready(fast_peer, fast_relay).await.is_some(),
+                mailbox.ready(fast_peer, 0, fast_relay).await.is_some(),
                 "Failed to register fast peer"
             );
 
@@ -2350,16 +2708,21 @@ mod tests {
     impl<const MAX_SIZE: u32> Upgrader for TestHandshake<MAX_SIZE> {
         const MAX_SIZE: u32 = MAX_SIZE;
 
-        type PublicKey = ed25519::PublicKey;
+        type Name = ed25519::PublicKey;
+        type Suite = ();
         type Error = TestHandshakeError;
         type Sender<I: Stream, O: Sink> =
-            TestSender<<SakeCups<ed25519::PrivateKey, ChaCha20Poly1305> as Upgrader>::Sender<I, O>>;
+            TestSender<<SakeCups<ed25519::PublicKey, ChaCha20Poly1305> as Upgrader>::Sender<I, O>>;
         type Receiver<I: Stream, O: Sink> = TestReceiver<
-            <SakeCups<ed25519::PrivateKey, ChaCha20Poly1305> as Upgrader>::Receiver<I, O>,
+            <SakeCups<ed25519::PublicKey, ChaCha20Poly1305> as Upgrader>::Receiver<I, O>,
         >;
 
-        fn public_key(&self) -> Self::PublicKey {
+        fn name(&self) -> Self::Name {
             self.application_key.clone()
+        }
+
+        fn pairs(_own: &Self::Suite, _peer: &Self::Suite) -> bool {
+            true
         }
 
         async fn dial<C, I, O>(
@@ -2368,9 +2731,11 @@ mod tests {
             namespace: &[u8],
             max_message_size: u32,
             expected_peer: ed25519::PublicKey,
+            _suite: Self::Suite,
+            _own: Option<Self::Suite>,
             stream: I,
             sink: O,
-        ) -> Result<(Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
+        ) -> Result<(Self::Suite, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
         where
             C: Clock + CryptoRng,
             I: Stream,
@@ -2389,27 +2754,32 @@ mod tests {
                 .map(|(transport, _)| transport.clone())
                 .ok_or(TestHandshakeError::UnknownApplicationIdentity)?;
             self.authenticate().await?;
-            let (sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: self.transport_signer,
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+            let (_, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
+                Sake::new(
+                    self.transport_signer.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(self.transport_signer, sake::X25519),
             )
             .dial(
                 context,
                 namespace,
                 max_message_size,
-                transport_peer,
+                transport_peer.clone(),
+                SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                    sake::X25519,
+                    sake::Legacy::V1,
+                    cups::Version::V1,
+                ),
+                None,
                 stream,
                 sink,
             )
             .await?;
 
             Ok((
+                (),
                 TestSender { inner: sender },
                 TestReceiver { inner: receiver },
             ))
@@ -2423,13 +2793,22 @@ mod tests {
             bouncer: B,
             stream: I,
             sink: O,
-        ) -> Result<(ed25519::PublicKey, Self::Sender<I, O>, Self::Receiver<I, O>), Self::Error>
+        ) -> Result<
+            (
+                ed25519::PublicKey,
+                Self::Suite,
+                Self::Suite,
+                Self::Sender<I, O>,
+                Self::Receiver<I, O>,
+            ),
+            Self::Error,
+        >
         where
             C: Clock + CryptoRng,
             I: Stream,
             O: Sink,
             B: FnOnce(ed25519::PublicKey) -> F + Send,
-            F: Future<Output = bool> + Send,
+            F: Future<Output = Admission<Self::Suite>> + Send,
         {
             assert!(
                 max_message_size <= Self::MAX_SIZE,
@@ -2437,15 +2816,13 @@ mod tests {
             );
             self.observations.listens.fetch_add(1, Ordering::Relaxed);
             let handshake = self.clone();
-            let (transport_peer, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
-                Sake {
-                    signer: self.transport_signer.clone(),
-                    kem: sake::X25519,
-                    synchrony_bound: Duration::from_secs(5),
-                    max_handshake_age: Duration::from_secs(10),
-                    version: sake::Version::V1,
-                },
-                cups::Version::V1,
+            let (transport_peer, _, _, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
+                Sake::new(
+                    self.transport_signer.public_key(),
+                    Duration::from_secs(5),
+                    Duration::from_secs(10),
+                )
+                .with(self.transport_signer.clone(), sake::X25519),
             )
             .listen(
                 context,
@@ -2455,10 +2832,10 @@ mod tests {
                     let Some(application_peer) =
                         handshake.transport_to_application.get(&transport_peer)
                     else {
-                        return false;
+                        return Vec::new().into();
                     };
                     let acceptable = bouncer(application_peer.clone()).await;
-                    if !acceptable
+                    if acceptable.pairs.is_empty()
                         || handshake
                             .observations
                             .reject_inbound
@@ -2468,9 +2845,17 @@ mod tests {
                             .observations
                             .rejections
                             .fetch_add(1, Ordering::Relaxed);
-                        return false;
+                        return Vec::new().into();
                     }
-                    handshake.authenticate().await.is_ok()
+                    if handshake.authenticate().await.is_err() {
+                        return Vec::new().into();
+                    }
+                    vec![SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                        sake::X25519,
+                        sake::Legacy::V1,
+                        cups::Version::V1,
+                    )]
+                    .into()
                 },
                 stream,
                 sink,
@@ -2486,6 +2871,8 @@ mod tests {
 
             Ok((
                 application_peer,
+                (),
+                (),
                 TestSender { inner: sender },
                 TestReceiver { inner: receiver },
             ))
@@ -2583,8 +2970,8 @@ mod tests {
         listener_handshake: TestHandshake,
         dialer_handshake: TestHandshake,
     ) -> Pair {
-        let listener_key = listener_handshake.public_key();
-        let dialer_key = dialer_handshake.public_key();
+        let listener_key = listener_handshake.name();
+        let dialer_key = dialer_handshake.name();
         let listener_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port);
         let dialer_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), base_port + 1);
         let (mut listener_network, mut listener_oracle) = Network::new(
@@ -2602,7 +2989,7 @@ mod tests {
 
         listener_oracle.track(
             0,
-            AddressableTrackedPeers::new(
+            TrackedPeers::new(
                 Map::<_, Address>::try_from([(listener_key.clone(), listener_address.into())])
                     .unwrap(),
                 Map::<_, Address>::try_from([(dialer_key.clone(), dialer_address.into())]).unwrap(),
@@ -2778,7 +3165,7 @@ mod tests {
         local: (ed25519::PublicKey, SocketAddr),
         peers: impl IntoIterator<Item = (ed25519::PublicKey, SocketAddr)>,
         dial_peers: bool,
-    ) -> AddressableTrackedPeers<ed25519::PublicKey> {
+    ) -> TrackedPeers<Map<ed25519::PublicKey, Address>> {
         let peers = peers
             .into_iter()
             .map(|(key, address)| (key, address.into()))
@@ -2790,7 +3177,7 @@ mod tests {
         } else {
             peers
         };
-        AddressableTrackedPeers::new(
+        TrackedPeers::new(
             Map::try_from(primary).unwrap(),
             Map::try_from(secondary).unwrap(),
         )
@@ -2812,9 +3199,9 @@ mod tests {
             .stall_next
             .store(true, Ordering::Relaxed);
 
-        let central_key = central_handshake.public_key();
-        let blocked_key = blocked_handshake.public_key();
-        let healthy_key = healthy_handshake.public_key();
+        let central_key = central_handshake.name();
+        let blocked_key = blocked_handshake.name();
+        let healthy_key = healthy_handshake.name();
         let central_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5_300);
         let blocked_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5_301);
         let healthy_address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5_302);

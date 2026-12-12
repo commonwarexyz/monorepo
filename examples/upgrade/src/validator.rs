@@ -1,0 +1,409 @@
+//! Wire one node: network, standard and coding marshals, application, and orchestrator.
+
+use crate::{
+    application::Application,
+    config::{
+        BACKFILL_CHANNEL, BROADCAST_CHANNEL, CERTIFICATE_CHANNEL, CODING_BACKFILL_CHANNEL,
+        IO_BUFFER_SIZE, ITEMS_PER_SECTION, MAILBOX_SIZE, MESSAGE_RATE, NAMESPACE, P2P_SUFFIX,
+        PAGE_CACHE_SIZE, PAGE_SIZE, RESOLVER_CHANNEL, SHARDS_CHANNEL, TRACKED_PEER_SETS,
+        VOTE_CHANNEL,
+    },
+    epochs::Epochs,
+    handshake::{Connections, Observed},
+    keys::{Entries, Keys, Network},
+    orchestrator,
+    types::{
+        Block, Bls, CodingCommitment, CodingMarshal, CodingVariant, Digest, FnDsa, MlDsa,
+        StandardMarshal, Verifier,
+    },
+};
+use commonware_broadcast::buffered;
+use commonware_consensus::{
+    Reporters, simplex,
+    simplex::marshal::{
+        self,
+        coding::{Marshaled, MarshaledConfig, shards},
+        core::Actor as MarshalActor,
+        resolver::p2p as marshal_resolver,
+        standard::{Inline, Standard},
+    },
+    types::{Height, ViewDelta},
+};
+use commonware_cryptography::{Digested, Digestible as _, Signer as _, certificate::Provider as _};
+use commonware_macros::boxed;
+use commonware_p2p::{
+    authenticated::{self, lookup},
+    utils::mux::prefixed,
+};
+use commonware_parallel::Sequential;
+use commonware_runtime::{
+    Clock, Handle, Metrics, Network as RNetwork, Resolver, Spawner, Storage,
+    buffer::paged::CacheRef,
+};
+use commonware_storage::{archive::prunable, translator::TwoCap};
+use commonware_utils::{
+    NZDuration, NZUsize,
+    channel::{fallible::OneshotExt as _, oneshot},
+    union,
+};
+use rand_core::CryptoRng;
+use std::{net::SocketAddr, time::Duration};
+use tracing::{info, warn};
+
+/// What one node runs with.
+pub struct Config {
+    /// Private keys of the node.
+    pub keys: Keys,
+
+    /// The plan and the nodes of the network.
+    pub network: Network,
+
+    /// Address to listen on. It may differ from the address peers dial.
+    pub listen: SocketAddr,
+
+    /// Log that receives every handshake the node completes.
+    pub connections: Connections,
+}
+
+/// Handles to a running node.
+pub struct Started {
+    /// Standard marshal of the node, to read standard-epoch blocks and finalizations.
+    pub standard: StandardMarshal,
+
+    /// Coding marshal of the node, to read coding-epoch blocks and finalizations.
+    pub coding: CodingMarshal,
+
+    /// Application of the node, to read the finalized tip across both marshals.
+    pub application: Application,
+}
+
+/// Starts a node and returns its task and a receiver that resolves once every actor runs.
+/// Stopping the task stops every actor of the node.
+pub fn start<E>(context: E, config: Config) -> (Handle<()>, oneshot::Receiver<Started>)
+where
+    E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics + Storage,
+{
+    let (started, receiver) = oneshot::channel();
+    let handle = context.spawn(move |context| run(context, config, started));
+    (handle, receiver)
+}
+
+/// Returns the largest payload a node sends when at most `participants` validators vote.
+fn max_message_size(participants: u32) -> u32 {
+    commonware_p2p::max_message_size([
+        prefixed(simplex::max_payload_size::<Bls, Digest>(participants)),
+        prefixed(simplex::max_payload_size::<MlDsa, Digest>(participants)),
+        prefixed(simplex::max_payload_size::<FnDsa, Digest>(participants)),
+        prefixed(simplex::max_payload_size::<Bls, CodingCommitment>(
+            participants,
+        )),
+        prefixed(simplex::max_payload_size::<MlDsa, CodingCommitment>(
+            participants,
+        )),
+        prefixed(simplex::max_payload_size::<FnDsa, CodingCommitment>(
+            participants,
+        )),
+        marshal::max_payload_size::<Standard<Block>, Verifier>(participants, &()),
+        marshal::max_payload_size::<CodingVariant, Verifier>(participants, &()),
+    ])
+}
+
+/// Returns the configuration of the archive named `name`.
+fn archive_config<C>(
+    prefix: &str,
+    name: &str,
+    page_cache: CacheRef,
+    codec_config: C,
+) -> prunable::Config<TwoCap, C> {
+    prunable::Config {
+        translator: TwoCap,
+        metadata_partition: format!("{prefix}-{name}-metadata"),
+        key_partition: format!("{prefix}-{name}-key"),
+        key_page_cache: page_cache,
+        value_partition: format!("{prefix}-{name}-value"),
+        compression: None,
+        codec_config,
+        items_per_section: ITEMS_PER_SECTION,
+        key_write_buffer: IO_BUFFER_SIZE,
+        value_write_buffer: IO_BUFFER_SIZE,
+        replay_buffer: IO_BUFFER_SIZE,
+    }
+}
+
+/// Starts every actor of a node and runs until one stops.
+///
+/// ```text
+///   lookup network ----> orchestrator ----> engine of epoch e (Standard or Coding)
+///         |                   ^                    |
+///         |                   | finalized blocks   | blocks and certificates
+///         |                   |                    v
+///         +----------> standard marshal <----- Inline(Application)
+///         |  backfill, broadcast |
+///         |                      +----------> application (contiguous heights)
+///         |                      |
+///         +----------> coding marshal <------- Marshaled(CodingApplication)
+///            backfill, shards
+/// ```
+#[boxed]
+async fn run<E>(context: E, config: Config, started: oneshot::Sender<Started>)
+where
+    E: Spawner + Clock + CryptoRng + RNetwork + Resolver + Metrics + Storage,
+{
+    let Config {
+        keys,
+        network,
+        listen,
+        connections,
+    } = config;
+    let name = keys.identity.public_key();
+    let epocher = network.plan.epocher();
+    let partition_prefix = format!("upgrade-{name}");
+    let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+
+    // Start the network. It holds the keys and registry entries of every era from the start,
+    // and the tracked peer sets select the ones each connection runs.
+    let participants = u32::try_from(network.validators.len()).expect("validators must fit in u32");
+    let handshake = keys.handshake();
+    let entries = Entries::new(&handshake);
+    let mut p2p_config = lookup::Config::local(
+        Observed::new(handshake, &network, connections),
+        &union(NAMESPACE, P2P_SUFFIX),
+        listen,
+        authenticated::peer_set_limit(&network.names(), &name),
+        max_message_size(participants),
+        MAILBOX_SIZE,
+    );
+    p2p_config.tracked_peer_sets = TRACKED_PEER_SETS;
+    let (mut p2p, oracle) = lookup::Network::new(context.child("network"), p2p_config);
+    let vote_network = p2p.register(VOTE_CHANNEL, MESSAGE_RATE);
+    let certificate_network = p2p.register(CERTIFICATE_CHANNEL, MESSAGE_RATE);
+    let resolver_network = p2p.register(RESOLVER_CHANNEL, MESSAGE_RATE);
+    let backfill_network = p2p.register(BACKFILL_CHANNEL, MESSAGE_RATE);
+    let broadcast_network = p2p.register(BROADCAST_CHANNEL, MESSAGE_RATE);
+    let coding_backfill_network = p2p.register(CODING_BACKFILL_CHANNEL, MESSAGE_RATE);
+    let shards_network = p2p.register(SHARDS_CHANNEL, MESSAGE_RATE);
+    let p2p_handle = p2p.start();
+
+    // Name every epoch the node entered before it stopped. This must happen before the archives
+    // open, since both marshals read stored certificates while they start.
+    let epochs = Epochs::init(
+        context.child("epochs"),
+        format!("{partition_prefix}-epochs"),
+    )
+    .await;
+
+    // Start the standard marshal's resolver and buffered broadcast engine.
+    let standard_resolver = marshal_resolver::init(
+        context.child("standard_resolver"),
+        marshal_resolver::Config {
+            name: name.clone(),
+            peer_provider: oracle.clone(),
+            blocker: oracle.clone(),
+            mailbox_size: MAILBOX_SIZE,
+            fetch_timeout: NZDuration!(Duration::from_secs(2)),
+            fetch_retry_delay: Duration::from_millis(100),
+            priority_requests: false,
+            priority_responses: false,
+        },
+        backfill_network,
+    );
+    let (broadcast_engine, broadcast_buffer) = buffered::Engine::new(
+        context.child("broadcast"),
+        buffered::Config {
+            name: name.clone(),
+            mailbox_size: MAILBOX_SIZE,
+            deque_size: 16,
+            priority: false,
+            codec_config: (),
+            peer_provider: oracle.clone(),
+            blocker: oracle.clone(),
+            strategy: Sequential,
+        },
+    );
+    let broadcast_handle = broadcast_engine.start(broadcast_network);
+
+    // Start the coding marshal's resolver and erasure-coded shard engine.
+    let coding_provider = network.provider(&keys, epochs.coding_schedule());
+    let coding_resolver = marshal_resolver::init(
+        context.child("coding_resolver"),
+        marshal_resolver::Config {
+            name: name.clone(),
+            peer_provider: oracle.clone(),
+            blocker: oracle.clone(),
+            mailbox_size: MAILBOX_SIZE,
+            fetch_timeout: NZDuration!(Duration::from_secs(2)),
+            fetch_retry_delay: Duration::from_millis(100),
+            priority_requests: false,
+            priority_responses: false,
+        },
+        coding_backfill_network,
+    );
+    let (shards_engine, shards_mailbox) = shards::Engine::new(
+        context.child("shards"),
+        shards::Config {
+            verifier_provider: coding_provider.clone(),
+            blocker: oracle.clone(),
+            block_codec_config: (),
+            strategy: Sequential,
+            mailbox_size: MAILBOX_SIZE,
+            peer_buffer_size: NZUsize!(16),
+            records: NZUsize!(16),
+            peer_provider: oracle.clone(),
+        },
+    );
+    let shards_handle = shards_engine.start(shards_network);
+
+    // Open the standard marshal archives and initialize the actor from height-zero genesis.
+    let standard_provider = network.provider(&keys, epochs.standard_schedule());
+    let std_finalizations = prunable::Archive::init(
+        context.child("finalizations_by_height"),
+        archive_config(
+            &partition_prefix,
+            "finalizations",
+            page_cache.clone(),
+            standard_provider.certificate_codec_config_unbounded(),
+        ),
+    )
+    .await
+    .expect("standard finalizations archive must open");
+    let std_blocks = prunable::Archive::init(
+        context.child("finalized_blocks"),
+        archive_config(&partition_prefix, "blocks", page_cache.clone(), ()),
+    )
+    .await
+    .expect("standard blocks archive must open");
+    let genesis = Digested::compute(Block::genesis(), &Sequential).await;
+    let (standard_actor, standard_marshal, _) = MarshalActor::init(
+        context.child("standard_marshal"),
+        std_finalizations,
+        std_blocks,
+        marshal::Config {
+            provider: standard_provider,
+            epocher: epocher.clone(),
+            start: marshal::Start::Genesis(genesis.clone()),
+            partition_prefix: partition_prefix.clone(),
+            mailbox_size: MAILBOX_SIZE,
+            view_retention: ViewDelta::new(10),
+            prunable_items_per_section: ITEMS_PER_SECTION,
+            page_cache: page_cache.clone(),
+            replay_buffer: IO_BUFFER_SIZE,
+            key_write_buffer: IO_BUFFER_SIZE,
+            value_write_buffer: IO_BUFFER_SIZE,
+            block_codec_config: (),
+            max_repair: NZUsize!(10),
+            max_pending_acks: NZUsize!(1),
+            strategy: Sequential,
+        },
+    )
+    .await;
+
+    // Open the coding marshal archives and initialize the actor anchored at height zero so it
+    // stays idle until the orchestrator anchors it at the first coding epoch boundary.
+    let coding_finalizations = prunable::Archive::init(
+        context.child("coding_finalizations_by_height"),
+        archive_config(
+            &partition_prefix,
+            "coding-finalizations",
+            page_cache.clone(),
+            coding_provider.certificate_codec_config_unbounded(),
+        ),
+    )
+    .await
+    .expect("coding finalizations archive must open");
+    let coding_blocks = prunable::Archive::init(
+        context.child("coding_finalized_blocks"),
+        archive_config(&partition_prefix, "coding-blocks", page_cache.clone(), ()),
+    )
+    .await
+    .expect("coding blocks archive must open");
+    let coding_genesis = network
+        .coding_anchor(genesis.digest(), Height::zero(), 0)
+        .await;
+    let (coding_actor, coding_marshal, _) = MarshalActor::init(
+        context.child("coding_marshal"),
+        coding_finalizations,
+        coding_blocks,
+        marshal::Config {
+            provider: coding_provider.clone(),
+            epocher: epocher.clone(),
+            start: marshal::Start::Anchor(coding_genesis),
+            partition_prefix: format!("{partition_prefix}-coding"),
+            mailbox_size: MAILBOX_SIZE,
+            view_retention: ViewDelta::new(10),
+            prunable_items_per_section: ITEMS_PER_SECTION,
+            page_cache: page_cache.clone(),
+            replay_buffer: IO_BUFFER_SIZE,
+            key_write_buffer: IO_BUFFER_SIZE,
+            value_write_buffer: IO_BUFFER_SIZE,
+            block_codec_config: (),
+            max_repair: NZUsize!(10),
+            max_pending_acks: NZUsize!(1),
+            strategy: Sequential,
+        },
+    )
+    .await;
+
+    // Start the orchestrator with both application wrappers.
+    let application = Application::new();
+    let standard_application = Inline::new(
+        context.child("standard_application"),
+        application.clone(),
+        standard_marshal.clone(),
+        epocher.clone(),
+    );
+    let coding_application = Marshaled::new(
+        context.child("coding_application"),
+        MarshaledConfig {
+            application: application.coding(),
+            marshal: coding_marshal.clone(),
+            shards: shards_mailbox.clone(),
+            verifier_provider: coding_provider,
+            strategy: Sequential,
+            epocher,
+        },
+    );
+    let (orchestrator_actor, standard_orchestrator, coding_orchestrator) = orchestrator::Actor::new(
+        context.child("orchestrator"),
+        orchestrator::Config {
+            schemes: network.schemes(&keys),
+            network,
+            epochs,
+            oracle,
+            entries,
+            standard_marshal: standard_marshal.clone(),
+            standard_application,
+            coding_marshal: coding_marshal.clone(),
+            coding_application,
+            page_cache,
+            partition_prefix,
+        },
+    );
+    let orchestrator_handle =
+        orchestrator_actor.start(vote_network, certificate_network, resolver_network);
+
+    // Deliver finalized blocks from each marshal to the shared application and the orchestrator.
+    let standard_reporters = Reporters::from((application.clone(), standard_orchestrator));
+    let standard_handle =
+        standard_actor.start(standard_reporters, broadcast_buffer, standard_resolver);
+    let coding_reporters = Reporters::from((application.coding(), coding_orchestrator));
+    let coding_handle = coding_actor.start(coding_reporters, shards_mailbox, coding_resolver);
+
+    info!(%name, "started");
+    started.send_lossy(Started {
+        standard: standard_marshal,
+        coding: coding_marshal,
+        application,
+    });
+
+    // Stop the node when any of its actors stops.
+    let stopped = Handle::select([
+        p2p_handle,
+        broadcast_handle,
+        shards_handle,
+        orchestrator_handle,
+        standard_handle,
+        coding_handle,
+    ])
+    .await;
+    warn!(?stopped, "node stopped");
+}

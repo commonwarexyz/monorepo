@@ -1,0 +1,495 @@
+//! The keys of a node, the nodes of a network, and what each era builds from them.
+
+use crate::{
+    config::{
+        Era, FnDsaPrivateKey, FnDsaPublicKey, KEM, Kem, MAX_HANDSHAKE_AGE, MlDsaPrivateKey,
+        MlDsaPublicKey, NAMESPACE, Plan, SYNCHRONY_BOUND,
+    },
+    types::{
+        Bls, CodingBlock, Committee, Digest, EncodedCodingBlock, FnDsa, MlDsa, Provider, PublicKey,
+        committees,
+    },
+};
+use commonware_consensus::types::{Epoch, Height};
+use commonware_cryptography::{
+    ChaCha20Poly1305, Signer as _,
+    bls12381::primitives::{
+        group::Private,
+        ops::compute_public,
+        variant::{MinSig, Variant},
+    },
+    certificate::{ConstantProvider, indexed},
+    ed25519,
+};
+use commonware_cryptography_ml_kem::MlKem1024;
+use commonware_math::algebra::Random as _;
+use commonware_p2p::{Address, AddressedPeerSet};
+use commonware_stream::{
+    Entry as _, SakeCups, SakeCupsSuite,
+    cups::{self, Cups},
+    sake::{self, Sake},
+};
+use commonware_utils::ordered::{BiMap, Map};
+use rand::{SeedableRng as _, rngs::StdRng};
+use std::{hash::Hash, net::SocketAddr, sync::Arc};
+
+/// BLS12-381 key a validator signs classical certificates with.
+pub type BlsPublicKey = <MinSig as Variant>::Public;
+
+/// How to connect to one peer: the key it must hold, and the handshake and record to run.
+pub type Suite = SakeCupsSuite;
+
+/// Upgrader that connects to each peer under the [Suite] a peer set registers for it.
+pub type Handshake = SakeCups<PublicKey, ChaCha20Poly1305>;
+
+/// SAKE V2 scheme byte of the ML-DSA-65 and ML-KEM-768 entry.
+const ML_DSA_SCHEME: u8 = 0;
+
+/// SAKE V2 scheme byte of the FN-DSA-512 and ML-KEM-768 entry.
+const FN_DSA_SCHEME: u8 = 1;
+
+/// SAKE V2 scheme byte of the FN-DSA-512 and ML-KEM-1024 entry.
+const ML_KEM_1024_SCHEME: u8 = 2;
+
+/// Private keys of one node. It holds all of them from the start.
+///
+/// ```text
+///   key           names the node   handshake            certificates
+///   Ed25519       always           Classical            -
+///   BLS12-381     -                -                    Classical
+///   ML-DSA-65     -                MlDsa                MlDsa
+///   FN-DSA-512    -                FnDsa                FnDsa
+///   FN-DSA-512'   -                Rekeyed, MlKem1024   Rekeyed, MlKem1024
+/// ```
+#[derive(Clone)]
+pub struct Keys {
+    /// Ed25519 key. Its public key is the name of the node.
+    pub identity: ed25519::PrivateKey,
+
+    /// BLS12-381 key.
+    pub bls: Private,
+
+    /// ML-DSA-65 key.
+    pub ml_dsa: MlDsaPrivateKey,
+
+    /// FN-DSA-512 key of [Era::FnDsa].
+    pub fn_dsa: FnDsaPrivateKey,
+
+    /// FN-DSA-512 key of [Era::Rekeyed] and [Era::MlKem1024].
+    pub rekeyed: FnDsaPrivateKey,
+}
+
+impl Keys {
+    /// Derives the five keys of a node from `seed`.
+    ///
+    /// # Warning
+    ///
+    /// Anyone who knows the seed knows the keys. Use this only in examples and tests.
+    pub fn from_seed(seed: u64) -> Self {
+        let mut fn_dsa = StdRng::seed_from_u64(seed);
+        Self {
+            identity: ed25519::PrivateKey::from_seed(seed),
+            bls: Private::random(StdRng::seed_from_u64(seed)),
+            ml_dsa: MlDsaPrivateKey::from_seed(seed),
+            fn_dsa: FnDsaPrivateKey::random(&mut fn_dsa),
+            rekeyed: FnDsaPrivateKey::random(&mut fn_dsa),
+        }
+    }
+
+    /// Returns the public keys of the node.
+    pub fn identity(&self) -> Identity {
+        Identity {
+            name: self.identity.public_key(),
+            bls: compute_public::<MinSig>(&self.bls),
+            ml_dsa: self.ml_dsa.public_key(),
+            fn_dsa: self.fn_dsa.public_key(),
+            rekeyed: self.rekeyed.public_key(),
+        }
+    }
+
+    /// Returns the upgrader of the node. It holds every handshake key from the start, each
+    /// under the key exchange of every registry entry that uses it ([Entries]). The suites of
+    /// a connection select the keys and the entry it runs.
+    ///
+    /// ```text
+    ///   key           key exchange              entry (scheme byte)
+    ///   Ed25519       X25519                    SAKE V0
+    ///   ML-DSA-65     ML-KEM-768                SAKE V2 (0)
+    ///   FN-DSA-512    ML-KEM-768                SAKE V2 (1)
+    ///   FN-DSA-512'   ML-KEM-768, ML-KEM-1024   SAKE V2 (1), SAKE V2 (2)
+    /// ```
+    pub fn handshake(&self) -> Handshake {
+        let handshake = Sake::new(
+            self.identity.public_key(),
+            SYNCHRONY_BOUND,
+            MAX_HANDSHAKE_AGE,
+        )
+        .with(self.identity.clone(), sake::X25519)
+        .with(self.ml_dsa.clone(), KEM)
+        .with(self.fn_dsa.clone(), KEM)
+        .with(self.rekeyed.clone(), KEM)
+        .with(self.rekeyed.clone(), MlKem1024);
+        Cups::new(handshake)
+    }
+}
+
+/// Public keys of one node.
+#[derive(Clone, Debug)]
+pub struct Identity {
+    /// Name of the node.
+    pub name: PublicKey,
+
+    /// BLS12-381 key.
+    pub bls: BlsPublicKey,
+
+    /// ML-DSA-65 key.
+    pub ml_dsa: MlDsaPublicKey,
+
+    /// FN-DSA-512 key of [Era::FnDsa].
+    pub fn_dsa: FnDsaPublicKey,
+
+    /// FN-DSA-512 key of [Era::Rekeyed] and [Era::MlKem1024].
+    pub rekeyed: FnDsaPublicKey,
+}
+
+/// Protocol registry of the network. An entry is one combination of key type, key exchange,
+/// and record protocol, and a peer set registers its members under one entry.
+///
+/// ```text
+///   entry         handshake     key type     key exchange   records   eras
+///   classical     SAKE V0       Ed25519      X25519         CUPS V0   Classical
+///   ml_dsa        SAKE V2 (0)   ML-DSA-65    ML-KEM-768     CUPS V1   MlDsa
+///   fn_dsa        SAKE V2 (1)   FN-DSA-512   ML-KEM-768     CUPS V1   FnDsa, Rekeyed
+///   ml_kem_1024   SAKE V2 (2)   FN-DSA-512   ML-KEM-1024    CUPS V1   MlKem1024
+/// ```
+///
+/// The scheme byte names an entry and never a key. [Era::Rekeyed] gives every node a new key
+/// under the entry of [Era::FnDsa], and [Era::MlKem1024] moves those keys to a new entry.
+#[derive(Clone, Debug)]
+pub struct Entries {
+    classical: cups::Entry<sake::Keyed<PublicKey, sake::X25519>>,
+    ml_dsa: cups::Entry<sake::Named<MlDsaPublicKey, Kem>>,
+    fn_dsa: cups::Entry<sake::Named<FnDsaPublicKey, Kem>>,
+    ml_kem_1024: cups::Entry<sake::Named<FnDsaPublicKey, MlKem1024>>,
+}
+
+impl Entries {
+    /// Returns the entries of the registry from `handshake`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `handshake` holds no key for one of the entries.
+    pub fn new(handshake: &Handshake) -> Self {
+        Self {
+            classical: handshake.keyed(sake::X25519, sake::Legacy::V0, cups::Version::V0),
+            ml_dsa: handshake.named(KEM, ML_DSA_SCHEME, cups::Version::V1),
+            fn_dsa: handshake.named(KEM, FN_DSA_SCHEME, cups::Version::V1),
+            ml_kem_1024: handshake.named(MlKem1024, ML_KEM_1024_SCHEME, cups::Version::V1),
+        }
+    }
+
+    /// Returns the suite that peers connect to the node with `identity` under in `era`. The
+    /// suites of the five eras differ: each era changes the key or the entry of the era before.
+    pub fn suite(&self, identity: &Identity, era: Era) -> Suite {
+        match era {
+            Era::Classical => self.classical.suite(&()),
+            Era::MlDsa => self.ml_dsa.suite(&identity.ml_dsa),
+            Era::FnDsa => self.fn_dsa.suite(&identity.fn_dsa),
+            Era::Rekeyed => self.fn_dsa.suite(&identity.rekeyed),
+            Era::MlKem1024 => self.ml_kem_1024.suite(&identity.rekeyed),
+        }
+    }
+}
+
+/// One node of the network: its public keys and the address peers dial.
+#[derive(Clone, Debug)]
+pub struct Peer {
+    /// Public keys of the node.
+    pub identity: Identity,
+
+    /// Address the node is reached at.
+    pub address: SocketAddr,
+}
+
+/// Certificate schemes of one node, one for each [Committee].
+#[derive(Clone)]
+pub struct Schemes {
+    /// Scheme of [Committee::Classical].
+    pub classical: Bls,
+
+    /// Scheme of [Committee::MlDsa].
+    pub ml_dsa: MlDsa,
+
+    /// Scheme of [Committee::FnDsa], over the first FN-DSA-512 key of each validator.
+    pub fn_dsa: FnDsa,
+
+    /// Scheme of [Committee::Rekeyed], over the second FN-DSA-512 key of each validator.
+    pub rekeyed: FnDsa,
+}
+
+/// Everything the nodes of one network agree on.
+#[derive(Clone, Debug)]
+pub struct Network {
+    /// When and how the network changes its cryptography.
+    pub plan: Plan,
+
+    /// Nodes that vote, in every epoch.
+    pub validators: Vec<Peer>,
+
+    /// Nodes that follow the chain without voting.
+    pub observers: Vec<Peer>,
+}
+
+impl Network {
+    /// Returns the network whose node at position `seed` derives its keys from `seed` and is
+    /// reached at `address(seed)`. The first `validators` positions vote and the next
+    /// `observers` follow.
+    ///
+    /// # Warning
+    ///
+    /// Anyone who knows a seed knows the keys. Use this only in examples and tests.
+    pub fn from_seeds(
+        plan: Plan,
+        validators: u64,
+        observers: u64,
+        address: impl Fn(u64) -> SocketAddr,
+    ) -> Self {
+        let peer = |seed: u64| Peer {
+            identity: Keys::from_seed(seed).identity(),
+            address: address(seed),
+        };
+        Self {
+            plan,
+            validators: (0..validators).map(peer).collect(),
+            observers: (validators..validators + observers).map(peer).collect(),
+        }
+    }
+
+    /// Returns every node of the network.
+    pub fn peers(&self) -> impl Iterator<Item = &Peer> {
+        self.validators.iter().chain(&self.observers)
+    }
+
+    /// Returns the name of every node of the network.
+    pub fn names(&self) -> Vec<PublicKey> {
+        self.peers()
+            .map(|peer| peer.identity.name.clone())
+            .collect()
+    }
+
+    /// Returns the peer set of `era`: the address of every node and the suite to connect to
+    /// it under.
+    ///
+    /// Every node is a primary peer, so every node dials every other. A validator therefore
+    /// reaches an observer that is behind the network.
+    pub fn peer_set(&self, era: Era, entries: &Entries) -> AddressedPeerSet<PublicKey, Suite> {
+        let address = |peer: &Peer| Address::Symmetric(peer.address);
+        match era {
+            Era::Classical => entries.classical.peers(self.map(address)).into(),
+            Era::MlDsa => entries
+                .ml_dsa
+                .peers(self.map(|peer| (address(peer), peer.identity.ml_dsa.clone())))
+                .into(),
+            Era::FnDsa => entries
+                .fn_dsa
+                .peers(self.map(|peer| (address(peer), peer.identity.fn_dsa.clone())))
+                .into(),
+            Era::Rekeyed => entries
+                .fn_dsa
+                .peers(self.map(|peer| (address(peer), peer.identity.rekeyed.clone())))
+                .into(),
+            Era::MlKem1024 => entries
+                .ml_kem_1024
+                .peers(self.map(|peer| (address(peer), peer.identity.rekeyed.clone())))
+                .into(),
+        }
+    }
+
+    /// Returns the name of every node with what `value` gives it.
+    fn map<V>(&self, value: impl Fn(&Peer) -> V) -> Map<PublicKey, V> {
+        let peers: Vec<_> = self
+            .peers()
+            .map(|peer| (peer.identity.name.clone(), value(peer)))
+            .collect();
+        Map::try_from(peers).expect("every node must have a distinct name")
+    }
+
+    /// Returns the schemes `keys` votes with. A node whose keys are not those of a validator
+    /// gets schemes that only verify.
+    pub fn schemes(&self, keys: &Keys) -> Schemes {
+        // A network that takes BLS12-381 keys from untrusted parties must check a proof of
+        // possession for each before it builds a scheme from them.
+        let bls = self.participants(|identity| identity.bls);
+        let ml_dsa = self.participants(|identity| identity.ml_dsa.clone());
+        let fn_dsa = self.participants(|identity| identity.fn_dsa.clone());
+        let rekeyed = self.participants(|identity| identity.rekeyed.clone());
+        Schemes {
+            classical: Bls::signer(NAMESPACE, bls.clone(), keys.bls.clone())
+                .unwrap_or_else(|| Bls::verifier(NAMESPACE, bls)),
+            ml_dsa: MlDsa::signer(NAMESPACE, ml_dsa.clone(), keys.ml_dsa.clone())
+                .unwrap_or_else(|| MlDsa::verifier(NAMESPACE, ml_dsa)),
+            fn_dsa: FnDsa::signer(NAMESPACE, fn_dsa.clone(), keys.fn_dsa.clone())
+                .unwrap_or_else(|| FnDsa::verifier(NAMESPACE, fn_dsa)),
+            rekeyed: FnDsa::signer(NAMESPACE, rekeyed.clone(), keys.rekeyed.clone())
+                .unwrap_or_else(|| FnDsa::verifier(NAMESPACE, rekeyed)),
+        }
+    }
+
+    /// Returns the provider marshal and the shard engine verify certificates and resolve local
+    /// committee membership with. `schedule` names the committee of each epoch the node has
+    /// entered, and the provider serves the verifier of that committee:
+    ///
+    /// ```text
+    ///   certificate of epoch e --> schedule[e] --> Committee --> scheme and keys
+    ///
+    ///   e in FnDsa               Committee::FnDsa     FN-DSA-512 over the first keys
+    ///   e in Rekeyed, MlKem1024  Committee::Rekeyed   FN-DSA-512 over the second keys
+    /// ```
+    ///
+    /// The two FN-DSA committees share one certificate encoding. A certificate decodes as the
+    /// committee of its epoch and verifies only under the keys of that committee, so a
+    /// certificate of [Era::FnDsa] stays valid after the keys change, and the first keys sign
+    /// nothing in a later epoch.
+    pub fn provider(&self, keys: &Keys, schedule: indexed::Index<Epoch, Committee>) -> Provider {
+        let schemes = self.schemes(keys);
+        committees::Provider::new(
+            schedule,
+            ConstantProvider::new(schemes.classical),
+            ConstantProvider::new(schemes.ml_dsa),
+            ConstantProvider::new(schemes.fn_dsa),
+            ConstantProvider::new(schemes.rekeyed),
+        )
+    }
+
+    /// Returns the local anchor the coding marshal installs at `height` for the boundary block
+    /// `parent` finalized at `timestamp`.
+    ///
+    /// The anchor names the smallest validator name as its leader, so every node derives the same
+    /// anchor whatever order it lists the validators in.
+    pub async fn coding_anchor(
+        &self,
+        parent: Digest,
+        height: Height,
+        timestamp: u64,
+    ) -> Arc<EncodedCodingBlock> {
+        let leader = self
+            .validators
+            .iter()
+            .map(|peer| &peer.identity.name)
+            .min()
+            .expect("network must have a validator")
+            .clone();
+        let participants =
+            u16::try_from(self.validators.len()).expect("validators must fit in u16");
+        CodingBlock::encode_anchor(parent, height, timestamp, leader, participants).await
+    }
+
+    /// Returns the key `key` selects for each validator.
+    fn participants<K: Eq + Hash>(&self, key: impl Fn(&Identity) -> K) -> BiMap<PublicKey, K> {
+        let participants: Vec<_> = self
+            .validators
+            .iter()
+            .map(|peer| (peer.identity.name.clone(), key(&peer.identity)))
+            .collect();
+        BiMap::try_from(participants).expect("validators must have distinct keys")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_cryptography::{Committable as _, Digest as _, certificate::Roster as _};
+    use commonware_runtime::{Runner as _, deterministic};
+    use commonware_utils::NZU64;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    /// Returns a network of three validators and one observer, derived from seeds 0 to 3.
+    fn network() -> Network {
+        let plan = Plan::new(NZU64!(10), [2, 5, 7, 9]);
+        Network::from_seeds(plan, 3, 1, |seed| {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000 + seed as u16)
+        })
+    }
+
+    /// Checks that a validator gets schemes that sign for every committee and an observer gets
+    /// schemes that only verify.
+    #[test]
+    fn validators_sign_and_observers_verify() {
+        let network = network();
+        let validator = network.schemes(&Keys::from_seed(0));
+        assert!(validator.classical.me().is_some());
+        assert!(validator.ml_dsa.me().is_some());
+        assert!(validator.fn_dsa.me().is_some());
+        assert!(validator.rekeyed.me().is_some());
+
+        let observer = network.schemes(&Keys::from_seed(3));
+        assert!(observer.classical.me().is_none());
+        assert!(observer.ml_dsa.me().is_none());
+        assert!(observer.fn_dsa.me().is_none());
+        assert!(observer.rekeyed.me().is_none());
+    }
+
+    /// Checks that the two FN-DSA keys of a node differ, so [Era::Rekeyed] changes the key of
+    /// every node.
+    #[test]
+    fn rekeyed_changes_every_key() {
+        for peer in network().peers() {
+            assert_ne!(peer.identity.fn_dsa, peer.identity.rekeyed);
+        }
+    }
+
+    /// Checks that the five suites of a node differ, that each maps back to its era, that
+    /// [Era::Rekeyed] keeps the scheme byte of [Era::FnDsa] and [Era::MlKem1024] takes a new
+    /// one, and that the peer set of every era names every node under its suite of that era.
+    #[test]
+    fn suites_follow_the_era() {
+        let network = network();
+        let handshake = Keys::from_seed(0).handshake();
+        let entries = Entries::new(&handshake);
+        let observed = crate::handshake::Observed::new(
+            handshake,
+            &network,
+            crate::handshake::Connections::default(),
+        );
+        for peer in network.peers() {
+            let suites = Era::ALL.map(|era| entries.suite(&peer.identity, era));
+            for (index, suite) in suites.iter().enumerate() {
+                assert!(!suites[..index].contains(suite));
+                assert_eq!(
+                    observed.era(&peer.identity.name, suite),
+                    Some(Era::ALL[index])
+                );
+            }
+            let bytes = suites.map(|suite| suite.handshake().scheme());
+            assert_eq!(bytes, [None, Some(0), Some(1), Some(1), Some(2)]);
+        }
+        for era in Era::ALL {
+            let peers = network.peer_set(era, &entries).into_inner();
+            assert_eq!(peers.primary.len(), 4);
+            for peer in network.peers() {
+                let (_, suite) = peers
+                    .primary
+                    .get_value(&peer.identity.name)
+                    .expect("peer set must name every node");
+                assert_eq!(*suite, entries.suite(&peer.identity, era));
+            }
+        }
+    }
+
+    /// Checks that the coding anchor does not depend on the order the validators are listed in.
+    #[test]
+    fn coding_anchor_ignores_validator_order() {
+        deterministic::Runner::default().start(|_| async move {
+            let plan = Plan::new(NZU64!(10), [2, 5, 7, 9]);
+            let network = Network::from_seeds(plan, 4, 0, |seed| {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3000 + seed as u16)
+            });
+            let mut reordered = network.clone();
+            reordered.validators.reverse();
+            let parent = Digest::EMPTY;
+            let anchor = network.coding_anchor(parent, Height::new(19), 7).await;
+            let reordered = reordered.coding_anchor(parent, Height::new(19), 7).await;
+            assert_eq!(anchor.commitment(), reordered.commitment());
+        });
+    }
+}

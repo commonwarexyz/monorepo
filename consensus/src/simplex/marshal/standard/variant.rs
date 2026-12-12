@@ -5,21 +5,18 @@
 
 use crate::{
     Block, Heightable,
-    simplex::{
-        marshal::{
-            ancestry::BlockProvider,
-            core::{Buffer, CommitmentFallback, ExpectedCommitment, Mailbox, Variant},
-        },
-        scheme::Scheme as SimplexScheme,
+    simplex::marshal::{
+        ancestry::BlockProvider,
+        core::{Buffer, CheckPayload, CommitmentFallback, ExpectedCommitment, Mailbox, Variant},
     },
     types::Round,
 };
 use commonware_broadcast::{Broadcaster as _, buffered};
 use commonware_codec::{Codec, Error as CodecError, Input, Read};
-use commonware_cryptography::{Digested, Digestible, PublicKey, certificate::Scheme};
+use commonware_cryptography::{Digested, Digestible, certificate::Verifier};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
-use commonware_utils::channel::oneshot;
+use commonware_utils::{Array, channel::oneshot};
 use std::{future::Future, sync::Arc};
 
 /// The standard variant of Marshal, which broadcasts complete blocks.
@@ -54,13 +51,6 @@ where
 
     fn stored_parent_commitment(block: &Self::StoredBlock) -> Self::Commitment {
         block.parent()
-    }
-
-    fn check_payload<S>(_scheme: &S, _payload: Self::Commitment) -> bool
-    where
-        S: SimplexScheme<Self::Commitment>,
-    {
-        true
     }
 
     fn decode_block(
@@ -117,12 +107,23 @@ where
     }
 }
 
-impl<B, K> Buffer<Standard<B>> for buffered::Mailbox<K, B>
+/// The payload of a standard certificate is the digest of its block, which no verifier can
+/// contradict. The check reads nothing, so it holds for every verifier type.
+impl<B, S> CheckPayload<S> for Standard<B>
 where
     B: Block + Codec,
-    K: PublicKey,
 {
-    type PublicKey = K;
+    fn check_payload(_verifier: &S, _payload: Self::Commitment) -> bool {
+        true
+    }
+}
+
+impl<B, N> Buffer<Standard<B>> for buffered::Mailbox<N, B>
+where
+    B: Block + Codec,
+    N: Array,
+{
+    type Name = N;
 
     async fn find_by_digest(&self, digest: B::Digest) -> Option<Digested<B>> {
         self.get(digest).await
@@ -143,14 +144,14 @@ where
         self.subscribe_by_digest(commitment)
     }
 
-    fn send(&self, _round: Round, block: Digested<B>, recipients: Recipients<K>) {
+    fn send(&self, _round: Round, block: Digested<B>, recipients: Recipients<N>) {
         self.broadcast(recipients, block);
     }
 }
 
 impl<S, B> BlockProvider for Mailbox<S, Standard<B>>
 where
-    S: Scheme,
+    S: Verifier,
     B: Block + Codec,
 {
     type Block = B;

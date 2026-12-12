@@ -10,6 +10,14 @@ hash = "6e3772525660cd57a4223330b548ab47656d68ab0bfb8014d4efbeb9c1646508"
 n_cases = 1024
 hash = "c02489700ac3be0bf70550795468d0dbcb0a2fc91e521d2a70a49bacd910c725"
 
+["commonware_p2p::authenticated::discovery::types::tests::conformance::CodecConformance<NamedInfo<PublicKey>>"]
+n_cases = 1024
+hash = "184cce7c674f28ffd66c9d97eb44aa25d35d069b3ebac2198bf00e9dc26f65ac"
+
+["commonware_p2p::authenticated::discovery::types::tests::conformance::CodecConformance<NamedPeers<PublicKey>>"]
+n_cases = 1024
+hash = "fb3266392e09f07047db7f72712980ba060da4e6faaf2cd5d3a0e9a0a152ee37"
+
 ["commonware_p2p::authenticated::discovery::types::tests::conformance::CodecConformance<Payload<PublicKey>>"]
 n_cases = 1024
 hash = "1a846e6d35253cadd8a737824b6435059d521b91b42faca84fac3f436231c4c0"

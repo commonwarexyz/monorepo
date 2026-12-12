@@ -12,7 +12,7 @@ use crate::{
     types::{Epocher, Round},
 };
 use commonware_codec::Codec;
-use commonware_cryptography::{Digested, Digestible, certificate::Scheme};
+use commonware_cryptography::{Digested, Digestible, certificate::Verifier};
 use commonware_macros::select;
 use commonware_runtime::{
     Clock, Supervisor,
@@ -72,13 +72,13 @@ pub(super) enum Decision<B> {
 pub(super) async fn precheck_epoch_and_reproposal<ES, S, B>(
     epocher: &ES,
     marshal: &Mailbox<S, Standard<B>>,
-    context: &Context<B::Digest, S::PublicKey>,
+    context: &Context<B::Digest, S::Name>,
     digest: B::Digest,
     block: Digested<B>,
 ) -> Option<Decision<Digested<B>>>
 where
     ES: Epocher,
-    S: Scheme,
+    S: Verifier,
     B: Block + Codec,
 {
     // Block heights must map to the expected epoch.
@@ -181,7 +181,7 @@ where
 
 impl<S, B> Mailbox<S, Standard<B>>
 where
-    S: Scheme,
+    S: Verifier,
     B: Block + Codec,
 {
     /// Returns a stream over the ancestry of `initial` (see [`AncestorStream::new`]).
@@ -209,7 +209,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_app_verify<E, S, A, B, T>(
     runtime_context: E,
-    context: Context<B::Digest, S::PublicKey>,
+    context: Context<B::Digest, S::Name>,
     block: Digested<B>,
     parent: Digested<B>,
     application: &mut A,
@@ -219,8 +219,8 @@ pub(super) async fn run_app_verify<E, S, A, B, T>(
 ) -> Option<bool>
 where
     E: Supervisor + Clock,
-    S: Scheme,
-    A: Application<E, Block = B, SigningScheme = S, Context = Context<B::Digest, S::PublicKey>>,
+    S: Verifier,
+    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, S::Name>>,
     B: Block + Codec,
 {
     let (parent_view, parent_commitment) = context.parent;
