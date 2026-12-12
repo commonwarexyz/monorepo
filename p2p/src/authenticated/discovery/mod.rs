@@ -258,24 +258,24 @@
 //! record without that condition, signed with the key the set gives it. It shares none for a set
 //! that gives it a key it does not hold, and still shares it for the other sets.
 //!
-//! A peer that restarts at a new address greets with it under the suite of each new connection.
-//! A record held for it under another suite still names the old address, and only that peer can
-//! sign a new one. So in the `BitVec` a node sends to a peer P itself, the bit of P is clear for
-//! a set when the record held under the suite that set registers for P names another address
-//! than the record held under the suite of that connection. P answers with its own record for
-//! that set if it holds the key, and with nothing otherwise:
+//! A node signs the same address and startup timestamp under each of its suites. A relay may
+//! learn of a restart under just one suite, for example from a greeting. Even if the address
+//! matches, another peer may have seen an intervening move and reject the older record.
 //!
 //! ```text
-//!   node holds for P       suite 1: X      suite 2: Y, from the greeting of the link
+//!   P's address             X at 100  ->  Y at 200  ->  X at 300
+//!   relay learned           old key                     new key
+//!   lagging peer learned                  old key
 //!
-//!   node -> P    BitVec of a set of suite 1, bit of P clear
-//!   P -> node    its record for that set: Y, signed with the key of suite 1
-//!   node holds   suite 1: Y      suite 2: Y      the bit of P is set again
+//!   relay -> P              BitVec for the old set with P's bit clear
+//!   P -> relay              X at 300 signed with the old key
+//!   relay -> lagging peer   X at 300 in a reply for the old set
 //! ```
 //!
-//! Only addresses are compared, never timestamps, and nobody but P is asked: the `BitVec` any
-//! other peer receives and the records the node shares are unchanged. A node that tracks only
-//! the set of suite 1 then learns Y from this node.
+//! In a `BitVec` sent to P, the relay clears P's bit if the record for that set is older than
+//! the newest record it holds for P under any accepted suite. Only P receives this request.
+//! P can answer while it tracks the set and holds the key. The relay keeps sharing the record
+//! it has until a newer one arrives.
 //!
 //! Each legacy `Info` contains:
 //! - `ingress`: The [`Ingress`](crate::Ingress) of the peer, a socket address or a DNS name.

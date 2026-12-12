@@ -559,40 +559,22 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
         self.listen(peer, pair, &decision)
     }
 
-    /// Returns a [types::BitVec] for a random peer set, as it is sent to `peer` on the
-    /// connection reservation `id` holds ([Self::bit_vec]).
-    pub fn get_random_bit_vec(&mut self, peer: &N, id: u64) -> Option<types::BitVec> {
+    /// Returns the bit vector to send to `peer` for a random tracked set.
+    pub fn get_random_bit_vec(&mut self, peer: &N) -> Option<types::BitVec> {
         let (&index, _) = self.peer_sets.iter().choose(&mut self.context)?;
-        Some(self.bit_vec(index, peer, id))
+        Some(self.bit_vec(index, peer))
     }
 
-    /// Returns the [types::BitVec] of tracked peer set `index` as it is sent to `peer` on the
-    /// connection reservation `id` holds: what this node knows of the set, with one exception.
-    ///
-    /// The bit of `peer` itself is clear if the record held under the suite the set registers
-    /// for it names another address than the record held under the suite of that connection
-    /// ([Record::moved]). The peer then answers with its own record for the set, signed with
-    /// the key the set gives it, if it holds that key:
-    ///
-    /// ```text
-    ///   records held for P       link with P under suite 2       bit of P in the vector to P
-    ///   suite 1: X               set of suite 1                  clear: P sends its record
-    ///   suite 2: Y               set of suite 2                  set
-    ///
-    ///   suite 1: Y               set of suite 1                  set
-    ///   suite 2: Y
-    /// ```
-    ///
-    /// Nobody else is asked: the vector any other peer receives is unchanged, and so is what
-    /// this node shares.
-    fn bit_vec(&self, index: u64, peer: &N, id: u64) -> types::BitVec {
+    /// Only the peer itself can sign a fresh record. Clear its bit in the copy sent to it
+    /// so that other peers keep seeing the record as known.
+    fn bit_vec(&self, index: u64, peer: &N) -> types::BitVec {
         let primary = &self.peer_sets[&index].primary;
         let mut bits = primary.knowledge();
         if let Some(position) = primary.position(peer)
             && self
                 .peers
                 .get(peer)
-                .is_some_and(|record| record.moved(id, primary.suite(position)))
+                .is_some_and(|record| record.outdated(primary.suite(position)))
         {
             bits.set(position as u64, false);
         }
@@ -4329,71 +4311,133 @@ mod tests {
         bit_vec.bits.get(primary.position(peer).unwrap() as u64)
     }
 
-    /// Checks the bit of a peer P in the vector this node sends to P itself. The link with P
-    /// runs under suite 2, and the vector is the one of set 0, which registers suite 1 for P.
-    /// The bit is clear only if a record is held under each suite and the two name different
-    /// addresses, whatever their timestamps. The vector of the set of the link's suite, the
-    /// vector any other peer receives and what this node knows are unchanged.
+    /// A relay missed the middle move. The lagging node needs the return to X signed with
+    /// the old key before it can accept X again.
+    ///
+    /// ```text
+    ///   peer          X at 100  ->  Y at 200  ->  X at 300
+    ///   relay         old key                     new key
+    ///   lagging node                old key
+    /// ```
+    #[test]
+    fn test_relay_refreshes_a_reused_address_for_a_lagging_node() {
+        deterministic::Runner::default().start(|context| async move {
+            // The peer returns to X with both keys of the same protocol.
+            let (mut relay, _, peer) = paired_directory(&context, 2);
+            let old = PrivateKey::from_seed(1);
+            let x = test_socket();
+            let y = SocketAddr::from(([8, 8, 8, 8], 9090));
+            let myself = Myself {
+                name: peer.clone(),
+                ingress: x.into(),
+                timestamp: 300,
+                namespace: NAMESPACE.to_vec(),
+                keys: Arc::new(Seeded(Arc::default())),
+            };
+            let mut owner = suited_directory(context.child("owner"), myself, 2);
+            for (index, suite) in [(0, 1), (1, 11)] {
+                relay.track(index, suited_set(&[&peer], suite)).unwrap();
+                owner.track(index, suited_set(&[&peer], suite)).unwrap();
+            }
+            context.sleep(Duration::from_secs(1)).await;
+
+            // The relay learns X at 300 from the greeting under the new key.
+            relay.update_peers(vec![(named_info(&old, x, 100, 1), 1)]);
+            let _link = relay.accept(&peer, inbound(11)).unwrap();
+            assert_eq!(relay.connect(&peer, 11, false), ConnectResult::Session);
+            relay.update_peers(vec![(owner.greeting(&11).unwrap(), 11)]);
+
+            // The relay asks the owner even before the lagging node requests a record.
+            assert!(knows(&relay, 0, &peer));
+            let sent = relay.bit_vec(0, &peer);
+            assert!(!bit(&relay, &sent, &peer));
+
+            // The lagging node refuses the relay's first answer because it already knows Y.
+            let mut lagging = Record::<_, u8>::unknown();
+            lagging.register(0, 1);
+            assert!(lagging.update(1, named_info(&old, y, 200, 1)));
+            lagging.dial_failure(&y.into());
+            assert!(lagging.want(&1, 1));
+            let request = wanting(&relay, 0, &peer);
+            let stale = relay.infos(&request).unwrap().pop().unwrap();
+            assert_eq!(stale.timestamp(), 100);
+            assert!(!lagging.update(1, stale));
+
+            // The old key signs the same startup timestamp even when first used later.
+            context.sleep(Duration::from_secs(1)).await;
+            let fresh = owner.infos(&sent).unwrap().pop().unwrap();
+            assert_eq!(fresh.timestamp(), 300);
+            relay.update_peers(vec![(fresh, 1)]);
+            assert!(bit(&relay, &relay.bit_vec(0, &peer), &peer));
+
+            // The same request now returns X at 300 under the old key.
+            let refreshed = relay.infos(&request).unwrap().pop().unwrap();
+            assert_eq!(refreshed.timestamp(), 300);
+            assert!(lagging.update(1, refreshed));
+            assert!(!lagging.want(&1, 1));
+            assert_eq!(lagging.ingress(), Some(&Ingress::Socket(x)));
+        });
+    }
+
+    /// Only the owner is asked to refresh older records, whichever suite the link uses.
+    /// Missing records are requested from everyone through the stored knowledge bits.
     #[rstest]
-    // P moved from X to Y: the record under suite 1 is the older one.
-    #[case::another_address(Some((1000, 100)), Some((2000, 200)), false)]
-    // The record under suite 1 at another address carries the later timestamp.
-    #[case::another_address_later(Some((1000, 300)), Some((2000, 200)), false)]
-    // The same address under both suites, with different timestamps.
-    #[case::same_address(Some((2000, 100)), Some((2000, 200)), true)]
-    // No record is held under the suite of the link.
-    #[case::no_record_under_the_link(Some((1000, 100)), None, true)]
-    // No record is held under the suite of the set, so the bit is clear as for any peer.
-    #[case::no_record_under_the_set(None, Some((2000, 200)), false)]
-    fn test_bit_vec_asks_a_peer_for_its_record_at_another_address(
-        #[case] under_set: Option<(u16, u64)>,
-        #[case] under_link: Option<(u16, u64)>,
-        #[case] expected: bool,
+    #[case::moved(Some((1000, 100)), Some((2000, 200)), [false, true])]
+    #[case::older_on_link(Some((1000, 300)), Some((2000, 200)), [true, false])]
+    #[case::same_address(Some((2000, 100)), Some((2000, 200)), [false, true])]
+    #[case::same_start(Some((2000, 200)), Some((2000, 200)), [true, true])]
+    #[case::no_greeting(Some((1000, 100)), None, [true, false])]
+    #[case::missing_record(None, Some((2000, 200)), [false, true])]
+    fn test_bit_vec_asks_only_the_owner_for_older_records(
+        #[case] first: Option<(u16, u64)>,
+        #[case] second: Option<(u16, u64)>,
+        #[case] expected: [bool; 2],
     ) {
         deterministic::Runner::default().start(|context| async move {
-            // P is linked under suite 2 and each record is held under its suite.
+            // The peer connects under suite 2. Either suite may hold the newest record.
             let (mut directory, peer, other) = two_suites(&context, false);
             let peer_signer = PrivateKey::from_seed(1);
-            let link = directory
-                .accept(&peer, inbound(2))
-                .expect("peer must reserve");
+            let _link = directory.accept(&peer, inbound(2)).unwrap();
             assert_eq!(directory.connect(&peer, 2, false), ConnectResult::Session);
-            for (suite, record) in [(1, under_set), (2, under_link)] {
-                let Some((port, timestamp)) = record else {
-                    continue;
-                };
-                let socket = SocketAddr::from(([8, 8, 8, 8], port));
-                directory.update_peers(vec![(
-                    Signed::Keyed(create_info(&peer_signer, socket, timestamp)),
-                    suite,
-                )]);
+            for (suite, record) in [(1, first), (2, second)] {
+                if let Some((port, timestamp)) = record {
+                    let socket = SocketAddr::from(([8, 8, 8, 8], port));
+                    directory.update_peers(vec![(
+                        named_info(&peer_signer, socket, timestamp, suite),
+                        suite,
+                    )]);
+                }
             }
 
-            // The vector of set 0 sent to P on the link carries the expected bit of P.
-            let known = knows(&directory, 0, &peer);
-            assert_eq!(known, under_set.is_some());
-            let sent = directory.bit_vec(0, &peer, link.id());
-            assert_eq!(bit(&directory, &sent, &peer), expected);
-            assert_eq!(bit(&directory, &sent, &other), knows(&directory, 0, &other));
-
-            // Nothing else changes: the vector of set 1 sent to P, the vector of set 0 sent to
-            // another peer, and what this node knows.
-            let knowledge = |index: u64| directory.peer_sets[&index].primary.knowledge();
-            assert_eq!(directory.bit_vec(1, &peer, link.id()).bits, knowledge(1));
-            assert_eq!(directory.bit_vec(0, &other, link.id()).bits, knowledge(0));
-            assert_eq!(knows(&directory, 0, &peer), known);
+            // Only the recipient's own bit can differ from the stored vector.
+            for (index, known, expected) in [
+                (0, first.is_some(), expected[0]),
+                (1, second.is_some(), expected[1]),
+            ] {
+                let sent = directory.bit_vec(index, &peer);
+                assert_eq!(bit(&directory, &sent, &peer), expected);
+                assert_eq!(
+                    bit(&directory, &sent, &other),
+                    knows(&directory, index, &other)
+                );
+                assert_eq!(knows(&directory, index, &peer), known);
+                assert_eq!(
+                    directory.bit_vec(index, &other).bits,
+                    directory.peer_sets[&index].primary.knowledge()
+                );
+            }
         });
     }
 
     /// Checks that a peer that is not a primary of a set has no bit in its vector, so the
     /// vector it receives is what this node knows, although its record under the suite of that
-    /// set names another address than the one under the suite of its link.
+    /// set is older than the one held under another suite.
     #[test]
     fn test_bit_vec_to_a_peer_the_set_does_not_list_is_unchanged() {
         deterministic::Runner::default().start(|context| async move {
             let (mut directory, peer, _) = two_suites(&context, true);
             let peer_signer = PrivateKey::from_seed(1);
-            let link = directory
+            let _link = directory
                 .accept(&peer, inbound(2))
                 .expect("peer must reserve");
             assert_eq!(directory.connect(&peer, 2, false), ConnectResult::Session);
@@ -4404,60 +4448,11 @@ mod tests {
                     suite,
                 )]);
             }
-            assert!(directory.peers[&peer].moved(link.id(), &1));
+            assert!(directory.peers[&peer].outdated(&1));
             assert_eq!(
-                directory.bit_vec(0, &peer, link.id()).bits,
+                directory.bit_vec(0, &peer).bits,
                 directory.peer_sets[&0].primary.knowledge()
             );
-        });
-    }
-
-    /// Checks that the vector follows the connection it goes out on while a replacement is up
-    /// next to the connection it replaces. The old connection runs under suite 1 and the
-    /// replacement under suite 2, and the records under the two suites name different
-    /// addresses.
-    ///
-    /// ```text
-    ///   vector of        on the connection under suite 1     on the one under suite 2
-    ///   set 0, suite 1   bit of P set                        bit of P clear
-    ///   set 1, suite 2   bit of P clear                      bit of P set
-    /// ```
-    #[test]
-    fn test_bit_vec_follows_the_connection_it_goes_out_on() {
-        deterministic::Runner::default().start(|context| async move {
-            // P connects under suite 1, then a replacement under suite 2 connects.
-            let (mut directory, peer, _) = two_suites(&context, false);
-            let peer_signer = PrivateKey::from_seed(1);
-            let old = directory
-                .accept(&peer, inbound(1))
-                .expect("peer must reserve");
-            assert_eq!(directory.connect(&peer, 1, false), ConnectResult::Session);
-            context.sleep(Duration::from_millis(100)).await;
-            let replacement = directory
-                .accept(&peer, inbound(2))
-                .expect("replacement must reserve");
-            assert_eq!(
-                directory.connect(&peer, 2, false),
-                ConnectResult::Replacement
-            );
-            for (suite, port, timestamp) in [(1, 1000, 100), (2, 2000, 200)] {
-                let socket = SocketAddr::from(([8, 8, 8, 8], port));
-                directory.update_peers(vec![(
-                    Signed::Keyed(create_info(&peer_signer, socket, timestamp)),
-                    suite,
-                )]);
-            }
-
-            // Each connection asks for the record of the set of the other suite.
-            for (index, id, expected) in [
-                (0, old.id(), true),
-                (0, replacement.id(), false),
-                (1, old.id(), false),
-                (1, replacement.id(), true),
-            ] {
-                let sent = directory.bit_vec(index, &peer, id);
-                assert_eq!(bit(&directory, &sent, &peer), expected, "set {index}, {id}");
-            }
         });
     }
 
