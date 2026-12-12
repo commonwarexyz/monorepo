@@ -43,7 +43,8 @@ pub struct Record<N: Array, S> {
     address: Address<N>,
 
     /// The newest record verified under each suite the peer is accepted under, at most one per
-    /// suite. A record is shared only for a set that registers its suite.
+    /// suite. A record is shared only for a set that registers its suite. While no tracked set
+    /// names the peer its records are kept and not used ([Self::refresh]).
     records: Vec<(S, Signed<N>)>,
 
     /// Suite each tracked peer set registers for the peer, oldest set first.
@@ -256,12 +257,27 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
     ///
     /// A replacement that cannot connect yet leaves the old connection open, without a time
     /// bound.
+    ///
+    /// No record is dropped while the peer is accepted under no suite at all, which is while
+    /// no tracked set names it. Its records are not used then: none is accepted, shared or
+    /// dialed, and they go when the peer itself is deleted ([Self::deletable]). A peer kept
+    /// through that gap by a connection or a reservation still holds them when a set names it
+    /// again, so a record older than the one it held is refused:
+    ///
+    /// ```text
+    ///   set 0, suite 1      record Y, time 200
+    ///   no set              Y is kept, not used
+    ///   set 1, suite 1      Y is held again: X with time 100 is refused
+    ///   set 1, suite 2      Y is dropped, the address stays until a record under suite 2 arrives
+    /// ```
     fn refresh(&mut self) {
         let accepted = self.suites();
         if self.fallback.is_none() {
             self.dialing.invalidate(|suite| accepted.contains(suite));
         }
-        self.records.retain(|(suite, _)| accepted.contains(suite));
+        if !accepted.is_empty() {
+            self.records.retain(|(suite, _)| accepted.contains(suite));
+        }
         self.redial();
     }
 
@@ -995,6 +1011,75 @@ mod tests {
             assert!(record.update(suite, info));
         }
         assert_eq!(record.ingress(), Some(&expected));
+    }
+
+    /// Returns a peer that set 0 registers under suite 1, dialed at a record with timestamp 200
+    /// under that suite, once set 0 is evicted while a dial of the peer is reserved. No tracked
+    /// set names the peer and its record is not deleted. Returns it with that record.
+    fn unnamed(context: &mut deterministic::Context) -> (Record<PublicKey, u8>, Signed<PublicKey>) {
+        let mut record = Record::<PublicKey, u8>::unknown();
+        record.increment_primary();
+        record.register(0, 1);
+        let current = create_peer_info::<PrivateKey>(1, test_socket2(), 200);
+        assert!(record.update(1, current.clone()));
+        assert_eq!(
+            record.reserve(context, Duration::ZERO, 0, both(1), None),
+            ReserveResult::Reserved
+        );
+        record.decrement_primary();
+        record.unregister(0);
+        assert!(!record.deletable());
+        assert_eq!(record.ingress(), Some(current.ingress()));
+        (record, current)
+    }
+
+    /// Checks that the record of a peer survives while no tracked set names it, as long as the
+    /// peer itself is kept. It stays unused meanwhile. A set that names the peer again under
+    /// the same suite finds it, so the peer is known and an older record is refused.
+    ///
+    /// ```text
+    ///   set 0, suite 1      record Y, time 200, a dial is reserved
+    ///   no set              the record is kept and not used, no record is accepted
+    ///   set 1, suite 1      Y is held: the peer is known, X with time 100 is refused
+    /// ```
+    #[test]
+    fn test_records_are_kept_while_no_set_names_the_peer() {
+        deterministic::Runner::default().start(|mut context| async move {
+            // While no set names the peer, no record is accepted and the address stays.
+            let (mut record, current) = unnamed(&mut context);
+            let later = create_peer_info::<PrivateKey>(1, test_socket(), 300);
+            assert!(!record.update(1, later));
+            assert_eq!(record.records.len(), 1);
+            assert_eq!(record.ingress(), Some(current.ingress()));
+
+            // Set 1 names the peer again under suite 1. An older record is refused.
+            record.increment_primary();
+            record.register(1, 1);
+            let older = create_peer_info::<PrivateKey>(1, test_socket(), 100);
+            assert!(!record.update(1, older));
+            assert_eq!(record.ingress(), Some(current.ingress()));
+            assert!(!record.want(&1, 1));
+        });
+    }
+
+    /// Checks that a set that names a peer again under another suite drops the record kept
+    /// while no set named it. The address stays until a record under the new suite arrives,
+    /// whatever its timestamp.
+    #[test]
+    fn test_records_are_dropped_when_a_peer_returns_under_another_suite() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let (mut record, current) = unnamed(&mut context);
+            record.increment_primary();
+            record.register(1, 2);
+            assert!(record.records.is_empty());
+            assert_eq!(record.ingress(), Some(current.ingress()));
+            assert!(record.want(&2, 1));
+
+            // An older record under suite 2 arrives and is dialed.
+            let older = create_peer_info::<PrivateKey>(1, test_socket(), 100);
+            assert!(record.update(2, older.clone()));
+            assert_eq!(record.ingress(), Some(older.ingress()));
+        });
     }
 
     #[test]

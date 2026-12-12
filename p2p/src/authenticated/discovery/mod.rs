@@ -372,6 +372,10 @@
 //!   with or without records, as a set of a legacy entry answers with `Peers`.
 //! - A gossip record verified just before its set is evicted is dropped if its suite is no
 //!   longer accepted when the tracker applies it.
+//! - A record of a peer that arrives while no tracked set names the peer is refused, also a
+//!   newer one, as the peer is accepted under no suite then. The records held before are kept
+//!   while a connection or a reservation keeps the peer, and the newer record is taken once a
+//!   set names the peer again and it arrives again.
 //! - A link to a bootstrapper under a suite it no longer has, whether a set replaced its
 //!   configured suite or the set of that suite was evicted, has no time bound. It stays for as
 //!   long as the bootstrapper cannot answer under its current suite.

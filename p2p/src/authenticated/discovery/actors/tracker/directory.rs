@@ -4461,6 +4461,82 @@ mod tests {
         });
     }
 
+    /// Checks that a peer that leaves every tracked set and is named again while a dial of it
+    /// is reserved keeps its record. An older record that arrives afterwards is refused, the
+    /// peer is dialed at the same address, and the set that names it again knows it.
+    #[test]
+    fn test_peer_named_again_keeps_its_record() {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut directory, local, peer) = paired_directory(&context, 1);
+            let peer_signer = PrivateKey::from_seed(1);
+            let other = PrivateKey::from_seed(2).public_key();
+            let x = SocketAddr::from(([8, 8, 8, 8], 1000));
+            let y = SocketAddr::from(([8, 8, 4, 4], 2000));
+
+            // The peer is dialed at Y, and the dial stays reserved.
+            directory.track(0, pair_set(&local, 1, &peer, 1)).unwrap();
+            directory.update_peers(vec![(Signed::Keyed(create_info(&peer_signer, y, 200)), 1)]);
+            let _reservation = directory.dial(&peer).expect("peer must reserve");
+
+            // Set 1 does not name the peer and evicts set 0. Set 2 names it again.
+            directory.track(1, pair_set(&local, 1, &other, 1)).unwrap();
+            directory.track(2, pair_set(&local, 1, &peer, 1)).unwrap();
+
+            // An older record at X is refused.
+            directory.update_peers(vec![(Signed::Keyed(create_info(&peer_signer, x, 100)), 1)]);
+            assert_eq!(directory.peers[&peer].ingress(), Some(&Ingress::Socket(y)));
+            assert!(knows(&directory, 2, &peer));
+        });
+    }
+
+    /// Checks that a legacy record kept while no tracked set names its peer is held again when
+    /// a set names the peer under another legacy suite. A legacy record verifies under the key
+    /// the name encodes, whatever the legacy suite, so the set knows the peer and an older
+    /// record is refused.
+    #[test]
+    fn test_peer_named_again_under_another_legacy_suite_keeps_its_record() {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut directory, local, peer) = paired_directory(&context, 1);
+            let peer_signer = PrivateKey::from_seed(1);
+            let other = PrivateKey::from_seed(2).public_key();
+            let x = SocketAddr::from(([8, 8, 8, 8], 1000));
+            let y = SocketAddr::from(([8, 8, 4, 4], 2000));
+
+            // The peer is dialed at Y under legacy suite 1, and the dial stays reserved.
+            directory.track(0, pair_set(&local, 1, &peer, 1)).unwrap();
+            directory.update_peers(vec![(Signed::Keyed(create_info(&peer_signer, y, 200)), 1)]);
+            let _reservation = directory.dial(&peer).expect("peer must reserve");
+
+            // Set 1 does not name the peer and evicts set 0. Set 2 names it under legacy
+            // suite 2, which holds the record kept through the gap.
+            directory.track(1, pair_set(&local, 1, &other, 1)).unwrap();
+            directory.track(2, pair_set(&local, 2, &peer, 2)).unwrap();
+            assert!(knows(&directory, 2, &peer));
+
+            // An older record at X is refused.
+            directory.update_peers(vec![(Signed::Keyed(create_info(&peer_signer, x, 100)), 2)]);
+            assert_eq!(directory.peers[&peer].ingress(), Some(&Ingress::Socket(y)));
+        });
+    }
+
+    /// Checks that a peer that leaves every tracked set with no connection reserved is deleted
+    /// with its records.
+    #[test]
+    fn test_peer_in_no_set_without_a_reservation_is_deleted() {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut directory, local, peer) = paired_directory(&context, 1);
+            let peer_signer = PrivateKey::from_seed(1);
+            let other = PrivateKey::from_seed(2).public_key();
+            directory.track(0, pair_set(&local, 1, &peer, 1)).unwrap();
+            directory.update_peers(vec![(
+                Signed::Keyed(create_info(&peer_signer, test_socket(), 200)),
+                1,
+            )]);
+            directory.track(1, pair_set(&local, 1, &other, 1)).unwrap();
+            assert!(!directory.peers.contains_key(&peer));
+        });
+    }
+
     /// Checks what a node that no tracked set names admits from a peer that is one set behind,
     /// as a bootstrapper does for a validator. The link runs under the oldest suite of the
     /// peer. The peer dials under its middle suite, which is ahead of the link, and is admitted
