@@ -4,7 +4,7 @@
 //! covering it is durable. A subscription resolves when the exact block is held durably; the
 //! broadcast buffer can supply it, but a subscription never starts a peer fetch.
 
-use super::{Error, Event, Ledger, PartKey, Waiters};
+use super::{Error, Event, Ledger, PartKey, Probe};
 use crate::{
     Reporter,
     multimmit::{
@@ -16,7 +16,7 @@ use crate::{
             wire::Key,
         },
         scheme::Scheme,
-        types::{Artifact, BlockRef, Body, CertificateId, Lqc, TransactionBlock},
+        types::{BlockRef, Body, CertificateId, Lqc, TransactionBlock},
     },
 };
 use commonware_codec::EncodeSize as _;
@@ -26,17 +26,10 @@ use commonware_resolver::Resolver;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use commonware_utils::channel::oneshot;
-use std::sync::Arc;
+use std::{num::NonZeroU16, sync::Arc};
 
 const OVERSIZED: &str = "the encoded block exceeds the configured maximum";
 const OUTSIDE_RETENTION: &str = "the block is outside the retained chain range";
-
-/// A certificate request waiting for its L-QC.
-pub(super) struct CertificateWaiter<S: Scheme, D: commonware_cryptography::Digest> {
-    id: CertificateId<D>,
-    fetch: bool,
-    reply: Reply<Option<Arc<Lqc<S, D>>>>,
-}
 
 /// A progress subscription waiting for progress to differ from `since`.
 pub(super) struct ProgressWaiter<D: commonware_cryptography::Digest> {
@@ -65,7 +58,9 @@ where
                     let _ = reply.send(Err(Error::Rejected(OVERSIZED)));
                     return Ok(());
                 }
-                if !self.blocks.known(reference) && !self.can_stage(size) {
+                if (!self.blocks.known(reference) && !self.can_stage(size))
+                    || (!self.blocks.durable(reference) && !self.custody.can_park(&reference))
+                {
                     let _ = reply.send(Err(Error::Busy));
                     return Ok(());
                 }
@@ -83,7 +78,7 @@ where
                 if self.blocks.durable(reference) {
                     let _ = token.send(Ok(()));
                 } else {
-                    self.custody.entry(reference).or_default().push(token);
+                    self.custody.park(reference, token);
                 }
                 let _ = reply.send(Ok(custody));
             }
@@ -103,11 +98,15 @@ where
                     let _ = reply.send(Ok(body));
                     return Ok(());
                 }
-                self.subscribers.entry(block).or_default().push(reply);
+                self.subscribers.park(block, reply);
             }
             Message::Certificate { id, fetch, reply } => {
-                self.certificate_waiters
-                    .push(CertificateWaiter { id, fetch, reply });
+                if !fetch && !self.lqcs.contains_key(&id) && self.proofs.index().lqc(&id).is_none()
+                {
+                    let _ = reply.send(Ok(None));
+                } else {
+                    self.certificate_waiters.park(id, reply);
+                }
             }
             Message::FloorAt { at, reply } => self.floor_at(at, reply),
             Message::Install { floor, reply } => self.install_floor(floor, reply),
@@ -119,6 +118,8 @@ where
                 let progress = self.progress();
                 if progress != since {
                     let _ = reply.send(Ok(progress));
+                } else if self.progress_waiters.len() >= self.limits.mailbox_size.get() {
+                    let _ = reply.send(Err(Error::Busy));
                 } else {
                     self.progress_waiters.push(ProgressWaiter { since, reply });
                 }
@@ -135,7 +136,9 @@ where
     /// A full custody stream leaves subscriptions parked until an append frees space.
     /// Re-subscribing also checks the broadcast cache, without retaining another body here.
     fn subscribe_missing(&mut self) {
-        if self.subscribers.is_empty() || !self.can_stage(self.limits.max_block_bytes.get()) {
+        if self.subscribers.keys().next().is_none()
+            || !self.can_stage(self.limits.max_block_bytes.get())
+        {
             return;
         }
         let missing = self
@@ -152,13 +155,11 @@ where
                 "subscribe",
                 async move {
                     select! {
-                        found = receiver => found.ok(),
-                        _ = canceled => None,
+                        found = receiver => Event::Buffered(block, None, found.ok().map(|digested| digested.inner_shared())),
+                        _ = canceled => Event::Canceled,
                     }
                 },
-                move |found| {
-                    Event::Buffered(block, None, found.map(|digested| digested.inner_shared()))
-                },
+                std::convert::identity,
             );
         }
     }
@@ -211,38 +212,94 @@ where
             let _ = reply.send(Ok(Some(Arc::clone(body))));
             return;
         }
-        if self.blocks.index().get(block).is_some() {
-            self.waiting.entry(block).or_default().push(reply);
-            self.read_body(block);
-            return;
-        }
-        if !fetch {
+        if !fetch && self.blocks.index().get(block).is_none() {
             let _ = reply.send(Ok(None));
             return;
         }
-        self.waiting.entry(block).or_default().push(reply);
-        self.fetch_block(block);
+        self.waiting.park(block, reply);
     }
 
-    /// Fetches exactly `block` from peers.
-    pub(super) fn fetch_block(&mut self, block: BlockRef<H::Digest>) {
-        self.fetching.insert(block);
-        self.fetch_range(block, block.height());
+    /// Public lookups own their demand until answered. They borrow idle bandwidth after
+    /// delivery and floor recovery have scheduled their work, without a second queue.
+    fn drive_lookups(&mut self) {
+        let mut canceled = Vec::new();
+        for key in &self.public_fetches {
+            let needed = match key {
+                Key::Blocks { head, .. } => {
+                    self.waiting.contains_key(head) && !self.blocks.known(*head)
+                }
+                Key::Lqc { id } => {
+                    self.certificate_waiters.contains_key(id) && !self.lqcs.contains_key(id)
+                }
+                _ => unreachable!("only explicit block and certificate fetches borrow capacity"),
+            };
+            if !needed {
+                canceled.push(*key);
+            }
+        }
+        for key in canceled {
+            self.cancel_public(key);
+        }
+        for block in self.waiting.keys().copied().collect::<Vec<_>>() {
+            if self.blocks.index().get(block).is_some() {
+                if self.reading_bodies.len() < self.limits.mailbox_size.get() {
+                    self.read_body(block);
+                }
+            } else if !self.asked.requests_head(&block) && !self.buffering.contains(&block) {
+                let reserve = self.limits.max_block_bytes.get() as u64;
+                if self.admits(reserve) {
+                    let key = Key::Blocks {
+                        head: block,
+                        len: NonZeroU16::MIN,
+                    };
+                    self.public_fetches.insert(key);
+                    self.issue(key, reserve);
+                }
+            }
+        }
+        for id in self.certificate_waiters.keys().copied().collect::<Vec<_>>() {
+            if let Some(proof) = self.lqcs.get(&id) {
+                self.answer_certificate(id, Arc::new(proof.lqc().clone()));
+            } else if let Some(entry) = self.proofs.index().lqc(&id).copied() {
+                if self.reading.len() < self.limits.mailbox_size.get() {
+                    self.read_part(PartKey::Lqc(id), entry.stored);
+                }
+            } else {
+                let key = Key::Lqc { id };
+                if !self.asked.in_flight(&key) {
+                    self.public_fetches.insert(key);
+                    self.issue(key, 0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn answer_certificate(
+        &mut self,
+        id: CertificateId<H::Digest>,
+        lqc: Arc<Lqc<S, H::Digest>>,
+    ) {
+        for reply in self.certificate_waiters.remove(&id) {
+            let _ = reply.send(Ok(Some(Arc::clone(&lqc))));
+        }
     }
 
     /// A durable floor permanently excludes these blocks, even if a read is still in flight.
     pub(super) fn prune_waiters(&mut self) {
         let index = self.blocks.index();
-        reject_pruned(&mut self.custody, |block| index.admits(block));
-        reject_pruned(&mut self.subscribers, |block| index.admits(block));
-        reject_pruned(&mut self.waiting, |block| index.admits(block));
+        self.custody
+            .prune(|block| index.admits(block), OUTSIDE_RETENTION);
+        self.subscribers
+            .prune(|block| index.admits(block), OUTSIDE_RETENTION);
+        self.waiting
+            .prune(|block| index.admits(block), OUTSIDE_RETENTION);
         self.subscribing.retain(|block, _| index.admits(*block));
-        self.fetching.retain(|block| index.admits(*block));
+        self.public_fetches
+            .retain(|key| !matches!(key, Key::Blocks { head, .. } if !index.admits(*head)));
         let canceled = self.asked.prune_blocks(|block| index.admits(block));
         if !canceled.is_empty() {
             let _ = self.resolver.retain(move |key, _| !canceled.contains(key));
         }
-        self.issue_deferred();
     }
 
     /// Resolves custody tokens and subscriptions whose blocks are durable, and answers
@@ -257,15 +314,13 @@ where
             .copied()
             .collect::<Vec<_>>();
         for block in durable {
-            if let Some(tokens) = self.custody.remove(&block) {
-                for token in tokens {
-                    let _ = token.send(Ok(()));
-                }
+            for token in self.custody.remove(&block) {
+                let _ = token.send(Ok(()));
             }
             if self.subscribers.contains_key(&block) {
                 match self.hot.get(block).cloned() {
                     Some(body) => {
-                        for reply in self.subscribers.remove(&block).into_iter().flatten() {
+                        for reply in self.subscribers.remove(&block) {
                             let _ = reply.send(Ok(Arc::clone(&body)));
                         }
                     }
@@ -274,48 +329,15 @@ where
             }
         }
         // Dropped callers no longer wait.
-        self.custody.retain(|_, tokens| {
-            tokens.retain(|token| !token.is_closed());
-            !tokens.is_empty()
-        });
-        self.subscribers.retain(|_, replies| {
-            replies.retain(|reply| !reply.is_closed());
-            !replies.is_empty()
-        });
+        self.custody.sweep();
+        self.subscribers.sweep();
+        self.waiting.sweep();
+        self.certificate_waiters.sweep();
         let (subscribers, blocks) = (&self.subscribers, &self.blocks);
         self.subscribing
             .retain(|block, _| subscribers.contains_key(block) && !blocks.known(*block));
-        self.waiting.retain(|_, replies| {
-            replies.retain(|reply| !reply.is_closed());
-            !replies.is_empty()
-        });
-
-        self.fetching
-            .retain(|block| self.waiting.contains_key(block));
-
         self.subscribe_missing();
-        let waiters = std::mem::take(&mut self.certificate_waiters);
-        for waiter in waiters {
-            if waiter.reply.is_closed() {
-                continue;
-            }
-            if let Some(proof) = self.lqcs.get(&waiter.id) {
-                let Artifact::Lqc(lqc) = proof.artifact().as_ref() else {
-                    unreachable!("proofs hold L-QCs");
-                };
-                let _ = waiter.reply.send(Ok(Some(Arc::new(lqc.clone()))));
-                continue;
-            }
-            if let Some(entry) = self.proofs.index().lqc(&waiter.id).copied() {
-                self.read_part(PartKey::Lqc(waiter.id), entry.stored);
-            } else if waiter.fetch {
-                self.fetch(Key::Lqc { id: waiter.id }, 0);
-            } else {
-                let _ = waiter.reply.send(Ok(None));
-                continue;
-            }
-            self.certificate_waiters.push(waiter);
-        }
+        self.drive_lookups();
     }
 
     /// Takes a block found in the broadcast buffer, or fetches it from peers when it was not
@@ -323,11 +345,11 @@ where
     pub(super) fn on_buffered(
         &mut self,
         block: BlockRef<H::Digest>,
-        low: Option<crate::types::Height>,
+        probe: Option<Probe>,
         found: Option<Arc<TransactionBlock<H, B>>>,
     ) {
         let found = found.filter(|body| body.reference() == block);
-        if let Some(low) = low {
+        if let Some(probe) = probe {
             self.buffering.remove(&block);
             if self.blocks.index().admits(block) && !self.blocks.known(block) {
                 if let Some(body) =
@@ -336,24 +358,23 @@ where
                     self.metrics.buffered_blocks.inc();
                     self.insert_block(Stream::Bulk, body);
                 } else {
-                    self.fetch_range(block, low);
+                    self.fetch_range(block, probe);
                 }
             }
-            self.issue_deferred();
             return;
         }
         if self.subscribing.remove(&block).is_none() || self.blocks.known(block) {
             return;
         }
         let Some(body) = found else {
-            for reply in self.subscribers.remove(&block).into_iter().flatten() {
+            for reply in self.subscribers.remove(&block) {
                 let _ = reply.send(Err(Error::Closed));
             }
             return;
         };
         let size = body.encode_size();
         if size > self.limits.max_block_bytes.get() {
-            for reply in self.subscribers.remove(&block).into_iter().flatten() {
+            for reply in self.subscribers.remove(&block) {
                 let _ = reply.send(Err(Error::Rejected(OVERSIZED)));
             }
         } else if self.can_stage(size) {
@@ -361,19 +382,4 @@ where
             self.insert_block(Stream::Custody, body);
         }
     }
-}
-
-fn reject_pruned<D: commonware_cryptography::Digest, T>(
-    waiting: &mut Waiters<D, T>,
-    admits: impl Fn(BlockRef<D>) -> bool,
-) {
-    waiting.retain(|block, replies| {
-        if admits(*block) {
-            return true;
-        }
-        for reply in replies.drain(..) {
-            let _ = reply.send(Err(Error::Rejected(OUTSIDE_RETENTION)));
-        }
-        false
-    });
 }

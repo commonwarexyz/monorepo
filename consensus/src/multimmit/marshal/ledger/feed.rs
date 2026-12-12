@@ -379,10 +379,15 @@ where
         verify: Verify<H::Digest>,
         verified: Option<super::Proven<S, H::Digest>>,
     ) {
+        if let Verify::Fetched(id, _) = &verify {
+            let key = Key::Lqc { id: *id };
+            self.public_fetches.remove(&key);
+            self.asked.settle(&key);
+        }
         let Some((proof, fact)) = verified else {
             // The verdict blames the peer that served the certificate; a floor is the caller's.
             match verify {
-                Verify::Proof(_, _, verdict) | Verify::Fetched(verdict) => {
+                Verify::Proof(_, _, verdict) | Verify::Fetched(_, verdict) => {
                     self.metrics.invalid_responses.inc();
                     let _ = verdict.send(Outcome::Invalid);
                 }
@@ -399,7 +404,9 @@ where
                 self.records.insert(commitment, record);
                 self.accept_proof(proof, fact);
             }
-            Verify::Fetched(verdict) => {
+            Verify::Fetched(id, verdict) => {
+                // A verified certificate can answer an exact lookup even below our floor.
+                self.answer_certificate(id, Arc::new(proof.lqc().clone()));
                 let _ = verdict.send(Outcome::Resolved(Resolution::Complete));
                 self.accept_proof(proof, fact);
             }
@@ -446,7 +453,7 @@ where
             }
         }
         if let Some(before) = fetch {
-            self.fetch(Key::Records { before }, 0);
+            self.issue(Key::Records { before }, 0);
         }
         let now = self.context.current();
         let quiet = now.duration_since(self.last_proof).unwrap_or_default() >= super::QUIET;
@@ -455,7 +462,7 @@ where
             .is_some_and(|asked| now.duration_since(asked).unwrap_or_default() < super::QUIET);
         if quiet && !asked && self.order.exhausted() && self.order.window().is_empty() {
             self.last_ask = Some(now);
-            self.fetch(
+            self.issue(
                 Key::Proofs {
                     after: Some(self.order.cut().history()),
                 },
