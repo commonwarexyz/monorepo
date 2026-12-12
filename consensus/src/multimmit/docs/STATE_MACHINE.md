@@ -1,7 +1,7 @@
 # Multimmit state machine
 
 This document specifies the consensus core's state, transitions, recovery sequence, invariants, and
-resource bounds. The [Multimmit specification](https://arxiv.org/abs/2607.21021v5) defines the
+resource bounds. The [Multimmit specification](https://arxiv.org/abs/2607.21021v7) defines the
 protocol, and
 [`PROPERTIES.md`](https://github.com/commonwarexyz/monorepo/blob/main/consensus/src/multimmit/docs/PROPERTIES.md)
 maps its results to the implementation and its evidence. Module documentation owns the runtime
@@ -206,8 +206,10 @@ The order is derived only from durable proofs: the openings of the connected rec
 acknowledged cut to the target L-QC's leader history, then that L-QC's final sweep. Every opening
 and sweep first visits the payment chains' positions in horizontal order (the payment pass), then
 the proposal and extension passes of the ordinary chains; a payment chain is settled in every
-view, so only an ordinary chain halts a sweep. Marshal takes the payment chains from the epoch
-parameters (`Config::with_payments`), as consensus does. The target is a
+view, so only an ordinary chain halts a sweep. Marshal derives genesis, codec limits and payment lanes from the engine's validated
+`Protocol`. Its versioned metadata commits to genesis, committee size, producer order,
+per-chain limits, payment lanes and the traversal version. Reopening with different inputs
+fails before dispatch. Metadata version 3 requires a fresh namespace for older test deployments. The target is a
 durable L-QC whose leader history is the connected record with the highest ordinal, the strongest
 sweep above that record winning and the newest view breaking ties. A later or stronger L-QC
 abandons the sweep in progress; the openings that follow skip the heights it already emitted. The
@@ -393,7 +395,7 @@ claims do not enter it.
 5. In increasing height order, Core reserves at most one DA vote per `(chain, height)`, and never
    across a gap, an unavailable predecessor, or beyond the chain's pipeline window above the
    certified anchor.
-6. The choice is staged durably before DA signing. The share is exposed only after its covering
+6. Core stages the choice before private DA signing. The share is exposed only after its covering
    prefix is acknowledged and is sent only to the producer that owns the chain.
 7. The chain's DA recovery task pools the first share per participant and header. At a DA quorum
    of distinct shares it assembles the certificate on the shared strategy; a failed group check
@@ -517,7 +519,7 @@ Randomized election therefore needs a new machine-visible seed, not a different 
    the local contiguous DA-vote history. Positions are the greatest consecutive proposed prefix;
    each extension is the longest consecutive path of at most the chain's `e` DA-voted blocks from
    that position.
-3. The full vote subject and local stance are durably reserved before signing or exposure.
+3. Core stages the vote subject and local stance before signing. The signature stays private until its signed event is durable.
 4. A current-view V-QC may authorize the specification's second voting route without repeating
    first-route validity checks. Its designation quorum proves that correct voters validated the
    proposal.
@@ -622,12 +624,14 @@ sweep, dense output, and durable delivery.
    range. Replay applies those same events and no actor-side projection.
 2. The journal owner appends ranges in order. It may coalesce adjacent appended ranges into one
    `start_sync`, but an acknowledgement always names the greatest contiguous durable cursor.
-3. A forwarded certificate is structurally paired with its persistence directive. The voter submits
-   the directive, installs resolver custody, and only then releases that independently verifiable
-   publication; it does not wait for fsync.
+3. A forwarded proof without a pending local signature dependency travels with the persistence
+   directive. The voter appends, installs resolver custody and sends. A dependent publication
+   and its resolver copy wait for the covering signature acknowledgement. Private self-admission
+   can proceed immediately. Full local artifact reports, portable proofs and payment receipts
+   wait for the local signatures they may carry. Digest-only telemetry is immediate.
 4. Core accepts only an acknowledgement covering its next expected staged prefix. Old duplicates are
    no-ops; a gap, wrong generation, wrong range, or mismatched live completion is an invariant error.
-5. The acknowledgement (`Input::Persisted`) returns the signing releases, publication installations,
+5. The acknowledgement (`Input::Persisted`) returns deferred reports, publication installations,
    proof retentions, and publication retirements newly authorized by that prefix. The actor never
    scans durable events to infer them.
 6. Egress retries immutable bytes under a stable effect identity. Send success and feedback are
