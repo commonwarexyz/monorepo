@@ -274,6 +274,11 @@ overflow-checks = true
 # debuginfo to speed up codegen and linking. Use `debug = 2` for debugger sessions.
 debug = "line-tables-only"
 
+# Pin host build-script and proc-macro debuginfo so test, doc-test, and all-targets
+# builds share the same compile units in kache (inherited by [profile.test]).
+[profile.dev.build-override]
+debug = "line-tables-only"
+
 [profile.release]
 # To guard against unexpected behavior in production, we enable overflow checks in
 # "release" although they incur some performance penalty.
