@@ -56,17 +56,17 @@ use commonware_codec::{
 };
 use commonware_consensus::{
     Application, Block as ConsensusBlock, BoundedBlock, CertifiableBlock, Heightable,
-    marshal::{
-        self, Start,
-        ancestry::Ancestry,
-        core::Actor as MarshalActor,
-        resolver::p2p as marshal_resolver,
-        standard::{Deferred, Standard},
-    },
     simplex::{
         self, Floor,
         config::{ForwardPolicy, SkipBudget, SkipPolicy},
         elector::RoundRobin,
+        marshal::{
+            self, Start,
+            ancestry::Ancestry,
+            core::Actor as MarshalActor,
+            resolver::p2p as marshal_resolver,
+            standard::{Deferred, Standard},
+        },
         types::Context,
     },
     types::{Epoch, Epocher, FixedEpocher, Height, Round, View, ViewDelta},
@@ -92,7 +92,7 @@ use commonware_runtime::{
 };
 use commonware_storage::{archive::prunable, translator::TwoCap};
 use commonware_utils::{
-    NZUsize, NonZeroDuration, TryCollect,
+    NZDuration, NZUsize, NonZeroDuration, TryCollect,
     channel::{fallible::OneshotExt, oneshot},
     ordered::Set,
     sequence::Unit,
@@ -682,9 +682,9 @@ where
                 replay_buffer,
                 write_buffer,
                 page_cache,
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
-                timeout_retry: Duration::from_millis(500),
+                timeout_retry: NZDuration!(Duration::from_millis(500)),
                 view_retention: ViewDelta::new(10),
                 skip: SkipPolicy::Enabled {
                     timeout: Duration::from_secs(5),

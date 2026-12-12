@@ -101,7 +101,7 @@ impl<E: Context, K: Span, V: Codec> Inner<E, K, V> {
         let (left_blob, left_len) = context.open(&cfg.partition, BLOB_NAMES[0]).await?;
         let (right_blob, right_len) = context.open(&cfg.partition, BLOB_NAMES[1]).await?;
 
-        // Find latest blob (check which includes a hash of the other). Syncs alternate copies
+        // Find latest blob (the one with the higher version). Syncs alternate copies
         // and drain the previous sync first, so at most one copy is ever mid-write: both copies
         // failing validation is corruption, and adopting a fresh store would mask it.
         let left = Self::load(&cfg.codec_config, 0, left_blob, left_len).await?;

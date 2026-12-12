@@ -16,6 +16,7 @@ use commonware_cryptography::{
     sha256::Digest as Sha256Digest,
 };
 use commonware_runtime::deterministic;
+use commonware_utils::NZDuration;
 use std::time::Duration;
 
 /// Returns a round-robin elector config for the fuzzed term length and
@@ -24,7 +25,11 @@ fn round_robin(term_length: TermLength, optimistic_views: ViewDelta) -> RoundRob
     if term_length.get() == 1 {
         RoundRobin::default()
     } else {
-        RoundRobin::default().with_term(term_length, Duration::from_secs(12), optimistic_views)
+        RoundRobin::default().with_term(
+            term_length,
+            NZDuration!(Duration::from_secs(12)),
+            optimistic_views,
+        )
     }
 }
 

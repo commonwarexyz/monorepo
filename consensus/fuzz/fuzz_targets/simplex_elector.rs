@@ -15,7 +15,7 @@ use commonware_cryptography::{
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_math::algebra::Random as _;
-use commonware_utils::{TestRng, TryCollect, ordered::Set};
+use commonware_utils::{NZDuration, TestRng, TryCollect, ordered::Set};
 use libfuzzer_sys::fuzz_target;
 use std::time::Duration;
 
@@ -77,7 +77,7 @@ fuzz_target!(|input: FuzzInput| {
                 1 => RoundRobin::<Sha256>::default(),
                 _ => RoundRobin::<Sha256>::default().with_term(
                     *term_length,
-                    Duration::from_secs(12),
+                    NZDuration!(Duration::from_secs(12)),
                     ViewDelta::new(0),
                 ),
             };
@@ -88,7 +88,7 @@ fuzz_target!(|input: FuzzInput| {
                 1 => RoundRobin::<Sha256>::shuffled(seed),
                 _ => RoundRobin::<Sha256>::shuffled(seed).with_term(
                     *term_length,
-                    Duration::from_secs(12),
+                    NZDuration!(Duration::from_secs(12)),
                     ViewDelta::new(0),
                 ),
             };

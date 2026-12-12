@@ -4,7 +4,7 @@ use crate::{
     Signer,
     ed25519::PrivateKey,
     handshake::sake::{
-        Ack, Context, Syn, SynAck, Version, dial_end, dial_start, listen_end, listen_start,
+        Ack, Context, Syn, SynAck, Version, X25519, dial_end, dial_start, listen_end, listen_start,
     },
 };
 use commonware_codec::{Encode, conformance::CodecConformance};
@@ -32,7 +32,7 @@ fn exchange(seed: u64, version: Version) -> Vec<u8> {
 
     let (dialer_state, dialer_greeting) = dial_start(
         &mut rng,
-        Context::new(
+        Context::<_, _, X25519>::new(
             &namespace,
             dialer_time,
             listener_time..listener_time + 1,
@@ -45,7 +45,7 @@ fn exchange(seed: u64, version: Version) -> Vec<u8> {
 
     let (listener_state, listener_greeting_ack) = listen_start(
         &mut rng,
-        Context::new(
+        Context::<_, _, X25519>::new(
             &namespace,
             listener_time,
             dialer_time..dialer_time + 1,

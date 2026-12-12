@@ -62,7 +62,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZDuration, NZUsize};
     use futures::FutureExt as _;
     use std::time::Duration;
 
@@ -79,13 +79,14 @@ mod tests {
         let handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer,
+                kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(10),
                 max_handshake_age: Duration::from_secs(10),
                 version: sake::Version::V1,
             },
             cups::Version::V1,
         );
-        Timeout::new(handshake, Duration::from_secs(10))
+        Timeout::new(handshake, NZDuration!(Duration::from_secs(10)))
     }
 
     async fn connections(

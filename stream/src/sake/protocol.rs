@@ -1,9 +1,9 @@
 use crate::utils::codec::{Error as FrameError, recv_frame, send_frame};
 use commonware_codec::{DecodeExt, Encode, Error as CodecError, FixedSize};
 use commonware_cryptography::{
-    Signer,
+    Kem, Signer,
     handshake::sake::{
-        Ack, Context, Error as HandshakeError, Syn, SynAck, Version, dial_end, dial_start,
+        Ack, Context, Error as HandshakeError, Syn, SynAck, Version, X25519, dial_end, dial_start,
         listen_end, listen_start,
     },
     transcript::Transcript,
@@ -42,6 +42,9 @@ impl From<HandshakeError> for Error {
 
 /// Implements [crate::Handshake] with SAKE.
 ///
+/// `K` is the key encapsulation mechanism and defaults to [X25519]. Both peers must use the same
+/// one.
+///
 /// # Examples
 ///
 /// ```
@@ -51,15 +54,20 @@ impl From<HandshakeError> for Error {
 ///
 /// let handshake = Sake {
 ///     signer: PrivateKey::from_seed(0),
+///     kem: sake::X25519,
 ///     synchrony_bound: Duration::from_secs(5),
 ///     max_handshake_age: Duration::from_secs(10),
 ///     version: sake::Version::V1,
 /// };
 /// ```
 #[derive(Clone)]
-pub struct Sake<S> {
+pub struct Sake<S, K = X25519> {
     /// Signer used to authenticate the local peer.
     pub signer: S,
+
+    /// Key encapsulation mechanism used for the ephemeral key exchange. The value names the type
+    /// and holds no state.
+    pub kem: K,
 
     /// Maximum time drift allowed for future timestamps.
     pub synchrony_bound: Duration,
@@ -71,9 +79,9 @@ pub struct Sake<S> {
     pub version: Version,
 }
 
-impl<S> Sake<S> {
+impl<S, K: Kem> Sake<S, K> {
     /// Returns the SAKE context for a handshake with `peer` in `namespace`.
-    fn context<P>(self, clock: &impl Clock, namespace: &[u8], peer: P) -> Context<S, P> {
+    fn context<P>(self, clock: &impl Clock, namespace: &[u8], peer: P) -> Context<S, P, K> {
         // Accept peer timestamps from `max_handshake_age` before now up to, but excluding,
         // `synchrony_bound` after now.
         let current_time = clock.current().epoch().as_millis_u64();
@@ -117,7 +125,7 @@ where
     Ok(M::decode(frame)?)
 }
 
-impl<S: Signer> crate::Handshake for Sake<S> {
+impl<S: Signer, K: Kem> crate::Handshake for Sake<S, K> {
     type PublicKey = S::PublicKey;
     type Error = Error;
 
@@ -146,7 +154,7 @@ impl<S: Signer> crate::Handshake for Sake<S> {
         let (state, syn) = dial_start(context, sake);
         send_handshake_frame(sink, syn).await?;
 
-        let syn_ack = recv_handshake_frame::<SynAck<S::Signature>, _>(stream).await?;
+        let syn_ack = recv_handshake_frame::<SynAck<S::Signature, K>, _>(stream).await?;
 
         let (ack, transcript) = dial_end(state, syn_ack)?;
         send_handshake_frame(sink, ack).await?;
@@ -175,7 +183,7 @@ impl<S: Signer> crate::Handshake for Sake<S> {
             return Err(Error::PeerRejected(peer.encode().to_vec()));
         }
 
-        let msg1 = recv_handshake_frame::<Syn<S::Signature>, _>(stream).await?;
+        let msg1 = recv_handshake_frame::<Syn<S::Signature, K>, _>(stream).await?;
 
         // Read the clock only after the Syn arrives, so the acceptance window and the SynAck
         // timestamp reflect when the Syn is checked.
@@ -205,7 +213,7 @@ mod test {
         BufMut, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Runner as _, Spawner as _,
         Supervisor as _, deterministic, mocks,
     };
-    use commonware_utils::sync::Mutex;
+    use commonware_utils::{NZDuration, sync::Mutex};
     use futures::FutureExt as _;
     use std::{
         ops::Range,
@@ -316,6 +324,7 @@ mod test {
         Cups::new(
             Sake {
                 signer,
+                kem: X25519,
                 synchrony_bound: Duration::from_secs(1),
                 max_handshake_age: Duration::from_secs(1),
                 version: sake,
@@ -405,7 +414,7 @@ mod test {
                     // Run both sides of the handshake.
                     let listener_handle =
                         context.child("listener").spawn(move |context| async move {
-                            Timeout::new(listener_handshake, Duration::from_secs(1))
+                            Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)))
                                 .listen(
                                     context,
                                     NAMESPACE,
@@ -418,7 +427,7 @@ mod test {
                         });
 
                     let (mut dialer_sender, mut dialer_receiver) =
-                        Timeout::new(dialer_handshake, Duration::from_secs(1))
+                        Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)))
                             .dial(
                                 context,
                                 NAMESPACE,
@@ -587,7 +596,7 @@ mod test {
                 let listener_handshake = upgrader(listener_signer.clone(), sake::Version::V1, cups);
 
                 let listener_handle = context.child("listener").spawn(move |context| async move {
-                    Timeout::new(listener_handshake, Duration::from_secs(1))
+                    Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)))
                         .listen(
                             context,
                             NAMESPACE,
@@ -600,7 +609,7 @@ mod test {
                 });
 
                 let (mut dialer_sender, _dialer_receiver) =
-                    Timeout::new(dialer_handshake, Duration::from_secs(1))
+                    Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)))
                         .dial(
                             context,
                             NAMESPACE,
@@ -655,7 +664,7 @@ mod test {
                 let listener_handshake = upgrader(listener_signer.clone(), sake::Version::V1, cups);
 
                 let listener_handle = context.child("listener").spawn(move |context| async move {
-                    Timeout::new(listener_handshake, Duration::from_secs(1))
+                    Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)))
                         .listen(
                             context,
                             NAMESPACE,
@@ -668,7 +677,7 @@ mod test {
                 });
 
                 let (mut dialer_sender, _dialer_receiver) =
-                    Timeout::new(dialer_handshake, Duration::from_secs(1))
+                    Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)))
                         .dial(
                             context,
                             NAMESPACE,
@@ -734,7 +743,7 @@ mod test {
                 let listener_handshake = upgrader(listener_signer.clone(), sake::Version::V1, cups);
 
                 let listener_handle = context.child("listener").spawn(move |context| async move {
-                    Timeout::new(listener_handshake, Duration::from_secs(1))
+                    Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)))
                         .listen(
                             context,
                             NAMESPACE,
@@ -747,7 +756,7 @@ mod test {
                 });
 
                 let (mut dialer_sender, _dialer_receiver) =
-                    Timeout::new(dialer_handshake, Duration::from_secs(1))
+                    Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)))
                         .dial(
                             context,
                             NAMESPACE,
@@ -818,7 +827,7 @@ mod test {
                 .await
                 .unwrap();
 
-            let result = Timeout::new(listener_handshake, Duration::from_secs(1))
+            let result = Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)))
                 .listen(
                     context,
                     NAMESPACE,
@@ -883,7 +892,7 @@ mod test {
                 .await
                 .unwrap();
 
-            let result = Timeout::new(dialer_handshake, Duration::from_secs(1))
+            let result = Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)))
                 .dial(
                     context,
                     NAMESPACE,

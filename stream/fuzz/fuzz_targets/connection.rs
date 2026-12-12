@@ -5,9 +5,10 @@ use commonware_runtime::{Runner, Spawner, Supervisor as _, deterministic, mocks}
 use commonware_stream::{
     Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Sake, X25519},
     utils::Timeout,
 };
+use commonware_utils::NZDuration;
 use futures::join;
 use libfuzzer_sys::fuzz_target;
 use std::time::Duration;
@@ -100,7 +101,7 @@ fn fuzz(input: FuzzInput) {
         let max_message_size = input.max_message_size;
         let synchrony_bound = Duration::from_secs(input.synchrony_bound_secs);
         let max_handshake_age = Duration::from_secs(input.max_handshake_age_secs);
-        let handshake_timeout = Duration::from_secs(input.handshake_timeout_secs);
+        let handshake_timeout = NZDuration!(Duration::from_secs(input.handshake_timeout_secs));
 
         let dialer_signer = PrivateKey::from_seed(input.dialer_seed);
         let listener_signer = PrivateKey::from_seed(input.listener_seed);
@@ -111,6 +112,7 @@ fn fuzz(input: FuzzInput) {
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer: dialer_signer.clone(),
+                kem: X25519,
                 synchrony_bound,
                 max_handshake_age,
                 version: input.sake,
@@ -122,6 +124,7 @@ fn fuzz(input: FuzzInput) {
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer: listener_signer.clone(),
+                kem: X25519,
                 synchrony_bound,
                 max_handshake_age,
                 version: input.sake,
