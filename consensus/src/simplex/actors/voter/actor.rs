@@ -1183,7 +1183,6 @@ impl<
         .instrument(info_span!(parent: &start_span, "simplex.voter.replay", epoch = epoch.traced()))
         .await;
         self.journal = Some(replayed);
-        self.state.replayed();
 
         // Every recovered certificate has been forwarded, so the resolver can
         // start background repair above the recovered floor.
@@ -1198,6 +1197,7 @@ impl<
             .instrument(start_span)
             .await;
         }
+        self.state.recovered();
 
         // Log current view after recovery
         let end = self.context.current();

@@ -201,8 +201,8 @@ pub struct State<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D:
     certification_candidates: BTreeSet<View>,
     outstanding_certifications: BTreeSet<View>,
 
-    /// Whether journal replay has finished. Only later view exits are timed.
-    replayed: bool,
+    /// When recovery finished. Only later view exits are timed, and never from earlier.
+    recovered_at: Option<SystemTime>,
 
     current_view: Gauge,
     view_latency: Histogram,
@@ -295,7 +295,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             failed_certifications: BTreeSet::new(),
             certification_candidates: BTreeSet::new(),
             outstanding_certifications: BTreeSet::new(),
-            replayed: false,
+            recovered_at: None,
             current_view,
             view_latency,
             tracked_views,
@@ -329,9 +329,10 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         }
     }
 
-    /// Marks journal replay complete, so later view exits are timed.
-    pub const fn replayed(&mut self) {
-        self.replayed = true;
+    /// Marks recovery complete, so later view exits are timed from no earlier than now.
+    pub fn recovered(&mut self) {
+        assert!(self.recovered_at.is_none(), "recovery must complete once");
+        self.recovered_at = Some(self.context.current());
     }
 
     /// Returns the epoch managed by this state machine.
@@ -397,19 +398,23 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             return false;
         }
 
-        let elapsed = self.elapsed_since_entry(self.view);
+        let now = self.context.current();
+        let elapsed = self
+            .views
+            .get(&self.view)
+            .and_then(|round| round.elapsed_since_entry(now));
         debug_assert!(
             self.view == GENESIS_VIEW || elapsed.is_some(),
             "exited view {} must have an entry time",
             self.view
         );
-        if self.replayed
-            && let Some(elapsed) = elapsed
-        {
-            self.view_latency.observe(elapsed.as_secs_f64());
+        if let (Some(recovered_at), Some(elapsed)) = (self.recovered_at, elapsed) {
+            // Recovery is not view progress, so the view current when it ends is timed from then.
+            let since_recovery = now.duration_since(recovered_at).unwrap_or_default();
+            self.view_latency
+                .observe(elapsed.min(since_recovery).as_secs_f64());
         }
 
-        let now = self.context.current();
         let leader_deadline = now + self.leader_timeout;
         let certification_deadline = now + self.certification_timeout;
         let stall_deadline = self
