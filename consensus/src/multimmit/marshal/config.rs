@@ -18,15 +18,15 @@ pub struct Limits {
     pub max_pending_acks: NonZeroUsize,
     /// Most requests queued from the public mailbox.
     pub mailbox_size: NonZeroUsize,
-    /// Bytes of staged blocks accepted and not yet appended to the custody stream; staging more
-    /// fails with [`Error::Busy`](super::Error::Busy) until appends catch up. One block is
-    /// always accepted.
+    /// Pending custody appends, including subscribed broadcasts. Must fit one maximum block.
+    /// Staging more fails with [`Error::Busy`](super::Error::Busy) until appends catch up.
     pub max_staged_bytes: NonZeroUsize,
     /// Largest value one resolver response carries.
     pub max_response_bytes: NonZeroUsize,
     /// Bytes of block bodies kept in memory ahead of delivery.
     pub max_hot_bytes: NonZeroUsize,
-    /// Bytes of block fetches in flight.
+    /// Bytes reserved for peer and broadcast lookups plus queued and running bulk appends.
+    /// Must fit a maximum response so an empty budget always permits progress.
     pub max_fetch_bytes: NonZeroUsize,
     /// Most peer requests served at once.
     pub max_serving: NonZeroUsize,
@@ -193,6 +193,9 @@ pub enum ConfigError {
     /// A response cannot carry one maximum-size block.
     #[error("responses cannot carry one maximum-size block")]
     ResponseTooSmall,
+    /// Custody cannot stage one maximum-size block.
+    #[error("the staging budget cannot carry one maximum-size block")]
+    StagingTooSmall,
     /// Fetches cannot carry one maximum-size response.
     #[error("the fetch budget cannot carry one maximum-size response")]
     FetchTooSmall,
@@ -235,6 +238,9 @@ impl<D: Digest, C> Config<D, C> {
         // A count prefix of at most nine bytes precedes the blocks of a response.
         if limits.max_response_bytes.get() < limits.max_block_bytes.get().saturating_add(9) {
             return Err(ConfigError::ResponseTooSmall);
+        }
+        if limits.max_staged_bytes < limits.max_block_bytes {
+            return Err(ConfigError::StagingTooSmall);
         }
         if limits.max_fetch_bytes < limits.max_response_bytes {
             return Err(ConfigError::FetchTooSmall);

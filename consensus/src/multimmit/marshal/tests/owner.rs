@@ -23,6 +23,69 @@ use std::{
     time::Duration,
 };
 
+#[test]
+fn staging_checks_the_encoded_block_limit_even_when_idle() {
+    runner(44).start(|context| async move {
+        let mut harness = Harness::new(context, 44, 2).await;
+        let block = Arc::clone(&harness.script.certify([1, 0]).blocks[0][0]);
+        let size = block.encode_size();
+        harness.limits.max_block_bytes = NZUsize!(size - 1);
+        harness.start(0).await;
+        assert!(matches!(
+            harness.mailbox(0).stage_block(Arc::clone(&block)).await,
+            Err(Error::Rejected(_))
+        ));
+        harness.limits.max_block_bytes = NZUsize!(size);
+        harness.limits.max_staged_bytes = NZUsize!(size);
+        harness.start(1).await;
+        let mailbox = harness.mailbox(1);
+        let first = mailbox.stage_block(Arc::clone(&block)).await.unwrap();
+        let duplicate = mailbox.stage_block(block).await.unwrap();
+        first.wait().await.unwrap();
+        duplicate.wait().await.unwrap();
+    });
+}
+
+#[test]
+fn a_stalled_append_keeps_its_fetch_credit_until_storage_finishes() {
+    runner(45).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 45, 2).await;
+        let blocks = harness.script.certify([3, 0]).blocks[0].clone();
+        let size = blocks
+            .iter()
+            .map(|block| block.encode_size())
+            .max()
+            .unwrap();
+        harness.limits.max_block_bytes = NZUsize!(size);
+        harness.limits.max_response_bytes = NZUsize!(size + 9);
+        harness.limits.max_fetch_bytes = harness.limits.max_response_bytes;
+        harness.start(0).await;
+        harness.start(1).await;
+        harness.script.stage(&harness.mailbox(0), 0).await;
+
+        // The first bulk append has to open its segment. Hold it while both a deferred
+        // request and a fresh request compete for the same credit.
+        let gate = harness.nodes[1].as_ref().unwrap().opens.arm();
+        let mailbox = harness.mailbox(1);
+        let mut first = Box::pin(mailbox.fetch_block(blocks[0].reference()));
+        let mut second = Box::pin(mailbox.fetch_block(blocks[1].reference()));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        first.await.unwrap();
+        gate.blocked.await.unwrap();
+        mailbox.fetch_block(blocks[0].reference()).await.unwrap();
+        let mut third = Box::pin(mailbox.fetch_block(blocks[2].reference()));
+        assert!(futures::poll!(&mut third).is_pending());
+        harness.settle(Duration::from_millis(200)).await;
+        assert_eq!(counter(&context, "ledger_fetches_total"), 1);
+        assert!(futures::poll!(&mut second).is_pending());
+        gate.release.send(()).unwrap();
+        second.await.unwrap();
+        third.await.unwrap();
+        assert_eq!(counter(&context, "ledger_fetches_total"), 3);
+    });
+}
+
 /// Sums every series of the counter `name` that `context`'s metrics report.
 fn counter(context: &impl commonware_runtime::Metrics, name: &str) -> u64 {
     context
