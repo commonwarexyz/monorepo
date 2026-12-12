@@ -4,12 +4,13 @@ use super::x86_u32x4;
 use crate::{Operation, Simd, X86V4C};
 use core::arch::x86_64::*;
 
-/// Native x86v4c execution token with 64 byte, 16 u32, and eight u64 lanes.
+/// Native x86v4c execution token with 64 byte, 32 u16, 16 u32, and eight u64 lanes.
 ///
 /// Construction checks AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, and SHA. AVX-512BW
-/// supplies byte-masked memory operations, byte shuffles, and word shifts used
-/// to implement independent byte shifts. Copies preserve the feature guarantee.
-/// No CPU vendor or model is required.
+/// supplies byte-masked memory operations, byte shuffles, and the arithmetic,
+/// minimum, and shifts of 16-bit lanes. The shifts also implement independent
+/// byte shifts. Copies preserve the feature guarantee. No CPU vendor or model is
+/// required.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeX86V4C(());
 
@@ -101,9 +102,11 @@ impl Simd for NativeX86V4C {
     }
 
     type U8 = __m512i;
+    type U16 = __m512i;
     type U32 = __m512i;
     type U64 = __m512i;
     const U8_LANES: usize = 64;
+    const U16_LANES: usize = 32;
     const U32_LANES: usize = 16;
     const U64_LANES: usize = 8;
 
@@ -288,6 +291,90 @@ impl Simd for NativeX86V4C {
                 _mm512_packus_epi16(_mm512_srli_epi16::<8>(a), _mm512_srli_epi16::<8>(b)),
             )
         }
+    }
+
+    #[inline]
+    fn u16_load(self, input: &[u16]) -> __m512i {
+        assert!(input.len() >= 32);
+        // SAFETY: The token guarantees AVX-512F and the slice has 64 readable bytes.
+        // The load accepts unaligned memory.
+        unsafe { _mm512_loadu_si512(input.as_ptr().cast()) }
+    }
+
+    #[inline]
+    fn u16_store(self, value: __m512i, output: &mut [u16]) {
+        assert!(output.len() >= 32);
+        // SAFETY: The token guarantees AVX-512F and the slice has 64 writable bytes.
+        // The store accepts unaligned memory.
+        unsafe { _mm512_storeu_si512(output.as_mut_ptr().cast(), value) };
+    }
+
+    #[inline]
+    fn u16_splat(self, value: u16) -> __m512i {
+        // SAFETY: Token construction established all required instruction features.
+        unsafe { _mm512_set1_epi16(value as i16) }
+    }
+
+    #[inline]
+    fn u16_add(self, a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Token construction established AVX-512BW support.
+        unsafe { _mm512_add_epi16(a, b) }
+    }
+
+    #[inline]
+    fn u16_sub(self, a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Token construction established AVX-512BW support.
+        unsafe { _mm512_sub_epi16(a, b) }
+    }
+
+    #[inline]
+    fn u16_mul(self, a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Token construction established AVX-512BW support.
+        unsafe { _mm512_mullo_epi16(a, b) }
+    }
+
+    #[inline]
+    fn u16_mul_high(self, a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Token construction established AVX-512BW support.
+        unsafe { _mm512_mulhi_epu16(a, b) }
+    }
+
+    #[inline]
+    fn u16_mul_add_pairs(self, a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Token construction established AVX-512BW support.
+        unsafe { _mm512_madd_epi16(a, b) }
+    }
+
+    #[inline]
+    fn u16_min(self, a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Token construction established AVX-512BW support.
+        unsafe { _mm512_min_epu16(a, b) }
+    }
+
+    #[inline]
+    fn u16_and(self, a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Token construction established all required instruction features.
+        unsafe { _mm512_and_si512(a, b) }
+    }
+
+    #[inline]
+    fn u16_xor(self, a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Token construction established all required instruction features.
+        unsafe { _mm512_xor_si512(a, b) }
+    }
+
+    #[inline]
+    fn u16_shl<const N: u32>(self, value: __m512i) -> __m512i {
+        assert!(N < 16);
+        // SAFETY: Token construction established AVX-512BW support.
+        unsafe { _mm512_sllv_epi16(value, _mm512_set1_epi16(N as i16)) }
+    }
+
+    #[inline]
+    fn u16_shr<const N: u32>(self, value: __m512i) -> __m512i {
+        assert!(N < 16);
+        // SAFETY: Token construction established AVX-512BW support.
+        unsafe { _mm512_srlv_epi16(value, _mm512_set1_epi16(N as i16)) }
     }
 
     #[inline]
@@ -585,6 +672,26 @@ impl Simd for NativeX86V4C {
         self.u64_store(value, &mut lanes);
         lanes[N] = lane;
         self.u64_load(&lanes)
+    }
+
+    #[inline]
+    fn u8_as_u16(self, value: __m512i) -> __m512i {
+        value
+    }
+
+    #[inline]
+    fn u16_as_u8(self, value: __m512i) -> __m512i {
+        value
+    }
+
+    #[inline]
+    fn u16_as_u32(self, value: __m512i) -> __m512i {
+        value
+    }
+
+    #[inline]
+    fn u32_as_u16(self, value: __m512i) -> __m512i {
+        value
     }
 
     #[inline]

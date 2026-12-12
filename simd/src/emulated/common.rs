@@ -1,7 +1,14 @@
 //! Shared array semantics for emulated backends.
 
 macro_rules! impl_common {
-    ($backend:ty, $u8_lanes:literal, $u32_lanes:literal, $u64_lanes:literal, $execute:ident) => {
+    (
+        $backend:ty,
+        $u8_lanes:literal,
+        $u16_lanes:literal,
+        $u32_lanes:literal,
+        $u64_lanes:literal,
+        $execute:ident
+    ) => {
         const _: () = $crate::core::assert_lane_relation::<$backend>();
 
         impl $crate::Simd for $backend {
@@ -243,6 +250,79 @@ macro_rules! impl_common {
                 value.into_iter().fold(0, |acc, v| acc ^ v)
             }
 
+            type U16 = [u16; $u16_lanes];
+            const U16_LANES: usize = $u16_lanes;
+
+            #[inline]
+            fn u16_load(self, input: &[u16]) -> Self::U16 {
+                let mut value = [0; Self::U16_LANES];
+                value.copy_from_slice(&input[..Self::U16_LANES]);
+                value
+            }
+
+            #[inline]
+            fn u16_store(self, value: Self::U16, output: &mut [u16]) {
+                output[..Self::U16_LANES].copy_from_slice(&value);
+            }
+
+            #[inline]
+            fn u16_splat(self, value: u16) -> Self::U16 {
+                [value; $u16_lanes]
+            }
+
+            #[inline]
+            fn u16_add(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+                core::array::from_fn(|i| a[i].wrapping_add(b[i]))
+            }
+
+            #[inline]
+            fn u16_sub(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+                core::array::from_fn(|i| a[i].wrapping_sub(b[i]))
+            }
+
+            #[inline]
+            fn u16_mul(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+                core::array::from_fn(|i| a[i].wrapping_mul(b[i]))
+            }
+
+            #[inline]
+            fn u16_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+                core::array::from_fn(|i| ((u32::from(a[i]) * u32::from(b[i])) >> 16) as u16)
+            }
+
+            #[inline]
+            fn u16_mul_add_pairs(self, a: Self::U16, b: Self::U16) -> Self::U32 {
+                let product = |j: usize| i64::from(a[j] as i16) * i64::from(b[j] as i16);
+                core::array::from_fn(|i| (product(2 * i) + product(2 * i + 1)) as u32)
+            }
+
+            #[inline]
+            fn u16_min(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+                core::array::from_fn(|i| a[i].min(b[i]))
+            }
+
+            #[inline]
+            fn u16_and(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+                core::array::from_fn(|i| a[i] & b[i])
+            }
+
+            #[inline]
+            fn u16_xor(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+                core::array::from_fn(|i| a[i] ^ b[i])
+            }
+
+            #[inline]
+            fn u16_shl<const N: u32>(self, value: Self::U16) -> Self::U16 {
+                assert!(N < 16);
+                value.map(|v| v << N)
+            }
+
+            #[inline]
+            fn u16_shr<const N: u32>(self, value: Self::U16) -> Self::U16 {
+                assert!(N < 16);
+                value.map(|v| v >> N)
+            }
+
             type U32 = [u32; $u32_lanes];
             const U32_LANES: usize = $u32_lanes;
 
@@ -458,6 +538,37 @@ macro_rules! impl_common {
                 assert!(N < Self::U64_LANES);
                 value[N] = lane;
                 value
+            }
+
+            #[inline]
+            fn u8_as_u16(self, value: Self::U8) -> Self::U16 {
+                core::array::from_fn(|i| u16::from_le_bytes([value[2 * i], value[2 * i + 1]]))
+            }
+
+            #[inline]
+            fn u16_as_u8(self, value: Self::U16) -> Self::U8 {
+                let mut bytes = [0; Self::U8_LANES];
+                for (lane, chunk) in value.into_iter().zip(bytes.as_chunks_mut::<2>().0) {
+                    chunk.copy_from_slice(&lane.to_le_bytes());
+                }
+                bytes
+            }
+
+            #[inline]
+            fn u16_as_u32(self, value: Self::U16) -> Self::U32 {
+                core::array::from_fn(|i| {
+                    u32::from(value[2 * i]) | u32::from(value[2 * i + 1]) << 16
+                })
+            }
+
+            #[inline]
+            fn u32_as_u16(self, value: Self::U32) -> Self::U16 {
+                let mut lanes = [0; Self::U16_LANES];
+                for (word, pair) in value.into_iter().zip(lanes.as_chunks_mut::<2>().0) {
+                    pair[0] = word as u16;
+                    pair[1] = (word >> 16) as u16;
+                }
+                lanes
             }
 
             #[inline]

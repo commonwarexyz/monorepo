@@ -2219,15 +2219,30 @@ version = "2026.11.0"
 dependencies = [
  "arbitrary",
  "aws-lc-sys",
+ "commonware-allocator",
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
  "commonware-formatting",
+ "commonware-invariants",
  "commonware-macros",
+ "commonware-simd",
  "commonware-utils",
+ "criterion",
  "rand_core 0.10.1",
  "rstest",
+ "sha3",
+ "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-ml-kem-fuzz"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "commonware-cryptography-ml-kem",
+ "libfuzzer-sys",
 ]
 
 [[package]]

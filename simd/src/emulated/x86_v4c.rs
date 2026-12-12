@@ -2,13 +2,13 @@
 
 use crate::X86V4C;
 
-/// Emulated x86v4c execution token with 64 byte, 16 u32, and eight u64 lanes.
+/// Emulated x86v4c execution token with 64 byte, 32 u16, 16 u32, and eight u64 lanes.
 ///
 /// Executes the x86v4c operation path without requiring native hardware features.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EmulatedX86V4C;
 
-super::common::impl_common!(EmulatedX86V4C, 64, 16, 8, x86_v4c);
+super::common::impl_common!(EmulatedX86V4C, 64, 32, 16, 8, x86_v4c);
 
 impl X86V4C for EmulatedX86V4C {
     #[inline]

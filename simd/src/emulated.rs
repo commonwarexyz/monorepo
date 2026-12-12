@@ -48,6 +48,12 @@ mod test_utils {
         assert_eq!(out.pop(), Some(0xa5));
         out
     }
+    fn shorts<S: Simd>(simd: S, v: S::U16) -> Vec<u16> {
+        let mut out = vec![0xa5; S::U16_LANES + 1];
+        simd.u16_store(v, &mut out);
+        assert_eq!(out.pop(), Some(0xa5));
+        out
+    }
     pub fn words<S: Simd>(simd: S, v: S::U32) -> Vec<u32> {
         let mut out = vec![0xa5; S::U32_LANES + 1];
         simd.u32_store(v, &mut out);
@@ -109,6 +115,8 @@ mod test_utils {
         byte_shifts!(0, 1, 2, 3, 4, 5, 6, 7);
         assert!(catch_unwind(AssertUnwindSafe(|| simd.u8_shl::<8>(av))).is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| simd.u8_shr::<8>(av))).is_err());
+
+        short_operations(simd);
 
         let a: Vec<u32> = (0..S::U32_LANES)
             .map(|i| {
@@ -450,7 +458,8 @@ mod test_utils {
         )* }; }
         lanes!(0, 1, 2, 3, 4, 5, 6, 7, 8, 64);
 
-        // Casts rely on all three element types sharing one vector width.
+        // Casts rely on all four element types sharing one vector width.
+        assert_eq!(S::U8_LANES, 2 * S::U16_LANES);
         assert_eq!(S::U8_LANES, 4 * S::U32_LANES);
         assert_eq!(S::U8_LANES, 8 * S::U64_LANES);
         let mut patterns: Vec<Vec<u8>> = vec![
@@ -473,6 +482,13 @@ mod test_utils {
         }
         for pattern in patterns {
             // Expected lanes shift each byte into place, so they hold on any host byte order.
+            let expected16: Vec<u16> = (0..S::U16_LANES)
+                .map(|i| {
+                    (0..2)
+                        .map(|j| u16::from(pattern[2 * i + j]) << (8 * j))
+                        .sum()
+                })
+                .collect();
             let expected32: Vec<u32> = (0..S::U32_LANES)
                 .map(|i| {
                     (0..4)
@@ -488,8 +504,17 @@ mod test_utils {
                 })
                 .collect();
             let value = simd.u8_load(&pattern);
+            let as16 = simd.u8_as_u16(value);
             let as32 = simd.u8_as_u32(value);
             let as64 = simd.u8_as_u64(value);
+            assert_eq!(shorts(simd, as16), expected16);
+            assert_eq!(bytes(simd, simd.u16_as_u8(as16)), pattern);
+            assert_eq!(words(simd, simd.u16_as_u32(as16)), expected32);
+            assert_eq!(shorts(simd, simd.u32_as_u16(as32)), expected16);
+            assert_eq!(
+                shorts(simd, simd.u32_as_u16(simd.u16_as_u32(as16))),
+                expected16
+            );
             assert_eq!(words(simd, as32), expected32);
             assert_eq!(longs(simd, as64), expected64);
             assert_eq!(bytes(simd, simd.u32_as_u8(as32)), pattern);
@@ -539,6 +564,115 @@ mod test_utils {
                 .map(|i| (i % 4) as u8 + 1)
                 .collect::<Vec<_>>()
         );
+
+        // The even u16 lane of each pair is the low half of the u32 lane.
+        assert_eq!(
+            shorts(simd, simd.u32_as_u16(simd.u32_splat(0x0002_0001))),
+            (0..S::U16_LANES)
+                .map(|i| (i % 2) as u16 + 1)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            bytes(simd, simd.u16_as_u8(simd.u16_splat(0x0201))),
+            (0..S::U8_LANES)
+                .map(|i| (i % 2) as u8 + 1)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The two's complement value of a 16-bit lane.
+    fn signed(x: u16) -> i64 {
+        if x < 1 << 15 {
+            i64::from(x)
+        } else {
+            i64::from(x) - (1 << 16)
+        }
+    }
+
+    fn short_operations<S: Simd>(simd: S) {
+        let lanes = S::U16_LANES;
+        let a: Vec<u16> = (0..lanes)
+            .map(|i| 0xfedcu16.rotate_left(i as u32).wrapping_add(i as u16 * 137))
+            .collect();
+        let b: Vec<u16> = (0..lanes)
+            .map(|i| 0x1357u16.wrapping_mul(i as u16 + 1))
+            .collect();
+        let av = simd.u16_load(&a);
+        assert_eq!(shorts(simd, av), a);
+        assert_eq!(shorts(simd, simd.u16_splat(0x8001)), vec![0x8001; lanes]);
+
+        // Lane-wise arithmetic matches its scalar definition in both operand orders.
+        fn binary(x: &[u16], y: &[u16], f: fn(u16, u16) -> u16) -> Vec<u16> {
+            x.iter().zip(y).map(|(x, y)| f(*x, *y)).collect()
+        }
+        let check = |x: &[u16], y: &[u16]| {
+            let xv = simd.u16_load(x);
+            let yv = simd.u16_load(y);
+            for (actual, expected) in [
+                (simd.u16_add(xv, yv), binary(x, y, u16::wrapping_add)),
+                (simd.u16_sub(xv, yv), binary(x, y, u16::wrapping_sub)),
+                (simd.u16_mul(xv, yv), binary(x, y, u16::wrapping_mul)),
+                (
+                    simd.u16_mul_high(xv, yv),
+                    binary(x, y, |x, y| {
+                        ((u32::from(x) * u32::from(y)) / (1 << 16)) as u16
+                    }),
+                ),
+                (simd.u16_min(xv, yv), binary(x, y, u16::min)),
+                (simd.u16_and(xv, yv), binary(x, y, |x, y| x & y)),
+                (simd.u16_xor(xv, yv), binary(x, y, |x, y| x ^ y)),
+            ] {
+                assert_eq!(shorts(simd, actual), expected);
+            }
+            assert_eq!(
+                words(simd, simd.u16_mul_add_pairs(xv, yv)),
+                (0..lanes / 2)
+                    .map(|i| {
+                        let sum = signed(x[2 * i]) * signed(y[2 * i])
+                            + signed(x[2 * i + 1]) * signed(y[2 * i + 1]);
+                        sum.rem_euclid(1 << 32) as u32
+                    })
+                    .collect::<Vec<_>>()
+            );
+        };
+        check(&a, &b);
+        check(&b, &a);
+        check(&a, &a);
+
+        // Every pair of boundary values, with distinct pairs in neighboring lanes.
+        let boundaries = [
+            0u16, 1, 2, 0x00ff, 0x0100, 0x7ffe, 0x7fff, 0x8000, 0x8001, 0xfffe, 0xffff,
+        ];
+        let pairs: Vec<(u16, u16)> = boundaries
+            .iter()
+            .flat_map(|x| boundaries.iter().map(move |y| (*x, *y)))
+            .collect();
+        for start in 0..pairs.len() {
+            let (x, y): (Vec<u16>, Vec<u16>) =
+                (0..lanes).map(|i| pairs[(start + i) % pairs.len()]).unzip();
+            check(&x, &y);
+        }
+
+        // Only 0x8000 in all four lanes of a pair gives a sum of 2^31, beyond the signed
+        // 32-bit range.
+        for (x, expected) in [(0x8000, 0x8000_0000), (0x7fff, 0x7ffe_0002), (0xffff, 2)] {
+            assert_eq!(
+                words(
+                    simd,
+                    simd.u16_mul_add_pairs(simd.u16_splat(x), simd.u16_splat(x))
+                ),
+                vec![expected; S::U32_LANES]
+            );
+        }
+
+        macro_rules! short_shifts { ($($n:literal),*) => { $(
+            assert_eq!(shorts(simd,simd.u16_shl::<$n>(av)),a.iter().map(|x| x << $n).collect::<Vec<_>>());
+            assert_eq!(shorts(simd,simd.u16_shr::<$n>(av)),a.iter().map(|x| x >> $n).collect::<Vec<_>>());
+        )* }; }
+        short_shifts!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_shl::<16>(av))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_shr::<16>(av))).is_err());
+        assert_eq!(shorts(simd, av), a);
     }
 
     fn byte_operations<S: Simd>(simd: S, a: &[u8], b: &[u8]) {
@@ -738,6 +872,17 @@ mod test_utils {
             );
             assert_eq!(output, vec![42; len]);
         }
+        for len in 0..S::U16_LANES {
+            let mut output = vec![42; len];
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_load(&output))).is_err());
+            assert!(
+                catch_unwind(AssertUnwindSafe(
+                    || simd.u16_store(simd.u16_splat(0), &mut output)
+                ))
+                .is_err()
+            );
+            assert_eq!(output, vec![42; len]);
+        }
         for len in 0..S::U32_LANES {
             let mut output = vec![42; len];
             assert!(catch_unwind(AssertUnwindSafe(|| simd.u32_load(&output))).is_err());
@@ -806,24 +951,40 @@ mod test_utils {
                     bytes(simd, simd.u16_narrow_pair(lo, hi)),
                     expected.iter().map(|x| *x as u8).collect::<Vec<_>>()
                 );
-                assert_eq!(
-                    halves(simd, simd.u16_xor(lo, hi), simd.u16_xor(hi, lo)),
-                    (0..16)
-                        .map(|i| expected[i % 8] ^ expected[8 + i % 8])
-                        .collect::<Vec<_>>()
-                );
-                macro_rules! half_shifts { ($($n:literal),*) => { $(
-                assert_eq!(halves(simd,simd.u16_shl::<$n>(lo),simd.u16_shl::<$n>(hi)),expected.iter().map(|x| x << $n).collect::<Vec<_>>());
-                assert_eq!(halves(simd,simd.u16_shr::<$n>(lo),simd.u16_shr::<$n>(hi)),expected.iter().map(|x| x >> $n).collect::<Vec<_>>());
-            )* }; }
-                half_shifts!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
             }
         }
-        let v = simd.u8_clmul_lo(simd.u8_splat(255), simd.u8_splat(255));
-        let before = halves(simd, v, v);
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_shl::<16>(v))).is_err());
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_shr::<16>(v))).is_err());
-        assert_eq!(halves(simd, v, v), before);
+
+        // Every pair of boundary values at every lane position, with distinct pairs in
+        // neighboring lanes. The pair 0x8000 * 0x8000 is the only one that saturates.
+        let boundaries = [0u16, 1, 0x4000, 0x7fff, 0x8000, 0x8001, 0xc000, 0xffff];
+        let pairs: Vec<(u16, u16)> = boundaries
+            .iter()
+            .flat_map(|x| boundaries.iter().map(move |y| (*x, *y)))
+            .collect();
+        for start in 0..pairs.len() {
+            let (x, y): (Vec<u16>, Vec<u16>) =
+                (0..8).map(|i| pairs[(start + i) % pairs.len()]).unzip();
+            let expected: Vec<u16> = x
+                .iter()
+                .zip(&y)
+                .map(|(x, y)| {
+                    if (*x, *y) == (0x8000, 0x8000) {
+                        0x7fff
+                    } else {
+                        (2 * signed(*x) * signed(*y))
+                            .div_euclid(1 << 16)
+                            .rem_euclid(1 << 16) as u16
+                    }
+                })
+                .collect();
+            assert_eq!(
+                shorts(
+                    simd,
+                    simd.u16_doubling_mul_high(simd.u16_load(&x), simd.u16_load(&y))
+                ),
+                expected
+            );
+        }
         for a in [0, 1, 0x8000_0000, u32::MAX] {
             for b in [0, 1, 0x89ab_cdef, u32::MAX] {
                 let acc = [u64::MAX, 0x1234_5678_9abc_def0];

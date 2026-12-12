@@ -2,7 +2,7 @@
 
 use crate::{ArmV9, Neon};
 
-/// Emulated Armv9 with SVE2 execution token with 16 byte, four u32, and two u64 lanes.
+/// Emulated Armv9 with SVE2 execution token with 16 byte, eight u16, four u32, and two u64 lanes.
 ///
 /// Models a 128-bit SVE vector, matching Graviton4.
 /// Executes the Armv9 operation path without requiring native hardware features.
@@ -18,7 +18,7 @@ use crate::{ArmV9, Neon};
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EmulatedArmV9;
 
-super::common::impl_common!(EmulatedArmV9, 16, 4, 2, arm_v9);
+super::common::impl_common!(EmulatedArmV9, 16, 8, 4, 2, arm_v9);
 
 impl ArmV9 for EmulatedArmV9 {
     #[inline]
@@ -57,8 +57,6 @@ impl Neon for EmulatedArmV9 {
         super::neon::EmulatedNeon.sha256_su1(a, b, c)
     }
 
-    type U16 = [u16; 8];
-
     #[inline]
     fn u8_table(self, table: Self::U8) -> Self::U8Table {
         super::neon::EmulatedNeon.u8_table(table)
@@ -75,23 +73,13 @@ impl Neon for EmulatedArmV9 {
     }
 
     #[inline]
-    fn u16_xor(self, a: Self::U16, b: Self::U16) -> Self::U16 {
-        super::neon::EmulatedNeon.u16_xor(a, b)
-    }
-
-    #[inline]
-    fn u16_shl<const N: u32>(self, value: Self::U16) -> Self::U16 {
-        super::neon::EmulatedNeon.u16_shl::<N>(value)
-    }
-
-    #[inline]
-    fn u16_shr<const N: u32>(self, value: Self::U16) -> Self::U16 {
-        super::neon::EmulatedNeon.u16_shr::<N>(value)
-    }
-
-    #[inline]
     fn u16_narrow_pair(self, low: Self::U16, high: Self::U16) -> Self::U8 {
         super::neon::EmulatedNeon.u16_narrow_pair(low, high)
+    }
+
+    #[inline]
+    fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+        super::neon::EmulatedNeon.u16_doubling_mul_high(a, b)
     }
 
     type U32Half = [u32; 2];

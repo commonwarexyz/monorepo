@@ -2,13 +2,13 @@
 
 use crate::Neon;
 
-/// Emulated NEON execution token with 16 byte, four u32, and two u64 lanes.
+/// Emulated NEON execution token with 16 byte, eight u16, four u32, and two u64 lanes.
 ///
 /// Executes the NEON operation path without requiring native hardware features.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EmulatedNeon;
 
-super::common::impl_common!(EmulatedNeon, 16, 4, 2, neon);
+super::common::impl_common!(EmulatedNeon, 16, 8, 4, 2, neon);
 
 impl Neon for EmulatedNeon {
     #[inline]
@@ -39,8 +39,6 @@ impl Neon for EmulatedNeon {
         }
         result
     }
-
-    type U16 = [u16; 8];
 
     #[inline]
     fn u8_table(self, table: Self::U8) -> Self::U8Table {
@@ -74,29 +72,23 @@ impl Neon for EmulatedNeon {
     }
 
     #[inline]
-    fn u16_xor(self, a: Self::U16, b: Self::U16) -> Self::U16 {
-        core::array::from_fn(|i| a[i] ^ b[i])
-    }
-
-    #[inline]
-    fn u16_shl<const N: u32>(self, value: Self::U16) -> Self::U16 {
-        assert!(N < 16);
-        value.map(|v| v << N)
-    }
-
-    #[inline]
-    fn u16_shr<const N: u32>(self, value: Self::U16) -> Self::U16 {
-        assert!(N < 16);
-        value.map(|v| v >> N)
-    }
-
-    #[inline]
     fn u16_narrow_pair(self, low: Self::U16, high: Self::U16) -> Self::U8 {
         core::array::from_fn(|i| {
             if i < 8 {
                 low[i] as u8
             } else {
                 high[i - 8] as u8
+            }
+        })
+    }
+
+    #[inline]
+    fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+        core::array::from_fn(|i| {
+            if a[i] == 0x8000 && b[i] == 0x8000 {
+                0x7fff
+            } else {
+                ((2 * i64::from(a[i] as i16) * i64::from(b[i] as i16)) >> 16) as u16
             }
         })
     }

@@ -7,7 +7,7 @@ use super::{
 use crate::{Operation, Simd};
 use core::arch::x86_64::*;
 
-/// Native x86-64-v3 execution token with 32 byte, eight u32, and four u64 lanes.
+/// Native x86-64-v3 execution token with 32 byte, 16 u16, eight u32, and four u64 lanes.
 ///
 /// Implements only the common [`Simd`] instructions, with 256-bit AVX2 vectors, and has
 /// no instruction profile. [`Simd::execute`] runs [`Operation::portable`] within an AVX2
@@ -99,9 +99,11 @@ impl Simd for NativeX86V3 {
     }
 
     type U8 = __m256i;
+    type U16 = __m256i;
     type U32 = __m256i;
     type U64 = __m256i;
     const U8_LANES: usize = 32;
+    const U16_LANES: usize = 16;
     const U32_LANES: usize = 8;
     const U64_LANES: usize = 4;
 
@@ -416,6 +418,90 @@ impl Simd for NativeX86V3 {
     }
 
     #[inline]
+    fn u16_load(self, input: &[u16]) -> __m256i {
+        assert!(input.len() >= 16);
+        // SAFETY: The token guarantees AVX2 and the slice has 32 readable bytes.
+        // The load accepts unaligned memory.
+        unsafe { _mm256_loadu_si256(input.as_ptr().cast()) }
+    }
+
+    #[inline]
+    fn u16_store(self, value: __m256i, output: &mut [u16]) {
+        assert!(output.len() >= 16);
+        // SAFETY: The token guarantees AVX2 and the slice has 32 writable bytes.
+        // The store accepts unaligned memory.
+        unsafe { _mm256_storeu_si256(output.as_mut_ptr().cast(), value) };
+    }
+
+    #[inline]
+    fn u16_splat(self, value: u16) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_set1_epi16(value as i16) }
+    }
+
+    #[inline]
+    fn u16_add(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_add_epi16(a, b) }
+    }
+
+    #[inline]
+    fn u16_sub(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_sub_epi16(a, b) }
+    }
+
+    #[inline]
+    fn u16_mul(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_mullo_epi16(a, b) }
+    }
+
+    #[inline]
+    fn u16_mul_high(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_mulhi_epu16(a, b) }
+    }
+
+    #[inline]
+    fn u16_mul_add_pairs(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_madd_epi16(a, b) }
+    }
+
+    #[inline]
+    fn u16_min(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_min_epu16(a, b) }
+    }
+
+    #[inline]
+    fn u16_and(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_and_si256(a, b) }
+    }
+
+    #[inline]
+    fn u16_xor(self, a: __m256i, b: __m256i) -> __m256i {
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_xor_si256(a, b) }
+    }
+
+    #[inline]
+    fn u16_shl<const N: u32>(self, value: __m256i) -> __m256i {
+        assert!(N < 16);
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_sll_epi16(value, _mm_cvtsi32_si128(N as i32)) }
+    }
+
+    #[inline]
+    fn u16_shr<const N: u32>(self, value: __m256i) -> __m256i {
+        assert!(N < 16);
+        // SAFETY: Token construction established AVX2 support.
+        unsafe { _mm256_srl_epi16(value, _mm_cvtsi32_si128(N as i32)) }
+    }
+
+    #[inline]
     fn u32_load(self, input: &[u32]) -> __m256i {
         assert!(input.len() >= 8);
         // SAFETY: The token guarantees AVX2 and the slice has 32 readable bytes.
@@ -701,6 +787,26 @@ impl Simd for NativeX86V3 {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[inline]
+    fn u8_as_u16(self, value: __m256i) -> __m256i {
+        value
+    }
+
+    #[inline]
+    fn u16_as_u8(self, value: __m256i) -> __m256i {
+        value
+    }
+
+    #[inline]
+    fn u16_as_u32(self, value: __m256i) -> __m256i {
+        value
+    }
+
+    #[inline]
+    fn u32_as_u16(self, value: __m256i) -> __m256i {
+        value
     }
 
     #[inline]
