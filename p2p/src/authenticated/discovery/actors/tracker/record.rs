@@ -50,9 +50,9 @@ pub struct Record<N: Array, S> {
     suites: Vec<(u64, S)>,
 
     /// Suite of a bootstrapper while no tracked peer set names it: the suite of the latest set
-    /// that named it, or its configured suite if no set has named it yet. A set that names the
-    /// bootstrapper under another suite replaces it. A connection under the replaced suite
-    /// stays until its replacement is installed ([Self::refresh]).
+    /// that named it, or its configured suite if no set has named it yet. It never goes back to
+    /// the configured suite. A connection under a suite the bootstrapper no longer has stays
+    /// until its replacement is installed ([Self::refresh]).
     fallback: Option<S>,
 
     /// The connections with the peer and the order it is dialed in.
@@ -219,8 +219,8 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
     ///
     /// Peer sets must be registered in increasing order of `index`. For a bootstrapper, `suite`
     /// also becomes the suite it is reached under once no tracked peer set names it. The suite
-    /// it replaces admits no new connection, and a connection under it stays open until its
-    /// replacement is installed ([Self::refresh]).
+    /// it replaces admits no new connection once no tracked set registers it, and a connection
+    /// under it stays open until its replacement is installed ([Self::refresh]).
     pub fn register(&mut self, index: u64, suite: S) {
         if let Some(fallback) = &mut self.fallback {
             *fallback = suite.clone();
@@ -239,11 +239,12 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
     /// under its suite. The peer is then dialed at the newest record still held
     /// ([Self::redial]).
     ///
-    /// A connected connection of a bootstrapper is never marked stale here. Its peer suite is a
-    /// suite a tracked set registers, the bootstrapper's suite, or a suite of the bootstrapper
-    /// that a set replaced. A replaced suite admits no new connection ([Self::suites]) and its
-    /// pair ranks behind every candidate. So the connection is replaced under the new suite as
-    /// that of any other peer, and it closes once its replacement is installed:
+    /// A connected connection of a bootstrapper is never marked stale here: no set disconnects
+    /// a bootstrapper. Its connection may run under a suite the bootstrapper no longer has,
+    /// because a set replaced its configured suite or because the set of that suite was
+    /// evicted. Such a suite admits no new connection ([Self::suites]) and its pair ranks
+    /// behind every candidate. So the connection is replaced under the current suite as that of
+    /// any other peer, and it closes once its replacement is installed:
     ///
     /// ```text
     ///   bootstrapper suite     connections        dialed
@@ -253,7 +254,8 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
     ///   b1                     (a, b1)            nothing. b0 is forgotten
     /// ```
     ///
-    /// A replacement that cannot connect yet leaves the old connection open.
+    /// A replacement that cannot connect yet leaves the old connection open, without a time
+    /// bound.
     fn refresh(&mut self) {
         let accepted = self.suites();
         if self.fallback.is_none() {

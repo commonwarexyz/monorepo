@@ -135,17 +135,19 @@
 //! replacement, an end's router keeps a connection to the peer as long as the replacement stays
 //! registered until the old connection is released.
 //!
-//! Each entry in [`Config::bootstrappers`] names one suite for its bootstrapper. A tracked peer
-//! set that names a bootstrapper replaces that suite. The bootstrapper keeps the suite of the
-//! latest set that named it after that set is evicted. Its configured suite applies until a set
-//! first names it.
+//! Each entry in [`Config::bootstrappers`] names one suite for its bootstrapper. The suite of a
+//! bootstrapper follows three rules:
 //!
-//! A change of a bootstrapper's suite costs no link. A link under the replaced suite carries
-//! traffic until a link under the new suite is up, and then closes, as for any other peer. The
-//! replaced suite admits no new connection once no tracked set registers it for the
-//! bootstrapper, and it is forgotten once that link is gone. While a tracked set registers it,
-//! it is admitted as for any other peer. A bootstrapper is special only while no tracked set
-//! names it:
+//! 1. A bootstrapper that no tracked set names is reached under its configured suite.
+//! 2. A tracked set that names it gives its suite.
+//! 3. Once no tracked set names it any more, it keeps the suite of the latest set that named it
+//!    and never goes back to the configured one.
+//!
+//! No set disconnects a bootstrapper: a link to it is never closed on account of its suite. A
+//! link under a suite the bootstrapper no longer has carries traffic until a link under its
+//! current suite is up, and then closes. This holds for the configured suite a set replaces and
+//! for a suite whose set was evicted. Such a suite admits no new connection once no tracked set
+//! registers it, and it is forgotten once that link is gone:
 //!
 //! ```text
 //!   bootstrapper suite     links              dialed
@@ -155,7 +157,8 @@
 //!   b1                     (a, b1)            nothing
 //! ```
 //!
-//! If the bootstrapper cannot answer under the new suite yet, the old link stays.
+//! If the bootstrapper cannot answer under its current suite yet, the old link stays
+//! ([Known Limits](#known-limits)).
 //!
 //! A bootstrapper that no tracked set names listens under any key it holds, so dialers may
 //! reach it under different keys, and it never dials a peer on account of its own key. Every
@@ -345,6 +348,9 @@
 //!   with or without records, as a set of a legacy entry answers with `Peers`.
 //! - A gossip record verified just before its set is evicted is dropped if its suite is no
 //!   longer accepted when the tracker applies it.
+//! - A link to a bootstrapper under a suite it no longer has, whether a set replaced its
+//!   configured suite or the set of that suite was evicted, has no time bound. It stays for as
+//!   long as the bootstrapper cannot answer under its current suite.
 //!
 //! ## Messages
 //!
