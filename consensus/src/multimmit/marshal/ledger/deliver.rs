@@ -4,7 +4,7 @@
 //! its body are durable, and the acknowledgement window has room. Acknowledgements drain in
 //! order; each drained group is written to the progress record, one write at a time.
 
-use super::{Error, Event, Ledger, failed, order::Slot};
+use super::{Error, Event, Ledger, Probe, failed, order::Slot};
 use crate::{
     Reporter,
     multimmit::{
@@ -32,9 +32,6 @@ const READ_AHEAD: usize = 32;
 
 /// How long a request may stay in flight before marshal asks the resolver for it again.
 const REASSERT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// Most requests waiting for the fetch budget.
-pub(super) const MAX_DEFERRED: usize = 1024;
 
 impl<E, H, S, B, P, R, V, A> Ledger<E, H, S, B, P, R, V, A>
 where
@@ -230,15 +227,34 @@ where
 
     /// Wants the exact block `block` and its ancestors down to `low`.
     pub(super) fn want(&mut self, block: BlockRef<H::Digest>, low: Height) {
+        self.probe(block, low, false);
+    }
+
+    fn probe(&mut self, block: BlockRef<H::Digest>, low: Height, speculative: bool) {
         if self.blocks.known(block) || self.buffering.contains(&block) {
             return;
         }
         if self.asked.requests_head(&block) {
+            // A caller's single-block request now also serves the order.
+            if !speculative {
+                self.public_fetches.remove(&Key::Blocks {
+                    head: block,
+                    len: NonZeroU16::MIN,
+                });
+            }
             return;
         }
-        // A local lookup can return a full block. The order and hints retry after appends.
-        if !self.admits(self.limits.max_block_bytes.get() as u64) {
+        // A public fetch can borrow even the last block's credit while the order is idle.
+        // Reclaim it for progress, leaving the caller parked for the next free slot.
+        let bytes = self.limits.max_block_bytes.get() as u64;
+        if speculative && !self.admits(bytes.saturating_mul(2)) {
             return;
+        }
+        if !self.admits(bytes) {
+            let Some(key @ Key::Blocks { .. }) = self.public_fetches.first().copied() else {
+                return;
+            };
+            self.cancel_public(key);
         }
         // The broadcast buffer is local: try it before asking peers.
         let buffer = self.buffer.clone();
@@ -249,7 +265,7 @@ where
             move |found| {
                 Event::Buffered(
                     block,
-                    Some(low),
+                    Some(Probe { low, speculative }),
                     found.map(|digested| digested.inner_shared()),
                 )
             },
@@ -257,33 +273,39 @@ where
     }
 
     /// Fetches `head` and its ancestors down to `low` from peers.
-    pub(super) fn fetch_range(&mut self, head: BlockRef<H::Digest>, low: Height) {
-        let per_response = (self.limits.max_response_bytes.get() / self.limits.max_block_bytes)
-            .clamp(1, usize::from(MAX_BLOCKS)) as u64;
-        let span = head.height().get().saturating_sub(low.get()) + 1;
-        let len = NonZeroU16::new(span.min(per_response) as u16).expect("at least one block");
-        let reserve = u64::from(len.get()) * self.limits.max_block_bytes.get() as u64;
-        self.fetch(Key::Blocks { head, len }, reserve);
+    pub(super) fn fetch_range(&mut self, head: BlockRef<H::Digest>, probe: Probe) {
+        let Probe { low, speculative } = probe;
+        // The buffer probe already reserved one block. Extend the request only into free
+        // space. Each missing ancestor is requested again until the path is complete.
+        let available = self.limits.max_fetch_bytes.get() as u64 - self.fetch_bytes();
+        let block = self.limits.max_block_bytes.get() as u64;
+        let response = self.limits.max_response_bytes.get() as u64;
+        // A stalled placement hint may never receive a response. Leave a full probe for
+        // the authenticated order, even when the hint would fill an entire range.
+        let slots = (available / block).saturating_sub(u64::from(speculative));
+        let per_response = slots.min(response / block).min(u64::from(MAX_BLOCKS));
+        if per_response == 0 {
+            return;
+        }
+        let span = head
+            .height()
+            .get()
+            .saturating_sub(low.get())
+            .saturating_add(1);
+        let len = NonZeroU16::new(span.min(per_response) as u16).expect("probe reserved a block");
+        self.issue(Key::Blocks { head, len }, u64::from(len.get()) * block);
     }
 
-    /// Issues `key` to peers, reserving `reserve` bytes, unless it is in flight. A request over
-    /// the byte budget waits, in order, until reservations settle (see [`Self::settle`]).
-    ///
-    /// Configuration guarantees that an empty budget fits a complete response.
-    pub(super) fn fetch(&mut self, key: Key<H::Digest>, reserve: u64) {
-        if self.asked.contains(&key) {
-            return;
+    pub(super) fn cancel_public(&mut self, key: Key<H::Digest>) {
+        self.public_fetches.remove(&key);
+        if self.asked.settle(&key) {
+            let _ = self.resolver.retain(move |other, _| *other != key);
         }
-        if !self.admits(reserve) {
-            self.asked.defer(key, reserve);
-            return;
-        }
-        self.issue(key, reserve);
     }
 
     /// Returns whether a request reserving `reserve` bytes fits the budget now. Fetched blocks
     /// not yet appended count against it until their append runs.
-    fn admits(&self, reserve: u64) -> bool {
+    pub(super) fn admits(&self, reserve: u64) -> bool {
         reserve <= (self.limits.max_fetch_bytes.get() as u64).saturating_sub(self.fetch_bytes())
     }
 
@@ -294,7 +316,11 @@ where
     }
 
     /// Issues a request that fits the budget.
-    fn issue(&mut self, key: Key<H::Digest>, reserve: u64) {
+    pub(super) fn issue(&mut self, key: Key<H::Digest>, reserve: u64) {
+        if self.asked.in_flight(&key) {
+            return;
+        }
+        debug_assert!(self.admits(reserve));
         if matches!(key, Key::Blocks { .. }) {
             self.metrics.fetches.inc();
         }
@@ -312,33 +338,6 @@ where
         };
         for key in self.asked.stale(before, now) {
             let _ = self.resolver.fetch(key);
-        }
-    }
-
-    /// Releases an in-flight request and issues the deferred requests that now fit.
-    pub(super) fn settle(&mut self, key: &Key<H::Digest>) -> bool {
-        if !self.asked.settle(key) {
-            return false;
-        }
-        self.issue_deferred();
-        true
-    }
-
-    /// Issues the deferred requests that fit the budget, oldest first, skipping blocks held
-    /// meanwhile.
-    pub(super) fn issue_deferred(&mut self) {
-        while let Some((key, reserve)) = self.asked.next_deferred() {
-            if let Key::Blocks { head, .. } = key
-                && self.blocks.known(head)
-            {
-                self.asked.take_deferred();
-                continue;
-            }
-            if !self.admits(reserve) {
-                break;
-            }
-            self.asked.take_deferred();
-            self.issue(key, reserve);
         }
     }
 
@@ -369,7 +368,7 @@ where
                 }
             }
             match missing {
-                Some(block) => self.want(block, low),
+                Some(block) => self.probe(block, low, true),
                 None => self.hints[chain] = None,
             }
         }
@@ -390,12 +389,11 @@ where
                     let _ = verdict.send(Outcome::Ignored);
                     return Ok(());
                 }
-                self.fetching.remove(&head);
+                self.public_fetches.remove(&Key::Blocks { head, len });
                 self.metrics.fetched_blocks.inc_by(blocks.len() as u64);
                 for block in blocks {
                     self.insert_block(Stream::Bulk, block);
                 }
-                self.issue_deferred();
                 let _ = verdict.send(Outcome::Resolved(Resolution::Complete));
             }
             Delivered::Records {
@@ -403,7 +401,7 @@ where
                 records,
                 verdict,
             } => {
-                if !self.settle(&Key::Records { before }) {
+                if !self.asked.settle(&Key::Records { before }) {
                     let _ = verdict.send(Outcome::Ignored);
                     return Ok(());
                 }
@@ -428,7 +426,7 @@ where
                 record,
                 verdict,
             } => {
-                if !self.settle(&Key::Proofs { after }) {
+                if !self.asked.settle(&Key::Proofs { after }) {
                     let _ = verdict.send(Outcome::Ignored);
                     return Ok(());
                 }
@@ -437,11 +435,11 @@ where
                 self.verify(super::Verify::Proof(commitment, record, verdict), id, lqc);
             }
             Delivered::Lqc { id, lqc, verdict } => {
-                if !self.settle(&Key::Lqc { id }) {
+                if !self.asked.in_flight(&Key::Lqc { id }) {
                     let _ = verdict.send(Outcome::Ignored);
                     return Ok(());
                 }
-                self.verify(super::Verify::Fetched(verdict), id, lqc);
+                self.verify(super::Verify::Fetched(id, verdict), id, lqc);
             }
         }
         Ok(())

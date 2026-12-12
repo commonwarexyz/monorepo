@@ -25,7 +25,8 @@ use std::{num::NonZeroUsize, sync::Arc};
 ///
 /// Staging ([`Mailbox::stage_block`]) and subscriptions ([`Mailbox::subscribe_block`],
 /// [`Mailbox::subscribe_progress`]) wait for room when marshal's queue is full; other requests
-/// fail with [`Error::Busy`] instead.
+/// fail with [`Error::Busy`] instead. Once dequeued, a request that would exceed its
+/// outstanding key or reply allowance also returns [`Error::Busy`] (see [`super::Limits`]).
 pub struct Mailbox<H: Hasher, S: Scheme, B: Body<H>> {
     sender: mpsc::Sender<Message<H, S, B>>,
     lane: Arc<Lane<S, H::Digest>>,
@@ -103,8 +104,8 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
     /// broadcast.
     ///
     /// Waits for room while marshal's queue is full, so subscriptions waiting there cannot starve
-    /// a producer's own blocks. Fails with [`Error::Busy`] only while the blocks waiting to be
-    /// appended to custody exceed the staging budget.
+    /// a producer's own blocks. Returns [`Error::Busy`] if the staging or custody reply
+    /// budget is full and [`Error::Rejected`] if the block exceeds the encoded size limit.
     pub async fn stage_block(&self, block: impl Into<Block<H, B>>) -> Result<Custody, Error> {
         let block = block.into();
         let staged = self.staged.as_ref().map(|_| Arc::clone(&block));

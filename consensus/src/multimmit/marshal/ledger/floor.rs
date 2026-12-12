@@ -146,6 +146,10 @@ where
         at: OutputIndex,
         reply: crate::multimmit::marshal::input::FloorReply<S, H::Digest>,
     ) {
+        if self.floor_waiters.len() >= self.limits.mailbox_size.get() {
+            let _ = reply.send(Err(Error::Busy));
+            return;
+        }
         self.floor_waiters.push(super::floor::Waiter::FloorAt {
             at: at.get(),
             reply,
@@ -286,6 +290,10 @@ where
         let Some(install) = &self.install else {
             return Ok(());
         };
+        if install.reply.is_closed() && matches!(install.stage, Stage::Boundary(_)) {
+            self.install = None;
+            return Ok(());
+        }
         match &install.stage {
             Stage::Verifying | Stage::Publishing(_) => {}
             Stage::Boundary(fact) => {
@@ -491,6 +499,7 @@ where
             .map_err(super::storage)?;
         self.blocks.prune(&durable.retained);
         self.prune_waiters();
+        self.retry_parked();
         // Bodies held in memory go with their blocks.
         let index = self.blocks.index();
         self.hot.retain(|block| index.admits(block.reference()));
@@ -500,6 +509,15 @@ where
 
     /// Starts pruning to the newest floor at or below `below`.
     pub(super) fn prune(&mut self, below: OutputIndex, reply: Reply<()>) {
+        // One prune can make progress even with every floor lookup parked.
+        if self
+            .floor_waiters
+            .iter()
+            .any(|waiter| matches!(waiter, Waiter::Prune { .. }))
+        {
+            let _ = reply.send(Err(Error::Busy));
+            return;
+        }
         self.floor_waiters.push(Waiter::Prune {
             below: below.get(),
             reply,
@@ -556,6 +574,9 @@ where
                 reply,
                 writing: None,
             } => {
+                if reply.is_closed() {
+                    return Ok(None);
+                }
                 if self.install.is_some() || self.writing.is_some() {
                     return Ok(Some(Waiter::Prune {
                         below,
