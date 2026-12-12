@@ -4,12 +4,13 @@
 //! [`Global`] owns the queue and the atomic mirror of its length. Its methods
 //! store the mirror under the queue's lock. After a successful push, the
 //! [pool](super::pool) calls
-//! [`Idle::notify_global`](super::idle::Idle::notify_global), which fences
-//! before looking for a published worker to wake. The pool discards what a
-//! closed queue refuses or a close takes. A take moves a share, except in the
-//! range of runnables a thief offered ([`Global::push_offered`]), from which
-//! it moves one at a time. See the pool's Global queue section for the
-//! protocol.
+//! [`Idle::notify_global`](super::idle::Idle::notify_global), or
+//! [`Idle::notify_global_n`](super::idle::Idle::notify_global_n) for a pair of
+//! spawns, which fences before looking for a published worker to wake. The
+//! pool discards what a closed queue refuses or a close takes. A take moves a
+//! share, except in the range of runnables a thief offered or a poll exported
+//! as a pair of spawns ([`Global::push_offered`]), from which it moves one at
+//! a time. See the pool's Global queue section for the protocol.
 //!
 //! [`Queues`] holds the global queue with the shared end of every worker's run
 //! queue, a [`LocalQueue`]. Each worker takes the owner's end of its own, its
@@ -162,9 +163,10 @@ impl Global {
 
     /// Append `runnables` as [`Self::push`] does, into the offered range, which
     /// takes return one at a time. A worker that offers what it stole uses
-    /// this, since a share would queue all but one of them in the taker's run
-    /// queue, behind a poll that may wait for them, where no other
-    /// worker could take a lone one.
+    /// this, and so does a poll's second spawn for the pair it exports, since
+    /// a share would queue all but one of them in the taker's run queue,
+    /// behind a poll that may wait for them, where no other worker could take
+    /// a lone one.
     ///
     /// The range starts at the first runnable offered since it was last empty,
     /// so the runnables queued before it keep their ordinary share, and it
@@ -311,6 +313,8 @@ impl Queues {
     /// moved any runnable. The caller holds a search count and supplies worker
     /// `index`'s empty run queue, with `start` inside the pool. A pending claim
     /// can leave insufficient room even in an empty destination.
+    ///
+    /// A lone runnable is taken only if a spawn queued it.
     #[inline]
     pub fn steal(&self, index: u32, start: usize, ready: &mut Ready) -> bool {
         let workers = self.locals.len();

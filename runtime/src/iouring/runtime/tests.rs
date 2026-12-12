@@ -9,7 +9,10 @@ use super::{
                 MAX_FLUSHES,
                 tests::{fail_after_completion, in_flight, make_file, on_service_while_acquiring},
             },
-            park::{Unparker, tests::waiting},
+            park::{
+                Parker, Unparker,
+                tests::{notifications, waiting, wake_spuriously},
+            },
             request::{RecvRequest, Request, RequestOutput, SyncRequest},
             waiter::{Observer, WaiterId},
         },
@@ -933,13 +936,14 @@ enum CatchUp {
 /// turn deferred before its next polls, and returns its search count before
 /// that catch-up service, because its callbacks run user code.
 ///
-/// Worker one, holding a count and with a receive pending in its io_uring ring,
-/// reaches the service with a timer, already due, that a hook registers after
-/// the turn's own service, so on worker one only the catch-up service can
-/// collect it in this turn, although a peer can rescue it first. The timer's
-/// callback wakes two idle tasks into worker one's run queue and blocks until
-/// worker two, parked, has run one of them, while the root holds worker zero. A
-/// count held across the callback would keep worker two asleep.
+/// Worker one, with a receive pending in its io_uring ring and holding a
+/// claim's count, resumes from a spurious wake before the claim's notification.
+/// A hook inserts an already due timer after the turn's own service, so on
+/// worker one only the catch-up service can collect it in this turn, although
+/// a peer can rescue it first. The timer's callback wakes two idle tasks into
+/// worker one's run queue and blocks until worker two, parked, has run one of
+/// them, while the root holds worker zero. A count held across the callback
+/// would keep worker two asleep.
 ///
 /// The hook also checks that the turn deferred its kernel service, and the
 /// callback must start in that same turn. A worker that went round without the
@@ -948,12 +952,14 @@ enum CatchUp {
 /// before worker one's catch-up reaches it. The callback then starts on worker
 /// two, and that run says nothing about the catch-up.
 fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
+    let after_search = matches!(catch_up, CatchUp::AfterSearch);
     Runner::new(config().with_worker_threads(3)).start(|context| async move {
         let pool = context.shared.pool.clone();
 
-        // Two tasks the root wakes into its own run queue, and two the
-        // callback wakes into worker one's.
-        let backlog = Recorded::spawn(&context, 2);
+        // The search case needs a stealable backlog in the root's queue, which
+        // the held count keeps from kicking. The callback wakes two tasks into
+        // worker one's queue in every case.
+        let backlog = Recorded::spawn(&context, 2 * usize::from(after_search));
         let woken = Recorded::spawn(&context, 2);
         let trigger = WakeAndWait::new(&woken);
         let callback = Arc::new(InTurn {
@@ -968,22 +974,30 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
         // have parked again, no count is held.
         let (socket, peer) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
-        let _ = spawn_elsewhere(&context, async move {
-            assert_eq!(thread::current().name(), Some("iouring-pool-1"));
-            let fd: Arc<OwnedFd> = Arc::new(socket.into());
-            let _ = Operation::register(Request::Recv(RecvRequest {
-                fd,
-                buf: IoBufMut::with_capacity(1),
-                offset: 0,
-                len: 1,
-                exact: true,
-                deadline: None,
-            }))
-            .await;
+        let receive = Arc::new(Mutex::new(None));
+        on_next_park(&pool, 1, ParkPoint::AfterMessages, {
+            let receive = receive.clone();
+            move || {
+                let fd: Arc<OwnedFd> = Arc::new(socket.into());
+                *receive.lock() = Some(Operation::register(Request::Recv(RecvRequest {
+                    fd,
+                    buf: IoBufMut::with_capacity(1),
+                    offset: 0,
+                    len: 1,
+                    exact: true,
+                    deadline: None,
+                })));
+            }
         });
+        pool.mailbox(1).unparker.unpark();
         spin_until(
-            || is_waiting(&pool, 1) && is_waiting(&pool, 2) && pool.idle().search_count() == 0,
-            "workers one and two must park again",
+            || {
+                receive.lock().is_some()
+                    && is_waiting(&pool, 1)
+                    && is_waiting(&pool, 2)
+                    && pool.idle().search_count() == 0
+            },
+            "worker one must register its receive and both workers must park again",
         );
 
         // Register a timer on worker one after the turn's own service, already
@@ -1009,55 +1023,62 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
                 assert!(!local.borrow().has_deferred());
             }
         };
-        match catch_up {
-            CatchUp::GoRound | CatchUp::Deadline => {
-                // The root's kick claims worker one. It resumes holding the
-                // count the kick took for it, with nothing to poll.
-                on_next_park(&pool, 1, ParkPoint::AfterMessages, {
-                    let pool = pool.clone();
-                    move || {
-                        assert_eq!(
-                            pool.idle().search_count(),
-                            1,
-                            "worker one must hold the count the kick took for it"
-                        );
-                        register();
-                        if let CatchUp::GoRound = catch_up {
-                            assert!(pool.mailbox(1).send(Message::WakeRoot).is_ok());
-                        }
-                    }
-                });
-                backlog.wake();
+        // Pause a claim before its notification reaches worker one's word.
+        // A spurious futex wake resumes that claimed worker without making
+        // the turn busy or producing a user callback. Its pending receive
+        // then permits deferred kernel service while it holds the count.
+        let targets: Vec<_> = (0..pool.workers() as u32)
+            .map(|index| {
+                if index == 1 {
+                    Parker::new().unparker()
+                } else {
+                    pool.mailbox(index).unparker.clone()
+                }
+            })
+            .collect();
+        let notification = notifications(&pool.mailbox(1).unparker);
+        let reached = Arc::new(AtomicBool::new(false));
+        let woke = Arc::new(AtomicBool::new(false));
+        let point = if after_search {
+            ParkPoint::BeforeIdle
+        } else {
+            ParkPoint::AfterMessages
+        };
+        on_next_park(&pool, 1, point, {
+            let pool = pool.clone();
+            let reached = reached.clone();
+            let woke = woke.clone();
+            move || {
+                assert_eq!(notifications(&pool.mailbox(1).unparker), notification);
+                assert_eq!(pool.idle().search_count(), 1);
+                assert!(is_waiting(&pool, 2));
+                reached.store(true, Ordering::SeqCst);
+                if after_search {
+                    spin_until(
+                        || woke.load(Ordering::SeqCst) && pool.queue(0).is_stealable(),
+                        "the root must queue a stealable backlog",
+                    );
+                }
+                register();
+                if let CatchUp::GoRound = catch_up {
+                    assert!(pool.mailbox(1).send(Message::WakeRoot).is_ok());
+                }
             }
-            CatchUp::AfterSearch => {
-                // A foreign spawn claims worker one. Its search on the way back
-                // to park finds nothing and keeps its count, so the kick of the
-                // backlog the root queues meanwhile finds it held. The last
-                // look then finds the backlog and searches again.
-                let searching = Arc::new(AtomicBool::new(false));
-                on_next_park(&pool, 1, ParkPoint::BeforeIdle, {
-                    let pool = pool.clone();
-                    let searching = searching.clone();
-                    move || {
-                        spin_until(
-                            || pool.idle().search_count() == 1 && is_waiting(&pool, 2),
-                            "worker two must park again",
-                        );
-                        searching.store(true, Ordering::SeqCst);
-                        spin_until(
-                            || pool.queue(0).is_stealable(),
-                            "the root must queue a stealable backlog",
-                        );
-                        register();
-                    }
-                });
-                let _ = spawn_elsewhere(&context, async {});
-                spin_until(
-                    || searching.load(Ordering::SeqCst),
-                    "worker one must search",
-                );
-                backlog.wake();
-            }
+        });
+        pool.idle().kick_with_targets(&targets);
+        spin_until(
+            || {
+                if reached.load(Ordering::SeqCst) {
+                    return true;
+                }
+                wake_spuriously(&pool.mailbox(1).unparker);
+                false
+            },
+            "worker one must resume the interrupted claim",
+        );
+        if after_search {
+            backlog.wake();
+            woke.store(true, Ordering::SeqCst);
         }
 
         // The root stays in its poll until the callback has finished.
@@ -1696,6 +1717,188 @@ fn test_blocking_parents_can_wait_for_ordinary_descendants() {
                 .await
                 .unwrap();
         }
+    });
+}
+
+/// Takes return the two runnables of a pair one at a time, so the second runs
+/// while the first, polled elsewhere, waits for it.
+///
+/// The root spawns two children with worker one parked, which pushes them into
+/// the global queue as a pair (see `test_burst_export_and_poll_reset` for
+/// the take-back itself). Whichever worker takes a child polls it alone, with
+/// nothing more of the pair in its run queue. The first child spins until the
+/// second has run, and the root's worker is free to run the second meanwhile.
+/// A take that moved both into one worker's run queue would leave the second
+/// behind the first, unmarked, where no other worker could take it.
+#[test]
+fn test_second_of_exported_pair_runs_while_first_waits() {
+    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        every_worker_waits(&pool).await;
+        let first_started = Arc::new(AtomicBool::new(false));
+        let second_ran = Arc::new(AtomicBool::new(false));
+        let first = context.child("first").spawn({
+            let first_started = first_started.clone();
+            let second_ran = second_ran.clone();
+            move |_| async move {
+                first_started.store(true, Ordering::SeqCst);
+                let end = Instant::now() + Duration::from_secs(1);
+                while !second_ran.load(Ordering::SeqCst) && Instant::now() < end {
+                    std::hint::spin_loop();
+                }
+                second_ran.load(Ordering::SeqCst)
+            }
+        });
+        let second = context.child("second").spawn({
+            let second_ran = second_ran.clone();
+            move |_| async move {
+                second_ran.store(true, Ordering::SeqCst);
+            }
+        });
+        spin_until(
+            || first_started.load(Ordering::SeqCst) || second_ran.load(Ordering::SeqCst),
+            "a worker must start a child",
+        );
+
+        second.await.unwrap();
+        assert!(
+            first.await.unwrap(),
+            "the second child waited behind the first while a worker was free"
+        );
+    });
+}
+
+/// A poll's lone spawn moves to a worker that looks for work while the poll
+/// runs.
+///
+/// A spawn from outside the pool wakes worker one, which runs that task,
+/// searches, and stops before it publishes itself idle until the root has
+/// spawned. The root spawns one child and stays in its poll, so the child
+/// stays queued alone, marked, on worker zero, and worker one's look before
+/// it parks steals it.
+#[test]
+fn test_searching_peer_steals_lone_spawn_while_its_parent_polls() {
+    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        every_worker_waits(&pool).await;
+        let searching = Arc::new(AtomicBool::new(false));
+        let spawned = Arc::new(AtomicBool::new(false));
+        on_next_park(&pool, 1, ParkPoint::BeforeIdle, {
+            let (searching, spawned) = (searching.clone(), spawned.clone());
+            move || {
+                searching.store(true, Ordering::Release);
+                spin_until(|| spawned.load(Ordering::Acquire), "parent never spawned");
+            }
+        });
+
+        let spawner = context.child("trigger");
+        let trigger = thread::spawn(move || spawner.spawn(|_| async {}))
+            .join()
+            .unwrap();
+        spin_until(|| searching.load(Ordering::Acquire), "peer never searched");
+        let parent = thread::current().id();
+        let polled = Arc::new(AtomicBool::new(false));
+        let child = context.child("lone").spawn({
+            let polled = polled.clone();
+            move |_| async move {
+                polled.store(true, Ordering::Release);
+                thread::current().id()
+            }
+        });
+        assert!(!pool.has_global());
+        spawned.store(true, Ordering::Release);
+        spin_until(
+            || polled.load(Ordering::Acquire),
+            "peer left the lone spawn",
+        );
+        assert_ne!(child.await.unwrap(), parent);
+        trigger.await.unwrap();
+    });
+}
+
+/// A poll's lone spawn stays queued alone and marked on its spawner's worker
+/// and wakes no parked worker, so it waits for a search or for its spawner's
+/// poll to return.
+#[test]
+fn test_lone_spawn_waits_for_its_poll_to_return_with_a_parked_peer() {
+    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        every_worker_waits(&pool).await;
+        let notified = notifications(&pool.mailbox(1).unparker);
+        let child = context.child("lone").spawn(|_| async {});
+
+        // Worker one would find the child stealable if it looked, but nothing
+        // wakes it, so it stays published, and nothing went global.
+        assert!(pool.has_stealable(1));
+        assert!(!pool.has_global());
+        assert!(pool.idle().is_idle(1));
+        assert_eq!(pool.idle().search_count(), 0);
+        assert_eq!(notifications(&pool.mailbox(1).unparker), notified);
+
+        child.await.unwrap();
+    });
+}
+
+/// A pair of spawns wakes two parked workers, so its children start even
+/// while the first worker its push claims cannot run.
+///
+/// A spawn from outside the pool wakes worker one, which runs that task and
+/// is then held, published idle, just before it waits. The root spawns two
+/// children and stays in its poll. The pair's push claims worker one first,
+/// which keeps the count the claim brings until it is released, so no return
+/// of a count can hand the search on. Only the push's own wake of worker two
+/// can start the children.
+#[test]
+fn test_pair_wakes_a_second_worker_for_its_children() {
+    Runner::new(config().with_worker_threads(3)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        every_worker_waits(&pool).await;
+        let held = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        on_next_park(&pool, 1, ParkPoint::BeforeWait, {
+            let (held, released) = (held.clone(), released.clone());
+            move || {
+                held.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + TEST_TIMEOUT;
+                while !released.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::hint::spin_loop();
+                }
+            }
+        });
+        let spawner = context.child("trigger");
+        let trigger = thread::spawn(move || spawner.spawn(|_| async {}))
+            .join()
+            .unwrap();
+        spin_until(
+            || held.load(Ordering::SeqCst),
+            "worker one must reach its wait",
+        );
+        spin_until(
+            || is_waiting(&pool, 2) && pool.idle().search_count() == 0,
+            "worker two must wait",
+        );
+
+        let root = thread::current().id();
+        let started = Arc::new(AtomicUsize::new(0));
+        let children: Vec<_> = (0..2)
+            .map(|_| {
+                let started = started.clone();
+                context.child("child").spawn(move |_| async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    thread::current().id()
+                })
+            })
+            .collect();
+        spin_until(
+            || started.load(Ordering::SeqCst) == 2,
+            "the pair's second wake must start the children",
+        );
+        released.store(true, Ordering::SeqCst);
+
+        for child in children {
+            assert_ne!(child.await.unwrap(), root);
+        }
+        trigger.await.unwrap();
     });
 }
 
@@ -2644,7 +2847,9 @@ fn test_unpolled_task_disposal_is_contained() {
         let polled = Arc::new(AtomicBool::new(false));
         let task_polled = polled.clone();
 
-        Runner::new(Config::default().with_catch_panics(catch)).start(|context| async move {
+        // One worker, so no thief can steal the task and poll it before
+        // shutdown.
+        Runner::new(config().with_catch_panics(catch)).start(|context| async move {
             // The root returns without yielding, leaving the guard captured
             // in an accepted task that shutdown must destroy without polling.
             context.child("unpolled").spawn(|_| async move {
@@ -3844,9 +4049,12 @@ fn test_foreign_tls_destructor_can_wake_after_current_key_destruction() {
     assert!(!panicked, "ordinary wake accessed destroyed runtime TLS");
 }
 
-/// Tasks spread across the workers and complete. With one worker every task
-/// runs on the root's thread. With more, the first spawn stays on worker zero
-/// and the others start elsewhere while the root holds it.
+/// Tasks spread across the workers and complete.
+///
+/// With one worker every task runs on the root's thread. With more, the root's
+/// second spawn takes its first back and pushes both into the global queue,
+/// and its later spawns go there too, so other workers take every task while
+/// the root holds worker zero.
 #[test]
 fn test_tasks_spread_across_workers_and_complete() {
     for count in [1, 2, 4] {
@@ -3866,12 +4074,12 @@ fn test_tasks_spread_across_workers_and_complete() {
                 }));
             }
 
-            // Worker zero keeps the first spawn and queues the rest globally,
-            // so when there are other workers they start those while the root
-            // holds worker zero.
+            // Other workers take every task from the global queue while the
+            // root holds worker zero.
             if count > 1 {
                 let deadline = Instant::now() + TEST_TIMEOUT;
-                while started.load(Ordering::SeqCst) < count * 3 - 1 {
+
+                while started.load(Ordering::SeqCst) < count * 3 {
                     assert!(
                         Instant::now() < deadline,
                         "globally queued tasks must start"
@@ -3884,27 +4092,34 @@ fn test_tasks_spread_across_workers_and_complete() {
             for task in tasks {
                 ids.push(task.await.unwrap());
             }
+
             let distinct = ids.iter().collect::<HashSet<_>>();
             assert!(distinct.len() <= count);
+
             if count == 1 {
                 assert!(ids.iter().all(|id| *id == root));
             } else {
-                assert_eq!(ids[0], root, "a quiet worker must keep its spawn");
-                assert!(ids[1..].iter().all(|id| *id != root));
+                assert!(ids.iter().all(|id| *id != root), "tasks must spread");
             }
+
             state.set(1);
         });
+
         assert_eq!(borrowed.get(), 1);
         assert!(Local::current().is_none());
     }
 }
 
 /// A wake of an idle task queues it on the waker's worker, so a pair started on
-/// two workers converges onto the first waker's worker and stays there. A lone
-/// queued runnable is not stolen, so the idle worker takes neither end.
+/// two workers converges onto the first waker's worker and stays there.
+///
+/// The other worker parks first, and a lone queued runnable kicks no parked
+/// worker. Should that worker wake and look anyway, it cannot take either end
+/// of the pair while a wake queues it alone.
 #[test]
 fn test_chatty_pair_converges_onto_one_worker() {
     Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        let pool = context.shared.pool.clone();
         let (request, mut requests) = commonware_utils::channel::mpsc::channel::<ThreadId>(1);
         let (response, mut responses) = commonware_utils::channel::mpsc::channel::<ThreadId>(1);
 
@@ -3919,19 +4134,28 @@ fn test_chatty_pair_converges_onto_one_worker() {
                 on_next_park(&pool, 1, ParkPoint::BeforeIdle, move || {
                     idle.store(true, Ordering::Release);
                 });
+
                 let mut seen = Vec::new();
                 while let Some(requester) = requests.recv().await {
                     seen.push((requester, thread::current().id()));
                     response.send(thread::current().id()).await.unwrap();
                 }
+
                 seen
             }
         });
+
         let deadline = Instant::now() + TEST_TIMEOUT;
+
         while !idle.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "the responder must go idle");
             std::hint::spin_loop();
         }
+
+        // Worker one parks after its last look, which could otherwise steal a
+        // lone queued end of the pair, such as the requester, which is
+        // stealable while its spawn keeps it alone here.
+        spin_until(|| is_waiting(&pool, 1), "worker one never parked");
 
         // The requester starts here. Its first request moves the responder
         // here, after which each task is woken only by the other on this
@@ -3944,6 +4168,7 @@ fn test_chatty_pair_converges_onto_one_worker() {
                 let responder = responses.recv().await.unwrap();
                 seen.push((sent_from, responder));
             }
+
             seen
         });
 
@@ -4093,41 +4318,38 @@ fn test_remote_task_panic_respects_policy() {
 
 /// Shutdown completes the writes that tasks dropped while they were still
 /// queued behind a one-slot ring, on the ring of each worker, so a second
-/// runner reads back every byte.
+/// runner reads back every byte. The root issues the first writer's writes on
+/// worker zero's ring itself, since a spawned task could be stolen, and sends
+/// the others to worker one.
 #[test]
 fn test_shutdown_drains_queued_writes_on_every_ring() {
+    /// Open the blob of `actor` and register eight one-byte writes to it,
+    /// dropping each after its first poll.
+    async fn issue(context: Context, actor: u8) {
+        let (blob, _) = context.open("retained", &[actor]).await.unwrap();
+        for offset in 0..8 {
+            let write = blob.write_at(offset, vec![actor + 1], WriteOptions::default());
+            let mut write = pin!(write);
+
+            // Dropping a registered write retains its kernel work,
+            // including submissions queued behind the single slot.
+            let _ = futures::poll!(&mut write);
+        }
+    }
+
     let cfg = config()
         .with_worker_threads(2)
         .with_ring_size(1)
         .with_storage_queue_depth(1);
     Runner::new(cfg.clone()).start(|context| async move {
-        for actor in 0_u8..4 {
-            let write = {
-                let context = context.child("writer");
-                async move {
-                    let (blob, _) = context.open("retained", &[actor]).await.unwrap();
-                    for offset in 0..8 {
-                        let write = blob.write_at(offset, vec![actor + 1], WriteOptions::default());
-                        let mut write = pin!(write);
-
-                        // Dropping a registered write retains its kernel work,
-                        // including submissions queued behind the single slot.
-                        let _ = futures::poll!(&mut write);
-                    }
-                    pending::<()>().await;
-                }
-            };
-
-            // The first writer stays here, and the others start on worker one.
-            if actor == 0 {
-                context.child("writer").spawn(move |_| write);
-            } else {
-                let _ = spawn_elsewhere(&context, write);
-            }
+        issue(context.child("writer"), 0).await;
+        for actor in 1_u8..4 {
+            let writer = context.child("writer");
+            let _ = spawn_elsewhere(&context, async move {
+                issue(writer, actor).await;
+                pending::<()>().await;
+            });
         }
-
-        // The first writer runs once the root yields.
-        reschedule().await;
     });
     Runner::new(cfg).start(|context| async move {
         for actor in 0_u8..4 {
@@ -4282,12 +4504,17 @@ fn test_wake_from_a_dedicated_worker_goes_to_the_pool() {
 #[test]
 fn test_operation_and_sleep_follow_their_task_to_another_worker() {
     Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        let pool = context.shared.pool.clone();
         let (socket, mut peer) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         let (move_task, moved) = oneshot::channel::<()>();
+        let (moved_polled, polled_there) = oneshot::channel::<()>();
         let (report_polls, polls_done) = oneshot::channel::<()>();
 
-        // The task registers here, on worker zero, then waits for a wake.
+        // The task registers here, on worker zero, then waits for a wake. It
+        // is spawned and first polled while worker one is parked, so as its
+        // worker's lone runnable it kicks no worker that could steal it.
+        every_worker_waits(&pool).await;
         let mover = context.child("mover").spawn(move |context| async move {
             let registered = thread::current().id();
             let fd: Arc<OwnedFd> = Arc::new(socket.into());
@@ -4299,6 +4526,7 @@ fn test_operation_and_sleep_follow_their_task_to_another_worker() {
                 exact: true,
                 deadline: None,
             }));
+
             let sleep = context.sleep(Duration::from_secs(3600));
             let mut sleep = pin!(sleep);
             assert!(futures::poll!(&mut recv).is_pending());
@@ -4313,15 +4541,23 @@ fn test_operation_and_sleep_follow_their_task_to_another_worker() {
             let polled = thread::current().id();
             assert!(futures::poll!(&mut recv).is_pending());
             assert!(futures::poll!(&mut sleep).is_pending());
+            moved_polled.send(()).unwrap();
             report_polls.send(()).unwrap();
             let received = recv.await.unwrap();
             (registered, polled, received)
         });
+
         reschedule().await;
 
+        // The waker wakes the task on worker one only once this worker is
+        // parked, then waits idle until that worker has polled it, so no
+        // other worker can steal it.
         let (waker, other) = spawn_elsewhere(&context, async move {
+            spin_until(|| is_waiting(&pool, 0), "worker zero never parked");
             move_task.send(()).unwrap();
+            polled_there.await.unwrap();
         });
+
         waker.await.unwrap();
         polls_done.await.unwrap();
         peer.write_all(b"x").unwrap();
@@ -4335,12 +4571,19 @@ fn test_operation_and_sleep_follow_their_task_to_another_worker() {
 }
 
 /// A wake on a pool worker queues the woken task on that worker, even while
-/// another worker is parked and could take it from the global queue. A lone
-/// queued runnable is not stolen, so it waits there for the waker's poll.
+/// another worker is parked and could take it from the global queue.
+///
+/// Every other worker is parked when the wake happens, and a lone queued
+/// runnable kicks none, so the task waits there for the waker's poll. A worker
+/// that woke and looked anyway could not steal it, since a wake queued it
+/// alone.
 #[test]
 fn test_wake_on_a_pool_worker_keeps_the_task_there() {
     Runner::new(config().with_worker_threads(3)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        every_worker_waits(&pool).await;
         let (wake, woken) = oneshot::channel::<()>();
+        let (completed, completion) = oneshot::channel();
         let polled_on = Arc::new(Mutex::new(None));
 
         // The sleeper waits on worker zero until the wake.
@@ -4349,19 +4592,31 @@ fn test_wake_on_a_pool_worker_keeps_the_task_there() {
             move |_| async move {
                 woken.await.unwrap();
                 *polled_on.lock() = Some(thread::current().id());
+                completed.send(()).unwrap();
             }
         });
+
         reschedule().await;
 
-        // The waker runs on another worker, wakes the sleeper, and keeps its
-        // worker busy while another worker stays parked.
+        // The waker runs on another worker, waits until both others park,
+        // wakes the sleeper, and keeps its worker busy while they stay parked.
         let (waker, waker_thread) = spawn_elsewhere(&context, async move {
+            spin_until(
+                || (0..3).filter(|&index| is_waiting(&pool, index)).count() == 2,
+                "the other workers never parked",
+            );
             wake.send(()).unwrap();
             let until = Instant::now() + Duration::from_millis(100);
+
             while Instant::now() < until {
                 std::hint::spin_loop();
             }
+
+            // Keep the root asleep until the sleeper has run, so finishing
+            // this task cannot wake a thief before its next local poll.
+            completion.await.unwrap();
         });
+
         waker.await.unwrap();
         sleeper.await.unwrap();
         assert_eq!(*polled_on.lock(), Some(waker_thread));
@@ -4988,25 +5243,41 @@ fn test_deadline_backlog_keeps_pace_with_extra_completions() {
     }
 }
 
-/// A task that completes on a worker other than the one that spawned it
-/// leaves the task set there.
+/// A task that completes on a worker other than the one that spawned it leaves
+/// the task set there.
+///
+/// It is spawned and first polled here while worker one is parked, and later
+/// woken on worker one only once this worker is parked, by a waker that then
+/// waits idle for its final poll. Each time it is its worker's lone runnable
+/// and kicks no parked worker, so no other worker can steal it.
 #[test]
 fn test_task_completing_away_from_its_spawner_retires() {
     Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        let pool = context.shared.pool.clone();
         let tasks = || context.shared.tasks.live();
+        every_worker_waits(&pool).await;
         let baseline = tasks();
         let (finish, finished) = oneshot::channel::<()>();
+        let (polled, final_poll) = oneshot::channel::<()>();
         let task = context.child("traveller").spawn(|_| async move {
             let spawned_on = thread::current().id();
             finished.await.unwrap();
+            polled.send(()).unwrap();
             (spawned_on, thread::current().id())
         });
+
         reschedule().await;
         assert_eq!(tasks(), baseline + 1);
 
-        let (waker, other) = spawn_elsewhere(&context, async move {
-            finish.send(()).unwrap();
+        let (waker, other) = spawn_elsewhere(&context, {
+            let pool = pool.clone();
+            async move {
+                spin_until(|| is_waiting(&pool, 0), "worker zero never parked");
+                finish.send(()).unwrap();
+                final_poll.await.unwrap();
+            }
         });
+
         waker.await.unwrap();
         let (spawned_on, completed_on) = task.await.unwrap();
         assert_eq!(spawned_on, thread::current().id());
@@ -5015,6 +5286,7 @@ fn test_task_completing_away_from_its_spawner_retires() {
         // The handle resolves inside the final poll, and the worker removes
         // the task once that poll returns.
         let deadline = Instant::now() + TEST_TIMEOUT;
+
         while tasks() != baseline {
             assert!(Instant::now() < deadline, "a completed task must retire");
             reschedule().await;
@@ -5815,10 +6087,13 @@ fn test_overflow_racing_a_thief_and_shutdown_accounts_for_every_runnable() {
     check_pool(retained.lock().take().unwrap());
 }
 
-/// A parked worker steals tasks queued behind a long poll. The push that leaves
-/// the backlog stealable wakes it, and it takes half of what remains each time
-/// it runs dry, so all but a lone last one run elsewhere while the poll lasts.
-/// Waking exactly two tasks checks the kick's threshold.
+/// A parked worker steals tasks queued behind a long poll.
+///
+/// The push that leaves two queued wakes it, and it takes half each time it
+/// runs dry, so every task but the last runs elsewhere while the poll lasts.
+/// Waking exactly two tasks checks the kick's threshold. The worker's look
+/// leaves the lone last one, which a wake queued, and parks, so it waits for
+/// its owner, which runs it once the poll returns.
 #[test]
 fn test_tasks_queued_behind_a_long_poll_wake_a_parked_worker_to_steal() {
     for woken in [2, 8] {
@@ -5858,6 +6133,170 @@ fn test_tasks_queued_behind_a_long_poll_wake_a_parked_worker_to_steal() {
             }
         });
     }
+}
+
+/// Two tasks that work together stay on one worker while their polls are short.
+///
+/// The first task's poll, on this worker, wakes the second into this worker's
+/// run queue, where it is alone, while worker one looks for work before it
+/// parks. That look finds the lone runnable, which a wake queued, and leaves
+/// it, so this worker polls it once the first poll returns. A look that took it
+/// would split the pair. A wake from this worker's own service, as of readers
+/// woken by completions on its io_uring ring or by its expired timers, queues
+/// the woken task the same way, so the same look leaves a runnable its worker's
+/// service woke as well. Worker one is held before its next look until the
+/// second task has run, so only the look before its wait could have taken it,
+/// however late this worker polls it.
+#[test]
+fn test_lone_runnable_behind_a_short_poll_stays_with_its_owner() {
+    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        let root = thread::current().id();
+
+        // The second task returns pending on its first poll, keeping its waker,
+        // and records the thread of its second poll.
+        let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let ran_on = Arc::new(Mutex::new(None));
+        let second = context.child("recorder").spawn({
+            let (waker, ran_on) = (waker.clone(), ran_on.clone());
+            let mut polled = false;
+            move |_| {
+                poll_fn(move |cx| {
+                    if !polled {
+                        polled = true;
+                        *waker.lock() = Some(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+
+                    *ran_on.lock() = Some(thread::current().id());
+                    Poll::Ready(())
+                })
+            }
+        });
+
+        // Once both workers wait, the second task's first poll has returned.
+        every_worker_waits(&pool).await;
+
+        // Spawned while this worker queues nothing else, so it runs here.
+        let first = context.child("first").spawn({
+            let ran_on = ran_on.clone();
+            move |context| async move {
+                let holding = Arc::new(AtomicBool::new(false));
+                let queued = Arc::new(AtomicBool::new(false));
+                on_next_park(&pool, 1, ParkPoint::BeforeIdle, {
+                    let holding = holding.clone();
+                    let queued = queued.clone();
+                    move || {
+                        holding.store(true, Ordering::SeqCst);
+                        spin_until(
+                            || queued.load(Ordering::SeqCst),
+                            "the first task never queued the second",
+                        );
+                    }
+                });
+
+                let spawner = context.child("trigger");
+                let trigger = thread::spawn(move || spawner.spawn(|_| async {}))
+                    .join()
+                    .unwrap();
+                spin_until(
+                    || holding.load(Ordering::SeqCst),
+                    "worker one never searched",
+                );
+
+                // Worker one's next look follows its wait, so holding it there
+                // until the second task has run keeps a look after a stray
+                // wake from taking it.
+                on_next_park(&pool, 1, ParkPoint::AfterMessages, {
+                    let ran_on = ran_on.clone();
+                    move || {
+                        spin_until(|| ran_on.lock().is_some(), "the second task never ran");
+                    }
+                });
+
+                // Wake the second task here, then return once worker one's
+                // look has left it and worker one waits for a wake, as a short
+                // poll would.
+                waker.lock().take().unwrap().wake();
+                queued.store(true, Ordering::SeqCst);
+                spin_until(
+                    || is_waiting(&pool, 1) || ran_on.lock().is_some(),
+                    "worker one never left the lone runnable",
+                );
+                (thread::current().id(), trigger)
+            }
+        });
+
+        let (first_on, trigger) = first.await.unwrap();
+        trigger.await.unwrap();
+        second.await.unwrap();
+        assert_eq!(first_on, root, "the first task ran elsewhere");
+        assert_eq!(
+            ran_on.lock().unwrap(),
+            root,
+            "the lone runnable was stolen from behind a short poll"
+        );
+    });
+}
+
+/// A spawner's burst runs in parallel with it, its first child included.
+///
+/// Worker one waits for the burst to be queued. It can then start every child
+/// while the spawner stays in its poll, including the first child exported
+/// along with the second.
+#[test]
+fn test_spawn_burst_children_are_stealable_at_once() {
+    /// Tasks the spawner spawns in one poll.
+    const CHILDREN: usize = 8;
+    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        every_worker_waits(&pool).await;
+
+        // Worker one, woken by the burst's first global push, searches only
+        // after this hook.
+        let queued = Arc::new(AtomicBool::new(false));
+        on_next_park(&pool, 1, ParkPoint::AfterMessages, {
+            let queued = queued.clone();
+            move || {
+                spin_until(
+                    || queued.load(Ordering::SeqCst),
+                    "the burst was never queued",
+                )
+            }
+        });
+
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let spawner = context.child("spawner").spawn({
+            let started = started.clone();
+            move |context| async move {
+                let children: Vec<_> = (0..CHILDREN)
+                    .map(|_| {
+                        let started = started.clone();
+                        context.child("child").spawn(move |_| async move {
+                            started.lock().push(thread::current().id());
+                        })
+                    })
+                    .collect();
+                queued.store(true, Ordering::SeqCst);
+                spin_until(
+                    || started.lock().len() == CHILDREN,
+                    "a child of the burst never started",
+                );
+                (thread::current().id(), children)
+            }
+        });
+
+        let (spawner_on, children) = spawner.await.unwrap();
+
+        for child in children {
+            child.await.unwrap();
+        }
+
+        assert!(
+            started.lock().iter().all(|&on| on != spawner_on),
+            "a child ran on its spawner's worker during the spawner's poll"
+        );
+    });
 }
 
 /// A worker returns its search count before it runs callbacks, since callbacks
@@ -6092,7 +6531,7 @@ fn test_root_destructor_after_an_unwind_while_searching_wakes_a_parked_worker() 
 /// itself again and does not wait unpublished with a count held.
 ///
 /// Worker one holds the count of its failed search before publishing until the
-/// root has queued a backlog in its own run queue, then lets the root's worker
+/// root has woken both tasks into its run queue, then lets the root's worker
 /// drain that backlog before the last look's search.
 #[test]
 fn test_failed_search_after_the_last_look_publishes_again() {
@@ -6111,10 +6550,12 @@ fn test_failed_search_after_the_last_look_publishes_again() {
         let searching = Arc::new(AtomicBool::new(false));
         let drain = Arc::new(AtomicBool::new(false));
         let checked = Arc::new(AtomicBool::new(false));
+        let woke = Arc::new(AtomicBool::new(false));
         on_next_park(&pool, 1, ParkPoint::BeforeIdle, {
             let pool = pool.clone();
             let searching = searching.clone();
             let drain = drain.clone();
+            let woke = woke.clone();
             let ran = backlog.ran.clone();
             move || {
                 assert_eq!(
@@ -6129,13 +6570,15 @@ fn test_failed_search_after_the_last_look_publishes_again() {
                         "the root's worker must drain its run queue",
                     );
                 });
+
                 searching.store(true, Ordering::SeqCst);
                 spin_until(
-                    || pool.queue(0).is_stealable(),
+                    || woke.load(Ordering::SeqCst) && pool.queue(0).is_stealable(),
                     "the root must queue a stealable backlog",
                 );
             }
         });
+
         on_next_park(&pool, 1, ParkPoint::BeforeWait, {
             let pool = pool.clone();
             let checked = checked.clone();
@@ -6163,6 +6606,7 @@ fn test_failed_search_after_the_last_look_publishes_again() {
         // count held. Once worker one has taken a count to search, this worker
         // polls both tasks, so the search finds nothing.
         backlog.wake();
+        woke.store(true, Ordering::SeqCst);
         spin_until(
             || drain.load(Ordering::SeqCst),
             "worker one must take a count to search",
@@ -6173,6 +6617,7 @@ fn test_failed_search_after_the_last_look_publishes_again() {
             || checked.load(Ordering::SeqCst),
             "worker one must park again",
         );
+
         for task in backlog.tasks {
             task.await.unwrap();
         }
@@ -6513,6 +6958,145 @@ fn test_due_sleep_fires_beside_a_full_run_queue() {
             spinner.await.unwrap();
         }
     });
+}
+
+/// A task stolen alone runs before another steal can take it, since only a
+/// spawn marks a lone runnable claimable and a steal marks nothing it moves.
+///
+/// Worker one steals the only task, a lone spawn, and holds it after returning
+/// its search count until worker zero has searched and looked before its wait
+/// or has run the task. The task must run on worker one.
+#[test]
+fn test_stolen_task_is_polled_before_another_steal() {
+    Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        every_worker_waits(&pool).await;
+        let thief = Arc::new(Mutex::new(None));
+        let ran_on = Arc::new(Mutex::new(None));
+        let looked = Arc::new(AtomicBool::new(false));
+        on_next_park(&pool, 1, ParkPoint::Took, {
+            let (thief, ran_on, looked) = (thief.clone(), ran_on.clone(), looked.clone());
+            move || {
+                *thief.lock() = Some(thread::current().id());
+                spin_until(
+                    || looked.load(Ordering::SeqCst) || ran_on.lock().is_some(),
+                    "worker zero never looked for work",
+                );
+            }
+        });
+
+        on_next_park(&pool, 0, ParkPoint::BeforeWait, {
+            let looked = looked.clone();
+            move || looked.store(true, Ordering::SeqCst)
+        });
+
+        let task = context.spawn({
+            let ran_on = ran_on.clone();
+            move |_| async move {
+                *ran_on.lock() = Some(thread::current().id());
+            }
+        });
+
+        // A lone spawn wakes no worker, so notify worker one, which steals
+        // it while this root spins. No push or wake follows.
+        pool.mailbox(1).unparker.unpark();
+        spin_until(|| thief.lock().is_some(), "worker one must steal");
+        task.await.unwrap();
+        assert_eq!(
+            *ran_on.lock(),
+            *thief.lock(),
+            "worker zero stole the task back before its first poll"
+        );
+    });
+}
+
+/// The runnables a steal moves keep their order in the thief's run queue, so
+/// the oldest runs first. The root wakes four idle tasks on worker zero, and
+/// worker one, woken by that backlog, waits until all four are queued, then
+/// steals the two oldest. The second wakes itself until the first has run, so
+/// polling it first would let it hold the first back.
+#[test]
+fn test_stolen_runnables_are_polled_oldest_first() {
+    /// Polls after which the second task stops waiting for the first, within
+    /// one batch.
+    const LIMIT: usize = 16;
+    const _: () = assert!(LIMIT < BATCH_SIZE);
+
+    let early = Runner::new(config().with_worker_threads(2)).start(|context| async move {
+        let pool = context.shared.pool.clone();
+        let wakers = Arc::new(Mutex::new([None, None, None, None]));
+        let ran = Arc::new(AtomicBool::new(false));
+        let early = Arc::new(AtomicUsize::new(0));
+
+        // Each task records its waker on its first poll. Then the first
+        // completes and the second waits for it.
+        let tasks: Vec<Handle<()>> = (0..4)
+            .map(|index| {
+                let wakers = wakers.clone();
+                let ran = ran.clone();
+                let early = early.clone();
+                let mut polls = 0;
+                context.child("task").spawn(move |_| {
+                    poll_fn(move |cx| {
+                        polls += 1;
+                        if polls == 1 {
+                            wakers.lock()[index] = Some(cx.waker().clone());
+                            return Poll::Pending;
+                        }
+                        if index != 1 || ran.load(Ordering::SeqCst) {
+                            if index == 0 {
+                                ran.store(true, Ordering::SeqCst);
+                            }
+                            return Poll::Ready(());
+                        }
+                        if early.fetch_add(1, Ordering::SeqCst) + 1 == LIMIT {
+                            return Poll::Ready(());
+                        }
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    })
+                })
+            })
+            .collect();
+        every_worker_waits(&pool).await;
+
+        // Worker one, woken by the second wake's backlog, waits until the
+        // fourth is queued as well.
+        let queued = Arc::new(AtomicBool::new(false));
+        on_next_park(&pool, 1, ParkPoint::AfterMessages, {
+            let queued = queued.clone();
+            move || {
+                spin_until(
+                    || queued.load(Ordering::SeqCst),
+                    "the root must queue four tasks",
+                );
+            }
+        });
+        let wakers: Vec<Waker> = wakers
+            .lock()
+            .iter_mut()
+            .map(|waker| waker.take().expect("every task must be polled once"))
+            .collect();
+        for waker in wakers {
+            waker.wake();
+        }
+        queued.store(true, Ordering::SeqCst);
+
+        // Worker zero spins in this root until the first task ran, so only
+        // worker one can poll the first two.
+        spin_until(
+            || ran.load(Ordering::SeqCst),
+            "worker one must run the first task",
+        );
+        for task in tasks {
+            task.await.unwrap();
+        }
+        early.load(Ordering::SeqCst)
+    });
+    assert_eq!(
+        early, 0,
+        "the second task was polled {early} times before the first"
+    );
 }
 
 /// A worker that steals one task from a backlog of woken tasks offers it to
