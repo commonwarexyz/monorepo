@@ -947,7 +947,7 @@ impl<'a> World<'a> {
 
     fn assert_invariants(&mut self, replica: usize) {
         let action_index = self.actions.len() - 1;
-        let action = self.actions[action_index].clone();
+        let action = self.actions[action_index];
         let fuzz_coordinate = self.fuzz_coordinate;
         let coordinate = || {
             format!("action {action_index} {action:?}, replica {replica}, fuzz {fuzz_coordinate:?}")
@@ -2335,6 +2335,21 @@ impl Scenario {
     fn run(&self) -> (ReplayPlan, DurableOutcome) {
         let fixture = Fixture::new(self.blocks);
         let mut world = World::with_poll_budget(&fixture, self.poll_budget);
+        self.start_and_reject_malformed(&mut world);
+        self.deliver_view(&mut world, View::new(1));
+        self.deliver_early_blocks(&mut world);
+        self.deliver_view(&mut world, View::new(2));
+        self.redeliver_transcripts(&mut world);
+        self.crash_at_signing_barriers(&mut world);
+        self.check_recovery(&mut world);
+
+        let durable = world.durable_outcome();
+        let mut plan = ReplayPlan::new(self.blocks);
+        plan.actions = world.actions;
+        (plan, durable)
+    }
+
+    fn start_and_reject_malformed(&self, world: &mut World<'_>) {
         for replica in 0..REPLICAS {
             world.apply(Action::new(replica, ActionKind::Start));
             world.drive(
@@ -2407,53 +2422,57 @@ impl Scenario {
                 false,
             );
         }
+    }
 
+    fn deliver_view(&self, world: &mut World<'_>, view: View) {
         for (replica, omitted) in REPLICA_PARTICIPANTS.into_iter().enumerate() {
-            let mut votes = (0..HONEST)
-                .filter(|signer| *signer != omitted)
-                .map(|signer| VIEW_ONE_HONEST_VOTES + signer)
-                .collect::<Vec<_>>();
-            votes.push(if self.replicas[replica].byzantine_full {
-                VIEW_ONE_BYZANTINE_FULL
-            } else {
-                VIEW_ONE_BYZANTINE_EMPTY
-            });
-            if self.replicas[replica].reverse_votes {
-                votes.reverse();
-            }
-            if self.replicas[replica].proposal_first {
-                votes.insert(0, VIEW_ONE_LEADER);
-            } else {
-                votes.push(VIEW_ONE_LEADER);
-            }
-            for artifact in &votes {
-                world.apply(Action::new(
-                    replica,
-                    ActionKind::Deliver {
-                        artifact: *artifact,
+            let knobs = &self.replicas[replica];
+            let (proposal, first_vote, byzantine) = match view.get() {
+                1 => (
+                    VIEW_ONE_LEADER,
+                    VIEW_ONE_HONEST_VOTES,
+                    if knobs.byzantine_full {
+                        VIEW_ONE_BYZANTINE_FULL
+                    } else {
+                        VIEW_ONE_BYZANTINE_EMPTY
                     },
-                ));
+                ),
+                2 => (VIEW_TWO_LEADER, VIEW_TWO_VOTES, VIEW_TWO_BYZANTINE_VOTE),
+                _ => unreachable!("the scenario drives two views"),
+            };
+            let mut messages = (0..HONEST)
+                .filter(|signer| *signer != omitted)
+                .map(|signer| first_vote + signer)
+                .collect::<Vec<_>>();
+            messages.push(byzantine);
+            if knobs.reverse_votes {
+                messages.reverse();
             }
-            let verification = order(self.replicas[replica].newest_verification);
+            let index = if knobs.proposal_first {
+                0
+            } else {
+                messages.len()
+            };
+            messages.insert(index, proposal);
+            for artifact in messages {
+                world.apply(Action::new(replica, ActionKind::Deliver { artifact }));
+            }
             world.drive(
                 replica,
                 Until::Quiesce,
-                verification,
+                order(knobs.newest_verification),
                 CompletionOrder::Oldest,
                 false,
             );
-            assert!(world.replicas[replica].driver.runner.inspect().view() >= View::new(2));
-            assert!(
-                world.replicas[replica]
-                    .driver
-                    .runner
-                    .inspect()
-                    .pools()
-                    .iter()
-                    .any(|pool| pool.finalized())
-            );
+            let inspection = world.replicas[replica].driver.runner.inspect();
+            assert!(inspection.view() > view);
+            if view == View::new(1) {
+                assert!(inspection.pools().iter().any(|pool| pool.finalized()));
+            }
         }
+    }
 
+    fn deliver_early_blocks(&self, world: &mut World<'_>) {
         for replica in (0..REPLICAS).step_by(2) {
             let transactions =
                 transaction_order(self.blocks, self.replicas[replica].reverse_blocks);
@@ -2463,45 +2482,9 @@ impl Scenario {
             let verification = order(self.replicas[replica].newest_verification);
             world.drive(replica, Until::Quiesce, verification, verification, false);
         }
-        for (replica, participant) in REPLICA_PARTICIPANTS.into_iter().enumerate() {
-            let mut artifacts = (0..HONEST)
-                .filter(|signer| *signer != participant)
-                .map(|signer| VIEW_TWO_VOTES + signer)
-                .collect::<Vec<_>>();
-            artifacts.push(VIEW_TWO_BYZANTINE_VOTE);
-            if self.replicas[replica].reverse_votes {
-                artifacts.reverse();
-            }
-            if self.replicas[replica].proposal_first {
-                world.apply(Action::new(
-                    replica,
-                    ActionKind::Deliver {
-                        artifact: VIEW_TWO_LEADER,
-                    },
-                ));
-            }
-            for artifact in artifacts {
-                world.apply(Action::new(replica, ActionKind::Deliver { artifact }));
-            }
-            if !self.replicas[replica].proposal_first {
-                world.apply(Action::new(
-                    replica,
-                    ActionKind::Deliver {
-                        artifact: VIEW_TWO_LEADER,
-                    },
-                ));
-            }
-            let verification = order(self.replicas[replica].newest_verification);
-            world.drive(
-                replica,
-                Until::Quiesce,
-                verification,
-                CompletionOrder::Oldest,
-                false,
-            );
-            assert!(world.replicas[replica].driver.runner.inspect().view() >= View::new(3));
-        }
+    }
 
+    fn redeliver_transcripts(&self, world: &mut World<'_>) {
         for (replica, participant) in REPLICA_PARTICIPANTS.into_iter().enumerate() {
             let mut artifacts = vec![
                 VIEW_ONE_LEADER,
@@ -2527,7 +2510,9 @@ impl Scenario {
                 world.apply(Action::new(replica, ActionKind::Deliver { artifact }));
             }
         }
+    }
 
+    fn crash_at_signing_barriers(&self, world: &mut World<'_>) {
         for replica in (0..REPLICAS).rev() {
             let verification = order(self.replicas[replica].newest_verification);
             world.drive(replica, Until::Quiesce, verification, verification, false);
@@ -2570,7 +2555,9 @@ impl Scenario {
             let verification = order(self.replicas[replica].newest_verification);
             world.drive(replica, Until::Quiesce, verification, verification, true);
         }
+    }
 
+    fn check_recovery(&self, world: &mut World<'_>) {
         for (replica, knobs) in self.replicas.iter().enumerate() {
             assert!(
                 !world.replicas[replica]
@@ -2617,11 +2604,6 @@ impl Scenario {
                     .is_empty()
             );
         }
-
-        let durable = world.durable_outcome();
-        let mut plan = ReplayPlan::new(self.blocks);
-        plan.actions = world.actions;
-        (plan, durable)
     }
 }
 
