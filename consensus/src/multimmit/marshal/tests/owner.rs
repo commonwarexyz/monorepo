@@ -7,7 +7,7 @@ use crate::{
         actors::util::Completion,
         marshal::{
             Error, Mailbox,
-            input::{Lane, Message},
+            input::{Feed, Message},
         },
     },
 };
@@ -44,7 +44,8 @@ fn staging_waits_behind_subscriptions_for_room_in_a_full_queue() {
         script.certify([2, 0]);
         let blocks = &script.views[0].blocks[0];
         let (sender, mut queue) = mpsc::channel(1);
-        let (lane, _signal) = Lane::new(CHAINS, 1024);
+        let feed = Feed::new(CHAINS, 1024);
+        let lane = Arc::clone(&feed.lane);
         let mailbox: TestMailbox = Mailbox::new(sender, lane, None, NZUsize!(1));
 
         // One subscription fills the queue and another waits for room.
@@ -133,48 +134,47 @@ fn the_owner_takes_every_ready_request_in_one_turn() {
 }
 
 #[test]
-fn record_backlog_stays_bounded_across_drains() {
+fn record_feed_accepts_exact_fit_and_discards_everything_on_overflow() {
     let mut script = Script::new(42);
     let codec = script.codec();
-    let budget = script.certify([1, 0]).history.encode_size();
-    let (lane, _signal) = Lane::new(CHAINS, budget);
-    for _ in 0..32 {
-        let view = script.certify([1, 0]);
-        lane.report(view.proven(codec, vec![view.history.clone()]));
-    }
-    let fed = lane.take();
-    let held = fed.records.iter().map(|r| r.encode_size()).sum::<usize>();
-    assert!(fed.overflowed);
     let view = script.certify([1, 0]);
-    lane.report(view.proven(codec, vec![view.history.clone()]));
-    let next = lane.take();
-    assert!(next.overflowed && next.records.is_empty());
-    assert!(
-        held <= budget,
-        "held {held} bytes across {} records, budget {budget}",
-        fed.records.len()
-    );
+    let record = &view.history;
+    let single = view.proven(codec, vec![Arc::clone(record)]);
+    let pair = view.proven(codec, vec![Arc::clone(record), Arc::clone(record)]);
+    let bytes = record.encode_size();
+
+    let feed = Feed::new(CHAINS, 2 * bytes);
+    assert_eq!(feed.lane.report(pair.clone()), Feedback::Ok);
+    assert_eq!(feed.lane.take().unwrap().records.len(), 2);
+
+    let feed = Feed::new(CHAINS, 3 * bytes - 1);
+    let reporters = Arc::clone(&feed.lane);
+    let before = Arc::strong_count(record);
+    assert_eq!(feed.lane.report(single.clone()), Feedback::Ok);
+    assert_eq!(reporters.report(pair.clone()), Feedback::Closed);
+    assert_eq!(Arc::strong_count(record), before);
+    assert!(feed.lane.take().is_none());
+    assert_eq!(reporters.report(single), Feedback::Closed);
+    assert!(feed.lane.take().is_none());
 }
 
 #[test]
-fn closed_feed_stops_retaining_records() {
+fn closing_the_feed_releases_queued_records_while_reporters_survive() {
     let mut script = Script::new(42);
     let codec = script.codec();
-    let (lane, signal) = Lane::new(CHAINS, 1024);
-    drop(signal);
-    for _ in 0..8 {
-        let view = script.certify([1, 0]);
-        assert!(matches!(
-            lane.report(view.proven(codec, vec![view.history.clone()])),
-            Feedback::Closed
-        ));
-    }
-    let fed = lane.take();
-    assert!(
-        fed.records.is_empty(),
-        "{} retained after close",
-        fed.records.len()
-    );
+    let view = script.certify([1, 0]);
+    let report = view.proven(codec, vec![Arc::clone(&view.history)]);
+    let feed = Feed::new(CHAINS, view.history.encode_size());
+    let lane = Arc::clone(&feed.lane);
+    let before = Arc::strong_count(&view.history);
+    assert_eq!(lane.report(report.clone()), Feedback::Ok);
+    drop(lane.take().unwrap());
+    assert_eq!(lane.report(report.clone()), Feedback::Ok);
+    assert!(Arc::strong_count(&view.history) > before);
+    drop(feed);
+    assert_eq!(Arc::strong_count(&view.history), before);
+    assert_eq!(lane.report(report), Feedback::Closed);
+    assert!(lane.take().is_none());
 }
 
 #[test]
