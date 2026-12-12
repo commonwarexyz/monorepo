@@ -5,6 +5,7 @@ use crate::{
         config::VERIFIED_BLOCKS_PER_HEIGHT,
         machine::{
             artifact::Dependency,
+            durability::Cursor,
             util::remove_indexed,
             verification::{Observation, VerificationTicket},
         },
@@ -46,8 +47,9 @@ pub(crate) struct ArtifactEntry<S: Scheme, D: Digest> {
     pub(crate) observation: Observation,
     /// The artifact's admission progress.
     pub(crate) state: ArtifactState<D>,
-    /// Set for locally created artifacts, which a rejected dependency never removes.
-    pub(crate) dependency_protected: bool,
+    /// Local artifacts survive rejected dependencies. Their reports wait for the
+    /// last signature staged at creation, even if promotion waits for a parent.
+    pub(crate) local_exposure: Option<Cursor>,
     /// Set while the artifact's view is above the current view and it sits in the future index.
     pub(crate) future: bool,
     /// Set once the view state observed the artifact, so promotion does not observe it again.

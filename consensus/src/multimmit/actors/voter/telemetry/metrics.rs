@@ -4,7 +4,7 @@ use crate::multimmit::{
     actors::metrics::{COUNT_POW2_FROM_ZERO, STAGE_LATENCY, Traffic, WAN_LATENCY, plane_counter},
     machine::{ObservationStatus, PlacementHalts, Rejection, SignRequest},
     scheme::Scheme,
-    types::{Anchor, Artifact, ViewProof},
+    types::{Anchor, ArtifactKind, ViewProof},
 };
 use commonware_cryptography::Digest;
 use commonware_runtime::{
@@ -40,12 +40,12 @@ pub(crate) enum ViewProofKind {
 }
 
 impl ViewProofKind {
-    /// Returns the kind of view proof `artifact` carries, or `None` for other artifacts.
-    pub(crate) const fn of<S: Scheme, D: Digest>(artifact: &Artifact<S, D>) -> Option<Self> {
-        match artifact {
-            Artifact::Nullification(_) => Some(Self::Nullification),
-            Artifact::Vqc(_) => Some(Self::Vqc),
-            Artifact::Lqc(_) => Some(Self::Lqc),
+    /// Projects only the artifact kinds that carry a view proof.
+    pub(crate) const fn of(kind: ArtifactKind) -> Option<Self> {
+        match kind {
+            ArtifactKind::Nullification => Some(Self::Nullification),
+            ArtifactKind::Vqc => Some(Self::Vqc),
+            ArtifactKind::Lqc => Some(Self::Lqc),
             _ => None,
         }
     }
@@ -675,7 +675,7 @@ mod tests {
     use crate::{
         multimmit::{
             mocks::{Bls, Committee},
-            types::ChainId,
+            types::{Artifact, ChainId},
         },
         types::{Participant, View},
     };
@@ -700,14 +700,14 @@ mod tests {
         for artifact in &artifacts {
             let projected = ViewProof::from_artifact(artifact);
             assert_eq!(
-                ViewProofKind::of(artifact),
+                ViewProofKind::of(artifact.kind()),
                 projected.as_ref().map(ViewProofKind::from)
             );
         }
         assert_eq!(
             artifacts
                 .iter()
-                .filter_map(ViewProofKind::of)
+                .filter_map(|artifact| ViewProofKind::of(artifact.kind()))
                 .collect::<Vec<_>>(),
             [
                 ViewProofKind::Nullification,
