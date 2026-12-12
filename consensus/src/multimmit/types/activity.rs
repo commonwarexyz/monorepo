@@ -101,11 +101,16 @@ pub enum Activity<S: Scheme, D: Digest> {
         block: BlockRef<D>,
     },
     /// A leader obtained its first direct finality quorum.
+    ///
+    /// This local observation can count a vote whose reservation is still
+    /// unsynced. After a crash it may be superseded. Use [`Activity::Proven`]
+    /// for portable evidence.
     LeaderFinalized {
         /// Producer-chain tips supported by the first direct finality quorum.
         fact: FinalityFact<D>,
     },
     /// An already-finalized leader's direct finality projection advanced.
+    /// This has the same crash semantics as [`Activity::LeaderFinalized`].
     LeaderFinalityUpdated {
         /// Producer-chain tips supported by the updated direct finality pool.
         fact: FinalityFact<D>,
@@ -114,8 +119,8 @@ pub enum Activity<S: Scheme, D: Digest> {
     ///
     /// Finality of a leader fixes a prefix of the total order: the order its tip-history record
     /// carries, extended by the final sweep toward its finalized tips. Placement only advances.
-    /// It precedes the ordered output of marshal, which still delivers only from portable proofs,
-    /// so it never authorizes delivery.
+    /// This is an immediate local observation. A crash can discard an unsynced
+    /// vote it counted. Marshal authorizes ordered delivery from portable proofs.
     ///
     /// The engine names the blocks of a history opening only when it holds every opening since
     /// the one it last placed; otherwise it advances past them silently. In particular, a
