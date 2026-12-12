@@ -54,6 +54,7 @@ impl<D: Digest> Requests<D> {
         self.heads.contains_key(head)
     }
 
+    #[cfg(test)]
     /// Returns whether nothing is in flight.
     pub(super) fn idle(&self) -> bool {
         self.inflight.is_empty()

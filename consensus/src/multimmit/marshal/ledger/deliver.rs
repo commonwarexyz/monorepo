@@ -236,6 +236,10 @@ where
         if self.asked.requests_head(&block) {
             return;
         }
+        // A local lookup can return a full block. The order and hints retry after appends.
+        if !self.admits(self.limits.max_block_bytes.get() as u64) {
+            return;
+        }
         // The broadcast buffer is local: try it before asking peers.
         let buffer = self.buffer.clone();
         self.buffering.insert(block);
@@ -265,7 +269,7 @@ where
     /// Issues `key` to peers, reserving `reserve` bytes, unless it is in flight. A request over
     /// the byte budget waits, in order, until reservations settle (see [`Self::settle`]).
     ///
-    /// One request always fits, so a maximum-size block is never starved.
+    /// Configuration guarantees that an empty budget fits a complete response.
     pub(super) fn fetch(&mut self, key: Key<H::Digest>, reserve: u64) {
         if self.asked.contains(&key) {
             return;
@@ -280,9 +284,13 @@ where
     /// Returns whether a request reserving `reserve` bytes fits the budget now. Fetched blocks
     /// not yet appended count against it until their append runs.
     fn admits(&self, reserve: u64) -> bool {
-        self.asked.idle()
-            || self.asked.bytes() + self.blocks.pending_bytes(Stream::Bulk) + reserve
-                <= self.limits.max_fetch_bytes.get() as u64
+        reserve <= (self.limits.max_fetch_bytes.get() as u64).saturating_sub(self.fetch_bytes())
+    }
+
+    pub(super) fn fetch_bytes(&self) -> u64 {
+        self.asked.bytes()
+            + self.buffering.len() as u64 * self.limits.max_block_bytes.get() as u64
+            + self.blocks.pending_bytes(Stream::Bulk)
     }
 
     /// Issues a request that fits the budget.
@@ -376,16 +384,18 @@ where
                 blocks,
                 verdict,
             } => {
-                let requested = self.settle(&Key::Blocks { head, len });
-                let explicit = self.fetching.remove(&head);
-                if !requested && !explicit {
+                // Only the exact outstanding range owns a reservation. Charge new blocks to
+                // the append queue before letting any other request spend unused bytes.
+                if !self.asked.settle(&Key::Blocks { head, len }) {
                     let _ = verdict.send(Outcome::Ignored);
                     return Ok(());
                 }
+                self.fetching.remove(&head);
                 self.metrics.fetched_blocks.inc_by(blocks.len() as u64);
                 for block in blocks {
                     self.insert_block(Stream::Bulk, block);
                 }
+                self.issue_deferred();
                 let _ = verdict.send(Outcome::Resolved(Resolution::Complete));
             }
             Delivered::Records {
