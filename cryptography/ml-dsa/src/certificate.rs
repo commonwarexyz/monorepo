@@ -61,7 +61,13 @@ macro_rules! impl_certificate_ml_dsa {
     };
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    )
+))]
 mod tests {
     use super::Certificate;
 

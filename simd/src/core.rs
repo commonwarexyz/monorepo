@@ -337,6 +337,21 @@ pub trait Simd: Copy + Send + Sync + 'static {
     /// `r[i] = (mask[i] & a[i]) | (!mask[i] & b[i])` (bitwise selection).
     fn u32_select(self, mask: Self::U32, a: Self::U32, b: Self::U32) -> Self::U32;
 
+    /// `r[i] = (a[i] * b[i]) mod 2^32`.
+    fn u32_mul(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// `r[i] = a[2*i] * b[2*i]` (full 64-bit product of the even lanes).
+    fn u32_mul_even(self, a: Self::U32, b: Self::U32) -> Self::U64;
+
+    /// `r[i] = a[2*i+1] * b[2*i+1]` (full 64-bit product of the odd lanes).
+    fn u32_mul_odd(self, a: Self::U32, b: Self::U32) -> Self::U64;
+
+    /// `r[i] = min(a[i], b[i])`.
+    fn u32_min(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// `r[i] = max(a[i], b[i])`.
+    fn u32_max(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
     /// `r[i] = value[indices[i] mod Self::U32_LANES]`.
     ///
     /// Every index value is valid. Build the index vector once with [`Self::u32_load`] and
@@ -611,6 +626,10 @@ pub trait X86V4C: Simd {
 
     /// `r[4*g..4*g+4] = [a[4*g], a[4*g+1], b[4*g], b[4*g+1]]` for `0 <= g < 4`.
     fn u32_unpacklo64(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// Let `k_0 < k_1 < ... < k_(n-1)` be the indices `i` with `bit(mask[i], 31) = 1`.
+    /// `r[j] = value[k_j]` for `j < n`, and `r[j] = 0` for `n <= j < 16` (VPCOMPRESSD).
+    fn u32_compress(self, value: Self::U32, mask: Self::U32) -> Self::U32;
 }
 
 /// Armv9-A with SVE2 instruction profile implemented by native and emulated backend tokens.
@@ -738,6 +757,13 @@ pub trait Neon: Simd {
 
     /// `r[i] = (acc[i] + a[i] * b[i]) mod 2^64` for `0 <= i < 2`.
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64;
+
+    /// Let `s(x) = x` if `x < 2^31`, otherwise `x - 2^32` (the lane as a two's complement
+    /// integer). `r[i] = floor(2 * s(a[i]) * s(b[i]) / 2^32) mod 2^32`, except that
+    /// `r[i] = 2^31 - 1` if `a[i] = b[i] = 2^31` (SQDMULH).
+    ///
+    /// For `a[i], b[i] < 2^31`, `r[i] = floor(a[i] * b[i] / 2^31)`.
+    fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32;
 }
 
 /// Equivalent algorithm paths selected by a concrete backend token.

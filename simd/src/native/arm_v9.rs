@@ -380,6 +380,31 @@ impl Simd for NativeArmV9 {
     }
 
     #[inline]
+    fn u32_mul(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        self.0.u32_mul(a, b)
+    }
+
+    #[inline]
+    fn u32_mul_even(self, a: Self::U32, b: Self::U32) -> Self::U64 {
+        self.0.u32_mul_even(a, b)
+    }
+
+    #[inline]
+    fn u32_mul_odd(self, a: Self::U32, b: Self::U32) -> Self::U64 {
+        self.0.u32_mul_odd(a, b)
+    }
+
+    #[inline]
+    fn u32_min(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        self.0.u32_min(a, b)
+    }
+
+    #[inline]
+    fn u32_max(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        self.0.u32_max(a, b)
+    }
+
+    #[inline]
     fn u32_permute(self, value: Self::U32, indices: Self::U32) -> Self::U32 {
         self.0.u32_permute(value, indices)
     }
@@ -596,6 +621,11 @@ impl Neon for NativeArmV9 {
     #[inline]
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         self.0.u32_widen_madd(acc, a, b)
+    }
+
+    #[inline]
+    fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        self.0.u32_doubling_mul_high(a, b)
     }
 }
 

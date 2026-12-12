@@ -188,6 +188,19 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
+    #[inline]
+    fn u32_compress(self, value: Self::U32, mask: Self::U32) -> Self::U32 {
+        let mut result = [0; 16];
+        let kept = value
+            .into_iter()
+            .zip(mask)
+            .filter(|(_, mask)| mask >> 31 == 1);
+        for (lane, (value, _)) in result.iter_mut().zip(kept) {
+            *lane = value;
+        }
+        result
+    }
+
     fn u8_gf_mul(self, a: Self::U8, b: Self::U8) -> Self::U8 {
         core::array::from_fn(|i| {
             let mut a = a[i];
@@ -563,6 +576,57 @@ mod tests {
         assert_eq!(longs(simd, av), a);
         assert_eq!(longs(simd, bv), b);
         assert_eq!(longs(simd, cv), c);
+    }
+
+    fn u32_compress<S: X86V4C>(simd: S) {
+        let value: Vec<u32> = (0..16)
+            .map(|i| 0x9e37_79b9u32.wrapping_mul(i + 1))
+            .collect();
+        let compress = |mask: &[u32]| {
+            words(
+                simd,
+                simd.u32_compress(simd.u32_load(&value), simd.u32_load(mask)),
+            )
+        };
+
+        // The top bit of a lane of the mask selects the lane of the value at the same index, and
+        // the selected lanes keep their order.
+        for selection in [
+            0u16,
+            1,
+            1 << 15,
+            0xaaaa,
+            0x5555,
+            0x8001,
+            0x7ffe,
+            0xf0f0,
+            u16::MAX,
+        ] {
+            for other_bits in [0, u32::MAX >> 1, 0x1234_5678] {
+                let mask: Vec<u32> = (0..16)
+                    .map(|i| u32::from(selection >> i & 1) << 31 | other_bits)
+                    .collect();
+                let mut expected: Vec<u32> = (0..16)
+                    .filter(|i| selection >> i & 1 == 1)
+                    .map(|i| value[i])
+                    .collect();
+                expected.resize(16, 0);
+                assert_eq!(compress(&mask), expected, "selection {selection:#06x}");
+            }
+        }
+    }
+
+    #[test]
+    fn u32_compress_contracts() {
+        u32_compress(EmulatedX86V4C);
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[test]
+    fn native_u32_compress_contracts() {
+        if let Some(simd) = crate::native::NativeX86V4C::new() {
+            u32_compress(simd);
+        }
     }
 
     #[test]

@@ -1,4 +1,3 @@
-use super::Selected;
 #[cfg(not(feature = "std"))]
 use alloc::sync::Arc;
 use bytes::BufMut;
@@ -23,9 +22,9 @@ use zeroize::Zeroizing;
 
 pub(super) const SEED_LENGTH: usize = 32;
 
-/// A FIPS 204 parameter set.
+/// A FIPS 204 parameter set, on one implementation of FIPS 204.
 ///
-/// The trait is sealed, so [MlDsa44], [MlDsa65], and [MlDsa87] are its only implementations.
+/// The trait is sealed, so the variants of this crate are its only implementations.
 pub trait Variant: Clone + Send + Sync + Hash + Ord + Debug + 'static + private::Sealed {
     /// Encoded public key `rho || t1`.
     type PublicKey: Array;
@@ -68,48 +67,9 @@ pub(super) mod private {
 
     /// Parameters of a [super::Variant] that only this crate uses.
     pub trait Sealed: Sized {
-        /// Implementation of FIPS 204 that this target signs and verifies with.
+        /// Implementation of FIPS 204 that signs and verifies.
         type Backend: Backend<Self>;
     }
-}
-
-/// ML-DSA-44, NIST security category 2.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct MlDsa44 {}
-
-impl Variant for MlDsa44 {
-    type PublicKey = FixedBytes<1312>;
-    type Signature = FixedBytes<2420>;
-}
-
-impl private::Sealed for MlDsa44 {
-    type Backend = Selected;
-}
-
-/// ML-DSA-65, NIST security category 3.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct MlDsa65 {}
-
-impl Variant for MlDsa65 {
-    type PublicKey = FixedBytes<1952>;
-    type Signature = FixedBytes<3309>;
-}
-
-impl private::Sealed for MlDsa65 {
-    type Backend = Selected;
-}
-
-/// ML-DSA-87, NIST security category 5.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct MlDsa87 {}
-
-impl Variant for MlDsa87 {
-    type PublicKey = FixedBytes<2592>;
-    type Signature = FixedBytes<4627>;
-}
-
-impl private::Sealed for MlDsa87 {
-    type Backend = Selected;
 }
 
 /// ML-DSA private key of the parameter set `V`.
@@ -422,21 +382,137 @@ macro_rules! impl_fixed_array {
     )+};
 }
 
-impl_fixed_array!(
-    PublicKey<MlDsa44>,
-    Signature<MlDsa44>,
-    PublicKey<MlDsa65>,
-    Signature<MlDsa65>,
-    PublicKey<MlDsa87>,
-    Signature<MlDsa87>,
+/// Defines the variant `$name`: the parameter set whose public key and signature take `$pk` and
+/// `$sig` bytes, on the implementation `$backend`.
+macro_rules! variant {
+    ($(#[$doc:meta])* $name:ident, $backend:ty, $pk:literal, $sig:literal) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct $name {}
+
+        impl Variant for $name {
+            type PublicKey = FixedBytes<$pk>;
+            type Signature = FixedBytes<$sig>;
+        }
+
+        impl private::Sealed for $name {
+            type Backend = $backend;
+        }
+
+        impl_fixed_array!(PublicKey<$name>, Signature<$name>);
+    };
+}
+
+/// Implementation of FIPS 204 that [MlDsa44], [MlDsa65], and [MlDsa87] run.
+#[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
+type Platform = crate::aws_lc::AwsLc;
+
+/// Implementation of FIPS 204 that [MlDsa44], [MlDsa65], and [MlDsa87] run.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+type Platform = crate::rustcrypto::RustCrypto;
+
+#[cfg(any(
+    feature = "std",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+variant!(
+    /// ML-DSA-44, NIST security category 2, on aws-lc on x86_64 and aarch64 and on the `ml-dsa`
+    /// crate on other targets.
+    MlDsa44,
+    Platform,
+    1312,
+    2420
+);
+
+#[cfg(any(
+    feature = "std",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+variant!(
+    /// ML-DSA-65, NIST security category 3, on aws-lc on x86_64 and aarch64 and on the `ml-dsa`
+    /// crate on other targets.
+    MlDsa65,
+    Platform,
+    1952,
+    3309
+);
+
+#[cfg(any(
+    feature = "std",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+variant!(
+    /// ML-DSA-87, NIST security category 5, on aws-lc on x86_64 and aarch64 and on the `ml-dsa`
+    /// crate on other targets.
+    MlDsa87,
+    Platform,
+    2592,
+    4627
+);
+
+// The variants on the implementation of this crate, which `native` exports.
+commonware_macros::stability_scope!(WIP {
+    pub(crate) mod native {
+        use super::*;
+
+        variant!(
+            /// ML-DSA-44, NIST security category 2, on the implementation of this crate.
+            MlDsa44,
+            crate::native::Native,
+            1312,
+            2420
+        );
+
+        variant!(
+            /// ML-DSA-65, NIST security category 3, on the implementation of this crate.
+            MlDsa65,
+            crate::native::Native,
+            1952,
+            3309
+        );
+
+        variant!(
+            /// ML-DSA-87, NIST security category 5, on the implementation of this crate.
+            MlDsa87,
+            crate::native::Native,
+            2592,
+            4627
+        );
+    }
+});
+
+// The tests run the `ml-dsa` crate through these variants on targets where the variants of the
+// crate run aws-lc.
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+variant!(
+    /// ML-DSA-44 on the `ml-dsa` crate.
+    MlDsa44RustCrypto,
+    crate::rustcrypto::RustCrypto,
+    1312,
+    2420
+);
+
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+variant!(
+    /// ML-DSA-65 on the `ml-dsa` crate.
+    MlDsa65RustCrypto,
+    crate::rustcrypto::RustCrypto,
+    1952,
+    3309
+);
+
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
+variant!(
+    /// ML-DSA-87 on the `ml-dsa` crate.
+    MlDsa87RustCrypto,
+    crate::rustcrypto::RustCrypto,
+    2592,
+    4627
 );
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    use crate::aws_lc;
-    use crate::rustcrypto;
     use commonware_codec::{DecodeExt, Encode};
     use commonware_cryptography::{Signer as _, Verifier as _};
     use commonware_formatting::{from_hex, hex};
@@ -444,93 +520,92 @@ mod tests {
     use core::marker::PhantomData;
     use rand_core::Rng as _;
     use rstest::rstest;
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     use sha3::{
-        Shake256,
-        digest::{ExtendableOutput as _, Update as _, XofReader as _},
+        Digest as _, Sha3_256, Shake128, Shake256,
+        digest::{ExtendableOutput as _, Update as _, XofReader},
     };
 
     const NAMESPACE: &[u8] = b"test-namespace";
     const MESSAGE: &[u8] = b"test-message";
 
-    /// NIST ACVP vectors of a parameter set.
-    trait Vectors: Variant {
-        /// Key generation cases as `seed:pk:sk`.
-        const KEY_GEN: &'static str;
+    /// Test vectors and layout of a parameter set. Every variant of the parameter set must pass
+    /// the vectors.
+    struct Set {
+        /// NIST ACVP key generation cases as `seed:pk:sk`.
+        key_gen: &'static str,
 
-        /// Deterministic, external, pure signing cases as `sk:pk:context:message:signature`, one
-        /// of them with an empty context.
-        const SIGN: &'static str;
+        /// NIST ACVP deterministic, external, pure signing cases as
+        /// `sk:pk:context:message:signature`, one of them with an empty context.
+        sign: &'static str,
+
+        /// SHA3-256 of the outputs of [known_answers], recorded from aws-lc and the `ml-dsa`
+        /// crate.
+        known_answers: &'static str,
+
+        /// Most hint indices a signature holds (`omega`).
+        omega: usize,
+
+        /// Polynomials of the private vectors `s2` and `t0`, which a hint covers (`k`).
+        k: usize,
+
+        /// Polynomials of the private vector `s1` (`l`).
+        l: usize,
+
+        /// Largest coefficient of the private vectors `s1` and `s2` (`eta`).
+        eta: u32,
     }
 
-    impl Vectors for MlDsa44 {
+    const ML_DSA_44: Set = Set {
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204/internalProjection.json
         // ML-DSA-44 group (tgId 1), tcId 1 and 2.
-        const KEY_GEN: &'static str = include_str!("test_vectors/44/key_gen.txt");
+        key_gen: include_str!("test_vectors/44/key_gen.txt"),
 
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-sigGen-FIPS204/internalProjection.json
         // ML-DSA-44 deterministic, external, pure group (tgId 1), tcId 6 and 8 (empty context).
-        const SIGN: &'static str = include_str!("test_vectors/44/sign.txt");
-    }
+        sign: include_str!("test_vectors/44/sign.txt"),
 
-    impl Vectors for MlDsa65 {
+        known_answers: "fa4b332f903c14d4c9b99345785c348889e8b6a4616fe5d6e3b9da8824709ca6",
+        omega: 80,
+        k: 4,
+        l: 4,
+        eta: 2,
+    };
+
+    const ML_DSA_65: Set = Set {
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204/internalProjection.json
         // ML-DSA-65 group (tgId 2), tcId 26 and 27.
-        const KEY_GEN: &'static str = include_str!("test_vectors/65/key_gen.txt");
+        key_gen: include_str!("test_vectors/65/key_gen.txt"),
 
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-sigGen-FIPS204/internalProjection.json
         // ML-DSA-65 deterministic, external, pure group (tgId 3), tcId 32 and 45 (empty context).
-        const SIGN: &'static str = include_str!("test_vectors/65/sign.txt");
-    }
+        sign: include_str!("test_vectors/65/sign.txt"),
 
-    impl Vectors for MlDsa87 {
+        known_answers: "584d07d42b7bb61966e5e3aad1530801031115a7d7039b3572c9afd89ab3377a",
+        omega: 55,
+        k: 6,
+        l: 5,
+        eta: 4,
+    };
+
+    const ML_DSA_87: Set = Set {
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-keyGen-FIPS204/internalProjection.json
         // ML-DSA-87 group (tgId 3), tcId 51 and 52.
-        const KEY_GEN: &'static str = include_str!("test_vectors/87/key_gen.txt");
+        key_gen: include_str!("test_vectors/87/key_gen.txt"),
 
         // Source: https://github.com/usnistgov/ACVP-Server/blob/c719d09ba78c58c8a2083f0967c23fafb2e088bc/gen-val/json-files/ML-DSA-sigGen-FIPS204/internalProjection.json
         // ML-DSA-87 deterministic, external, pure group (tgId 5), tcId 65 and 66 (empty context).
-        const SIGN: &'static str = include_str!("test_vectors/87/sign.txt");
-    }
+        sign: include_str!("test_vectors/87/sign.txt"),
 
-    /// FIPS 204 parameters that fix the layout of a private key and of a signature's hint.
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    trait Layout: Variant {
-        /// Most hint indices a signature holds (`omega`).
-        const OMEGA: usize;
+        known_answers: "c7bb76d5127cffc23a390668ff8dac2d7e41afa8924322b800756b8cb4e661e5",
+        omega: 75,
+        k: 8,
+        l: 7,
+        eta: 2,
+    };
 
-        /// Polynomials of the private vectors `s2` and `t0`, which a hint covers (`k`).
-        const K: usize;
-
-        /// Polynomials of the private vector `s1` (`l`).
-        const L: usize;
-
-        /// Largest coefficient of the private vectors `s1` and `s2` (`eta`).
-        const ETA: u32;
-    }
-
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    impl Layout for MlDsa44 {
-        const OMEGA: usize = 80;
-        const K: usize = 4;
-        const L: usize = 4;
-        const ETA: u32 = 2;
-    }
-
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    impl Layout for MlDsa65 {
-        const OMEGA: usize = 55;
-        const K: usize = 6;
-        const L: usize = 5;
-        const ETA: u32 = 4;
-    }
-
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    impl Layout for MlDsa87 {
-        const OMEGA: usize = 75;
-        const K: usize = 8;
-        const L: usize = 7;
-        const ETA: u32 = 2;
+    /// A variant and the test vectors and layout of its parameter set.
+    trait Vectors: Variant {
+        const SET: &'static Set;
     }
 
     /// Decodes the colon-separated hex fields of a vector line.
@@ -540,6 +615,18 @@ mod tests {
             .map(|field| from_hex(field).unwrap())
             .collect();
         fields.try_into().unwrap()
+    }
+
+    /// Returns the hex of the SHA3-256 of `bytes`.
+    fn digest(bytes: &[u8]) -> String {
+        hex(&Sha3_256::digest(bytes))
+    }
+
+    /// Returns a number below `bound` read from `draws`.
+    fn index(draws: &mut impl XofReader, bound: usize) -> usize {
+        let mut bytes = [0u8; 8];
+        draws.read(&mut bytes);
+        (u64::from_le_bytes(bytes) % bound as u64) as usize
     }
 
     /// Checks that `value` round trips through its fixed-size encoding and that one byte fewer or
@@ -562,38 +649,15 @@ mod tests {
     }
 
     /// Checks that a signature verifies under the signer's key, namespace, and message.
-    #[rstest]
-    // NIST security category 2
-    #[case::ml_dsa_44(PhantomData::<MlDsa44>)]
-    // NIST security category 3
-    #[case::ml_dsa_65(PhantomData::<MlDsa65>)]
-    // NIST security category 5
-    #[case::ml_dsa_87(PhantomData::<MlDsa87>)]
-    fn sign_verify<V: Variant>(#[case] _variant: PhantomData<V>) {
+    fn sign_verify<V: Variant>() {
         let signer = PrivateKey::<V>::from_seed(0);
         let signature = signer.sign(NAMESPACE, MESSAGE);
         assert!(signer.public_key().verify(NAMESPACE, MESSAGE, &signature));
     }
 
     /// Checks that verification fails when the namespace, message, signature, or key differs from
-    /// the ones used to sign, under every parameter set.
-    #[rstest]
-    // Another namespace
-    #[case::namespace(b"other-namespace", MESSAGE, false, 0)]
-    // Another message
-    #[case::message(NAMESPACE, b"other-message", false, 0)]
-    // One flipped bit in the signature
-    #[case::signature(NAMESPACE, MESSAGE, true, 0)]
-    // Another signer's key
-    #[case::key(NAMESPACE, MESSAGE, false, 1)]
-    fn rejects_mismatch<V: Variant>(
-        #[case] namespace: &[u8],
-        #[case] message: &[u8],
-        #[case] flip: bool,
-        #[case] verifier: u64,
-        #[values(PhantomData::<MlDsa44>, PhantomData::<MlDsa65>, PhantomData::<MlDsa87>)]
-        _variant: PhantomData<V>,
-    ) {
+    /// the ones used to sign.
+    fn rejects_mismatch<V: Variant>(namespace: &[u8], message: &[u8], flip: bool, verifier: u64) {
         let mut signature = PrivateKey::<V>::from_seed(0).sign(NAMESPACE, MESSAGE);
         if flip {
             let mut raw = signature.to_vec();
@@ -606,14 +670,7 @@ mod tests {
 
     /// Checks that every output comes from the RNG alone. The same stream reproduces the key and
     /// its signatures, another stream changes both, and the key encodes the 32 bytes drawn.
-    #[rstest]
-    // NIST security category 2
-    #[case::ml_dsa_44(PhantomData::<MlDsa44>)]
-    // NIST security category 3
-    #[case::ml_dsa_65(PhantomData::<MlDsa65>)]
-    // NIST security category 5
-    #[case::ml_dsa_87(PhantomData::<MlDsa87>)]
-    fn deterministic<V: Variant>(#[case] _variant: PhantomData<V>) {
+    fn deterministic<V: Variant>() {
         // The same stream reproduces the key and another stream changes it
         let key = PrivateKey::<V>::random(TestRng::new(1));
         let same = PrivateKey::<V>::random(TestRng::new(1));
@@ -637,58 +694,16 @@ mod tests {
     }
 
     /// Checks that every type round trips through its encoding and rejects other lengths.
-    #[rstest]
-    // NIST security category 2
-    #[case::ml_dsa_44(PhantomData::<MlDsa44>)]
-    // NIST security category 3
-    #[case::ml_dsa_65(PhantomData::<MlDsa65>)]
-    // NIST security category 5
-    #[case::ml_dsa_87(PhantomData::<MlDsa87>)]
-    fn codec<V: Variant>(#[case] _variant: PhantomData<V>) {
+    fn codec<V: Variant>() {
         let key = PrivateKey::<V>::from_seed(0);
         check_codec(&key);
         check_codec(&key.public_key());
         check_codec(&key.sign(NAMESPACE, MESSAGE));
     }
 
-    /// Checks the byte array conversions of a public key and a signature. Any bytes of the
-    /// encoded size convert to either.
-    #[test]
-    fn fixed_array() {
-        let key = PrivateKey::<MlDsa44>::from_seed(0);
-
-        // A public key converts to its encoding and back
-        let public_key = key.public_key();
-        let raw: [u8; 1312] = (&public_key).into();
-        assert_eq!(raw[..], *public_key.as_ref());
-        assert_eq!(PublicKey::<MlDsa44>::from(&raw), public_key);
-        assert_eq!(
-            PublicKey::<MlDsa44>::try_from(&raw[..]).unwrap(),
-            public_key
-        );
-        assert!(PublicKey::<MlDsa44>::try_from(&raw[1..]).is_err());
-        assert_eq!(<[u8; 1312]>::from(public_key), raw);
-
-        // A signature converts to its encoding and back
-        let signature = key.sign(NAMESPACE, MESSAGE);
-        let raw: [u8; 2420] = (&signature).into();
-        assert_eq!(raw[..], *signature.as_ref());
-        assert_eq!(Signature::<MlDsa44>::from(&raw), signature);
-        assert_eq!(Signature::<MlDsa44>::try_from(&raw[..]).unwrap(), signature);
-        assert!(Signature::<MlDsa44>::try_from(&raw[1..]).is_err());
-        assert_eq!(<[u8; 2420]>::from(signature), raw);
-    }
-
     /// Checks that formatting a private key reveals nothing and that a public key and a signature
     /// format as the hex of their encodings.
-    #[rstest]
-    // NIST security category 2
-    #[case::ml_dsa_44(PhantomData::<MlDsa44>)]
-    // NIST security category 3
-    #[case::ml_dsa_65(PhantomData::<MlDsa65>)]
-    // NIST security category 5
-    #[case::ml_dsa_87(PhantomData::<MlDsa87>)]
-    fn formatting<V: Variant>(#[case] _variant: PhantomData<V>) {
+    fn formatting<V: Variant>() {
         let key = PrivateKey::<V>::from_seed(0);
         assert_eq!(format!("{:?}", key), "PrivateKey(Secret([REDACTED]))");
         assert_eq!(format!("{}", key), "PrivateKey(Secret([REDACTED]))");
@@ -703,87 +718,55 @@ mod tests {
     }
 
     /// Checks that a private key converts to its public key.
-    #[rstest]
-    // NIST security category 2
-    #[case::ml_dsa_44(PhantomData::<MlDsa44>)]
-    // NIST security category 3
-    #[case::ml_dsa_65(PhantomData::<MlDsa65>)]
-    // NIST security category 5
-    #[case::ml_dsa_87(PhantomData::<MlDsa87>)]
-    fn from_private_key_to_public_key<V: Variant>(#[case] _variant: PhantomData<V>) {
+    fn from_private_key_to_public_key<V: Variant>() {
         let key = PrivateKey::<V>::from_seed(0);
         assert_eq!(key.public_key(), PublicKey::<V>::from(key));
     }
 
-    /// Tests the backend `$backend` against the NIST ACVP vectors of every parameter set.
-    macro_rules! backend_tests {
-        ($name:ident, $backend:ty) => {
-            mod $name {
-                use super::*;
-
-                /// Checks key generation from the seed against NIST ACVP vectors.
-                #[rstest]
-                // NIST security category 2
-                #[case::ml_dsa_44(PhantomData::<MlDsa44>)]
-                // NIST security category 3
-                #[case::ml_dsa_65(PhantomData::<MlDsa65>)]
-                // NIST security category 5
-                #[case::ml_dsa_87(PhantomData::<MlDsa87>)]
-                fn acvp_key_gen<V: Vectors>(#[case] _variant: PhantomData<V>)
-                where
-                    $backend: Backend<V>,
-                {
-                    assert_eq!(V::KEY_GEN.lines().count(), 2);
-                    for line in V::KEY_GEN.lines() {
-                        let [seed, public_key, signing_key] = fields(line);
-                        let seed: [u8; SEED_LENGTH] = seed.try_into().unwrap();
-                        let (key, derived) = <$backend as Backend<V>>::expand(&seed);
-                        assert_eq!(derived, public_key);
-                        assert_eq!(<$backend as Backend<V>>::encode(&key), signing_key);
-                    }
-                }
-
-                /// Checks deterministic pure ML-DSA signing and verification against NIST ACVP
-                /// vectors, covering both empty and non-empty contexts.
-                #[rstest]
-                // NIST security category 2
-                #[case::ml_dsa_44(PhantomData::<MlDsa44>)]
-                // NIST security category 3
-                #[case::ml_dsa_65(PhantomData::<MlDsa65>)]
-                // NIST security category 5
-                #[case::ml_dsa_87(PhantomData::<MlDsa87>)]
-                fn acvp_sign<V: Vectors>(#[case] _variant: PhantomData<V>)
-                where
-                    $backend: Backend<V>,
-                {
-                    let mut empty_contexts = 0;
-                    for line in V::SIGN.lines() {
-                        let [signing_key, public_key, context, message, expected] = fields(line);
-                        let key = <$backend as Backend<V>>::decode(&signing_key);
-                        let signature = <$backend as Backend<V>>::sign(&key, &context, &message);
-                        assert_eq!(signature, expected);
-                        assert!(<$backend as Backend<V>>::verify(
-                            &public_key,
-                            &context,
-                            &message,
-                            &signature
-                        ));
-                        if context.is_empty() {
-                            empty_contexts += 1;
-                        }
-                    }
-                    assert_eq!(empty_contexts, 1);
-                }
-            }
-        };
+    /// Checks key generation from the seed against NIST ACVP vectors.
+    fn acvp_key_gen<V: Vectors>() {
+        assert_eq!(V::SET.key_gen.lines().count(), 2);
+        for line in V::SET.key_gen.lines() {
+            let [seed, public_key, signing_key] = fields(line);
+            let seed: [u8; SEED_LENGTH] = seed.try_into().unwrap();
+            let (key, derived) = V::Backend::expand(&seed);
+            assert_eq!(derived, public_key);
+            assert_eq!(V::Backend::encode(&key), signing_key);
+        }
     }
 
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    backend_tests!(on_aws_lc, aws_lc::AwsLc);
-    backend_tests!(on_rustcrypto, rustcrypto::RustCrypto);
+    /// Checks deterministic pure ML-DSA signing and verification against NIST ACVP vectors,
+    /// covering both empty and non-empty contexts.
+    fn acvp_sign<V: Vectors>() {
+        let mut empty_contexts = 0;
+        for line in V::SET.sign.lines() {
+            let [signing_key, public_key, context, message, expected] = fields(line);
+            let key = V::Backend::decode(&signing_key);
+            let signature = V::Backend::sign(&key, &context, &message);
+            assert_eq!(signature, expected);
+            assert!(V::Backend::verify(
+                &public_key,
+                &context,
+                &message,
+                &signature
+            ));
+            if context.is_empty() {
+                empty_contexts += 1;
+            }
+        }
+        assert_eq!(empty_contexts, 1);
+    }
 
-    /// Checks that the two backends derive the same keys, make the same signatures, and accept
-    /// and reject the same signatures and public keys.
+    /// Checks eight key pairs and their signatures against the digest of the outputs that aws-lc
+    /// and the `ml-dsa` crate give, so that every implementation of the crate derives the same
+    /// keys, makes the same signatures, and accepts and rejects the same signatures and public
+    /// keys.
+    ///
+    /// Each case draws a seed and a message from SHAKE128 and records the key pair, the signatures
+    /// under three contexts, and whether verification accepts each small change to the hint of
+    /// the signature under the empty context. It also checks that verification rejects the
+    /// signatures under another context, with one bit flipped, or with two indices of one
+    /// polynomial of the hint out of order.
     ///
     /// A signature ends with its hint, the one part FIPS 204 must restrict to a single encoding:
     ///
@@ -792,124 +775,79 @@ mod tests {
     ///              ^ indices of polynomial 0, 1, ...       ^ indices used after
     ///                in increasing order, then zeros         each polynomial
     /// ```
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    #[rstest]
-    // NIST security category 2
-    #[case::ml_dsa_44(PhantomData::<MlDsa44>)]
-    // NIST security category 3
-    #[case::ml_dsa_65(PhantomData::<MlDsa65>)]
-    // NIST security category 5
-    #[case::ml_dsa_87(PhantomData::<MlDsa87>)]
-    fn backends_agree<V: Layout>(#[case] _variant: PhantomData<V>)
-    where
-        aws_lc::AwsLc: Backend<V>,
-        rustcrypto::RustCrypto: Backend<V>,
-    {
-        let mut rng = TestRng::new(0);
+    fn known_answers<V: Vectors>() {
+        let mut draws = Shake128::default();
+        draws.update(b"known answers");
+        let mut draws = draws.finalize_xof();
+        let mut transcript = Vec::new();
         let mut swaps = 0;
         for _ in 0..8 {
-            // The same seed yields the same key pair
+            // Key generation
             let mut seed = [0u8; SEED_LENGTH];
-            rng.fill_bytes(&mut seed);
-            let (aws_key, public_key) = <aws_lc::AwsLc as Backend<V>>::expand(&seed);
-            let (rust_key, rust_public_key) = <rustcrypto::RustCrypto as Backend<V>>::expand(&seed);
-            assert_eq!(public_key, rust_public_key);
-            assert_eq!(
-                <aws_lc::AwsLc as Backend<V>>::encode(&aws_key),
-                <rustcrypto::RustCrypto as Backend<V>>::encode(&rust_key)
-            );
+            draws.read(&mut seed);
+            let (key, public_key) = V::Backend::expand(&seed);
+            transcript.extend_from_slice(&public_key);
+            transcript.extend_from_slice(&V::Backend::encode(&key));
 
-            // The same key, context, and message yield the same signature and verify identically
-            // across empty and custom contexts.
-            let mut message = vec![0u8; (rng.next_u32() % 256) as usize];
-            rng.fill_bytes(&mut message);
+            // Signatures under empty and custom contexts, which verify only under their context
+            let mut message = vec![0u8; index(&mut draws, 256)];
+            draws.read(&mut message);
             for context in [&[][..], b"context", &[7u8; 255]] {
-                let sig = <aws_lc::AwsLc as Backend<V>>::sign(&aws_key, context, &message);
-                assert_eq!(
-                    sig,
-                    <rustcrypto::RustCrypto as Backend<V>>::sign(&rust_key, context, &message)
-                );
-                assert!(<aws_lc::AwsLc as Backend<V>>::verify(
+                let signature = V::Backend::sign(&key, context, &message);
+                assert!(V::Backend::verify(
                     &public_key,
                     context,
                     &message,
-                    &sig
+                    &signature
                 ));
-                assert!(<rustcrypto::RustCrypto as Backend<V>>::verify(
-                    &public_key,
-                    context,
-                    &message,
-                    &sig
-                ));
-
-                // Reject verifying under a different context.
                 let wrong_context = if context.is_empty() {
                     &b"x"[..]
                 } else {
                     &[][..]
                 };
-                assert!(!<aws_lc::AwsLc as Backend<V>>::verify(
+                assert!(!V::Backend::verify(
                     &public_key,
                     wrong_context,
                     &message,
-                    &sig
+                    &signature
                 ));
-                assert!(!<rustcrypto::RustCrypto as Backend<V>>::verify(
-                    &public_key,
-                    wrong_context,
-                    &message,
-                    &sig
-                ));
+                transcript.extend_from_slice(&signature);
             }
-
-            // Both accept the signature under an empty context
-            let signature = <aws_lc::AwsLc as Backend<V>>::sign(&aws_key, &[], &message);
-            let agree = |public_key: &[u8], signature: &[u8]| {
-                let accepted =
-                    <aws_lc::AwsLc as Backend<V>>::verify(public_key, &[], &message, signature);
-                assert_eq!(
-                    accepted,
-                    <rustcrypto::RustCrypto as Backend<V>>::verify(
-                        public_key,
-                        &[],
-                        &message,
-                        signature
-                    )
-                );
-                accepted
+            let signature = V::Backend::sign(&key, &[], &message);
+            let verify = |public_key: &[u8], signature: &[u8]| {
+                V::Backend::verify(public_key, &[], &message, signature)
             };
-            assert!(agree(&public_key, &signature));
 
-            // Both reject one flipped bit anywhere in the signature or the public key
+            // One flipped bit anywhere in the signature or the public key
             for _ in 0..64 {
                 let mut flipped = signature.clone();
-                let bit = rng.next_u32() as usize % (flipped.len() * 8);
+                let bit = index(&mut draws, flipped.len() * 8);
                 flipped[bit / 8] ^= 1 << (bit % 8);
-                assert!(!agree(&public_key, &flipped));
+                assert!(!verify(&public_key, &flipped));
 
                 let mut flipped = public_key.clone();
-                let bit = rng.next_u32() as usize % (flipped.len() * 8);
+                let bit = index(&mut draws, flipped.len() * 8);
                 flipped[bit / 8] ^= 1 << (bit % 8);
-                assert!(!agree(&flipped, &signature));
+                assert!(!verify(&flipped, &signature));
             }
 
-            // Both reject the same hint with two indices of one polynomial out of order
-            let indices = signature.len() - V::OMEGA - V::K;
-            let counts = signature.len() - V::K;
+            // Two indices of one polynomial out of order
+            let indices = signature.len() - V::SET.omega - V::SET.k;
+            let counts = signature.len() - V::SET.k;
             let mut start = 0;
-            for polynomial in 0..V::K {
+            for polynomial in 0..V::SET.k {
                 let end = usize::from(signature[counts + polynomial]);
                 if end - start >= 2 {
                     let mut swapped = signature.clone();
                     swapped.swap(indices + start, indices + start + 1);
-                    assert!(!agree(&public_key, &swapped));
+                    assert!(!verify(&public_key, &swapped));
                     swaps += 1;
                 }
                 start = end;
             }
 
-            // Both decide alike on every small change to the hint: a byte raised by one, set to
-            // zero, or set to the byte before it
+            // Every small change to the hint: a byte raised by one, set to zero, or set to the
+            // byte before it
             for offset in indices..signature.len() {
                 for change in 0..3 {
                     let mut changed = signature.clone();
@@ -919,7 +857,7 @@ mod tests {
                         _ => changed[offset - 1],
                     };
                     if changed != signature {
-                        agree(&public_key, &changed);
+                        transcript.push(u8::from(verify(&public_key, &changed)));
                     }
                 }
             }
@@ -928,10 +866,10 @@ mod tests {
             swaps > 0,
             "a signature must hold two hints in one polynomial"
         );
+        assert_eq!(digest(&transcript), V::SET.known_answers);
     }
 
     /// Packs `count` copies of `value` in `bits` bits each, least significant bit first.
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
     fn pack(value: u32, bits: usize, count: usize) -> Vec<u8> {
         let mut packed = vec![0u8; count * bits / 8];
         for bit in (0..count * bits).filter(|bit| value >> (bit % bits) & 1 == 1) {
@@ -940,9 +878,10 @@ mod tests {
         packed
     }
 
-    /// Checks that both backends read a public key as `rho || t1` when its first bytes are also
-    /// the DER encoding of a public key of a smaller parameter set (a SubjectPublicKeyInfo), and
-    /// so accept a signature under it.
+    /// Checks that a variant reads a public key as `rho || t1` when its first bytes are also the
+    /// DER encoding of a public key of a smaller parameter set (a SubjectPublicKeyInfo), and so
+    /// accepts a signature under it, and that it makes the signature with the SHA3-256
+    /// `expected` that aws-lc and the `ml-dsa` crate make.
     ///
     /// The key has a zero `t1`. The private key with zero `s1`, `s2`, and `t0` signs under it
     /// for any `rho`:
@@ -952,20 +891,7 @@ mod tests {
     ///                 |<------ rho (32) ------>|<----------- t1 ------------>|
     ///   also reads as | header (22) | key of the smaller set | trailing bytes |
     /// ```
-    #[cfg(all(feature = "std", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    #[rstest]
-    // An ML-DSA-65 key that starts as the encoding of an ML-DSA-44 key
-    #[case::ml_dsa_65(PhantomData::<MlDsa65>, 0x11, 1312)]
-    // An ML-DSA-87 key that starts as the encoding of an ML-DSA-65 key
-    #[case::ml_dsa_87(PhantomData::<MlDsa87>, 0x12, 1952)]
-    fn public_key_is_raw<V: Layout>(
-        #[case] _variant: PhantomData<V>,
-        #[case] smaller_oid: u8,
-        #[case] smaller_size: u16,
-    ) where
-        aws_lc::AwsLc: Backend<V>,
-        rustcrypto::RustCrypto: Backend<V>,
-    {
+    fn public_key_is_raw<V: Vectors>(smaller_oid: u8, smaller_size: u16, expected: &str) {
         // A SubjectPublicKeyInfo holds the algorithm's object identifier and the key as a bit
         // string with no unused bits
         let [outer_high, outer_low] = (smaller_size + 18).to_be_bytes();
@@ -1003,42 +929,273 @@ mod tests {
         let mut hasher = Shake256::default();
         hasher.update(&public_key);
         hasher.finalize_xof().read(&mut tr);
-        let eta_bits = if V::ETA == 2 { 3 } else { 4 };
+        let eta_bits = if V::SET.eta == 2 { 3 } else { 4 };
         let mut signing_key = public_key[..32].to_vec();
         signing_key.extend_from_slice(&[0u8; 32]);
         signing_key.extend_from_slice(&tr);
-        signing_key.extend(pack(V::ETA, eta_bits, (V::L + V::K) * 256));
-        signing_key.extend(pack(1 << 12, 13, V::K * 256));
+        signing_key.extend(pack(V::SET.eta, eta_bits, (V::SET.l + V::SET.k) * 256));
+        signing_key.extend(pack(1 << 12, 13, V::SET.k * 256));
 
-        // Both backends make the same signature and accept it
-        let signature = <rustcrypto::RustCrypto as Backend<V>>::sign(
-            &<rustcrypto::RustCrypto as Backend<V>>::decode(&signing_key),
-            &[],
-            MESSAGE,
-        );
-        assert_eq!(
-            signature,
-            <aws_lc::AwsLc as Backend<V>>::sign(
-                &<aws_lc::AwsLc as Backend<V>>::decode(&signing_key),
-                &[],
-                MESSAGE,
-            )
-        );
-        assert!(<rustcrypto::RustCrypto as Backend<V>>::verify(
-            &public_key,
-            &[],
-            MESSAGE,
-            &signature
-        ));
-        assert!(<aws_lc::AwsLc as Backend<V>>::verify(
-            &public_key,
-            &[],
-            MESSAGE,
-            &signature
-        ));
+        // The variant makes the known signature and accepts it
+        let signature = V::Backend::sign(&V::Backend::decode(&signing_key), &[], MESSAGE);
+        assert_eq!(digest(&signature), expected);
+        assert!(V::Backend::verify(&public_key, &[], MESSAGE, &signature));
     }
 
-    #[cfg(feature = "arbitrary")]
+    /// Returns the private key `sk` whose seeds and hash of the public key are zero, whose `s1`
+    /// and `s2` are zero, and whose `t0` holds `value` in every coefficient of its first
+    /// polynomial and zero in the others.
+    fn key_with_t0<V: Vectors>(value: u32) -> Vec<u8> {
+        // A zero coefficient of s1 and s2 encodes as eta, and a coefficient of t0 encodes as
+        // its distance below 2^12.
+        let eta_bits = if V::SET.eta == 2 { 3 } else { 4 };
+        let mut signing_key = vec![0u8; 128];
+        signing_key.extend(pack(V::SET.eta, eta_bits, (V::SET.l + V::SET.k) * 256));
+        signing_key.extend(pack((1 << 12) - value, 13, 256));
+        signing_key.extend(pack(1 << 12, 13, (V::SET.k - 1) * 256));
+        signing_key
+    }
+
+    /// Checks that a variant signs as aws-lc and the `ml-dsa` crate do when a mask meets one of
+    /// the bounds that reject it: the SHA3-256 of the four signatures must be `expected`.
+    ///
+    /// Signing rejects a mask when `z` or the low bits reach their bound, or when the hint marks
+    /// more than `omega` coefficients. A signer that is off by one at a bound signs with a mask
+    /// that others reject, and writes another signature. Random messages rarely meet a bound,
+    /// so a search over messages found four per parameter set, in this order: a mask whose
+    /// `z` is at its bound, one whose low bits are at their bound, one whose hint marks
+    /// `omega + 1` coefficients, and one whose hint marks `omega` and is accepted.
+    ///
+    /// The private key expands from 32 bytes of 7, the context is empty, and a message is the
+    /// eight bytes of its number. [signs_at_t0_bound] covers the fourth rejection, of
+    /// `c * t0`.
+    fn signs_at_bounds<V: Vectors>(messages: [u64; 4], expected: &str) {
+        let (key, _) = V::Backend::expand(&[7u8; SEED_LENGTH]);
+        let mut signatures = Vec::new();
+        for message in messages.map(u64::to_le_bytes) {
+            signatures.extend(V::Backend::sign(&key, &[], &message));
+        }
+        assert_eq!(digest(&signatures), expected);
+    }
+
+    /// Checks that a variant of ML-DSA-44 signs as aws-lc and the `ml-dsa` crate do when
+    /// `c * t0` reaches `gamma2`: the SHA3-256 of the signature must be `expected`.
+    ///
+    /// No honest key meets this bound in practice, and ML-DSA-65 and ML-DSA-87 cannot meet it
+    /// at all, since `tau * 2^12` is below their `gamma2`. The key of [key_with_t0] can: a
+    /// challenge of ML-DSA-44 has 39 coefficients of 1 or -1, so a coefficient of `c * t0` is
+    /// an odd multiple of the constant in `t0`. With 3072 it can equal
+    /// `gamma2 = 95232 = 31 * 3072`, and with 3968 its first multiple that reaches `gamma2` is
+    /// `25 * 3968`, which is past it. A search found a message for each.
+    fn signs_at_t0_bound<V: Vectors>(t0: u32, message: u64, expected: &str) {
+        let signing_key = key_with_t0::<V>(t0);
+        let signature = V::Backend::sign(
+            &V::Backend::decode(&signing_key),
+            &[],
+            &message.to_le_bytes(),
+        );
+        assert_eq!(digest(&signature), expected);
+    }
+
+    /// Runs every test of this module on the variants `$v44`, `$v65`, and `$v87`, of ML-DSA-44,
+    /// ML-DSA-65, and ML-DSA-87.
+    macro_rules! variant_tests {
+        ($name:ident, $v44:path, $v65:path, $v87:path) => {
+            mod $name {
+                use super::*;
+
+                impl Vectors for $v44 {
+                    const SET: &'static Set = &ML_DSA_44;
+                }
+
+                impl Vectors for $v65 {
+                    const SET: &'static Set = &ML_DSA_65;
+                }
+
+                impl Vectors for $v87 {
+                    const SET: &'static Set = &ML_DSA_87;
+                }
+
+                #[rstest]
+                #[case::ml_dsa_44(PhantomData::<$v44>)]
+                #[case::ml_dsa_65(PhantomData::<$v65>)]
+                #[case::ml_dsa_87(PhantomData::<$v87>)]
+                fn sign_verify<V: Variant>(#[case] _variant: PhantomData<V>) {
+                    super::sign_verify::<V>();
+                }
+
+                #[rstest]
+                // Another namespace
+                #[case::namespace(b"other-namespace", MESSAGE, false, 0)]
+                // Another message
+                #[case::message(NAMESPACE, b"other-message", false, 0)]
+                // One flipped bit in the signature
+                #[case::signature(NAMESPACE, MESSAGE, true, 0)]
+                // Another signer's key
+                #[case::key(NAMESPACE, MESSAGE, false, 1)]
+                fn rejects_mismatch<V: Variant>(
+                    #[case] namespace: &[u8],
+                    #[case] message: &[u8],
+                    #[case] flip: bool,
+                    #[case] verifier: u64,
+                    #[values(PhantomData::<$v44>, PhantomData::<$v65>, PhantomData::<$v87>)]
+                    _variant: PhantomData<V>,
+                ) {
+                    super::rejects_mismatch::<V>(namespace, message, flip, verifier);
+                }
+
+                #[rstest]
+                #[case::ml_dsa_44(PhantomData::<$v44>)]
+                #[case::ml_dsa_65(PhantomData::<$v65>)]
+                #[case::ml_dsa_87(PhantomData::<$v87>)]
+                fn deterministic<V: Variant>(#[case] _variant: PhantomData<V>) {
+                    super::deterministic::<V>();
+                }
+
+                #[rstest]
+                #[case::ml_dsa_44(PhantomData::<$v44>)]
+                #[case::ml_dsa_65(PhantomData::<$v65>)]
+                #[case::ml_dsa_87(PhantomData::<$v87>)]
+                fn codec<V: Variant>(#[case] _variant: PhantomData<V>) {
+                    super::codec::<V>();
+                }
+
+                #[rstest]
+                #[case::ml_dsa_44(PhantomData::<$v44>)]
+                #[case::ml_dsa_65(PhantomData::<$v65>)]
+                #[case::ml_dsa_87(PhantomData::<$v87>)]
+                fn formatting<V: Variant>(#[case] _variant: PhantomData<V>) {
+                    super::formatting::<V>();
+                }
+
+                #[rstest]
+                #[case::ml_dsa_44(PhantomData::<$v44>)]
+                #[case::ml_dsa_65(PhantomData::<$v65>)]
+                #[case::ml_dsa_87(PhantomData::<$v87>)]
+                fn from_private_key_to_public_key<V: Variant>(#[case] _variant: PhantomData<V>) {
+                    super::from_private_key_to_public_key::<V>();
+                }
+
+                /// Checks the byte array conversions of a public key and a signature. Any bytes
+                /// of the encoded size convert to either.
+                #[test]
+                fn fixed_array() {
+                    let key = PrivateKey::<$v44>::from_seed(0);
+
+                    // A public key converts to its encoding and back
+                    let public_key = key.public_key();
+                    let raw: [u8; 1312] = (&public_key).into();
+                    assert_eq!(raw[..], *public_key.as_ref());
+                    assert_eq!(PublicKey::<$v44>::from(&raw), public_key);
+                    assert_eq!(
+                        PublicKey::<$v44>::try_from(&raw[..]).unwrap(),
+                        public_key
+                    );
+                    assert!(PublicKey::<$v44>::try_from(&raw[1..]).is_err());
+                    assert_eq!(<[u8; 1312]>::from(public_key), raw);
+
+                    // A signature converts to its encoding and back
+                    let signature = key.sign(NAMESPACE, MESSAGE);
+                    let raw: [u8; 2420] = (&signature).into();
+                    assert_eq!(raw[..], *signature.as_ref());
+                    assert_eq!(Signature::<$v44>::from(&raw), signature);
+                    assert_eq!(Signature::<$v44>::try_from(&raw[..]).unwrap(), signature);
+                    assert!(Signature::<$v44>::try_from(&raw[1..]).is_err());
+                    assert_eq!(<[u8; 2420]>::from(signature), raw);
+                }
+
+                #[rstest]
+                #[case::ml_dsa_44(PhantomData::<$v44>)]
+                #[case::ml_dsa_65(PhantomData::<$v65>)]
+                #[case::ml_dsa_87(PhantomData::<$v87>)]
+                fn acvp_key_gen<V: Vectors>(#[case] _variant: PhantomData<V>) {
+                    super::acvp_key_gen::<V>();
+                }
+
+                #[rstest]
+                #[case::ml_dsa_44(PhantomData::<$v44>)]
+                #[case::ml_dsa_65(PhantomData::<$v65>)]
+                #[case::ml_dsa_87(PhantomData::<$v87>)]
+                fn acvp_sign<V: Vectors>(#[case] _variant: PhantomData<V>) {
+                    super::acvp_sign::<V>();
+                }
+
+                #[rstest]
+                #[case::ml_dsa_44(PhantomData::<$v44>)]
+                #[case::ml_dsa_65(PhantomData::<$v65>)]
+                #[case::ml_dsa_87(PhantomData::<$v87>)]
+                fn known_answers<V: Vectors>(#[case] _variant: PhantomData<V>) {
+                    super::known_answers::<V>();
+                }
+
+                #[rstest]
+                // An ML-DSA-65 key that starts as the encoding of an ML-DSA-44 key
+                #[case::ml_dsa_65(PhantomData::<$v65>, 0x11, 1312, "6148330bbca4983a8661f0b631d71ffdccb42aaaaafd168df065fba24024ba67")]
+                // An ML-DSA-87 key that starts as the encoding of an ML-DSA-65 key
+                #[case::ml_dsa_87(PhantomData::<$v87>, 0x12, 1952, "8cbc7bbf649e86d821661c67f13b2056e2d5ffdbf8a7e2525f323f58c3ffa4b7")]
+                fn public_key_is_raw<V: Vectors>(
+                    #[case] _variant: PhantomData<V>,
+                    #[case] smaller_oid: u8,
+                    #[case] smaller_size: u16,
+                    #[case] expected: &str,
+                ) {
+                    super::public_key_is_raw::<V>(smaller_oid, smaller_size, expected);
+                }
+
+                #[rstest]
+                #[case::ml_dsa_44(PhantomData::<$v44>, [72, 18, 79, 332], "37a85f046c85354c74482b28f880505c15f09b169af6ab1a0db8793caf906825")]
+                #[case::ml_dsa_65(PhantomData::<$v65>, [82, 91, 1039, 375], "e4da473ad8e3d1d1a234410b74177fb308f82a9ace28ec7473f495531f15075d")]
+                #[case::ml_dsa_87(PhantomData::<$v87>, [37, 411, 780, 117], "62956da61ec873cc5f33732409c2dd8a63d1031fbc23ee3354219d5b1bed6347")]
+                fn signs_at_bounds<V: Vectors>(
+                    #[case] _variant: PhantomData<V>,
+                    #[case] messages: [u64; 4],
+                    #[case] expected: &str,
+                ) {
+                    super::signs_at_bounds::<V>(messages, expected);
+                }
+
+                #[rstest]
+                #[case::at(3072, 14979, "52dd440acb6b9f7140f505506b32ef8055c23bd3174b9bdd65f2da4ee9c767a6")]
+                #[case::past(3968, 341, "d02f9fd008411fa5f149d6b5be89b0999fe8c8f7e4950e06129e0c02098681c9")]
+                fn signs_at_t0_bound(
+                    #[case] t0: u32,
+                    #[case] message: u64,
+                    #[case] expected: &str,
+                ) {
+                    super::signs_at_t0_bound::<$v44>(t0, message, expected);
+                }
+            }
+        };
+    }
+
+    #[cfg(any(
+        feature = "std",
+        not(any(target_arch = "x86_64", target_arch = "aarch64"))
+    ))]
+    variant_tests!(platform, MlDsa44, MlDsa65, MlDsa87);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    variant_tests!(
+        rustcrypto,
+        MlDsa44RustCrypto,
+        MlDsa65RustCrypto,
+        MlDsa87RustCrypto
+    );
+    commonware_macros::stability_scope!(WIP {
+        variant_tests!(
+            native,
+            crate::native::MlDsa44,
+            crate::native::MlDsa65,
+            crate::native::MlDsa87
+        );
+    });
+
+    #[cfg(all(
+        feature = "arbitrary",
+        any(
+            feature = "std",
+            not(any(target_arch = "x86_64", target_arch = "aarch64"))
+        )
+    ))]
     mod conformance {
         use super::*;
         use commonware_codec::conformance::CodecConformance;

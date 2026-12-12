@@ -128,6 +128,16 @@ impl Neon for EmulatedNeon {
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         core::array::from_fn(|i| acc[i].wrapping_add(u64::from(a[i]) * u64::from(b[i])))
     }
+
+    #[inline]
+    fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        core::array::from_fn(|i| {
+            // Doubling overflows only for the product of two most negative lanes, and saturating
+            // that doubling gives the number that the instruction saturates to.
+            let product = i64::from(a[i] as i32) * i64::from(b[i] as i32);
+            (product.saturating_mul(2) >> 32) as u32
+        })
+    }
 }
 
 #[cfg(test)]
@@ -144,6 +154,7 @@ mod tests {
     fn profile_contracts() {
         test_utils::neon(EmulatedNeon);
         test_utils::widening(EmulatedNeon);
+        test_utils::doubling(EmulatedNeon);
     }
 }
 

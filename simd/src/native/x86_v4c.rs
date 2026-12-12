@@ -479,6 +479,37 @@ impl Simd for NativeX86V4C {
     }
 
     #[inline]
+    fn u32_mul(self, a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Token construction established all required instruction features.
+        unsafe { _mm512_mullo_epi32(a, b) }
+    }
+
+    #[inline]
+    fn u32_mul_even(self, a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Token construction established all required instruction features.
+        unsafe { _mm512_mul_epu32(a, b) }
+    }
+
+    #[inline]
+    fn u32_mul_odd(self, a: __m512i, b: __m512i) -> __m512i {
+        // VPMULUDQ multiplies the low word of each quadword, so shift the odd words down.
+        // SAFETY: Token construction established all required instruction features.
+        unsafe { _mm512_mul_epu32(_mm512_srli_epi64::<32>(a), _mm512_srli_epi64::<32>(b)) }
+    }
+
+    #[inline]
+    fn u32_min(self, a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Token construction established all required instruction features.
+        unsafe { _mm512_min_epu32(a, b) }
+    }
+
+    #[inline]
+    fn u32_max(self, a: __m512i, b: __m512i) -> __m512i {
+        // SAFETY: Token construction established all required instruction features.
+        unsafe { _mm512_max_epu32(a, b) }
+    }
+
+    #[inline]
     fn u64_add(self, a: __m512i, b: __m512i) -> __m512i {
         // SAFETY: Token construction established all required instruction features.
         unsafe { _mm512_add_epi64(a, b) }
@@ -717,5 +748,15 @@ impl X86V4C for NativeX86V4C {
     fn u32_unpacklo64(self, a: __m512i, b: __m512i) -> __m512i {
         // SAFETY: Token construction established all required instruction features.
         unsafe { _mm512_unpacklo_epi64(a, b) }
+    }
+
+    #[inline]
+    fn u32_compress(self, value: __m512i, mask: __m512i) -> __m512i {
+        // A lane with its top bit set is negative as a signed word.
+        // SAFETY: Token construction established AVX-512F support.
+        unsafe {
+            let keep = _mm512_cmplt_epi32_mask(mask, _mm512_setzero_si512());
+            _mm512_maskz_compress_epi32(keep, value)
+        }
     }
 }

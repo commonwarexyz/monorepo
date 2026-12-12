@@ -164,6 +164,17 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
     check!(u32_or(na, nb); (ea, eb));
     check!(u32_xor(na, nb); (ea, eb));
     check!(u32_select(n.u32_load(&mask), na, nb); (e.u32_load(&mask), ea, eb));
+    check!(u32_mul(na, nb); (ea, eb));
+    check!(u32_min(na, nb); (ea, eb));
+    check!(u32_max(na, nb); (ea, eb));
+    assert_eq!(
+        longs(n, n.u32_mul_even(na, nb)),
+        longs(e, e.u32_mul_even(ea, eb))
+    );
+    assert_eq!(
+        longs(n, n.u32_mul_odd(na, nb)),
+        longs(e, e.u32_mul_odd(ea, eb))
+    );
     check!(u32_shl::<0>(na); (ea));
     check!(u32_shl::<1>(na); (ea));
     check!(u32_shl::<31>(na); (ea));
@@ -328,6 +339,19 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
     assert_eq!(
         longs(n, n.u32_widen_madd(n.u64_load(&acc), na, nb)),
         longs(e, e.u32_widen_madd(e.u64_load(&acc), ea, eb))
+    );
+
+    // One draw in four gives lane 0 of both inputs the most negative number, the one pair whose
+    // product saturates.
+    let mut a: [u32; 4] = u.arbitrary()?;
+    let mut b: [u32; 4] = u.arbitrary()?;
+    if u.ratio(1, 4)? {
+        a[0] = 1 << 31;
+        b[0] = 1 << 31;
+    }
+    assert_eq!(
+        words(n, n.u32_doubling_mul_high(n.u32_load(&a), n.u32_load(&b))),
+        words(e, e.u32_doubling_mul_high(e.u32_load(&a), e.u32_load(&b)))
     );
     let a: [u32; 4] = u.arbitrary()?;
     let b: [u32; 4] = u.arbitrary()?;
@@ -502,6 +526,10 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
     assert_eq!(
         words(n, n.u32_unpackhi64(na, nb)),
         words(e, e.u32_unpackhi64(ea, eb))
+    );
+    assert_eq!(
+        words(n, n.u32_compress(na, nb)),
+        words(e, e.u32_compress(ea, eb))
     );
     let c: [u32; 16] = u.arbitrary()?;
     let nc = n.u32_load(&c);

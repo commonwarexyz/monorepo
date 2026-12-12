@@ -2185,19 +2185,32 @@ dependencies = [
  "aws-lc-rs",
  "aws-lc-sys",
  "bytes",
+ "commonware-allocator",
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
  "commonware-formatting",
+ "commonware-invariants",
  "commonware-macros",
  "commonware-math",
  "commonware-parallel",
+ "commonware-simd",
  "commonware-utils",
+ "criterion",
  "ml-dsa",
  "rand_core 0.10.1",
  "rstest",
  "sha3",
  "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-ml-dsa-fuzz"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "commonware-cryptography-ml-dsa",
+ "libfuzzer-sys",
 ]
 
 [[package]]
