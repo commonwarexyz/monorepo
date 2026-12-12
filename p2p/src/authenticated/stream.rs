@@ -68,7 +68,7 @@ impl<U: Upgrader> Config<U> {
     }
 
     /// Authenticates an inbound connection under one of the pairs `bouncer` admits for the
-    /// peer, and refuses a dial under any other pair before it reads the handshake.
+    /// peer, and refuses a dial under any other pair before it answers.
     ///
     /// Returns the peer, the suite it was authenticated under, and the own suite the connection
     /// uses. The bouncer may receive an unverified identity claim. Only a successful handshake

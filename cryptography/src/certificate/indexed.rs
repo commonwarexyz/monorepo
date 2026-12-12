@@ -3,7 +3,7 @@
 //!
 //! When a protocol changes certificate schemes across scopes (such as consensus epochs), consumers
 //! must hold certificates from every era in one archive and type. [`crate::impl_certificate_indexed!`]
-//! generates flat enums (`Kind`, `Verifier`, `Certificate`, `Config`, and `Provider`) for any number
+//! generates five types (`Kind`, `Verifier`, `Certificate`, `Config`, and `Provider`) for any number
 //! of scheme kinds. Each certificate encodes identically to its native scheme with no tag byte.
 //!
 //! # What the generated type is
@@ -48,7 +48,7 @@
 //! whose scheme verifies a batch at once does so whatever the other variants are:
 //!
 //! ```text
-//!   scope --> Verifier::A(native scheme of A)
+//!   scope --> provider.scoped(scope) --> a Verifier that verifies with the scheme of era A
 //!
 //!   verify_certificates_bisect   [ A(a0), A(a1), B(b0), A(a2) ]
 //!                                    |      |              |

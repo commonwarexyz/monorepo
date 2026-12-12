@@ -409,7 +409,7 @@ impl<S: Clone + PartialEq> Sessions<S> {
     ///
     /// A peer without a session may use any of `suites` with any own key. A peer with a
     /// replaceable session may use exactly the candidates preferred over the pair of that
-    /// session. The listener refuses any other pair before it reads the handshake, so a dial
+    /// session. The listener refuses any other pair before it answers, so a dial
     /// that would not replace the session never completes: its dialer closes its end of the
     /// session as soon as its replacement is up.
     ///
