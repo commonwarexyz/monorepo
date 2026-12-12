@@ -444,15 +444,18 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
     /// within `pipeline_depth` of the anchor.
     fn eligible_records(&self, cap: usize) -> impl Iterator<Item = &BlockRecord<S, D>> + Clone {
         let scanned = self.anchor.height().max(self.chosen_run);
-        let first = self
-            .blocks
-            .range((Bound::Excluded(scanned), Bound::Unbounded))
-            .find_map(|(&height, records)| {
-                if self.chosen.contains_key(&height) || !self.within_pipeline(height) {
-                    return None;
-                }
-                Self::valid_child(records, self.voted_prefix_parent(height)?)
-            });
+        let first = (cap != 0)
+            .then(|| {
+                self.blocks
+                    .range((Bound::Excluded(scanned), Bound::Unbounded))
+                    .find_map(|(&height, records)| {
+                        if self.chosen.contains_key(&height) || !self.within_pipeline(height) {
+                            return None;
+                        }
+                        Self::valid_child(records, self.voted_prefix_parent(height)?)
+                    })
+            })
+            .flatten();
         std::iter::successors(first, |record| {
             let parent = record.block_ref;
             let next = Height::new(parent.height().get().checked_add(1)?);
@@ -479,12 +482,15 @@ impl<S: Scheme, D: Digest> ChainEligibility<S, D> {
             return None;
         }
         previous.clear();
-        let candidates = records
-            .map(|record| {
-                previous.push(record.block_ref);
-                Arc::clone(&record.block)
-            })
-            .collect();
+        let capacity = cap
+            .min(self.blocks.len())
+            .min(super::scheduler::DA_VOTE_RUN);
+        let mut candidates = Vec::with_capacity(capacity);
+        previous.reserve(capacity);
+        for record in records {
+            previous.push(record.block_ref);
+            candidates.push(Arc::clone(&record.block));
+        }
         Some(DaVotesOffer {
             generation: self.generation(),
             chain: self.chain,
