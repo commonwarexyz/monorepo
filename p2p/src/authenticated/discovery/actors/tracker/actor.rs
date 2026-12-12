@@ -227,7 +227,16 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, C: PublicKey> Actor<E, C> {
                     peer.peers(infos);
                 }
             }
-            Message::Peers { peers } => {
+            Message::Peers { public_key, peers } => {
+                if !self.directory.eligible(&public_key) {
+                    self.kill_peer(&public_key);
+                    return;
+                }
+
+                // A killed connection can keep receiving until its sender returns
+                if !self.mailboxes.contains_key(&public_key) {
+                    return;
+                }
                 self.directory.update_peers(peers);
             }
             Message::Dialable { responder } => {
@@ -944,10 +953,10 @@ mod tests {
 
             let (peer_mailbox_s1, mut peer_receiver_s1) =
                 peer::Mailbox::new(context.child("peer_mailbox"), NZUsize!(1));
-            mailbox.peers(vec![pk2_info.clone()]);
+            let _r1 = connect_to_peer(&mailbox, &pk1, peer_mailbox_s1.clone()).await;
+            mailbox.peers(pk1.clone(), vec![pk2_info.clone()]);
             context.sleep(Duration::from_millis(10)).await;
 
-            let _r1 = connect_to_peer(&mailbox, &pk1, peer_mailbox_s1.clone()).await;
             let _r2 = connect_to_peer(&mailbox, &pk2, new_peer_mailbox()).await;
 
             // Act as if pk1 received a bit vector where pk2 is not known.
@@ -1012,7 +1021,7 @@ mod tests {
             // Connect to pk2
             let _r2 = connect_to_peer(&mailbox, &pk2, new_peer_mailbox()).await;
 
-            mailbox.peers(vec![pk2_info_initial.clone()]);
+            mailbox.peers(pk1.clone(), vec![pk2_info_initial.clone()]);
             context.sleep(Duration::from_millis(10)).await;
 
             let pk2_info_older = new_peer_info(
@@ -1023,7 +1032,7 @@ mod tests {
                 Some(pk2.clone()),
                 false,
             );
-            mailbox.peers(vec![pk2_info_older]);
+            mailbox.peers(pk1.clone(), vec![pk2_info_older]);
             context.sleep(Duration::from_millis(10)).await;
 
             let mut knowledge_for_set0 = BitMap::zeroes(peer_set_0_peers.len() as u64);
@@ -1188,8 +1197,14 @@ mod tests {
                 Some(secondary_pk.clone()),
                 false,
             );
-            mailbox.peers(vec![secondary_info]);
+            let _primary = connect_to_peer(&mailbox, &primary_pk, new_peer_mailbox()).await;
+            mailbox.peers(primary_pk.clone(), vec![secondary_info]);
             context.sleep(Duration::from_millis(10)).await;
+            let updated = format!("actor_directory_updates_total{{peer=\"{secondary_pk}\"}} 1");
+            assert!(
+                context.encode().lines().any(|line| line == updated),
+                "secondary record must be updated"
+            );
 
             let dialable = mailbox.dialable().await;
             assert!(!dialable.peers.iter().any(|peer| peer == &secondary_pk));
@@ -1374,7 +1389,7 @@ mod tests {
                 Some(peer1_pk.clone()),
                 false,
             );
-            mailbox.peers(vec![peer1_info]);
+            mailbox.peers(peer1_pk.clone(), vec![peer1_info]);
             context.sleep(Duration::from_millis(10)).await;
 
             mailbox.construct(peer1_pk.clone());
@@ -1493,7 +1508,7 @@ mod tests {
                     )
                 })
                 .collect();
-            mailbox.peers(infos);
+            mailbox.peers(peer1_pk.clone(), infos);
             context.sleep(Duration::from_millis(10)).await;
             let _r2 = connect_to_peer(&mailbox, &peer2_pk, new_peer_mailbox()).await;
             let _r3 = connect_to_peer(&mailbox, &peer3_pk, new_peer_mailbox()).await;
@@ -1519,5 +1534,104 @@ mod tests {
                 assert!(seen.contains(expected), "{expected:?} was never sampled");
             }
         });
+    }
+
+    /// How the relay's connection is ended before it gossips.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Cut {
+        None,
+        Block,
+        BitVecMismatch,
+        BlockExpired,
+    }
+
+    /// Returns the address dialed for a target after a cut relay gossips a newer record for it.
+    fn dial_after_cut_relay(cut: Cut, old: SocketAddr, new: SocketAddr) -> Ingress {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = default_test_config(&context, PrivateKey::from_seed(0), Vec::new());
+            let block_duration = cfg.block_duration;
+            let TestHarness {
+                mailbox,
+                mut oracle,
+                ip_namespace,
+                tracker_pk,
+                ..
+            } = setup_actor(context.child("actor"), cfg);
+
+            let (_, honest_pk) = new_signer_and_pk(1);
+            let (_, relay_pk) = new_signer_and_pk(2);
+            let (mut target_signer, target_pk) = new_signer_and_pk(3);
+            let peers = [
+                tracker_pk,
+                honest_pk.clone(),
+                relay_pk.clone(),
+                target_pk.clone(),
+            ];
+            oracle.track(0, Set::try_from(peers).unwrap());
+            context.sleep(Duration::from_millis(10)).await;
+
+            let _honest = connect_to_peer(&mailbox, &honest_pk, new_peer_mailbox()).await;
+            let (relay_mailbox, mut relay_receiver) =
+                peer::Mailbox::new(context.child("relay_mailbox"), NZUsize!(1));
+            let _relay = connect_to_peer(&mailbox, &relay_pk, relay_mailbox).await;
+            let ts = context.current().epoch_millis();
+            let info = new_peer_info(&mut target_signer, &ip_namespace, old, ts, None, false);
+            mailbox.peers(honest_pk, vec![info]);
+
+            match cut {
+                Cut::None => {}
+                Cut::Block | Cut::BlockExpired => {
+                    crate::block_peer(&mut oracle, relay_pk.clone());
+                }
+                Cut::BitVecMismatch => {
+                    let bits = BitMap::ones(1);
+                    mailbox.bit_vec(relay_pk.clone(), types::BitVec { index: 0, bits });
+                }
+            }
+            context.sleep(Duration::from_millis(10)).await;
+            assert_eq!(
+                matches!(
+                    relay_receiver.recv().now_or_never(),
+                    Some(Some(peer::Message::Kill))
+                ),
+                cut != Cut::None,
+                "relay must be killed by {cut:?}"
+            );
+            if cut == Cut::BlockExpired {
+                context.sleep(block_duration).await;
+                let mut blocked = crate::Blocker::blocked(&mut oracle);
+                assert!(
+                    blocked.next().await.unwrap().is_empty(),
+                    "block must have expired"
+                );
+            }
+
+            let info = new_peer_info(&mut target_signer, &ip_namespace, new, ts + 1, None, false);
+            mailbox.peers(relay_pk, vec![info]);
+            let reservation = mailbox
+                .dial(target_pk)
+                .await
+                .expect("target must be dialable");
+            let tracker::Metadata::Dialer(_, ingress) = reservation.metadata() else {
+                panic!("dial must reserve a dialer");
+            };
+            ingress.clone()
+        })
+    }
+
+    #[test]
+    fn test_killed_connection_cannot_update_peers() {
+        let old = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 2001);
+        let new = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 2002);
+        let cuts = [
+            Cut::None,
+            Cut::Block,
+            Cut::BitVecMismatch,
+            Cut::BlockExpired,
+        ];
+        let dialed = cuts.map(|cut| (cut, dial_after_cut_relay(cut, old, new)));
+        let expected =
+            cuts.map(|cut| (cut, Ingress::from(if cut == Cut::None { new } else { old })));
+        assert_eq!(dialed, expected);
     }
 }

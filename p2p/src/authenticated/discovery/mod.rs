@@ -70,7 +70,8 @@
 //! `Payload::Peers` response; the received `BitVec` implicitly acts as a "pong".
 //!
 //! If a peer receives a `Info` message (either directly or through gossip) containing a more
-//! recent timestamp for a known peer's address, it updates its local `Record`. This updated
+//! recent timestamp for a known peer's address, it updates its local `Record`, unless the sender
+//! is currently blocked or the peer has begun closing the sender's connection. This updated
 //! `Info` is also used in future gossip messages. Each peer generates its own signed
 //! `Info` upon startup and sends it immediately after establishing a connection (following
 //! the cryptographic handshake). This ensures that if a peer connects using an outdated address

@@ -235,7 +235,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                         self.info_verifier.validate_info(&context, &info).map_err(Error::Types)?;
 
                         // Send greeting info to tracker
-                        tracker.peers(vec![info]);
+                        tracker.peers(peer.clone(), vec![info]);
                         continue;
                     } else if !greeting_received {
                         debug!(?peer, "expected greeting as first message");
@@ -265,7 +265,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
                             self.info_verifier.validate(&context, &peers).map_err(Error::Types)?;
 
                             // Send peers to tracker
-                            tracker.peers(peers);
+                            tracker.peers(peer.clone(), peers);
                         }
                     }
                 }
@@ -282,7 +282,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, C: PublicKey> Actor<E, C> {
 mod tests {
     use super::*;
     use crate::{
-        Receiver as _,
+        Manager as _, Receiver as _,
         authenticated::{data::Data, discovery::actors::tracker, router},
     };
     use commonware_codec::Encode;
@@ -300,7 +300,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZU32, NZUsize, SystemTimeExt, bitmap::BitMap};
+    use commonware_utils::{NZU32, NZUsize, SystemTimeExt, bitmap::BitMap, ordered::Set};
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
@@ -1064,5 +1064,115 @@ mod tests {
                 "Expected DecodeFailed error, got: {result:?}"
             );
         });
+    }
+
+    /// Returns whether a target is dialable after a peer that never reads gossips its address.
+    fn dialable_after_stalled_gossip(block: bool) -> bool {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let [attacker, victim, target] = [1, 2, 3].map(PrivateKey::from_seed);
+            let sign = |signer: &PrivateKey, port| {
+                types::Info::sign(
+                    signer.public_key(),
+                    IP_NAMESPACE,
+                    SocketAddr::from(([127, 0, 0, 1], port)),
+                    context.current().epoch_millis(),
+                    |namespace, message| signer.sign(namespace, message),
+                )
+            };
+
+            // The victim's greeting overflows this buffer, so its sender stays pending
+            let (attacker_sink, victim_stream) = mocks::Channel::init();
+            let (victim_sink, attacker_stream) = mocks::Channel::init_with_buffer_size(64);
+            let victim_handshake = handshake(victim.clone());
+            let listener = context.child("listener").spawn(move |context| async move {
+                victim_handshake
+                    .listen(
+                        context,
+                        STREAM_NAMESPACE,
+                        MAX_MESSAGE_SIZE,
+                        |_| async { true },
+                        victim_stream,
+                        victim_sink,
+                    )
+                    .await
+                    .unwrap()
+            });
+            let (mut attacker_sender, _attacker_receiver) = handshake(attacker.clone())
+                .dial(
+                    context.child("dialer"),
+                    STREAM_NAMESPACE,
+                    MAX_MESSAGE_SIZE,
+                    victim.public_key(),
+                    attacker_stream,
+                    attacker_sink,
+                )
+                .await
+                .unwrap();
+            let (_, victim_sender, victim_receiver) = listener.await.unwrap();
+
+            let (tracker_actor, tracker, mut oracle) = tracker::Actor::new(
+                context.child("tracker"),
+                tracker::Config {
+                    myself: sign(&victim, 8080),
+                    bootstrappers: Vec::new(),
+                    allow_private_ips: true,
+                    allow_dns: true,
+                    mailbox_size: NZUsize!(16),
+                    max_peers_per_set: 3,
+                    tracked_peer_sets: NZUsize!(1),
+                    peer_connection_cooldown: Duration::from_secs(1),
+                    peer_gossip_max_count: 10,
+                    dial_fail_limit: 1,
+                    block_duration: Duration::from_secs(60),
+                },
+            );
+            tracker_actor.start();
+            let peers = [&victim, &attacker, &target].map(Signer::public_key);
+            oracle.track(0, Set::try_from(peers).unwrap());
+
+            // Run the actor in a task, as the spawner does, so its handlers stop with it
+            let _reservation = tracker.listen(attacker.public_key()).await.unwrap();
+            let cfg = default_peer_config(context.child("config"), victim.public_key(), 10);
+            let channels = create_channels(context.child("channels"));
+            let _peer = context.child("peer").spawn({
+                let (tracker, attacker_pk) = (tracker.clone(), attacker.public_key());
+                move |context| async move {
+                    let (actor, mailbox, _relay) = Actor::new(context, cfg);
+                    let greeting = tracker.connect(attacker_pk.clone(), mailbox, false).await;
+                    let connection = (victim_sender, victim_receiver);
+                    actor
+                        .run(
+                            attacker_pk,
+                            greeting.unwrap(),
+                            connection,
+                            tracker,
+                            channels,
+                        )
+                        .await
+                }
+            });
+
+            let greeting = types::Payload::Greeting(sign(&attacker, 8081));
+            attacker_sender.send(greeting.encode()).await.unwrap();
+            context.sleep(Duration::from_millis(10)).await;
+            if block {
+                crate::block_peer(&mut oracle, attacker.public_key());
+                context.sleep(Duration::from_millis(10)).await;
+            }
+            let gossip = types::Payload::Peers(vec![sign(&target, 8082)]);
+            attacker_sender.send(gossip.encode()).await.unwrap();
+            context.sleep(Duration::from_millis(10)).await;
+            tracker
+                .dialable()
+                .await
+                .peers
+                .contains(&target.public_key())
+        })
+    }
+
+    #[test]
+    fn test_blocked_peer_with_pending_send_cannot_add_dial_target() {
+        assert!(dialable_after_stalled_gossip(false));
+        assert!(!dialable_after_stalled_gossip(true));
     }
 }

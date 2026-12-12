@@ -90,6 +90,9 @@ pub enum Message<C: PublicKey> {
 
     /// Notify the tracker that a [types::Payload::Peers] message has been received from a peer.
     Peers {
+        /// The public key of the peer that sent the peers.
+        public_key: C,
+
         /// The list of peers received.
         peers: Vec<types::Info<C>>,
     },
@@ -193,8 +196,8 @@ impl<C: PublicKey> Mailbox<C> {
     }
 
     /// Send a `Peers` message to the tracker.
-    pub(crate) fn peers(&self, peers: Vec<types::Info<C>>) -> Feedback {
-        self.0.enqueue(Message::Peers { peers })
+    pub(crate) fn peers(&self, public_key: C, peers: Vec<types::Info<C>>) -> Feedback {
+        self.0.enqueue(Message::Peers { public_key, peers })
     }
 
     /// Request dialable peers from the tracker.
