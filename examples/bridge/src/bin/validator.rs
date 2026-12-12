@@ -170,13 +170,14 @@ fn main() {
         Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer: signer.clone(),
+                kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(1),
                 max_handshake_age: Duration::from_secs(60),
                 version: sake::Version::V1,
             },
             cups::Version::V1,
         ),
-        Duration::from_secs(5),
+        NZDuration!(Duration::from_secs(5)),
     );
 
     // Configure the network, sized for consensus messages
@@ -188,6 +189,7 @@ fn main() {
         Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer,
+                kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(5),
                 max_handshake_age: Duration::from_secs(10),
                 version: sake::Version::V1,
@@ -273,9 +275,9 @@ fn main() {
                 floor: Floor::Genesis(application::genesis::<Sha256>()),
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
-                timeout_retry: Duration::from_secs(10),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention: ViewDelta::new(10),

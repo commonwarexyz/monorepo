@@ -1254,6 +1254,15 @@ where
         items
     }
 
+    fn prefetch(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, H, S> {
+        let start = self.bounds().start;
+        let first = positions.partition_point(|&position| position < start);
+        self.journal.prefetch(&positions[first..])
+    }
+
     async fn replay(
         &self,
         range: Range<u64>,
@@ -3442,6 +3451,62 @@ mod tests {
         deterministic::Runner::default().start(import_prunes_nothing_before_persist::<mmb::Family>);
     }
 
+    #[test]
+    fn test_prefetch_skips_positions_below_authenticated_bound() {
+        deterministic::Runner::default().start(|context| async move {
+            let suffix = "prefetch-bound";
+            let cfg = journal_config(suffix);
+            let cache = cfg.page_cache.clone();
+            let merkle = merkle_config(suffix);
+            let mut source = TestJournal::<mmr::Family>::new(
+                context.child("source"),
+                merkle.clone(),
+                cfg,
+                |op: &TestOp<mmr::Family>| op.is_commit(),
+                ForwardFold,
+            )
+            .await
+            .unwrap();
+            for i in 0..50 {
+                (source, _) = source.append(&create_operation(i)).await.unwrap();
+            }
+            let source = source.sync().await.unwrap();
+            let start = Location::new(20);
+            let pins = source.pinned_nodes_at(start).await.unwrap();
+            let Journal {
+                journal: ops,
+                frontier,
+                hasher,
+                ..
+            } = source;
+            drop(frontier);
+            let journal = TestJournal::<mmr::Family>::from_components(
+                context.child("import"),
+                &merkle,
+                ops,
+                hasher,
+                start,
+                pins,
+                NZU64!(7),
+            )
+            .await
+            .unwrap()
+            .persist_boundary()
+            .await
+            .unwrap();
+
+            assert_eq!(journal.journal.bounds().start, 14);
+            assert_eq!(journal.bounds().start, 20);
+            cache.clear();
+            assert!(journal.journal.try_read_sync(14).is_none());
+            journal.prefetch(&[14]).await;
+            assert!(journal.journal.try_read_sync(14).is_none());
+            journal.prefetch(&[21]).await;
+            assert!(journal.try_read_sync(21).is_some());
+            journal.destroy().await.unwrap();
+        });
+    }
+
     /// An import outside the durable operation range leaves the existing frontier recoverable.
     async fn from_components_rejects_outside_bounds<F: Family + PartialEq>(
         context: Context,
@@ -5621,10 +5686,23 @@ mod tests {
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5668.
     ///
     /// A destroy dropped while the operation journal's clear is still being staged has removed
-    /// nothing, so the pruned journal reopens at its last commit.
+    /// nothing. Reopening discards the staged clear and recovers the last commit when the reopen
+    /// does not flush, or flushes the staged clear and recovers an empty journal when it does.
+    #[rstest]
+    #[case::discard(false)]
+    #[case::flush(true)]
     #[test_traced("INFO")]
-    fn issue_5668_regression_destroy_stages_journal_clear_before_removal() {
-        let executor = deterministic::Runner::default();
+    fn issue_5668_regression_destroy_stages_journal_clear_before_removal(
+        #[case] reopen_flush: bool,
+    ) {
+        let faults = deterministic::FaultConfig::default().reopen_flush(if reopen_flush {
+            probability!(1.0)
+        } else {
+            probability!(0.0)
+        });
+        let executor = deterministic::Runner::new(
+            deterministic::Config::new().with_storage_fault_config(faults),
+        );
         executor.start(|context| async move {
             // Commit and prune, so the retained operations depend on the frontier's pins.
             let pending = PendingSyncs::default();
@@ -5652,15 +5730,23 @@ mod tests {
             let root = journal.root(0).unwrap();
             assert!(bounds.start > 0);
 
-            // Park the first durability operation of destroy and drop the destroy there.
+            // Drive destroy until its first durability operation parks on the gate, then drop it.
             pending.arm();
             {
                 let destroy = journal.destroy();
                 futures::pin_mut!(destroy);
-                assert!(futures::poll!(destroy.as_mut()).is_pending());
+                while pending.calls() == 0 {
+                    assert!(
+                        futures::poll!(destroy.as_mut()).is_pending(),
+                        "destroy must park at the armed sync gate"
+                    );
+                    reschedule().await;
+                }
+                assert_eq!(pending.calls(), 1);
             }
 
-            // The unfinished clear is not durable, so the last commit must reopen.
+            // Reopening either discards the unsynced clear (recovering the last commit) or
+            // flushes it (recovering an empty journal).
             let journal = TestJournal::<mmr::Family>::new(
                 context.child("second"),
                 merkle_config("destroy_staged"),
@@ -5669,9 +5755,14 @@ mod tests {
                 ForwardFold,
             )
             .await
-            .expect("a destroy that staged nothing must reopen");
-            assert_eq!(journal.bounds(), bounds);
-            assert_eq!(journal.root(0).unwrap(), root);
+            .expect("an interrupted destroy must reopen");
+            if reopen_flush {
+                assert!(journal.bounds().is_empty());
+                assert_eq!(*journal.size(), 0);
+            } else {
+                assert_eq!(journal.bounds(), bounds);
+                assert_eq!(journal.root(0).unwrap(), root);
+            }
             journal.destroy().await.unwrap();
         });
     }
@@ -5722,9 +5813,13 @@ mod tests {
     /// that destroy stopped at each of its outcomes, in order.
     ///
     /// `journal_partitions` names every partition of the operation journal configured by
-    /// `journal_cfg`. Destroy removes them before the frontier.
-    fn interrupted_destroy_reopens<F, C>(journal_cfg: C::Config, journal_partitions: &[String])
-    where
+    /// `journal_cfg`. Destroy removes them before the frontier. With `reorder`, pending
+    /// storage mutations land in any order the blob contract allows.
+    fn interrupted_destroy_reopens<F, C>(
+        journal_cfg: C::Config,
+        journal_partitions: &[String],
+        reorder: bool,
+    ) where
         F: Family + PartialEq,
         C: Backing<FaultedContext, Item = TestOp<F>>,
     {
@@ -5733,6 +5828,12 @@ mod tests {
         loop {
             let journal_cfg = journal_cfg.clone();
             let outcome = deterministic::Runner::default().start(|context| async move {
+                context.storage_fault_config().write().reorder_rate = if reorder {
+                    probability!(0.75)
+                } else {
+                    probability!(0.0)
+                };
+
                 // Record the digest of empty storage. A completed destroy must restore it.
                 let empty = context.storage_audit();
 
@@ -5907,10 +6008,12 @@ mod tests {
     #[test]
     fn issue_5668_regression_interrupted_destroy_reopens_fixed_mmr() {
         let (cfg, partitions) = fixed_destroy_config();
-        interrupted_destroy_reopens::<
-            mmr::Family,
-            ContiguousJournal<FaultedContext, TestOp<mmr::Family>>,
-        >(cfg, &partitions);
+        for reorder in [false, true] {
+            interrupted_destroy_reopens::<
+                mmr::Family,
+                ContiguousJournal<FaultedContext, TestOp<mmr::Family>>,
+            >(cfg.clone(), &partitions, reorder);
+        }
     }
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5668.
@@ -5920,10 +6023,12 @@ mod tests {
     #[test]
     fn issue_5668_regression_interrupted_destroy_reopens_fixed_mmb() {
         let (cfg, partitions) = fixed_destroy_config();
-        interrupted_destroy_reopens::<
-            mmb::Family,
-            ContiguousJournal<FaultedContext, TestOp<mmb::Family>>,
-        >(cfg, &partitions);
+        for reorder in [false, true] {
+            interrupted_destroy_reopens::<
+                mmb::Family,
+                ContiguousJournal<FaultedContext, TestOp<mmb::Family>>,
+            >(cfg.clone(), &partitions, reorder);
+        }
     }
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5668.
@@ -5933,10 +6038,12 @@ mod tests {
     #[test]
     fn issue_5668_regression_interrupted_destroy_reopens_variable_mmr() {
         let (cfg, partitions) = variable_destroy_config();
-        interrupted_destroy_reopens::<
-            mmr::Family,
-            VariableJournal<FaultedContext, TestOp<mmr::Family>>,
-        >(cfg, &partitions);
+        for reorder in [false, true] {
+            interrupted_destroy_reopens::<
+                mmr::Family,
+                VariableJournal<FaultedContext, TestOp<mmr::Family>>,
+            >(cfg.clone(), &partitions, reorder);
+        }
     }
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5668.
@@ -5946,10 +6053,12 @@ mod tests {
     #[test]
     fn issue_5668_regression_interrupted_destroy_reopens_variable_mmb() {
         let (cfg, partitions) = variable_destroy_config();
-        interrupted_destroy_reopens::<
-            mmb::Family,
-            VariableJournal<FaultedContext, TestOp<mmb::Family>>,
-        >(cfg, &partitions);
+        for reorder in [false, true] {
+            interrupted_destroy_reopens::<
+                mmb::Family,
+                VariableJournal<FaultedContext, TestOp<mmb::Family>>,
+            >(cfg.clone(), &partitions, reorder);
+        }
     }
 
     /// A bounded open that selects no item empties the journal and discards a frontier recorded

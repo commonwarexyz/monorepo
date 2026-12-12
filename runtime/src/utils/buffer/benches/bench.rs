@@ -12,6 +12,7 @@ use criterion::{criterion_group, criterion_main};
 use std::num::NonZeroU16;
 
 mod append;
+mod evict;
 mod read;
 mod read_many;
 mod sync;
@@ -40,6 +41,7 @@ async fn destroy_append<C: Storage>(ctx: &C, append: Writer<C::Blob>, name: &[u8
 criterion_group!(
     benches,
     append::bench,
+    evict::bench,
     read::bench,
     read_many::bench,
     sync::bench

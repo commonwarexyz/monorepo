@@ -113,13 +113,19 @@ impl crate::Stream for Stream {
         self.poisoned = true;
 
         let recv = async {
+            // Read into the buffer's spare capacity, which is exactly `len` bytes, until it is
+            // full. Its length grows only over bytes a read wrote.
             let mut buf = IoBufMut::with_capacity(len);
-            // SAFETY: `len` bytes are written by read_exact below.
-            unsafe { buf.set_len(len) };
-            self.stream
-                .read_exact(buf.as_mut())
-                .await
-                .map_err(|_| Error::RecvFailed)?;
+            while buf.len() < len {
+                let read = self
+                    .stream
+                    .read_buf(&mut buf)
+                    .await
+                    .map_err(|_| Error::RecvFailed)?;
+                if read == 0 {
+                    return Err(Error::RecvFailed);
+                }
+            }
             Ok(IoBufs::from(buf.freeze()))
         };
 

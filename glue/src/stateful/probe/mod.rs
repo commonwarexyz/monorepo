@@ -162,7 +162,7 @@
 //! The probe serves the finalizations marshal holds, so compute [`max_payload_size`] with the
 //! committee size given to marshal's [`max_payload_size`][marshal].
 //!
-//! [marshal]: commonware_consensus::marshal::max_payload_size
+//! [marshal]: commonware_consensus::simplex::marshal::max_payload_size
 
 mod actor;
 pub use actor::{Config, Probe};
@@ -188,13 +188,13 @@ mod test {
     };
     use commonware_consensus::{
         Block as ConsensusBlock, CertifiableBlock, Heightable, Reporter,
-        marshal::{
-            self, Start, Update,
-            core::{Actor as MarshalActor, Mailbox as MarshalMailbox},
-            resolver::p2p as marshal_resolver,
-            standard::Standard,
-        },
         simplex::{
+            marshal::{
+                self, Start, Update,
+                core::{Actor as MarshalActor, Mailbox as MarshalMailbox},
+                resolver::p2p as marshal_resolver,
+                standard::Standard,
+            },
             mocks::scheme::{self as scheme_mocks, Scheme as MockScheme},
             types::{Activity, Context as SimplexContext, Finalization, Finalize, Proposal},
         },
@@ -221,7 +221,7 @@ mod test {
     };
     use commonware_storage::archive::immutable;
     use commonware_utils::{
-        Acknowledgement, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, TestRng,
+        Acknowledgement, NZDuration, NZU8, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, TestRng,
         channel::oneshot, iter::NonEmpty, non_empty, probability, sync::Mutex, test_rng,
     };
     use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::Duration};
@@ -900,8 +900,8 @@ mod test {
             metadata_partition: format!("{prefix}-{name}-metadata"),
             freezer_table_partition: format!("{prefix}-{name}-freezer-table"),
             freezer_table_initial_size: 64,
-            freezer_table_resize_frequency: 10,
-            freezer_table_resize_chunk_size: 10,
+            freezer_table_resize_frequency: NZU8!(10),
+            freezer_table_resize_chunk_size: NZU32!(10),
             freezer_key_partition: format!("{prefix}-{name}-freezer-key"),
             freezer_key_page_cache: page_cache,
             freezer_value_partition: format!("{prefix}-{name}-freezer-value"),

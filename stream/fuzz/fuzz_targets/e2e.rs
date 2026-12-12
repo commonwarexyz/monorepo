@@ -8,12 +8,13 @@ use commonware_runtime::{
 use commonware_stream::{
     SakeCups, Upgrader as StreamUpgrader,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Sake, X25519},
     utils::{
         Timeout,
         codec::{Error, recv_frame, send_frame},
     },
 };
+use commonware_utils::NZDuration;
 use futures::future::{Either, select};
 use libfuzzer_sys::fuzz_target;
 use std::time::Duration;
@@ -125,24 +126,27 @@ fn fuzz(input: FuzzInput) {
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer: dialer_signer.clone(),
+                kem: X25519,
                 synchrony_bound: Duration::from_secs(1),
                 max_handshake_age: Duration::from_secs(1),
                 version: sake,
             },
             cups,
         );
-        let dialer_handshake = Timeout::new(dialer_handshake, Duration::from_secs(1));
+        let dialer_handshake = Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)));
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer: listener_signer.clone(),
+                kem: X25519,
                 synchrony_bound: Duration::from_secs(1),
                 max_handshake_age: Duration::from_secs(1),
                 version: sake,
             },
             cups,
         );
-        let listener_handshake = Timeout::new(listener_handshake, Duration::from_secs(1));
+        let listener_handshake =
+            Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(1)));
 
         let dialer_handle = context.child("dialer").spawn(move |context| async move {
             dialer_handshake

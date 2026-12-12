@@ -1,8 +1,12 @@
+#[commonware_macros::stability(ALPHA)]
+use crate::IoBufsMut;
 use crate::{
     Blob, Buf, Error, Handle, IoBufs, ReadOptions, WriteOptions,
     buffer::{SyncState, tip::Buffer},
 };
 use std::num::NonZeroUsize;
+#[commonware_macros::stability(ALPHA)]
+use std::sync::Arc;
 
 /// A writer that buffers the raw content of a [Blob] to optimize the performance of appending or
 /// updating data.
@@ -70,6 +74,73 @@ pub struct Write<B: Blob> {
     sync_state: SyncState,
 }
 
+#[commonware_macros::stability(ALPHA)]
+impl<B: Blob> Write<Arc<B>> {
+    /// Captures a [Snapshot] of the logical bytes without writing to the blob.
+    ///
+    /// Returns `None` while bytes are buffered, since the blob does not hold them yet. A started
+    /// sync does not prevent capture.
+    pub fn try_snapshot(&self) -> Option<Snapshot<B>> {
+        self.buffer.is_empty().then(|| Snapshot {
+            blob: Arc::clone(&self.blob),
+            size: self.buffer.size(),
+        })
+    }
+}
+
+/// A read-only view of a fixed prefix of a [Blob].
+///
+/// Reads past the prefix fail, whatever the blob holds beyond it. The view keeps the blob open
+/// until every clone drops.
+#[commonware_macros::stability(ALPHA)]
+pub struct Snapshot<B: Blob> {
+    blob: Arc<B>,
+    size: u64,
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl<B: Blob> Clone for Snapshot<B> {
+    fn clone(&self) -> Self {
+        Self {
+            blob: Arc::clone(&self.blob),
+            size: self.size,
+        }
+    }
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl<B: Blob> Snapshot<B> {
+    /// Creates a view of the first `size` bytes of `blob`.
+    ///
+    /// The caller keeps those bytes unchanged while the view reads them.
+    pub const fn new(blob: Arc<B>, size: u64) -> Self {
+        Self { blob, size }
+    }
+
+    /// Returns the number of bytes in the view.
+    pub const fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Reads exactly `len` bytes at `offset`, failing with [Error::BlobInsufficientLength] if
+    /// any of them lies past the view. A zero-length read succeeds past the view unless the
+    /// underlying blob rejects `offset` with [Error::OffsetOverflow].
+    pub async fn read_at(
+        &self,
+        offset: u64,
+        len: usize,
+        options: ReadOptions,
+    ) -> Result<IoBufsMut, Error> {
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or(Error::OffsetOverflow)?;
+        if len != 0 && end > self.size {
+            return Err(Error::BlobInsufficientLength);
+        }
+        self.blob.read_at(offset, len, options).await
+    }
+}
+
 impl<B: Blob> Write<B> {
     /// Creates a new [Write] that buffers up to `capacity` bytes of data to be appended to the tip
     /// of `blob` with the provided `size`.
@@ -94,22 +165,22 @@ impl<B: Blob> Write<B> {
         !self.buffer.is_empty() || !self.sync_state.is_clean()
     }
 
-    /// Read exactly `len` immutable bytes starting at `offset`.
+    /// Read exactly `len` immutable bytes starting at `offset`. A zero-length read succeeds at any
+    /// offset.
     pub async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
         // Ensure the read doesn't overflow.
         let end_offset = offset
             .checked_add(len as u64)
             .ok_or(Error::OffsetOverflow)?;
 
+        // A zero-length read reads nothing, so it cannot run past the end of the blob.
+        if len == 0 {
+            return Ok(IoBufs::default());
+        }
+
         // If the data required is beyond the size of the blob, return an error.
         if end_offset > self.buffer.size() {
             return Err(Error::BlobInsufficientLength);
-        }
-
-        // Keep the zero-length fast path after the bounds check so offset > size still preserves
-        // the BlobInsufficientLength contract.
-        if len == 0 {
-            return Ok(IoBufs::default());
         }
 
         // Entirely in buffered tip.
@@ -146,8 +217,8 @@ impl<B: Blob> Write<B> {
     /// Merge `buf` into the in-memory tip buffer at `offset`.
     ///
     /// Returns whether `buf` fit. Returns `false` without changing the writer when it does not
-    /// fit. Performs no I/O and does not make the write durable. Callers can fall back to
-    /// [`Self::write_at`] when it does not fit.
+    /// fit. An empty slice returns `true` at any offset. Performs no I/O and does not make the
+    /// write durable. Callers can fall back to [`Self::write_at`] when it does not fit.
     pub fn try_write_at(&mut self, offset: u64, buf: &[u8]) -> bool {
         buf.is_empty()
             || (offset.checked_add(buf.len() as u64).is_some() && self.buffer.merge(buf, offset))
@@ -156,7 +227,8 @@ impl<B: Blob> Write<B> {
     /// Write bytes from `buf` at `offset`.
     ///
     /// Data is merged into the in-memory tip buffer when possible, otherwise buffered data may be
-    /// flushed and chunks are written directly to the underlying blob.
+    /// flushed and chunks are written directly to the underlying blob. An empty write changes
+    /// nothing and succeeds at any offset without touching the underlying blob.
     ///
     /// Returns [Error::OffsetOverflow] when `offset + bufs.len()` overflows.
     pub async fn write_at(
