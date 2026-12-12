@@ -48,7 +48,7 @@ pub(crate) struct ArtifactEntry<S: Scheme, D: Digest> {
     /// The artifact's admission progress.
     pub(crate) state: ArtifactState<D>,
     /// Local artifacts survive rejected dependencies. Their reports wait for the
-    /// last signature staged at creation, even if promotion waits for a parent.
+    /// covering signature or producer certificate record, even after a delayed promotion.
     pub(crate) local_exposure: Option<Cursor>,
     /// Set while the artifact's view is above the current view and it sits in the future index.
     pub(crate) future: bool,

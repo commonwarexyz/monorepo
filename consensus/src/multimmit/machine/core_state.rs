@@ -290,8 +290,7 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
         &mut self,
         receipt: DaCertificate<S, H::Digest>,
     ) -> Option<Activity<S, H::Digest>> {
-        let pipeline = &mut self.machine.pipeline;
-        pipeline.report(pipeline.own_exposure, Activity::Receipt { receipt })
+        self.machine.pipeline.receipt(receipt)
     }
 
     /// Reserves lane capacity for `input` and queues it.
