@@ -284,6 +284,9 @@ fn restart_reclaims_saturated_custody_fetch_and_waiter_slots() {
         let mut missing = Box::pin(mailbox.fetch_block(blocks[1].reference()));
         let mut listener = Box::pin(mailbox.subscribe_block(blocks[0].reference()));
         assert!(futures::poll!(&mut missing).is_pending());
+        // Let the owner take the fetch from the single-slot mailbox before polling
+        // the subscription, which otherwise waits for room in the sender.
+        harness.settle(Duration::from_millis(10)).await;
         assert!(futures::poll!(&mut listener).is_pending());
         harness.settle(Duration::from_millis(100)).await;
         assert_eq!(counter(&context, "ledger_fetch_bytes"), size as u64);
