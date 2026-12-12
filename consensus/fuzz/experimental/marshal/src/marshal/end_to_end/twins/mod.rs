@@ -35,15 +35,19 @@ use super::{
 pub use coding::fuzz_marshal_coding_twins;
 pub(super) use coding::{run_coding_twins, run_coding_twins_workload};
 use commonware_consensus::{
-    marshal::{
-        Start,
-        mocks::{
-            application::Application,
-            block::{Block as MockBlock, ready},
-            harness::{LINK, NUM_VALIDATORS},
+    simplex::{
+        Floor,
+        marshal::{
+            Start,
+            mocks::{
+                application::Application,
+                block::{Block as MockBlock, ready},
+                harness::{LINK, NUM_VALIDATORS},
+            },
         },
+        mocks::twins,
+        types::Context as SimplexContext,
     },
-    simplex::{Floor, mocks::twins, types::Context as SimplexContext},
     types::{Epoch, Height, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{

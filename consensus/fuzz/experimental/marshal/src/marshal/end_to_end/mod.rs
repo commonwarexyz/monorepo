@@ -32,7 +32,7 @@
 //!   Twins scenarios and checks post-prefix recovery.
 //! - `invariants` holds the safety invariants and automaton assertions.
 
-use commonware_consensus::marshal::mocks::harness::BLOCKS_PER_EPOCH;
+use commonware_consensus::simplex::marshal::mocks::harness::BLOCKS_PER_EPOCH;
 
 pub mod app;
 mod block_disrupter;

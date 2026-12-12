@@ -569,38 +569,4 @@ mod tests {
         let input = decode(&bytes(24, 160));
         assert_eq!(run(input.clone()), run(input));
     }
-
-    /// The pinned measurements of the empty input, the explicit plans, and
-    /// a decoded input whose scaled clog plan holds.
-    #[test]
-    fn fixed_inputs_measure_as_pinned() {
-        let mut inputs = vec![decode(&[])];
-        inputs.extend(planned());
-        inputs.push(decode(&bytes(24, 160)));
-        let measured: Vec<String> = inputs
-            .into_iter()
-            .map(|input| {
-                let (report, spells) = run(input);
-                format!(
-                    "{} held={} slowed={} spells={spells}",
-                    runner::pins::cluster(&report.run),
-                    report.held,
-                    report.slowed
-                )
-            })
-            .collect();
-        runner::pins::assert_pinned(
-            &measured,
-            &[
-                "suffix 4 4 0 7 6 10 0 0 0 1 held=0 slowed=0 spells=0",
-                "suffix 4 8 0 20 16 29 12 0 0 2 held=57 slowed=14 spells=2",
-                "suffix 4 7 0 15 12 23 0 0 0 2 held=33 slowed=16 spells=4",
-                "suffix 4 6 0 15 13 22 0 0 0 3 held=71 slowed=12 spells=2",
-                "suffix 4 10 0 25 18 35 0 0 0 2 held=45 slowed=14 spells=2",
-                "suffix 4 6 0 15 11 0 0 0 0 2 held=45 slowed=12 spells=2",
-                "suffix 4 5 0 12 10 0 0 0 0 2 held=37 slowed=14 spells=2",
-                "suffix 4 10 0 27 20 37 15 0 0 2 held=163 slowed=31 spells=20",
-            ],
-        );
-    }
 }

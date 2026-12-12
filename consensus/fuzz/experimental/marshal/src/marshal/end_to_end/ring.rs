@@ -39,12 +39,14 @@ use commonware_actor::Feedback;
 use commonware_codec::Codec;
 use commonware_consensus::{
     Application, Epochable, Handoff, Reporter, Viewable,
-    marshal::{
-        Update,
-        ancestry::Ancestry,
-        mocks::block::{Block as MockBlock, ready},
+    simplex::{
+        marshal::{
+            Update,
+            ancestry::Ancestry,
+            mocks::block::{Block as MockBlock, ready},
+        },
+        scheme::Scheme as SimplexScheme,
     },
-    simplex::scheme::Scheme as SimplexScheme,
     types::{Round, View},
 };
 use commonware_consensus_fuzz_core::{

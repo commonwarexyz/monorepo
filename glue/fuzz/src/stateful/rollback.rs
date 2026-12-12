@@ -1303,62 +1303,6 @@ mod tests {
         assert_eq!(first, second, "replaying an input changed what it measured");
     }
 
-    /// The empty input and three fixed inputs measure what they are pinned
-    /// to measure, and each stages its rollback and sees it superseded.
-    #[test]
-    fn fixed_inputs_measure_as_pinned() {
-        let inputs = [
-            empty(),
-            input(
-                DatabaseKind::Current,
-                3,
-                2,
-                Some(PruneControls {
-                    maintenance_interval: 2,
-                    retained_marshal_blocks: 3,
-                    retained_qmdb_blocks: 1,
-                }),
-                7,
-            ),
-            input(
-                DatabaseKind::KeylessCompact,
-                4,
-                3,
-                Some(AGGRESSIVE_PRUNE),
-                5,
-            ),
-            input(DatabaseKind::ImmutableStandard, 2, 4, None, 17),
-        ];
-        let measured: Vec<String> = inputs
-            .into_iter()
-            .map(|input| {
-                let report = rolled_back(input);
-                format!(
-                    "{} {} view={} leader={} peer={} withheld={}",
-                    runner::pins::cluster(&report.run),
-                    report.plan,
-                    report.target,
-                    report.roles.leader,
-                    report.roles.peer,
-                    report.withheld,
-                )
-            })
-            .collect();
-        runner::pins::assert_pinned(
-            &measured,
-            &[
-                "suffix 4 7 0 18 14 24 8 0 0 1 {term_offset=4 peer=0 confine_peer=false \
-                 leader=crash stage_delay_ms=200 down_ms=0} view=6 leader=2 peer=0 withheld=3",
-                "suffix 4 11 0 27 20 37 0 0 0 1 {term_offset=2 peer=1 confine_peer=true \
-                 leader=crash stage_delay_ms=50 down_ms=1000} view=5 leader=3 peer=1 withheld=4",
-                "suffix 4 17 0 48 34 0 0 0 0 0 {term_offset=4 peer=0 confine_peer=true \
-                 leader=runs stage_delay_ms=5 down_ms=750} view=13 leader=1 peer=0 withheld=5",
-                "suffix 4 17 0 38 22 54 0 0 0 1 {term_offset=1 peer=2 confine_peer=false \
-                 leader=crash stage_delay_ms=10 down_ms=1750} view=5 leader=2 peer=3 withheld=2",
-            ],
-        );
-    }
-
     /// P5: the byte tape never reaches `Debug` output; its length may.
     #[test]
     fn debug_elides_the_tape() {

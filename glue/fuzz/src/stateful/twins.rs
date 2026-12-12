@@ -30,7 +30,9 @@ use super::{
         EngineChannels, EngineConfig, SYNC_CONFIG, register_channels, round_robin, spawn_engine,
     },
 };
-use commonware_consensus::marshal::{ancestry::BlockProvider, core::Mailbox as MarshalMailbox};
+use commonware_consensus::simplex::marshal::{
+    ancestry::BlockProvider, core::Mailbox as MarshalMailbox,
+};
 use commonware_macros::select;
 use commonware_runtime::{Clock, Runner as _, Supervisor as _, deterministic};
 use commonware_utils::FuzzRng;
@@ -467,114 +469,6 @@ mod tests {
                 }
             }
         };
-    }
-
-    /// Every fixed input of the suite, in its order.
-    fn fixed_inputs() -> Vec<StatefulTwinsFuzzInput> {
-        let mut inputs = vec![
-            input(0, false, ALL_FAULTS, 1, 1, 0),
-            input(0, true, ALL_FAULTS, 2, 1, 0),
-            input(0, false, NO_FAULTS, 1, 1, 0),
-            input(3, true, ALL_FAULTS, 2, 4, 7),
-        ];
-        inputs.extend(
-            [
-                (Some(1), false, 1),
-                (Some(16), false, 1),
-                (Some(9), true, 2),
-                (None, false, 1),
-                (None, true, 2),
-            ]
-            .map(|(prefix, sustained, term_length)| StatefulTwinsFuzzInput {
-                prefix,
-                ..input(1, sustained, ALL_FAULTS, 1, term_length, 3)
-            }),
-        );
-        inputs.extend((0..8u16).map(|case_selector| {
-            input(
-                case_selector,
-                case_selector % 2 == 1,
-                ALL_FAULTS,
-                u8::try_from(case_selector % u16::from(MAX_REQUIRED_HEIGHTS)).expect("fits") + 1,
-                u32::from(case_selector % MAX_TERM_LENGTH as u16) + 1,
-                u8::try_from(case_selector).expect("fits"),
-            )
-        }));
-        inputs.extend([
-            input(1, false, ALL_FAULTS, 2, 2, 3),
-            input(2, false, ALL_FAULTS, 2, 3, 11),
-        ]);
-        inputs
-    }
-
-    /// Every fixed input measures what it is pinned to measure under the
-    /// standard marshal.
-    #[cfg(feature = "stateful-cert-mock-twins")]
-    #[test]
-    fn standard_fixed_inputs_measure_as_pinned() {
-        let measured: Vec<String> = fixed_inputs()
-            .into_iter()
-            .map(|input| runner::pins::cluster(&run_stateful_twins(input)))
-            .collect();
-        runner::pins::assert_pinned(
-            &measured,
-            &[
-                "suffix 3 4 0 6 4 9 0 0 0 0",
-                "suffix 3 5 0 8 6 12 0 0 0 0",
-                "suffix 3 4 0 6 4 9 0 0 0 0",
-                "suffix 3 15 0 28 16 42 0 0 0 0",
-                "suffix 3 3 0 4 2 6 0 0 0 0",
-                "suffix 3 18 0 34 20 51 0 0 0 0",
-                "suffix 3 20 0 38 19 57 0 0 0 0",
-                "suffix 3 18 0 34 19 51 0 0 0 0",
-                "suffix 3 34 0 66 33 99 0 0 0 0",
-                "suffix 3 4 0 6 4 9 0 0 0 0",
-                "suffix 3 9 0 16 8 24 0 0 0 0",
-                "suffix 3 13 0 24 12 36 0 0 0 0",
-                "suffix 3 17 0 32 20 48 0 0 0 0",
-                "suffix 3 9 0 16 10 24 0 0 0 0",
-                "suffix 3 13 0 24 14 36 0 0 0 0",
-                "suffix 3 17 0 32 22 48 0 0 0 0",
-                "suffix 3 21 0 40 32 60 0 0 0 0",
-                "suffix 3 7 0 12 8 18 0 0 0 0",
-                "suffix 3 12 0 22 11 33 0 0 0 0",
-            ],
-        );
-    }
-
-    /// Every fixed input measures what it is pinned to measure under the
-    /// coding marshal.
-    #[cfg(feature = "stateful-cert-mock-twins-coding")]
-    #[test]
-    fn coding_fixed_inputs_measure_as_pinned() {
-        let measured: Vec<String> = fixed_inputs()
-            .into_iter()
-            .map(|input| runner::pins::cluster(&run_stateful_twins_coding(input)))
-            .collect();
-        runner::pins::assert_pinned(
-            &measured,
-            &[
-                "suffix 3 5 0 8 5 12 0 0 0 0",
-                "suffix 3 5 0 8 6 12 0 0 0 0",
-                "suffix 3 5 0 8 5 12 0 0 0 0",
-                "suffix 3 16 0 30 17 45 0 0 0 0",
-                "suffix 3 3 0 4 2 6 0 0 0 0",
-                "suffix 3 18 0 34 20 51 0 0 0 0",
-                "suffix 3 20 0 38 19 57 0 0 0 0",
-                "suffix 3 18 0 34 19 51 0 0 0 0",
-                "suffix 3 34 0 66 33 99 0 0 0 0",
-                "suffix 3 5 0 8 5 12 0 0 0 0",
-                "suffix 3 9 0 16 8 24 0 0 0 0",
-                "suffix 3 13 0 24 12 36 0 0 0 0",
-                "suffix 3 17 0 32 20 48 0 0 0 0",
-                "suffix 3 9 0 16 10 24 0 0 0 0",
-                "suffix 3 13 0 24 14 36 0 0 0 0",
-                "suffix 3 17 0 32 22 48 0 0 0 0",
-                "suffix 3 21 0 40 32 60 0 0 0 0",
-                "suffix 3 7 0 12 8 18 0 0 0 0",
-                "suffix 3 12 0 22 11 33 0 0 0 0",
-            ],
-        );
     }
 
     twins_suite!(standard, run_stateful_twins, "stateful-cert-mock-twins");

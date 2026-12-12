@@ -2,9 +2,9 @@
 //!
 //! Plays the simplex [`Automaton`](commonware_consensus::Automaton) /
 //! [`Relay`](commonware_consensus::Relay) role (via the marshal
-//! [`Deferred`](commonware_consensus::marshal::standard::Deferred),
-//! [`Inline`](commonware_consensus::marshal::standard::Inline), or
-//! [`Marshaled`](commonware_consensus::marshal::coding::Marshaled) wrapper) for
+//! [`Deferred`](commonware_consensus::simplex::marshal::standard::Deferred),
+//! [`Inline`](commonware_consensus::simplex::marshal::standard::Inline), or
+//! [`Marshaled`](commonware_consensus::simplex::marshal::coding::Marshaled) wrapper) for
 //! an end-to-end engine whose `reporter` is that wrapper. On `propose` it reads the parent
 //! from the supplied ancestry and emits a contiguous child block
 //! (`height = parent + 1`) that embeds the consensus context verbatim. `verify`
@@ -26,7 +26,7 @@ use commonware_codec::Codec;
 use commonware_consensus::{
     Application, Block as ConsensusBlock, CertifiableBlock, Epochable, Handoff, Heightable as _,
     Reporter, Viewable,
-    marshal::{
+    simplex::marshal::{
         Update,
         ancestry::{self, Ancestry, BoxedAncestry},
         mocks::{

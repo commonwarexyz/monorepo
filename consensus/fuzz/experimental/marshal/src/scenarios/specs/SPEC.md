@@ -9,7 +9,7 @@ invariants must hold*; it deliberately omits *how* the code achieves them.
 
 Used throughout this document with exactly these meanings.
 
-- **Source test** — a test in `consensus/src/marshal/standard/mod.rs`. Ground
+- **Source test** — a test in `consensus/src/simplex/marshal/standard/mod.rs`. Ground
   truth. Asserts its own behaviour under real BLS crypto, checks none of the
   invariants in §8, and is never modified by this feature.
 - **Scenario** — the reproduction of one source test's state-producing prefix,
@@ -33,8 +33,8 @@ use them nor are held to them.
 
 ## 1. Purpose
 The marshal component provides at-least-once ordered delivery of finalized blocks
-by Simplex-layer to the application. It is defined in `consensus/src/marshal/mod.rs`. 
-The marshal standard tests under `consensus/src/marshal/standard/mod.rs` drive the marshal into
+by Simplex-layer to the application. It is defined in `consensus/src/simplex/marshal/mod.rs`. 
+The marshal standard tests under `consensus/src/simplex/marshal/standard/mod.rs` drive the marshal into
 a set of interesting semantic states (missing candidate, pending backfill,
 divergent same-height certificates, pending floor anchor, view-pruning edges,
 and so on). Those tests are authoritative ground truth and currently assert
@@ -51,14 +51,14 @@ random input alone reaches rarely or never.
 ## 2. Goals
 
 - **G1.** Move the system under test into a specified interesting marshal state,
-  defined by the developers in the existing unit tests in `consensus/src/marshal/standard/mod.rs`,
+  defined by the developers in the existing unit tests in `consensus/src/simplex/marshal/standard/mod.rs`,
   then fuzz forward from that state.
 - **G2.** Cover both Standard marshal variants — `Deferred` and `Inline` — with
   the same harnesses, byzantine configurations, and invariants, running each source scenario under
   every compatible variant.
 - **G3.** Detect marshal-layer safety and liveness violations reachable from the
   reproduced states, under both an honest harness and a byzantine one.
-- **G4.** Keep every scenario traceable to the `consensus/src/marshal/standard/mod.rs` standard test it
+- **G4.** Keep every scenario traceable to the `consensus/src/simplex/marshal/standard/mod.rs` standard test it
   derives from, so an auditor can map fuzz coverage back to intended behaviour.
 - **G5.** Achieve all of the above without modifying `consensus/src`.
 
@@ -90,7 +90,7 @@ random input alone reaches rarely or never.
   four honest engines) and an adversarial mode (`N4F1C3`, node 0
   byzantine, nodes 1–3 honest). These configurations are defined in `consensus/fuzz/experimental/core/src/lib.rs`
 - **R7 — Source fidelity.** Each scenario MUST name an authoritative test under
-  `consensus/src/marshal/standard/mod.rs` and obey the reuse-or-copy requirements in §7.
+  `consensus/src/simplex/marshal/standard/mod.rs` and obey the reuse-or-copy requirements in §7.
   It MUST reproduce the source test's defining state at handoff. A state that is
   close but not the same does not satisfy this requirement; where the exact state
   cannot be built, the configuration is excluded under R9.
@@ -168,7 +168,7 @@ The existing fuzzing infrastructure must be reused as much as possible.
 - The always-accept block-builder application and its delivery reporter in
   `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/app.rs`.
 - The mock certificate scheme and the standard-marshal harness constants
-  (block-per-epoch bound) from `consensus/src/marshal/mocks`.
+  (block-per-epoch bound) from `consensus/src/simplex/marshal/mocks`.
 - The recording resolver and recording buffer used for scripted deliveries,
   exact fetch observation, and subscription observation.
 - All `invariants.rs` files are ground-truth and must not be changed

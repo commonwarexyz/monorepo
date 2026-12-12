@@ -16,16 +16,16 @@ use clap::Args;
 use commonware_broadcast::buffered;
 use commonware_consensus::{
     Reporters,
-    marshal::{
-        self,
-        core::Actor as MarshalActor,
-        resolver::p2p as marshal_resolver,
-        standard::{Deferred, Standard},
-    },
     simplex::{
         SkipBudget,
         config::{ForwardPolicy, SkipPolicy},
         elector::RoundRobin,
+        marshal::{
+            self,
+            core::Actor as MarshalActor,
+            resolver::p2p as marshal_resolver,
+            standard::{Deferred, Standard},
+        },
     },
     types::{Epoch, FixedEpocher, ViewDelta},
 };
@@ -103,6 +103,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
         Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer: node.signer.clone(),
+                kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(5),
                 max_handshake_age: Duration::from_secs(10),
                 version: sake::Version::V1,
@@ -598,6 +599,7 @@ mod tests {
                 Cups::<_, ChaCha20Poly1305>::new(
                     Sake {
                         signer: signers[0].clone(),
+                        kem: sake::X25519,
                         synchrony_bound: Duration::from_secs(5),
                         max_handshake_age: Duration::from_secs(10),
                         version: sake::Version::V1,

@@ -35,104 +35,6 @@ use std::{
 /// Base directory for tokio storage, defaulting to the system temporary directory.
 const DIR_ENV: &str = "COMMONWARE_RUNTIME_FUZZ_DIR";
 
-/// A divergence the maintainer confirmed, tracked upstream and recorded in
-/// `runtime/fuzz/FINDINGS.md`. From its trigger onward, the harness models the confirmed
-/// behaviour of the affected backend.
-struct Allowed {
-    name: &'static str,
-    issue: u32,
-    op: &'static str,
-    trigger: &'static str,
-    behaviour: &'static str,
-}
-
-impl Allowed {
-    /// Name the entry in a violation that may mean it no longer holds.
-    fn note(&self) -> String {
-        format!(
-            "allowlist entry {} (#{}: {} when {}; modeled as: {})",
-            self.name, self.issue, self.op, self.trigger, self.behaviour
-        )
-    }
-
-    /// Report a backend that no longer shows the confirmed divergence.
-    fn stale(&self, observed: &str) -> String {
-        format!(
-            "{observed}, which contradicts {}; remove the entry if #{} is fixed",
-            self.note(),
-            self.issue
-        )
-    }
-}
-
-const RF1: usize = 0;
-const RF2: usize = 1;
-const RF3: usize = 2;
-
-/// Divergences the maintainer approved, indexed by [RF1], [RF2] and [RF3].
-const ALLOWLIST: [Allowed; 3] = [
-    Allowed {
-        name: "RF-1",
-        issue: 5752,
-        op: "ReadAt, ReadAtBuf, ReadMany or StartReadMany",
-        trigger: "a zero-length range starts past the end of the blob",
-        behaviour: "tokio Ok against memory Err(BlobInsufficientLength) is accepted, and neither \
-                    model judges the range",
-    },
-    Allowed {
-        name: "RF-2",
-        issue: 5752,
-        op: "Write",
-        trigger: "an empty write without SYNC starts past the end of the blob",
-        behaviour: "the deterministic model grows the blob to the offset with known zeros",
-    },
-    Allowed {
-        name: "RF-3",
-        issue: 5752,
-        op: "Open",
-        trigger: "the partition is over 255 characters, or the name is empty or over 127 bytes",
-        behaviour: "the tokio model expects PartitionCreationFailed or BlobOpenFailed and records \
-                    the partition a name over 127 bytes creates",
-    },
-];
-
-/// The error tokio returns for a name past its limits (RF-3), and whether the failed open
-/// leaves its partition directory behind. A partition over 255 characters fails to be created
-/// unless the name is empty, in which case the path is the partition itself.
-fn tokio_rf3(partition: &str, name: &[u8]) -> Option<(Rf3Error, bool)> {
-    if name.is_empty() {
-        Some((Rf3Error::BlobOpen, false))
-    } else if partition.len() > 255 {
-        Some((Rf3Error::PartitionCreation, false))
-    } else if name.len() > 127 {
-        Some((Rf3Error::BlobOpen, true))
-    } else {
-        None
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Rf3Error {
-    PartitionCreation,
-    BlobOpen,
-}
-
-impl Rf3Error {
-    const fn matches(self, error: &Error) -> bool {
-        match self {
-            Self::PartitionCreation => matches!(error, Error::PartitionCreationFailed(_)),
-            Self::BlobOpen => matches!(error, Error::BlobOpenFailed(..)),
-        }
-    }
-}
-
-/// Tokio stores a blob at `<partition>/<hex(name)>`, so a partition over 255 characters or a name
-/// over 127 bytes exceeds the filesystem's 255-byte component limit, and the empty name names the
-/// partition directory itself. Memory storage accepts all of them.
-fn exceeds_tokio_limits(partition: &str, name: &[u8]) -> bool {
-    partition.len() > 255 || name.is_empty() || name.len() > 127
-}
-
 #[derive(Debug)]
 enum Value {
     Unit,
@@ -245,8 +147,6 @@ classes! {
     Remove => model_remove,
     /// A mutation through a live, checked handle failed.
     MutationFailed => model_mutation_failed,
-    /// A backend no longer shows a divergence the allowlist names.
-    AllowlistStale => allowlist_stale,
 }
 
 /// The cross-backend class of an operation.
@@ -277,8 +177,6 @@ enum Compare {
     Blob {
         len: u64,
         expected: Vec<Vec<Option<u8>>>,
-        /// Whether a zero-length range starts past the end ([RF1]).
-        rf1: bool,
     },
     /// A namespace operation and the model state it depends on.
     State(State),
@@ -344,11 +242,10 @@ impl Backend {
             return;
         };
         if matches!(compare, Compare::Blob { .. }) {
-            let note = self.model.blobs[&generation].rf2_note(&ALLOWLIST[RF2].note());
             self.violation(
                 index,
                 Class::MutationFailed,
-                format!("mutation through a live handle failed with {e:?}{note}"),
+                format!("mutation through a live handle failed with {e:?}"),
             );
         }
         self.model.blobs.get_mut(&generation).unwrap().unchecked = true;
@@ -419,16 +316,11 @@ impl Backend {
                 }
                 let result = blob.write_at(offset, IoBufs::from(bufs), options).await;
                 self.mutated(index, generation, &compare, &result);
-                let kind = self.model.kind;
                 let model = self.model.blobs.get_mut(&generation).unwrap();
                 if model.removed || result.is_err() {
                     model.unchecked = true;
                 } else if total > 0 {
                     model.write(offset, &data, *sync);
-                } else if kind == Kind::Deterministic && !*sync && offset > model.len() {
-                    // RF-2: memory resizes its contents to the write's end, zero-filling.
-                    model.resize(offset);
-                    model.rf2 = true;
                 }
                 Record {
                     outcome: result
@@ -695,31 +587,31 @@ impl Backend {
                     |name| self.model.current(&partition, name).is_some(),
                 );
                 let result = storage.remove(&partition, name.as_deref()).await;
-                let valid = valid_partition(&partition);
-                match &result {
-                    Ok(()) if !valid => {
+                let rule = names_error(&partition, name.as_deref());
+                match (&result, rule) {
+                    (Ok(()), Some(rule)) => {
                         self.violation(
                             index,
                             Class::Remove,
-                            "remove of an invalid partition succeeded".into(),
+                            format!("remove succeeded, expected {rule:?}"),
                         );
                     }
-                    Ok(()) => self.model.unlink(&partition, name.as_deref()),
-                    Err(e) if !valid && !Documented::PartitionInvalid.matches(e) => {
+                    (Ok(()), None) => self.model.unlink(&partition, name.as_deref()),
+                    (Err(e), Some(rule)) if !rule.matches(e) => {
                         self.violation(
                             index,
                             Class::Remove,
-                            format!("remove of an invalid partition failed with {e:?}"),
+                            format!("remove failed with {e:?}, expected {rule:?}"),
                         );
                     }
-                    Err(e) if valid && held && uncertain.is_empty() => {
+                    (Err(e), None) if held && uncertain.is_empty() => {
                         self.violation(
                             index,
                             Class::Remove,
                             format!("remove of a held target failed with {e:?}"),
                         );
                     }
-                    Err(_) => {}
+                    (Err(_), _) => {}
                 }
                 Record {
                     outcome: result
@@ -736,16 +628,16 @@ impl Backend {
                 // A failed creation may have left its name, and its partition, behind.
                 let uncertain = self.model.uncertain_names(&partition);
                 let result = storage.scan(&partition).await;
-                let valid = valid_partition(&partition);
-                match &result {
-                    Ok(_) if !valid => {
+                let rule = names_error(&partition, None);
+                match (&result, rule) {
+                    (Ok(_), Some(rule)) => {
                         self.violation(
                             index,
                             Class::Scan,
-                            "scan of an invalid partition succeeded".into(),
+                            format!("scan succeeded, expected {rule:?}"),
                         );
                     }
-                    Ok(got) => {
+                    (Ok(got), None) => {
                         let got: BTreeSet<Vec<u8>> = got.iter().cloned().collect();
                         let expected = names.clone().unwrap_or_default();
                         if !expected.is_subset(&got)
@@ -768,23 +660,23 @@ impl Backend {
                             );
                         }
                     }
-                    Err(e) if !valid => {
-                        if !Documented::PartitionInvalid.matches(e) {
+                    (Err(e), Some(rule)) => {
+                        if !rule.matches(e) {
                             self.violation(
                                 index,
                                 Class::Scan,
-                                format!("scan of an invalid partition failed with {e:?}"),
+                                format!("scan failed with {e:?}, expected {rule:?}"),
                             );
                         }
                     }
-                    Err(e) if names.is_some() => {
+                    (Err(e), None) if names.is_some() => {
                         self.violation(
                             index,
                             Class::Scan,
                             format!("scan of an existing partition failed with {e:?}"),
                         );
                     }
-                    Err(_) => {}
+                    (Err(_), None) => {}
                 }
                 Record {
                     outcome: match result {
@@ -845,8 +737,9 @@ impl Backend {
         // Documented errors the model predicts. Several may apply at once, and any of them is
         // accepted then.
         let mut documented = Vec::new();
-        if !valid_partition(&partition) {
-            documented.push(Documented::PartitionInvalid);
+        let rule = names_error(&partition, Some(&name));
+        if let Some(rule) = rule {
+            documented.push(rule);
         } else if let Some(generation) = existing {
             let blob = &self.model.blobs[&generation];
             if !(lo..=hi).contains(&blob.version) {
@@ -883,6 +776,9 @@ impl Backend {
         if self.model.kind == Kind::Deterministic {
             excluded.push(Documented::LayoutMismatch);
         }
+        if rule.is_none() {
+            excluded.push(Documented::NameInvalid);
+        }
         if valid_partition(&partition) {
             excluded.push(Documented::PartitionInvalid);
             match existing.map(|generation| &self.model.blobs[&generation]) {
@@ -912,29 +808,20 @@ impl Backend {
             }
         }
 
-        // RF-3: tokio fails to open a valid name past its limits, which it never holds.
-        let rf3 =
-            (self.model.kind == Kind::Tokio && valid_partition(&partition) && existing.is_none())
-                .then(|| tokio_rf3(&partition, &name))
-                .flatten();
-
         // Memory reads every layout by design, so a mismatch predicted or possible on tokio is not
         // compared. Nor is a name whose creation failed, which may hold state of a different shape
-        // on each backend, or an RF-3 open.
-        let compare = if uncertain
-            || layout_unknown
-            || rf3.is_some()
-            || documented.contains(&Documented::LayoutMismatch)
-        {
-            Compare::None
-        } else {
-            Compare::State(State::Open {
-                existing: existing.map(|generation| {
-                    let blob = &self.model.blobs[&generation];
-                    (blob.version, blob.open)
-                }),
-            })
-        };
+        // on each backend.
+        let compare =
+            if uncertain || layout_unknown || documented.contains(&Documented::LayoutMismatch) {
+                Compare::None
+            } else {
+                Compare::State(State::Open {
+                    existing: existing.map(|generation| {
+                        let blob = &self.model.blobs[&generation];
+                        (blob.version, blob.open)
+                    }),
+                })
+            };
 
         let result = storage
             .open_versioned(
@@ -951,20 +838,6 @@ impl Backend {
             Err(e) => Outcome::err(e),
         };
         match result {
-            Err(e) if rf3.is_some_and(|(error, _)| error.matches(&e)) => {
-                if rf3.is_some_and(|(_, creates)| creates) {
-                    self.model.partitions.entry(partition).or_default();
-                }
-            }
-            Err(e) if rf3.is_some() => {
-                let (error, _) = rf3.unwrap();
-                self.violation(
-                    index,
-                    Class::AllowlistStale,
-                    ALLOWLIST[RF3].stale(&format!("tokio's open failed with {e:?}, not {error:?}")),
-                );
-                self.model.uncertain.insert((partition, name));
-            }
             Err(e) => {
                 if let Some(rule) = excluded.iter().find(|d| d.matches(&e)) {
                     self.violation(
@@ -980,30 +853,16 @@ impl Backend {
                     );
                 } else if documented.is_empty() {
                     // Any open the model expects to succeed must, except a name whose creation
-                    // already failed, an unchecked blob, and names past tokio's limits.
-                    let expected = valid_partition(&partition)
-                        && !uncertain
+                    // already failed and an unchecked blob.
+                    let expected = !uncertain
                         && existing
-                            .is_none_or(|generation| !self.model.blobs[&generation].unchecked)
-                        && (self.model.kind == Kind::Deterministic
-                            || !exceeds_tokio_limits(&partition, &name));
+                            .is_none_or(|generation| !self.model.blobs[&generation].unchecked);
                     if expected && !Documented::ALL.iter().any(|d| d.matches(&e)) {
-                        // Memory accepting names past tokio's limits is what RF-3 relies on.
-                        if exceeds_tokio_limits(&partition, &name) {
-                            self.violation(
-                                index,
-                                Class::AllowlistStale,
-                                ALLOWLIST[RF3].stale(&format!(
-                                    "memory failed to open a name past tokio's limits with {e:?}"
-                                )),
-                            );
-                        } else {
-                            self.violation(
-                                index,
-                                Class::OpenError,
-                                format!("open the model expects to succeed failed with {e:?}"),
-                            );
-                        }
+                        self.violation(
+                            index,
+                            Class::OpenError,
+                            format!("open the model expects to succeed failed with {e:?}"),
+                        );
                     }
                     if existing.is_none() {
                         self.model.uncertain.insert((partition, name));
@@ -1019,20 +878,12 @@ impl Backend {
                 );
             }
             Ok((blob, size, version)) => {
-                if let Some((error, _)) = rf3 {
-                    self.violation(
-                        index,
-                        Class::AllowlistStale,
-                        ALLOWLIST[RF3].stale(&format!("tokio's open succeeded, not {error:?}")),
-                    );
-                }
                 let generation = match existing {
                     Some(generation) => {
                         let model = &self.model.blobs[&generation];
                         let recorded = model.version;
                         let (min, max) = model.allowed_sizes();
                         let unchecked = model.unchecked;
-                        let note = model.rf2_note(&ALLOWLIST[RF2].note());
                         if version.get() != recorded {
                             self.violation(
                                 index,
@@ -1047,7 +898,7 @@ impl Backend {
                             self.violation(
                                 index,
                                 Class::Reopen,
-                                format!("reopen returned size {size}, allowed {min}..={max}{note}"),
+                                format!("reopen returned size {size}, allowed {min}..={max}"),
                             );
                         }
                         generation
@@ -1106,7 +957,6 @@ impl Backend {
         Compare::Blob {
             len: model.len(),
             expected: Vec::new(),
-            rf1: false,
         }
     }
 
@@ -1138,10 +988,6 @@ impl Backend {
         let resolved = format!("ranges={ranges:?}");
         let checked = !model.unchecked;
         let size = model.len();
-        let rf1 = ranges
-            .iter()
-            .any(|(offset, len)| *len == 0 && *offset > size);
-        let note = model.rf2_note(&ALLOWLIST[RF2].note());
         let expected: Vec<Vec<Option<u8>>> = ranges
             .iter()
             .map(|(offset, len)| model.expected(*offset, *len))
@@ -1171,21 +1017,13 @@ impl Backend {
                 (Ok(_), Expect::Err) => {
                     violations.push((
                         Class::ReadLen,
-                        format!("read past len {size} succeeded{note}"),
+                        format!("read that must fail at len {size} succeeded"),
                     ));
                 }
                 (Err(e), Expect::Ok) => {
                     violations.push((
                         Class::ReadLen,
-                        format!("read inside len {size} failed with {e:?}{note}"),
-                    ));
-                }
-                // Memory fails every zero-length read past the end, so its success means RF-1
-                // changed.
-                (Ok(_), _) if rf1 && self.model.kind == Kind::Deterministic => {
-                    violations.push((
-                        Class::AllowlistStale,
-                        ALLOWLIST[RF1].stale("memory succeeded on a zero-length read past the end"),
+                        format!("read that must succeed at len {size} failed with {e:?}"),
                     ));
                 }
                 _ => {}
@@ -1202,7 +1040,7 @@ impl Backend {
                     if let Some(&first) = mismatches.first() {
                         let offset = ranges[i].0 + first as u64;
                         violations.push((Class::ReadBytes, format!(
-                            "range {i} differs from known model bytes at {} positions, first at blob offset {offset}: got {:#04x}, model {:#04x} (flags {:#04b}){note}",
+                            "range {i} differs from known model bytes at {} positions, first at blob offset {offset}: got {:#04x}, model {:#04x} (flags {:#04b})",
                             mismatches.len(),
                             buf[first],
                             known[first].unwrap(),
@@ -1258,7 +1096,6 @@ impl Backend {
                 Compare::Blob {
                     len: size,
                     expected,
-                    rf1,
                 }
             } else {
                 Compare::None
@@ -1327,16 +1164,9 @@ fn read_options(dont_cache: bool) -> ReadOptions {
 
 /// Compare one operation, `det` on the deterministic backend and `tok` on tokio. Ok/Err must agree
 /// when both models hold the same state, and returned bytes must agree wherever both models know
-/// the same value. [RF1] accepts tokio Ok against memory `Err(BlobInsufficientLength)`.
+/// the same value.
 fn compare(det: &Record, tok: &Record) -> Option<String> {
     let (a, b) = (det, tok);
-    if let (Compare::Blob { rf1: true, .. }, Compare::Blob { rf1: true, .. }) =
-        (&a.compare, &b.compare)
-        && let (Outcome::Err(error), Outcome::Ok(_)) = (&a.outcome, &b.outcome)
-        && error.starts_with("BlobInsufficientLength")
-    {
-        return None;
-    }
     let comparable = match (&a.compare, &b.compare) {
         (Compare::Blob { len: la, .. }, Compare::Blob { len: lb, .. }) => la == lb,
         (Compare::State(sa), Compare::State(sb)) => sa == sb,

@@ -28,17 +28,17 @@ use super::{
 };
 use commonware_codec::FixedSize as _;
 use commonware_consensus::{
-    marshal::{
-        self,
-        ancestry::BlockProvider,
-        core::{Actor as MarshalActor, Mailbox as MarshalMailbox},
-        resolver::p2p as marshal_resolver,
-    },
     simplex::{
         self,
         config::{ForwardPolicy, SkipPolicy},
         elector,
         elector::RoundRobin,
+        marshal::{
+            self,
+            ancestry::BlockProvider,
+            core::{Actor as MarshalActor, Mailbox as MarshalMailbox},
+            resolver::p2p as marshal_resolver,
+        },
     },
     types::{Epoch, FixedEpocher, TermLength, ViewDelta},
 };

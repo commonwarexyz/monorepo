@@ -33,7 +33,7 @@ use super::{
 use crate::stateful::runner::unattributed;
 use commonware_consensus::{
     Application, Heightable as _,
-    marshal::ancestry::Ancestry,
+    simplex::marshal::ancestry::Ancestry,
     types::{Epoch, EpochPhase, Epocher as _, FixedEpocher, Height, Round},
 };
 use commonware_cryptography::{

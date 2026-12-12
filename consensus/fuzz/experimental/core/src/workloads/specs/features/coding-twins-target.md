@@ -4,7 +4,7 @@ Status: accepted; contract in [REQUIREMENTS.md](../REQUIREMENTS.md), R3, R10, R1
 
 ## Intent
 
-Marshal has three modes: Deferred, Inline and coding. In coding, a block is erasure coded into shards, and a node rebuilds it before it verifies it (`consensus/src/marshal/coding/mod.rs`). The first target and the Deferred disrupter target run Deferred, the Inline disrupter target runs Inline, and the standard Twins target runs Deferred or Inline, as its input says. This target brings the ring to coding.
+Marshal has three modes: Deferred, Inline and coding. In coding, a block is erasure coded into shards, and a node rebuilds it before it verifies it (`consensus/src/simplex/marshal/coding/mod.rs`). The first target and the Deferred disrupter target run Deferred, the Inline disrupter target runs Inline, and the standard Twins target runs Deferred or Inline, as its input says. This target brings the ring to coding.
 
 As in the standard Twins target, the Byzantine identity runs as two instances with one signing key. In the basic target they are a full coding engine and a double voter that signs a proposal it observed and a conflicting commitment (`end_to_end/twins/coding.rs`); here both are full coding engines. A Byzantine block of this target is made during the run, on a parent that the run produced.
 

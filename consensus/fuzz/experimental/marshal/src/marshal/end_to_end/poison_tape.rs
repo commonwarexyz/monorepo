@@ -221,17 +221,6 @@ pub mod standard {
         run_with(input, CertificatePoison::with_ledger())
     }
 
-    /// [run] with a poison whose ledger keeps no evidence of a retry or of a
-    /// settling activity, so the retry check must fail whenever the poison
-    /// fires and the run is measured.
-    #[cfg(test)]
-    #[allow(dead_code, reason = "read by tests")]
-    pub(crate) fn run_suppressed(input: FuzzInput) -> Report {
-        let poison = CertificatePoison::with_ledger();
-        poison.suppress_evidence();
-        run_with(input, poison)
-    }
-
     fn run_with(
         input: FuzzInput,
         poison: CertificatePoison<PublicKeyOf<SimplexCertificateMock>>,

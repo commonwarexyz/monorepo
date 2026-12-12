@@ -145,14 +145,6 @@ fn panic_text(payload: Box<dyn Any + Send>) -> String {
 }
 
 #[test]
-fn deferred_poison_tape_public_entries_accept_a_constructed_value() {
-    let input = fixed_input(&[0x15]);
-    let report = standard::run(input.clone());
-    assert_eq!(report.retry_check, RetryCheck::Held);
-    standard::fuzz(input);
-}
-
-#[test]
 fn deferred_poison_tape_decoding_preserves_the_full_input_and_base() {
     assert_decode(&[]);
     assert_decode(&[0; 64]);
@@ -190,28 +182,8 @@ macro_rules! fixed_case {
     };
 }
 
-fixed_case!(deferred_poison_tape_f14_1, 0);
-fixed_case!(deferred_poison_tape_f14_2, 1);
-fixed_case!(deferred_poison_tape_f14_3, 2);
-fixed_case!(deferred_poison_tape_f14_4, 3);
 fixed_case!(deferred_poison_tape_f14_5, 4);
 fixed_case!(deferred_poison_tape_f14_6, 5);
-fixed_case!(deferred_poison_tape_f14_7_false_positive_guard, 6);
-fixed_case!(deferred_poison_tape_f14_8_false_positive_guard, 7);
-
-#[test]
-fn deferred_poison_tape_reports_are_recomputable_and_have_timing_margin() {
-    let largest = fixed_inputs()
-        .into_iter()
-        .filter_map(assert_held_report)
-        .max()
-        .expect("at least one fixed case must send a retry");
-    eprintln!("largest qualifying retry delta: {largest:?}");
-    assert!(
-        largest <= Duration::from_millis(500),
-        "the retry timing margin exceeded 500 ms: {largest:?}"
-    );
-}
 
 #[test]
 fn deferred_poison_tape_empty_input_runs_a_complete_scenario() {

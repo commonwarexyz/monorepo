@@ -162,6 +162,7 @@
 //!     Cups::<_, ChaCha20Poly1305>::new(
 //!         Sake {
 //!             signer: signer.clone(),
+//!             kem: sake::X25519,
 //!             synchrony_bound: Duration::from_secs(5),
 //!             max_handshake_age: Duration::from_secs(10),
 //!             version: sake::Version::V1,
@@ -2391,6 +2392,7 @@ mod tests {
             let (sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
                     signer: self.transport_signer,
+                    kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(5),
                     max_handshake_age: Duration::from_secs(10),
                     version: sake::Version::V1,
@@ -2438,6 +2440,7 @@ mod tests {
             let (transport_peer, sender, receiver) = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
                     signer: self.transport_signer.clone(),
+                    kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(5),
                     max_handshake_age: Duration::from_secs(10),
                     version: sake::Version::V1,

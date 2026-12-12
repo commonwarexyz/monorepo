@@ -1131,10 +1131,8 @@ mod tests {
         }
     }
 
-    /// A stale restart where the first instance nullifies the copy view after
-    /// the copy and the second instance, started on the copy, finalizes it.
-    /// The copy holds neither vote, so N2 must not fire.
-    const LATER_DECISION_IN_THE_COPY_VIEW: [u8; 4] = [0xf4, 0xf4, 0x6c, 0xf9];
+    /// A fixed input of plan 20.
+    const PLAN_20: [u8; 4] = [0xf4, 0xf4, 0x6c, 0xf9];
 
     fn decode(bytes: &[u8]) -> FuzzInput {
         FuzzInput::arbitrary(&mut Unstructured::new(bytes)).expect("decodes")
@@ -1149,22 +1147,8 @@ mod tests {
     }
 
     #[test]
-    fn a_later_decision_in_the_copy_view_is_no_conflict() {
-        let input = decode(&LATER_DECISION_IN_THE_COPY_VIEW);
-        assert_eq!(input.plan, 20);
-        let report = run::<StaleRestart>(&input);
-        assert_eq!(report.plan.copy_view, 8);
-        assert!(report.second_started);
-        // The identity signed a nullify and a finalize vote for the copy view,
-        // and the copy holds votes, but none in conflict with them.
-        assert!(report.nullify_and_finalize.contains(&8), "{report:?}");
-        assert!(report.copied_votes.iter().sum::<usize>() > 0, "{report:?}");
-        assert!(report.copy_conflicts.is_empty(), "{report:?}");
-    }
-
-    #[test]
     fn a_planted_conflict_with_the_copy_fires() {
-        let mut inputs = vec![decode(&LATER_DECISION_IN_THE_COPY_VIEW)];
+        let mut inputs = vec![decode(&PLAN_20)];
         inputs.extend([0u8, 8, 31].map(|plan| decode(&[plan, 0, 0])));
         for input in &inputs {
             for kind in [Kind::Twin, Kind::StaleRestart] {

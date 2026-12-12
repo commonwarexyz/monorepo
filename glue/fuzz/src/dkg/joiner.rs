@@ -58,7 +58,8 @@ use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize as _, Read, ReadExt as _, Write,
 };
 use commonware_consensus::{
-    marshal::standard::Standard, simplex::types::Finalization, types::Height,
+    simplex::{marshal::standard::Standard, types::Finalization},
+    types::Height,
 };
 #[cfg(test)]
 use commonware_cryptography::Digest as _;

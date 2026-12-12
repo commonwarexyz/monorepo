@@ -1,6 +1,6 @@
 //! End-to-end Simplex Twins mutator over coding marshal.
 //!
-//! Coding uses [`Marshaled`](commonware_consensus::marshal::coding::Marshaled)
+//! Coding uses [`Marshaled`](commonware_consensus::simplex::marshal::coding::Marshaled)
 //! directly; the standard marshal's Deferred and Inline wrappers do not
 //! participate in this target.
 
@@ -31,11 +31,14 @@ use super::{
 };
 use commonware_consensus::{
     CertifiableBlock as _,
-    marshal::mocks::{
-        application::Application,
-        harness::{LINK, NUM_VALIDATORS},
+    simplex::{
+        marshal::mocks::{
+            application::Application,
+            harness::{LINK, NUM_VALIDATORS},
+        },
+        mocks::twins,
+        scheme::Scheme as SimplexScheme,
     },
-    simplex::{mocks::twins, scheme::Scheme as SimplexScheme},
     types::{Epoch, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{

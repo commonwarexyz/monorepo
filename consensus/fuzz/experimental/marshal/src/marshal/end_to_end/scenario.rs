@@ -46,15 +46,17 @@ use super::{
 };
 use commonware_consensus::{
     Handoff,
-    marshal::{
-        Start,
-        mocks::{
-            application::Application,
-            block::ready,
-            harness::{LINK, NUM_VALIDATORS},
+    simplex::{
+        ForwardPolicy,
+        marshal::{
+            Start,
+            mocks::{
+                application::Application,
+                block::ready,
+                harness::{LINK, NUM_VALIDATORS},
+            },
         },
     },
-    simplex::ForwardPolicy,
     types::{Epoch, Round, TermLength, View},
 };
 use commonware_consensus_fuzz_core::{

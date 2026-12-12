@@ -84,10 +84,13 @@ where
     ///
     /// A successful completion stays recorded until the next full journal sync.
     async fn wait_for_sync(&self) -> Result<(), RError> {
-        let Some(pending) = self.pending_sync.clone() else {
+        let Some(pending) = &self.pending_sync else {
             return Ok(());
         };
-        pending.await
+        if let Some(result) = pending.peek() {
+            return result.clone();
+        }
+        pending.clone().await
     }
 }
 
@@ -659,9 +662,8 @@ where
 
     // After the checks above, `start` is the request's last commit location. The witness's
     // pinned nodes are the pinned nodes for this request.
-    let retained;
-    let verified = if request.size() == tip.size() {
-        tip
+    let retained = if request.size() == tip.size() {
+        None
     } else {
         // Load and rebuild the retained witness that commits exactly `size` leaves.
         let pruned = || Error::from(crate::journal::Error::ItemPruned(*request.start()));
@@ -670,20 +672,26 @@ where
         let entry = entry
             .filter(|entry| entry.size == request.size())
             .ok_or_else(pruned)?;
-        retained = witness::rebuild::<F, O, H, S>(strategy.clone(), entry, codec_cfg)?.tip;
-        &retained
+        Some(witness::rebuild::<F, O, H, S>(strategy.clone(), entry, codec_cfg)?.tip)
     };
-    let op = verified.witness.commit.clone();
-    let proof = verified.proof.clone();
-    Ok(match request {
-        Request::Operations { .. } => Response::Operations {
-            proof,
-            operations: vec![op],
+    Ok(match (request, retained) {
+        (Request::Operations { .. }, None) => Response::Operations {
+            proof: tip.proof.clone(),
+            operations: vec![tip.witness.commit.clone()],
         },
-        Request::Boundary { .. } => Response::Boundary {
-            proof,
-            op,
-            pinned_nodes: verified.witness.pinned_nodes.clone(),
+        (Request::Operations { .. }, Some(retained)) => Response::Operations {
+            proof: retained.proof,
+            operations: vec![retained.witness.commit],
+        },
+        (Request::Boundary { .. }, None) => Response::Boundary {
+            proof: tip.proof.clone(),
+            op: tip.witness.commit.clone(),
+            pinned_nodes: tip.witness.pinned_nodes.clone(),
+        },
+        (Request::Boundary { .. }, Some(retained)) => Response::Boundary {
+            proof: retained.proof,
+            op: retained.witness.commit,
+            pinned_nodes: retained.witness.pinned_nodes,
         },
     })
 }
@@ -847,7 +855,7 @@ pub struct MerkleizedBatch<F: Family, D: Digest, O: Operation<F>, S: Strategy> {
 
 impl<F: Family, D: Digest, O: Operation<F>, S: Strategy> MerkleizedBatch<F, D, O, S> {
     fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, O, S> {
-        chain::ancestors(self.parent.clone(), |batch| batch.parent.as_ref())
+        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.

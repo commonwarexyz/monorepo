@@ -36,15 +36,18 @@ use crate::marshal::end_to_end::{
 };
 use commonware_consensus::{
     Handoff,
-    marshal::{
-        Start,
-        mocks::{
-            application::Application,
-            block::ready,
-            harness::{BLOCKS_PER_EPOCH, LINK, NUM_VALIDATORS, PAGE_CACHE_SIZE, PAGE_SIZE},
+    simplex::{
+        elector::RoundRobin,
+        marshal::{
+            Start,
+            mocks::{
+                application::Application,
+                block::ready,
+                harness::{BLOCKS_PER_EPOCH, LINK, NUM_VALIDATORS, PAGE_CACHE_SIZE, PAGE_SIZE},
+            },
         },
+        types::Artifact,
     },
-    simplex::{elector::RoundRobin, types::Artifact},
     types::View,
 };
 use commonware_consensus_fuzz_core::{

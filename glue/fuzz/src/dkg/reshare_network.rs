@@ -270,8 +270,10 @@ mod tests {
     };
     use commonware_codec::{Encode as _, varint::UInt};
     use commonware_consensus::{
-        marshal::resolver::handler::Key as BackfillKey,
-        simplex::types::{Certificate, Context, Notarization, Notarize, Proposal, Vote},
+        simplex::{
+            marshal::resolver::handler::Key as BackfillKey,
+            types::{Certificate, Context, Notarization, Notarize, Proposal, Vote},
+        },
         types::{Epoch, Height, TermLength, View},
     };
     use commonware_cryptography::{

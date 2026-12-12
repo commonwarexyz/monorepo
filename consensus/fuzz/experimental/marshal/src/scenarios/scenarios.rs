@@ -2,7 +2,7 @@
 //!
 //! [`StandardCertifyMissingCandidateFetchesByRound`] reproduces
 //! `test_standard_certify_missing_candidate_fetches_by_round`
-//! (in consensus/src/marshal/standard/mod.rs) through its handoff point and
+//! (in consensus/src/simplex/marshal/standard/mod.rs) through its handoff point and
 //! composes it with a live Simplex cluster through certification recovery:
 //!
 //! - The prefix replays the source trace on the victim: the resolver response
@@ -25,7 +25,7 @@
 //!
 //! [`StandardCertifyFirstBlockFetchesGenesisParent`] reproduces
 //! `test_standard_certify_first_block_fetches_genesis_parent`
-//! (in consensus/src/marshal/standard/mod.rs) through its handoff point: the
+//! (in consensus/src/simplex/marshal/standard/mod.rs) through its handoff point: the
 //! victim persists the height-1 candidate as verified, then the real wrapper
 //! `verify` and `certify` both succeed against the genesis parent with no
 //! fetch. The prefix fabricates no certificate and the source leaves nothing
@@ -34,7 +34,7 @@
 //!
 //! [`StandardVerifyHeightLieParentFetchIsRoundBound`] reproduces
 //! `test_standard_verify_height_lie_parent_fetch_is_round_bound`
-//! (in consensus/src/marshal/standard/mod.rs) through its handoff point:
+//! (in consensus/src/simplex/marshal/standard/mod.rs) through its handoff point:
 //! the victim persists a height-lying child (height 3 at view 2 naming a
 //! height-1 parent), the real wrapper `verify` of the child issues exactly
 //! one round-bound notarized fetch for the parent round and no
@@ -48,7 +48,7 @@
 //!
 //! [`StandardCertifyBumpsNotarizedFetchForPendingVerify`] reproduces
 //! `test_standard_certify_bumps_notarized_fetch_for_pending_verify`
-//! (in consensus/src/marshal/standard/mod.rs) through its handoff point:
+//! (in consensus/src/simplex/marshal/standard/mod.rs) through its handoff point:
 //! the victim's `verify` of a locally missing candidate parks an in-progress
 //! certification gate on a local-only block wait, and `certify` then takes
 //! that gate and bumps a round-bound notarized fetch that resolves through
@@ -61,7 +61,7 @@
 //!
 //! [`StandardVerifyMissingCandidateWaitsWithoutFetching`] reproduces
 //! `test_standard_verify_missing_candidate_waits_without_fetching`
-//! (in consensus/src/marshal/standard/mod.rs) through its handoff point:
+//! (in consensus/src/simplex/marshal/standard/mod.rs) through its handoff point:
 //! the real wrapper `verify` of an unknown digest registers a local wait,
 //! issues no fetch of any kind, and remains pending; the source then drops
 //! the verify receiver, canceling the wait's consumer. Cancellation must not
@@ -74,7 +74,7 @@
 //!
 //! [`StandardGetBlockByHeightAndLatest`] reproduces
 //! `test_standard_get_block_by_height_and_latest`
-//! (in consensus/src/marshal/standard/mod.rs) through its handoff point:
+//! (in consensus/src/simplex/marshal/standard/mod.rs) through its handoff point:
 //! the victim finalizes three blocks through the source's per-height
 //! proposed-then-finalized flow (a durable `verified`, then a reported
 //! quorum finalization), each finalized height and the latest query map to
@@ -96,8 +96,7 @@ use crate::marshal::end_to_end::twins::{B, stack::TwinsMarshal};
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     Heightable as _,
-    marshal::Identifier,
-    simplex::Floor,
+    simplex::{Floor, marshal::Identifier},
     types::{Epoch, Height, Round, View},
 };
 use commonware_consensus_fuzz_core::simplex::Simplex;
@@ -166,7 +165,7 @@ fn attack_above<P: Simplex>(block: &B<P>) -> AttackAnchor {
     }
 }
 
-/// Source: consensus/src/marshal/standard/mod.rs::test_standard_certify_missing_candidate_fetches_by_round
+/// Source: consensus/src/simplex/marshal/standard/mod.rs::test_standard_certify_missing_candidate_fetches_by_round
 ///
 /// Handoff: after `certify` of a locally missing candidate resolved to success
 /// through the armed `(notarization, block)` resolver delivery, having issued
@@ -264,7 +263,7 @@ impl Scenario for StandardCertifyMissingCandidateFetchesByRound {
     }
 }
 
-/// Source: consensus/src/marshal/standard/mod.rs::test_standard_certify_first_block_fetches_genesis_parent
+/// Source: consensus/src/simplex/marshal/standard/mod.rs::test_standard_certify_first_block_fetches_genesis_parent
 ///
 /// Handoff: after `verified` persisted the height-1 candidate and the real
 /// wrapper `verify` then `certify` both returned true against the genesis
@@ -366,7 +365,7 @@ impl Scenario for StandardCertifyFirstBlockFetchesGenesisParent {
     }
 }
 
-/// Source: consensus/src/marshal/standard/mod.rs::test_standard_verify_height_lie_parent_fetch_is_round_bound
+/// Source: consensus/src/simplex/marshal/standard/mod.rs::test_standard_verify_height_lie_parent_fetch_is_round_bound
 ///
 /// Handoff: after `verified` persisted the height-lying child (height 3 at
 /// view 2, naming a height-1 parent at view 1), the real wrapper `verify` of
@@ -529,7 +528,7 @@ impl Scenario for StandardVerifyHeightLieParentFetchIsRoundBound {
     }
 }
 
-/// Source: consensus/src/marshal/standard/mod.rs::test_standard_certify_bumps_notarized_fetch_for_pending_verify
+/// Source: consensus/src/simplex/marshal/standard/mod.rs::test_standard_certify_bumps_notarized_fetch_for_pending_verify
 ///
 /// Handoff: after `verify` of a locally missing candidate registered an
 /// in-progress certification gate parked on a local-only block wait, and
@@ -635,7 +634,7 @@ impl Scenario for StandardCertifyBumpsNotarizedFetchForPendingVerify {
     }
 }
 
-/// Source: consensus/src/marshal/standard/mod.rs::test_standard_verify_missing_candidate_waits_without_fetching
+/// Source: consensus/src/simplex/marshal/standard/mod.rs::test_standard_verify_missing_candidate_waits_without_fetching
 ///
 /// Handoff: after the real wrapper `verify` of an unknown digest (naming no
 /// block anywhere) registered a local wait, issued no fetch of any kind, and
@@ -767,10 +766,10 @@ impl Scenario for StandardVerifyMissingCandidateWaitsWithoutFetching {
     }
 }
 
-/// Source: consensus/src/marshal/standard/mod.rs::test_standard_get_block_by_height_and_latest
+/// Source: consensus/src/simplex/marshal/standard/mod.rs::test_standard_get_block_by_height_and_latest
 ///
 /// The source test's body is the shared BLS-typed helper
-/// `get_block_by_height_and_latest` in `consensus/src/marshal/mocks/harness.rs`,
+/// `get_block_by_height_and_latest` in `consensus/src/simplex/marshal/mocks/harness.rs`,
 /// which cannot be instantiated with the mock certificate scheme, so its
 /// state-producing loop is copied here (S2): starting from nothing finalized,
 /// three chained blocks are each persisted through the leader's propose

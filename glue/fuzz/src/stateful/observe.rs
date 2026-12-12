@@ -12,11 +12,11 @@ use super::{PublicKey, runner::unattributed};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Block, Reporter,
-    marshal::{
-        Update,
-        core::{Mailbox as MarshalMailbox, Variant},
-    },
     simplex::{
+        marshal::{
+            Update,
+            core::{Mailbox as MarshalMailbox, Variant},
+        },
         scheme::Scheme,
         types::{Activity, Finalization, Finalize, Proposal},
     },

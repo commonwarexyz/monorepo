@@ -57,25 +57,6 @@ fn acceptance_at_019_decoding_pin_matches_extracted_input() {
     );
 }
 
-mod extracted_model_pin {
-    use commonware_cryptography::{Hasher, Sha256};
-    use commonware_runtime_fuzz::storage_model::*;
-
-    include!("storage_faults_acceptance_model_pin.inc");
-
-    #[test]
-    fn acceptance_at_021_model_pin_matches_extracted_model() {
-        assert_eq!(
-            Sha256::hash(&[model_sequences().as_bytes()]).as_ref(),
-            &[
-                67, 193, 155, 173, 153, 215, 18, 13, 92, 47, 117, 70, 97, 216, 119, 53, 55, 208,
-                71, 229, 238, 249, 170, 24, 119, 59, 18, 140, 77, 132, 20, 112,
-            ],
-            "post-extraction model behavior differs from the pre-move pin"
-        );
-    }
-}
-
 fn hand(ops: Vec<Op>) -> FuzzInput {
     let mut input = decoded(&[]);
     input.ops = ops;

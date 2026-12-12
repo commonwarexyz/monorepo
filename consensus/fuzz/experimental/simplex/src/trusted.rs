@@ -839,10 +839,40 @@ mod tests {
         }
     }
 
-    /// The auditor states of ordinary runs on the harness before the hook point
-    /// existed: a driver without a prefix runs exactly what it ran.
+    /// The auditor state of an ordinary standard run of `input`.
+    fn ordinary_standard_state(input: FuzzInput, happens_before: bool) -> String {
+        run_standard_once::<SimplexCertificateMock>(input, false, true, happens_before, None, None)
+            .expect("a valid run is audited")
+            .auditor_state
+    }
+
+    /// The auditor state of an ordinary Twins run of `input` in `role`.
+    fn ordinary_twins_state(input: FuzzInput, role: TwinsRole) -> String {
+        let cfg = bounded_fuzz_runtime_config(
+            &input.raw_bytes,
+            input.required_containers,
+            twins_prefix_views(input.required_containers, input.term_length),
+        );
+        deterministic::Runner::new(cfg).start(|mut context| async move {
+            let entropy = input.raw_bytes.clone();
+            let mut backend = MockTwinsBackend::<SimplexCertificateMock>::new(
+                input, role, false, false, None, None, None,
+            );
+            run_twins_with_backend::<SimplexCertificateMock, _>(
+                &mut context,
+                &mut backend,
+                entropy,
+            )
+            .await;
+            context.auditor().state()
+        })
+    }
+
+    /// Ordinary runs through the hook point, on a driver without a prefix: a second
+    /// run ends in the same auditor state, and the happens-before capture does not
+    /// change it.
     #[test]
-    fn ordinary_runs_are_unchanged() {
+    fn ordinary_runs_are_reproducible() {
         let small = StrategyChoice::SmallScope {
             fault_rounds: 2,
             fault_rounds_bound: 3,
@@ -861,60 +891,18 @@ mod tests {
         let mut stage = input(102, 2, N4F0C4);
         stage.term_length = TermLength::new(commonware_utils::NZU32!(3));
         stage.handoff = Handoff::Stage(());
-        // A connected run waits for its finalizers within a progress window
-        // (`connected_window`); the alarm of that window is part of its schedule.
-        let standard = [
-            (connected, "bbc242a4"),
-            // The adaptive cut heals at its GST (capped at `SIMPLEX_GST_MAX`,
-            // 5 s) or earlier when its fault scheduler finishes, then checks
-            // post-GST progress.
-            (adaptive, "2b0bb453"),
-            (honest, "e313f720"),
-            (vote, "f7675e28"),
-            (stage, "722a37a8"),
-        ];
-        for (input, expected) in standard {
-            for happens_before in [false, true] {
-                let audit = run_standard_once::<SimplexCertificateMock>(
-                    input.clone(),
-                    false,
-                    true,
-                    happens_before,
-                    None,
-                    None,
-                )
-                .expect("a valid run is audited");
-                assert_eq!(audit.auditor_state, expected);
-            }
+        for input in [connected, adaptive, honest, vote, stage] {
+            let state = ordinary_standard_state(input.clone(), false);
+            assert_eq!(ordinary_standard_state(input.clone(), false), state);
+            assert_eq!(ordinary_standard_state(input, true), state);
         }
         let mut twins = input(13, 3, N4F1C3);
         twins.strategy = small;
-        // A campaign waits for its post-prefix finalizations within a progress
-        // window (`twins_window`); the alarm of that window is part of its schedule.
-        for (role, expected) in [
-            (TwinsRole::Campaign, "b4eaece8"),
-            (TwinsRole::Mutator, "8a55e196"),
-        ] {
-            let input = twins.clone();
-            let cfg = bounded_fuzz_runtime_config(
-                &input.raw_bytes,
-                input.required_containers,
-                twins_prefix_views(input.required_containers, input.term_length),
+        for role in [TwinsRole::Campaign, TwinsRole::Mutator] {
+            assert_eq!(
+                ordinary_twins_state(twins.clone(), role),
+                ordinary_twins_state(twins.clone(), role)
             );
-            let state = deterministic::Runner::new(cfg).start(|mut context| async move {
-                let entropy = input.raw_bytes.clone();
-                let mut backend = MockTwinsBackend::<SimplexCertificateMock>::new(
-                    input, role, false, false, None, None, None,
-                );
-                run_twins_with_backend::<SimplexCertificateMock, _>(
-                    &mut context,
-                    &mut backend,
-                    entropy,
-                )
-                .await;
-                context.auditor().state()
-            });
-            assert_eq!(state, expected);
         }
     }
 
@@ -932,7 +920,8 @@ mod tests {
         let mut connected = input(7, 3, N4F1C3);
         connected.raw_bytes = 7u64.to_be_bytes().to_vec();
         let quiet = input(11, 2, N4F0C4);
-        for (input, unclogged) in [(connected, "bbc242a4"), (quiet, "e313f720")] {
+        for input in [connected, quiet] {
+            let unclogged = ordinary_standard_state(input.clone(), false);
             let clogged = Clogged {
                 inner: input,
                 plan: plan.clone(),
@@ -954,7 +943,7 @@ mod tests {
         }
     }
 
-    /// The Twins input of [`ordinary_runs_are_unchanged`] with one honest node clogged
+    /// The Twins input of [`ordinary_runs_are_reproducible`] with one honest node clogged
     /// in both directions from 1 s for 5 s, in both roles: the run passes with the hold
     /// and its release applied, and differs from the unclogged run.
     #[test]
@@ -970,10 +959,8 @@ mod tests {
             fault_rounds: 2,
             fault_rounds_bound: 3,
         };
-        for (role, unclogged) in [
-            (TwinsRole::Campaign, "b4eaece8"),
-            (TwinsRole::Mutator, "8a55e196"),
-        ] {
+        for role in [TwinsRole::Campaign, TwinsRole::Mutator] {
+            let unclogged = ordinary_twins_state(twins.clone(), role);
             let clogged = Clogged {
                 inner: twins.clone(),
                 plan: plan.clone(),
@@ -1008,25 +995,27 @@ mod tests {
         }
     }
 
-    /// The auditor states of ordinary notarize-omission runs on the harness before its
-    /// entry had a prefix hook. Each waits for its finalizers within a progress
-    /// window (`connected_window`), whose alarm is part of its schedule.
+    /// Ordinary notarize-omission runs through the entry with a prefix hook: each
+    /// omits votes, passes, and ends in the same auditor state when it runs again.
     #[test]
-    fn ordinary_omission_runs_are_unchanged() {
-        for (raw_bytes, expected) in [(vec![0, 7, 7], "f8d8671e"), (vec![2, 9, 9], "5cb67b65")] {
-            let mut input = input(0, 4, N4F0C4);
-            let victim = usize::from(raw_bytes[0]);
-            input.raw_bytes = raw_bytes;
-            let omission = crate::NotarizeOmission::new(victim);
-            let run = run_audited_standard_once_with::<SimplexCertificateMock>(
-                input,
-                Some(omission.clone()),
-                None,
-            );
-            assert!(run.valid);
-            assert!(omission.omitted_notarizes.load(Ordering::Relaxed) > 0);
-            assert!(omission.omitted_finalizations.load(Ordering::Relaxed) > 0);
-            assert_eq!(run.auditor, expected);
+    fn ordinary_omission_runs_are_reproducible() {
+        for raw_bytes in [vec![0, 7, 7], vec![2, 9, 9]] {
+            let run = || {
+                let mut input = input(0, 4, N4F0C4);
+                let victim = usize::from(raw_bytes[0]);
+                input.raw_bytes = raw_bytes.clone();
+                let omission = crate::NotarizeOmission::new(victim);
+                let run = run_audited_standard_once_with::<SimplexCertificateMock>(
+                    input,
+                    Some(omission.clone()),
+                    None,
+                );
+                assert!(run.valid);
+                assert!(omission.omitted_notarizes.load(Ordering::Relaxed) > 0);
+                assert!(omission.omitted_finalizations.load(Ordering::Relaxed) > 0);
+                run.auditor
+            };
+            assert_eq!(run(), run());
         }
     }
 

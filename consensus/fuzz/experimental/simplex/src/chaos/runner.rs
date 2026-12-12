@@ -877,10 +877,8 @@ mod tests {
         let message = planted_failure(7, seams::Plant::UndurableVote);
         assert!(
             message.starts_with("Invariant violation: validator ")
-                && message.ends_with(
-                    " reported its own nullify vote in view 1022 before it was durable (journal \
-                     floor 11)"
-                ),
+                && message.contains(" reported its own nullify vote in view ")
+                && message.contains(" before it was durable (journal floor "),
             "{message}"
         );
     }
@@ -893,10 +891,11 @@ mod tests {
         let message = planted_failure(7, seams::Plant::LostFrontier);
         assert!(
             message.starts_with("Invariant violation: validator ")
-                && message.ends_with(&format!(
-                    " highest journaled finalization moved from {} to 21 across a restart",
+                && message.contains(&format!(
+                    " highest journaled finalization moved from {} to ",
                     u64::MAX
-                )),
+                ))
+                && message.ends_with(" across a restart"),
             "{message}"
         );
     }

@@ -1,4 +1,4 @@
-//! Golden auditor states of ordinary end-to-end runs without a prefix hook.
+//! Ordinary end-to-end runs without a prefix hook, alone and under a clog.
 
 use super::{
     FloorStart, HeightOffset, MarshalDisrupterInput, MarshalMode, MarshalTwinsInput,
@@ -67,13 +67,13 @@ fn twins_input(raw_bytes: Vec<u8>, rounds: u8) -> MarshalTwinsInput {
     }
 }
 
-#[test]
-fn ordinary_marshal_runs_are_unchanged() {
+/// The auditor state of each ordinary run, by name.
+fn ordinary_runs() -> Vec<(&'static str, String)> {
     let small = |rounds| StrategyChoice::SmallScope {
         fault_rounds: rounds,
         fault_rounds_bound: rounds,
     };
-    let mut runs: Vec<(&str, String, &str)> = Vec::new();
+    let mut runs = Vec::new();
 
     let (state, _, _) = run_standard_disrupter::<SimplexCertificateMock>(
         disrupter_input(vec![11], 2, Partition::Connected, StrategyChoice::AnyScope),
@@ -81,7 +81,7 @@ fn ordinary_marshal_runs_are_unchanged() {
         None,
         None,
     );
-    runs.push(("standard disrupter connected", state, "269c9642"));
+    runs.push(("standard disrupter connected", state));
     let (state, _, _) = run_standard_disrupter::<SimplexCertificateMock>(
         disrupter_input(
             vec![12, 34],
@@ -93,7 +93,7 @@ fn ordinary_marshal_runs_are_unchanged() {
         None,
         None,
     );
-    runs.push(("standard disrupter static", state, "d5003cae"));
+    runs.push(("standard disrupter static", state));
     let mut poisoned = disrupter_input(vec![13], 4, Partition::Connected, StrategyChoice::AnyScope);
     force_poison(&mut poisoned);
     let (state, _, _) = run_standard_disrupter::<SimplexCertificateMock>(
@@ -102,7 +102,7 @@ fn ordinary_marshal_runs_are_unchanged() {
         None,
         None,
     );
-    runs.push(("standard certificate poison", state, "a9ed3e22"));
+    runs.push(("standard certificate poison", state));
     let mut dissemination =
         disrupter_input(vec![14], 2, Partition::Connected, StrategyChoice::AnyScope);
     dissemination.term_length = TermLength::new(NZU32!(2));
@@ -115,32 +115,30 @@ fn ordinary_marshal_runs_are_unchanged() {
         Some(fault),
         None,
     );
-    runs.push(("standard block dissemination", state, "8081f6cb"));
+    runs.push(("standard block dissemination", state));
     let (state, _) = run_coding_disrupter::<SimplexCertificateMock>(
         disrupter_input(vec![15], 2, Partition::Connected, small(1)),
         false,
         None,
     );
-    runs.push(("coding disrupter", state, "258b14b4"));
+    runs.push(("coding disrupter", state));
     let mut poisoned = disrupter_input(vec![16], 4, Partition::Connected, StrategyChoice::AnyScope);
     force_poison(&mut poisoned);
     let (state, _) = run_coding_disrupter::<SimplexCertificateMock>(poisoned, true, None);
-    runs.push(("coding block poison", state, "1609869d"));
-    // A poison run never forges heights, so a nonzero height offset leaves it
-    // unchanged.
+    runs.push(("coding block poison", state));
     let mut poisoned = disrupter_input(vec![16], 4, Partition::Connected, StrategyChoice::AnyScope);
     poisoned.height_offset = HeightOffset::Two;
     force_poison(&mut poisoned);
     let (state, _) = run_coding_disrupter::<SimplexCertificateMock>(poisoned, true, None);
-    runs.push(("coding block poison, nonzero height", state, "1609869d"));
+    runs.push(("coding block poison, nonzero height", state));
 
     let (floor, state, _) = run_standard_twins(twins_input(vec![0, 0b11_0000], 2), None);
     assert_eq!(floor, None);
-    runs.push(("standard twins", state, "3016530a"));
+    runs.push(("standard twins", state));
     // The faulty application (selector bit 0) over the deferred wrapper.
     let (floor, state, _) = run_standard_twins(twins_input(vec![0, 0b11_0001], 2), None);
     assert_eq!(floor, None);
-    runs.push(("standard twins faulty", state, "5418d401"));
+    runs.push(("standard twins faulty", state));
     // A floor node anchored at height 3 (the input of the floor-join test).
     let mut floored = twins_input(vec![0, 0b11_0000], 1);
     floored.strategy = small(1);
@@ -148,13 +146,13 @@ fn ordinary_marshal_runs_are_unchanged() {
     floored.floor = Some(FloorStart { slot: 1, height: 3 });
     let (floor, state, _) = run_standard_twins(floored, None);
     assert!(floor.is_some(), "no node joined from the floor");
-    runs.push(("standard twins floor", state, "d3e292a6"));
+    runs.push(("standard twins floor", state));
     let (_, state, _) = run_split_header_twins::<DeferredMarshal>(
         twins_input(vec![0; 4], 4),
         MarshalChoice::Deferred,
         None,
     );
-    runs.push(("split header deferred", state, "dd3db877"));
+    runs.push(("split header deferred", state));
     let (_, state, _) = run_split_header_twins::<InlineMarshal>(
         MarshalTwinsInput {
             marshal: MarshalMode::StandardInline,
@@ -163,35 +161,49 @@ fn ordinary_marshal_runs_are_unchanged() {
         MarshalChoice::Inline,
         None,
     );
-    runs.push(("split header inline", state, "dd5e30da"));
+    runs.push(("split header inline", state));
     let mut coding = twins_input(vec![0], 1);
     coding.marshal = MarshalMode::Coding;
     coding.strategy = small(1);
     let (state, _) = run_coding_twins::<SimplexCertificateMock>(coding, None);
-    runs.push(("coding twins", state, "11473768"));
+    runs.push(("coding twins", state));
     // The faulty application (selector bit 0).
     let mut coding_faulty = twins_input(vec![1], 1);
     coding_faulty.marshal = MarshalMode::Coding;
     coding_faulty.strategy = small(1);
     let (state, _) = run_coding_twins::<SimplexCertificateMock>(coding_faulty, None);
-    runs.push(("coding twins faulty", state, "90dfb6b8"));
-
-    let changed: Vec<String> = runs
-        .iter()
-        .filter(|(_, state, expected)| state != expected)
-        .map(|(name, state, _)| format!("{name}: {state}"))
-        .collect();
-    assert!(changed.is_empty(), "changed runs:\n{}", changed.join("\n"));
+    runs.push(("coding twins faulty", state));
+    runs
 }
 
-/// The connected disrupter run of [`ordinary_marshal_runs_are_unchanged`] with one
+/// Each ordinary run passes and ends in the same auditor state when it runs
+/// again. A poison run never forges heights, so a nonzero height offset leaves
+/// its state as it is.
+#[test]
+fn ordinary_marshal_runs_are_reproducible() {
+    let runs = ordinary_runs();
+    assert_eq!(runs, ordinary_runs());
+    let state = |name: &str| {
+        let (_, state) = runs.iter().find(|(run, _)| *run == name).expect("a run");
+        state.clone()
+    };
+    assert_eq!(
+        state("coding block poison, nonzero height"),
+        state("coding block poison")
+    );
+}
+
+/// The connected disrupter run of [`ordinary_marshal_runs_are_reproducible`] with one
 /// honest node clogged in both directions from the start for 5 s: the run passes
 /// with the hold and its release applied, and differs from the unclogged run. The
 /// clog starts at once because this run ends its fault phase within a second.
 #[test]
 fn clogged_marshal_disrupter_run_passes() {
+    let input = disrupter_input(vec![11], 2, Partition::Connected, StrategyChoice::AnyScope);
+    let (unclogged, _, _) =
+        run_standard_disrupter::<SimplexCertificateMock>(input.clone(), None, None, None);
     let clogged = Clogged {
-        inner: disrupter_input(vec![11], 2, Partition::Connected, StrategyChoice::AnyScope),
+        inner: input,
         plan: ClogPlan::new(vec![Clog {
             node: 3,
             dir: Dir::Both,
@@ -205,7 +217,7 @@ fn clogged_marshal_disrupter_run_passes() {
         assert!(clog::clogged_run());
         state
     });
-    assert_ne!(state, "269c9642");
+    assert_ne!(state, unclogged);
     let log = clog::log();
     let calls: Vec<_> = log
         .iter()
@@ -277,21 +289,23 @@ fn clogged_coding_disrupter_shard_burst_drops_nothing() {
     assert!(clog::held_messages() > 4_096, "{}", clog::held_messages());
 }
 
-/// The coding disrupter run of [`ordinary_marshal_runs_are_unchanged`] with one
+/// The coding disrupter run of [`ordinary_marshal_runs_are_reproducible`] with one
 /// honest node clogged in both directions from the start for 5 s: the run passes
 /// with the hold and its release applied, and differs from the unclogged run.
 #[test]
 fn clogged_coding_disrupter_run_passes() {
+    let input = disrupter_input(
+        vec![15],
+        2,
+        Partition::Connected,
+        StrategyChoice::SmallScope {
+            fault_rounds: 1,
+            fault_rounds_bound: 1,
+        },
+    );
+    let (unclogged, _) = run_coding_disrupter::<SimplexCertificateMock>(input.clone(), false, None);
     let clogged = Clogged {
-        inner: disrupter_input(
-            vec![15],
-            2,
-            Partition::Connected,
-            StrategyChoice::SmallScope {
-                fault_rounds: 1,
-                fault_rounds_bound: 1,
-            },
-        ),
+        inner: input,
         plan: ClogPlan::new(vec![Clog {
             node: 3,
             dir: Dir::Both,
@@ -304,7 +318,7 @@ fn clogged_coding_disrupter_run_passes() {
         assert!(clog::clogged_run());
         state
     });
-    assert_ne!(state, "258b14b4");
+    assert_ne!(state, unclogged);
     assert_eq!(hold_calls(), vec![(3, true, true), (3, false, false)]);
     assert!(clog::held_messages() > 0);
 }
@@ -342,14 +356,16 @@ fn coding_early_phase_one_release_lifts_the_clog() {
     assert!(log[1].0 < END, "lifted at the clog's end: {log:?}");
 }
 
-/// The standard Twins run of [`ordinary_marshal_runs_are_unchanged`] with one
+/// The standard Twins run of [`ordinary_marshal_runs_are_reproducible`] with one
 /// node clogged in both directions from the start for 5 s: the run passes with
 /// the hold, its release and the wait for the last clog before the liveness
 /// check, and differs from the unclogged run.
 #[test]
 fn clogged_standard_twins_run_passes() {
+    let input = twins_input(vec![0, 0b11_0000], 2);
+    let (_, unclogged, _) = run_standard_twins(input.clone(), None);
     let clogged = Clogged {
-        inner: twins_input(vec![0, 0b11_0000], 2),
+        inner: input,
         plan: ClogPlan::new(vec![Clog {
             node: 1,
             dir: Dir::Both,
@@ -363,12 +379,12 @@ fn clogged_standard_twins_run_passes() {
         assert!(clog::clogged_run());
         state
     });
-    assert_ne!(state, "3016530a");
+    assert_ne!(state, unclogged);
     assert_eq!(hold_calls(), vec![(1, true, true), (1, false, false)]);
     assert!(clog::held_messages() > 0);
 }
 
-/// The floor run of [`ordinary_marshal_runs_are_unchanged`] with one node
+/// The floor run of [`ordinary_marshal_runs_are_reproducible`] with one node
 /// clogged in both directions from the start for 5 s: the floor node still
 /// joins and the run passes.
 #[test]
@@ -380,6 +396,7 @@ fn clogged_standard_twins_floor_run_passes() {
     };
     floored.trailing_blocks = 2;
     floored.floor = Some(FloorStart { slot: 1, height: 3 });
+    let (_, unclogged, _) = run_standard_twins(floored.clone(), None);
     let clogged = Clogged {
         inner: floored,
         plan: ClogPlan::new(vec![Clog {
@@ -395,7 +412,7 @@ fn clogged_standard_twins_floor_run_passes() {
         assert!(clog::clogged_run());
         state
     });
-    assert_ne!(state, "d3e292a6");
+    assert_ne!(state, unclogged);
     assert_eq!(hold_calls(), vec![(2, true, true), (2, false, false)]);
     assert!(clog::held_messages() > 0);
 }

@@ -63,7 +63,6 @@ A fifth target is for the public behaviour of `runtime/src/iobuf/` that `iobuf` 
   immutable blob, with no write and no crash (SR-X1 to SR-X3). History: until 2026-11-24 this
   item excluded all concurrency in storage; the concurrent readers of the page cache were Future
   work rows 4 and 20.
-- A strict mode that disables the allowlist of `storage_differential`.
 
 Every choice that narrows coverage is listed, with a way to lift it, in [Future work](#future-work).
 
@@ -258,9 +257,9 @@ Excluded because the contract forbids them:
 - Blob names: `a`, `b`. Edge names: the empty name, a 127-byte name, a 128-byte name, the
   non-UTF-8 name `[0xff, 0x00]`.
 
-Most draws come from the plain pool so that operations collide on the same blobs. Edge names are
-expected to diverge quickly. For example, tokio maps a name to `hex(name)` as a filename, so names
-over 127 bytes exceed the 255-byte filename limit while memory accepts them.
+Most draws come from the plain pool so that operations collide on the same blobs. Edge names
+exercise the name rules of `Storage`: a partition over 255 bytes, the empty blob name and a blob
+name over 127 bytes fail on every backend with `Io` of kind `InvalidInput`.
 
 ### Sizes
 
@@ -334,8 +333,9 @@ Update rules:
 
 Uncertain names: each backend's model keeps a set of names whose creation failed with an
 undocumented error. Such a failure may still have left state behind: a partition directory, or in
-principle a header with any version or layout. On tokio this is reachable only through the RF-3
-edge names; the blob-level cases need fault injection. For an uncertain name:
+principle a header with any version or layout. With faults off this is reachable only through an
+environment failure, such as a base path that pushes a valid name past the platform's path limit;
+the blob-level cases need fault injection. For an uncertain name:
 
 - The next `Open` skips the new-blob check, adopts the version it returns, and leaves the layout
   unknown, so no layout outcome is predicted. That open is not compared across backends.
@@ -356,8 +356,8 @@ A target fails on:
    - A read returns bytes that differ from `Known` model bytes.
    - A successful read returns a range whose length differs from the requested length. This is
      checked even on unchecked blobs.
-   - A read inside `len` fails, or a read past `len` succeeds (zero-length reads excepted; see
-     below).
+   - A read inside `len` fails, or a read past `len` succeeds (zero-length reads have their own
+     rule; see below).
    - A reopened size falls outside the allowed range. A reopen also returns a version other than the
      recorded one, or a new blob does not open with size 0 and version `hi`.
    - `scan` disagrees with the set of live identities in the partition (compared as sets), or the
@@ -368,14 +368,15 @@ A target fails on:
      - `BlobVersionMismatch` when the recorded version is outside `lo..=hi`.
      - `PartitionNameInvalid` for a partition with characters outside `[A-Za-z0-9_-]` or an empty
        partition.
+     - `Io` of kind `InvalidInput` for an `Open`, `Remove` or `Scan` whose partition has valid
+       characters and more than 255 bytes, or whose blob name is empty or has more than 127 bytes.
+       Partition syntax is judged first.
      - On tokio only, `BlobLayoutMismatch` when the recorded layout is outside the session's range.
    - A documented error is returned although the model rules out its precondition, for example
      `BlobVersionMismatch` for a new blob or an in-range recorded version, or `BlobAlreadyOpen`
      for a blob that is not open.
    - An operation the model expects to succeed fails with an undocumented error:
-     - an `Open` of a valid partition and a name that is neither uncertain nor an unchecked blob.
-       On tokio, names past its filesystem limits are exempt and handled as uncertain: a partition
-       over 255 characters, the empty name, and a name over 127 bytes (the RF-3 classes);
+     - an `Open` with valid names of a name that is neither uncertain nor an unchecked blob;
      - a `Write`, `Resize`, `Sync` or awaited `StartSync` through a live, checked handle of a blob
        that has not been removed;
      - a `Remove` of a target the model holds (a current name, or an existing partition when no name
@@ -398,8 +399,7 @@ A target fails on:
      operation, it must succeed on both or fail on both. For `Open` that state is the existing
      blob's version and whether it is open. For `Remove` it is whether the partition and the name
      exist. For `Scan` it is the partition's set of names. These operations are not compared while
-     a name involved is uncertain, or when a tokio layout mismatch is predicted or possible. This
-     is the rule behind the RF-3 reports.
+     a name involved is uncertain, or when a tokio layout mismatch is predicted or possible.
 
 Behaviour the contract permits is not reported:
 
@@ -413,14 +413,14 @@ Behaviour the contract permits is not reported:
 - `BlobLayoutMismatch` on tokio while memory opens the same blob, when the session's layout range
   predicts it. Memory reads every layout by design.
 
-Zero-length reads past the end of a blob have no specified outcome. They are judged only by the
-cross-backend Ok/Err rule, which is how such divergences surface (RF-1, now allowlisted; see
-"Allowlist").
+A zero-length read succeeds wherever it starts, also past the end of the blob: `Blob::read_at`
+only requires the offset plus the header size to fit in `u64`. Both models require `Ok` for it.
+They require an error at offset `u64::MAX`, which no header fits after, and do not judge an offset
+within 4096 bytes of `u64::MAX`, where the answer depends on the layout's header size.
 
-An empty write is a no-op in the model. `write_at` writes "every remaining byte in `bufs`", and the
-shared conformance suite asserts that an empty `SYNC` write does not extend the blob, so a backend
-whose blob grows from an empty write is reported as a model violation (RF-2, now allowlisted for
-the deterministic backend; see "Allowlist").
+An empty write changes nothing in the model, even past the end of the blob and whatever its
+options (`Blob::write_at`). A backend whose blob grows from an empty write is reported as a model
+violation at a later read or reopen.
 
 A failure panics with the operation index, the operation, both observations and the relevant model
 state.
@@ -438,61 +438,43 @@ the location alone.
 
 | Class | Meaning |
 |---|---|
-| `cross_backend_open` | An open's Ok/Err differs across backends (RF-3, now allowlisted) |
+| `cross_backend_open` | An open's Ok/Err differs across backends |
 | `cross_backend_remove` | A remove's Ok/Err differs |
 | `cross_backend_scan` | A scan's Ok/Err differs |
-| `cross_backend_read` | A read's Ok/Err, or bytes both models know, differ (RF-1, now allowlisted) |
+| `cross_backend_read` | A read's Ok/Err, or bytes both models know, differ |
 | `cross_backend_mutation` | A write, resize, sync or `start_sync`'s Ok/Err differs |
 | `model_read_bytes` | A read returned bytes that differ from known model bytes |
-| `model_read_len` | A read succeeded past the size, failed inside it, or returned the wrong length (RF-2, now allowlisted) |
+| `model_read_len` | A read succeeded past the size, failed inside it, or returned the wrong length |
 | `model_read_many` | `read_many` or `start_read_many` did not yield each range exactly once |
 | `model_layout` | `read_at_buf` did not return the caller's buffers with their layout |
 | `model_open_error` | An open failed or succeeded against the model's prediction |
-| `model_reopen` | A reopen returned a size or version the model rules out (RF-2 after a sync, now allowlisted) |
+| `model_reopen` | A reopen returned a size or version the model rules out |
 | `model_create` | A creation returned a size or version other than a new blob's |
 | `model_scan` | A scan disagreed with the model |
 | `model_remove` | A remove disagreed with the model |
 | `model_mutation_failed` | A mutation through a live, checked handle failed |
-| `allowlist_stale` | A backend no longer shows an allowlisted divergence, so its issue may be fixed and the entry should be removed |
 
 ### Allowlist
 
-`runtime/src` cannot be changed, so a confirmed divergence would fail every run and hide new
-findings. Each divergence the maintainer confirms gets a narrow, named entry in the `ALLOWLIST`
-`const` in `storage_differential.rs`. Entries are added only with the maintainer's approval. Each
-one carries its name, the upstream issue, the operation, the trigger and the modeled behaviour, and
-refers to its entry in `runtime/fuzz/FINDINGS.md`. Remove an entry once its issue is fixed.
+The target has no allowlist: both models follow the documented contract of `Storage` and `Blob`.
+A new confirmed divergence in `runtime/src` gets a narrow, named entry only after a separate
+decision that is recorded here first.
 
-An entry names one operation kind and the condition that triggers the divergence. Divergences that
-change state surface at later operations, not at their trigger. So an entry does not just accept
-one pair of outcomes; from the trigger onward, it switches the affected backend's model to the
-behaviour the maintainer confirmed. When no exact model behaviour can be stated, the entry marks the
-affected blob or partition unchecked and uncompared from the trigger onward. This is weaker, and
-the entry says so.
-
-Current entries, all reported in https://github.com/commonwarexyz/monorepo/issues/5752:
-
-| Entry | Operation | Trigger | Modeled behaviour |
-|---|---|---|---|
-| RF-1 | `read_at`, `read_at_buf`, `read_many`, `start_read_many` | a zero-length range starts past the end of the blob | tokio `Ok` against memory `Err(BlobInsufficientLength)` is accepted; neither model judges the range |
-| RF-2 | `write_at` | an empty non-`SYNC` write starts past the end of the blob | the deterministic model grows the blob to the offset with known zero bytes |
-| RF-3 | `open` | a partition over 255 characters, an empty name, or a name over 127 bytes | the tokio model expects `PartitionCreationFailed` (long partition) or `BlobOpenFailed` (name), and for a name over 127 bytes records the partition directory the failed open created; these opens are not compared |
-
-When #5752 is fixed upstream, the entries do not fail silently:
-
-- **RF-1:** memory succeeding on a trigger read is reported as `allowlist_stale`, naming the entry.
-  tokio failing on one is tolerated as agreement.
-- **RF-3:** tokio succeeding, or failing with a different error, is reported as `allowlist_stale`.
-  So is memory rejecting such a name.
-- **RF-2:** the fix only shows at a later read or reopen of the grown blob, so it cannot be detected
-  exactly. Every violation on an affected blob says that the blob is affected by allowlist entry
-  RF-2 (#5752).
+History: until 2026-12-12 an `ALLOWLIST` `const` in `storage_differential.rs` held three entries,
+RF-1 to RF-3, for the divergences reported in
+https://github.com/commonwarexyz/monorepo/issues/5752, and a failure class `allowlist_stale`
+reported a backend that no longer showed one of them. #6018 and #6087 fixed the issue on main: a
+zero-length read past the end succeeds on every backend, an empty write changes nothing, and names
+past the limits fail with `Io` of kind `InvalidInput` before the namespace changes. The entries,
+the behaviour they modelled and the class were removed when that range was merged.
+`runtime/fuzz/FINDINGS.md` keeps the three reports.
 
 ### Divergences expected from code reading
 
-These were seen while reading the code, before the targets existed. The first three are now
-confirmed as RF-2, RF-1 and RF-3 in `runtime/fuzz/FINDINGS.md`. The fourth is never reported, because
-both outcomes are errors:
+These were seen while reading the code, before the targets existed. The first three were
+confirmed as RF-2, RF-1 and RF-3 in `runtime/fuzz/FINDINGS.md` and are fixed on main by #6018 and
+#6087, so they describe the code before those changes. The fourth is never reported, because both
+outcomes are errors:
 
 - `write_at(offset, empty)` without `SYNC` grows a memory blob to `offset`
   (`runtime/src/storage/memory/mod.rs`, `Blob::write_at`). On tokio it is a no-op
@@ -876,9 +858,11 @@ that handle are not judged, except the length of returned buffers (SF-X8).
 
 A run fails on the first violation of an invariant below. There is no allowlist [17]:
 
-- **SF-R22.** `storage_faults` MUST NOT have an allowlist. RF-1 to RF-3 stay in `storage_differential`
-  only. Any exception needs a separate decision and a narrow entry in this spec first. The
-  one decision so far is not an allowlist entry: the trigger of RF-2 is never issued (SF-X5) [17].
+- **SF-R22.** `storage_faults` MUST NOT have an allowlist. Any exception needs a separate decision
+  and a narrow entry in this spec first. The one decision so far is not an allowlist entry: the
+  trigger of RF-2 is never issued (SF-X5) [17]. History: until 2026-12-12 this rule also said that
+  RF-1 to RF-3 stay in `storage_differential` only. That target's allowlist ended then (see
+  [Allowlist](#allowlist)).
 
 Behaviour that is not judged, because the contract leaves it open:
 
@@ -1134,7 +1118,11 @@ Checked here and by none of the ten:
   now gives each line with its file and its count: before, a listed line was dropped wherever
   it occurred, so the loss of one of two identical callers would have passed. Nothing that
   was detected before is lost. A later change to one of the two new files is not judged by
-  this check.
+  this check. 2026-12-12: the allowlist and `rf2_note` left both files, and the model changed on
+  purpose with the storage contract of main (zero-length reads, name rules). The pinned model
+  behaviour of item 3 described the model of the move, so its test was removed; direct unit
+  tests of `read_expect` and `names_error` in `storage_model.rs` check the changed rules. The
+  other items still hold between the two commits.
 
 ### Library entry points and the seam
 
@@ -1224,7 +1212,8 @@ The target file `runtime/fuzz/fuzz_targets/storage_faults.rs` holds only the typ
      purpose and cover every replay rule: each entry kind; none, some and all bytes of a `Torn`;
      a partial mask; growth with a zero gap; a cut and a later extension; the order of two and of
      three entries; a forced resize under both rules.
-  7. The pinned decoding and the pinned model behaviour of SF-R21a (items 1 and 3).
+  7. The pinned decoding of SF-R21a (item 1). Until 2026-12-12 this item also held the pinned
+     model behaviour of item 3 (see the history of SF-R21a).
   8. The plant input of SF-R28 runs with no violation in the repository tree.
   9. The bytes of a failing write (SF-R30): in a scenario where `value(index, position)` of a
      failing write equals the view's byte at a position below the view length (the test finds
@@ -2643,7 +2632,7 @@ All steps below make acceptance [22 to 26]. `N` stands for the pinned nightly, c
 | V3 | `cargo +N fuzz build --fuzz-dir runtime/fuzz --features runtime-all`, then the same without `--features` | Both succeed. The second builds only `buffer`, `blob_integrity` and `blob_creation` | SF-C8, [26] |
 | V4 | Clippy with `-D warnings` on `runtime/fuzz/Cargo.toml` with `--all-targets --features runtime-all`, and `rustfmt --check` on the changed files, both with the pins of `.github/toolchains.toml` | Clean | fuzzing guide |
 | V5 | `cargo +N test --manifest-path runtime/fuzz/Cargo.toml` | The regression suite of SF-R23 passes, with one negative control per invariant, each naming its invariant | every invariant SF-I1a to SF-I18b, SF-R5, SF-R6, SF-R9, SF-R11, SF-R13, SF-R13a, SF-R24, SF-R25, SF-R30, SF-R31, SF-R32, [23] |
-| V6 | The five checks of SF-R21a: the pinned decoding and model behaviour (in V5); the move check below; the old and the new binary over the fixed inputs of V8; `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all storage_differential "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | The pinned values match. The move check prints `MOVE OK` and `CONTROL OK` and exits 0, and its list holds only the lines that SF-R21a item 2 names. Both binaries end the same way on every fixed input. The smoke run shows no failure class that is new | SF-R21, SF-R21a |
+| V6 | The checks of SF-R21a: the pinned decoding (in V5; the pinned model behaviour of item 3 ended on 2026-12-12); the move check below; the old and the new binary over the fixed inputs of V8; `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all storage_differential "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | The pinned values match. The move check prints `MOVE OK` and `CONTROL OK` and exits 0, and its list holds only the lines that SF-R21a item 2 names. Both binaries end the same way on every fixed input. The smoke run shows no failure class that is new | SF-R21, SF-R21a |
 | V7 | `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all storage_faults "$(mktemp -d)" -- -max_total_time=600 -timeout=60` | From an empty corpus: no crash, no hang, no out-of-memory, no invariant fires. The executions per second are reported | [24], SF-R5, SF-I17 |
 | V8 | Rule M1: write the 257 fixed inputs to files, then for each file `cargo +N fuzz run --fuzz-dir runtime/fuzz --features runtime-all storage_faults <file> -- -runs=100`. Rule M2: `cargo +N test --release --manifest-path runtime/fuzz/Cargo.toml -- --ignored run_time` | M1: every `Executed <file> in <T> ms` line has `T` at or below 5000. M2: the median of each of the five heavy inputs is at or below 50 ms. On the acceptance host | SF-R29, SF-G4 |
 | V9 | The plant script below, `bash <file> N` | The script prints `PATCH OK` and `PLANT OK` and exits 0: in the worktree the plant input fails with `[crash_image]` and SF-I11, and a fuzz run from an empty corpus fails the same way within 300 seconds and writes one artifact. The artifact passes in the repository tree. The worktree and the temporary directory are removed, and `runtime/src` holds no change | SF-R27, SF-R28, SF-I11, [25] |
@@ -3343,7 +3332,7 @@ Each choice below narrows coverage or scope. The table records why it was made a
 | 7 | Size caps (1 MiB offsets, 64 KiB lengths) | Large-file paths are missed: offsets past 4 GiB, `EFBIG` at ext4's 16 TiB limit on the fused `SYNC` write, which poisons the blob across opens | Add a tokio-only large-offset mode on sparse files, judged by the model, with the memory side skipped |
 | 8 | Overflow-edge offsets on reads only | Overflow handling in `write_at` and `resize` is not explored | Same tokio-only mode as 7 |
 | 9 | Only documented error variants asserted | Variant inconsistencies (`Io(UnexpectedEof)` against `BlobInsufficientLength`) go unreported | Add a strict mode behind a feature, and propose tightening the trait docs upstream |
-| 10 | Allowlist | Entries can hide neighbouring bugs | Keep entries narrow and remove them when `runtime/src` is fixed. Add a feature that disables the allowlist for periodic strict runs |
+| 10 | Allowlist | Entries can hide neighbouring bugs | No entry exists since 2026-12-12. Keep a new entry narrow and remove it when `runtime/src` is fixed |
 | 11 | Hangs left to libFuzzer's `-timeout` | Hangs (a leaked hold blocking `Runner::start`, a stuck blocking-pool operation) are reported late and without context | Add a per-operation watchdog that panics with the operation index |
 | 12 | Small name pool, no case variants, no arbitrary names | Unusual hex names in `scan`, and stray files in partition directories (`.DS_Store` yields `PartitionCorrupt`), are not explored | Add an arbitrary-names mode, and seed stray files into the tokio partition directory before `scan` |
 | 13 | No on-disk image seeding on tokio | Header resolution of arbitrary file contents on tokio is untested, including the unchecked `metadata.len() - data_offset` (`storage/tokio/mod.rs`, `Storage::open_versioned`; `storage/tokio/blob.rs`, `Blob::complete`). `blob_creation` covers this for `mocks::Storage` only | Before `Open`, write arbitrary raw bytes to `<dir>/<partition>/<hex(name)>`. This needs no change under `runtime/src` |

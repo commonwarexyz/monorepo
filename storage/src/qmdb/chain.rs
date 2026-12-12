@@ -207,13 +207,13 @@ impl<F: Family, D: Digest> Bounds<F, D> {
 /// Iteration stops at the first dropped ancestor, so an older ancestor is unreachable even while
 /// another handle holds it.
 pub(crate) fn ancestors<T, P>(
-    parent: Option<Weak<T>>,
+    parent: Option<&Weak<T>>,
     mut parent_of: P,
-) -> impl Iterator<Item = Arc<T>>
+) -> impl Iterator<Item = Arc<T>> + use<T, P>
 where
     P: for<'a> FnMut(&'a T) -> Option<&'a Weak<T>>,
 {
-    let mut next = parent.as_ref().and_then(Weak::upgrade);
+    let mut next = parent.and_then(Weak::upgrade);
     iter::from_fn(move || {
         let batch = next.take()?;
         next = parent_of(&batch).and_then(Weak::upgrade);
@@ -240,8 +240,8 @@ where
 /// Merkleize collects ancestors through weak parent links, so it cannot read the operations of a
 /// dropped ancestor or of anything older, whether or not they were applied. For a database still
 /// below the oldest reachable ancestor's base, [`validate_batch_applicable`] then returns
-/// [`Error::StaleBatch`]. Value reads are unaffected, because merkleized batches retain their
-/// ancestors' diffs and operation chunks.
+/// [`Error::StaleBatch`]. Value reads are unaffected, because merkleized batches retain what
+/// their ancestors wrote.
 pub(crate) fn effective_boundary<F: Family, D: Digest>(
     inherited: Commitment<F, D>,
     oldest_live_base: Option<Commitment<F, D>>,
@@ -452,9 +452,11 @@ mod tests {
             parent: Some(Arc::downgrade(&grandparent)),
         });
 
-        let ids: Vec<_> = ancestors(Some(Arc::downgrade(&parent)), |batch| batch.parent.as_ref())
-            .map(|batch| batch.id)
-            .collect();
+        let ids: Vec<_> = ancestors(Some(&Arc::downgrade(&parent)), |batch| {
+            batch.parent.as_ref()
+        })
+        .map(|batch| batch.id)
+        .collect();
 
         assert_eq!(ids, vec![2, 1]);
     }

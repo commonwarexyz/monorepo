@@ -19,26 +19,26 @@ use commonware_coding::ReedSolomon;
 use commonware_consensus::{
     Block, BoundedBlock, CertifiableAutomaton, CertifiableBlock, Handoff, Heightable, Relay,
     Reporter,
-    marshal::{
-        Config, Start,
-        ancestry::Ancestry,
-        coding::{
-            Coding, Marshaled, MarshaledConfig, shards,
-            types::{CodedBlock, hash_context},
-        },
-        core::{Actor, DigestFallback, Mailbox},
-        mocks::{
-            application::Application,
-            block::{Block as MockBlock, ready},
-            harness::{
-                BLOCKS_PER_EPOCH, GENESIS_CODING_CONFIG, PAGE_CACHE_SIZE, PAGE_SIZE, TEST_QUOTA,
-            },
-        },
-        resolver::p2p as resolver,
-    },
     simplex::{
         Engine, Floor, ForwardPolicy, Plan, SkipBudget, SkipPolicy, config,
         elector::Config as ElectorConfig,
+        marshal::{
+            Config, Start,
+            ancestry::Ancestry,
+            coding::{
+                Coding, Marshaled, MarshaledConfig, shards,
+                types::{CodedBlock, hash_context},
+            },
+            core::{Actor, DigestFallback, Mailbox},
+            mocks::{
+                application::Application,
+                block::{Block as MockBlock, ready},
+                harness::{
+                    BLOCKS_PER_EPOCH, GENESIS_CODING_CONFIG, PAGE_CACHE_SIZE, PAGE_SIZE, TEST_QUOTA,
+                },
+            },
+            resolver::p2p as resolver,
+        },
         scheme::Scheme as SimplexScheme,
         types::{Activity, Context as SimplexContext},
     },
@@ -398,7 +398,7 @@ pub(crate) async fn setup_validator_coding<P: Simplex, R>(
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
-    R: Reporter<Activity = commonware_consensus::marshal::Update<CodingB<P>>>,
+    R: Reporter<Activity = commonware_consensus::simplex::marshal::Update<CodingB<P>>>,
 {
     setup_validator_coding_reporting(
         context,
@@ -487,7 +487,7 @@ pub(crate) async fn setup_validator_coding_reporting<P: Simplex, R>(
 ) -> CodingValidator<P>
 where
     SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
-    R: Reporter<Activity = commonware_consensus::marshal::Update<CodingB<P>>>,
+    R: Reporter<Activity = commonware_consensus::simplex::marshal::Update<CodingB<P>>>,
 {
     let application = application.unwrap_or_else(Application::<CodingB<P>>::manual_ack);
     spawn_acknowledger(&context, &application, ack_delay);
@@ -1145,7 +1145,7 @@ pub(crate) fn coding_genesis<P: Simplex>(leader: PublicKeyOf<P>) -> CodingCoded<
 mod tests {
     use super::*;
     use commonware_coding::Scheme as _;
-    use commonware_consensus::marshal::coding::types::coding_config_for_participants;
+    use commonware_consensus::simplex::marshal::coding::types::coding_config_for_participants;
 
     fn blob() -> Vec<u8> {
         (0..=255u8).cycle().take(777).collect()

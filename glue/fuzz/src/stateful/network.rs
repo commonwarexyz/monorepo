@@ -35,9 +35,9 @@ use super::{Digest, MAX_CASES, MAX_PREFIX_ROUNDS, PublicKey, Scheme, marshal::Ma
 use commonware_codec::{Decode, DecodeExt, Read};
 use commonware_consensus::{
     Viewable,
-    marshal::resolver::handler::Key as BackfillKey,
     simplex::{
         elector::{self, Input, Terms},
+        marshal::resolver::handler::Key as BackfillKey,
         mocks::twins::{self, Scenario},
         types::{Certificate, Vote},
     },

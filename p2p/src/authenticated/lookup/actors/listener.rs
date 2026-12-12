@@ -368,6 +368,7 @@ mod tests {
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
                     signer: PrivateKey::from_seed(1),
+                    kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
                     max_handshake_age: Duration::from_secs(1),
                     version: sake::Version::V1,
@@ -541,6 +542,7 @@ mod tests {
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
                     signer: PrivateKey::from_seed(1),
+                    kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
                     max_handshake_age: Duration::from_secs(1),
                     version: sake::Version::V1,
@@ -631,6 +633,7 @@ mod tests {
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
                     signer: PrivateKey::from_seed(1),
+                    kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
                     max_handshake_age: Duration::from_secs(1),
                     version: sake::Version::V1,
@@ -721,6 +724,7 @@ mod tests {
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
                     signer: PrivateKey::from_seed(1),
+                    kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
                     max_handshake_age: Duration::from_secs(1),
                     version: sake::Version::V1,

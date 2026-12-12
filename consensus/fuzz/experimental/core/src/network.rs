@@ -19,8 +19,8 @@
 use commonware_codec::{Decode, DecodeExt, Encode};
 use commonware_consensus::{
     Block, Viewable,
-    marshal::resolver::handler::Key as MarshalKey,
     simplex::{
+        marshal::resolver::handler::Key as MarshalKey,
         scheme::Scheme,
         types::{Certificate, Notarization, Notarize, Proposal, Vote},
     },
@@ -375,7 +375,6 @@ struct Ledger {
     /// The run's context; used only to read the simulated time.
     clock: Mutex<Option<deterministic::Context>>,
     records: Mutex<Vec<LedgerRecord>>,
-    suppressed: AtomicBool,
 }
 
 impl fmt::Debug for Ledger {
@@ -383,7 +382,6 @@ impl fmt::Debug for Ledger {
         f.debug_struct("Ledger")
             .field("clock", &self.clock.lock().is_some())
             .field("records", &*self.records.lock())
-            .field("suppressed", &self.suppressed.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -402,18 +400,7 @@ impl Ledger {
             .map(|clock| clock.current().epoch())
             .unwrap_or_else(|| panic!("{LEDGER_NO_CLOCK}"));
         let record = make(at);
-        let mut records = self.records.lock();
-        if self.suppressed.load(Ordering::Relaxed) {
-            let poisoned = records
-                .iter()
-                .any(|record| matches!(record, LedgerRecord::Poisoned { .. }));
-            match record {
-                LedgerRecord::Activity { .. } => return,
-                LedgerRecord::Request { .. } if poisoned => return,
-                _ => {}
-            }
-        }
-        records.push(record);
+        self.records.lock().push(record);
     }
 }
 
@@ -492,18 +479,6 @@ impl<P: PublicKey> CertificatePoison<P> {
         self.ledger
             .as_ref()
             .map_or_else(Vec::new, |ledger| ledger.records.lock().clone())
-    }
-
-    /// Stops the ledger from storing any later settling activity and any
-    /// request made after the poisoned answer. Everything else, the rewrite
-    /// and the forwarding included, is unchanged.
-    ///
-    /// Exists only for the negative control of the retry check, which must
-    /// fail when the ledger holds no evidence; no other path may call it.
-    pub fn suppress_evidence(&self) {
-        if let Some(ledger) = self.ledger.as_ref() {
-            ledger.suppressed.store(true, Ordering::Relaxed);
-        }
     }
 
     /// Records a resolver request the poisoned node sent with key `view`. Does

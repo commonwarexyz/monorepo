@@ -1063,17 +1063,17 @@ mod tests {
         );
     }
 
-    /// A connected run without degraded links has no GST and runs as before; it
-    /// waits for its finalizers within a progress window (`connected_window`),
-    /// whose alarm is part of its schedule.
+    /// A connected run without degraded links has no GST: nothing heals, and a
+    /// second run ends in the same auditor state.
     #[test]
-    fn connected_run_without_degraded_links_is_unchanged() {
+    fn connected_run_without_degraded_links_has_no_gst() {
         let input = explicit(0, &[]);
         assert!(!input.base.degraded_network);
         crate::tests::HEALS.take();
-        let (_, auditor) = run_inner::<P>(input);
+        let (_, auditor) = run_inner::<P>(input.clone());
         assert!(crate::tests::HEALS.take().is_empty());
-        assert_eq!(auditor, "d7e782d1");
+        let (_, again) = run_inner::<P>(input);
+        assert_eq!(auditor, again);
     }
 
     #[test]

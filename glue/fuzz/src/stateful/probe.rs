@@ -48,14 +48,16 @@ use super::{
 };
 use commonware_consensus::{
     Epochable as _,
-    marshal::{
-        self, Start,
-        core::{Actor as MarshalActor, Mailbox as MarshalMailbox},
-        mocks::block::ready,
-        resolver::p2p as marshal_resolver,
-        standard::Standard,
+    simplex::{
+        marshal::{
+            self, Start,
+            core::{Actor as MarshalActor, Mailbox as MarshalMailbox},
+            mocks::block::ready,
+            resolver::p2p as marshal_resolver,
+            standard::Standard,
+        },
+        types::{Context, Finalization, Proposal},
     },
-    simplex::types::{Context, Finalization, Proposal},
     types::{Epoch, Epocher as _, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_cryptography::{

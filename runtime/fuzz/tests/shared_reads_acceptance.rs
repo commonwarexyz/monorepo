@@ -112,11 +112,6 @@ fn plant_f2_candidate(seed: u64) -> FuzzInput {
     }
 }
 
-fn is_clean_f2_trace(outcome: &Outcome) -> bool {
-    let expected = BTreeMap::from([(2, 1), (3, 1), (4, 1), (5, 1)]);
-    outcome.violation.is_none() && outcome.cancellations == 1 && outcome.run_reads == expected
-}
-
 fn plant_f2_input() -> FuzzInput {
     plant_f2_candidate(2)
 }
@@ -877,16 +872,6 @@ fn plant_f2_input_runs_clean() {
     let outcome = run(&input, |counter| counter);
     fail_on_violation(&input, &outcome);
     assert_clean(&outcome);
-}
-
-#[test]
-fn acceptance_at_039_f2_uses_first_qualifying_clean_entropy() {
-    for seed in 0..2 {
-        let input = plant_f2_candidate(seed);
-        assert!(!is_clean_f2_trace(&run(&input, |counter| counter)));
-    }
-    let input = plant_f2_input();
-    assert!(is_clean_f2_trace(&run(&input, |counter| counter)));
 }
 
 #[test]

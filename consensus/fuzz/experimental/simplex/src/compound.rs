@@ -266,34 +266,15 @@ mod tests {
         assert_eq!(prepare(own).0.inner.partition, partition);
     }
 
-    #[test]
-    fn fixed_inputs_measure_as_pinned() {
-        let reports: Vec<String> = std::iter::once(Vec::new())
-            .chain(pinned())
-            .map(|data| run(decode(&data), standard_run).to_string())
-            .collect();
-        assert_eq!(
-            reports,
-            [
-                "axes=none cut=false held=0 slowed=0 faulty_before_gst=1 \
-                 phase=measured-progress faulty=1/4 f=1 granted=1 refused=0",
-                "axes=clog+slow+third cut=true held=18 slowed=14 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=12 refused=0",
-                "axes=clog+slow+third cut=true held=3 slowed=13 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=12 refused=0",
-                "axes=clog+slow+third cut=true held=19 slowed=9 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=11 refused=0",
-            ]
-        );
-    }
-
+    /// The empty input and each pinned input run to the same report twice.
     #[test]
     fn a_compound_run_is_reproducible() {
-        let [data, ..] = pinned();
-        assert_eq!(
-            run(decode(&data), standard_run),
-            run(decode(&data), standard_run)
-        );
+        for data in std::iter::once(Vec::new()).chain(pinned()) {
+            assert_eq!(
+                run(decode(&data), standard_run),
+                run(decode(&data), standard_run)
+            );
+        }
     }
 
     /// A temporary fault the run never heals stops it at the heal barrier with

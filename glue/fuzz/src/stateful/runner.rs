@@ -23,7 +23,7 @@ use super::{
     },
 };
 use commonware_consensus::{
-    marshal::{ancestry::BlockProvider, core::Mailbox as MarshalMailbox},
+    simplex::marshal::{ancestry::BlockProvider, core::Mailbox as MarshalMailbox},
     types::View,
 };
 use commonware_cryptography::Digestible;
@@ -914,61 +914,6 @@ pub(super) fn failure<T>(run: impl FnOnce() -> T) -> String {
         .strip_prefix("assertion `left == right` failed: ")
         .unwrap_or(message)
         .to_string()
-}
-
-/// Pinned measurements of fixed inputs, so a change that must leave every run
-/// as it was can show that it did.
-#[cfg(test)]
-pub(super) mod pins {
-    use super::RunReport;
-
-    /// What a cluster run measured, in the report's order, without the counts
-    /// of the applied-state read-back: reading the state back must leave every
-    /// other count as it was.
-    pub(in super::super) fn cluster(report: &RunReport) -> String {
-        let counts = &report.counts;
-        format!(
-            "{} {} {} {} {} {} {} {} {} {} {}",
-            report.outcome,
-            counts.correct_nodes,
-            counts.chain_heights,
-            counts.unlinked_anchors,
-            counts.state_comparisons,
-            counts.verdict_comparisons,
-            counts.retention_checks,
-            counts.prunes,
-            counts.sync_starts,
-            counts.synced_nodes,
-            counts.restarts,
-        )
-    }
-
-    /// Asserts that every measured line equals its pin, naming each that does
-    /// not and printing every measured line in the form a pin takes.
-    pub(in super::super) fn assert_pinned(measured: &[String], pinned: &[&str]) {
-        let changed: Vec<String> = measured
-            .iter()
-            .zip(pinned)
-            .enumerate()
-            .filter(|(_, (measured, pinned))| measured != *pinned)
-            .map(|(index, (measured, pinned))| {
-                format!("#{index}: pinned {pinned:?}, measured {measured:?}")
-            })
-            .collect();
-        assert!(
-            changed.is_empty() && measured.len() == pinned.len(),
-            "{} of {} pinned reports changed, {} measured:\n{}\nmeasured:\n{}",
-            changed.len(),
-            pinned.len(),
-            measured.len(),
-            changed.join("\n"),
-            measured
-                .iter()
-                .map(|line| format!("{line:?},"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
-    }
 }
 
 #[cfg(test)]

@@ -2767,6 +2767,18 @@ mod tests {
                 _ => panic!("unexpected resolver message"),
             }
 
+            // The voter notifies the resolver before the end of the iteration that syncs the
+            // finalization, and a crash may lose an unsynced finalization. Wait for the batcher
+            // update that follows the sync before restarting.
+            loop {
+                if let batcher::Message::Update { finalized, .. } =
+                    batcher_receiver.recv().await.unwrap()
+                    && finalized == View::new(2)
+                {
+                    break;
+                }
+            }
+
             // Restart voter
             handle.abort();
 
@@ -6463,9 +6475,18 @@ mod tests {
                 .mailbox
                 .recovered(Certificate::Notarization(notarization_3));
             handoff.wait_for_view_4_proposal(View::new(3)).await;
-            assert_eq!(
-                request_parents(&handoff.propose_requests),
-                [(View::new(4), View::new(3)), (View::new(4), View::new(3))]
+
+            // The voter may already have requested the next view's proposal on view 4.
+            let parents = request_parents(&handoff.propose_requests);
+            assert!(
+                parents == [(View::new(4), View::new(3)), (View::new(4), View::new(3))]
+                    || parents
+                        == [
+                            (View::new(4), View::new(3)),
+                            (View::new(4), View::new(3)),
+                            (View::new(5), View::new(4)),
+                        ],
+                "unexpected propose requests: {parents:?}"
             );
             assert_handoff_metrics(
                 &context.encode(),

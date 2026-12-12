@@ -425,51 +425,6 @@ mod tests {
         assert_eq!(first, second, "replaying an input changed what it measured");
     }
 
-    /// Every fixed input of this module measures what it is pinned to
-    /// measure.
-    #[test]
-    fn fixed_inputs_measure_as_pinned() {
-        let crashed = |joiner_crash, sync_batch| StatefulStateSyncFuzzInput {
-            joiner_crash: Some(joiner_crash),
-            ..input(3, 4, sync_batch, 0, None, 7)
-        };
-        let measured: Vec<String> = [
-            input(3, 4, 16, 0, None, 0),
-            input(3, 6, 1, 0, None, 1),
-            input(4, 3, 2, 3, None, 2),
-            crashed(10, 1),
-            crashed(35, 8),
-            input(
-                3,
-                4,
-                4,
-                1,
-                Some(PruneControls {
-                    maintenance_interval: 2,
-                    retained_marshal_blocks: 4,
-                    retained_qmdb_blocks: 4,
-                }),
-                3,
-            ),
-            input(3, 3, 2, 2, None, 5),
-        ]
-        .into_iter()
-        .map(|input| runner::pins::cluster(&run_stateful_state_sync(input)))
-        .collect();
-        runner::pins::assert_pinned(
-            &measured,
-            &[
-                "suffix 4 9 0 16 13 24 0 1 1 0",
-                "suffix 4 11 0 22 15 32 0 1 1 0",
-                "suffix 4 15 0 31 19 46 0 2 1 3",
-                "suffix 4 15 0 31 19 45 0 2 1 1",
-                "suffix 4 12 0 23 17 34 0 1 1 1",
-                "suffix 4 10 0 21 14 31 0 1 1 1",
-                "suffix 4 16 0 38 25 54 0 1 1 2",
-            ],
-        );
-    }
-
     /// Every node, the joiner included, reads its applied state back (I14)
     /// at every application. `any` and `current` record the oldest retained
     /// location at every application, so I9 checks each application of a

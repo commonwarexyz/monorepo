@@ -5,7 +5,7 @@
 //! reshape the pre-GST topology, byzantine strategy, and forwarding around it.
 
 use arbitrary::Arbitrary;
-use commonware_consensus::{marshal::mocks::harness::BLOCKS_PER_EPOCH, simplex::ForwardPolicy};
+use commonware_consensus::simplex::{ForwardPolicy, marshal::mocks::harness::BLOCKS_PER_EPOCH};
 use commonware_consensus_fuzz_core::{
     Configuration, N4F0C4, N4F1C3,
     utils::{Partition, SetPartition},
@@ -30,7 +30,7 @@ fn sample_fault_rounds(
 }
 
 /// The concrete scenario a run replays as its prefix. Each variant names an
-/// authoritative `consensus/src/marshal` test it faithfully reproduces.
+/// authoritative `consensus/src/simplex/marshal` test it faithfully reproduces.
 #[derive(Arbitrary, Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScenarioKind {
     /// `test_standard_certify_missing_candidate_fetches_by_round`, composed

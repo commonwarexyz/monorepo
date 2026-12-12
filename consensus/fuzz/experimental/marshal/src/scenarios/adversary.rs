@@ -26,14 +26,16 @@ use crate::{
 use commonware_broadcast::Broadcaster as _;
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_consensus::{
-    marshal::{
-        mocks::{
-            block::ready,
-            harness::{QUORUM, TEST_QUOTA},
+    simplex::{
+        marshal::{
+            mocks::{
+                block::ready,
+                harness::{QUORUM, TEST_QUOTA},
+            },
+            resolver::handler::Key as MarshalKey,
         },
-        resolver::handler::Key as MarshalKey,
+        types::{Notarization, Notarize, Proposal, Vote},
     },
-    simplex::types::{Notarization, Notarize, Proposal, Vote},
     types::{Epoch, Height, Round, View},
 };
 use commonware_consensus_fuzz_core::{

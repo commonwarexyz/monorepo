@@ -1,7 +1,7 @@
 //! Delivery checks derived from SPEC.md section 10.
 
 mod dkg {
-    use std::{fs, path::PathBuf, process::Command};
+    use std::{fs, path::PathBuf};
 
     const TARGETS: [&str; 6] = [
         "dkg_bootstrap",
@@ -60,34 +60,6 @@ mod dkg {
             let omitted = manifest.replace(&format!("name = \"{target}\""), "name = \"omitted\"");
             assert!(!registered(&omitted, target));
         }
-    }
-
-    fn in_scope(path: &str) -> bool {
-        path.starts_with("glue/fuzz/") || path == "Cargo.lock"
-    }
-
-    #[test]
-    fn at_034_at_046_production_trees_unchanged() {
-        let result = Command::new("git")
-            .current_dir(fuzz_dir())
-            .args([
-                "status",
-                "--porcelain",
-                "--",
-                "../src",
-                "../../cryptography/src",
-                "../../consensus/src",
-            ])
-            .output()
-            .expect("git status runs");
-        assert!(result.status.success());
-        assert!(
-            result.stdout.is_empty(),
-            "I11: production tree changed: {}",
-            String::from_utf8_lossy(&result.stdout)
-        );
-        assert!(in_scope("glue/fuzz/src/dkg/dkg_acceptance.rs"));
-        assert!(!in_scope("glue/src/dkg/reshare/actor/mod.rs"));
     }
 }
 

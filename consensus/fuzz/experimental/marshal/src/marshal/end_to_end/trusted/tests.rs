@@ -5,9 +5,9 @@ use crate::marshal::end_to_end::{
 use commonware_codec::{Decode as _, DecodeExt as _, Encode as _};
 use commonware_consensus::{
     CertifiableBlock as _,
-    marshal::{mocks::harness::BLOCKS_PER_EPOCH, resolver::handler::Key as MarshalKey},
     simplex::{
         ForwardPolicy,
+        marshal::{mocks::harness::BLOCKS_PER_EPOCH, resolver::handler::Key as MarshalKey},
         types::{Certificate, Finalization, Finalize, Notarize, Nullify, Proposal, Vote},
     },
     types::{Round, ViewDelta},
@@ -1487,7 +1487,7 @@ fn marshal_reads_answer_on_every_base() {
 #[test]
 fn a_dead_marshal_read_is_no_answer() {
     use super::super::twins::stack::{genesis_block, setup_network, setup_validator};
-    use commonware_consensus::marshal::{Start, mocks::block::ready};
+    use commonware_consensus::simplex::marshal::{Start, mocks::block::ready};
     use commonware_cryptography::certificate::ConstantProvider;
     use futures::FutureExt as _;
 

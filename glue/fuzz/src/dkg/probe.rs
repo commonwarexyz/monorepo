@@ -64,12 +64,14 @@ use crate::stateful::{
     stack::TEST_QUOTA,
 };
 use commonware_consensus::{
-    marshal::{
-        Start,
-        core::{Actor as MarshalActor, Mailbox as MarshalMailbox},
-        resolver::p2p as marshal_resolver,
+    simplex::{
+        marshal::{
+            Start,
+            core::{Actor as MarshalActor, Mailbox as MarshalMailbox},
+            resolver::p2p as marshal_resolver,
+        },
+        types::{Context, Proposal},
     },
-    simplex::types::{Context, Proposal},
     types::{Epoch, Epocher as _, FixedEpocher, Height, Round, View},
 };
 use commonware_cryptography::{

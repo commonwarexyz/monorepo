@@ -14,17 +14,20 @@
 use crate::marshal::end_to_end::twins::{B, SchemeOf};
 use bytes::Bytes;
 use commonware_consensus::{
-    marshal::resolver::handler::{Annotation, Finalized, Key},
-    simplex::{Floor, types::Notarization},
+    simplex::{
+        Floor,
+        marshal::resolver::handler::{Annotation, Finalized, Key},
+        types::Notarization,
+    },
     types::{Height, Round, View},
 };
 use commonware_consensus_fuzz_core::simplex::Simplex;
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 
 /// The standard marshal mailbox for the mock block.
-pub type Mb<P> = commonware_consensus::marshal::core::Mailbox<
+pub type Mb<P> = commonware_consensus::simplex::marshal::core::Mailbox<
     SchemeOf<P>,
-    commonware_consensus::marshal::standard::Standard<B<P>>,
+    commonware_consensus::simplex::marshal::standard::Standard<B<P>>,
 >;
 
 /// A validator of the four-node cluster, addressed by its participant index.

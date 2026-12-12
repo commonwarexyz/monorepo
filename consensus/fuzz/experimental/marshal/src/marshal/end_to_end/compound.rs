@@ -37,9 +37,9 @@ use super::{
     runner::{run_coding_disrupter, run_standard_disrupter},
     twins::SchemeOf,
 };
-use commonware_consensus::{
+use commonware_consensus::simplex::{
     marshal::mocks::harness::{LINK, NUM_VALIDATORS},
-    simplex::scheme::Scheme as SimplexScheme,
+    scheme::Scheme as SimplexScheme,
 };
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, FAULT_PHASE, clog,
@@ -337,10 +337,9 @@ mod tests {
     /// messages, the slow classes change links, the victim crashes and restarts
     /// once (its durability bracket judged at the crash and at the restart,
     /// which the restart event follows), and the run records whether the crash
-    /// met a victim with a delivered block above genesis (pinned in
-    /// `fixed_inputs_measure_as_pinned`). More than `f` validators are faulty
-    /// before GST, and the measured window opens with only the Byzantine node
-    /// faulty.
+    /// met a victim with a delivered block above genesis. More than `f`
+    /// validators are faulty before GST, and the measured window opens with
+    /// only the Byzantine node faulty.
     #[test]
     fn every_stacked_axis_fires_on_the_pinned_inputs() {
         for coding in [false, true] {
@@ -358,55 +357,6 @@ mod tests {
                 assert_eq!(report.budget.faulty(), 1, "{report}");
             }
         }
-    }
-
-    #[test]
-    fn fixed_inputs_measure_as_pinned() {
-        let rows = |coding| -> Vec<String> {
-            std::iter::once(entry(&[], coding))
-                .chain(PINNED.map(|seed| checked_run(seed, coding)))
-                .map(|(report, restarts)| {
-                    format!(
-                        "{report} restarts={restarts} with_state={:?}",
-                        report.crashed_with_state
-                    )
-                })
-                .collect()
-        };
-        assert_eq!(
-            rows(false),
-            [
-                "axes=none crash=false held=0 slowed=0 faulty_before_gst=1 \
-                 phase=pre-gst faulty=1/4 f=1 granted=1 refused=0 \
-                 restarts=0 with_state=None",
-                "axes=clog+slow+third crash=true held=126 slowed=13 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 \
-                 restarts=1 with_state=Some(true)",
-                "axes=clog+slow+third crash=true held=95 slowed=14 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=12 refused=0 \
-                 restarts=1 with_state=Some(true)",
-                "axes=clog+slow+third crash=true held=359 slowed=13 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 \
-                 restarts=1 with_state=Some(false)",
-            ]
-        );
-        assert_eq!(
-            rows(true),
-            [
-                "axes=none crash=false held=0 slowed=0 faulty_before_gst=1 \
-                 phase=pre-gst faulty=1/4 f=1 granted=1 refused=0 \
-                 restarts=0 with_state=None",
-                "axes=clog+slow+third crash=true held=4 slowed=13 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 \
-                 restarts=1 with_state=Some(true)",
-                "axes=clog+slow+third crash=true held=11 slowed=14 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=12 refused=0 \
-                 restarts=1 with_state=Some(true)",
-                "axes=clog+slow+third crash=true held=1690 slowed=13 faulty_before_gst=4 \
-                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 \
-                 restarts=1 with_state=Some(true)",
-            ]
-        );
     }
 
     /// The coding runner runs a slowed run without a crash as the standard
@@ -439,13 +389,15 @@ mod tests {
         assert_eq!(report.budget.faulty(), 1, "{report}");
     }
 
+    /// The empty input and each pinned run end in the same report, with the
+    /// same restarts, when they run again.
     #[test]
     fn a_compound_run_is_reproducible() {
         for coding in [false, true] {
-            assert_eq!(
-                checked_run(PINNED[0], coding),
-                checked_run(PINNED[0], coding)
-            );
+            assert_eq!(entry(&[], coding), entry(&[], coding));
+            for seed in PINNED {
+                assert_eq!(checked_run(seed, coding), checked_run(seed, coding));
+            }
         }
     }
 

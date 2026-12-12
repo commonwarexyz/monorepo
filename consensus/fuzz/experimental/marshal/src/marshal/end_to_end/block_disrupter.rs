@@ -38,8 +38,10 @@ use commonware_broadcast::{Broadcaster as _, buffered::Mailbox};
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_consensus::{
     Heightable as _,
-    marshal::mocks::{block::ready, harness::TEST_QUOTA},
-    simplex::types::{Notarize, Proposal, Vote},
+    simplex::{
+        marshal::mocks::{block::ready, harness::TEST_QUOTA},
+        types::{Notarize, Proposal, Vote},
+    },
     types::{Epoch, Height, Round, TermLength, View},
 };
 use commonware_consensus_fuzz_core::{

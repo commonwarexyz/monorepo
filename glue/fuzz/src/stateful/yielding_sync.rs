@@ -8,8 +8,9 @@
 //! every [`Blob::sync`] return `Pending` a fixed number of times before the wrapped blob receives
 //! the call, and every [`Blob::write_at`] with [`WriteOptions::SYNC`] hand its bytes to the
 //! wrapped blob unsynced, wait as long, and only then write them synced. An abort that lands
-//! inside a wait makes nothing durable, and a runtime crash inside one finds the synced write's
-//! bytes in flight, as a crash during a real sync does.
+//! inside a wait leaves those bytes unsynced, so the next open of the blob keeps or discards
+//! them whole (`FaultConfig::reopen_flush_rate`), and a runtime crash inside one finds the
+//! synced write's bytes in flight, as a crash during a real sync does.
 //! A [`Blob::start_sync`] returns at once and syncs in a task of its own after the same wait, so
 //! the caller runs on while the sync is in flight, and an abort of the task that owns the blob
 //! drops that sync unmade.
@@ -269,7 +270,7 @@ where
 /// call; a future dropped during that wait makes no call. A [`Blob::write_at`] whose options
 /// contain [`WriteOptions::SYNC`] writes its bytes to the wrapped blob without the flag, returns
 /// `Pending` exactly `turns` times, and then writes them again with it; a future dropped during
-/// that wait leaves them unsynced.
+/// that wait leaves them unsynced. The wrapped blob's own writes may return `Pending` as well.
 ///
 /// With `turns > 0`, [`Blob::start_sync`] completes in the poll that starts it: it spawns a task
 /// from a child of the context the blob was opened with, and that task waits `turns` turns and then
@@ -370,14 +371,17 @@ mod tests {
     use futures::poll;
     use std::{panic, pin::pin, task::Poll, time::Duration};
 
-    /// Polls `future` to completion and returns how many times it was `Pending`.
+    /// Polls `future` to completion and returns how many times it was `Pending` in a wait of
+    /// the wrapper. The storage may also defer a write or a resize of the wrapped blob; those
+    /// polls are not counted.
     async fn pendings<F: Future>(future: F) -> (usize, F::Output) {
         let mut future = pin!(future);
         let mut count = 0;
         loop {
             match poll!(future.as_mut()) {
                 Poll::Ready(output) => return (count, output),
-                Poll::Pending => count += 1,
+                Poll::Pending if waiting() > 0 => count += 1,
+                Poll::Pending => {}
             }
         }
     }
@@ -431,7 +435,11 @@ mod tests {
                     plan.arm(&context);
                     let blob = YieldingSyncBlob::new(Arc::new(blob), context.child("blob"), 8);
                     let mut write = pin!(blob.write_at(0, vec![0xbb; LEN], WriteOptions::SYNC));
-                    assert!(poll!(write.as_mut()).is_pending());
+                    // The storage may pass over the unsynced write, so poll until the wait
+                    // that follows it starts.
+                    while waiting() == 0 {
+                        assert!(poll!(write.as_mut()).is_pending());
+                    }
                     return Phase::Crash(());
                 }
                 let read = blob

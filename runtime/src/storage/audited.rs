@@ -20,6 +20,34 @@ impl<S: crate::Storage> Storage<S> {
         &self.inner
     }
 
+    /// Record an open before forwarding its namespace transaction.
+    pub(crate) async fn open_versioned_with(
+        &self,
+        partition: &str,
+        name: &[u8],
+        versions: std::ops::RangeInclusive<BlobVersion>,
+        open: impl std::future::Future<Output = Result<(S::Blob, u64, BlobVersion), Error>> + Send,
+    ) -> Result<(Blob<S::Blob>, u64, BlobVersion), Error> {
+        self.auditor.event(b"open", |hasher| {
+            hasher.update(partition.as_bytes());
+            hasher.update(name);
+            hasher.update(versions.start().get().to_be_bytes());
+            hasher.update(versions.end().get().to_be_bytes());
+        });
+        open.await.map(|(blob, len, blob_version)| {
+            (
+                Blob {
+                    auditor: self.auditor.clone(),
+                    inner: blob,
+                    partition: partition.into(),
+                    name: name.to_vec(),
+                },
+                len,
+                blob_version,
+            )
+        })
+    }
+
     /// Record a removal before forwarding its namespace transaction.
     pub(crate) async fn remove_with<R>(
         &self,
@@ -50,27 +78,13 @@ impl<S: crate::Storage> crate::Storage for Storage<S> {
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
-        self.auditor.event(b"open", |hasher| {
-            hasher.update(partition.as_bytes());
-            hasher.update(name);
-            hasher.update(versions.start().get().to_be_bytes());
-            hasher.update(versions.end().get().to_be_bytes());
-        });
-        self.inner
-            .open_versioned(partition, name, versions)
-            .await
-            .map(|(blob, len, blob_version)| {
-                (
-                    Blob {
-                        auditor: self.auditor.clone(),
-                        inner: blob,
-                        partition: partition.into(),
-                        name: name.to_vec(),
-                    },
-                    len,
-                    blob_version,
-                )
-            })
+        self.open_versioned_with(
+            partition,
+            name,
+            versions.clone(),
+            self.inner.open_versioned(partition, name, versions),
+        )
+        .await
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {

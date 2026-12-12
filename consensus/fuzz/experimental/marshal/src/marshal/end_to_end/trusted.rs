@@ -43,12 +43,14 @@ use super::{
 };
 use commonware_consensus::{
     Handoff,
-    marshal::{
-        core::{Mailbox, Variant},
-        mocks::harness::{LINK, TEST_QUOTA},
-        standard::Standard,
+    simplex::{
+        marshal::{
+            core::{Mailbox, Variant},
+            mocks::harness::{LINK, TEST_QUOTA},
+            standard::Standard,
+        },
+        scheme::Scheme as SimplexScheme,
     },
-    simplex::scheme::Scheme as SimplexScheme,
     types::{Epoch, Height, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{

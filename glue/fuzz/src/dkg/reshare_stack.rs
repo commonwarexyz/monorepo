@@ -45,17 +45,17 @@ use commonware_actor::Feedback;
 use commonware_broadcast::buffered;
 use commonware_consensus::{
     Application, Handoff, Heightable as _, Reporter, Reporters,
-    marshal::{
-        self, Start, Update,
-        ancestry::Ancestry,
-        core::Actor as MarshalActor,
-        resolver::p2p as marshal_resolver,
-        standard::{Deferred, Standard},
-    },
     simplex::{
         self,
         config::{ForwardPolicy, SkipPolicy},
         elector,
+        marshal::{
+            self, Start, Update,
+            ancestry::Ancestry,
+            core::Actor as MarshalActor,
+            resolver::p2p as marshal_resolver,
+            standard::{Deferred, Standard},
+        },
         types::Finalization,
     },
     types::{Epoch, Epocher as _, FixedEpocher, ViewDelta},

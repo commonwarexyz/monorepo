@@ -15,10 +15,12 @@
 //! request or finish retained work such as writes, syncs, and resizes.
 
 use super::{
-    mailbox::{Mailbox, Message},
-    request::{Request, RequestOutput, SyncRequest},
-    runtime::Local,
-    waiter::{Observer, WaiterId},
+    engine::{
+        mailbox::{Mailbox, Message},
+        request::{Request, RequestOutput, SyncRequest},
+        waiter::{Observation, Observer, WaiterId},
+    },
+    sched::local::Local,
 };
 use crate::Error;
 use commonware_utils::channel::oneshot;
@@ -29,16 +31,6 @@ use std::{
     sync::{Arc, Weak},
     task::{Context, Poll},
 };
-
-/// Inspection without cloning or invoking the observer's waker.
-pub enum Observation {
-    /// The request has completed and relinquished its output.
-    Ready(RequestOutput),
-    /// The installed waker already matches the current task.
-    Pending,
-    /// A new waker must be cloned outside the worker borrow.
-    Refresh,
-}
 
 /// Ownership retained between polls.
 enum State {
@@ -72,7 +64,7 @@ impl Operation {
     pub fn register(request: Request) -> Self {
         let owner = Local::current().expect("io_uring I/O requires a current worker");
         let mut local = owner.borrow_mut();
-        if local.closing {
+        if local.is_closing() {
             // Request owners may run destructors that reenter the worker.
             drop(local);
             drop(request);
@@ -80,20 +72,11 @@ impl Operation {
                 state: State::Closed,
             };
         }
-        let mailbox = Arc::downgrade(&local.mailbox);
+        let mailbox = Arc::downgrade(local.mailbox());
 
         // The driver takes ownership even when the SQ is full. Polling installs
         // a waker only while the request is still pending.
-        let Local {
-            driver,
-            deferred,
-            now,
-            ..
-        } = &mut *local;
-        let id = driver
-            .as_mut()
-            .unwrap()
-            .admit(request, Observer::Local(None), *now, deferred);
+        let id = local.admit(request, Observer::Local(None));
         Self {
             state: State::Waiting {
                 mailbox,
@@ -113,7 +96,7 @@ impl Operation {
             receiver,
         } = mem::replace(&mut self.state, State::Done)
         {
-            Local::cancel(&mailbox, id);
+            Local::release(&mailbox, id);
             drop(receiver);
         }
     }
@@ -161,7 +144,7 @@ impl Future for Operation {
         // A closing worker owns cleanup. Release observation after ending this
         // borrow because cancellation reenters the worker.
         let mut local = owner.borrow_mut();
-        if local.closing {
+        if local.is_closing() {
             drop(local);
             this.release();
             return Poll::Ready(Err(Error::Closed));
@@ -169,7 +152,7 @@ impl Future for Operation {
 
         // Only a changed pending waker needs a refresh. Ready results and matching
         // wakers return without invoking observer callbacks.
-        match local.driver.as_mut().unwrap().observe(id, cx.waker()) {
+        match local.observe(id, cx.waker()) {
             Observation::Ready(output) => {
                 this.state = State::Done;
                 return Poll::Ready(Ok(output));
@@ -188,17 +171,21 @@ impl Future for Operation {
         drop(local);
         let waker = cx.waker().clone();
         let mut local = owner.borrow_mut();
-        let driver = local.driver.as_mut().unwrap();
-        let (poll, unused) = match driver.observe(id, cx.waker()) {
+        match local.observe(id, cx.waker()) {
             Observation::Ready(output) => {
                 this.state = State::Done;
-                (Poll::Ready(Ok(output)), Some(waker))
+                local.defer_drop(waker);
+                Poll::Ready(Ok(output))
             }
-            Observation::Pending => (Poll::Pending, Some(waker)),
-            Observation::Refresh => (Poll::Pending, driver.set_waker(id, waker)),
-        };
-        local.deferred.drops.extend(unused);
-        poll
+            Observation::Pending => {
+                local.defer_drop(waker);
+                Poll::Pending
+            }
+            Observation::Refresh => {
+                local.install_waker(id, waker);
+                Poll::Pending
+            }
+        }
     }
 }
 
@@ -216,7 +203,7 @@ pub fn start_sync(request: SyncRequest) -> oneshot::Receiver<Result<(), Error>> 
     let owner = Local::current().expect("io_uring sync requires a current worker");
     let (sender, receiver) = oneshot::channel();
     let mut local = owner.borrow_mut();
-    if local.closing {
+    if local.is_closing() {
         // Release the request and publish closure outside the local borrow.
         drop(local);
         drop(request);
@@ -224,18 +211,7 @@ pub fn start_sync(request: SyncRequest) -> oneshot::Receiver<Result<(), Error>> 
     } else {
         // Registration needs no task waker. The worker publishes to this
         // channel when the sync finishes.
-        let Local {
-            driver,
-            deferred,
-            now,
-            ..
-        } = &mut *local;
-        driver.as_mut().unwrap().admit(
-            Request::Sync(request),
-            Observer::DetachedSync(sender),
-            *now,
-            deferred,
-        );
+        local.admit(Request::Sync(request), Observer::DetachedSync(sender));
     }
     receiver
 }
@@ -247,11 +223,11 @@ pub mod tests {
         Blob as _, Clock as _, IoBufMut, IoBufs, ReadOptions, Runner as _, Storage as _,
         WriteOptions,
         iouring::{
-            Config, RingConfig, Runner,
-            request::{RecvRequest, SendRequest},
-            sleep::Sleep,
+            Config, Runner,
+            engine::request::{RecvRequest, SendRequest},
+            sched::timers::Sleep,
         },
-        storage::{hold::Hold, iouring::Shared},
+        storage::{hold::Hold, iouring::open::Shared},
         utils::{extract_panic_message, reschedule},
     };
     use commonware_utils::sync::Mutex;
@@ -288,13 +264,13 @@ pub mod tests {
     /// Return the number of unfinished logical requests admitted to the current worker.
     pub fn admitted() -> usize {
         let owner = Local::current().expect("io_uring I/O requires a current worker");
-        owner.borrow().driver.as_ref().unwrap().len()
+        owner.borrow().driver().len()
     }
 
     /// Mark the current worker as closing, so it rejects new registrations as during shutdown.
     pub fn close_current_worker() {
         let owner = Local::current().expect("io_uring I/O requires a current worker");
-        owner.borrow_mut().closing = true;
+        owner.borrow_mut().begin_closing();
     }
 
     /// Arbitrary waker callbacks that reenter the current worker's local state.
@@ -413,9 +389,14 @@ pub mod tests {
         }
     }
 
-    /// Limit the driver to one in-flight request.
+    /// Use a one-entry SQ, so each flush passes one SQE, and keep one storage
+    /// operation in flight.
     fn runner() -> Runner {
-        Runner::new(Config::default().with_ring_config(RingConfig { size: 1 }))
+        Runner::new(
+            Config::default()
+                .with_ring_size(1)
+                .with_storage_queue_depth(1),
+        )
     }
 
     /// Connected sockets whose local endpoint can be shared by requests.
@@ -468,21 +449,14 @@ pub mod tests {
     /// Service the worker until every logical request retires.
     async fn drained() {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !Local::current()
-            .unwrap()
-            .borrow()
-            .driver
-            .as_ref()
-            .unwrap()
-            .is_empty()
-        {
+        while !Local::current().unwrap().borrow().driver().is_empty() {
             assert!(Instant::now() < deadline, "I/O did not retire");
             reschedule().await;
         }
     }
 
     #[test]
-    fn test_start_sync_returns_while_ring_is_full() {
+    fn test_start_sync_returns_while_a_receive_is_in_flight() {
         let callbacks = Arc::new(Reentrant::default());
 
         runner().start(|context| async move {
@@ -495,7 +469,7 @@ pub mod tests {
             assert!(poll!(&mut blocker).is_pending());
             reschedule().await;
 
-            // The only in-flight slot is occupied, but sync accepts ownership now.
+            // A receive is in flight, and sync accepts ownership at once.
             let mut sync = pin!(blob.start_sync());
             let waker = callbacks.waker();
             let Poll::Ready(handle) = sync.poll_unpin(&mut Context::from_waker(&waker)) else {
@@ -515,7 +489,7 @@ pub mod tests {
         runner().start(|context| async move {
             let deadline = Instant::now();
             context.sleep(Duration::from_millis(1)).await;
-            assert!(Local::current().unwrap().borrow().now >= deadline);
+            assert!(Local::current().unwrap().borrow().clock().now() >= deadline);
 
             let (fd, mut peer) = socket();
             peer.write_all(b"x").unwrap();
@@ -526,15 +500,7 @@ pub mod tests {
                 Poll::Ready(Ok(RequestOutput::Recv(Err((_, Error::Timeout)))))
             ));
             assert_eq!(callbacks.clones.load(Ordering::Relaxed), 0);
-            assert!(
-                Local::current()
-                    .unwrap()
-                    .borrow()
-                    .driver
-                    .as_ref()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(Local::current().unwrap().borrow().driver().is_empty());
 
             let RequestOutput::Recv(Ok((buffer, len))) =
                 recv(fd, Some(Instant::now() + Duration::from_secs(1)))
@@ -578,15 +544,7 @@ pub mod tests {
             ));
             let handle = blob.start_sync().await;
             assert!(matches!(handle.await, Err(Error::Closed)));
-            assert!(
-                Local::current()
-                    .unwrap()
-                    .borrow()
-                    .driver
-                    .as_ref()
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(Local::current().unwrap().borrow().driver().is_empty());
         });
     }
 
@@ -713,16 +671,15 @@ pub mod tests {
             let (fd, _peer) = socket();
 
             runner().start(|_| async {
-                let mut blocker = queued.then(|| recv(fd.clone(), None));
-                if let Some(blocker) = &mut blocker {
-                    assert!(poll!(blocker).is_pending());
-                }
-
                 let mut operation = recv(fd.clone(), None);
                 let waker = callbacks.waker();
                 let mut cx = Context::from_waker(&waker);
                 assert!(poll!(&mut operation).is_pending());
-                reschedule().await;
+
+                // A service pass stages the request. Without one it stays queued.
+                if !queued {
+                    reschedule().await;
+                }
 
                 let registration = operation.key();
                 callbacks
@@ -741,7 +698,6 @@ pub mod tests {
                 // A clone panic must retain the identity needed to cancel
                 // both queued and in-flight requests.
                 drop(operation);
-                drop(blocker);
                 assert!(matches!(
                     send(fd.clone()).await,
                     Ok(RequestOutput::Send(Ok(())))
@@ -793,7 +749,7 @@ pub mod tests {
             );
             let local = retained_local.unwrap();
             let local = local.borrow();
-            assert!(local.driver.is_none());
+            assert!(!local.has_driver());
             assert!(Local::current().is_none());
             assert_eq!(Arc::strong_count(&fd), 1);
             assert_eq!(Arc::strong_count(&callbacks), 1);
@@ -819,9 +775,8 @@ pub mod tests {
             );
             drop(blocker);
 
-            // Let a later request drive the worker. The queued future receives
-            // no polls, and its unconsumed result must not occupy the sole
-            // in-flight slot needed by this later request.
+            // Let a later request drive the worker. The pending future
+            // receives no polls, and its result waits for the next one.
             assert!(matches!(send(fd).await, Ok(RequestOutput::Send(Ok(())))));
             assert_eq!(callbacks.clones.load(Ordering::Relaxed), 1);
             assert_eq!(callbacks.wakes.load(Ordering::Relaxed), 1);
@@ -834,7 +789,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_queued_deadline_and_timer_progress_with_full_ring() {
+    fn test_deadline_and_timer_progress_beside_a_blocked_receive() {
         runner().start(|context| async move {
             let (fd, _peer) = socket();
             let mut first = recv(fd.clone(), None);
@@ -846,8 +801,8 @@ pub mod tests {
                 Ok(RequestOutput::Recv(Err((_, Error::Timeout))))
             ));
 
-            // The untimed receive still occupies the only in-flight slot.
-            // Sleeper expiry must also progress independently of that slot.
+            // Sleeper expiry also progresses while the untimed receive stays
+            // in flight.
             context.sleep(Duration::from_millis(1)).await;
             drop(first);
         });
@@ -883,8 +838,8 @@ pub mod tests {
         let shared = Shared::detached(file, hold);
 
         let (operation, release) = runner().start(|_| async {
-            let gate = shared.durability.clone();
-            let mailbox = Local::current().unwrap().borrow().mailbox.clone();
+            let gate = shared.gate().clone();
+            let mailbox = Local::current().unwrap().borrow().mailbox().clone();
             let (acquired, ready) = mpsc::channel();
             let release = thread::spawn(move || {
                 let permit = futures::executor::block_on(gate.lock());
@@ -1231,7 +1186,7 @@ pub mod tests {
 
         let outcome = runner().start(|_| async move {
             // Hold the open's permit so the sync waits for it in the driver.
-            let permit = shared.durability.clone().try_lock_owned().unwrap();
+            let permit = shared.gate().clone().try_lock_owned().unwrap();
             let mut sync = Operation::register(Request::Sync(SyncRequest::new(shared.clone())));
             assert!(poll!(&mut sync).is_pending());
 

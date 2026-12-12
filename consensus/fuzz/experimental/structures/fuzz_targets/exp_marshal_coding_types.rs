@@ -5,7 +5,7 @@ use commonware_codec::{Copying, Decode, DecodeExt, Encode, EncodeSize, FixedSize
 use commonware_coding::{Config as CodingConfig, ReedSolomon, Scheme as CodingScheme};
 use commonware_consensus::{
     BoundedBlock, CertifiableBlock,
-    marshal::{
+    simplex::marshal::{
         coding::{
             Coding,
             types::{CodedBlock, Shard, StoredCodedBlock, coding_config_for_participants},

@@ -7,7 +7,8 @@ use commonware_cryptography::{
     Signer,
     ed25519::{PrivateKey, Signature as Ed25519Signature},
     handshake::sake::{
-        Ack, Context, Error, Syn, SynAck, Version, dial_end, dial_start, listen_end, listen_start,
+        Ack, Context, Error, Syn, SynAck, Version, X25519, dial_end, dial_start, listen_end,
+        listen_start,
     },
     secp256r1::standard,
     transcript::{self, Transcript},
@@ -201,7 +202,7 @@ fn fuzz_handshake(input: &FuzzInput) {
 
     let current_time = choose_time(&range, span, input.time_offset, input.out_of_range);
 
-    let dial_ctx = Context::new(
+    let dial_ctx = Context::<_, _, X25519>::new(
         b"handshake_fuzz",
         current_time,
         range.clone(),
@@ -211,7 +212,7 @@ fn fuzz_handshake(input: &FuzzInput) {
     );
     let (dial_state, syn) = dial_start(&mut dial_rng, dial_ctx);
 
-    let listen_ctx = Context::new(
+    let listen_ctx = Context::<_, _, X25519>::new(
         b"handshake_fuzz",
         current_time,
         range.clone(),
@@ -272,7 +273,7 @@ fn fuzz_listen_with_random_syn(input: &FuzzInput) {
 
     let current_time = choose_time(&range, span, input.time_offset, input.out_of_range);
 
-    let ctx = Context::new(
+    let ctx = Context::<_, _, X25519>::new(
         b"handshake_fuzz",
         current_time,
         range,
@@ -309,7 +310,7 @@ fn fuzz_dial_with_random_synack(input: &FuzzInput) {
 
     let current_time = choose_time(&range, span, input.time_offset, input.out_of_range);
 
-    let ctx = Context::new(
+    let ctx = Context::<_, _, X25519>::new(
         b"handshake_fuzz",
         current_time,
         range.clone(),
@@ -353,7 +354,7 @@ fn fuzz_listen_with_random_ack(input: &FuzzInput) {
 
     let current_time = choose_time(&range, span, input.time_offset, input.out_of_range);
 
-    let dial_ctx = Context::new(
+    let dial_ctx = Context::<_, _, X25519>::new(
         b"handshake_fuzz",
         current_time,
         range.clone(),
@@ -363,7 +364,7 @@ fn fuzz_listen_with_random_ack(input: &FuzzInput) {
     );
     let (_dial_state, syn) = dial_start(&mut dial_rng, dial_ctx);
 
-    let listen_ctx = Context::new(
+    let listen_ctx = Context::<_, _, X25519>::new(
         b"handshake_fuzz",
         current_time,
         range.clone(),
@@ -430,7 +431,7 @@ fn chosen_secp256r1_key(input: &FuzzInput) {
         .expect("forged Syn must decode");
 
     let mut listen_rng = FuzzRng::new(input.chosen_key_seed.clone());
-    let listen_ctx = Context::new(
+    let listen_ctx = Context::<_, _, X25519>::new(
         NAMESPACE,
         CHOSEN_KEY_TIME,
         CHOSEN_KEY_TIME..CHOSEN_KEY_TIME + 1,

@@ -35,7 +35,7 @@ All entries were found at commit `3deaf6b12` on macOS (APFS).
 
 ## RF-1: zero-length read past the end succeeds on tokio and fails on memory
 
-- Status: reported upstream in https://github.com/commonwarexyz/monorepo/issues/5752 (open).
+- Status: reported upstream in https://github.com/commonwarexyz/monorepo/issues/5752; fixed on main by #6018/#6087.
   Allowlisted in `storage_differential` until the issue is fixed (see `SPEC.md`, "Allowlist").
 - Target: `storage_differential`
 - Backends: deterministic (memory storage) and tokio
@@ -66,7 +66,7 @@ All entries were found at commit `3deaf6b12` on macOS (APFS).
 
 ## RF-2: an empty non-SYNC write past the end grows a memory blob
 
-- Status: reported upstream in https://github.com/commonwarexyz/monorepo/issues/5752 (open).
+- Status: reported upstream in https://github.com/commonwarexyz/monorepo/issues/5752; fixed on main by #6018/#6087.
   Allowlisted in `storage_differential` until the issue is fixed (see `SPEC.md`, "Allowlist").
 - Target: `storage_differential`
 - Backends: deterministic (memory storage) against tokio
@@ -102,7 +102,7 @@ All entries were found at commit `3deaf6b12` on macOS (APFS).
 
 ## RF-3: names memory accepts fail to open on tokio
 
-- Status: reported upstream in https://github.com/commonwarexyz/monorepo/issues/5752 (open).
+- Status: reported upstream in https://github.com/commonwarexyz/monorepo/issues/5752; fixed on main by #6018/#6087.
   Allowlisted in `storage_differential` until the issue is fixed (see `SPEC.md`, "Allowlist").
 - Target: `storage_differential`
 - Backends: deterministic (memory storage) against tokio

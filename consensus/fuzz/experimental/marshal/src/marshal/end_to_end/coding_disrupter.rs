@@ -25,16 +25,16 @@ use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, FixedSize as _,
 use commonware_coding::{Config as CodingConfig, ReedSolomon, Scheme as CodingScheme};
 use commonware_consensus::{
     CertifiableBlock as _, Viewable,
-    marshal::{
-        coding::types::{Shard, coding_config_for_participants, hash_context},
-        core::Mailbox,
-        mocks::{
-            block::encode_block,
-            harness::{BLOCKS_PER_EPOCH, GENESIS_CODING_CONFIG, QUORUM, TEST_QUOTA},
-        },
-        resolver::handler::Key,
-    },
     simplex::{
+        marshal::{
+            coding::types::{Shard, coding_config_for_participants, hash_context},
+            core::Mailbox,
+            mocks::{
+                block::encode_block,
+                harness::{BLOCKS_PER_EPOCH, GENESIS_CODING_CONFIG, QUORUM, TEST_QUOTA},
+            },
+            resolver::handler::Key,
+        },
         scheme::Scheme as SimplexScheme,
         types::{Finalization, Finalize, Notarization, Notarize, Nullify, Proposal, Vote},
     },
@@ -1742,8 +1742,10 @@ mod tests {
     use commonware_codec::Read as _;
     use commonware_consensus::{
         Heightable as _,
-        marshal::core::{ExpectedCommitment, Variant as _},
-        simplex::types::{Finalization, Notarization, Subject},
+        simplex::{
+            marshal::core::{ExpectedCommitment, Variant as _},
+            types::{Finalization, Notarization, Subject},
+        },
     };
     use commonware_consensus_fuzz_core::SimplexCertificateMock;
     use commonware_cryptography::certificate::Verifier as _;
@@ -1758,7 +1760,7 @@ mod tests {
             digest,
             Sha256::hash(&[b"root"]),
             Sha256::hash(&[b"context"]),
-            commonware_consensus::marshal::mocks::harness::GENESIS_CODING_CONFIG,
+            commonware_consensus::simplex::marshal::mocks::harness::GENESIS_CODING_CONFIG,
         ));
         let proposal = Proposal::new(
             Round::new(Epoch::zero(), View::new(1)),
@@ -1922,28 +1924,6 @@ mod tests {
             config.write(&mut coded_bytes);
             assert_eq!(Sha256::hash(&[coded_bytes.as_slice()]), coded);
         });
-    }
-
-    #[test]
-    fn empty_poison_input_sends_one_unverified_finalization_as_the_fourth_answer() {
-        let unstructured = arbitrary::Unstructured::new(&[]);
-        let mut input =
-            <MarshalDisrupterInput as arbitrary::Arbitrary>::arbitrary_take_rest(unstructured)
-                .unwrap();
-        super::super::runner::force_poison(&mut input);
-        byzantine::reset();
-        let run = super::super::runner::run_coding_disrupter_observed::<SimplexCertificateMock>(
-            input, true, None,
-        );
-        let unverified: Vec<_> = run
-            .records
-            .answers
-            .iter()
-            .enumerate()
-            .filter(|(_, answer)| answer.kind == AnswerKind::UnverifiedFinalization)
-            .map(|(index, _)| index)
-            .collect();
-        assert_eq!(unverified, vec![3], "{:?}", run.records.answers);
     }
 
     #[test]

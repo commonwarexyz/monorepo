@@ -137,19 +137,20 @@ impl<F: Family, D: Digest, U: update::Update, S: Strategy> MerkleizedBatch<F, D,
                     })
                     .unwrap_or_else(|| entry.base_old_loc());
                 (key, entry, old)
-            });
+            })
+            .fuse();
 
             // Prior locations come from the diffs alone, so a chunk of merged entries is resolved
-            // and probed before any of it is applied, as the diff's chunks are above.
-            let mut chunk = Vec::with_capacity(PROBE_CHUNK);
+            // and probed before any of it is applied, as the diff's chunks are above. The last
+            // chunk ends at its first empty slot.
+            let mut chunk = [None; PROBE_CHUNK];
             loop {
-                chunk.clear();
-                chunk.extend(merge.by_ref().take(PROBE_CHUNK));
-                if chunk.is_empty() {
+                chunk.fill_with(|| merge.next());
+                if chunk[0].is_none() {
                     break;
                 }
-                probe_index(index, chunk.iter().map(|(key, _, _)| *key));
-                for &(key, entry, old) in &chunk {
+                probe_index(index, chunk.iter().flatten().map(|(key, _, _)| *key));
+                for &(key, entry, old) in chunk.iter().flatten() {
                     apply_diff(index, bitmap, key.as_ref(), entry, old);
                 }
             }
@@ -223,8 +224,6 @@ where
         // index and bitmap until it returns them, so this method requires `I: 'static`. A journal
         // failure leaves the instance unusable either way (mutable storage failures are fatal and
         // consume the database), so the index job's effects on error do not need to be rolled back.
-        let strategy = self.strategy().clone();
-        let log = self.log;
         let mut index = self.index;
         let index_batch = Arc::clone(&batch);
         let mut bitmap = self.bitmap;
@@ -238,10 +237,11 @@ where
                 .iter()
                 .map(|diff| diff.len())
                 .sum::<usize>();
-        let index_job = strategy.spawn(work_hint, move |_| {
+        let index_job = self.log.strategy().spawn(work_hint, move |_| {
             index_batch.apply_to_index(&mut index, &mut bitmap, db_size);
             (index, bitmap)
         });
+        let log = self.log;
 
         // Apply journal (handles its own partial ancestor skipping) while the index job runs.
         let (log, (index, bitmap)) =

@@ -8,7 +8,7 @@ use commonware_runtime::{
 use commonware_stream::{
     SakeCups, Upgrader as StreamUpgrader,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Sake, X25519},
     utils::{
         Timeout,
         codec::{Error, recv_frame, send_frame},
@@ -125,6 +125,7 @@ fn fuzz(input: FuzzInput) {
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer: dialer_signer.clone(),
+                kem: X25519,
                 synchrony_bound: Duration::from_secs(1),
                 max_handshake_age: Duration::from_secs(1),
                 version: sake,
@@ -136,6 +137,7 @@ fn fuzz(input: FuzzInput) {
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer: listener_signer.clone(),
+                kem: X25519,
                 synchrony_bound: Duration::from_secs(1),
                 max_handshake_age: Duration::from_secs(1),
                 version: sake,

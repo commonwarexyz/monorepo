@@ -15,7 +15,7 @@
 use super::twins::{B, PublicKeyOf};
 use commonware_broadcast::buffered;
 use commonware_consensus::{
-    marshal::{core::Buffer, standard::Standard},
+    simplex::marshal::{core::Buffer, standard::Standard},
     types::Round,
 };
 use commonware_consensus_fuzz_core::simplex::Simplex;

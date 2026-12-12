@@ -29,7 +29,7 @@ use crate::stateful::{
 };
 use commonware_consensus::{
     Block, CertifiableBlock, Handoff, Heightable, Roundable,
-    marshal::{
+    simplex::marshal::{
         ancestry::{AncestorStream, Ancestry, BlockProvider, BoxedAncestry},
         core::{Mailbox as MarshalMailbox, Variant as MarshalVariant},
     },
@@ -1152,8 +1152,11 @@ mod tests {
     use commonware_codec::{Encode, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
     use commonware_consensus::{
         Block as ConsensusBlock, CertifiableBlock, Heightable,
-        marshal::ancestry::{self as marshal_ancestry, Ancestry, BlockProvider, BoxedAncestry},
-        simplex::{mocks::scheme::Scheme as MockScheme, types::Context as ConsensusContext},
+        simplex::{
+            marshal::ancestry::{self as marshal_ancestry, Ancestry, BlockProvider, BoxedAncestry},
+            mocks::scheme::Scheme as MockScheme,
+            types::Context as ConsensusContext,
+        },
         types::{Epoch, Height, Round, View},
     };
     use commonware_cryptography::{
@@ -2178,8 +2181,10 @@ mod tests {
                 &finalized_block,
                 true,
             ));
-            assert!(futures::poll!(&mut finalize).is_pending());
-            started.await.expect("finalized hook should start");
+            select! {
+                _ = &mut finalize => panic!("finalization must wait at the finalized hook"),
+                result = started => result.expect("finalized hook should start"),
+            }
 
             assert!(execution.pending_contains(&winner_child.digest()));
             assert!(!execution.pending_contains(&block1.digest()));
@@ -2314,8 +2319,10 @@ mod tests {
                 &replay_context,
                 marshal_ancestry::from_iter([digested(child.clone())]),
             ));
-            assert!(futures::poll!(&mut first).is_pending());
-            started.await.unwrap();
+            select! {
+                _ = &mut first => panic!("replay must wait at the process gate"),
+                result = started => result.unwrap(),
+            }
             let mut second = Box::pin(process_shared(
                 &execution,
                 &app,
@@ -2427,8 +2434,10 @@ mod tests {
                 replay_context,
                 marshal_ancestry::from_iter([digested(child.clone())]),
             ));
-            assert!(futures::poll!(&mut first).is_pending());
-            started.await.expect("replay must start");
+            select! {
+                _ = &mut first => panic!("replay must wait at the process gate"),
+                result = started => result.expect("replay must start"),
+            }
 
             let mut second = Box::pin(process_shared(
                 &execution,
@@ -2454,8 +2463,10 @@ mod tests {
                 &finalized_block,
                 true,
             ));
-            assert!(futures::poll!(&mut finalize).is_pending());
-            finalized_started.await.expect("finalized hook must start");
+            select! {
+                _ = &mut finalize => panic!("finalization must wait at the finalized hook"),
+                result = finalized_started => result.expect("finalized hook must start"),
+            }
 
             // Dropping the first request leaves the processing running for the second while the
             // finalized hook reads the applied state, and the processing completes once the

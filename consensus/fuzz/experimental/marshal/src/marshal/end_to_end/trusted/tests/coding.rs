@@ -5,7 +5,7 @@ use crate::marshal::end_to_end::{
     coding_stack::{CodingB, CodingSchemeOf, max_block_size},
     twins::stack::{register_engine_networks, setup_network, setup_network_links},
 };
-use commonware_consensus::{marshal::coding::types::Shard, simplex::types::Certificate};
+use commonware_consensus::simplex::{marshal::coding::types::Shard, types::Certificate};
 use commonware_consensus_fuzz_core::continuation::{ActorRegistry, MarshalInbound};
 use commonware_cryptography::Sha256;
 use commonware_p2p::Receiver as _;

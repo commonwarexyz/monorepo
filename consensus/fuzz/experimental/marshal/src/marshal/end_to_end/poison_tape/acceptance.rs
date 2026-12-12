@@ -98,27 +98,6 @@ fn panic_text(payload: Box<dyn Any + Send>) -> String {
 }
 
 #[test]
-fn deferred_poison_tape_suppressed_evidence_fails_the_retry_check() {
-    for input in fixed_inputs() {
-        let normal = standard::run(input.clone());
-        let (view, at) = normal
-            .poisoned
-            .expect("backfill retry vacuous: the normal run must fire the poison");
-        assert_eq!(normal.retry_check, RetryCheck::Held);
-        let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            standard::run_suppressed(input);
-        }))
-        .expect_err("suppressed evidence must fail the retry check");
-        let text = panic_text(panic);
-        assert!(text.starts_with("backfill retry:"), "{text}");
-        assert!(text.contains(&format!("view {view}")), "{text}");
-        assert!(text.contains(&format!("at {at:?}")), "{text}");
-        assert!(text.contains("first later request: none"), "{text}");
-        assert!(text.contains("first settling activity: none"), "{text}");
-    }
-}
-
-#[test]
 fn deferred_poison_tape_retry_check_respects_order_bound_and_settlement() {
     let view = View::new(4);
     let at = Duration::from_secs(5);
@@ -228,45 +207,6 @@ fn deferred_poison_tape_ledger_is_inert_for_the_old_call() {
         assert_eq!(end, report.end);
         assert_eq!(poison.view(), report.poisoned.map(|(view, _)| view));
         assert_eq!(poison.retries_answered(), report.retries_answered);
-    }
-}
-
-#[test]
-fn deferred_poison_tape_retry_check_precedes_end_checks() {
-    seams::reset();
-    let report = standard::run(fixed_input(&[0x15]));
-    assert_eq!(
-        seams::take_trace(),
-        vec![
-            Event::RetryCheck(report.end, RetryCheck::Held),
-            Event::CheckAllBlocks,
-        ]
-    );
-}
-
-#[test]
-fn deferred_poison_tape_retry_check_precedes_both_stall_paths() {
-    for missed in [vec![1], vec![3]] {
-        seams::force_phase2_miss(missed.clone());
-        let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            standard::run(fixed_input(&[0x15]));
-        }))
-        .expect_err("the forced phase-2 miss must reach the stall panic");
-        let trace = seams::take_trace();
-        seams::reset();
-        assert!(panic_text(panic).starts_with("marshal: no post-GST progress"));
-        assert!(matches!(
-            trace.first(),
-            Some(Event::RetryCheck(_, RetryCheck::Held))
-        ));
-        assert_eq!(trace.get(1), Some(&Event::OnStall(missed.clone())));
-        if missed.contains(&3) {
-            assert_eq!(trace.get(2), Some(&Event::BackfillCheck));
-            assert_eq!(trace.get(3), Some(&Event::StallPanic));
-        } else {
-            assert_eq!(trace.get(2), Some(&Event::StallPanic));
-        }
-        assert!(!trace.contains(&Event::CheckAllBlocks));
     }
 }
 

@@ -39,12 +39,15 @@ use commonware_actor::Feedback;
 use commonware_codec::Read;
 use commonware_consensus::{
     Application as ConsensusApplication, CertifiableAutomaton, Handoff, Relay, Reporter,
-    marshal::{
-        Update,
-        ancestry::{Ancestry, BoxedAncestry},
-        core::{Buffer, Mailbox as MarshalMailbox, Variant},
+    simplex::{
+        Plan,
+        marshal::{
+            Update,
+            ancestry::{Ancestry, BoxedAncestry},
+            core::{Buffer, Mailbox as MarshalMailbox, Variant},
+        },
+        types::Activity,
     },
-    simplex::{Plan, types::Activity},
     types::{Epoch, View},
 };
 use commonware_cryptography::{Digest as DigestTrait, Digested, certificate::ConstantProvider};
@@ -319,7 +322,7 @@ mod standard {
 
     use super::*;
     use commonware_broadcast::buffered;
-    use commonware_consensus::marshal::standard::{Deferred, Standard as StandardVariant};
+    use commonware_consensus::simplex::marshal::standard::{Deferred, Standard as StandardVariant};
     use commonware_cryptography::Digestible;
     use commonware_parallel::Sequential;
 
@@ -412,7 +415,7 @@ mod coding {
     use commonware_coding::ReedSolomon;
     use commonware_consensus::{
         BoundedBlock, CertifiableBlock,
-        marshal::coding::{
+        simplex::marshal::coding::{
             Coding as CodingVariant, Marshaled, MarshaledConfig, shards,
             types::{CodedBlock, Shard, hash_context},
         },

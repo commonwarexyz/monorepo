@@ -17,19 +17,19 @@ use commonware_actor::Feedback;
 use commonware_broadcast::buffered;
 use commonware_consensus::{
     Automaton, Block, CertifiableAutomaton, CertifiableBlock, Handoff, Relay, Reporter,
-    marshal::{
-        Config, Start, Update,
-        core::{Actor, Buffer, Mailbox},
-        mocks::{
-            application::Application,
-            harness::{BLOCKS_PER_EPOCH, LINK, PAGE_CACHE_SIZE, PAGE_SIZE, TEST_QUOTA},
-        },
-        resolver::{handler, p2p as resolver},
-        standard::{Deferred, Inline, Standard},
-    },
     simplex::{
         Engine, Floor, Plan, SkipBudget, SkipPolicy, config,
         elector::Config as ElectorConfig,
+        marshal::{
+            Config, Start, Update,
+            core::{Actor, Buffer, Mailbox},
+            mocks::{
+                application::Application,
+                harness::{BLOCKS_PER_EPOCH, LINK, PAGE_CACHE_SIZE, PAGE_SIZE, TEST_QUOTA},
+            },
+            resolver::{handler, p2p as resolver},
+            standard::{Deferred, Inline, Standard},
+        },
         types::{Activity, Context as SimplexContext, Finalization},
     },
     types::{Delta, Epoch, FixedEpocher, Height, Round, View, ViewDelta},

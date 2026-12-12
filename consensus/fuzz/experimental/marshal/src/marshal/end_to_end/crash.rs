@@ -17,7 +17,7 @@
 //! deliveries its marshal has not processed and replays them after the restart.
 
 use arbitrary::{Arbitrary, Unstructured};
-use commonware_consensus::marshal::mocks::harness::NUM_VALIDATORS;
+use commonware_consensus::simplex::marshal::mocks::harness::NUM_VALIDATORS;
 use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, FAULT_PHASE,
     clog::{CLOG_STEP, PLAN_TAIL_BYTES},

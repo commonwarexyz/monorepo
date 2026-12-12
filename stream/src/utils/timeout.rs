@@ -35,6 +35,7 @@ pub enum TimeoutError<E> {
 ///     Cups::<_, ChaCha20Poly1305>::new(
 ///         Sake {
 ///             signer: PrivateKey::from_seed(0),
+///             kem: sake::X25519,
 ///             synchrony_bound: Duration::from_secs(5),
 ///             max_handshake_age: Duration::from_secs(10),
 ///             version: sake::Version::V1,

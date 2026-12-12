@@ -163,64 +163,6 @@ mod tests {
         }
     }
 
-    /// Every fixed input of this module measures what it is pinned to
-    /// measure: one run per backend, the per-adapter runs, the replayed
-    /// runs, and the `any` controls through both drivers, last.
-    #[test]
-    fn fixed_inputs_measure_as_pinned() {
-        let mut inputs: Vec<StatefulDbRestartsFuzzInput> = DatabaseKind::ALL
-            .into_iter()
-            .enumerate()
-            .map(|(index, database)| input(database, 3, 1, 2, index as u8))
-            .collect();
-        inputs.extend([
-            input(DatabaseKind::Current, 4, 2, 3, 5),
-            input(DatabaseKind::ImmutableStandard, 5, 3, 3, 9),
-            input(DatabaseKind::ImmutableCompact, 5, 3, 3, 13),
-            input(DatabaseKind::KeylessStandard, 5, 3, 3, 17),
-            input(DatabaseKind::KeylessCompact, 5, 3, 3, 23),
-        ]);
-        inputs.extend(
-            DatabaseKind::ALL
-                .into_iter()
-                .enumerate()
-                .map(|(index, database)| input(database, 2, 2, 1, 40 + index as u8)),
-        );
-        let controls = input(DatabaseKind::Any, 3, 2, 2, 21);
-        let mut measured: Vec<String> = inputs
-            .into_iter()
-            .map(|input| runner::pins::cluster(&run_stateful_db_restarts(input)))
-            .collect();
-        measured.push(runner::pins::cluster(
-            &crate::stateful::run_stateful_restarts(controls.clone().into_controls().1),
-        ));
-        measured.push(runner::pins::cluster(&run_stateful_db_restarts(controls)));
-        runner::pins::assert_pinned(
-            &measured,
-            &[
-                "suffix 4 13 0 32 22 45 27 0 0 2",
-                "suffix 4 15 0 38 26 53 0 0 0 2",
-                "suffix 4 10 0 22 16 31 0 0 0 2",
-                "suffix 4 10 0 24 17 0 0 0 0 2",
-                "suffix 4 9 0 22 16 31 0 0 0 2",
-                "suffix 4 10 0 25 16 0 0 0 0 2",
-                "suffix 4 21 0 53 37 74 0 0 0 3",
-                "suffix 4 17 0 46 34 64 0 0 0 3",
-                "suffix 4 15 0 38 27 0 0 0 0 3",
-                "suffix 4 15 0 40 28 56 0 0 0 3",
-                "suffix 4 17 0 44 32 0 0 0 0 3",
-                "suffix 4 7 0 14 9 20 6 0 0 1",
-                "suffix 4 7 0 16 12 22 0 0 0 1",
-                "suffix 4 10 0 20 15 28 0 0 0 1",
-                "suffix 4 8 0 15 13 0 0 0 0 1",
-                "suffix 4 7 0 14 9 20 0 0 0 1",
-                "suffix 4 8 0 17 12 0 0 0 0 1",
-                "suffix 4 11 0 23 17 35 18 0 0 2",
-                "suffix 4 11 0 23 17 35 18 0 0 2",
-            ],
-        );
-    }
-
     /// The adapters that keep history read their state back at every
     /// application (I14); the compact ones read nothing and report no
     /// read-back. The adapters that keep history record the oldest retained

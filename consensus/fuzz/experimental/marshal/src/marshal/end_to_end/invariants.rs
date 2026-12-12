@@ -18,8 +18,7 @@ use super::{
 use commonware_coding::Scheme as CodingScheme;
 use commonware_consensus::{
     Block, CertifiableBlock, Handoff,
-    marshal::mocks::application::Application,
-    simplex::types::Context as SimplexContext,
+    simplex::{marshal::mocks::application::Application, types::Context as SimplexContext},
     types::{Height, Round, TermLength, ViewDelta, coding::Commitment},
 };
 use commonware_consensus_fuzz_core::{network::CertificatePoison, reach, simplex::Simplex};
@@ -1001,7 +1000,7 @@ mod tests {
     };
     use commonware_consensus::{
         Reporter as _,
-        marshal::{
+        simplex::marshal::{
             Update,
             mocks::block::{Block as MockBlock, EmptyBlock, ready},
         },
@@ -1042,7 +1041,7 @@ mod tests {
             digest(byte),
             digest(byte.wrapping_add(1)),
             digest(byte.wrapping_add(2)),
-            commonware_consensus::marshal::mocks::harness::GENESIS_CODING_CONFIG,
+            commonware_consensus::simplex::marshal::mocks::harness::GENESIS_CODING_CONFIG,
         ))
     }
 

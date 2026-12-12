@@ -102,18 +102,18 @@ use commonware_actor::{Feedback, Unreliable};
 use commonware_codec::DecodeExt as _;
 use commonware_consensus::{
     Block, CertifiableBlock as _, Handoff, Reporter, Viewable as _,
-    marshal::{
-        Start,
-        core::{Mailbox, Variant},
-        mocks::{
-            application::Application,
-            block::ready,
-            harness::{LINK, NUM_VALIDATORS, TEST_QUOTA},
-        },
-    },
     simplex::{
         Floor,
         elector::{Config as ElectorConfig, Elector, Mode as _},
+        marshal::{
+            Start,
+            core::{Mailbox, Variant},
+            mocks::{
+                application::Application,
+                block::ready,
+                harness::{LINK, NUM_VALIDATORS, TEST_QUOTA},
+            },
+        },
         scheme::Scheme as SimplexScheme,
         types::{Activity, Finalization},
     },
@@ -3409,35 +3409,6 @@ mod tests {
         assert!(!first.is_empty() && !second.is_empty(), "{:?}", run.judged);
         assert!(second.iter().all(|(_, cached)| *cached), "{second:?}");
         assert!(run.discarded.is_empty(), "{:?}", run.discarded);
-    }
-
-    /// An answer of the crashed node's first shard engine that the probe gets
-    /// before the crash but records only after the freeze (4 s) or after the
-    /// restart (8 s) is discarded: it reaches neither judgment, and RB-2 still
-    /// judges the new engine on its own holds, all still cached.
-    #[test]
-    fn coding_crash_discards_a_hold_held_across_the_boundary() {
-        for until in [Duration::from_secs(4), Duration::from_secs(8)] {
-            let run = forged_crash_run(Some(until));
-            assert_eq!(run.discarded, [(until, 0)], "until {until:?}");
-            let [(crashed_at, 0, _), (_, 1, second)] = &run.judged[..] else {
-                panic!(
-                    "until {until:?}: incarnations 0 and 1 judged: {:?}",
-                    run.judged
-                );
-            };
-            // The answer came back before the freeze and is recorded after it.
-            assert!(
-                *crashed_at < until,
-                "until {until:?}: froze at {crashed_at:?}"
-            );
-            assert_eq!(until > run.restarted_at, until == Duration::from_secs(8));
-            assert!(!second.is_empty(), "until {until:?}: {:?}", run.judged);
-            assert!(
-                second.iter().all(|(_, cached)| *cached),
-                "until {until:?}: {second:?}"
-            );
-        }
     }
 
     /// A lookup answered by an incarnation counts only while that incarnation

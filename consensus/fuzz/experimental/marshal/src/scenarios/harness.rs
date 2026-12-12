@@ -1,6 +1,6 @@
 //! The fuzz-local compatibility harness `FuzzScenarioStandardHarness`.
 //!
-//! The production `commonware_consensus::marshal::mocks::harness::TestHarness`
+//! The production `commonware_consensus::simplex::marshal::mocks::harness::TestHarness`
 //! hard-codes the BLS test scheme through its aliases, so it cannot be
 //! instantiated with the fuzz mock certificate scheme without changing
 //! `consensus/src`. This harness offers source-compatible operations over the
@@ -29,14 +29,14 @@ use commonware_broadcast::{Broadcaster as _, buffered};
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     Automaton as _, CertifiableAutomaton as _, Heightable as _, Reporter as _,
-    marshal::{
-        Identifier,
-        core::{Buffer, CommitmentFallback, DigestFallback},
-        mocks::{application::Application, block::ready},
-        standard::Standard,
-    },
     simplex::{
         Floor,
+        marshal::{
+            Identifier,
+            core::{Buffer, CommitmentFallback, DigestFallback},
+            mocks::{application::Application, block::ready},
+            standard::Standard,
+        },
         types::{Activity, Finalization, Finalize, Notarization, Notarize, Proposal},
     },
     types::{Epoch, Height, Round, View},
@@ -972,7 +972,7 @@ mod tests {
         marshal::end_to_end::twins::stack::{DeferredMarshal, genesis_block},
         scenarios::environment::{CertificateKind, QUORUM_SIGNERS},
     };
-    use commonware_consensus::marshal::mocks::harness::{NAMESPACE, NUM_VALIDATORS};
+    use commonware_consensus::simplex::marshal::mocks::harness::{NAMESPACE, NUM_VALIDATORS};
     use commonware_consensus_fuzz_core::SimplexCertificateMock;
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
 

@@ -3,11 +3,14 @@
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::{
     Application, Automaton, CertifiableAutomaton, Handoff,
-    marshal::{
-        ancestry::{self, Ancestry},
-        mocks::block::{Block, ready},
+    simplex::{
+        marshal::{
+            ancestry::{self, Ancestry},
+            mocks::block::{Block, ready},
+        },
+        scheme::ed25519::Scheme,
+        types::Context,
     },
-    simplex::{scheme::ed25519::Scheme, types::Context},
     types::{Height, Round},
 };
 use commonware_cryptography::{Digested, Digestible as _, Sha256, ed25519::PublicKey, sha256};

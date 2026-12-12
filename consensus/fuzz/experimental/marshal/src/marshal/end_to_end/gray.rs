@@ -33,8 +33,7 @@ use super::{
 };
 use commonware_consensus::{
     Block, Handoff,
-    marshal::mocks::application::Application,
-    simplex::ForwardPolicy,
+    simplex::{ForwardPolicy, marshal::mocks::application::Application},
     types::{TermLength, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{

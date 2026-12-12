@@ -1,7 +1,7 @@
 use super::*;
 use arbitrary::Unstructured;
 use commonware_consensus::{
-    marshal::core::DigestFallback,
+    simplex::marshal::core::DigestFallback,
     types::{Epoch, Round, View, ViewDelta},
 };
 use commonware_resolver::Outcome;

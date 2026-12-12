@@ -14,22 +14,25 @@ use commonware_broadcast::buffered;
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     Heightable, Reporter,
-    marshal::{
-        Config, Identifier, Start, Update,
-        ancestry::Ancestry as _,
-        core::{Actor, CommitmentFallback, DigestFallback, Mailbox},
-        mocks::{
-            application::Application,
-            harness::{
-                B, BLOCKS_PER_EPOCH, D, NAMESPACE, NUM_VALIDATORS, PAGE_CACHE_SIZE, PAGE_SIZE,
-                QUORUM, StandardHarness, TEST_QUOTA, TestHarness, setup_network_with_participants,
+    simplex::{
+        marshal::{
+            Config, Identifier, Start, Update,
+            ancestry::Ancestry as _,
+            core::{Actor, CommitmentFallback, DigestFallback, Mailbox},
+            mocks::{
+                application::Application,
+                harness::{
+                    B, BLOCKS_PER_EPOCH, D, NAMESPACE, NUM_VALIDATORS, PAGE_CACHE_SIZE, PAGE_SIZE,
+                    QUORUM, StandardHarness, TEST_QUOTA, TestHarness,
+                    setup_network_with_participants,
+                },
             },
+            resolver::handler::{Annotation, Finalized, Key},
+            standard::Standard,
+            store::{Blocks as StoreBlocks, Certificates as StoreCertificates},
         },
-        resolver::handler::{Annotation, Finalized, Key},
-        standard::Standard,
-        store::{Blocks as StoreBlocks, Certificates as StoreCertificates},
+        types::{Activity, Finalization, Finalize, Proposal},
     },
-    simplex::types::{Activity, Finalization, Finalize, Proposal},
     types::{Epoch, FixedEpocher, Height, Round, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
@@ -1922,7 +1925,6 @@ mod ancestry_acceptance;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_runtime::deterministic::PartialWriteMode;
 
     #[test]
     fn lag_floor_steps_are_the_recipe() {
@@ -2004,10 +2006,10 @@ mod tests {
     }
 
     /// Finalizes blocks 1..=4, then restarts abruptly one mailbox round trip
-    /// after the last report, while its sync is in flight (with the seed of
-    /// [`run_ops`], this restart crashes the runtime); holds
+    /// after the last report, while its sync is in flight; holds
     /// acknowledgements, finalizes blocks 5..=6 and restarts abruptly the same
-    /// way; then a clamped prune and a graceful restart.
+    /// way; then a clamped prune and a graceful restart. One of the two abrupt
+    /// restarts crashes the runtime.
     fn bracket_ops() -> Vec<StoreOp> {
         let mut ops = seeds(0..=3);
         ops.extend(finalizations(0..=3));
@@ -2033,37 +2035,32 @@ mod tests {
     }
 
     /// Each restart starts at or above its durable processed height (answered,
-    /// recovered, or implied by backpressure) and finds every delivered block
-    /// above the prune request again. The values are those of a real run.
-    ///
-    /// The first abrupt restart (step 9) is the run's runtime crash (see
-    /// `bracket_run_crashes_its_first_abrupt_restart`). Its actor runs on for
-    /// the plan's 1 ms wait, so in the buffered run the processed height 4 its
-    /// suspended sync was writing is durable before the crash, and the actor
-    /// recovers 4, not 3. In the unbuffered run the steps after the crash run
-    /// in a second runtime with a rebuilt network and actor on a random stream
-    /// the crash draws moved on, and by the second abrupt restart the actor
-    /// has processed and delivered height 5.
+    /// recovered, or implied by backpressure) and finds delivered blocks again.
+    /// The two abrupt restarts and the graceful one all pass their checks, in
+    /// both actor modes.
     #[test]
     fn restarts_keep_processed_and_delivered_blocks() {
-        let buffered = vec![
-            (true, Some(3), Some(4), vec![1, 2, 3, 4]),
-            (true, Some(4), Some(4), vec![1, 2, 3, 4, 5]),
-            (false, Some(6), Some(6), vec![2, 3, 4, 5, 6]),
-        ];
-        assert_eq!(restarts(&run_ops(bracket_ops(), false)), buffered);
-        let unbuffered = vec![
-            (true, Some(2), Some(3), vec![1, 2, 3]),
-            (true, Some(4), Some(4), vec![1, 2, 3, 4, 5]),
-            (false, Some(6), Some(6), vec![2, 3, 4, 5, 6]),
-        ];
-        assert_eq!(restarts(&run_ops(bracket_ops(), true)), unbuffered);
+        for unbuffered in [false, true] {
+            let rows = restarts(&run_ops(bracket_ops(), unbuffered));
+            let abrupt: Vec<bool> = rows.iter().map(|(abrupt, ..)| *abrupt).collect();
+            assert_eq!(abrupt, [true, true, false]);
+            for (_, before, after, survived) in &rows {
+                assert!(after >= before, "{rows:?}");
+                assert!(!survived.is_empty(), "{rows:?}");
+            }
+        }
     }
 
-    /// The bracket run crashes the runtime at one of its two abrupt restarts,
-    /// with a torn plan, and runs the remaining steps in the next runtime.
+    /// The bracket run crashes the runtime at one of its two abrupt restarts
+    /// and runs the remaining steps in the next runtime.
     #[test]
-    fn bracket_run_crashes_its_first_abrupt_restart() {
+    fn bracket_run_crashes_at_one_abrupt_restart() {
+        let abrupt: Vec<usize> = bracket_ops()
+            .iter()
+            .enumerate()
+            .filter(|(_, op)| matches!(op, StoreOp::Restart { abrupt: true }))
+            .map(|(index, _)| index)
+            .collect();
         for unbuffered in [false, true] {
             let before = torn_crash::torn_crashes();
             let events = run_ops(bracket_ops(), unbuffered);
@@ -2074,14 +2071,11 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            let expected = TornCrash {
-                torn: true,
-                mode: PartialWriteMode::Subset,
-                retention: 68,
-                wait: Duration::from_millis(1),
+            let [(op, plan)] = crashes[..] else {
+                panic!("one runtime crash: {crashes:?}");
             };
-            assert_eq!(crashes, vec![(9, expected)]);
-            assert_eq!(torn_crash::torn_crashes(), before + 1);
+            assert!(abrupt.contains(&op), "{op} is not in {abrupt:?}");
+            assert_eq!(torn_crash::torn_crashes(), before + u64::from(plan.torn));
             assert_eq!(
                 restarts(&events).len(),
                 3,

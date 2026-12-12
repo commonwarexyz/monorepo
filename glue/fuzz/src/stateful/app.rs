@@ -38,8 +38,7 @@ use commonware_codec::{
 };
 use commonware_consensus::{
     Block as ConsensusBlock, BoundedBlock, CertifiableBlock, Heightable,
-    marshal::ancestry::Ancestry,
-    simplex::types::Context,
+    simplex::{marshal::ancestry::Ancestry, types::Context},
     types::{Epoch, Height, Round, View},
 };
 use commonware_cryptography::{Digest as _, Digestible, Hasher, Sha256};

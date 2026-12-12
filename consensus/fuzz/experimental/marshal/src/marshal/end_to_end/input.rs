@@ -17,8 +17,7 @@ use super::{
 use arbitrary::Arbitrary;
 use commonware_consensus::{
     Handoff,
-    marshal::mocks::harness::NUM_VALIDATORS,
-    simplex::ForwardPolicy,
+    simplex::{ForwardPolicy, marshal::mocks::harness::NUM_VALIDATORS},
     types::{TermLength, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{

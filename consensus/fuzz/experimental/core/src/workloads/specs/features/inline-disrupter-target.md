@@ -4,7 +4,7 @@ Status: accepted; contract in [REQUIREMENTS.md](../REQUIREMENTS.md), R5, R6, R11
 
 ## Intent
 
-The Inline disrupter target is the Deferred disrupter target with standard marshal in Inline mode: the same input, nodes, faults and checks. Inline marshal gives the verdict of the application at verify, before the node votes, and its certify only waits for the block to be stored (`consensus/src/marshal/standard/inline.rs`). The workload gives this target the two checks at the deliveries, under the faults of a disrupter.
+The Inline disrupter target is the Deferred disrupter target with standard marshal in Inline mode: the same input, nodes, faults and checks. Inline marshal gives the verdict of the application at verify, before the node votes, and its certify only waits for the block to be stored (`consensus/src/simplex/marshal/standard/inline.rs`). The workload gives this target the two checks at the deliveries, under the faults of a disrupter.
 
 ## Decisions
 

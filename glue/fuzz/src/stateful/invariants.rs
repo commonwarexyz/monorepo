@@ -10,7 +10,7 @@ use super::{Digest, app::Block, backend::StateFold, marshal::Marshal};
 use commonware_actor::Feedback;
 use commonware_consensus::{
     Block as _, Heightable as _, Reporter,
-    marshal::Update,
+    simplex::marshal::Update,
     types::{Height, Round, View},
 };
 use commonware_cryptography::Digestible as _;

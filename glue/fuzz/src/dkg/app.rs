@@ -19,8 +19,7 @@ use commonware_codec::{
 };
 use commonware_consensus::{
     Application, Block as ConsensusBlock, BoundedBlock, CertifiableBlock, Heightable,
-    marshal::ancestry::Ancestry,
-    simplex::types::Context,
+    simplex::{marshal::ancestry::Ancestry, types::Context},
     types::{Epoch, Height, Round, View},
 };
 use commonware_cryptography::{

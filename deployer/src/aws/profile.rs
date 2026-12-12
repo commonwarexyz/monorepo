@@ -1,9 +1,9 @@
 //! `profile` subcommand for `ec2`
 
 use crate::aws::{
-    CREATED_FILE_NAME, Config, DESTROYED_FILE_NAME, Error, MONITORING_REGION, deployer_directory,
+    CREATED_FILE_NAME, Config, DESTROYED_FILE_NAME, Error, deployer_directory,
     ec2::{self, *},
-    s3::{self, *},
+    s3::*,
     services::*,
     utils::{download_file, scp_download, ssh_execute},
 };
@@ -60,6 +60,10 @@ pub async fn profile(
     }
     let private_key = private_key_path.to_str().unwrap();
 
+    // Read how instances download from the environment, as `create` did
+    let access = Access::from_env()?;
+    info!(?access, "read download access from environment");
+
     // Query AWS to find the instance IP
     let ec2_client = ec2::create_client(Region::new(instance_region.clone())).await;
     let resp = ec2_client
@@ -98,16 +102,14 @@ pub async fn profile(
     let arch = detect_architecture(&ec2_client, instance_type).await?;
     info!(architecture = %arch, "detected architecture");
 
-    // Cache samply binary in S3 if needed and get presigned URL
-    let bucket_name = get_bucket_name();
-    let s3_client = s3::create_client(Region::new(MONITORING_REGION)).await;
-    ensure_bucket_exists(&s3_client, &bucket_name, MONITORING_REGION).await?;
+    // Cache samply binary in S3 if needed and get its download URL
+    let downloads = Downloads::create(access).await?;
 
     // Cache samply archive in S3 and extract it on the instance
     let samply_s3_key = samply_bin_s3_key(SAMPLY_VERSION, arch);
-    let samply_url = if object_exists(&s3_client, &bucket_name, &samply_s3_key).await? {
+    let samply_url = if downloads.exists(&samply_s3_key).await? {
         info!(key = samply_s3_key.as_str(), "samply already in S3");
-        presign_url(&s3_client, &bucket_name, &samply_s3_key, PRESIGN_DURATION).await?
+        downloads.url(&samply_s3_key).await?
     } else {
         info!(
             key = samply_s3_key.as_str(),
@@ -120,14 +122,9 @@ pub async fn profile(
         download_file(&download_url, &temp_archive).await?;
 
         // Upload archive to S3
-        let url = cache_and_presign(
-            &s3_client,
-            &bucket_name,
-            &samply_s3_key,
-            UploadSource::File(&temp_archive),
-            PRESIGN_DURATION,
-        )
-        .await?;
+        let url = downloads
+            .cache(&samply_s3_key, UploadSource::File(&temp_archive))
+            .await?;
 
         // Clean up temp file
         let _ = std::fs::remove_file(&temp_archive);
@@ -135,43 +132,18 @@ pub async fn profile(
         url
     };
 
-    // Build the remote profiling script
-    let profile_script = format!(
-        r#"set -e
-
-# Download and extract samply if not present
-if [ ! -f /home/ubuntu/samply ]; then
-    {WGET} -O /tmp/samply.tar.xz '{samply_url}'
-    tar -xJf /tmp/samply.tar.xz -C /home/ubuntu --strip-components=1
-    chmod +x /home/ubuntu/samply
-    rm /tmp/samply.tar.xz
-fi
-
-# Get binary PID
-PID=$(systemctl show --property MainPID binary.service | cut -d= -f2)
-if [ -z "$PID" ] || [ "$PID" -eq 0 ]; then
-    echo "ERROR: binary.service not running" >&2
-    exit 1
-fi
-
-echo "Profiling PID $PID for {duration} seconds..."
-
-# Record profile (use timeout with SIGINT so samply saves the profile)
-rm -f /tmp/profile.json
-sudo timeout -s INT {duration}s /home/ubuntu/samply record -p $PID -s -o /tmp/profile.json || true
-sudo chown ubuntu:ubuntu /tmp/profile.json
-
-echo "Profile captured successfully"
-"#
-    );
-
     // Run the profiling script on the remote instance
     info!(
         instance = instance_name,
         duration = duration,
         "starting profile capture"
     );
-    ssh_execute(private_key, &instance_ip, &profile_script).await?;
+    ssh_execute(
+        private_key,
+        &instance_ip,
+        &profile_script(&samply_url, duration, downloads.access()),
+    )
+    .await?;
     info!("profile capture complete");
 
     // Download the profile locally via scp
@@ -218,4 +190,71 @@ echo "Profile captured successfully"
     }
 
     Ok(())
+}
+
+/// Returns a script that installs samply if needed and records a profile of the binary
+fn profile_script(samply_url: &str, duration: u64, access: &Access) -> String {
+    let setup = access.download_setup();
+    let download = access.download_command();
+    format!(
+        r#"set -e
+{setup}
+# Download and extract samply if not present
+if [ ! -f /home/ubuntu/samply ]; then
+    {download} /tmp/samply.tar.xz '{samply_url}'
+    tar -xJf /tmp/samply.tar.xz -C /home/ubuntu --strip-components=1
+    chmod +x /home/ubuntu/samply
+    rm /tmp/samply.tar.xz
+fi
+
+# Get binary PID
+PID=$(systemctl show --property MainPID binary.service | cut -d= -f2)
+if [ -z "$PID" ] || [ "$PID" -eq 0 ]; then
+    echo "ERROR: binary.service not running" >&2
+    exit 1
+fi
+
+echo "Profiling PID $PID for {duration} seconds..."
+
+# Record profile (use timeout with SIGINT so samply saves the profile)
+rm -f /tmp/profile.json
+sudo timeout -s INT {duration}s /home/ubuntu/samply record -p $PID -s -o /tmp/profile.json || true
+sudo chown ubuntu:ubuntu /tmp/profile.json
+
+echo "Profile captured successfully"
+"#
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::profile_script;
+    use crate::aws::s3::{Access, WGET};
+    use std::process::Command;
+
+    #[test]
+    fn profile_script_uses_the_configured_access() {
+        let presigned = profile_script("samply-url", 30, &Access::Presigned);
+        assert!(presigned.starts_with("set -e\n\n# Download and extract samply"));
+        assert!(presigned.contains(&format!("    {WGET} -O /tmp/samply.tar.xz 'samply-url'\n")));
+        assert!(!presigned.contains("s3_download"));
+
+        let role = profile_script(
+            "samply-url",
+            30,
+            &Access::InstanceProfile("instance-profile".to_string()),
+        );
+        assert!(role.starts_with("set -e\n"));
+        assert!(role.contains("s3_download() {"));
+        assert!(role.contains("    s3_download /tmp/samply.tar.xz 'samply-url'\n"));
+        assert!(!role.contains("wget"));
+
+        for script in [presigned, role] {
+            let status = Command::new("bash")
+                .args(["-n", "-c", &script])
+                .status()
+                .unwrap();
+            assert!(status.success(), "{script}");
+        }
+    }
 }

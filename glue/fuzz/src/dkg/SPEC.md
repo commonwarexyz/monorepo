@@ -410,7 +410,7 @@ The CI fuzz job discovers targets from the manifest, so no other list needs upda
   `commonware_cryptography::bls12381`.
 - The threshold certificate scheme and the twins scenario generator and elector in
   `commonware_consensus::simplex`.
-- The marshal actor and its mocks in `commonware_consensus::marshal`.
+- The marshal actor and its mocks in `commonware_consensus::simplex::marshal`.
 - The simulated network in `commonware_p2p::simulated`.
 - The deterministic runtime and its storage in `commonware_runtime::deterministic`.
 - The metadata store in `commonware_storage::metadata`, through which the probe target writes
@@ -1480,7 +1480,7 @@ section 10, step 1, which fails while a merge is staged and not committed.
       application state sync, after it recorded the checkpoint (`glue/src/dkg/state_sync.rs`,
       module documentation). The harness cannot prune a source's marshal that far: a source holds
       at most five heights, marshal keeps its archive in sections of ten items and may keep older
-      blocks when it prunes (`Mailbox::prune` in `consensus/src/marshal/core/mailbox.rs`). The fixed
+      blocks when it prunes (`Mailbox::prune` in `consensus/src/simplex/marshal/core/mailbox.rs`). The fixed
       input shortens the source's chain instead, which only the regression suite may do; the fuzz
       input keeps every checkpoint within its source's heights (R22).
     - *What `dkg_probe` does not run.* `Plan::record`, the retention of checkpoints from the

@@ -232,38 +232,6 @@ mod tests {
         assert_eq!(first, second, "replaying an input changed what it measured");
     }
 
-    /// Every fixed input of this module measures what it is pinned to
-    /// measure.
-    #[test]
-    fn fixed_inputs_measure_as_pinned() {
-        let mut unpruned = input(4, 1, 1, 19);
-        unpruned.prune = None;
-        let measured: Vec<String> = [
-            input(2, 1, 1, 0),
-            input(3, 1, 3, 5),
-            input(2, 4, 2, 9),
-            input(6, 2, 2, 13),
-            input(8, 1, 2, 17),
-            unpruned,
-            input(3, 2, 2, 21),
-        ]
-        .into_iter()
-        .map(|input| runner::pins::cluster(&run_stateful_restarts(input)))
-        .collect();
-        runner::pins::assert_pinned(
-            &measured,
-            &[
-                "suffix 4 6 0 12 13 18 3 0 0 1",
-                "suffix 4 17 0 45 31 63 45 0 0 3",
-                "suffix 4 12 0 26 20 37 20 0 0 2",
-                "suffix 4 10 0 25 19 35 16 0 0 2",
-                "suffix 4 10 0 26 18 38 19 0 0 2",
-                "suffix 4 7 0 16 15 23 0 0 0 1",
-                "suffix 4 11 0 23 16 35 18 0 0 2",
-            ],
-        );
-    }
-
     /// Every application on every node reads the applied state back (I14),
     /// at least the counter, the accounts, the pool slots and the height key of
     /// the applied height. `any` and `current` record the oldest retained

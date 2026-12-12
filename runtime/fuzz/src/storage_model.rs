@@ -429,23 +429,43 @@ pub enum Documented {
     VersionMismatch,
     LayoutMismatch,
     PartitionInvalid,
+    /// A partition over 255 bytes, an empty blob name or a blob name over 127 bytes.
+    NameInvalid,
 }
 
 impl Documented {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::AlreadyOpen,
         Self::VersionMismatch,
         Self::LayoutMismatch,
         Self::PartitionInvalid,
+        Self::NameInvalid,
     ];
 
-    pub const fn matches(self, error: &Error) -> bool {
+    pub fn matches(self, error: &Error) -> bool {
         match self {
             Self::AlreadyOpen => matches!(error, Error::BlobAlreadyOpen(..)),
             Self::VersionMismatch => matches!(error, Error::BlobVersionMismatch { .. }),
             Self::LayoutMismatch => matches!(error, Error::BlobLayoutMismatch { .. }),
             Self::PartitionInvalid => matches!(error, Error::PartitionNameInvalid(_)),
+            Self::NameInvalid => {
+                matches!(error, Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput)
+            }
         }
+    }
+}
+
+/// The error the trait docs name for a namespace operation on names that break a rule, or `None`
+/// when the names are valid. A `name` of `None` names the whole partition. The partition's syntax
+/// is judged first.
+pub fn names_error(partition: &str, name: Option<&[u8]>) -> Option<Documented> {
+    if !valid_partition(partition) {
+        Some(Documented::PartitionInvalid)
+    } else if partition.len() > 255 || name.is_some_and(|name| name.is_empty() || name.len() > 127)
+    {
+        Some(Documented::NameInvalid)
+    } else {
+        None
     }
 }
 
@@ -457,12 +477,23 @@ pub enum Expect {
     Any,
 }
 
+/// The largest header a blob layout puts before the data.
+pub const MAX_HEADER: u64 = 4096;
+
 /// A read of `len` bytes at `offset` must succeed inside the blob and fail past its end. A
-/// zero-length read past the end has no specified outcome.
+/// zero-length read succeeds wherever it starts, as long as the offset plus the header size fits
+/// in `u64`. The header size depends on the layout: no header fits after `u64::MAX`, and an
+/// offset closer to it than [MAX_HEADER] has no outcome the model can predict.
 pub fn read_expect(size: u64, offset: u64, len: usize) -> Expect {
+    if len == 0 {
+        return match offset.checked_add(MAX_HEADER) {
+            Some(_) => Expect::Ok,
+            None if offset == u64::MAX => Expect::Err,
+            None => Expect::Any,
+        };
+    }
     match offset.checked_add(len as u64) {
         Some(end) if end <= size => Expect::Ok,
-        _ if len == 0 => Expect::Any,
         _ => Expect::Err,
     }
 }
@@ -495,8 +526,6 @@ pub struct BlobModel {
     /// Set once the contract no longer determines this blob's state, such as after a mutation
     /// of a removed blob or a failed mutation. Results through it are not asserted.
     pub unchecked: bool,
-    /// Set once the deterministic model grew the blob under the RF-2 allowlist entry.
-    pub rf2: bool,
 }
 
 impl BlobModel {
@@ -520,7 +549,6 @@ impl BlobModel {
             open: true,
             removed: false,
             unchecked: false,
-            rf2: false,
         }
     }
 
@@ -620,21 +648,7 @@ impl BlobModel {
             self.unchecked,
             runs(&self.flags, KNOWN),
             runs(&self.flags, STABLE),
-        ) + if self.rf2 {
-            " allowlist=RF-2 (#5752)"
-        } else {
-            ""
-        }
-    }
-
-    /// A note for violations on a blob the RF-2 allowlist entry grew: if memory stopped growing on
-    /// empty writes, the model's size is too large. The caller passes the entry's description.
-    pub fn rf2_note(&self, entry: &str) -> String {
-        if self.rf2 {
-            format!("; this blob is affected by {entry}")
-        } else {
-            String::new()
-        }
+        )
     }
 }
 
@@ -797,6 +811,71 @@ impl Model {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_error_follows_the_name_rules() {
+        let long = "p".repeat(255);
+        let too_long = "p".repeat(256);
+        for (partition, name, expected) in [
+            ("p0", Some(&b"a"[..]), None),
+            ("p0", None, None),
+            (long.as_str(), Some(&[b'n'; 127][..]), None),
+            ("", Some(&b"a"[..]), Some(Documented::PartitionInvalid)),
+            ("a/b", Some(&[][..]), Some(Documented::PartitionInvalid)),
+            (
+                too_long.as_str(),
+                Some(&b"a"[..]),
+                Some(Documented::NameInvalid),
+            ),
+            (too_long.as_str(), None, Some(Documented::NameInvalid)),
+            ("p0", Some(&[][..]), Some(Documented::NameInvalid)),
+            ("p0", Some(&[b'n'; 128][..]), Some(Documented::NameInvalid)),
+            ("p0", Some(&[0xff, 0x00][..]), None),
+        ] {
+            assert_eq!(
+                names_error(partition, name),
+                expected,
+                "{} {name:?}",
+                display_partition(partition)
+            );
+        }
+        let invalid = Error::from(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "blob name is empty",
+        ));
+        assert!(Documented::NameInvalid.matches(&invalid));
+        assert!(!Documented::NameInvalid.matches(&Error::from(std::io::Error::other("disk"))));
+        assert!(!Documented::NameInvalid.matches(&Error::PartitionNameInvalid("a/b".into())));
+    }
+
+    #[test]
+    fn read_expect_follows_the_read_rules() {
+        for (size, offset, len, expected) in [
+            (8, 0, 8, Expect::Ok),
+            (8, 4, 4, Expect::Ok),
+            (8, 4, 5, Expect::Err),
+            (8, 9, 1, Expect::Err),
+            (8, u64::MAX, 1, Expect::Err),
+            (8, 0, 0, Expect::Ok),
+            (8, 8, 0, Expect::Ok),
+            (8, 9, 0, Expect::Ok),
+            (0, i64::MAX as u64, 0, Expect::Ok),
+            (0, u64::MAX - MAX_HEADER, 0, Expect::Ok),
+            (0, u64::MAX - 1, 0, Expect::Any),
+            (0, u64::MAX, 0, Expect::Err),
+        ] {
+            assert_eq!(
+                read_expect(size, offset, len),
+                expected,
+                "size {size} offset {offset} len {len}"
+            );
         }
     }
 }

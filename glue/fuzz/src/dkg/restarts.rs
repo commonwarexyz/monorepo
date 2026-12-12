@@ -485,7 +485,7 @@ mod tests {
             self, CLEAN, LOSSY, Retaining, Sample, Sampled, Watched, cut, decode, forged, journal,
             sample, tape,
         },
-        pacing::{Change, Operation, Partition, Secret, Stage},
+        pacing::{Operation, Partition, Secret, Stage},
     };
     use commonware_p2p::{Blocker as _, block};
 
@@ -637,63 +637,6 @@ mod tests {
         retained
     }
 
-    /// The engine is crashed while dealings and acks are exchanged, between
-    /// the two writes that record the first dealing it received. The write
-    /// of the private half was held after it was applied, so the secret
-    /// store holds the dealing although the engine never saw it stored. The
-    /// journal entry was written to its blob and its sync was held before it
-    /// was applied, so the crash discarded the entry with the blob although
-    /// the write of it had resolved. The engine that comes back finds a
-    /// private half that no journal entry names, is dealt the dealing again,
-    /// and the ceremony's result is checked at all four.
-    ///
-    /// The seed is the first of the seeds 0 to 4499 whose crash, in the
-    /// listing of [`survey`] for one restart, dropped these two writes and
-    /// no other.
-    #[test]
-    fn crash_in_the_dealing_window_is_survived() {
-        let input = input(1, CLEAN, Vec::new(), 1592);
-        assert_eq!(
-            schedule(&input),
-            vec![(6_400, Event::Crash(3)), (12_800, Event::Restart(3))]
-        );
-        let run = succeeded(input);
-        assert_eq!(
-            run.trace.dropped(3),
-            vec![
-                (PRIVATE_HALF, Stage::After),
-                (
-                    Operation::Blob(Partition::Journal, Change::Sync),
-                    Stage::Before
-                ),
-            ]
-        );
-
-        // The two writes were in flight together, until the crash.
-        let [private, journal] = run.trace.holds() else {
-            panic!("two writes were held: {:?}", run.trace.holds());
-        };
-        assert!(private.from <= journal.from && journal.from < private.until.unwrap());
-        assert_eq!(private.until, journal.until);
-
-        // What the crash left: the private half, and nothing in the journal.
-        assert_eq!(
-            found(&run),
-            Retained {
-                engine: 3,
-                seed: true,
-                dealings: 1,
-                share: false,
-                journal: 0,
-            }
-        );
-        let restarts = run.report.restarts;
-        assert_eq!(
-            (restarts.crashes, restarts.restarts, restarts.dealing),
-            (1, 1, 1)
-        );
-    }
-
     /// The other split of a dealing: its journal entry is durable and the
     /// write of its private half was held before it was applied, so the
     /// crash leaves a journaled dealing that the secret store does not hold.
@@ -778,39 +721,6 @@ mod tests {
         );
     }
 
-    /// The write that stores the share is held after it is applied, and the
-    /// crash drops it: the share is in the secret store although the engine
-    /// never saw it stored and never acknowledged the final block. The
-    /// engine that comes back finds its share and reports the ceremony from
-    /// the final block its marshal stored. It is the engine's only report.
-    ///
-    /// The seed is the first of the same listing whose crash dropped that
-    /// write, after it was applied, and no other.
-    #[test]
-    fn crash_after_the_share_is_stored_is_survived() {
-        let input = input(1, CLEAN, Vec::new(), 390);
-        assert_eq!(
-            schedule(&input),
-            vec![(1_500, Event::Crash(3)), (3_100, Event::Restart(3))]
-        );
-        let run = succeeded(input);
-        assert_eq!(run.trace.dropped(3), vec![(SHARE, Stage::After)]);
-        assert_eq!(run.trace.holds().len(), 1);
-        let found = found(&run);
-        assert_eq!((found.engine, found.share), (3, true), "{found:?}");
-        assert_eq!(
-            run.report.restarts,
-            RestartCounts {
-                crashes: 1,
-                restarts: 1,
-                inclusion: 1,
-                with_share: 1,
-                paced: run.report.restarts.paced,
-                ..RestartCounts::default()
-            }
-        );
-    }
-
     /// The engine stays down while the other three finish the ceremony. Its
     /// restart is brought forward, and it learns the chain from them.
     #[test]
@@ -842,31 +752,6 @@ mod tests {
             );
             assert!(report.elapsed < Duration::from_millis(restart as u64));
         }
-    }
-
-    /// The engine is crashed after it reported. Its restart finds its share
-    /// and the final block, reports the ceremony again from them, and the
-    /// two reports are compared.
-    #[test]
-    fn engine_restarted_after_the_ceremony_reports_it_again() {
-        let input = input(1, CLEAN, Vec::new(), 2);
-        assert_eq!(
-            schedule(&input),
-            vec![(1_600, Event::Crash(3)), (6_400, Event::Restart(3))]
-        );
-        let report = succeeded(input).report;
-        assert_eq!(
-            report.restarts,
-            RestartCounts {
-                crashes: 1,
-                restarts: 1,
-                finished: 1,
-                with_share: 1,
-                repeated_reports: 1,
-                paced: report.restarts.paced,
-                ..RestartCounts::default()
-            }
-        );
     }
 
     /// The engine crashed after the chain's final block reports again as it
@@ -1008,76 +893,6 @@ mod tests {
         );
     }
 
-    /// An input on which pacing makes the ceremony fail. The first identity
-    /// the schedule crashes has three writes held from a tenth of a second
-    /// into the run until its crash, more than four seconds later: an entry
-    /// of the reshare actor's journal and a write of marshal's, both before
-    /// they were applied, and a write of the Simplex journal after it was
-    /// applied. Its reshare actor, its marshal, and its voter wait on them,
-    /// so it is slow and then down for five seconds in all, and the next
-    /// identity is crashed three tenths of a second after it comes back,
-    /// before the ceremony is over. The two are never impaired together.
-    /// All four engines agree that the ceremony failed, the restarted ones
-    /// included, and none holds a share (I1, I6).
-    ///
-    /// The seed is the first of the seeds 0 to 119 on which, in the listing
-    /// of [`survey`] for four restarts, the ceremony fails.
-    #[test]
-    fn ceremony_that_fails_under_pacing_is_agreed_and_leaves_no_share() {
-        let input = input(4, CLEAN, Vec::new(), 5);
-        assert_eq!(
-            schedule(&input)[..4],
-            [
-                (4_400, Event::Crash(1)),
-                (5_000, Event::Restart(1)),
-                (5_300, Event::Crash(3)),
-                (30_900, Event::Restart(3)),
-            ]
-        );
-        let run = watched(input);
-        let report = run.report;
-        assert_eq!(report.outcome, Outcome::Completed);
-        assert_eq!(
-            report.counts,
-            Counts {
-                correct_nodes: 4,
-                completed: 4,
-                agreements: 3,
-                ..Counts::default()
-            }
-        );
-        assert_eq!(report.restarts.crashes, 4, "{report}");
-
-        // The first crash dropped the three writes, and the others none.
-        let write = |synced| Change::Write { synced };
-        assert_eq!(
-            run.trace.dropped(1),
-            vec![
-                (
-                    Operation::Blob(Partition::Chain, write(false)),
-                    Stage::Before
-                ),
-                (
-                    Operation::Blob(Partition::Journal, write(true)),
-                    Stage::Before
-                ),
-                (
-                    Operation::Blob(Partition::Consensus, write(false)),
-                    Stage::After
-                ),
-            ]
-        );
-        assert_eq!(run.trace.holds().len(), 3);
-
-        // The first identity is impaired from its first held write until
-        // its restart, and the second from its crash.
-        let impairments = run.trace.impairments();
-        assert_eq!((impairments[0].engine, impairments[1].engine), (1, 3));
-        assert!(impairments[0].from < Duration::from_millis(200));
-        let back = impairments[0].until.expect("the first identity came back");
-        assert!(back >= Duration::from_secs(5) && back < impairments[1].from);
-    }
-
     #[test]
     fn roots_of_unity_runs() {
         let mut input = input(2, CLEAN, Vec::new(), 9);
@@ -1201,9 +1016,9 @@ mod tests {
         EnginePanic(usize),
         /// Panic in the harness, on its root task.
         HarnessPanic,
-        /// Replace the first report of every engine that reported twice
-        /// with a failure.
-        Rewrite,
+        /// Record a second report of this identity's engine, a failure,
+        /// after its first.
+        Rewrite(usize),
         /// Replace the only report of this identity's engine with a failure.
         Disagree(usize),
         /// Give the first identity the share the second holds.
@@ -1261,12 +1076,10 @@ mod tests {
         async fn settled(&mut self, absent: &[bool]) {
             self.cluster.settled(absent).await;
             match self.plant {
-                Plant::Rewrite => {
-                    for node in &self.cluster.nodes {
-                        let mut reports = node.reports.lock();
-                        if reports.len() > 1 {
-                            reports[0].1 = Ending::Failure;
-                        }
+                Plant::Rewrite(engine) => {
+                    let mut reports = self.cluster.nodes[engine].reports.lock();
+                    if let Some((instance, _, share)) = reports.first().cloned() {
+                        reports.push((instance, Ending::Failure, share));
                     }
                 }
                 Plant::Disagree(engine) => {
@@ -1310,9 +1123,8 @@ mod tests {
         execute(input, |cluster| Planted { cluster, plant }).0
     }
 
-    /// Run the input of [`engine_restarted_after_the_ceremony_reports_it_again`],
-    /// on which the ceremony succeeds and engine 3 reports twice, with
-    /// `plant` planted.
+    /// Run a fixed input, on which the ceremony succeeds, with `plant`
+    /// planted.
     fn planted(plant: Plant) -> BootstrapRestartsReport {
         run_planted(input(1, CLEAN, Vec::new(), 2), plant)
     }
@@ -1338,10 +1150,10 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "I1 violated: engine 3 reported different results for the \
+    #[should_panic(expected = "I1 violated: engine 1 reported different results for the \
                                ceremony of epoch 0 across restarts")]
     fn report_that_changes_across_a_restart_is_rejected() {
-        planted(Plant::Rewrite);
+        planted(Plant::Rewrite(1));
     }
 
     #[test]

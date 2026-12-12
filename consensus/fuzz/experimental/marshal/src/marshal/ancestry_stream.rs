@@ -7,7 +7,7 @@
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::{
     Block as _, Heightable as _,
-    marshal::{
+    simplex::marshal::{
         ancestry::{self, AncestorStream, Ancestry as _, BlockProvider, BoxedAncestry},
         mocks::block::EmptyBlock,
     },

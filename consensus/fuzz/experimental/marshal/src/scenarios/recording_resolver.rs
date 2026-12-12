@@ -28,7 +28,7 @@
 use crate::marshal::end_to_end::twins::PublicKeyOf;
 use bytes::Bytes;
 use commonware_actor::Feedback;
-use commonware_consensus::marshal::{
+use commonware_consensus::simplex::marshal::{
     mocks::harness::TEST_QUOTA,
     resolver::{
         handler::{self, Annotation, Key},
@@ -379,7 +379,7 @@ mod tests {
     };
     use commonware_codec::Encode as _;
     use commonware_consensus::{
-        marshal::{Start, mocks::block::ready},
+        simplex::marshal::{Start, mocks::block::ready},
         types::{Epoch, Height, Round, View},
     };
     use commonware_consensus_fuzz_core::SimplexCertificateMock;
