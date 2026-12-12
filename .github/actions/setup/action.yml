@@ -62,19 +62,23 @@ runs:
         echo "CARGO_NET_RETRY=30" >> "$GITHUB_ENV"
         echo "CARGO_HTTP_MULTIPLEXING=false" >> "$GITHUB_ENV"
 
-    # Use lld to avoid branch relocation overflows in large ARM64 test binaries. The runner image
-    # ships lld with each clang, so the lld package is installed only when clang cannot find the
-    # linker.
-    - name: Configure ARM64 linker
-      if: runner.os == 'Linux' && runner.arch == 'ARM64'
+    # Compress DWARF debug sections with zstd on Linux to shrink test binaries and reduce kache
+    # and archive I/O. On ARM64, also use lld to avoid branch relocation overflows in large test
+    # binaries (x86_64 rustc already defaults to rust-lld).
+    - name: Configure Linux linker
+      if: runner.os == 'Linux' && (runner.arch == 'ARM64' || inputs.rust-cache-enabled == 'true')
       shell: bash
       run: |
-        if ! clang -fuse-ld=lld -Wl,--version; then
-          sudo apt-get update
-          sudo apt-get install -y lld
+        if [ "${{ runner.arch }}" = "ARM64" ]; then
+          if ! clang -fuse-ld=lld -Wl,--version; then
+            sudo apt-get update
+            sudo apt-get install -y lld
+          fi
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld -C link-arg=-Wl,--compress-debug-sections=zstd --cfg commonware_stability_WIP" >> "$GITHUB_ENV"
+        else
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-Wl,--compress-debug-sections=zstd --cfg commonware_stability_WIP" >> "$GITHUB_ENV"
         fi
-        echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
-        echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld --cfg commonware_stability_WIP" >> "$GITHUB_ENV"
 
     # Use /mnt for Cargo builds on Linux (has ~70GB vs ~14GB on /)
     - name: Relocate Cargo directories to /mnt on Linux
