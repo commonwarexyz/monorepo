@@ -1,7 +1,10 @@
 //! Metrics registered by the voter.
 
 use crate::multimmit::{
-    actors::metrics::{COUNT_POW2_FROM_ZERO, STAGE_LATENCY, Traffic, WAN_LATENCY, plane_counter},
+    actors::{
+        BudgetMetrics, Depth,
+        metrics::{COUNT_POW2_FROM_ZERO, STAGE_LATENCY, Traffic, WAN_LATENCY, plane_counter},
+    },
     machine::{ObservationStatus, PlacementHalts, Rejection, SignRequest},
     scheme::Scheme,
     types::{Anchor, ArtifactKind, ViewProof},
@@ -156,6 +159,15 @@ impl ChainMetrics {
 pub(crate) struct Metrics {
     /// Completions the machine discarded as stale; a sustained rate means wasted verification.
     pub(crate) stale: Counter,
+    pub(crate) dependency_waiters: BudgetMetrics,
+    pub(crate) outbox_effects: BudgetMetrics,
+    pub(crate) verification_artifacts: BudgetMetrics,
+    pub(crate) peer_input_bytes: BudgetMetrics,
+    pub(crate) completion_bytes: Depth,
+    pub(crate) verification_bytes: Depth,
+    pub(crate) verification_queue: BudgetMetrics,
+    pub(crate) ready_work: Depth,
+    pub(crate) resource_rejections: Counter,
     /// Fatal epoch failures. Any increment is an alarm.
     pub(crate) fatal: Counter,
     /// Outstanding durable publications under retry; growth means the transport is not draining.
@@ -163,25 +175,21 @@ pub(crate) struct Metrics {
     /// Journal events retained since the newest recovery base; sizes recovery replay work.
     pub(crate) retained_events: Gauge,
     /// Durable batches awaiting journal acknowledgement; the fsync backlog.
-    pub(crate) staged_batches: Gauge,
+    pub(crate) staged_batches: BudgetMetrics,
     /// Artifacts pinned by durable safety state; the retention depth behind the floors.
     pub(crate) retained_artifacts: Gauge,
     /// Nullifications above the proposal anchor; the depth of consecutive failed views.
     pub(crate) nullification_suffix: Gauge,
     /// Retained artifacts plus local reservations. The numerator of cache saturation.
-    pub(crate) artifact_cache_occupancy: Gauge,
-    /// Configured artifact cache capacity. The denominator of cache saturation.
-    pub(crate) artifact_cache_capacity: Gauge,
+    pub(crate) artifact_cache_occupancy: BudgetMetrics,
     /// Artifact capacity still available to untrusted ingress; zero means peers are shut out.
     pub(crate) remote_artifact_capacity: Gauge,
     /// Artifact capacity still available to local work; zero wedges local protocol progress.
     pub(crate) local_artifact_capacity: Gauge,
     /// Verification jobs in flight. The numerator of verify-pool saturation.
-    pub(crate) verification_jobs: Gauge,
-    /// Configured verification-job capacity. The denominator of verify-pool saturation.
-    pub(crate) verification_job_capacity: Gauge,
+    pub(crate) verification_jobs: BudgetMetrics,
     /// Retained future-view artifacts; a full index starves re-anchoring view proofs.
-    pub(crate) future_artifacts: Gauge,
+    pub(crate) future_artifacts: BudgetMetrics,
     /// Current leader-chain view. Flat means the leader chain has stopped advancing.
     pub(crate) current_view: Gauge,
     /// Retired leader-chain view floor; its distance from the current view is retention depth.
@@ -306,6 +314,15 @@ const ENCODED_BYTES: [f64; 12] = [
 impl Metrics {
     pub(crate) fn new<E: MetricsTrait>(context: &E, chain_count: usize) -> Self {
         Self {
+            dependency_waiters: BudgetMetrics::new(context, "dependency_waiters", "dependency slots held by artifacts"),
+            outbox_effects: BudgetMetrics::new(context, "outbox_effects", "outbox entries including reservations"),
+            verification_artifacts: BudgetMetrics::new(context, "verification_artifacts", "tickets in outstanding verification jobs"),
+            peer_input_bytes: BudgetMetrics::new(context, "peer_input_bytes", "resident bytes charged to the peer input lane"),
+            verification_queue: BudgetMetrics::new(context, "verification_queue", "verification jobs awaiting worker capacity"),
+            verification_bytes: Depth::new(context, "verification_bytes", "resident bytes charged to queued verification results"),
+            completion_bytes: Depth::new(context, "completion_bytes", "resident bytes charged to the local completion lane"),
+            ready_work: Depth::new(context, "ready_work", "scheduled reducer work keys"),
+            resource_rejections: context.counter("resource_rejections", "peer artifacts rejected by local capacity limits"),
             stale: context.counter("stale", "stale completions observed by the machine"),
             fatal: context.counter("fatal", "fatal epoch failures"),
             publications: context.gauge(
@@ -316,10 +333,7 @@ impl Metrics {
                 "retained_events",
                 "journal events retained since the newest recovery base",
             ),
-            staged_batches: context.gauge(
-                "staged_batches",
-                "durable batches awaiting journal acknowledgement",
-            ),
+            staged_batches: BudgetMetrics::new(context, "staged_batches", "durable batches awaiting journal acknowledgement"),
             retained_artifacts: context.gauge(
                 "retained_artifacts",
                 "artifacts pinned by durable safety state",
@@ -328,14 +342,7 @@ impl Metrics {
                 "nullification_suffix",
                 "exact nullifications retained above the proposal anchor",
             ),
-            artifact_cache_occupancy: context.gauge(
-                "artifact_cache_occupancy",
-                "retained artifacts plus local protocol reservations",
-            ),
-            artifact_cache_capacity: context.gauge(
-                "artifact_cache_capacity",
-                "configured artifact cache capacity, the denominator of cache saturation",
-            ),
+            artifact_cache_occupancy: BudgetMetrics::named(context, "artifact_cache_occupancy", "artifact_cache_capacity", "retained artifacts plus local reservations"),
             remote_artifact_capacity: context.gauge(
                 "remote_artifact_capacity",
                 "artifact capacity available to untrusted non-proof ingress",
@@ -344,13 +351,8 @@ impl Metrics {
                 "local_artifact_capacity",
                 "artifact capacity available to locally authorized non-proof work",
             ),
-            verification_jobs: context
-                .gauge("verification_jobs", "machine verification jobs in flight"),
-            verification_job_capacity: context.gauge(
-                "verification_job_capacity",
-                "configured verification-job capacity, the denominator of pool saturation",
-            ),
-            future_artifacts: context.gauge("future_artifacts", "retained future-view artifacts"),
+            verification_jobs: BudgetMetrics::named(context, "verification_jobs", "verification_job_capacity", "verification jobs in flight"),
+            future_artifacts: BudgetMetrics::new(context, "future_artifacts", "retained future-view artifacts"),
             current_view: context.gauge("current_view", "current leader-chain view"),
             retired_view: context.gauge("retired_view", "retired leader-chain view floor"),
             finality_floor: context.gauge("finality_floor", "durable L-QC signing floor"),
@@ -722,13 +724,11 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let voter = context.child("engine").child("voter");
             let metrics = Metrics::new(&voter, 1);
-            metrics.artifact_cache_occupancy.set(7);
-            metrics.artifact_cache_capacity.set(8);
+            metrics.artifact_cache_occupancy.observe(7, 8);
             metrics.remote_artifact_capacity.set(5);
             metrics.local_artifact_capacity.set(7);
-            metrics.verification_jobs.set(1);
-            metrics.verification_job_capacity.set(2);
-            metrics.future_artifacts.set(3);
+            metrics.verification_jobs.observe(1, 2);
+            metrics.future_artifacts.observe(3, 8);
             metrics.view_timer_armed.set(1);
             metrics.view_timeout_cutoff_timeout.set(1);
             metrics.chain_certified_floor.set(4);
@@ -813,7 +813,8 @@ mod tests {
     fn voter_series_footprint_stays_within_budget() {
         const CHAINS: usize = 50;
         // Includes five 213-bucket WAN histograms and two 12-bucket crypto submission histograms.
-        const BUDGET: usize = 1_553;
+        // Fixed resource series shared across all chains, including capacity and peaks.
+        const BUDGET: usize = 1_553 + 37;
 
         deterministic::Runner::default().start(|context| async move {
             let voter = context.child("engine").child("voter");

@@ -174,7 +174,7 @@ fn staging_waits_behind_subscriptions_for_room_in_a_full_queue() {
         script.certify([2, 0]);
         let blocks = &script.views[0].blocks[0];
         let (sender, mut queue) = mpsc::channel(1);
-        let feed = Feed::new(CHAINS, 1024);
+        let feed = Feed::new(&context, CHAINS, 1024);
         let lane = Arc::clone(&feed.lane);
         let mailbox: TestMailbox = Mailbox::new(sender, lane, None, NZUsize!(1));
 
@@ -265,47 +265,51 @@ fn the_owner_takes_every_ready_request_in_one_turn() {
 
 #[test]
 fn record_feed_accepts_exact_fit_and_discards_everything_on_overflow() {
-    let mut script = Script::new(42);
-    let codec = script.codec();
-    let view = script.certify([1, 0]);
-    let record = &view.history;
-    let single = view.proven(codec, vec![Arc::clone(record)]);
-    let pair = view.proven(codec, vec![Arc::clone(record), Arc::clone(record)]);
-    let bytes = record.encode_size();
+    runner(42).start(|context| async move {
+        let mut script = Script::new(42);
+        let codec = script.codec();
+        let view = script.certify([1, 0]);
+        let record = &view.history;
+        let single = view.proven(codec, vec![Arc::clone(record)]);
+        let pair = view.proven(codec, vec![Arc::clone(record), Arc::clone(record)]);
+        let bytes = record.encode_size();
 
-    let feed = Feed::new(CHAINS, 2 * bytes);
-    assert_eq!(feed.lane.report(pair.clone()), Feedback::Ok);
-    assert_eq!(feed.lane.take().unwrap().records.len(), 2);
+        let feed = Feed::new(&context, CHAINS, 2 * bytes);
+        assert_eq!(feed.lane.report(pair.clone()), Feedback::Ok);
+        assert_eq!(feed.lane.take().unwrap().records.len(), 2);
 
-    let feed = Feed::new(CHAINS, 3 * bytes - 1);
-    let reporters = Arc::clone(&feed.lane);
-    let before = Arc::strong_count(record);
-    assert_eq!(feed.lane.report(single.clone()), Feedback::Ok);
-    assert_eq!(reporters.report(pair.clone()), Feedback::Closed);
-    assert_eq!(Arc::strong_count(record), before);
-    assert!(feed.lane.take().is_none());
-    assert_eq!(reporters.report(single), Feedback::Closed);
-    assert_eq!(reporters.report(pair), Feedback::Closed);
-    assert!(feed.lane.take().is_none());
+        let feed = Feed::new(&context.child("overflow"), CHAINS, 3 * bytes - 1);
+        let reporters = Arc::clone(&feed.lane);
+        let before = Arc::strong_count(record);
+        assert_eq!(feed.lane.report(single.clone()), Feedback::Ok);
+        assert_eq!(reporters.report(pair.clone()), Feedback::Closed);
+        assert_eq!(Arc::strong_count(record), before);
+        assert!(feed.lane.take().is_none());
+        assert_eq!(reporters.report(single), Feedback::Closed);
+        assert_eq!(reporters.report(pair), Feedback::Closed);
+        assert!(feed.lane.take().is_none());
+    });
 }
 
 #[test]
 fn closing_the_feed_releases_queued_records_while_reporters_survive() {
-    let mut script = Script::new(42);
-    let codec = script.codec();
-    let view = script.certify([1, 0]);
-    let report = view.proven(codec, vec![Arc::clone(&view.history)]);
-    let feed = Feed::new(CHAINS, view.history.encode_size());
-    let lane = Arc::clone(&feed.lane);
-    let before = Arc::strong_count(&view.history);
-    assert_eq!(lane.report(report.clone()), Feedback::Ok);
-    drop(lane.take().unwrap());
-    assert_eq!(lane.report(report.clone()), Feedback::Ok);
-    assert!(Arc::strong_count(&view.history) > before);
-    drop(feed);
-    assert_eq!(Arc::strong_count(&view.history), before);
-    assert_eq!(lane.report(report), Feedback::Closed);
-    assert!(lane.take().is_none());
+    runner(42).start(|context| async move {
+        let mut script = Script::new(42);
+        let codec = script.codec();
+        let view = script.certify([1, 0]);
+        let report = view.proven(codec, vec![Arc::clone(&view.history)]);
+        let feed = Feed::new(&context, CHAINS, view.history.encode_size());
+        let lane = Arc::clone(&feed.lane);
+        let before = Arc::strong_count(&view.history);
+        assert_eq!(lane.report(report.clone()), Feedback::Ok);
+        drop(lane.take().unwrap());
+        assert_eq!(lane.report(report.clone()), Feedback::Ok);
+        assert!(Arc::strong_count(&view.history) > before);
+        drop(feed);
+        assert_eq!(Arc::strong_count(&view.history), before);
+        assert_eq!(lane.report(report), Feedback::Closed);
+        assert!(lane.take().is_none());
+    });
 }
 
 #[test]
