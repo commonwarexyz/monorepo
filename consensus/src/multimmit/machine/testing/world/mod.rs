@@ -21,9 +21,9 @@ use crate::{
                 AppJob, Capability, CryptoJob, ResolverCommand, TimerCommand, ValidatorCommand,
             },
             durability::{
-                Change, Cursor, DomainEvent, DurableEffect, DurableJob, EffectCompletion, EffectId,
-                PersistDirective, PersistJob, ProposalPublication, Publication, Retained,
-                SendRequest, SignRequest, Snapshot,
+                Change, Cursor, DomainEvent, DurableEffect, DurableJob, EffectId, PersistDirective,
+                PersistJob, ProposalPublication, Publication, Retained, SendRequest, SignRequest,
+                SigningCompletion, Snapshot,
             },
             finality::LqcAggregateCompletion,
             input::{CryptoCompletion, Input, Step, StepError, StepStatus},
@@ -705,15 +705,7 @@ impl<'a> World<'a> {
                 let effect = self.take(replica, CompletionOrder::Oldest, Capability::is_publish);
                 let (id, generation) = delivery_correlation(&effect);
                 self.record_delivery(replica, id, generation);
-                Some(
-                    self.replicas[replica]
-                        .driver
-                        .runner
-                        .submit(Input::EffectCompleted(EffectCompletion::delivered(
-                            Issued::new(id, generation),
-                        )))
-                        .unwrap(),
-                )
+                None
             }
             ActionKind::CrashAfterAppend => {
                 self.append_next(replica);
@@ -783,7 +775,7 @@ impl<'a> World<'a> {
         state
             .driver
             .runner
-            .submit(Input::EffectCompleted(EffectCompletion::signed(
+            .submit(Input::SigningCompleted(SigningCompletion::new(
                 job.issued(),
                 artifacts,
             )))

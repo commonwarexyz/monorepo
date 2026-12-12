@@ -13,7 +13,7 @@ use crate::{
         config::Role,
         machine::{
             capability::{Capabilities, Capability, ChainCommand, ResolverCommand},
-            durability::{Change, DurableEffect, EffectCompletion, EffectId, EffectResult},
+            durability::{Change, DurableEffect, EffectId, SigningCompletion},
             finality::PreparedLqc,
             input::{CryptoCompletion, ObservationStatus, Step, StepError, StepStatus},
             job::Issued,
@@ -454,9 +454,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.scheduler.enqueue(WorkKey::CompleteEffect(id));
     }
 
-    pub(super) fn complete_effect(
+    pub(super) fn complete_signing(
         &mut self,
-        completion: EffectCompletion<S, H::Digest>,
+        completion: SigningCompletion<S, H::Digest>,
     ) -> Result<Step<S, H::Digest>, StepError> {
         let id = completion.issued.id();
         let Some(effect) = self.signing_candidate(completion.issued) else {
@@ -469,13 +469,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             && !self.chain.signing_issued(completion.issued, sign)
         {
             return Err(StepError::EffectMismatch);
-        }
-
-        if matches!(
-            (&effect, &completion.result),
-            (DurableEffect::Publish(_), EffectResult::Delivered)
-        ) {
-            return Ok(Step::from(StepStatus::Accepted));
         }
 
         let completion = self.prepare_signing_completion(effect, completion)?;
@@ -494,14 +487,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     fn prepare_signing_completion(
         &mut self,
         effect: DurableEffect<S, H::Digest>,
-        completion: EffectCompletion<S, H::Digest>,
+        completion: SigningCompletion<S, H::Digest>,
     ) -> Result<PendingSigningCompletion<S, H::Digest>, StepError> {
-        let (DurableEffect::Sign(effect), EffectResult::Signed(artifacts)) =
-            (effect, completion.result)
-        else {
+        let DurableEffect::Sign(effect) = effect else {
             return Err(StepError::EffectMismatch);
         };
-        let ([request], [artifact]) = (effect.requests(), artifacts.as_slice()) else {
+        let ([request], [artifact]) = (effect.requests(), completion.artifacts.as_slice()) else {
             return Err(StepError::EffectMismatch);
         };
         let Role::Validator(signer) = self.profile.role() else {

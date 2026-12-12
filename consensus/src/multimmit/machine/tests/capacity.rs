@@ -11,7 +11,7 @@ use crate::{
         config::{HEIGHT_WINDOW_PIPELINES, ResourceLimits, VERIFIED_BLOCKS_PER_HEIGHT},
         machine::{
             capability::{Capabilities, Capability, ObservedBlock, ValidatorCommand},
-            durability::{DurableEffect, EffectCompletion, SignEffect, SignRequest},
+            durability::{DurableEffect, SignEffect, SignRequest, SigningCompletion},
             input::{Input, ObservationStatus, Rejection, Step, StepStatus},
             testing::{
                 CapabilitiesExt as _, CapabilityExt as _, Drive as _, MachineExt as _,
@@ -340,7 +340,7 @@ fn proof_capacity_does_not_invalidate_reserved_local_completion() {
     let artifact = Artifact::NoVote(no_vote(&machine, view, 5));
     let id = artifact.id::<Sha256>();
     let completed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(artifact)],
         )))

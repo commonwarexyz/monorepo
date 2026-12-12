@@ -396,16 +396,6 @@ mod successor_matrix {
             publication
         };
 
-        let delivered = runner
-            .submit(Input::EffectCompleted(EffectCompletion::delivered(
-                Issued::new(initial.id, initial.generation),
-            )))
-            .unwrap();
-        assert!(
-            delivered.capabilities().is_empty(),
-            "Delivered must be volatile"
-        );
-
         let recovery = runner.crash_and_restore().unwrap();
         let recovered = runner.persist(&only_persist(&recovery), Until::Step);
         let reissued = publication_witness(recovered.capabilities(), initial.id);
@@ -624,28 +614,7 @@ mod successor_matrix {
                         return (barrier, None);
                     }
                     let acknowledged = runner.persist(&barrier, Until::Step);
-                    let delivered =
-                        acknowledged
-                            .capabilities()
-                            .iter()
-                            .find_map(|effect| match effect {
-                                Capability::Released(job)
-                                    if job.request().publication().is_some() =>
-                                {
-                                    Some((job.issued().id(), job.issued().generation()))
-                                }
-                                _ => None,
-                            });
-                    step = if let Some((id, generation)) = delivered {
-                        let delivered = runner
-                            .submit(Input::EffectCompleted(EffectCompletion::delivered(
-                                Issued::new(id, generation),
-                            )))
-                            .unwrap();
-                        runner.settle(delivered, Until::Quiesce)
-                    } else {
-                        runner.settle(acknowledged, Until::Quiesce)
-                    };
+                    step = runner.settle(acknowledged, Until::Quiesce);
                 }
                 panic!("the admitted L-QC did not stage a finality-floor successor")
             }

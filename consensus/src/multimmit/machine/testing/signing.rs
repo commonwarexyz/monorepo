@@ -7,8 +7,8 @@ use crate::{
     multimmit::{
         config::Profile,
         machine::{
-            Capability, Cursor, DurableEffect, EffectCompletion, EffectId, Generation, Input,
-            SignRequest, StepStatus,
+            Capability, Cursor, DurableEffect, EffectId, Generation, Input, SignRequest,
+            SigningCompletion, StepStatus,
         },
         mocks::Bls,
         types::{Activity, Artifact, SignedTransactionBlock},
@@ -88,12 +88,8 @@ impl SigningCase {
         assert_eq!(issued.id().get(), 2);
         runner.persist(&reserved.persist_job(), Until::Step);
         let artifact = Arc::new(Artifact::TransactionBlock(self.block.clone()));
-        let signed = || {
-            Input::EffectCompleted(EffectCompletion::signed(
-                issued,
-                vec![Arc::clone(&artifact)],
-            ))
-        };
+        let signed =
+            || Input::SigningCompleted(SigningCompletion::new(issued, vec![Arc::clone(&artifact)]));
         let step = runner.submit(signed()).unwrap();
         let staged = runner.settle(step, Until::Persist);
         let job = staged.persist_job();
