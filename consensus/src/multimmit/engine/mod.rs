@@ -82,6 +82,12 @@ pub struct Config<H: Hasher, S: Scheme, A, R, F, T, C, B> {
     /// The operator's tuning, from which every internal bound is derived.
     pub tuning: Tuning,
     /// Application commitment construction and validation.
+    ///
+    /// Returning a commitment from `propose` or accepting one in `verify` promises
+    /// durable custody. The application must be able to reconstruct the payload and
+    /// its required ancestry after a crash and verify the same context again. Keep
+    /// them until `Activity::CertificateRecorded` releases the corresponding heights.
+    /// Recovery checks outstanding custody before starting a new generation.
     pub automaton: A,
     /// Transaction-header dissemination notification by canonical header digest.
     pub relay: R,
