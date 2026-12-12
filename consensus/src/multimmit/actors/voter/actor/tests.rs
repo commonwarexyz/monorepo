@@ -33,16 +33,16 @@ use crate::{
         machine::{
             Capability, ChainCommand, CoreState, CoreTurn, Cursor, DaVotesOffer, DurableEffect,
             DurableJob, EffectId, Generation, Input, Issued, JobId, Lane, Observation, PersistJob,
-            Publication, SendRequest, SigningCompletion, TimerCommand, VerificationItem,
-            VerificationTicket, VerifyJob,
+            Publication, ResolutionCompletion, ResolutionJob, SendRequest, SigningCompletion,
+            TimerCommand, VerificationItem, VerificationTicket, VerifyJob,
         },
         mocks::{Bls, Committee, Fixture, MockApplication, RecordingRelay, RecordingReporter},
         scheme::{Error as SchemeError, bls12381::Aggregate},
         storage::{Recovered, RecoveryConfig, recover},
-        types::{Artifact, ChainId, PathLimits, TransactionBlockHeader},
+        types::{Artifact, ChainId, PathLimits, TransactionBlockHeader, ViewProof},
         wire::Plane,
     },
-    types::{Epoch, Height, Participant, View},
+    types::{Epoch, Height, Participant, Round, View},
 };
 use commonware_actor::{Feedback, Unreliable, mailbox};
 use commonware_codec::EncodeSize as _;
@@ -50,7 +50,7 @@ use commonware_cryptography::{
     Hasher as _, Sha256, bls12381::primitives::variant::MinPk, ed25519,
     sha256::Digest as Sha256Digest,
 };
-use commonware_macros::test_traced;
+use commonware_macros::{select, test_traced};
 use commonware_p2p::{
     CheckedSender, LimitedSender, Recipients, Sender,
     utils::mocks::{InertSender, NoopBlocker, inert_channel},
@@ -487,6 +487,57 @@ fn chain_updates_from_another_generation_are_stale() {
         );
         assert_eq!(driver.telemetry.metrics.stale.get(), stale + 2);
         driver.shutdown_tasks();
+    });
+}
+
+#[test]
+fn accepted_inspection_loses_to_at_most_one_ready_event() {
+    with_ready_journal(false, async |fixture| {
+        let ReadyFixture {
+            mut driver,
+            endpoints,
+            committee,
+            ..
+        } = fixture.admit_first();
+        settle(&mut driver).await;
+        driver.timers.clear();
+
+        // Each stale resolution counts one serviced control input without changing the view.
+        let stale = driver.telemetry.metrics.stale.clone();
+        let baseline = stale.get();
+        let view = View::new(1);
+        for id in 0..3 {
+            let job = ResolutionJob::issue(id, Generation::new(0), view);
+            let completion = ResolutionCompletion::new(
+                job.issued(),
+                job.view(),
+                ViewProof::Nullification(Box::new(committee.nullification(view))),
+            );
+            assert!(
+                endpoints
+                    .resolutions
+                    .resolved(
+                        Span::none(),
+                        Span::none(),
+                        Round::new(committee.config.epoch(), view),
+                        completion,
+                    )
+                    .accepted()
+            );
+        }
+
+        // Poll the reply first in the same task. Once the voter answers and yields,
+        // another cycle cannot advance the counter before we read it.
+        select! {
+            reply = endpoints.inspector.inspect() => assert!(reply.is_some()),
+            () = driver.run() => panic!("voter stopped before answering the inspection"),
+        }
+        // One resolution can win the initial scan, and one can follow acceptance.
+        let serviced = stale.get() - baseline;
+        assert!(
+            (1..=2).contains(&serviced),
+            "inspection lost to {serviced} ready control events",
+        );
     });
 }
 
