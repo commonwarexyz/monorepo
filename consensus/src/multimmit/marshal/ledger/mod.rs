@@ -153,7 +153,6 @@ pub(super) enum Event<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     OpenedBlocks(Stream, Result<Opened<E, Block<H, B>>, StoreError>),
     OpenedProofs(Result<Opened<E, Part<S, H::Digest>>, StoreError>),
     Served,
-    Nothing,
     Task(commonware_runtime::Error),
 }
 
@@ -678,7 +677,9 @@ where
                         "a stored block does not match its index",
                     )));
                 }
-                self.on_block(value);
+                if self.blocks.index().admits(reference) {
+                    self.on_block(value);
+                }
             }
             Event::Part(key, read) => {
                 self.reading.remove(&key);
@@ -715,7 +716,6 @@ where
                 self.retry_parked();
             }
             Event::Served => self.serving -= 1,
-            Event::Nothing => {}
             Event::Task(error) => return Err(failed(Cause::Task(error))),
         }
         Ok(())
