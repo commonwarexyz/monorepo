@@ -376,9 +376,9 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
         self.dialing.connect(&accepted, own)
     }
 
-    /// Releases reservation `id`, taken by the dialer if `dialer` is `true` ([Dialing::release]).
-    pub fn release(&mut self, id: u64, dialer: bool) -> bool {
-        self.dialing.release(id, dialer)
+    /// Releases reservation `id` ([Dialing::release]).
+    pub fn release(&mut self, id: u64) -> bool {
+        self.dialing.release(id)
     }
 
     /// Returns which connection reservation `id` holds ([Dialing::slot]).
@@ -1135,7 +1135,7 @@ mod tests {
             );
             assert_eq!(record.status(), Status::Active);
 
-            record.release(0, false);
+            record.release(0);
             assert_eq!(record.status(), Status::Inert);
 
             assert_eq!(
@@ -1143,7 +1143,7 @@ mod tests {
                 ReserveResult::Reserved
             );
             assert_eq!(record.status(), Status::Reserved);
-            record.release(0, false);
+            record.release(0);
             assert_eq!(record.status(), Status::Inert);
         });
     }
@@ -1167,7 +1167,7 @@ mod tests {
             record.connect(());
             assert!(record.needs_teardown());
 
-            record.release(0, false);
+            record.release(0);
             assert!(!record.needs_teardown());
         });
     }
@@ -1194,7 +1194,7 @@ mod tests {
     #[should_panic]
     fn test_release_when_inert_panics() {
         let mut record = tracked();
-        record.release(0, false);
+        record.release(0);
     }
 
     #[test]
@@ -1230,7 +1230,7 @@ mod tests {
             ));
 
             // Released after Active: Not sharable
-            record_disc.release(0, false);
+            record_disc.release(0);
             assert!(record_disc.sharable(&()).is_none());
         });
     }
@@ -1247,7 +1247,7 @@ mod tests {
             assert_eq!(record.status(), Status::Reserved);
             record.connect(());
             assert_eq!(record.status(), Status::Active);
-            record.release(0, false);
+            record.release(0);
             assert_eq!(record.status(), Status::Inert);
         });
     }
@@ -1344,7 +1344,7 @@ mod tests {
             );
 
             // Status Inert again (after release)
-            record_disc.release(0, false);
+            record_disc.release(0);
             assert!(record_disc.want(&(), min_fails));
 
             // Reset failures
@@ -1387,7 +1387,7 @@ mod tests {
             record.connect(()); // status = Active
             assert!(!record.deletable()); // status != Inert
 
-            record.release(0, false); // status = Inert
+            record.release(0); // status = Inert
             assert!(!record.deletable()); // primary_sets != 0
 
             record.decrement_primary(); // primary_sets = 0
@@ -1439,7 +1439,7 @@ mod tests {
                 record.reserve(&mut context, interval, 0, pair(2), None),
                 ReserveResult::Reserved
             );
-            record.release(0, false);
+            record.release(0);
             assert!(record.cooling(now));
             for suite in [1, 2, 3] {
                 assert_eq!(
@@ -1520,7 +1520,7 @@ mod tests {
             assert!(record.admitted(later + interval, &local).is_empty());
 
             // Once it is released, replacement waits for the new cooldown to end.
-            assert!(!record.release(1, false));
+            assert!(!record.release(1));
             assert!(record.admitted(later, &local).is_empty());
             assert_eq!(
                 record.admitted(later + interval, &local),
@@ -1622,7 +1622,7 @@ mod tests {
                 record.reserve(&mut context, Duration::MAX, 0, pair(()), None),
                 ReserveResult::Reserved
             );
-            record.release(0, false);
+            record.release(0);
             assert_eq!(
                 record.reserve(&mut context, Duration::MAX, 0, pair(()), None),
                 ReserveResult::RateLimited
@@ -1672,28 +1672,84 @@ mod tests {
             // Each failed dial moves to the next candidate, and the last wraps to the first.
             for (id, expected) in [(0, 2), (1, 1), (2, 2)] {
                 assert_eq!(dial(&mut record, id), both(expected));
-                assert!(record.release(id, true));
+                assert!(record.release(id));
             }
 
             // A dial that fails after a claim of the peer arrived while it was reserved moves too.
             // The decision for the claim changes nothing.
             assert_eq!(dial(&mut record, 3), both(1));
             assert!(record.decide(now, &local).pairs.is_empty());
-            assert!(record.release(3, true));
+            assert!(record.release(3));
             assert_eq!(record.target(&local), Some(both(2)));
 
             // A connection returns the next dial to the first candidate, also once it closes.
             // The dial that connects runs under the second candidate, so the first one is next
             // only because the connection returned the dial order to its start.
             assert_eq!(dial(&mut record, 4), both(2));
-            assert!(record.release(4, true));
+            assert!(record.release(4));
             assert_eq!(dial(&mut record, 5), both(1));
             assert_eq!(record.connect(1), ConnectResult::Session);
-            assert!(record.release(5, true));
+            assert!(record.release(5));
             assert_eq!(record.target(&local), Some(both(2)));
             assert_eq!(dial(&mut record, 6), both(2));
-            assert!(record.release(6, true));
+            assert!(record.release(6));
             assert_eq!(record.target(&local), Some(both(1)));
+        });
+    }
+
+    /// Checks that the first dial after a connection closed runs under the pair after the one
+    /// tried last, whatever the number of replacement dials that failed before.
+    ///
+    /// ```text
+    ///   order (3, 3) (2, 2) (1, 1), connection under (1, 1)
+    ///   replacement dials fail under (3, 3), (2, 2), (3, 3)
+    ///   (1, 1) closes     the next dial runs under (2, 2)
+    /// ```
+    #[test]
+    fn test_dial_after_a_connection_closed_follows_the_pair_tried_last() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let own = [(0, 1), (1, 2), (2, 3)];
+            let local = Local::new(&own, &[], |_, _| true);
+            let mut record = registered(&own);
+            assert_eq!(
+                record.reserve(&mut context, Duration::ZERO, 0, both(1), None),
+                ReserveResult::Reserved
+            );
+            assert_eq!(record.connect(1), ConnectResult::Session);
+
+            // Three replacement dials fail, the last one under (3, 3).
+            for (id, expected) in [(1, 3), (2, 2), (3, 3)] {
+                assert_eq!(record.target(&local), Some(both(expected)));
+                assert_eq!(
+                    record.reserve(&mut context, Duration::ZERO, id, both(expected), None),
+                    ReserveResult::Reserved
+                );
+                assert!(!record.release(id));
+            }
+
+            // The connection closes, and the pair after (3, 3) is dialed.
+            assert!(record.release(0));
+            assert_eq!(record.target(&local), Some(both(2)));
+        });
+    }
+
+    /// Checks that a bootstrapper is dialed before any peer set is registered, under its
+    /// configured suite with the choice of the handshake, and again under that pair after each
+    /// failed dial.
+    #[test]
+    fn test_bootstrapper_is_dialed_before_any_set_is_registered() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let mut record = Record::<PublicKey, u8>::bootstrapper(test_socket(), 5);
+            let local = Local::new(&[], &[], |_, _| true);
+            let configured = Pair { own: None, peer: 5 };
+            for id in 0..3 {
+                assert_eq!(record.target(&local), Some(configured.clone()));
+                assert_eq!(
+                    record.reserve(&mut context, Duration::ZERO, id, configured.clone(), None),
+                    ReserveResult::Reserved
+                );
+                assert!(record.release(id));
+            }
         });
     }
 
@@ -1721,7 +1777,7 @@ mod tests {
                     record.reserve(&mut context, Duration::ZERO, id, pair, None),
                     ReserveResult::Reserved
                 );
-                assert!(!record.release(id, true));
+                assert!(!record.release(id));
             }
 
             // Under (3, 3) nothing is ahead, so the peer is not dialed.
@@ -1730,7 +1786,7 @@ mod tests {
                 ReserveResult::Reserved
             );
             assert_eq!(record.connect(3), ConnectResult::Replacement);
-            assert!(record.release(0, true));
+            assert!(record.release(0));
             assert_eq!(record.target(&local), None);
             let now = context.current();
             assert_eq!(
@@ -1754,7 +1810,7 @@ mod tests {
                     record.reserve(&mut context, Duration::ZERO, id, pair.clone(), None),
                     ReserveResult::Reserved
                 );
-                assert!(record.release(id, true));
+                assert!(record.release(id));
                 pair
             };
 
@@ -1800,7 +1856,7 @@ mod tests {
                 record.reserve(&mut context, Duration::ZERO, 0, both(2), None),
                 ReserveResult::Reserved
             );
-            assert!(record.release(0, true));
+            assert!(record.release(0));
             assert_eq!(record.target(&local), Some(both(1)));
 
             // Set 2 prefers the older pair and set 3 the newer one again.
@@ -1910,7 +1966,7 @@ mod tests {
                 ReserveResult::Reserved
             );
             assert_eq!(taken_over.connect(2), ConnectResult::Replacement);
-            assert!(taken_over.release(0, true));
+            assert!(taken_over.release(0));
             context.sleep(interval).await;
             assert_eq!(
                 taken_over.reserve(&mut context, interval, 2, both(2), Some(&first)),
@@ -1918,7 +1974,7 @@ mod tests {
             );
 
             // The connection closed before the handshake completed.
-            assert!(closed.release(0, true));
+            assert!(closed.release(0));
             assert_eq!(
                 closed.reserve(&mut context, interval, 1, both(2), Some(&first)),
                 ReserveResult::Reserved

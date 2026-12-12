@@ -88,6 +88,11 @@
 //!                    each failed dial, starting again at the newest
 //! ```
 //!
+//! The next dial follows the pair tried last, not a count of failed dials. If the link closes
+//! after the dial of (a2, b2) failed, the next dial runs under (a1, b1), the pair after it. A
+//! registration that changes the pairs returns the next dial to the first, also when a dial that
+//! was running then fails.
+//!
 //! ### A Claim Writes No Tracker State
 //!
 //! The first frame of a dialer claims a name and is not authenticated, so the tracker answers it

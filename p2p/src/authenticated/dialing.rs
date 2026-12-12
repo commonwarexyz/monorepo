@@ -570,6 +570,7 @@ impl<S: Clone + PartialEq> Sessions<S> {
     }
 
     /// Returns `true` if the connection reservation `id` holds has connected.
+    #[cfg(test)]
     pub fn connected(&self, id: u64) -> bool {
         self.session
             .iter()
@@ -673,9 +674,18 @@ pub struct Dialing<S> {
     /// The connection with the peer and the connection reserved to replace it.
     sessions: Sessions<S>,
 
-    /// Number of dials that failed since the last connection. It selects the candidate the peer
-    /// is dialed under next ([Self::target]).
-    position: usize,
+    /// The pair of the last dial of the peer, as dialed, if one was reserved since the last
+    /// connection and since the pairs the peer is dialed under last changed. The next dial runs
+    /// under the pair after it ([Self::target]).
+    ///
+    /// ```text
+    ///   a dial is reserved                             its pair
+    ///   a registration changes the dialed pairs        none: the first pair is next
+    ///   a registration leaves them unchanged           unchanged
+    ///   a connection is admitted                       none
+    ///   a dial fails                                   unchanged: the pair after it is next
+    /// ```
+    tried: Option<Pair<S>>,
 
     /// The pairs the peer is dialed under as of the last registered peer set. A registration
     /// that changes them returns the next dial to the first ([Self::reorder]).
@@ -693,7 +703,7 @@ impl<S: Clone + PartialEq> Dialing<S> {
     pub const fn new() -> Self {
         Self {
             sessions: Sessions::new(),
-            position: 0,
+            tried: None,
             order: Vec::new(),
             next_reservable_at: SystemTime::UNIX_EPOCH,
             next_dial_at: SystemTime::UNIX_EPOCH,
@@ -723,6 +733,20 @@ impl<S: Clone + PartialEq> Dialing<S> {
     ///   under (a2, b2)        nothing
     /// ```
     ///
+    /// The next dial follows the pair tried last, not a count of failed dials: it runs under
+    /// the first pair that may be dialed now and comes after the pair of the last dial. So the
+    /// place holds when the connection closes and more pairs may be dialed:
+    ///
+    /// ```text
+    ///   connection under (a0, b0)     the dial of (a2, b2) failed last
+    ///   (a0, b0) still open           (a1, b1) is next
+    ///   (a0, b0) closed               (a1, b1) is next
+    ///
+    ///   connection under (a1, b1)     the dial of (a2, b2) failed last
+    ///   (a1, b1) still open           (a2, b2) is next, the only pair ahead
+    ///   (a1, b1) closed               (a1, b1) is next
+    /// ```
+    ///
     /// The peer refuses the pair of a set it has not learned and accepts the pair of a set it
     /// tracks, so a node that is ahead of its peer reaches it under an older pair and replaces
     /// that connection once the peer has learned the newer set. The node would otherwise wait
@@ -739,7 +763,19 @@ impl<S: Clone + PartialEq> Dialing<S> {
     ) -> Option<Pair<S>> {
         let candidates = local.candidates(registered, latest);
         let ahead = self.sessions.ahead(&candidates);
-        let pair = ahead.get(self.position % ahead.len().max(1))?.clone();
+
+        // Find the place after the pair tried last, compared as dialed. A pair that is not a
+        // candidate gives none, and the first pair is next.
+        let next = self
+            .tried
+            .as_ref()
+            .and_then(|tried| {
+                candidates
+                    .iter()
+                    .position(|candidate| local.dialed(candidate.clone()) == *tried)
+            })
+            .map_or(0, |index| index + 1);
+        let pair = ahead.get(next).or_else(|| ahead.first())?.clone();
         Some(local.dialed(pair))
     }
 
@@ -815,7 +851,7 @@ impl<S: Clone + PartialEq> Dialing<S> {
             .collect();
         if order != self.order {
             self.order = order;
-            self.position = 0;
+            self.tried = None;
         }
     }
 
@@ -857,6 +893,9 @@ impl<S: Clone + PartialEq> Dialing<S> {
         if self.cooling(now) {
             return ReserveResult::RateLimited;
         }
+        if decision.is_none() {
+            self.tried = Some(pair.clone());
+        }
         self.sessions.reserve(id, pair);
         self.next_reservable_at = now.saturating_add_ext(interval);
         self.next_dial_at = self.next_reservable_at.add_jittered(context, interval / 2);
@@ -876,15 +915,16 @@ impl<S: Clone + PartialEq> Dialing<S> {
     pub fn connect(&mut self, accepted: &[S], own: S) -> ConnectResult {
         let result = self.sessions.connect(accepted, own);
         if result != ConnectResult::Rejected {
-            self.position = 0;
+            self.tried = None;
         }
         result
     }
 
-    /// Releases reservation `id`, taken by the dialer if `dialer` is `true`.
+    /// Releases reservation `id`.
     ///
-    /// A dial that never connected moves the next dial to the next candidate ([Self::target]),
-    /// whatever made it fail. A dial that failed while the peer was dialing too is no exception:
+    /// A dial that never connected leaves the next dial at the pair after its own
+    /// ([Self::target]), whatever made it fail. A dial that failed while the peer was dialing
+    /// too is no exception:
     ///
     /// ```text
     ///   dial (a1, b1)  ------x      x------  dial of the peer, known only from its claim
@@ -895,12 +935,12 @@ impl<S: Clone + PartialEq> Dialing<S> {
     /// place, anyone who sends the name of the peer could stop the node from falling back to a
     /// pair that a peer that is behind accepts.
     ///
+    /// A dial that was running when a registration changed the dialed pairs does not move the
+    /// next dial when it fails: the registration returned it to the first pair.
+    ///
     /// Returns `true` if this released the peer's connection, and `false` if it released a
     /// replacement. A replacement left behind becomes the peer's connection.
-    pub fn release(&mut self, id: u64, dialer: bool) -> bool {
-        if dialer && !self.sessions.connected(id) {
-            self.position = self.position.wrapping_add(1);
-        }
+    pub fn release(&mut self, id: u64) -> bool {
         self.sessions.release(id)
     }
 
@@ -1193,7 +1233,7 @@ mod tests {
                 ),
                 ReserveResult::Reserved
             );
-            assert!(dialing.release(0, true));
+            assert!(dialing.release(0));
             assert_eq!(dialing.target(&peer, Some(&12), &local), Some(pair(21, 22)));
 
             // Set 3 names neither end and evicts set 0. The node still dials the newest suite
@@ -1219,6 +1259,234 @@ mod tests {
             let local = Local::new(&own, &last, same_protocol);
             dialing.reorder(&peer, Some(&12), &local);
             assert_eq!(dialing.target(&peer, Some(&12), &local), Some(pair(13, 12)));
+        });
+    }
+
+    /// Returns the state of a peer that sets register under each of `suites`, oldest first,
+    /// like the local node, with a connection under the pair of the first of them as
+    /// reservation 0. Returns it with what the sets register for each end and the suites the
+    /// peer is accepted under.
+    fn linked(
+        context: &mut deterministic::Context,
+        suites: &[u8],
+    ) -> (Dialing<u8>, Vec<(u64, u8)>, Vec<u8>) {
+        let registered: Vec<_> = (0..).zip(suites.iter().copied()).collect();
+        let accepted: Vec<_> = suites.iter().rev().copied().collect();
+        let oldest = suites[0];
+        let mut dialing = Dialing::new();
+        assert_eq!(
+            dialing.reserve(
+                context,
+                Duration::ZERO,
+                0,
+                pair(oldest, oldest),
+                None,
+                &accepted
+            ),
+            ReserveResult::Reserved
+        );
+        assert_eq!(dialing.connect(&accepted, oldest), ConnectResult::Session);
+        (dialing, registered, accepted)
+    }
+
+    /// Checks that the dial after a failed dial runs under the next pair, also when the
+    /// connection of the peer closed while the failed dial ran. That dial was reserved to
+    /// replace the connection and became the connection of the peer when the old one closed.
+    ///
+    /// ```text
+    ///   order (2, 2) (1, 1), connection under (1, 1)     may dial (2, 2)
+    ///   the dial of (2, 2) fails                         (2, 2) is next, the only pair ahead
+    ///   the dial of (2, 2) runs, (1, 1) closes           may dial (2, 2) (1, 1)
+    ///   the dial of (2, 2) fails                         (1, 1) is next
+    /// ```
+    #[test]
+    fn test_failed_dial_is_followed_by_the_next_pair_once_the_connection_is_gone() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let (mut dialing, registered, accepted) = linked(&mut context, &[1, 2]);
+            let local = Local::new(&registered, &[], |_, _| true);
+            let target = |dialing: &Dialing<u8>| dialing.target(&registered, Some(&2), &local);
+            let mut dial = |dialing: &mut Dialing<u8>, id: u64| {
+                assert_eq!(target(dialing), Some(pair(2, 2)));
+                assert_eq!(
+                    dialing.reserve(
+                        &mut context,
+                        Duration::ZERO,
+                        id,
+                        pair(2, 2),
+                        None,
+                        &accepted
+                    ),
+                    ReserveResult::Reserved
+                );
+            };
+
+            // A replacement dial fails. The only pair ahead of the connection is dialed again.
+            dial(&mut dialing, 1);
+            assert!(!dialing.release(1));
+            dial(&mut dialing, 2);
+
+            // The connection closes while that dial runs, and the dial fails.
+            assert!(dialing.release(0));
+            assert_eq!(dialing.status(), Status::Reserved);
+            assert!(dialing.release(2));
+
+            // The pair after the one tried last is next.
+            assert_eq!(target(&dialing), Some(pair(1, 1)));
+        });
+    }
+
+    /// Checks that the first dial after a connection closed runs under the pair after the one
+    /// tried last, whatever the number of replacement dials that failed before.
+    ///
+    /// ```text
+    ///   order (3, 3) (2, 2) (1, 1), connection under (1, 1)
+    ///   failed replacement dials     the last one     first dial once (1, 1) closed
+    ///   1                            (3, 3)           (2, 2)
+    ///   2                            (2, 2)           (1, 1)
+    ///   3                            (3, 3)           (2, 2)
+    ///   4                            (2, 2)           (1, 1)
+    /// ```
+    #[rstest]
+    #[case(1, 2)]
+    #[case(2, 1)]
+    #[case(3, 2)]
+    #[case(4, 1)]
+    fn test_dial_after_a_connection_closed_follows_the_pair_tried_last(
+        #[case] failed: u64,
+        #[case] next: u8,
+    ) {
+        deterministic::Runner::default().start(|mut context| async move {
+            let (mut dialing, registered, accepted) = linked(&mut context, &[1, 2, 3]);
+            let local = Local::new(&registered, &[], |_, _| true);
+
+            // Replacement dials fail under the two pairs ahead of the connection in turn.
+            for id in 1..=failed {
+                let tried = if id % 2 == 1 { 3 } else { 2 };
+                assert_eq!(
+                    dialing.target(&registered, Some(&3), &local),
+                    Some(pair(tried, tried))
+                );
+                assert_eq!(
+                    dialing.reserve(
+                        &mut context,
+                        Duration::ZERO,
+                        id,
+                        pair(tried, tried),
+                        None,
+                        &accepted
+                    ),
+                    ReserveResult::Reserved
+                );
+                assert!(!dialing.release(id));
+            }
+
+            // The connection closes.
+            assert!(dialing.release(0));
+            assert_eq!(
+                dialing.target(&registered, Some(&3), &local),
+                Some(pair(next, next))
+            );
+        });
+    }
+
+    /// Checks that a dial that was running when a registration changed the dialed pairs does
+    /// not move the next dial when it fails. The registration returned the next dial to the
+    /// first pair, whether the pair of the running dial is still dialed or left the order.
+    ///
+    /// ```text
+    ///   order (3, 3) (2, 2) (1, 1), the dial of (2, 2) runs
+    ///   a set of suite 4 is registered     order                          the dial fails
+    ///   set 0 stays                        (4, 4) (3, 3) (2, 2) (1, 1)    (4, 4) is next
+    ///   sets 0 and 1 are evicted           (4, 4) (3, 3)                  (4, 4) is next
+    /// ```
+    #[rstest]
+    #[case::pair_stays(0)]
+    #[case::pair_left(2)]
+    fn test_dial_running_across_a_registration_that_changes_the_order(#[case] evicted: usize) {
+        deterministic::Runner::default().start(|mut context| async move {
+            // Sets 0 to 2 register both ends under suites 1 to 3. The dial of (3, 3) fails and
+            // the dial of (2, 2) runs.
+            let sets = [(0, 1), (1, 2), (2, 3), (3, 4)];
+            let local = Local::new(&sets[..3], &[], |_, _| true);
+            let mut dialing = Dialing::new();
+            dialing.reorder(&sets[..3], Some(&3), &local);
+            for (id, suite) in [(0, 3), (1, 2)] {
+                assert_eq!(
+                    dialing.target(&sets[..3], Some(&3), &local),
+                    Some(pair(suite, suite))
+                );
+                assert_eq!(
+                    dialing.reserve(
+                        &mut context,
+                        Duration::ZERO,
+                        id,
+                        pair(suite, suite),
+                        None,
+                        &[3, 2, 1]
+                    ),
+                    ReserveResult::Reserved
+                );
+                if id == 0 {
+                    assert!(dialing.release(id));
+                }
+            }
+
+            // Set 3 registers both ends under suite 4 and evicts the first `evicted` sets.
+            let tracked = &sets[evicted..];
+            let local = Local::new(tracked, &[], |_, _| true);
+            dialing.reorder(tracked, Some(&4), &local);
+
+            // The running dial fails. The first pair is next, and the one after it follows.
+            assert!(dialing.release(1));
+            assert_eq!(dialing.target(tracked, Some(&4), &local), Some(pair(4, 4)));
+            assert_eq!(
+                dialing.reserve(
+                    &mut context,
+                    Duration::ZERO,
+                    2,
+                    pair(4, 4),
+                    None,
+                    &[4, 3, 2, 1]
+                ),
+                ReserveResult::Reserved
+            );
+            assert!(dialing.release(2));
+            assert_eq!(dialing.target(tracked, Some(&4), &local), Some(pair(3, 3)));
+        });
+    }
+
+    /// Checks the dials of a peer before any peer set is registered, as those of a
+    /// bootstrapper: the one pair of its suite with the choice of the handshake is dialed again
+    /// after each failed dial. Once sets give the local node own suites, each failed dial moves
+    /// to the next of them.
+    #[test]
+    fn test_dials_before_any_registration_retry_the_one_pair() {
+        deterministic::Runner::default().start(|mut context| async move {
+            // No set is registered: the peer is dialed under its suite 5 with any own key.
+            let any = Pair { own: None, peer: 5 };
+            let local = Local::new(&[], &[], |_, _| true);
+            let mut dialing = Dialing::new();
+            for id in 0..3 {
+                assert_eq!(dialing.target(&[], Some(&5), &local), Some(any.clone()));
+                assert_eq!(
+                    dialing.reserve(&mut context, Duration::ZERO, id, any.clone(), None, &[5]),
+                    ReserveResult::Reserved
+                );
+                assert!(dialing.release(id));
+            }
+
+            // Sets 0 and 1 give the local node suites 1 and 2 and do not name the peer.
+            let own = [(0, 1), (1, 2)];
+            let local = Local::new(&own, &[1, 2], |_, _| true);
+            dialing.reorder(&[], Some(&5), &local);
+            for (id, suite) in [(3, 2), (4, 1), (5, 2)] {
+                assert_eq!(dialing.target(&[], Some(&5), &local), Some(pair(suite, 5)));
+                assert_eq!(
+                    dialing.reserve(&mut context, Duration::ZERO, id, pair(suite, 5), None, &[5]),
+                    ReserveResult::Reserved
+                );
+                assert!(dialing.release(id));
+            }
         });
     }
 

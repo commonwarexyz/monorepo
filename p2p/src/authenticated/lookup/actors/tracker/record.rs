@@ -211,9 +211,9 @@ impl<S: Clone + PartialEq> Record<S> {
         self.dialing.connect(&accepted, own)
     }
 
-    /// Releases reservation `id`, taken by the dialer if `dialer` is `true` ([Dialing::release]).
-    pub fn release(&mut self, id: u64, dialer: bool) -> bool {
-        self.dialing.release(id, dialer)
+    /// Releases reservation `id` ([Dialing::release]).
+    pub fn release(&mut self, id: u64) -> bool {
+        self.dialing.release(id)
     }
 
     /// Returns which connection reservation `id` holds ([Dialing::slot]).
@@ -472,7 +472,7 @@ mod tests {
             );
             assert_eq!(record.status(), Status::Active);
 
-            record.release(0, false);
+            record.release(0);
             assert_eq!(record.status(), Status::Inert);
 
             assert_eq!(
@@ -480,7 +480,7 @@ mod tests {
                 ReserveResult::Reserved
             );
             assert_eq!(record.status(), Status::Reserved);
-            record.release(0, false);
+            record.release(0);
             assert_eq!(record.status(), Status::Inert);
         });
     }
@@ -509,7 +509,7 @@ mod tests {
             assert!(record.needs_teardown());
             assert!(record.is_reserved_or_connected());
 
-            record.release(0, false);
+            record.release(0);
             assert!(!record.needs_teardown());
             assert!(!record.is_reserved_or_connected());
         });
@@ -534,7 +534,7 @@ mod tests {
             assert_eq!(record.connect(()), ConnectResult::Rejected);
             assert_eq!(record.status(), Status::Reserved);
 
-            record.release(0, false);
+            record.release(0);
             assert!(!record.needs_teardown());
         });
     }
@@ -565,7 +565,7 @@ mod tests {
     #[should_panic]
     fn test_release_when_inert_panics() {
         let mut record = Record::<()>::known(test_address());
-        record.release(0, false);
+        record.release(0);
     }
 
     #[test]
@@ -591,7 +591,7 @@ mod tests {
             record.connect(());
             assert!(!record.deletable());
 
-            record.release(0, false);
+            record.release(0);
             assert!(!record.deletable());
 
             record.decrement_primary();
@@ -706,7 +706,7 @@ mod tests {
                 record.reserve(&mut context, interval, 0, pair(()), None),
                 ReserveResult::Reserved
             );
-            record.release(0, false);
+            record.release(0);
 
             // Immediately after release, dialable returns After with jittered time.
             let status = record.dialable(now, true, true, &local());
@@ -731,7 +731,7 @@ mod tests {
                 record.reserve(&mut context, interval, 0, pair(()), None),
                 ReserveResult::Reserved
             );
-            record.release(0, false);
+            record.release(0);
 
             // Immediate re-reserve is rate-limited.
             assert_eq!(
@@ -765,7 +765,7 @@ mod tests {
                 record.reserve(&mut context, interval, 0, pair(2), None),
                 ReserveResult::Reserved
             );
-            record.release(0, false);
+            record.release(0);
             assert!(record.cooling(now));
             for suite in [1, 2, 3] {
                 assert_eq!(
@@ -847,7 +847,7 @@ mod tests {
             assert!(record.admitted(later + interval, &local).is_empty());
 
             // Once it is released, replacement waits for the new cooldown to end.
-            assert!(!record.release(1, false));
+            assert!(!record.release(1));
             assert!(record.admitted(later, &local).is_empty());
             assert_eq!(
                 record.admitted(later + interval, &local),
@@ -941,7 +941,7 @@ mod tests {
                 record.reserve(&mut context, Duration::MAX, 0, pair(()), None),
                 ReserveResult::Reserved
             );
-            record.release(0, false);
+            record.release(0);
             assert_eq!(
                 record.reserve(&mut context, Duration::MAX, 0, pair(()), None),
                 ReserveResult::RateLimited
@@ -1002,13 +1002,45 @@ mod tests {
             for (id, expected) in [both(2, 2), both(1, 1), both(2, 2)].into_iter().enumerate() {
                 let id = id as u64;
                 assert_eq!(dial(&mut record, &mut context, id, &local), expected);
-                assert!(record.release(id, true));
+                assert!(record.release(id));
             }
 
             // A connection returns the next dial to the first candidate.
             assert_eq!(dial(&mut record, &mut context, 3, &local), both(1, 1));
             assert_eq!(record.connect(1), ConnectResult::Session);
-            assert!(record.release(3, true));
+            assert!(record.release(3));
+            assert_eq!(record.target(&local), Some(both(2, 2)));
+        });
+    }
+
+    /// Checks that the first dial after a connection closed runs under the pair after the one
+    /// tried last, whatever the number of replacement dials that failed before.
+    ///
+    /// ```text
+    ///   order (3, 3) (2, 2) (1, 1), connection under (1, 1)
+    ///   replacement dials fail under (3, 3), (2, 2), (3, 3)
+    ///   (1, 1) closes     the next dial runs under (2, 2)
+    /// ```
+    #[test]
+    fn test_dial_after_a_connection_closed_follows_the_pair_tried_last() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let own = [(0, 1), (1, 2), (2, 3)];
+            let local = Local::new(&own, &[], |_, _| true);
+            let mut record = suited(&own);
+            assert_eq!(
+                record.reserve(&mut context, Duration::ZERO, 0, both(1, 1), None),
+                ReserveResult::Reserved
+            );
+            assert_eq!(record.connect(1), ConnectResult::Session);
+
+            // Three replacement dials fail, the last one under (3, 3).
+            for (id, expected) in [(1, both(3, 3)), (2, both(2, 2)), (3, both(3, 3))] {
+                assert_eq!(dial(&mut record, &mut context, id, &local), expected);
+                assert!(!record.release(id));
+            }
+
+            // The connection closes, and the pair after (3, 3) is dialed.
+            assert!(record.release(0));
             assert_eq!(record.target(&local), Some(both(2, 2)));
         });
     }
@@ -1028,15 +1060,16 @@ mod tests {
             assert_eq!(dial(&mut record, &mut context, 0, &local), both(2, 2));
             let decision = record.decide(context.current(), &local);
             assert!(decision.pairs.is_empty());
-            assert!(record.release(0, true));
+            assert!(record.release(0));
             assert_eq!(record.target(&local), Some(both(1, 1)));
 
             // A reservation of the listener that fails does not move the next dial.
+            let decision = record.decide(context.current(), &local);
             assert_eq!(
-                record.reserve(&mut context, Duration::ZERO, 1, both(1, 1), None),
+                record.reserve(&mut context, Duration::ZERO, 1, both(1, 1), Some(&decision)),
                 ReserveResult::Reserved
             );
-            assert!(record.release(1, false));
+            assert!(record.release(1));
             assert_eq!(record.target(&local), Some(both(1, 1)));
         });
     }
@@ -1062,26 +1095,26 @@ mod tests {
             for (id, expected) in [both(3, 3), both(2, 2), both(3, 3)].into_iter().enumerate() {
                 let id = id as u64 + 1;
                 assert_eq!(dial(&mut record, &mut context, id, &local), expected);
-                assert!(!record.release(id, true));
+                assert!(!record.release(id));
             }
 
             // A replacement under the middle candidate leaves only the first ahead.
             assert_eq!(dial(&mut record, &mut context, 4, &local), both(2, 2));
             assert_eq!(record.connect(2), ConnectResult::Replacement);
-            assert!(record.release(0, false));
+            assert!(record.release(0));
             assert_eq!(record.target(&local), Some(both(3, 3)));
 
             // With one candidate ahead, every failed dial tries it again and never the pair of
             // the connection or the one behind it.
             for id in 5..9 {
                 assert_eq!(dial(&mut record, &mut context, id, &local), both(3, 3));
-                assert!(!record.release(id, true));
+                assert!(!record.release(id));
             }
 
             // A replacement under the first candidate leaves nothing to dial.
             assert_eq!(dial(&mut record, &mut context, 9, &local), both(3, 3));
             assert_eq!(record.connect(3), ConnectResult::Replacement);
-            assert!(record.release(4, true));
+            assert!(record.release(4));
             assert_eq!(record.target(&local), None);
             assert_eq!(
                 record.dialable(context.current(), true, true, &local),
@@ -1131,7 +1164,7 @@ mod tests {
             let latest = later + interval;
             assert!(record.admitted(latest, &local).is_empty());
             assert_eq!(record.connect(11), ConnectResult::Replacement);
-            assert!(record.release(0, false));
+            assert!(record.release(0));
             assert_eq!(record.admitted(latest, &local), [(22, Some(12))]);
         });
     }
@@ -1167,7 +1200,7 @@ mod tests {
                 record.reserve(&mut context, interval, 0, both(1, 1), None),
                 ReserveResult::Reserved
             );
-            assert!(record.release(0, true));
+            assert!(record.release(0));
             let now = context.current();
             assert!(record.cooling(now));
             let decision = record.decide(now, &local);
@@ -1195,7 +1228,7 @@ mod tests {
             for (id, expected) in cycle.into_iter().enumerate() {
                 let id = id as u64;
                 assert_eq!(dial(&mut record, &mut context, id, &local), expected);
-                assert!(record.release(id, true));
+                assert!(record.release(id));
             }
 
             // Set 3 registers the pair of set 2 again. The candidates and the position stay.
@@ -1231,7 +1264,7 @@ mod tests {
             let mut record = suited(&own[..2]);
             record.reorder(&local);
             assert_eq!(dial(&mut record, &mut context, 0, &local), both(2, 2));
-            assert!(record.release(0, true));
+            assert!(record.release(0));
             assert_eq!(record.target(&local), Some(both(1, 1)));
 
             // Set 2 prefers the older pair and set 3 the newer one again.

@@ -149,7 +149,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
             return false;
         };
         self.metrics.reserved.dec();
-        if !record.release(id, matches!(metadata, Metadata::Dialer(_))) {
+        if !record.release(id) {
             // A replacement taken by the dialer did not become the peer's connection.
             if matches!(metadata, Metadata::Dialer(_)) {
                 self.metrics
