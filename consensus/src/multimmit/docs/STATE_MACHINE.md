@@ -405,14 +405,15 @@ claims do not enter it.
 8. Core admits the certificate durably (`Change::DaCertificateAdvanced`), advances the certified
    anchor monotonically, retires covered block and share publications and obsolete validation work,
    sends the new anchor and choices to the chain plane, and then re-evaluates the next contiguous
-   suffix. On the chain it produces, it publishes the certificate only once that record is durable:
+   suffix. On the chain it produces, it reports and publishes the certificate only once that record is durable:
    peers retire their share publications when they hold the certificate, so a producer that crashed
    after publishing it but before its own record was durable could never collect the shares to
    rebuild it.
 9. On a payment chain the recovery task keeps the pool of a header it certified once the anchor
    passes it, for the chain's pipeline window of certified heights, and keeps admitting the late
    shares Core still forwards. At `n - f` distinct shares it assembles a receipt, a DA certificate
-   counting those signers, and the voter reports it as `Activity::Receipt`. Receipts are volatile
+   counting those signers, and the voter reports it as `Activity::Receipt` once the certificate advance and any local
+   shares are durable. Receipts are volatile
    and best effort: a restart drops the pools, a share lost after its signer recorded the
    certificate is not re-sent, and a validator that records a block's certificate before voting for
    it no longer votes for it.

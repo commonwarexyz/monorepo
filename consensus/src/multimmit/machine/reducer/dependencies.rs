@@ -719,6 +719,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             derivations,
             vqc: mut validated_vqc,
         } = validated.into();
+        // A producer self-admits its certificate just after staging the advance.
+        // A reporter can relay it as readily as the network publisher can.
+        let exposure = match artifact.as_ref() {
+            Artifact::DaCertificate(_) => self.durable.state.cursor,
+            _ => self.pipeline.own_exposure,
+        };
         if let Some(existing) = self.store.artifacts.get(&id) {
             debug_assert!(
                 existing.artifact.as_ref() == artifact.as_ref(),
@@ -738,7 +744,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         )?;
                     }
                 }
-                existing.local_exposure = Some(self.pipeline.own_exposure);
+                existing.local_exposure = Some(exposure);
                 existing.state.clone()
             };
             self.release_dependency_slot(id);
@@ -764,7 +770,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 provisions,
                 observation,
                 state: ArtifactState::Dropped,
-                local_exposure: Some(self.pipeline.own_exposure),
+                local_exposure: Some(exposure),
                 future,
                 view_observed: false,
                 dependency_slot: false,
