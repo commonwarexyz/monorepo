@@ -1197,6 +1197,7 @@ impl<
             .instrument(start_span)
             .await;
         }
+        self.state.recovered();
 
         // Log current view after recovery
         let end = self.context.current();

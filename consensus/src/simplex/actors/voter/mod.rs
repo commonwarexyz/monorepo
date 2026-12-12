@@ -97,7 +97,10 @@ mod tests {
         Supervisor as _, deterministic,
         mocks::{DelayedSyncContext, PendingSyncs, next_pending_sync},
         reschedule,
-        telemetry::traces::collector::{RecordedEvents, TraceStorage},
+        telemetry::{
+            metrics::metric_sum,
+            traces::collector::{RecordedEvents, TraceStorage},
+        },
     };
     use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
     use commonware_utils::{
@@ -733,8 +736,8 @@ mod tests {
         certifier: mocks::application::Certifier<Sha256Digest>,
     }
 
-    async fn start_voter_with_floor<S, L>(
-        context: &mut deterministic::Context,
+    async fn start_voter_with_floor<E, S, L>(
+        context: &mut E,
         oracle: &Oracle<S::PublicKey, deterministic::Context>,
         participants: &[S::PublicKey],
         schemes: &[S],
@@ -745,10 +748,11 @@ mod tests {
         mailbox::Receiver<batcher::Message<S, Sha256Digest>>,
         mailbox::Receiver<resolver::MailboxMessage<S, Sha256Digest>>,
         Arc<mocks::relay::Relay<Sha256Digest, S::PublicKey>>,
-        mocks::reporter::Reporter<deterministic::Context, S, L, Sha256Digest>,
+        mocks::reporter::Reporter<E, S, L, Sha256Digest>,
         Handle<()>,
     )
     where
+        E: Clock + CryptoRng + Spawner + Storage + Metrics,
         S: Scheme<Sha256Digest, PublicKey = PublicKey>,
         L: elector::Config<S>,
     {
@@ -3433,6 +3437,159 @@ mod tests {
                     },
                 }
             }
+        });
+    }
+
+    /// Recovery takes no view latency sample and adds no time to the first live one.
+    #[test_traced("WARN")]
+    fn test_view_latency_excludes_recovery() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+        runner.start(|mut context| async move {
+            let n = 5;
+            let quorum = quorum(n);
+            let epoch = Epoch::new(333);
+            let namespace = b"voter_view_latency".to_vec();
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519::fixture(&mut context, &namespace, n);
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let partition = "voter_view_latency".to_string();
+            let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+
+            // The floor enters view 4, and replaying nullifications of views 4 through 6 exits
+            // three views.
+            let floor_view = View::new(3);
+            let floor_proposal = Proposal::new(
+                Round::new(epoch, floor_view),
+                floor_view.previous().unwrap(),
+                Sha256::hash(&[b"view-latency-floor"]),
+            );
+            let (_, floor_finalization) = build_finalization(&schemes, &floor_proposal, quorum);
+            for view in (4..=6).map(View::new) {
+                let (_, nullification) =
+                    build_nullification(&schemes, Round::new(epoch, view), quorum);
+                seed_voter_journal_artifacts(
+                    context.child("seed_journal"),
+                    partition.clone(),
+                    page_cache.clone(),
+                    &schemes[0],
+                    view,
+                    vec![Artifact::Nullification(nullification)],
+                )
+                .await;
+            }
+
+            // Gate the voter's first sync, so the test sets how long recovery takes.
+            let pending_syncs = PendingSyncs::default();
+            pending_syncs.arm();
+            let mut voter_context = DelayedSyncContext {
+                inner: context.child("delayed"),
+                pending: pending_syncs.clone(),
+            };
+            let (
+                mut mailbox,
+                mut batcher_receiver,
+                mut resolver_receiver,
+                _relay,
+                _reporter,
+                _handle,
+            ) = start_voter_with_floor(
+                &mut voter_context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterFloorStart {
+                    partition,
+                    epoch,
+                    floor: Floor::Finalized(floor_finalization),
+                    skip_budget: u64::MAX,
+                    page_cache,
+                    certifier: mocks::application::Certifier::Always,
+                },
+            )
+            .await;
+
+            // The gated sync is the floor finalization sync that follows replay. Hold it for
+            // two seconds.
+            let floor_sync = next_pending_sync(&pending_syncs);
+            floor_sync.blocked.await.expect("floor sync was dropped");
+            let mut replayed = false;
+            while let Some(msg) = resolver_receiver.recv().now_or_never().flatten() {
+                replayed |= matches!(msg, MailboxMessage::Replayed { .. });
+            }
+            assert!(replayed, "the gated sync must follow replay");
+            context.sleep(Duration::from_secs(2)).await;
+            let released = context.current();
+            floor_sync.release.send(Ok(())).unwrap();
+            pending_syncs.unblock();
+
+            // The voter updates the batcher only after recovery.
+            loop {
+                if let batcher::Message::Update { current, .. } =
+                    batcher_receiver.recv().await.unwrap()
+                {
+                    assert_eq!(current, View::new(7));
+                    break;
+                }
+            }
+            assert_eq!(
+                metric_sum(&context.encode(), "view_latency_count", &[]),
+                0.0
+            );
+
+            // View 7 was entered during replay, so its sample starts when recovery ends.
+            context.sleep(Duration::from_secs(1)).await;
+            let entering = context.current();
+            advance_to_view(
+                &mut mailbox,
+                &mut batcher_receiver,
+                &schemes,
+                quorum,
+                View::new(8),
+            )
+            .await;
+            let metrics = context.encode();
+            assert_eq!(metric_sum(&metrics, "view_latency_count", &[]), 1.0);
+            let first = metric_sum(&metrics, "view_latency_sum", &[]);
+            let first_ms = (first * 1000.0).round() as u128;
+            let bound_ms = context
+                .current()
+                .duration_since(released)
+                .unwrap()
+                .as_millis();
+            assert!(
+                (1000..=bound_ms).contains(&first_ms),
+                "view 7 latency {first_ms}ms must lie within [1000, {bound_ms}]ms"
+            );
+
+            // View 8 is timed from its own entry, which follows `entering`.
+            context.sleep(Duration::from_secs(2)).await;
+            advance_to_view(
+                &mut mailbox,
+                &mut batcher_receiver,
+                &schemes,
+                quorum,
+                View::new(9),
+            )
+            .await;
+            let metrics = context.encode();
+            assert_eq!(metric_sum(&metrics, "view_latency_count", &[]), 2.0);
+            let live_ms =
+                ((metric_sum(&metrics, "view_latency_sum", &[]) - first) * 1000.0).round() as u128;
+            let bound_ms = context
+                .current()
+                .duration_since(entering)
+                .unwrap()
+                .as_millis();
+            assert!(
+                (2000..=bound_ms).contains(&live_ms),
+                "view 8 latency {live_ms}ms must lie within [2000, {bound_ms}]ms"
+            );
         });
     }
 
