@@ -16,7 +16,7 @@ use commonware_runtime::{Handle, ReadOptions};
 #[commonware_macros::stability(ALPHA)]
 use futures::StreamExt as _;
 use futures::{Stream, future::BoxFuture, stream};
-use std::{future::Future, num::NonZeroUsize, ops::Range};
+use std::{borrow::Borrow, future::Future, num::NonZeroUsize, ops::Range};
 
 mod blobs;
 mod checkpoint;
@@ -97,6 +97,13 @@ const fn position_to_blob(position: u64, items_per_blob: u64) -> u64 {
 fn first_in_blob(pruning_boundary: u64, blob: u64, items_per_blob: u64) -> Result<u64, Error> {
     let start = blob_first_position(blob, items_per_blob)?;
     Ok(pruning_boundary.max(start))
+}
+
+/// Return the index range of `positions` (strictly increasing) that lies within `bounds`.
+fn within(positions: &[impl Borrow<u64>], bounds: &Range<u64>) -> Range<usize> {
+    let start = positions.partition_point(|pos| *pos.borrow() < bounds.start);
+    let end = positions.partition_point(|pos| *pos.borrow() < bounds.end);
+    start..end
 }
 
 /// Return the first position stored in `blob`.
@@ -264,7 +271,7 @@ pub trait Contiguous: Send + Sync {
     /// declines with one batched read. Implementations may fuse the two passes.
     fn read_many(
         &self,
-        positions: &[u64],
+        positions: &[impl Borrow<u64> + Sync],
     ) -> impl Future<Output = Result<Vec<Self::Item>, Error>> + Send;
 
     /// Read an item if it can be done synchronously (e.g. without I/O), returning `None`
@@ -275,7 +282,23 @@ pub trait Contiguous: Send + Sync {
     /// synchronously (e.g. from a page cache) and returning one slot per position. Positions
     /// that require I/O, fail to decode, or fall outside `bounds()` decline to `None`. The
     /// async read paths are the sole error authority for declined positions.
-    fn try_read_many_sync(&self, positions: &[u64]) -> Vec<Option<Self::Item>>;
+    fn try_read_many_sync(&self, positions: &[impl Borrow<u64> + Sync]) -> Vec<Option<Self::Item>>;
+
+    /// Return a future that reads the storage backing `positions` (strictly increasing) into
+    /// the page cache, so later reads of them can avoid storage I/O.
+    ///
+    /// The default implementation does nothing.
+    ///
+    /// The future does not borrow the journal, so it can run alongside any journal operation, and
+    /// it can be dropped at any point. Prefetching is best effort. Positions outside `bounds()`
+    /// are skipped, and failures are logged. A prefetch may hold backing blobs open before it
+    /// is first polled. Finish or drop outstanding prefetches before reopening the same journal.
+    fn prefetch(
+        &self,
+        _positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<Self> {
+        std::future::ready(())
+    }
 
     /// Return a future that warms caches for up to `max_items` items starting at `start`,
     /// without reading them into the caller, or None when the implementation cannot
@@ -385,6 +408,14 @@ pub trait Mutable: Contiguous + Sized {
         min_position: u64,
     ) -> impl std::future::Future<Output = Result<(Self, bool), Error>> + Send;
 
+    /// Return the retained start that [Self::prune] with `min_position` would leave.
+    ///
+    /// The default assumes pruning is exact. Journals that prune coarser must override it.
+    fn prune_target(&self, min_position: u64) -> u64 {
+        let bounds = self.bounds();
+        min_position.min(bounds.end).max(bounds.start)
+    }
+
     /// Begin durably persisting the current state of the journal.
     ///
     /// Awaiting the returned [Handle] provides the same durability guarantee as [Self::commit]
@@ -418,4 +449,28 @@ pub trait Mutable: Contiguous + Sized {
     /// If destruction is interrupted, reopening either recovers the journal normally or creates an
     /// empty journal at position zero.
     fn destroy(self) -> impl std::future::Future<Output = Result<(), Error>> + Send;
+}
+
+/// A [Contiguous] journal that can capture an owned snapshot reader of itself.
+#[commonware_macros::stability(ALPHA)]
+pub trait Snapshottable: Contiguous + Sized {
+    /// The owned reader type produced by [Self::snapshot], with bounds frozen at capture.
+    type Reader: Contiguous<Item = Self::Item> + 'static;
+
+    /// Capture an owned snapshot reader over the current journal. Bounds freeze at capture,
+    /// and the reader stays readable across appends and prunes.
+    ///
+    /// Capture writes any buffered full pages to the tail blob, first waiting for an in-flight
+    /// sync of that blob, and copies the partial page into the reader. Neither is made durable.
+    ///
+    /// The snapshot keeps the journal's blobs open. While it is alive, an initialization that
+    /// reopens one of those blobs fails with `BlobAlreadyOpen`, though a blob removed since the
+    /// capture (for example by a prune) can be recreated. On filesystem-backed storage the
+    /// snapshot also holds the storage directory, so a second storage instance on that directory
+    /// waits for it to drop.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the capture fails, which consumes the journal.
+    fn snapshot(self) -> impl Future<Output = Result<(Self, Self::Reader), Error>> + Send;
 }

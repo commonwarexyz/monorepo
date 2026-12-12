@@ -4,6 +4,22 @@
 //!
 //! Unless configured otherwise, any task panic will lead to a runtime panic.
 //!
+//! # Storage
+//!
+//! Each blob is held in one contiguous in-memory allocation. A write or resize that would
+//! require a length beyond the addressable allocation size returns [crate::Error::OffsetOverflow],
+//! even when its physical extent is otherwise valid.
+//!
+//! Storage models the [Blob](crate::Blob) contract as the io_uring and Tokio backends exercise
+//! it rather than any one outcome. By default, mutations pending at the same time take effect in
+//! an order chosen from the seed, and a mutation whose future was dropped can still take effect
+//! after later operations complete (see [FaultConfig::reorder_rate]). A read that overlaps a
+//! pending mutation sees it monotonically, either before or after it takes effect. When a blob
+//! opens again after every handle of its previous open was dropped, that open's unsynced
+//! mutations either become durable, as the io_uring and Tokio backends make them, or are
+//! discarded, as the contract allows (see [FaultConfig::reopen_flush_rate]). Tests that must pin
+//! a single outcome can opt out with [FaultConfig::in_call_order].
+//!
 //! # External Processes
 //!
 //! When testing an application that interacts with some external process, it can appear to
@@ -83,9 +99,8 @@ use commonware_parallel::{
     rayon::{ThreadPoolBuildError, ThreadPoolBuilder},
 };
 use commonware_utils::{
-    Cached, NZUsize, SystemTimeExt,
+    Cached, NZDuration, NZUsize, NonZeroDuration, SystemTimeExt,
     sync::{Mutex, RwLock},
-    time::SYSTEM_TIME_PRECISION,
 };
 #[cfg(feature = "external")]
 use futures::task::noop_waker;
@@ -229,7 +244,7 @@ pub struct Config {
 
     /// The cycle duration determines how much time is advanced after each iteration of the event
     /// loop. This is useful to prevent starvation if some task never yields.
-    cycle: Duration,
+    cycle: NonZeroDuration,
 
     /// Time the runtime starts at.
     start_time: SystemTime,
@@ -240,8 +255,8 @@ pub struct Config {
     /// Whether spawned tasks should catch panics instead of propagating them.
     catch_panics: bool,
 
-    /// Configuration for deterministic storage fault injection.
-    /// Defaults to no faults being injected.
+    /// Configuration for deterministic storage fault injection and mutation ordering.
+    /// Defaults to [FaultConfig::default] (no injected faults, reordering and reopen flushing on).
     storage_fault_cfg: FaultConfig,
 }
 
@@ -250,7 +265,7 @@ impl Config {
     pub fn new() -> Self {
         Self {
             rng: Box::new(StdRng::seed_from_u64(42)),
-            cycle: Duration::from_millis(1),
+            cycle: NZDuration!(Duration::from_millis(1)),
             start_time: UNIX_EPOCH,
             timeout: None,
             catch_panics: false,
@@ -276,7 +291,7 @@ impl Config {
     }
 
     /// See [Config]
-    pub const fn with_cycle(mut self, cycle: Duration) -> Self {
+    pub const fn with_cycle(mut self, cycle: NonZeroDuration) -> Self {
         self.cycle = cycle;
         self
     }
@@ -296,7 +311,7 @@ impl Config {
         self
     }
 
-    /// Configure storage fault injection.
+    /// Configure storage fault injection and the order in which storage mutations take effect.
     ///
     /// When set, the runtime will inject deterministic storage errors based on
     /// the provided configuration. Faults are drawn from the shared RNG, ensuring
@@ -308,7 +323,7 @@ impl Config {
 
     // Getters
     /// See [Config]
-    pub const fn cycle(&self) -> Duration {
+    pub const fn cycle(&self) -> NonZeroDuration {
         self.cycle
     }
     /// See [Config]
@@ -326,14 +341,6 @@ impl Config {
 
     /// Assert that the configuration is valid.
     pub fn assert(&self) {
-        assert!(
-            self.cycle != Duration::default() || self.timeout.is_none(),
-            "cycle duration must be non-zero when timeout is set",
-        );
-        assert!(
-            self.cycle >= SYSTEM_TIME_PRECISION,
-            "cycle duration must be greater than or equal to system time precision"
-        );
         assert!(
             self.start_time >= UNIX_EPOCH,
             "start time must be greater than or equal to unix epoch"
@@ -475,10 +482,22 @@ impl Checkpoint {
     pub fn auditor(&self) -> Arc<Auditor> {
         self.auditor.clone()
     }
+
+    /// Create a fresh default runner with an independent copy of this checkpoint's durable storage.
+    /// Each runner gets its own clock, RNG, auditor, and fault configuration.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn fork_storage(&self) -> Runner {
+        Runner {
+            state: State::Config(
+                Config::default(),
+                MemStorage::from_snapshot(self.storage.clone()),
+            ),
+        }
+    }
 }
 
 enum State {
-    Config(Config),
+    Config(Config, MemStorage),
     Checkpoint(Checkpoint),
 }
 
@@ -507,7 +526,7 @@ impl Runner {
         // Ensure config is valid
         cfg.assert();
         Self {
-            state: State::Config(cfg),
+            state: State::Config(cfg, MemStorage::new()),
         }
     }
 
@@ -536,7 +555,7 @@ impl Runner {
     {
         // Setup context and return strong reference to executor
         let (context, executor, panicked) = match self.state {
-            State::Config(config) => Context::new(config),
+            State::Config(config, storage) => Context::new(config, storage),
             State::Checkpoint(checkpoint) => Context::recover(checkpoint),
         };
 
@@ -927,7 +946,7 @@ pub struct Context {
 }
 
 impl Context {
-    fn new(cfg: Config) -> (Self, Arc<Executor>, Panicked) {
+    fn new(cfg: Config, storage: MemStorage) -> (Self, Arc<Executor>, Panicked) {
         // Create a new registry
         let mut registry = Registry::new();
         let mut runtime_registry = registry.sub_registry(METRICS_PREFIX);
@@ -944,7 +963,7 @@ impl Context {
         let rng = Arc::new(Mutex::new(cfg.rng));
 
         let storage = build_storage(
-            MemStorage::new(),
+            storage,
             rng.clone(),
             cfg.storage_fault_cfg,
             auditor.clone(),
@@ -960,7 +979,7 @@ impl Context {
 
         let executor = Arc::new(Executor {
             registry,
-            cycle: cfg.cycle,
+            cycle: cfg.cycle.get(),
             deadline,
             metrics,
             auditor,
@@ -1566,30 +1585,57 @@ impl crate::Storage for Context {
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        // A previous open whose handles are all gone is settled first: its unsynced mutations
+        // either become durable, as the io_uring and Tokio backends make them, or are discarded.
+        // Retired buffers from settlement drop only after the namespace lock is released.
+        let mut settled = None;
+        let audited = self.storage.inner();
         let opened = self.opens.open(
             partition,
             name,
-            self.storage.open_versioned(partition, name, versions),
-        )?;
-        let retired = self.storage.inner().inner().admit(partition, name);
+            || settled = Some(audited.inner().settle_reopen(partition, name)),
+            self.storage.open_versioned_with(
+                partition,
+                audited.open_versioned_with(
+                    partition,
+                    name,
+                    versions.clone(),
+                    audited
+                        .inner()
+                        .open_versioned_unsettled(partition, name, versions),
+                ),
+            ),
+        );
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(err) => {
+                drop(settled);
+                return Err(err);
+            }
+        };
+        let retired = audited.inner().admit(partition, name);
         let opened = opened.finish();
         drop(retired);
+        drop(settled);
         Ok(opened)
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         let audited = self.storage.inner();
-        let retired = self.opens.remove(
+        let mut retired = crate::storage::faulty::Retired::default();
+        let result = self.opens.remove(
             partition,
             name,
             audited.remove_with(
                 partition,
                 name,
-                audited.inner().remove_retired(partition, name),
+                audited
+                    .inner()
+                    .remove_retired(partition, name, &mut retired),
             ),
-        )?;
+        );
         drop(retired);
-        Ok(())
+        result
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
@@ -1621,6 +1667,7 @@ mod tests {
     use futures::{FutureExt as _, stream::FuturesUnordered};
     use std::{
         cell::Cell,
+        collections::HashSet,
         rc::Rc,
         sync::atomic::{AtomicUsize, Ordering},
     };
@@ -1740,14 +1787,17 @@ mod tests {
     #[case::retained(false)]
     #[case::synced(true)]
     fn test_logical_open_releases_retained_mutations(#[case] sync: bool) {
-        // Keep unsynced writes eligible for crash replay without injecting write failures.
-        let cfg = Config::default().with_storage_fault_config(FaultConfig::default().write(
-            WriteConfig {
-                failure_rate: probability!(0.0),
-                retention_rate: probability!(1.0),
-                mode: PartialWriteMode::Prefix,
-            },
-        ));
+        // Keep unsynced writes eligible for crash replay without injecting write failures, and
+        // pin the reopen that discards them.
+        let cfg = Config::default().with_storage_fault_config(
+            FaultConfig::default()
+                .reopen_flush(probability!(0.0))
+                .write(WriteConfig {
+                    failure_rate: probability!(0.0),
+                    retention_rate: probability!(1.0),
+                    mode: PartialWriteMode::Prefix,
+                }),
+        );
         let (_, checkpoint) = Runner::new(cfg).start_and_recover(|context| async move {
             // The range sync persists only the middle byte of the overwrite. Reopening must
             // discard the unsynced fragments excluded from that durable snapshot.
@@ -2233,29 +2283,6 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(expected = "cycle duration must be non-zero when timeout is set")]
-    fn test_bad_timeout() {
-        let cfg = Config {
-            timeout: Some(Duration::default()),
-            cycle: Duration::default(),
-            ..Config::default()
-        };
-        deterministic::Runner::new(cfg);
-    }
-
-    #[test]
-    #[should_panic(
-        expected = "cycle duration must be greater than or equal to system time precision"
-    )]
-    fn test_bad_cycle() {
-        let cfg = Config {
-            cycle: SYSTEM_TIME_PRECISION - Duration::from_nanos(1),
-            ..Config::default()
-        };
-        deterministic::Runner::new(cfg);
-    }
-
     /// Removing a blob frees its name while the removed handle lives.
     #[test]
     fn test_removed_blob_reopens_while_handle_alive() {
@@ -2319,6 +2346,25 @@ mod tests {
     }
 
     #[test]
+    fn test_fork_storage_isolated() {
+        let (_, checkpoint) = Runner::default().start_and_recover(|context| async move {
+            let (blob, _) = context.open("partition", b"blob").await.unwrap();
+            blob.write_at(0, b"seed", WriteOptions::default())
+                .await
+                .unwrap();
+            blob.sync().await.unwrap();
+        });
+
+        // Removing the blob in one fork leaves the original contents available to the next.
+        for _ in 0..2 {
+            checkpoint.fork_storage().start(|context| async move {
+                assert_eq!(context.logical_blob("partition", b"blob").unwrap(), b"seed");
+                context.remove("partition", Some(b"blob")).await.unwrap();
+            });
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "goodbye")]
     fn test_recover_panic_handling() {
         // Initialize the first runtime
@@ -2376,14 +2422,365 @@ mod tests {
     }
 
     #[test]
-    fn test_recover_retained_successful_resize() {
-        let retained_resize = [u64::MAX, 0];
-        let cfg = deterministic::Config::default()
-            .with_rng(ScriptedRng::new(retained_resize))
-            .with_storage_fault_config(FaultConfig::default().resize(ResizeConfig {
+    fn test_storage_reorders_pending_mutations_by_default() {
+        // Two overlapping writes pending at once land in an order chosen from the seed, unless the
+        // configuration pins call order.
+        let last_writer = |faults: Option<FaultConfig>| {
+            (0..32u64)
+                .map(|seed| {
+                    let mut cfg = Config::default().with_seed(seed);
+                    if let Some(faults) = faults.clone() {
+                        cfg = cfg.with_storage_fault_config(faults);
+                    }
+                    Runner::new(cfg).start(|context| async move {
+                        let (blob, _) = context.open("reorder", b"blob").await.unwrap();
+                        let (first, second) = futures::join!(
+                            blob.write_at(0, vec![1u8; 4], WriteOptions::default()),
+                            blob.write_at(0, vec![2u8; 4], WriteOptions::default()),
+                        );
+                        first.unwrap();
+                        second.unwrap();
+                        let read = blob.read_at(0, 4, ReadOptions::default()).await.unwrap();
+                        read.coalesce().as_ref()[0]
+                    })
+                })
+                .collect::<HashSet<_>>()
+        };
+        assert_eq!(last_writer(None), [1, 2].into());
+        assert_eq!(last_writer(Some(FaultConfig::in_call_order())), [2].into());
+    }
+
+    /// Open a blob, leave an unsynced write in it, drop it, and return what the next open sees.
+    fn reopen_after_unsynced_write(seed: u64, faults: FaultConfig) -> (u64, Option<Vec<u8>>) {
+        let cfg = Config::default()
+            .with_seed(seed)
+            .with_storage_fault_config(faults);
+        Runner::new(cfg).start(|context| async move {
+            let (blob, _) = context.open("reopen", b"blob").await.unwrap();
+            blob.write_at(0, b"data", WriteOptions::default())
+                .await
+                .unwrap();
+            drop(blob);
+
+            let (blob, len) = context.open("reopen", b"blob").await.unwrap();
+            if len == 0 {
+                return (len, None);
+            }
+            let read = blob.read_at(0, 4, ReadOptions::default()).await.unwrap();
+            (len, Some(read.coalesce().as_ref().to_vec()))
+        })
+    }
+
+    #[test]
+    fn test_reopen_flushes_or_discards_unsynced_writes() {
+        // By default a reopen keeps the dropped open's unsynced write whole or discards it.
+        let outcomes: HashSet<_> = (0..32)
+            .map(|seed| reopen_after_unsynced_write(seed, FaultConfig::default()))
+            .collect();
+        assert_eq!(outcomes, [(0, None), (4, Some(b"data".to_vec()))].into());
+
+        // The rate pins either outcome.
+        for seed in 0..8 {
+            let flushed = FaultConfig::default().reopen_flush(probability!(1.0));
+            assert_eq!(
+                reopen_after_unsynced_write(seed, flushed),
+                (4, Some(b"data".to_vec()))
+            );
+            assert_eq!(
+                reopen_after_unsynced_write(seed, FaultConfig::in_call_order()),
+                (0, None)
+            );
+        }
+    }
+
+    #[test]
+    fn test_reopen_flush_survives_crash_and_retires_evidence() {
+        // Both unsynced writes are retained by a crash in issue order, unless a flush made the
+        // later one durable first. A replay must not then restore the earlier write over it, even
+        // when the open that flushed them fails and admits nothing.
+        let faults = FaultConfig::default()
+            .reopen_flush(probability!(1.0))
+            .write(WriteConfig {
+                failure_rate: probability!(0.0),
+                retention_rate: probability!(0.5),
+                mode: PartialWriteMode::Subset,
+            });
+        for seed in 0..16 {
+            let cfg = Config::default()
+                .with_seed(seed)
+                .with_storage_fault_config(faults.clone());
+            let ((), checkpoint) = Runner::new(cfg).start_and_recover(|context| async move {
+                let (blob, _) = context.open("flush", b"blob").await.unwrap();
+                blob.write_at(0, b"aaaa", WriteOptions::default())
+                    .await
+                    .unwrap();
+                blob.write_at(0, b"bbbb", WriteOptions::default())
+                    .await
+                    .unwrap();
+                drop(blob);
+                context.storage_fault_config().write().open_rate = Some(probability!(1.0));
+                assert!(context.open("flush", b"blob").await.is_err());
+            });
+            Runner::from(checkpoint).start(|context| async move {
+                *context.storage_fault_config().write() = FaultConfig::default();
+                let (blob, len) = context.open("flush", b"blob").await.unwrap();
+                assert_eq!(len, 4);
+                let read = blob.read_at(0, 4, ReadOptions::default()).await.unwrap();
+                assert_eq!(read.coalesce().as_ref(), b"bbbb");
+            });
+        }
+    }
+
+    #[test]
+    fn test_reopen_flush_skips_live_and_removed_opens() {
+        let faults = FaultConfig::default().reopen_flush(probability!(1.0));
+        Runner::new(Config::default().with_storage_fault_config(faults)).start(
+            |context| async move {
+                // A second open while the first is alive is rejected and flushes nothing.
+                let (blob, _) = context.open("flush", b"live").await.unwrap();
+                blob.write_at(0, b"data", WriteOptions::default())
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    context.open("flush", b"live").await,
+                    Err(Error::BlobAlreadyOpen(..))
+                ));
+                assert_eq!(context.logical_blob("flush", b"live"), Some(Vec::new()));
+                drop(blob);
+
+                // A removed blob forgets its dropped open, so the next open starts empty.
+                let (blob, _) = context.open("flush", b"removed").await.unwrap();
+                blob.write_at(0, b"data", WriteOptions::default())
+                    .await
+                    .unwrap();
+                drop(blob);
+                context.remove("flush", Some(b"removed")).await.unwrap();
+                let (_, len) = context.open("flush", b"removed").await.unwrap();
+                assert_eq!(len, 0);
+            },
+        );
+    }
+
+    #[test]
+    fn test_reopen_flush_retires_crash_evidence_when_live_matches_durable() {
+        // Script the resize fault draw not to fail (u64::MAX) while still retaining it for crash
+        // replay (0), then let reopen_flush succeed (0 < 0.5).
+        let cfg = Config::default()
+            .with_rng(ScriptedRng::new([u64::MAX, 0, 0]))
+            .with_storage_fault_config(
+                FaultConfig::in_call_order().reopen_flush(probability!(0.5)),
+            );
+        let ((), checkpoint) = Runner::new(cfg).start_and_recover(|context| async move {
+            let (blob, _) = context.open("flush", b"same").await.unwrap();
+            blob.write_at(0, b"aaaa", WriteOptions::SYNC).await.unwrap();
+
+            // Record an unsynced resize(2) as crash evidence, then restore live bytes to "aaaa"
+            // so live matches durable while crash evidence still holds Resize(2).
+            context.storage_fault_config().write().resize_rate = Some(ResizeConfig {
                 failure_rate: probability!(0.5),
                 partial_rate: probability!(0.0),
-            }));
+            });
+            blob.resize(2).await.unwrap();
+            context.storage_fault_config().write().resize_rate = None;
+            blob.write_at(0, b"aaaa", WriteOptions::default())
+                .await
+                .unwrap();
+            drop(blob);
+
+            // Fail the reopen after settle_reopen so admit does not run. The reopen flush must
+            // still retire the earlier Resize(2) evidence.
+            context.storage_fault_config().write().open_rate = Some(probability!(1.0));
+            assert!(context.open("flush", b"same").await.is_err());
+        });
+        Runner::from(checkpoint).start(|context| async move {
+            *context.storage_fault_config().write() = FaultConfig::in_call_order();
+            let (blob, len) = context.open("flush", b"same").await.unwrap();
+            assert_eq!(len, 4);
+            let read = blob.read_at(0, 4, ReadOptions::default()).await.unwrap();
+            assert_eq!(read.coalesce().as_ref(), b"aaaa");
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::open_reopen("open_reopen")]
+    #[case::open_failed("open_failed")]
+    #[case::open_duplicate("open_duplicate")]
+    #[case::remove("remove")]
+    #[case::remove_failed("remove_failed")]
+    #[case::crash("crash")]
+    fn test_deferred_write_owner_releases_other_blob_on_namespace_ops(#[case] op: &'static str) {
+        struct Owner<B: crate::Blob> {
+            data: Vec<u8>,
+            blob: B,
+            released: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl<B: crate::Blob> AsRef<[u8]> for Owner<B> {
+            fn as_ref(&self) -> &[u8] {
+                &self.data
+            }
+        }
+
+        impl<B: crate::Blob> Drop for Owner<B> {
+            fn drop(&mut self) {
+                // Re-entering storage here deadlocks if any caller drops deferred owners while
+                // still holding the accepted-mutations mutex.
+                let _ = self
+                    .blob
+                    .read_at(0, 1, ReadOptions::default())
+                    .now_or_never();
+                self.released.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // Script the first poll of write_at to defer (sample 0 < reorder_rate 0.5) so the write
+        // stays pending in accepted after its future is dropped.
+        let cfg = Config::default()
+            .with_rng(ScriptedRng::new([0, u64::MAX, u64::MAX, u64::MAX]))
+            .with_storage_fault_config(
+                FaultConfig::default()
+                    .reorder(probability!(0.5))
+                    .reopen_flush(probability!(0.0)),
+            );
+        Runner::new(cfg).start(|context| async move {
+            let (a, _) = context.open("partition", b"a").await.unwrap();
+            let (b, _) = context.open("partition", b"b").await.unwrap();
+            let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let payload = Bytes::from_owner(Owner {
+                data: b"saved".to_vec(),
+                blob: b,
+                released: released.clone(),
+            });
+
+            // Poll once so the write is accepted and deferred, then drop its future.
+            {
+                let write = a.write_at(0, payload, WriteOptions::default());
+                futures::pin_mut!(write);
+                assert!(futures::poll!(write).is_pending());
+            }
+            assert!(!released.load(Ordering::SeqCst));
+
+            if op == "open_duplicate" {
+                // A rejected duplicate open must not settle the live blob's deferred write under
+                // the namespace lock.
+                assert!(matches!(
+                    context.open("partition", b"a").await,
+                    Err(Error::BlobAlreadyOpen(_, _))
+                ));
+                assert!(!released.load(Ordering::SeqCst));
+                a.sync().await.unwrap();
+                assert!(released.load(Ordering::SeqCst));
+                let _ = context.open("partition", b"b").await.unwrap();
+                return;
+            }
+
+            // Drop handle a so the namespace op settles its deferred write and drops Owner(b) only
+            // after releasing the namespace lock.
+            drop(a);
+            match op {
+                "open_reopen" => {
+                    let _ = context.open("partition", b"a").await.unwrap();
+                }
+                "open_failed" => {
+                    context.storage_fault_config().write().open_rate = Some(probability!(1.0));
+                    assert!(context.open("partition", b"a").await.is_err());
+                    context.storage_fault_config().write().open_rate = None;
+                }
+                "remove" => {
+                    context.remove("partition", Some(b"a")).await.unwrap();
+                }
+                "remove_failed" => {
+                    context.storage_fault_config().write().remove_rate = Some(probability!(1.0));
+                    assert!(context.remove("partition", Some(b"a")).await.is_err());
+                }
+                "crash" => {
+                    // Simulate crash settlement directly while a deferred write is still queued,
+                    // ensuring Owner(b) drops after releasing the accepted queue mutex.
+                    context.storage.inner().inner().crash().unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert!(released.load(Ordering::SeqCst));
+            let _ = context.open("partition", b"b").await.unwrap();
+        });
+    }
+
+    #[test]
+    fn test_crash_replay_releases_multichunk_owner_outside_storage_locks() {
+        struct Owner<B> {
+            data: Vec<u8>,
+            _blob: B,
+            released: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl<B> AsRef<[u8]> for Owner<B> {
+            fn as_ref(&self) -> &[u8] {
+                &self.data
+            }
+        }
+
+        impl<B> Drop for Owner<B> {
+            fn drop(&mut self) {
+                self.released.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released_in_run = released.clone();
+        let cfg = Config::default().with_storage_fault_config(FaultConfig::in_call_order().write(
+            WriteConfig {
+                failure_rate: probability!(0.0),
+                retention_rate: probability!(1.0),
+                mode: PartialWriteMode::Prefix,
+            },
+        ));
+        let ((), checkpoint) = Runner::new(cfg).start_and_recover(move |context| async move {
+            let (a, _) = context.open("partition", b"a").await.unwrap();
+            let (b, _) = context.open("partition", b"b").await.unwrap();
+
+            // Multi-chunk retained write whose first chunk owns the last handle to blob b.
+            // During crash replay, advancing past the first chunk must not drop Owner(b) while
+            // memory::Storage locks are held.
+            let payload = crate::IoBufs::from(vec![
+                crate::IoBuf::from(Bytes::from_owner(Owner {
+                    data: b"head".to_vec(),
+                    _blob: b,
+                    released: released_in_run,
+                })),
+                crate::IoBuf::from(b"tail".as_slice()),
+            ]);
+            a.write_at(0, payload, WriteOptions::default())
+                .await
+                .unwrap();
+            drop(a);
+        });
+        assert!(released.load(Ordering::SeqCst));
+        Runner::from(checkpoint).start(|context| async move {
+            let (a, len) = context.open("partition", b"a").await.unwrap();
+            assert_eq!(len, 8);
+            assert_eq!(
+                a.read_at(0, 8, ReadOptions::default())
+                    .await
+                    .unwrap()
+                    .coalesce()
+                    .as_ref(),
+                b"headtail"
+            );
+        });
+    }
+
+    #[test]
+    fn test_recover_retained_successful_resize() {
+        let retained_resize = [u64::MAX, 0];
+        // The script covers fault draws only, so mutations apply in call order.
+        let cfg = deterministic::Config::default()
+            .with_rng(ScriptedRng::new(retained_resize))
+            .with_storage_fault_config(FaultConfig::default().reorder(probability!(0.0)).resize(
+                ResizeConfig {
+                    failure_rate: probability!(0.5),
+                    partial_rate: probability!(0.0),
+                },
+            ));
         let (_, checkpoint) =
             deterministic::Runner::new(cfg).start_and_recover(|context| async move {
                 let (blob, _) = context.open("crash_resize", b"blob").await.unwrap();
@@ -2808,6 +3205,115 @@ mod tests {
                 context.name().attributes,
                 vec![("epoch".to_string(), "new".to_string())]
             );
+        });
+    }
+
+    #[test]
+    fn test_storage_fault_extent_write() {
+        // Omitting both bytes keeps a simulated fault from allocating a large buffer.
+        let cfg = Config::default()
+            .with_rng(ScriptedRng::new([u64::MAX; 2]))
+            .with_storage_fault_config(FaultConfig::default().write(WriteConfig {
+                failure_rate: probability!(1.0),
+                retention_rate: probability!(0.5),
+                mode: PartialWriteMode::Subset,
+            }));
+        Runner::new(cfg).start(|context| async move {
+            let (blob, _) = context.open("fault_extent", b"blob").await.unwrap();
+            assert!(matches!(
+                blob.write_at(i64::MAX as u64 - 1, b"xy", WriteOptions::SYNC)
+                    .await,
+                Err(Error::OffsetOverflow)
+            ));
+        });
+    }
+
+    #[test]
+    fn test_storage_fault_extent_resize() {
+        // If sampled, pick the smallest partial size (1 byte).
+        let cfg = Config::default()
+            .with_rng(ScriptedRng::new([0]))
+            .with_storage_fault_config(FaultConfig::default().resize(ResizeConfig {
+                failure_rate: probability!(1.0),
+                partial_rate: probability!(1.0),
+            }));
+        let header = crate::DEFAULT_BLOB_LAYOUT.data_offset();
+        let last = i64::MAX as u64 - header;
+        let (results, checkpoint) = Runner::new(cfg).start_and_recover(|context| async move {
+            let (blob, _) = context.open("fault_extent", b"blob").await.unwrap();
+            [
+                blob.resize(last + 1).await,
+                blob.resize(i64::MAX as u64).await,
+                blob.resize(i64::MAX as u64 + 1).await,
+            ]
+        });
+        Runner::from(checkpoint).start(|context| async move {
+            let (_, size) = context.open("fault_extent", b"blob").await.unwrap();
+            assert_eq!(size, 0, "an invalid resize must leave no crash outcome");
+        });
+        for result in results {
+            assert!(matches!(result, Err(Error::OffsetOverflow)), "{result:?}");
+        }
+    }
+
+    #[rstest::rstest]
+    fn test_storage_fault_extent_read(#[values(false, true)] buffered: bool) {
+        let cfg = Config::default()
+            .with_storage_fault_config(FaultConfig::default().read(probability!(1.0)));
+        Runner::new(cfg).start(|context| async move {
+            let (blob, _) = context.open("fault_extent", b"blob").await.unwrap();
+            let read = async |offset| {
+                if buffered {
+                    blob.read_at_buf(
+                        offset,
+                        1,
+                        crate::IoBufMut::with_capacity(1),
+                        ReadOptions::default(),
+                    )
+                    .await
+                } else {
+                    blob.read_at(offset, 1, ReadOptions::default()).await
+                }
+            };
+
+            // A read ending at the blob's largest file offset draws a fault. One ending past it
+            // fails with OffsetOverflow, including inside the header window below i64::MAX.
+            let header = crate::DEFAULT_BLOB_LAYOUT.data_offset();
+            let last = i64::MAX as u64 - header;
+            assert!(matches!(read(last - 1).await, Err(Error::Io(_))));
+            assert!(matches!(read(last).await, Err(Error::OffsetOverflow)));
+            assert!(matches!(
+                read(i64::MAX as u64 - 1).await,
+                Err(Error::OffsetOverflow)
+            ));
+            assert!(matches!(
+                read(i64::MAX as u64).await,
+                Err(Error::OffsetOverflow)
+            ));
+            if !buffered {
+                assert!(matches!(
+                    blob.read_at(0, usize::MAX, ReadOptions::default()).await,
+                    Err(Error::OffsetOverflow)
+                ));
+            }
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "read length exceeds buffer capacity")]
+    fn test_storage_fault_extent_read_buf_capacity() {
+        let cfg = Config::default()
+            .with_storage_fault_config(FaultConfig::default().read(probability!(1.0)));
+        Runner::new(cfg).start(|context| async move {
+            let (blob, _) = context.open("fault_extent", b"blob").await.unwrap();
+            let _ = blob
+                .read_at_buf(
+                    0,
+                    2,
+                    crate::IoBufMut::with_capacity(1),
+                    ReadOptions::default(),
+                )
+                .await;
         });
     }
 

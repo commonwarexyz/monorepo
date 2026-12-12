@@ -111,12 +111,29 @@ pub trait DbAny: BatchableDb<Key: Key, Value: CodecShared + Clone> + Send + Sync
     + Send
     + use<'a, Self, Q>;
 
+    /// Return a future that reads the storage holding the applied state of `keys` into the page
+    /// cache. The future does not borrow the database, so it can run alongside any database
+    /// operation. A prefetch may hold backing blobs open before it is first polled. Finish or
+    /// drop outstanding prefetches before reopening the same database.
+    ///
+    /// Prefetching is best effort and candidate-based. Keys absent from the index are skipped.
+    /// An absent key whose translated key collides with an indexed key's may cause reads of
+    /// unrelated operations. Failures are logged.
+    fn prefetch<Q: Borrow<Self::Key>>(
+        &self,
+        keys: &[Q],
+    ) -> impl Future<Output = ()> + Send + 'static;
+
+    /// Return a future that reads the first `candidates` active operations at or above the
+    /// inactivity floor into the page cache, so a later batch can raise the floor without storage
+    /// I/O. The future does not borrow the database, so it can run alongside any database
+    /// operation. The same reopen restriction as [Self::prefetch] applies. Failures are logged.
+    fn prefetch_floor(&self, candidates: usize) -> impl Future<Output = ()> + Send + 'static;
+
     /// Returns the root digest of the authenticated store.
     fn root(&self) -> Self::Digest;
 
     /// Return the retained operation range `[start, end)`.
-    ///
-    /// Proof generation also requires the necessary Merkle nodes to be retained.
     fn bounds(&self) -> Range<Location<Self::Family>>;
 
     /// Get the metadata associated with the last commit.
@@ -146,8 +163,7 @@ pub trait DbAny: BatchableDb<Key: Key, Value: CodecShared + Clone> + Send + Sync
     /// For a stronger guarantee that eliminates potential recovery, use [Self::sync] instead.
     fn commit(self) -> impl Future<Output = Result<Self, Error<Self::Family>>> + Send;
 
-    /// Durably persist the database, guaranteeing the current state will survive a crash, and that
-    /// no recovery will be needed on startup.
+    /// Durably persist the database so the operation journal needs no recovery on startup.
     ///
     /// This provides a stronger guarantee than [Self::commit] but may be slower.
     fn sync(self) -> impl Future<Output = Result<Self, Error<Self::Family>>> + Send;

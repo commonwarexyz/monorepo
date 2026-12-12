@@ -2830,7 +2830,13 @@ mod tests {
             {
                 let next = replay.next();
                 futures::pin_mut!(next);
-                assert!(futures::poll!(next.as_mut()).is_pending());
+                while pending.calls() == 0 {
+                    assert!(
+                        futures::poll!(next.as_mut()).is_pending(),
+                        "repair must suspend on the gated sync"
+                    );
+                    commonware_runtime::reschedule().await;
+                }
             }
             release_pending_syncs(&pending);
 

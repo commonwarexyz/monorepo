@@ -2,7 +2,7 @@
 //!
 //! Contains the implementation of [crate::qmdb::sync::Database] for
 //! [Db](crate::qmdb::current::Db), covering every variant (ordered/unordered,
-//! fixed/variable, any snapshot index).
+//! fixed/variable, any key index).
 //!
 //! The canonical root of a `current` database combines the ops root, grafted root, and optional
 //! pending and partial chunk digests into a single hash (see the [Root structure](super) section in
@@ -29,20 +29,16 @@ use crate::{
     Context,
     index::{Factory as IndexFactory, Unordered as UnorderedIndex},
     journal::{authenticated, contiguous::Mutable},
-    merkle::{
-        Graftable, Location,
-        full::{self, Merkle},
-    },
+    merkle::{Graftable, Location, storage::Storage as _},
     qmdb::{
         self,
         any::{
             Db as AnyDb,
             operation::{Operation, update::Update},
         },
-        bitmap::Shared,
         current::{db, grafting},
         metrics::Metrics as AnyMetrics,
-        sync::{Database, DatabaseConfig as Config, Request, source},
+        sync::{Database, DatabaseConfig as Config, Hooks, Request, source},
     },
     translator::Translator,
 };
@@ -57,7 +53,7 @@ use std::{num::NonZeroU64, sync::Arc};
 #[cfg(test)]
 pub(crate) mod tests;
 
-impl<T: Translator, J: Clone, S: Strategy, B> Config for super::Config<T, J, S, B> {
+impl<T: Translator, J: Clone, S: Strategy> Config for super::Config<T, J, S> {
     type JournalConfig = J;
 
     fn journal_config(&self) -> Self::JournalConfig {
@@ -75,13 +71,13 @@ impl<T: Translator, J: Clone, S: Strategy, B> Config for super::Config<T, J, S, 
 #[allow(clippy::too_many_arguments)]
 async fn build_db<F, E, U, I, H, J, const N: usize, S>(
     context: E,
-    merkle_config: full::Config<S>,
+    merkle_config: authenticated::Config<S>,
     log: J,
     translator: I::Translator,
     pinned_nodes: Option<Vec<H::Digest>>,
     range: NonEmptyRange<Location<F>>,
     apply_batch_size: NonZeroU64,
-    init_concurrency: <I as crate::qmdb::SnapshotBuild<F>>::Concurrency,
+    init_concurrency: NonZeroUsize,
     init_buffer: NonZeroUsize,
     cache_size: Option<NonZeroUsize>,
     metadata_partition: String,
@@ -91,27 +87,22 @@ where
     F: Graftable,
     E: Context + Spawner,
     U: Update,
-    I: IndexFactory + crate::qmdb::SnapshotBuild<F>,
+    I: IndexFactory + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     J: Mutable<Item = Operation<F, U>> + 'static,
     S: Strategy,
     Operation<F, U>: Codec,
 {
-    // Build authenticated log.
-    let merkle = Merkle::<F, _, _, S>::init_sync(
-        context.child("merkle"),
-        full::SyncConfig {
-            config: merkle_config,
-            range: range.clone(),
-            pinned_nodes,
-        },
-    )
-    .await?;
-    let index = I::new(context.child("index"), translator);
+    // Match the startup layout, which opens the Any layer under `any`.
+    let any_context = context.child("any");
+    let index = I::new(any_context.child("index"), translator);
     let log = authenticated::Journal::<F, _, _, _, S>::from_components(
-        merkle,
+        context.child("merkle"),
+        &merkle_config,
         log,
         qmdb::hasher::<H>(),
+        range.start(),
+        pinned_nodes.unwrap_or_default(),
         apply_batch_size,
     )
     .await?;
@@ -125,18 +116,17 @@ where
     let pruned_chunks = (*range.start() / BitMap::<N>::CHUNK_SIZE_BITS) as usize;
     let bitmap = BitMap::<N>::new_with_pruned_chunks(pruned_chunks)
         .map_err(|_| qmdb::Error::<F>::DataCorrupted("pruned chunks overflow"))?;
-    let bitmap = Arc::new(Shared::<N>::new(bitmap));
 
     // Build any::Db, handing it the pre-allocated bitmap. `init_from_log` populates the bitmap
     // during replay.
-    let snapshot_context = context.child("any_snapshot");
     // Built from the pristine context: its node is never spawn-consumed. The sync driver
     // task typically hands the finished database off; the long-lived owner re-arms with
     // set_floor_prefetch_context.
     let floor_prefetch_spawn = crate::qmdb::any::warm_spawner(context.child("floor_prefetch"));
-    let any_metrics = AnyMetrics::new(context.child("any"));
-    let any: AnyDb<F, E, J, I, H, U, N, S> = AnyDb::init_from_log(
-        snapshot_context,
+    let index_context = any_context.child("index_build");
+    let any_metrics = AnyMetrics::new(any_context);
+    let any: AnyDb<F, E, J, I, H, U, S, N> = AnyDb::init_from_log(
+        index_context,
         index,
         log,
         Some(bitmap),
@@ -163,7 +153,6 @@ where
             let ops_pos = grafting::grafted_to_ops_pos::<F>(grafted_pos, grafting_height);
             let digest = any
                 .log
-                .merkle
                 .get_node(ops_pos)
                 .await?
                 .ok_or(qmdb::Error::<F>::DataCorrupted("missing ops pinned node"))?;
@@ -176,9 +165,9 @@ where
     // resulting canonical root is deterministic because the engine authenticates the ops and the
     // bitmap is derived from them.
     let (grafted_tree, graft_roots, ops_root_witness) = db::rebuild_grafted_tree::<F, H, S, N>(
-        any.bitmap.as_ref(),
-        &grafted_pinned_nodes,
-        &any.log.merkle,
+        &any.bitmap,
+        grafted_pinned_nodes,
+        &any.log,
         any.inactivity_floor_loc,
         &strategy,
     )
@@ -201,12 +190,9 @@ where
         ops_root_witness,
         metrics,
         #[cfg(test)]
-        halt_before_prune_log: false,
+        halt_before_prune_log: None,
     };
     current_db.update_metrics();
-
-    // Persist metadata so the db can be reopened with init_fixed/init_variable.
-    let current_db = current_db.sync_metadata().await?;
 
     Ok(current_db)
 }
@@ -221,7 +207,7 @@ where
             Config = <C as crate::qmdb::sync::Journal<F>>::Config,
         > + crate::qmdb::sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + crate::qmdb::SnapshotBuild<F> + UnorderedIndex<Value = Location<F>>,
+    I: IndexFactory + crate::qmdb::IndexBuild<F> + UnorderedIndex<Value = Location<F>>,
     H: Hasher,
     U: Update,
     S: Strategy,
@@ -232,12 +218,7 @@ where
     type Op = Operation<F, U>;
     type Journal = C;
     type Hasher = H;
-    type Config = super::Config<
-        I::Translator,
-        <C as crate::qmdb::sync::Journal<F>>::Config,
-        S,
-        <I as crate::qmdb::SnapshotBuild<F>>::Concurrency,
-    >;
+    type Config = super::Config<I::Translator, <C as crate::qmdb::sync::Journal<F>>::Config, S>;
     type Digest = H::Digest;
 
     async fn init(
@@ -248,11 +229,44 @@ where
         crate::qmdb::current::init_db(context, config, max_size).await
     }
 
+    /// The root is the ops root (not the canonical root), since the sync engine verifies
+    /// batches against the ops tree.
+    fn target(&self) -> qmdb::sync::Target<F, H::Digest> {
+        qmdb::sync::Target {
+            root: Self::ops_root(self),
+            range: commonware_utils::non_empty_range!(self.sync_boundary(), self.bounds().end),
+        }
+    }
+
+    async fn prune_to_target(
+        self,
+        target: &qmdb::sync::Target<F, H::Digest>,
+    ) -> Result<Self, qmdb::Error<F>> {
+        self.prune(target.range.start()).await
+    }
+}
+
+impl<F, E, C, I, H, U, const N: usize, S> Hooks<Self> for db::Db<F, E, C, I, H, U, N, S>
+where
+    F: Graftable,
+    E: Context + Spawner,
+    C: crate::journal::authenticated::Backing<
+            E,
+            Item = Operation<F, U>,
+            Config = <C as crate::qmdb::sync::Journal<F>>::Config,
+        > + crate::qmdb::sync::Journal<F, Context = E, Op = Operation<F, U>>
+        + 'static,
+    I: IndexFactory + crate::qmdb::IndexBuild<F> + UnorderedIndex<Value = Location<F>>,
+    H: Hasher,
+    U: Update,
+    S: Strategy,
+    Operation<F, U>: Codec,
+{
     async fn from_sync_result(
-        context: Self::Context,
-        config: Self::Config,
-        log: Self::Journal,
-        pinned_nodes: Option<Vec<Self::Digest>>,
+        context: E,
+        config: <Self as Database>::Config,
+        log: C,
+        pinned_nodes: Option<Vec<H::Digest>>,
         range: NonEmptyRange<Location<F>>,
         apply_batch_size: NonZeroU64,
     ) -> Result<Self, qmdb::Error<F>> {
@@ -274,22 +288,30 @@ where
         .await
     }
 
-    async fn persist_sync_result(self) -> Result<Self, qmdb::Error<F>> {
+    async fn persist_sync_result(mut self) -> Result<Self, qmdb::Error<F>> {
+        // The grafted metadata must never leave a chunk unpruned when the frontier cannot serve its
+        // graft root. A boundary that moves forward writes the metadata first, as Db::prune does.
+        // One that moves back writes the frontier first, which restores access to the earlier roots
+        // before the metadata needs them.
+        if self.any.log.merkle.bounds().start < self.any.log.frontier.boundary().0 {
+            self.any.log = self.any.log.persist_boundary().await?;
+            self = self.sync_metadata().await?;
+        } else {
+            self = self.sync_metadata().await?;
+            self.any.log = self.any.log.persist_boundary().await?;
+        }
         Ok(self)
     }
 
     async fn discard_local_state(
-        context: Self::Context,
-        config: &Self::Config,
+        context: E,
+        config: &<Self as Database>::Config,
     ) -> Result<(), qmdb::Error<F>> {
-        qmdb::sync::discard_local_state::<F, _, H, S>(
-            context.child("merkle"),
-            config.merkle.clone(),
-        )
-        .await?;
+        authenticated::discard_frontier::<F, _, H, S>(context.child("merkle"), &config.merkle)
+            .await?;
 
         // Grafted metadata records chunks pruned from operations the log held, so it is
-        // discarded with the Merkle structure of those operations.
+        // discarded with the frontier of those operations.
         let (mut metadata, pruned_chunks, _) = db::init_metadata::<F, E, DigestOf<H>>(
             context.child("metadata"),
             &config.grafted_metadata_partition,
@@ -303,45 +325,12 @@ where
     }
 
     async fn local_pinned_nodes(
-        context: Self::Context,
-        config: &Self::Config,
-        target: &qmdb::sync::Target<Self::Family, Self::Digest>,
-        journal: &Self::Journal,
-    ) -> Result<Option<Vec<Self::Digest>>, qmdb::Error<F>> {
-        if target.range.start() == Location::new(0)
-            || !qmdb::sync::journal_covers_range(journal.bounds(), &target.range)
-        {
-            return Ok(None);
-        }
-
-        // The inactivity floor is carried by the last commit operation rather than
-        // being the target range's start.
-        let inactivity_floor =
-            qmdb::find_inactivity_floor_at::<F, _>(journal, target.range.end()).await?;
-
-        qmdb::sync::local_pinned_nodes::<F, _, H, S>(
-            context,
-            config.merkle.clone(),
-            target,
-            inactivity_floor,
-        )
-        .await
-    }
-
-    /// The root is the ops root (not the canonical root), since the sync engine verifies
-    /// batches against the ops tree.
-    fn target(&self) -> qmdb::sync::Target<F, H::Digest> {
-        qmdb::sync::Target {
-            root: Self::ops_root(self),
-            range: commonware_utils::non_empty_range!(self.sync_boundary(), self.bounds().end),
-        }
-    }
-
-    async fn prune_to_target(
-        self,
+        context: E,
+        config: &<Self as Database>::Config,
         target: &qmdb::sync::Target<F, H::Digest>,
-    ) -> Result<Self, qmdb::Error<F>> {
-        self.prune(target.range.start()).await
+        journal: &C,
+    ) -> Result<Option<Vec<H::Digest>>, qmdb::Error<F>> {
+        qmdb::sync::local_pinned_nodes::<F, _, H, S>(context, &config.merkle, target, journal).await
     }
 }
 

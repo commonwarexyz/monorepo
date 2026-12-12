@@ -13,8 +13,8 @@
 //! Value reads through a batch that the database is compatible with are exact. An exact read
 //! returns the batch's writes, then its ancestors' writes newest first, then the database,
 //! regardless of which ancestors the database has applied or which handles were dropped. Proof
-//! and pinned-node reads also need the ancestors' Merkle nodes, so they require those ancestors
-//! to be held.
+//! and pinned-node reads likewise use the Merkle records retained from the ancestors and read
+//! older nodes from the database's Merkle store.
 //!
 //! Merkleization returns [`Error::StaleBatch`] for a stale batch, and also once an unapplied
 //! ancestor is dropped, because merkleize reads ancestor operations through weak parent links. It
@@ -38,11 +38,25 @@ use std::{
 
 /// A database reference proven compatible with a batch chain.
 ///
-/// Only [`Bounds::compatible`], [`Commitment::compatible`], and [`merkleizable`] create one, and
-/// callers must pass them the wrapped database's own commitment. Every state mutation takes the
+/// Only [`Bounds::compatible`], [`Commitment::compatible`], and [`merkleizable`] create one from a
+/// database, and callers must pass them the wrapped database's own commitment. [`Self::map`]
+/// narrows one to a part of that database. Both helpers are associated functions, so they never
+/// shadow a database method reached through [`Deref`]. Every state mutation takes the
 /// database by value, so the database stays in the checked state while this borrow lives. Public
 /// database methods reached through [`Deref`] do not require the witness.
 pub(crate) struct Compatible<'a, T>(&'a T);
+
+impl<'a, T> Compatible<'a, T> {
+    /// Narrow the witness to a part of the checked database, such as its bitmap.
+    pub(crate) fn map<U>(this: Self, part: impl FnOnce(&'a T) -> &'a U) -> Compatible<'a, U> {
+        Compatible(part(this.0))
+    }
+
+    /// Return the checked reference for the witness's whole lifetime.
+    pub(crate) const fn into_ref(this: Self) -> &'a T {
+        this.0
+    }
+}
 
 impl<T> Clone for Compatible<'_, T> {
     fn clone(&self) -> Self {
@@ -197,13 +211,13 @@ impl<F: Family, D: Digest> Bounds<F, D> {
 /// Iteration stops at the first dropped ancestor, so an older ancestor is unreachable even while
 /// another handle holds it.
 pub(crate) fn ancestors<T, P>(
-    parent: Option<Weak<T>>,
+    parent: Option<&Weak<T>>,
     mut parent_of: P,
-) -> impl Iterator<Item = Arc<T>>
+) -> impl Iterator<Item = Arc<T>> + use<T, P>
 where
     P: for<'a> FnMut(&'a T) -> Option<&'a Weak<T>>,
 {
-    let mut next = parent.as_ref().and_then(Weak::upgrade);
+    let mut next = parent.and_then(Weak::upgrade);
     iter::from_fn(move || {
         let batch = next.take()?;
         next = parent_of(&batch).and_then(Weak::upgrade);
@@ -230,8 +244,8 @@ where
 /// Merkleize collects ancestors through weak parent links, so it cannot read the operations of a
 /// dropped ancestor or of anything older, whether or not they were applied. For a database still
 /// below the oldest reachable ancestor's base, [`validate_batch_applicable`] then returns
-/// [`Error::StaleBatch`]. Value reads are unaffected, because merkleized batches retain their
-/// ancestors' diffs and operation chunks.
+/// [`Error::StaleBatch`]. Value reads are unaffected, because merkleized batches retain what
+/// their ancestors wrote.
 pub(crate) fn effective_boundary<F: Family, D: Digest>(
     inherited: Commitment<F, D>,
     oldest_live_base: Option<Commitment<F, D>>,
@@ -443,9 +457,11 @@ mod tests {
             parent: Some(Arc::downgrade(&grandparent)),
         });
 
-        let ids: Vec<_> = ancestors(Some(Arc::downgrade(&parent)), |batch| batch.parent.as_ref())
-            .map(|batch| batch.id)
-            .collect();
+        let ids: Vec<_> = ancestors(Some(&Arc::downgrade(&parent)), |batch| {
+            batch.parent.as_ref()
+        })
+        .map(|batch| batch.id)
+        .collect();
 
         assert_eq!(ids, vec![2, 1]);
     }

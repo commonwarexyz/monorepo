@@ -16,16 +16,16 @@ use clap::Args;
 use commonware_broadcast::buffered;
 use commonware_consensus::{
     Reporters,
-    marshal::{
-        self,
-        core::Actor as MarshalActor,
-        resolver::p2p as marshal_resolver,
-        standard::{Deferred, Standard},
-    },
     simplex::{
         SkipBudget,
         config::{ForwardPolicy, SkipPolicy},
         elector::RoundRobin,
+        marshal::{
+            self,
+            core::Actor as MarshalActor,
+            resolver::p2p as marshal_resolver,
+            standard::{Deferred, Standard},
+        },
     },
     types::{Epoch, FixedEpocher, ViewDelta},
 };
@@ -103,6 +103,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
         Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer: node.signer.clone(),
+                kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(5),
                 max_handshake_age: Duration::from_secs(10),
                 version: sake::Version::V1,
@@ -257,6 +258,7 @@ pub async fn run(context: tokio::Context, args: Validator) {
             peer_provider: oracle.clone(),
             blocker: oracle.clone(),
             database: None,
+            operation_codec_config: (),
             mailbox_size: MAILBOX_SIZE,
             me: Some(local.clone()),
             fetch_timeout: NZDuration!(Duration::from_secs(2)),
@@ -363,9 +365,9 @@ pub async fn run(context: tokio::Context, args: Validator) {
                 replay_buffer: IO_BUFFER_SIZE,
                 write_buffer: IO_BUFFER_SIZE,
                 page_cache: page_cache.clone(),
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
-                timeout_retry: Duration::from_millis(500),
+                timeout_retry: NZDuration!(Duration::from_millis(500)),
                 fetch_timeout: NZDuration!(Duration::from_secs(2)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention: ViewDelta::new(10),
@@ -597,6 +599,7 @@ mod tests {
                 Cups::<_, ChaCha20Poly1305>::new(
                     Sake {
                         signer: signers[0].clone(),
+                        kem: sake::X25519,
                         synchrony_bound: Duration::from_secs(5),
                         max_handshake_age: Duration::from_secs(10),
                         version: sake::Version::V1,

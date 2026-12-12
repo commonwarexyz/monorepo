@@ -1,0 +1,19 @@
+[package]
+name = "commonware-allocator-bcmalloc-bench-data"
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The benchmark results of bcmalloc in benchmarks.json, and the tables and figure rendered from them."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[[bin]]
+name = "bench-data"
+path = "src/main.rs"

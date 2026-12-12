@@ -20,7 +20,7 @@ use commonware_codec::EncodeShared;
 use commonware_cryptography::Hasher;
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
-use commonware_runtime::{Handle, ReadOptions};
+use commonware_runtime::{Handle, ReadOptions, Spawner};
 use core::{
     borrow::Borrow,
     num::{NonZeroU64, NonZeroUsize},
@@ -29,11 +29,11 @@ use futures::{StreamExt, pin_mut};
 use std::{ops::Range, sync::Arc};
 use tracing::warn;
 
-/// Build the snapshot by replaying the log from `inactivity_floor_loc`, inserting the location of
+/// Build the index by replaying the log from `inactivity_floor_loc`, inserting the location of
 /// every retained [Operation::Set]. Assumes the log is not pruned beyond the inactivity floor.
 ///
 /// `init_buffer` sizes the replay read buffer (in bytes).
-pub(super) async fn build_snapshot<F, E, K, V, C, T>(
+pub(super) async fn build_index<F, E, K, V, C, T>(
     context: E,
     translator: T,
     inactivity_floor_loc: Location<F>,
@@ -52,7 +52,7 @@ where
     // replay neither counts them first nor grows the table as it goes. Commits are not indexed,
     // so a log of tiny batches can leave the table one doubling larger than its entries need.
     let end = log.bounds().end;
-    let mut snapshot = Index::new(
+    let mut index = Index::new(
         context,
         translator,
         *inactivity_floor_loc,
@@ -73,11 +73,11 @@ where
     while let Some(batch) = stream.next().await {
         for (loc, op) in batch? {
             if let Operation::Set(key, _) = op {
-                snapshot.insert(key.as_ref(), loc);
+                index.insert(key.as_ref(), loc);
             }
         }
     }
-    Ok(snapshot)
+    Ok(index)
 }
 
 /// An authenticated database that only supports adding new keyed values (no updates or
@@ -108,8 +108,8 @@ pub struct Db<
     pub(super) root: H::Digest,
 
     /// The location of the [Operation::Set] of every key set at or after the inactivity floor
-    /// the snapshot was built from, excluding pruned locations.
-    pub(super) snapshot: Index<T>,
+    /// the index was built from, excluding pruned locations.
+    pub(super) index: Index<T>,
 
     /// The inactivity floor declared by the last committed batch.
     /// Operations before this location are considered inactive by the application.
@@ -161,48 +161,52 @@ where
         max_size: Option<Location<F>>,
     ) -> Result<Self, Error<F>>
     where
-        C: authenticated::Backing<E>,
+        E: Spawner,
+        C: authenticated::Backing<E> + 'static,
     {
-        // Snapshot reconstruction replays from the selected commit's inactivity floor, so that
+        // Index reconstruction replays from the selected commit's inactivity floor, so that
         // floor must remain in the retained operation prefix.
-        let mut journal = crate::qmdb::init_journal::<F, E, C, H, S>(
+        let pending = crate::qmdb::prepare_initialization::<F, E, C, H, S>(
             context.child("journal"),
             cfg.merkle,
             cfg.log,
             max_size,
-            true,
         )
         .await?;
+        let inactivity_floor_loc = crate::qmdb::validate_initialization(&pending, true)
+            .await?
+            .unwrap_or(Location::new(0));
+
+        // Rebuild the in-memory state the last commit defines, while the journal rebuilds its
+        // digests. Its inactivity floor is where the index replay starts, so keys set before
+        // the floor are not loaded.
+        let (index_context, translator, buffer) =
+            (context.child("index"), cfg.translator, cfg.init_buffer);
+        let (mut journal, index) = pending
+            .finish_with(cfg.init_concurrency, |journal| async move {
+                build_index(
+                    index_context,
+                    translator,
+                    inactivity_floor_loc,
+                    &*journal,
+                    buffer,
+                )
+                .await
+            })
+            .await?;
         if journal.size() == 0 {
             warn!("Authenticated log is empty, initialized new db.");
             (journal, _) = journal.append(&Operation::initial_commit()).await?;
             journal = journal.sync().await?;
         }
-
-        // Rebuild the in-memory state the last commit defines. Its inactivity floor is where
-        // the snapshot replay starts, so keys set before the floor are not loaded.
-        let size = journal.size();
-        let inactivity_floor_loc = crate::qmdb::commit_floor_at(&journal, size)
-            .await?
-            .ok_or(Error::UnexpectedData(size - 1))?;
-
-        // Replay the log from the inactivity floor to build the snapshot.
-        let snapshot = build_snapshot(
-            context.child("snapshot"),
-            cfg.translator,
-            inactivity_floor_loc,
-            &journal.journal,
-            cfg.init_buffer,
-        )
-        .await?;
-        let inactive_peaks = F::inactive_peaks(size, inactivity_floor_loc);
+        let inactive_peaks = F::inactive_peaks(journal.size(), inactivity_floor_loc);
         let root = journal.root(inactive_peaks)?;
 
         let metrics = Metrics::new(context);
         let db = Self {
             journal,
             root,
-            snapshot,
+            index,
             inactivity_floor_loc,
             metrics,
         };
@@ -216,8 +220,6 @@ where
     }
 
     /// Return the retained operation range `[start, end)`.
-    ///
-    /// Proof generation also requires the necessary Merkle nodes to be retained.
     pub fn bounds(&self) -> Range<Location<F>> {
         let bounds = self.journal.bounds();
         Location::new(bounds.start)..Location::new(bounds.end)
@@ -260,7 +262,7 @@ where
         let _timer = self.metrics.get_timer();
         self.metrics.get_calls.inc();
         self.metrics.lookups_requested.inc();
-        for loc in self.snapshot.get(key.as_ref()) {
+        for loc in self.index.get(key.as_ref()) {
             let loc = Location::new(loc);
             if loc < floor {
                 continue;
@@ -302,7 +304,7 @@ where
         // candidate for it, including collisions. They are read in one batch below, each location
         // once, and resolved by comparing full keys.
         for (key_idx, key) in keys.iter().enumerate() {
-            for loc in self.snapshot.get(key.borrow().as_ref()) {
+            for loc in self.index.get(key.borrow().as_ref()) {
                 if loc < *floor {
                     continue;
                 }
@@ -317,10 +319,8 @@ where
         candidates.sort_unstable_by_key(|&(_, pos)| pos);
 
         let same_pos = |a: &(usize, u64), b: &(usize, u64)| a.1 == b.1;
-        let positions: Vec<u64> = candidates
-            .chunk_by(same_pos)
-            .map(|group| group[0].1)
-            .collect();
+        let mut positions: Vec<u64> = Vec::with_capacity(candidates.len());
+        positions.extend(candidates.chunk_by(same_pos).map(|group| group[0].1));
 
         let ops = self.journal.read_many(&positions).await?;
         assert_eq!(
@@ -397,13 +397,12 @@ where
     /// # Errors
     ///
     /// Returns [crate::merkle::Error::RangeOutOfBounds] if `historical_size` > number of
-    /// operations, or if `start_loc` >= `historical_size`.
+    /// operations, or if `start_loc` is at or beyond the requested commit boundary.
     /// Returns [`Error::Journal`] with [`crate::journal::Error::ItemPruned`] or [`Error::Merkle`]
     /// with [`crate::merkle::Error::ElementPruned`] if a required operation or Merkle node has
     /// been pruned.
-    /// Returns [`Error::HistoricalFloorPruned`] if `historical_size - 1` is retained but is not a
-    /// commit op, either because the caller passed a non-commit-boundary `historical_size` or
-    /// because pruning removed the commit that would have governed `historical_size`.
+    /// Returns [`Error::NotCommitBoundary`] if `historical_size` is zero or its last operation
+    /// is retained and is not a commit.
     #[allow(clippy::type_complexity)]
     #[tracing::instrument(
         name = "qmdb.immutable.db.historical_proof",
@@ -481,7 +480,7 @@ where
             ));
         }
         (self.journal, _) = self.journal.prune(prune_loc).await?;
-        self.snapshot.prune(*self.bounds().start);
+        self.index.prune(*self.bounds().start);
         self.update_metrics();
         Ok(self)
     }
@@ -498,11 +497,7 @@ where
 
     /// Return the pinned Merkle nodes at the given location.
     pub async fn pinned_nodes_at(&self, loc: Location<F>) -> Result<Vec<H::Digest>, Error<F>> {
-        self.journal
-            .merkle
-            .pinned_nodes_at(loc)
-            .await
-            .map_err(Into::into)
+        self.journal.pinned_nodes_at(loc).await.map_err(Into::into)
     }
 
     /// Sync all database state to disk. While this isn't necessary to ensure durability of
@@ -521,11 +516,12 @@ where
     ///
     /// Awaiting the returned [Handle] provides the same durability guarantee as [Self::commit],
     /// plus a best-effort attempt to bound the recovery needed on startup. Use [Self::sync] to
-    /// guarantee none is needed. A new sync waits for the prior sync before starting. Failures
-    /// of the deferred durability work surface on the returned handle. A failed data sync also
-    /// fails the next durability operation. A failed recovery-watermark sync is not observed by
-    /// [Self::commit], and a failed merkle-node sync may not be. Both resurface on the next
-    /// [Self::sync].
+    /// guarantee none is needed. A new call waits for the current tail's prior data and offsets
+    /// syncs before starting its own (joining any pending rollover on the returned handle), and
+    /// for the prior watermark sync only if it starts a new one. Failures of the deferred
+    /// durability work surface on the returned handle. A failed data sync also fails the next
+    /// durability operation. A failed offsets or recovery-watermark sync is not observed by
+    /// [Self::commit] and resurfaces on the next [Self::sync].
     #[tracing::instrument(name = "qmdb.immutable.db.start_sync", level = "info", skip_all)]
     pub async fn start_sync(mut self) -> Result<(Self, Handle<()>), Error<F>> {
         self.metrics.start_sync_calls.inc();
@@ -589,24 +585,18 @@ where
         self.validate_batch(&batch)?;
         let db_size = self.bounds().end;
 
-        // Journal writes and snapshot inserts are independent until batch publication.
-        let apply_snapshot = async {
-            for (key, entry) in batch.diff.iter() {
-                self.snapshot.insert(key.as_ref(), *entry.loc);
-            }
-            for (i, ancestor_diff) in batch.ancestor_diffs.iter().enumerate() {
-                if batch.bounds.ancestors[i].size <= db_size {
-                    continue;
-                }
-                for (key, entry) in ancestor_diff.iter() {
-                    self.snapshot.insert(key.as_ref(), *entry.loc);
+        // Journal writes and index inserts are independent until batch publication.
+        let apply_index = async {
+            for (base, items) in batch.unapplied_chunks(db_size) {
+                for (loc, op) in (base..).zip(items) {
+                    if let Operation::Set(key, _) = op {
+                        self.index.insert(key.as_ref(), loc);
+                    }
                 }
             }
         };
-        let (journal, ()) = futures::join!(
-            self.journal.apply_batch(&batch.journal_batch),
-            apply_snapshot
-        );
+        let (journal, ()) =
+            futures::join!(self.journal.apply_batch(&batch.journal_batch), apply_index);
         self.journal = journal?;
 
         // Update state.
@@ -639,5 +629,44 @@ where
 
     async fn serve(&self, request: crate::qmdb::sync::Request<F>) -> source::Result<Self> {
         self.journal.serve(request).await
+    }
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl<F, E, K, V, C, H, T, S> Db<F, E, K, V, C, H, T, S>
+where
+    F: Family,
+    E: Context,
+    K: Key,
+    V: ValueEncoding,
+    C: Mutable<Item = Operation<F, K, V>>
+        + crate::journal::contiguous::Snapshottable<Item = Operation<F, K, V>>,
+    C::Item: EncodeShared,
+    H: Hasher,
+    T: Translator,
+    S: Strategy,
+{
+    /// Capture an owned immutable snapshot of the database's operations log, with bounds
+    /// frozen at capture. The snapshot includes applied-but-uncommitted operations.
+    ///
+    /// Capture behaves as
+    /// [`authenticated::Journal::snapshot`](crate::journal::authenticated::Journal::snapshot)
+    /// describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the capture fails, which consumes the database.
+    pub async fn snapshot(
+        mut self,
+    ) -> Result<
+        (
+            Self,
+            crate::journal::authenticated::Snapshot<F, C::Reader, H, S>,
+        ),
+        Error<F>,
+    > {
+        let log;
+        (self.journal, log) = self.journal.snapshot().await?;
+        Ok((self, log))
     }
 }

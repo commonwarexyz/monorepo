@@ -414,14 +414,17 @@
 //!                            +------------+          +++++++++++++++
 //! ```
 //!
+//! The [marshal] submodule disseminates proposed blocks, orders finalized blocks, delivers them
+//! at-least-once, and backfills missing blocks.
+//!
 //! ### Batched Verification
 //!
 //! Unlike other consensus constructions that verify all incoming messages received from peers, for schemes
 //! where [`Verifier::is_batchable()`](commonware_cryptography::certificate::Verifier::is_batchable) returns `true`
 //! (such as [scheme::ed25519], [scheme::bls12381_multisig] and [scheme::bls12381_threshold]), `simplex` lazily
 //! verifies messages (only when a quorum is met), enabling efficient batch verification. For schemes where
-//! `is_batchable()` returns `false` (such as [scheme::secp256r1]), signatures are verified eagerly as they
-//! arrive since there is no batching benefit.
+//! `is_batchable()` returns `false` (such as [scheme::secp256r1], [scheme::ml_dsa] and [scheme::fn_dsa]), signatures are verified
+//! eagerly as they arrive since there is no batching benefit.
 //!
 //! When buffered votes of one kind reach quorum, the `Batcher` asks the scheme to construct an
 //! authenticated certificate using
@@ -546,6 +549,21 @@
 //! supported by commercial HSMs and hardware security modules. Unlike [commonware_cryptography::ed25519], Secp256r1 does not
 //! benefit from batch verification, so signatures are verified individually. Certificates grow linearly with quorum size
 //! (similar to ed25519).
+//!
+//! ### [scheme::ml_dsa]
+//!
+//! [commonware_cryptography_ml_dsa] signatures are ML-DSA ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)),
+//! a post-quantum scheme with three parameter sets. ML-DSA-65 has 1952 byte public keys and 3309 byte signatures.
+//! Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with quorum size.
+//! For 34 ML-DSA-65 signers, a certificate is about 112 KB.
+//!
+//! ### [scheme::fn_dsa]
+//!
+//! [commonware_cryptography_fn_dsa] signatures are FN-DSA (Falcon), a post-quantum scheme that NIST has selected and not
+//! yet standardized (expected FIPS 206). FN-DSA-512 has 897 byte public keys and 666 byte signatures, and FN-DSA-1024
+//! has 1793 and 1280. Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with
+//! quorum size. For 34 FN-DSA-512 signers, a certificate is about 23 KB. Signing is deterministic and computes with
+//! integers only, so every target produces the same signatures (see `commonware_cryptography_fn_dsa`).
 //!
 //! ### [scheme::bls12381_threshold]
 //!
@@ -824,6 +842,7 @@ cfg_if::cfg_if! {
         pub use engine::Engine;
         mod limits;
         pub use limits::max_payload_size;
+        pub mod marshal;
         mod metrics;
 
         /// The window of views an actor tracks, bounded below by retention
@@ -945,7 +964,7 @@ mod tests {
                     standard as bls12381_threshold_std,
                     vrf::{self as bls12381_threshold_vrf, Seedable},
                 },
-                ed25519, secp256r1,
+                ed25519, fn_dsa, ml_dsa, secp256r1,
             },
             types::{
                 Certificate, Finalization as TFinalization, Finalize as TFinalize,
@@ -963,6 +982,8 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
         sha256::{Digest as Sha256Digest, Digest as D},
     };
+    use commonware_cryptography_fn_dsa::FnDsa512;
+    use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,
@@ -975,7 +996,7 @@ mod tests {
         buffer::paged::CacheRef, deterministic, telemetry::metrics::count_running_tasks,
     };
     use commonware_utils::{
-        Faults, N3f1, NZDuration, NZU16, NZU32, NZUsize, TestRng, Widen,
+        Faults, N3f1, NZDuration, NZU16, NZU32, NZUsize, NonZeroDuration, TestRng, Widen,
         channel::{fallible::OneshotExt as _, oneshot},
         non_empty,
         ordered::Set,
@@ -1420,9 +1441,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(2),
+                    leader_timeout: NZDuration!(Duration::from_secs(2)),
                     certification_timeout: Duration::from_secs(3),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -1575,6 +1596,28 @@ mod tests {
 
     test_for_all_fixtures!(all_online, |_| Sequential);
 
+    /// Runs consensus with every validator online on ML-DSA-65. The fixture macro above omits it.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_ml_dsa() {
+        all_online::<_, _, RoundRobin, _>(
+            ml_dsa::fixture::<MlDsa65, _>,
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Runs consensus with every validator online on FN-DSA-512. The fixture macro above omits it.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_fn_dsa() {
+        all_online::<_, _, RoundRobin, _>(
+            fn_dsa::fixture::<FnDsa512, _>,
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
     #[test_group("slow")]
     #[test_traced]
     fn test_all_online_rayon_bls12381_threshold_vrf_min_pk() {
@@ -1607,7 +1650,7 @@ mod tests {
         let initial_tip_target = View::new(15);
         let view_retention = ViewDelta::new(10);
         let skip_timeout = Duration::from_secs(5);
-        let timeout_retry = Duration::from_secs(1);
+        let timeout_retry = NZDuration!(Duration::from_secs(1));
         let namespace = b"consensus".to_vec();
         let executor = deterministic::Runner::timed(Duration::from_secs(300));
         executor.start(|mut context| async move {
@@ -1687,7 +1730,7 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
                     timeout_retry,
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
@@ -1807,7 +1850,7 @@ mod tests {
                 mailbox_size: NZUsize!(1024),
                 epoch: Epoch::new(333),
                 floor: config::Floor::Finalized(floor_finalization),
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
                 timeout_retry,
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
@@ -1855,7 +1898,7 @@ mod tests {
         non_genesis_floor_joiner_catches_tip_with_term::<_, _, RoundRobin>(
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(12),
+                NZDuration!(Duration::from_secs(12)),
                 ViewDelta::new(0),
             ),
             scheme_mocks::fixture,
@@ -1962,9 +2005,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -2033,7 +2076,7 @@ mod tests {
     >;
 
     /// Leader timeout of every [`setup_round_robin_cluster`] validator.
-    const CLUSTER_LEADER_TIMEOUT: Duration = Duration::from_millis(1_500);
+    const CLUSTER_LEADER_TIMEOUT: NonZeroDuration = NZDuration!(Duration::from_millis(1_500));
 
     /// Certification timeout of every [`setup_round_robin_cluster`] validator.
     const CLUSTER_CERTIFICATION_TIMEOUT: Duration = Duration::from_millis(3_500);
@@ -2118,7 +2161,7 @@ mod tests {
                 floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
                 leader_timeout: CLUSTER_LEADER_TIMEOUT,
                 certification_timeout: CLUSTER_CERTIFICATION_TIMEOUT,
-                timeout_retry: Duration::from_secs(10),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention: ViewDelta::new(10),
@@ -2162,7 +2205,7 @@ mod tests {
                 },
                 RoundRobin::<Sha256>::default().with_term(
                     TermLength::new(NZU32!(128)),
-                    /* stall_timeout */ Duration::from_secs(20),
+                    /* stall_timeout */ NZDuration!(Duration::from_secs(20)),
                     ViewDelta::new(128),
                 ),
                 /* propose_latency */ (10.0, 0.0),
@@ -2221,7 +2264,7 @@ mod tests {
                 },
                 RoundRobin::<Sha256>::default().with_term(
                     term_length,
-                    /* stall_timeout */ Duration::from_secs(20),
+                    /* stall_timeout */ NZDuration!(Duration::from_secs(20)),
                     ViewDelta::new(4),
                 ),
                 /* propose_latency */ (10.0, 0.0),
@@ -2353,7 +2396,7 @@ mod tests {
             // view 3, and the offline validator leads the following term.
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(2)),
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(1),
             );
             let participant_set: Set<PublicKey> = participants.clone().try_into().unwrap();
@@ -2437,9 +2480,9 @@ mod tests {
                     mailbox_size: NZUsize!(1024),
                     epoch,
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention: ViewDelta::new(10),
@@ -2502,7 +2545,7 @@ mod tests {
                 },
                 RoundRobin::<Sha256>::default().with_term(
                     TermLength::new(NZU32!(1000)),
-                    /* stall_timeout */ Duration::from_secs(6),
+                    /* stall_timeout */ NZDuration!(Duration::from_secs(6)),
                     ViewDelta::new(100),
                 ),
                 /* propose_latency */ (1.0, 0.0),
@@ -2696,9 +2739,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -2865,9 +2908,9 @@ mod tests {
                         )),
                         // Keep the progress timeouts and the timeout retry short to allow for quick
                         // timeouts upon restart.
-                        leader_timeout: Duration::from_millis(500),
+                        leader_timeout: NZDuration!(Duration::from_millis(500)),
                         certification_timeout: Duration::from_secs(1),
-                        timeout_retry: Duration::from_millis(500),
+                        timeout_retry: NZDuration!(Duration::from_millis(500)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -2965,7 +3008,7 @@ mod tests {
         unclean_shutdown_with_term::<_, _, RoundRobin>(
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(13),
+                NZDuration!(Duration::from_secs(13)),
                 ViewDelta::new(2),
             ),
             ed25519::fixture,
@@ -3067,9 +3110,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -3192,9 +3235,9 @@ mod tests {
                 floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(Epoch::new(
                     333,
                 ))),
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
-                timeout_retry: Duration::from_secs(10),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention,
@@ -3239,7 +3282,7 @@ mod tests {
             // (finalizing with one validator offline) never stall-nullifies.
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(51),
+                NZDuration!(Duration::from_secs(51)),
                 ViewDelta::new(2),
             ),
         );
@@ -3350,9 +3393,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -3493,7 +3536,7 @@ mod tests {
         one_offline_with_term::<_, _, RoundRobin>(
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(12),
+                NZDuration!(Duration::from_secs(12)),
                 ViewDelta::new(0),
             ),
             scheme_mocks::fixture,
@@ -3594,9 +3637,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -3761,9 +3804,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -3960,9 +4003,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -4081,9 +4124,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -4216,9 +4259,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -4323,7 +4366,7 @@ mod tests {
         partition_with_term::<_, _, RoundRobin>(
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(13),
+                NZDuration!(Duration::from_secs(13)),
                 ViewDelta::new(2),
             ),
             ed25519::fixture,
@@ -4435,9 +4478,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -4506,7 +4549,7 @@ mod tests {
         slow_and_lossy_links_seeded_with_term::<_, _, RoundRobin>(
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(13),
+                NZDuration!(Duration::from_secs(13)),
                 ViewDelta::new(2),
             ),
             6,
@@ -4650,9 +4693,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_secs(2),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -4825,9 +4868,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -4992,9 +5035,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -5184,9 +5227,9 @@ mod tests {
                 mailbox_size: NZUsize!(1),
                 epoch,
                 floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
-                timeout_retry: Duration::from_secs(10),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention: ViewDelta::new(10),
@@ -5311,9 +5354,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_secs(2),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -5479,9 +5522,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_secs(2),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -5576,9 +5619,9 @@ mod tests {
                 floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(Epoch::new(
                     333,
                 ))),
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
-                timeout_retry: Duration::from_secs(10),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention,
@@ -5644,7 +5687,7 @@ mod tests {
                 seed,
                 RoundRobin::default().with_term(
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(13),
+                    NZDuration!(Duration::from_secs(13)),
                     ViewDelta::new(2),
                 ),
                 ed25519::fixture,
@@ -5755,9 +5798,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_secs(2),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -5906,9 +5949,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_secs(2),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -6074,9 +6117,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_secs(2),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -6208,9 +6251,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -6336,9 +6379,9 @@ mod tests {
                 floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(Epoch::new(
                     333,
                 ))),
-                leader_timeout: Duration::from_millis(50),
+                leader_timeout: NZDuration!(Duration::from_millis(50)),
                 certification_timeout: Duration::from_millis(100),
-                timeout_retry: Duration::from_millis(250),
+                timeout_retry: NZDuration!(Duration::from_millis(250)),
                 fetch_timeout: NZDuration!(Duration::from_millis(50)),
                 fetch_retry_delay: Duration::from_millis(50),
                 view_retention: ViewDelta::new(4),
@@ -6514,9 +6557,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -6827,9 +6870,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(10),
+                        leader_timeout: NZDuration!(Duration::from_secs(10)),
                         certification_timeout: Duration::from_secs(11),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -7067,9 +7110,9 @@ mod tests {
                 mailbox_size: NZUsize!(1024),
                 epoch,
                 floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
-                leader_timeout: Duration::from_secs(10),
+                leader_timeout: NZDuration!(Duration::from_secs(10)),
                 certification_timeout: Duration::from_secs(11),
-                timeout_retry: Duration::from_secs(10),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention,
@@ -8077,7 +8120,7 @@ mod tests {
             ed25519::fixture,
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(12),
+                NZDuration!(Duration::from_secs(12)),
                 ViewDelta::new(0),
             ),
             true,
@@ -8091,7 +8134,7 @@ mod tests {
             ed25519::fixture,
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(12),
+                NZDuration!(Duration::from_secs(12)),
                 ViewDelta::new(0),
             ),
             false,
@@ -8184,9 +8227,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_millis(100),
+                    leader_timeout: NZDuration!(Duration::from_millis(100)),
                     certification_timeout: Duration::from_millis(200),
-                    timeout_retry: Duration::from_millis(500),
+                    timeout_retry: NZDuration!(Duration::from_millis(500)),
                     fetch_timeout: NZDuration!(Duration::from_millis(100)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -8338,9 +8381,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -8443,9 +8486,9 @@ mod tests {
                     floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                         Epoch::new(333),
                     )),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(10),
+                    timeout_retry: NZDuration!(Duration::from_secs(10)),
                     fetch_timeout: NZDuration!(Duration::from_secs(1)),
                     fetch_retry_delay: Duration::from_millis(100),
                     view_retention,
@@ -8597,7 +8640,7 @@ mod tests {
                 ViewDelta::new(15),
                 RoundRobin::default().with_term(
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(12),
+                    NZDuration!(Duration::from_secs(12)),
                     ViewDelta::new(0)
                 ),
                 ed25519::fixture
@@ -8608,7 +8651,7 @@ mod tests {
                 ViewDelta::new(15),
                 RoundRobin::default().with_term(
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(12),
+                    NZDuration!(Duration::from_secs(12)),
                     ViewDelta::new(0)
                 ),
                 ed25519::fixture
@@ -8917,9 +8960,9 @@ mod tests {
                             floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                                 Epoch::new(333),
                             )),
-                            leader_timeout: Duration::from_secs(1),
+                            leader_timeout: NZDuration!(Duration::from_secs(1)),
                             certification_timeout: Duration::from_millis(1_500),
-                            timeout_retry: Duration::from_secs(10),
+                            timeout_retry: NZDuration!(Duration::from_secs(10)),
                             fetch_timeout: NZDuration!(Duration::from_secs(1)),
                             fetch_retry_delay: Duration::from_millis(100),
                             view_retention,
@@ -8993,9 +9036,9 @@ mod tests {
                         floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(
                             Epoch::new(333),
                         )),
-                        leader_timeout: Duration::from_secs(1),
+                        leader_timeout: NZDuration!(Duration::from_secs(1)),
                         certification_timeout: Duration::from_millis(1_500),
-                        timeout_retry: Duration::from_secs(10),
+                        timeout_retry: NZDuration!(Duration::from_secs(10)),
                         fetch_timeout: NZDuration!(Duration::from_secs(1)),
                         fetch_retry_delay: Duration::from_millis(100),
                         view_retention,
@@ -9238,7 +9281,7 @@ mod tests {
             TWINS_CAMPAIGN,
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(12),
+                NZDuration!(Duration::from_secs(12)),
                 ViewDelta::new(0),
             ),
         );
@@ -9251,7 +9294,7 @@ mod tests {
             TWINS_CAMPAIGN,
             RoundRobin::default().with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(12),
+                NZDuration!(Duration::from_secs(12)),
                 ViewDelta::new(2),
             ),
         );
@@ -9431,7 +9474,7 @@ mod tests {
             b"consensus_stable_leader_slow_certifiers",
             RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(50)),
-                /* stall_timeout */ Duration::from_secs(30),
+                /* stall_timeout */ NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             ),
             Handoff::Wait,
@@ -9446,7 +9489,7 @@ mod tests {
             b"consensus_stable_leader_handoff_slow_certifiers",
             RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(7)),
-                /* stall_timeout */ Duration::from_secs(30),
+                /* stall_timeout */ NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             ),
             Handoff::Vote(()),
@@ -9471,7 +9514,7 @@ mod tests {
             b"consensus_short_term_handoff_slow_certifiers",
             RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(3)),
-                /* stall_timeout */ Duration::from_secs(30),
+                /* stall_timeout */ NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             ),
             Handoff::Vote(()),

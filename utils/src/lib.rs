@@ -59,7 +59,7 @@ commonware_macros::stability_scope!(BETA {
     #[cfg(not(feature = "std"))]
     use alloc::{boxed::Box, vec::Vec};
     use bytes::{BufMut, BytesMut};
-    use core::time::Duration;
+    use core::{num::NonZeroU64, time::Duration};
     pub mod faults;
     pub use faults::{Faults, N3f1, N5f1};
 
@@ -211,14 +211,8 @@ commonware_macros::stability_scope!(BETA {
     /// Compute the modulo of bytes interpreted as a big-endian integer.
     ///
     /// This function is used to select a random entry from an array when the bytes are a random seed.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n` is zero.
-    pub fn modulo(bytes: &[u8], n: u64) -> u64 {
-        assert_ne!(n, 0, "modulus must be non-zero");
-
-        let n = n as u128;
+    pub fn modulo(bytes: &[u8], n: NonZeroU64) -> u64 {
+        let n = u128::from(n.get());
         let mut result = 0u128;
         for &byte in bytes {
             result = (result << 8) | (byte as u128);
@@ -241,8 +235,8 @@ commonware_macros::stability_scope!(BETA {
 
     impl NonZeroDuration {
         /// Creates a `NonZeroDuration` if the given duration is non-zero.
-        pub fn new(duration: Duration) -> Option<Self> {
-            if duration == Duration::ZERO {
+        pub const fn new(duration: Duration) -> Option<Self> {
+            if duration.is_zero() {
                 None
             } else {
                 Some(Self(duration))
@@ -250,8 +244,11 @@ commonware_macros::stability_scope!(BETA {
         }
 
         /// Creates a `NonZeroDuration` from the given duration, panicking if it's zero.
-        pub fn new_panic(duration: Duration) -> Self {
-            Self::new(duration).expect("duration must be non-zero")
+        pub const fn new_panic(duration: Duration) -> Self {
+            match Self::new(duration) {
+                Some(duration) => duration,
+                None => panic!("duration must be non-zero"),
+            }
         }
 
         /// Returns the wrapped `Duration`.
@@ -494,13 +491,13 @@ mod tests {
     #[test]
     fn test_modulo() {
         // Test case 0: empty bytes
-        assert_eq!(modulo(&[], 1), 0);
+        assert_eq!(modulo(&[], NZU64!(1)), 0);
 
         // Test case 1: single byte
-        assert_eq!(modulo(&hex!("0x01"), 1), 0);
+        assert_eq!(modulo(&hex!("0x01"), NZU64!(1)), 0);
 
         // Test case 2: multiple bytes
-        assert_eq!(modulo(&hex!("0x010203"), 10), 1);
+        assert_eq!(modulo(&hex!("0x010203"), NZU64!(10)), 1);
 
         // Test case 3: check equivalence with BigUint
         for i in 0..100 {
@@ -510,27 +507,21 @@ mod tests {
             // 1-byte modulus
             let n = 11u64;
             let big_modulo = BigUint::from_bytes_be(&bytes) % n;
-            let utils_modulo = modulo(&bytes, n);
+            let utils_modulo = modulo(&bytes, NZU64!(n));
             assert_eq!(big_modulo, BigUint::from(utils_modulo));
 
             // 2-byte modulus
             let n = 11_111u64;
             let big_modulo = BigUint::from_bytes_be(&bytes) % n;
-            let utils_modulo = modulo(&bytes, n);
+            let utils_modulo = modulo(&bytes, NZU64!(n));
             assert_eq!(big_modulo, BigUint::from(utils_modulo));
 
             // 8-byte modulus
             let n = 0xDFFFFFFFFFFFFFFD;
             let big_modulo = BigUint::from_bytes_be(&bytes) % n;
-            let utils_modulo = modulo(&bytes, n);
+            let utils_modulo = modulo(&bytes, NZU64!(n));
             assert_eq!(big_modulo, BigUint::from(utils_modulo));
         }
-    }
-
-    #[test]
-    #[should_panic]
-    fn test_modulo_zero_panics() {
-        modulo(&hex!("0x010203"), 0);
     }
 
     #[test]

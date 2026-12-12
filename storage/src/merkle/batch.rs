@@ -38,12 +38,11 @@
 //! [`Mem::apply_batch`] to replay uncommitted ancestors without requiring the
 //! ancestor batches to still be alive.
 //!
-//! A `Weak` pointer to the parent is kept for [`MerkleizedBatch::get_node`] lookups
-//! (used during a child's merkleize) and for walking the chain to collect ancestor
-//! batch data. Committed-and-dropped ancestors truncate the `Weak` walk, leaving their
-//! data in the committed [`Mem`]. Each retained record carries the size and peaks before
-//! and after its changes, so [`Mem::apply_batch`] can find the structure's state in the
-//! chain and replay only the records that follow it.
+//! [`MerkleizedBatch::get_node`] reads from the retained ancestor data. A `Weak` parent
+//! pointer supports collecting ancestor data for new descendants. Dropping a committed
+//! ancestor ends that walk, with its data available in the committed [`Mem`]. Each retained
+//! record carries the size and peaks before and after its changes, so [`Mem::apply_batch`]
+//! can find the structure's state in the chain and replay only the records that follow it.
 //!
 //! During [`UnmerkleizedBatch::merkleize`], the parent is held as a strong `Arc`
 //! (keeping it alive for the walk), and the `Weak` chain is walked to collect
@@ -60,11 +59,12 @@
 //!
 //! # Batch invalidation
 //!
-//! A batch becomes _invalid_ when an unapplied ancestor is dropped, or a sibling fork has been
-//! applied. Invalid batches must not be used, because their methods may return incorrect data or
-//! panic. [`Mem::apply_batch`] is the exception. It returns an error unless the structure is at
-//! a state the chain reached before the batch: the base of its oldest retained ancestor or the
-//! tip of one of them.
+//! Unapplied ancestor batches must stay alive while merkleizing descendants. Once merkleized,
+//! a batch retains the data needed for node reads and application even after its ancestors are
+//! dropped. Applying a sibling fork to the base invalidates the chain. Applying a descendant
+//! can invalidate a batch's proofs by overwriting nodes those proofs read from the base.
+//! [`Mem::apply_batch`] returns an error unless the structure is at a state the chain reached
+//! before the batch: the base of its oldest retained ancestor or the tip of one of them.
 //!
 //! Pruning the base after a batch has been merkleized does not invalidate it: prune and apply
 //! commute (see [`Mem::apply_batch`]). An unmerkleized batch still reads sibling digests from the
@@ -102,11 +102,13 @@
 //! ```
 
 use crate::merkle::{
-    Error, Family, Location, Position, Readable, hasher::Hasher, mem::Mem, proof::Proof,
+    Error, Family, Location, MAX_PINNED_NODES, Position, Readable, hasher::Hasher, mem::Mem,
+    proof::Proof,
 };
 use ahash::RandomState;
 use alloc::{
     sync::{Arc, Weak},
+    vec,
     vec::Vec,
 };
 #[cfg(feature = "std")]
@@ -118,6 +120,18 @@ use core::{iter::Peekable, num::NonZeroUsize, ops::Range};
 
 /// Overwritten node digests keyed by position.
 pub(crate) type Overwrites<F, D> = hashbrown::HashMap<Position<F>, D, RandomState>;
+
+/// Collect peak digests into a shared slice. A structure has at most [`MAX_PINNED_NODES`] peaks,
+/// so they are gathered on the stack and the slice is the only allocation.
+fn shared_peaks<D: Digest>(peaks: impl Iterator<Item = D>) -> Arc<[D]> {
+    let mut digests = [D::EMPTY; MAX_PINNED_NODES];
+    let mut count = 0;
+    for digest in peaks {
+        digests[count] = digest;
+        count += 1;
+    }
+    Arc::from(&digests[..count])
+}
 
 /// Push a node position into the list for its height, growing the outer Vec as needed.
 fn push_node<F: Family>(levels: &mut Vec<Vec<Position<F>>>, height: u32, pos: Position<F>) {
@@ -186,7 +200,12 @@ fn plan_hashes<F: Family>(
         unhashed.resize_with(dirty.len(), Vec::new);
     }
     for (nodes, dirty) in unhashed.iter_mut().zip(dirty) {
-        nodes.extend(dirty);
+        // A level with nothing unhashed takes the dirty list whole.
+        if nodes.is_empty() {
+            *nodes = dirty;
+        } else {
+            nodes.extend(dirty);
+        }
     }
     unhashed
 }
@@ -327,13 +346,14 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         &self.parent.strategy
     }
 
-    /// Retain the live parent chain up to the first dropped weak link.
+    /// Retain the live ancestors past the parent, up to the first dropped weak link.
     ///
-    /// Nodes beyond that link are read from committed state.
+    /// The batch holds its parent itself. Nodes beyond the dropped link are read from committed
+    /// state.
     #[cfg(feature = "std")]
     pub(crate) fn retain_ancestors(&self) -> Vec<Arc<MerkleizedBatch<F, D, S>>> {
         let mut ancestors = Vec::new();
-        let mut current = Some(Arc::clone(&self.parent));
+        let mut current = self.parent.parent.as_ref().and_then(Weak::upgrade);
         while let Some(batch) = current {
             current = batch.parent.as_ref().and_then(Weak::upgrade);
             ancestors.push(batch);
@@ -597,10 +617,13 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     ///
     /// # Panics
     ///
-    /// Panics if a node it reads is in neither the batch chain nor `base`. This happens when an
-    /// unapplied ancestor that appended the node has been dropped, or when `base` has been pruned
-    /// past a leaf this batch updates. The [module docs](crate::merkle::batch) describe both cases
-    /// under "Batch invalidation".
+    /// Panics if a node it reads is in neither the batch chain nor `base`. That happens when `base`
+    /// has been pruned past a leaf this batch updates, or when an unapplied ancestor was dropped
+    /// before the parent was merkleized and appended a node this batch reads, such as a peak of
+    /// its tip. A batch merkleized after an unapplied ancestor was dropped does not retain that
+    /// ancestor's records, so [`Mem::apply_batch`] rejects it unless the structure already holds
+    /// them. The [module docs](crate::merkle::batch) describe these cases under "Batch
+    /// invalidation".
     pub fn merkleize(
         mut self,
         base: &Mem<F, D>,
@@ -616,11 +639,17 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
             .map(|level| level.iter().filter(|pos| **pos < parent_size).count())
             .sum();
         self.overwrites.reserve(overwritten);
+
+        // Every level computes its digests into the front of the same buffer, sized for the
+        // longest level.
+        let longest = levels.iter().map(Vec::len).max().unwrap_or(0);
+        let mut digests = vec![D::EMPTY; longest];
         for (height, positions) in levels.iter().enumerate() {
             if positions.is_empty() {
                 continue;
             }
-            self.merkleize_level(base, hasher, positions, height as u32);
+            let digests = &mut digests[..positions.len()];
+            self.merkleize_level(base, hasher, positions, height as u32, digests);
         }
 
         // Record the peaks of the state this batch represents. A batch without changes shares
@@ -628,12 +657,10 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         let tip_peaks: Arc<[D]> = if self.appended.is_empty() && self.overwrites.is_empty() {
             Arc::clone(&self.parent.data.tip_peaks)
         } else {
-            F::peaks(self.size())
-                .map(|(pos, _)| {
-                    self.get_node(base, pos)
-                        .expect("peak must be in the batch chain or base")
-                })
-                .collect()
+            shared_peaks(F::peaks(self.size()).map(|(pos, _)| {
+                self.get_node(base, pos)
+                    .expect("peak must be in the batch chain or base")
+            }))
         };
 
         // Collect ancestor data by walking the parent chain (strong Arc + Weak walk).
@@ -664,32 +691,33 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     }
 
     /// Compute the digests of `positions` two at a time so the hasher can make progress on both
-    /// concurrently, appending `(position, digest)` results to `output`.
+    /// concurrently, writing each to its position's place in `digests`.
     fn zip_nodes(
         &self,
         base: &Mem<F, D>,
         hasher: &impl Hasher<F, Digest = D>,
         positions: &[Position<F>],
         height: u32,
-        output: &mut Vec<(Position<F>, D)>,
+        digests: &mut [D],
     ) {
         let (pairs, remainder) = positions.as_chunks::<2>();
-        for pair in pairs {
+        let (pair_digests, remainder_digest) = digests.as_chunks_mut::<2>();
+        for (pair, digests) in pairs.iter().zip(pair_digests) {
             let (left, right) = (pair[0], pair[1]);
             let (ll, lr) = self.child_digests(base, left, height);
             let (rl, rr) = self.child_digests(base, right, height);
             let (left_digest, right_digest) =
                 hasher.node_digest_pair([(left, &ll, &lr), (right, &rl, &rr)]);
-            output.push((left, left_digest));
-            output.push((right, right_digest));
+            *digests = [left_digest, right_digest];
         }
-        if let [pos] = remainder {
+        if let ([pos], [digest]) = (remainder, remainder_digest) {
             let (left, right) = self.child_digests(base, *pos, height);
-            output.push((*pos, hasher.node_digest(*pos, &left, &right)));
+            *digest = hasher.node_digest(*pos, &left, &right);
         }
     }
 
-    /// Compute digests for one height's dirty nodes via the configured strategy.
+    /// Compute digests for one height's dirty nodes via the configured strategy, overwriting
+    /// `digests`, which holds one slot per position, with each position's digest.
     ///
     /// The strategy splits the positions into batches of adjacent pairs, so every pair reaches
     /// [`Hasher::node_digest_pair`] together and only the last batch can end in a lone node.
@@ -699,27 +727,30 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         hasher: &impl Hasher<F, Digest = D>,
         positions: &[Position<F>],
         height: u32,
+        digests: &mut [D],
     ) {
         let pairs = positions.len().div_ceil(2);
-        let computed: Vec<Vec<(Position<F>, D)>> =
-            self.parent
-                .strategy
-                .run_batches(pairs, NonZeroUsize::MIN, 2, |batches| {
-                    batches.map_collect_vec(
-                        |ranges| ranges,
-                        |range| {
+        self.parent
+            .strategy
+            .run_batches(pairs, NonZeroUsize::MIN, 2, |batches| {
+                // The ranges cover the pairs in order, so each takes its digests off the front.
+                let mut rest = &mut *digests;
+                batches.map_collect_vec(
+                    |ranges| {
+                        ranges.into_iter().map(move |range| {
                             let positions =
                                 &positions[2 * range.start..positions.len().min(2 * range.end)];
-                            let mut computed = Vec::with_capacity(positions.len());
-                            self.zip_nodes(base, hasher, positions, height, &mut computed);
-                            computed
-                        },
-                    )
-                });
-        for nodes in computed {
-            for (pos, digest) in nodes {
-                self.store_node(pos, digest);
-            }
+                            let digests = rest
+                                .split_off_mut(..positions.len())
+                                .expect("range ends within the level");
+                            (positions, digests)
+                        })
+                    },
+                    |(positions, digests)| self.zip_nodes(base, hasher, positions, height, digests),
+                );
+            });
+        for (pos, digest) in positions.iter().zip(digests.iter()) {
+            self.store_node(*pos, *digest);
         }
     }
 }
@@ -813,7 +844,7 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
     /// Create a root batch representing the committed state of `mem`, using `strategy`
     /// for merkleization.
     pub fn from_mem_with_strategy(mem: &Mem<F, D>, strategy: S) -> Arc<Self> {
-        let peaks: Arc<[D]> = mem.peaks().collect();
+        let peaks = shared_peaks(mem.peaks());
         Arc::new(Self {
             parent: None,
             data: Arc::new(BatchData {
@@ -841,37 +872,49 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
         self.ancestors.len()
     }
 
-    /// Resolve a node: own data -> Weak parent chain.
+    /// Resolve a node from this batch and its retained ancestor data, newest first.
     ///
-    /// Returns `None` for positions that only exist in the committed [`Mem`].
-    /// Callers that need committed data should fall back to [`Mem::get_node`]
-    /// (or use a layered adapter such as the one in `qmdb::current::batch`).
+    /// Returns `None` for positions that exist only in the committed [`Mem`]. Read those
+    /// positions with [`Mem::get_node`] or a reader that combines the batch and base.
     pub fn get_node(&self, pos: Position<F>) -> Option<D> {
         if pos >= self.size() {
             return None;
         }
 
-        // A batch's overwrites only hold positions below its parent's size.
-        if pos >= self.data.parent_size {
-            let i = (*pos - *self.data.parent_size) as usize;
-            return self.data.appended.get(i).copied();
-        }
-        if let Some(d) = self.data.overwrites.get(&pos) {
-            return Some(*d);
-        }
-        // Walk Weak parent chain.
-        let mut current = self.parent.as_ref().and_then(Weak::upgrade);
-        while let Some(batch) = current {
-            if pos >= batch.data.parent_size {
-                let i = (*pos - *batch.data.parent_size) as usize;
-                return batch.data.appended.get(i).copied();
+        // A record's overwrites only hold positions below its parent's size.
+        for data in core::iter::once(&self.data).chain(self.ancestors.iter().rev()) {
+            if pos >= data.parent_size {
+                let i = (*pos - *data.parent_size) as usize;
+                return data.appended.get(i).copied();
             }
-            if let Some(d) = batch.data.overwrites.get(&pos) {
+            if let Some(d) = data.overwrites.get(&pos) {
                 return Some(*d);
             }
-            current = batch.parent.as_ref().and_then(Weak::upgrade);
         }
         None
+    }
+
+    /// The digests of the nodes [`Family::nodes_to_pin`] names for `start`, in its order, each
+    /// resolved from this batch or else from `base`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ElementPruned`] if a node is in neither.
+    #[cfg(feature = "std")]
+    pub(crate) fn pinned_nodes_at(
+        &self,
+        base: &Mem<F, D>,
+        start: Location<F>,
+    ) -> Result<Vec<D>, Error<F>> {
+        let mut nodes = Vec::with_capacity(F::nodes_to_pin(start).count());
+        for pos in F::nodes_to_pin(start) {
+            let node = self
+                .get_node(pos)
+                .or_else(|| base.get_node(pos))
+                .ok_or(Error::ElementPruned(pos))?;
+            nodes.push(node);
+        }
+        Ok(nodes)
     }
 
     /// Iterate the nodes this batch appended or overwrote relative to its parent batch.
@@ -947,8 +990,8 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
 
     /// Create a child batch on top of this merkleized batch.
     ///
-    /// The batch becomes invalid if any ancestor is dropped before being applied, or a sibling
-    /// fork has been applied.
+    /// The child must be merkleized before unapplied ancestor batches are dropped. Applying a
+    /// sibling fork to the base invalidates it.
     pub fn new_batch(self: &Arc<Self>) -> UnmerkleizedBatch<F, D, S> {
         UnmerkleizedBatch::new(Arc::clone(self))
     }
@@ -956,6 +999,30 @@ impl<F: Family, D: Digest, S: Strategy> MerkleizedBatch<F, D, S> {
     /// Number of nodes in the committed Mem when the batch chain was forked.
     pub const fn base_size(&self) -> Position<F> {
         self.base_size
+    }
+
+    /// The appended nodes of this batch and its retained ancestors that `mem` has not applied,
+    /// in root-to-tip order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Mem::validate_batch`], and [`Error::DataCorrupted`] if any of
+    /// those records overwrites a node.
+    #[cfg(feature = "std")]
+    pub(crate) fn unapplied<'a>(
+        &'a self,
+        mem: &Mem<F, D>,
+    ) -> Result<impl Iterator<Item = &'a [D]> + use<'a, F, D, S>, Error<F>> {
+        let start = mem.validate_batch(self)?;
+        let records = || {
+            self.ancestors[start..]
+                .iter()
+                .chain(core::iter::once(&self.data))
+        };
+        if records().any(|data| !data.overwrites.is_empty()) {
+            return Err(Error::DataCorrupted("batch overwrites nodes"));
+        }
+        Ok(records().map(|data| data.appended.as_slice()))
     }
 
     /// Return a reference to the batch's strategy.
@@ -1994,6 +2061,7 @@ mod tests {
     /// locates its appended nodes from its own parent size. Nodes that exist only in the committed
     /// base read as `None`.
     fn get_node_resolves_from_writing_batch<F: Family>() {
+        // Use distinct digests to identify which batch supplies each node above a committed base.
         let hasher: H = Standard::new(ForwardFold);
         let base = build_reference::<F>(&hasher, 10);
         let (x, y, z, w) = (
@@ -2037,11 +2105,11 @@ mod tests {
                 assert_eq!(batch.get_node(batch.size()), None);
             };
 
-        // An empty batch holds no nodes of its own, so every read walks its ancestors.
+        // An empty batch holds no nodes of its own, so every read uses retained ancestor records.
         let empty = b.new_batch().merkleize(&base, &hasher);
         check_ancestor_nodes(&empty);
 
-        // C returns its own leaf 9 and leaf 11 and reads other nodes through `empty`.
+        // C returns its own leaf 9 and leaf 11 and reads older nodes from retained records.
         let c = empty
             .new_batch()
             .update_leaf_digest(Location::new(9), z)
@@ -2052,6 +2120,23 @@ mod tests {
         assert_eq!(c.get_node(leaf_9), Some(z));
         assert_eq!(c.get_node(leaf_11), Some(w));
         check_ancestor_nodes(&c);
+
+        // Overwrite leaf 0 again, then give the last batch no nodes of its own.
+        let d = c
+            .new_batch()
+            .update_leaf_digest(Location::new(0), w)
+            .unwrap()
+            .merkleize(&base, &hasher);
+        let e = d.new_batch().merkleize(&base, &hasher);
+
+        // Drop every ancestor handle. The empty tip must retain the latest values from the chain.
+        drop((a, b, empty, c, d));
+        assert_eq!(e.get_node(leaf_0), Some(w));
+        assert_eq!(e.get_node(leaf_9), Some(z));
+        assert_eq!(e.get_node(leaf_10), Some(x));
+        assert_eq!(e.get_node(leaf_11), Some(w));
+        assert_eq!(e.get_node(leaf_5), None);
+        assert_eq!(e.get_node(e.size()), None);
     }
 
     #[cfg(feature = "std")]

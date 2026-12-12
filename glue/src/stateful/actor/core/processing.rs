@@ -12,13 +12,13 @@ use crate::stateful::{
 use commonware_actor::mailbox as actor_mailbox;
 use commonware_consensus::{
     Heightable,
-    marshal::{
+    simplex::marshal::{
         ancestry::BlockProvider,
         core::{Mailbox as MarshalMailbox, Variant},
     },
     types::Height,
 };
-use commonware_macros::{select, select_loop};
+use commonware_macros::{boxed, select, select_loop};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Handle, Spawner};
 use commonware_utils::{
@@ -226,6 +226,7 @@ where
     /// At most one barrier is active, and blocks finalized while it runs are covered by a later
     /// barrier. A marshal acknowledgement is released only once its block is durable. If shutdown
     /// interrupts a barrier, processing stops and every pending acknowledgement is cancelled.
+    #[boxed]
     pub async fn run(mut self) {
         let mut pending_prune = None;
         let mut actions = VecDeque::new();
@@ -517,13 +518,16 @@ mod tests {
     use commonware_consensus::{
         Application as _, Automaton as _, Block as _, CertifiableAutomaton as _,
         CertifiableBlock as _, Handoff, Heightable as _, Reporter as _, Reporters,
-        marshal::{
-            Update,
-            ancestry::{self, Ancestry, BoxedAncestry},
-            core::{Mailbox as MarshalMailbox, Processed},
-            standard::Deferred,
+        simplex::{
+            marshal::{
+                Update,
+                ancestry::{self, Ancestry, BoxedAncestry},
+                core::{Mailbox as MarshalMailbox, Processed},
+                standard::Deferred,
+            },
+            mocks::scheme as scheme_mocks,
+            types::Activity,
         },
-        simplex::{mocks::scheme as scheme_mocks, types::Activity},
         types::{FixedEpocher, Height},
     };
     use commonware_cryptography::{Digested, Digestible as _};

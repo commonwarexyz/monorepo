@@ -2,8 +2,13 @@
 //! location. Both fixed-size and variable-size values are supported via the [fixed] and [variable]
 //! submodules.
 //!
-//! New batches inherit the database or parent batch's inactivity floor. Use
-//! [`with_inactivity_floor`](batch::UnmerkleizedBatch::with_inactivity_floor) to advance it.
+//! An unmerkleized batch reads using the inactivity floor it inherits from the database or its
+//! parent batch. By default, its commit records that same floor. If you advance the floor with
+//! [`with_inactivity_floor`](batch::UnmerkleizedBatch::with_inactivity_floor), the new floor
+//! applies to reads from the merkleized batch. The database adopts it when you apply the batch.
+//!
+//! `get` and `get_many` reject locations below the applicable floor with
+//! [`BelowInactivityFloor`](crate::qmdb::Error::BelowInactivityFloor), even before pruning.
 //!
 //! # Examples
 //!
@@ -49,12 +54,14 @@
 //! ```
 
 use crate::{
-    merkle::{Family, full::Config as MerkleConfig},
+    journal::authenticated::Config as MerkleConfig,
+    merkle::Family,
     qmdb::{operation::Committable as _, single_operation_root, value::ValueEncoding},
 };
 use commonware_codec::EncodeShared;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
+use core::num::NonZeroUsize;
 
 pub mod batch;
 mod compact;
@@ -91,22 +98,29 @@ pub struct Config<J, S: Strategy> {
 
     /// Configuration for the operations log journal.
     pub log: J,
+
+    /// Tasks that initialization spawns to scan the log at once. With 1, initialization spawns
+    /// nothing, and the calling task scans the log while the strategy hashes it.
+    pub init_concurrency: NonZeroUsize,
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        journal::contiguous::Mutable,
+        journal::contiguous::{Mutable, Snapshottable},
         merkle::Location,
-        qmdb::{Error, ProofExt as _},
+        qmdb::{
+            Error, ProofExt as _,
+            sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
+        },
     };
     use commonware_cryptography::Sha256;
     use commonware_macros::boxed;
     use commonware_parallel::Strategy;
     use commonware_runtime::{Supervisor as _, deterministic};
     use commonware_utils::NZU64;
-    use std::{future::Future, pin::Pin, sync::Arc};
+    use std::{future::Future, ops::Range, pin::Pin, sync::Arc};
 
     pub(crate) type Reopen<D> =
         Box<dyn Fn(deterministic::Context) -> Pin<Box<dyn Future<Output = D> + Send>>>;
@@ -263,9 +277,9 @@ pub(crate) mod tests {
         db.destroy().await.unwrap();
     }
 
-    /// Batch reads below the batch's inactivity floor return `BelowInactivityFloor` however far
-    /// the database has pruned, and a merkleized batch returns `LocationOutOfBounds` at or past
-    /// its tip, like an unmerkleized one.
+    /// Reads below the inactivity floor, through the database or a batch, return
+    /// `BelowInactivityFloor` however far the database has pruned, and a merkleized batch returns
+    /// `LocationOutOfBounds` at or past its tip, like an unmerkleized one.
     #[boxed]
     pub(crate) async fn run_reads_below_floor_refused<F: Family, V, C, S: Strategy>(
         mut db: TestDb<F, V, C, Sha256, S>,
@@ -285,6 +299,32 @@ pub(crate) mod tests {
             .unwrap();
         db = db.apply_batch(seed).await.unwrap();
         db = db.commit().await.unwrap();
+
+        // The database refuses a location below its floor that its journal still holds.
+        assert_eq!(db.bounds().start, Location::new(0));
+        assert!(matches!(
+            db.get(Location::new(1)).await,
+            Err(Error::BelowInactivityFloor(loc)) if loc == Location::new(1)
+        ));
+        assert_eq!(
+            db.get(Location::new(2)).await.unwrap(),
+            Some(V::Value::make(2))
+        );
+        assert!(matches!(
+            db.get_many(&[Location::new(1), Location::new(2)]).await,
+            Err(Error::BelowInactivityFloor(loc)) if loc == Location::new(1)
+        ));
+        assert_eq!(
+            db.get_many(&[Location::new(2)]).await.unwrap(),
+            vec![Some(V::Value::make(2))]
+        );
+
+        // Unordered locations are reported before a location below the floor.
+        assert!(matches!(
+            db.get_many(&[Location::new(1), Location::new(0)]).await,
+            Err(Error::LocationOutOfOrder(first, second))
+                if first == Location::new(1) && second == Location::new(0)
+        ));
 
         // A batch built on the database uses its floor.
         let batch = db.new_batch();
@@ -381,6 +421,14 @@ pub(crate) mod tests {
         assert!(db.bounds().start > Location::new(2));
         assert!(matches!(
             db.new_batch().get(Location::new(2), &db).await,
+            Err(Error::BelowInactivityFloor(loc)) if loc == Location::new(2)
+        ));
+        assert!(matches!(
+            db.get(Location::new(2)).await,
+            Err(Error::BelowInactivityFloor(loc)) if loc == Location::new(2)
+        ));
+        assert!(matches!(
+            db.get_many(&[Location::new(2), floor]).await,
             Err(Error::BelowInactivityFloor(loc)) if loc == Location::new(2)
         ));
         db.destroy().await.unwrap();
@@ -533,6 +581,41 @@ pub(crate) mod tests {
         db.destroy().await.unwrap();
     }
 
+    /// A snapshot serves what the database served at capture while the database raises its
+    /// inactivity floor past the captured operations and prunes past them.
+    #[boxed]
+    pub(crate) async fn run_snapshot<F: Family, V, C, S: Strategy>(db: TestDb<F, V, C, Sha256, S>)
+    where
+        V: ValueEncoding<Value: TestValue>,
+        C: Mutable<Item = Operation<F, V>> + Snapshottable<Item = Operation<F, V>>,
+        Operation<F, V>: EncodeShared + std::fmt::Debug,
+    {
+        let append = async |db: TestDb<F, V, C, Sha256, S>, values: Range<u64>, floor| {
+            let mut batch = db.new_batch().with_inactivity_floor(floor);
+            for i in values {
+                batch = batch.append(V::Value::make(i));
+            }
+            let merkleized = batch.merkleize(&db).await.unwrap();
+            db.apply_batch(merkleized).await.unwrap()
+        };
+        let floor = db.inactivity_floor();
+        let db = append(db, 0..10, floor).await;
+        let earlier = db.bounds().end;
+        let db = append(db, 10..20, floor).await;
+        let latest = db.bounds().end;
+        let requests = snapshot_requests(earlier, latest);
+        let expected = serve_encoded(&db, &requests).await;
+        let (db, snapshot) = db.snapshot().await.unwrap();
+
+        let db = append(db, 20..40, latest).await;
+        let db = db.commit().await.unwrap();
+        let boundary = db.sync_boundary();
+        let db = db.prune(boundary).await.unwrap();
+        assert!(db.bounds().start > Location::new(4));
+        assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
+
+        db.destroy().await.unwrap();
+    }
     /// Applying a batch's child moves the database to a state outside the parent's chain, so
     /// reads through the parent return `StaleRead` while the child keeps reading.
     #[boxed]
@@ -1658,10 +1741,10 @@ pub(crate) mod tests {
         let merkleized = batch.merkleize(&db).await.unwrap();
         let db = db.apply_batch(merkleized).await.unwrap();
 
-        let snapshot = db.to_batch();
-        assert_eq!(snapshot.root(), db.root());
+        let view = db.to_batch();
+        assert_eq!(view.root(), db.root());
 
-        let child_batch = snapshot.new_batch::<Sha256>();
+        let child_batch = view.new_batch::<Sha256>();
         let loc2 = child_batch.size();
         let child_batch = child_batch.append(V::Value::make(20));
         let merkleized = child_batch.merkleize(&db).await.unwrap();
@@ -1782,6 +1865,15 @@ pub(crate) mod tests {
             }
             let merkleized = batch.merkleize(&db).await.unwrap();
             db = db.apply_batch(merkleized).await.unwrap();
+        }
+
+        // Size two ends at the first append.
+        for size in [Location::new(0), Location::new(2)] {
+            let result = db.historical_proof(size, Location::new(0), NZU64!(1)).await;
+            assert!(
+                matches!(result, Err(Error::NotCommitBoundary(actual)) if actual == size),
+                "expected NotCommitBoundary({size}), got {result:?}"
+            );
         }
 
         // Test that historical proof fails with op_count > number of operations.
@@ -1951,7 +2043,71 @@ pub(crate) mod tests {
             db = db.prune(last_commit).await.unwrap();
         }
 
+        // A pruned location and the last location below the floor, which pruning may have left
+        // in the journal, are refused alike.
+        let floor = db.inactivity_floor();
+        let pruned = db.bounds().start - 1;
+        for loc in [pruned, floor - 1] {
+            assert!(matches!(
+                db.get(loc).await,
+                Err(Error::BelowInactivityFloor(refused)) if refused == loc
+            ));
+            assert!(matches!(
+                db.get_many(&[loc, floor]).await,
+                Err(Error::BelowInactivityFloor(refused)) if refused == loc
+            ));
+        }
+        db.get(floor).await.unwrap();
+        db.get_many(&[floor]).await.unwrap();
+
+        db.destroy().await.unwrap();
+    }
+
+    /// A database opened at an earlier commit can have its floor below its retained start. Reads
+    /// of a location between the two return `ItemPruned`, not `BelowInactivityFloor`.
+    #[boxed]
+    pub(crate) async fn run_get_pruned_above_floor<F: Family, V, C, H, S: Strategy>(
+        context: deterministic::Context,
+        mut db: TestDb<F, V, C, H, S>,
+        bounded: BoundedOpen<TestDb<F, V, C, H, S>, F>,
+    ) where
+        V: ValueEncoding<Value: TestValue>,
+        C: Mutable<Item = Operation<F, V>>,
+        H: Hasher,
+        Operation<F, V>: EncodeShared,
+    {
+        // Two commits hold the floor at zero.
+        for round in 0..2u64 {
+            let mut batch = db.new_batch();
+            for i in 0..16 {
+                batch = batch.append(V::Value::make(round * 100 + i));
+            }
+            let merkleized = batch.merkleize(&db).await.unwrap();
+            db = db.apply_batch(merkleized).await.unwrap();
+        }
+        db = db.commit().await.unwrap();
+        let earlier_size = db.bounds().end;
+        let earlier_commit = earlier_size - 1;
+
+        // A third commit raises the floor to the second, and pruning there drops early appends.
+        let merkleized = db
+            .new_batch()
+            .with_inactivity_floor(earlier_commit)
+            .merkleize(&db)
+            .await
+            .unwrap();
+        db = db.apply_batch(merkleized).await.unwrap();
+        db = db.commit().await.unwrap();
+        db = db.prune(earlier_commit).await.unwrap();
+        drop(db);
+
+        // Opening at the second commit restores its floor of zero, below the retained start.
+        let db = bounded(context.child("earlier"), earlier_size)
+            .await
+            .unwrap();
+        assert_eq!(db.inactivity_floor(), Location::new(0));
         let start = db.bounds().start;
+        assert!(start > Location::new(1), "failed to prune any appends");
         let pruned = start - 1;
         assert!(matches!(
             db.get(pruned).await,
@@ -2514,23 +2670,35 @@ pub(crate) mod tests {
         let initial_root = db.root();
         let initial_size = db.bounds().end;
 
+        // Both commits hold the floor at zero, so the appends stay readable.
         let value_a = V::Value::make(1);
         let value_b = V::Value::make(2);
         let metadata_a = V::Value::make(3);
-        let db = commit_appends(
-            db,
-            [value_a.clone(), value_b.clone()],
-            Some(metadata_a.clone()),
-        )
-        .await;
+        let merkleized = db
+            .new_batch()
+            .append(value_a.clone())
+            .append(value_b.clone())
+            .with_metadata(Some(metadata_a.clone()))
+            .merkleize(&db)
+            .await
+            .unwrap();
+        let db = db.apply_batch(merkleized).await.unwrap();
+        let db = db.commit().await.unwrap();
 
         let root_before = db.root();
         let size_before = db.bounds().end;
         let commit_before = db.bounds().end - 1;
 
-        let value_c = V::Value::make(4);
         let metadata_b = V::Value::make(5);
-        let db = commit_appends(db, [value_c.clone()], Some(metadata_b.clone())).await;
+        let merkleized = db
+            .new_batch()
+            .append(V::Value::make(4))
+            .with_metadata(Some(metadata_b.clone()))
+            .merkleize(&db)
+            .await
+            .unwrap();
+        let db = db.apply_batch(merkleized).await.unwrap();
+        let db = db.commit().await.unwrap();
         assert_ne!(db.root(), root_before);
         assert_eq!(db.get_metadata().await.unwrap(), Some(metadata_b));
 
@@ -2644,7 +2812,7 @@ pub(crate) mod tests {
         assert!(
             matches!(
                 boundary_err,
-                Error::Journal(crate::journal::Error::ItemPruned(_))
+                Error::NoRetainedCommit(cap) if cap == oldest_retained
             ),
             "unexpected bounded initialization error at retained boundary: {boundary_err:?}"
         );
@@ -2655,7 +2823,7 @@ pub(crate) mod tests {
             panic!("expected bounded initialization to fail");
         };
         assert!(
-            matches!(err, Error::Journal(crate::journal::Error::ItemPruned(_))),
+            matches!(err, Error::NoRetainedCommit(cap) if cap == first_start),
             "unexpected bounded initialization error: {err:?}"
         );
     }
@@ -3150,12 +3318,10 @@ pub(crate) mod tests {
         // least `commit_loc` (= 4); advancing to the new tight max (= 7) exercises the
         // ancestor-to-tip floor transition from a single-commit starting point.
         let next_commit_loc = Location::<F>::new(7);
-        let v5 = V::Value::make(5);
-        let v6 = V::Value::make(6);
         let merkleized = db
             .new_batch()
-            .append(v5.clone())
-            .append(v6.clone())
+            .append(V::Value::make(5))
+            .append(V::Value::make(6))
             .with_inactivity_floor(next_commit_loc)
             .merkleize(&db)
             .await
@@ -3165,11 +3331,15 @@ pub(crate) mod tests {
         assert_eq!(db.bounds().end - 1, next_commit_loc);
         assert_eq!(db.inactivity_floor(), next_commit_loc);
 
-        // New appends are readable, and the journal still holds the original commit op (it was
-        // not pruned again), so reading it still returns its metadata.
-        assert_eq!(db.get(Location::new(5)).await.unwrap(), Some(v5));
-        assert_eq!(db.get(Location::new(6)).await.unwrap(), Some(v6));
-        assert_eq!(db.get(commit_loc).await.unwrap(), Some(metadata));
+        // The floor at the new commit retires the original commit and the new appends. The
+        // journal still holds all three (it was not pruned again), and reads refuse them.
+        for loc in [commit_loc, Location::new(5), Location::new(6)] {
+            assert!(matches!(
+                db.get(loc).await,
+                Err(Error::BelowInactivityFloor(refused)) if refused == loc
+            ));
+        }
+        assert_eq!(db.get(next_commit_loc).await.unwrap(), None);
 
         db.destroy().await.unwrap();
     }

@@ -31,8 +31,8 @@ pub type Db<F, E, K, V, H, T, const N: usize, S> = super::db::Db<
 pub type Config<T, C, S> = current::Config<T, JournalConfig<C>, S>;
 
 pub mod partitioned {
-    //! A variant of [super] that uses a partitioned index for the snapshot, dividing the key space
-    //! into `2^(P*8)` partitions. See [Any's counterpart] for when to use one.
+    //! A variant of [super] whose key index divides the key space into `2^(P*8)` partitions.
+    //! See [Any's counterpart] for when to use one.
     //!
     //! See [Db] for the generic type, or use the convenience aliases:
     //! - [p256::Db] for 256 partitions (P=1)
@@ -45,9 +45,8 @@ pub mod partitioned {
     //! [Any's counterpart]: crate::qmdb::any::ordered::variable::partitioned
 
     use super::*;
-    pub use super::{Operation, Update};
+    pub use super::{Config, Operation, Update};
     use crate::index::partitioned::ordered::Index;
-    use core::num::NonZeroUsize;
 
     /// A partitioned variant of [super::Db].
     ///
@@ -67,9 +66,6 @@ pub mod partitioned {
             N,
             S,
         >;
-
-    /// Configuration for a [Db].
-    pub type Config<T, C, S> = current::Config<T, JournalConfig<C>, S, NonZeroUsize>;
 
     /// Convenience type aliases for 256 partitions (P=1).
     pub mod p256 {

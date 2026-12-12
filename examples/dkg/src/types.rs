@@ -8,8 +8,11 @@ use commonware_codec::{
 };
 use commonware_consensus::{
     Block as ConsensusBlock, BoundedBlock, CertifiableBlock, Epochable, Heightable, Reporter,
-    marshal::{self, Update, standard::Standard},
-    simplex::{self, types::Context},
+    simplex::{
+        self,
+        marshal::{self, Update, standard::Standard},
+        types::Context,
+    },
     types::{Epoch, Height, Round, View},
 };
 use commonware_cryptography::{
@@ -38,9 +41,9 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{BufMut, Quota, buffer::paged::CacheRef};
 use commonware_storage::{
     Context as StorageContext,
-    journal::contiguous::fixed::Config as FixedLogConfig,
+    journal::{authenticated::Config as MerkleConfig, contiguous::fixed::Config as FixedLogConfig},
     metadata::{self, Metadata},
-    mmr::{self, Location, full::Config as MmrJournalConfig},
+    mmr::{self, Location},
     qmdb::{any::unordered::fixed, sync::Target},
     translator::TwoCap,
 };
@@ -336,7 +339,7 @@ impl RegistrarTrait for Registrar {
 #[derive(Clone)]
 pub struct Participants {
     ordered: Arc<Vec<ed25519::PublicKey>>,
-    committee_size: usize,
+    committee_size: NonZeroUsize,
 }
 
 impl Participants {
@@ -353,7 +356,7 @@ impl Participants {
     /// at offset `epoch % participants.len()` with wraparound.
     pub fn get(&self, epoch: Epoch) -> Set<ed25519::PublicKey> {
         let offset = epoch.get() as usize % self.ordered.len();
-        let players = (0..self.committee_size)
+        let players = (0..self.committee_size.get())
             .map(|i| self.ordered[(offset + i) % self.ordered.len()].clone());
         Set::from_iter_dedup(players)
     }
@@ -567,14 +570,11 @@ impl<E: StorageContext> dkg::SecretStore for Secrets<E> {
 /// Application QMDB config with partitions derived from `prefix`.
 pub fn db_config(prefix: &str, page_cache: CacheRef) -> fixed::Config<TwoCap, Sequential> {
     fixed::Config {
-        merkle: MmrJournalConfig {
-            journal_partition: format!("{prefix}-qmdb-mmr-journal"),
-            metadata_partition: format!("{prefix}-qmdb-mmr-metadata"),
-            items_per_blob: NZU64!(11),
-            write_buffer: IO_BUFFER_SIZE,
+        merkle: MerkleConfig {
+            partition: format!("{prefix}-qmdb-mmr-metadata"),
             replay_buffer: IO_BUFFER_SIZE,
             strategy: Sequential,
-            page_cache: page_cache.clone(),
+            resident_height: Default::default(),
         },
         log: FixedLogConfig {
             partition: format!("{prefix}-qmdb-log-journal"),
@@ -586,7 +586,7 @@ pub fn db_config(prefix: &str, page_cache: CacheRef) -> fixed::Config<TwoCap, Se
         translator: TwoCap,
         init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
-        init_concurrency: (),
+        init_concurrency: NZUsize!(2),
     }
 }
 
@@ -759,7 +759,7 @@ mod tests {
         let participants = keys(4);
         let config = NetworkConfig {
             participants: participants.clone(),
-            committee_size: 3,
+            committee_size: NZUsize!(3),
             peers: Vec::new(),
         };
         let provider = Participants::new(&config).unwrap();
@@ -777,7 +777,7 @@ mod tests {
     fn invalid_committee_size_rejected() {
         let config = NetworkConfig {
             participants: keys(2),
-            committee_size: 3,
+            committee_size: NZUsize!(3),
             peers: Vec::new(),
         };
         assert!(Participants::new(&config).is_err());

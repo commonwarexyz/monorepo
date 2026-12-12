@@ -12,9 +12,15 @@ use commonware_utils::{
     channel::{fallible::OneshotExt, oneshot},
     sync::Mutex,
 };
+use futures::{
+    StreamExt as _,
+    future::{self, Either},
+    stream,
+};
 use governor::clock::{Clock as GovernorClock, ReasonablyRealtime};
 use rand::{TryCryptoRng, TryRng};
 use std::{
+    collections::VecDeque,
     future::{Future, poll_fn},
     mem,
     sync::Arc,
@@ -23,7 +29,7 @@ use std::{
 
 cfg_if::cfg_if! {
     if #[cfg(any(test, feature = "test-utils"))] {
-        use crate::{IoBufMut, utils::reschedule};
+        use crate::utils::reschedule;
         use futures::poll;
         use std::sync::atomic::{AtomicUsize, Ordering};
     }
@@ -86,6 +92,7 @@ impl crate::Storage for Storage {
         let opened = self.opens.open(
             partition,
             name,
+            || {},
             self.inner.open_versioned(partition, name, versions),
         )?;
         Ok(opened.finish())
@@ -571,10 +578,73 @@ macro_rules! forward_context {
     };
 }
 
+/// Forwards [crate::Storage::remove], [crate::Storage::start_remove_many], and
+/// [crate::Storage::scan] to the wrapped context, inside the [crate::Storage] impl of a test
+/// context wrapper.
+macro_rules! forward_remove_and_scan {
+    () => {
+        async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
+            self.inner.remove(partition, name).await
+        }
+
+        async fn start_remove_many(
+            &self,
+            removals: Vec<(String, Vec<u8>)>,
+            after: Option<crate::Removal>,
+        ) -> crate::Removal {
+            self.inner.start_remove_many(removals, after).await
+        }
+
+        async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
+            self.inner.scan(partition).await
+        }
+    };
+}
+
 #[cfg(any(test, feature = "test-utils"))]
 mod read_gate;
 #[cfg(any(test, feature = "test-utils"))]
 pub use read_gate::{ReadGate, ReadGateBlob, ReadGateContext};
+
+/// Forwards [Spawner] to the wrapped context for test context wrappers with one extra field
+/// (named by the second argument), which spawned tasks inherit.
+macro_rules! forward_spawner {
+    ($wrapper:ident, $field:ident) => {
+        impl<E: Spawner> Spawner for $wrapper<E> {
+            fn shared(mut self, blocking: bool) -> Self {
+                self.inner = self.inner.shared(blocking);
+                self
+            }
+
+            fn dedicated(mut self) -> Self {
+                self.inner = self.inner.dedicated();
+                self
+            }
+
+            fn spawn<F, Fut, T>(self, f: F) -> Handle<T>
+            where
+                F: FnOnce(Self) -> Fut + Send + 'static,
+                Fut: Future<Output = T> + Send + 'static,
+                T: Send + 'static,
+            {
+                let $field = self.$field;
+                self.inner.spawn(move |inner| f(Self { inner, $field }))
+            }
+
+            async fn stop(
+                self,
+                value: i32,
+                timeout: Option<std::time::Duration>,
+            ) -> Result<(), Error> {
+                self.inner.stop(value, timeout).await
+            }
+
+            fn stopped(&self) -> Signal {
+                self.inner.stopped()
+            }
+        }
+    };
+}
 
 /// Snapshot of the options observed by a [RecordingContext] or [RecordingBlob].
 #[cfg(any(test, feature = "test-utils"))]
@@ -587,6 +657,8 @@ pub struct RecordingSnapshot {
     pub batches: Vec<usize>,
     /// Options supplied to write operations, in call order.
     pub writes: Vec<WriteOptions>,
+    /// Successful removals as `(partition, name)` pairs, in completion order.
+    pub removes: Vec<(String, Option<Vec<u8>>)>,
 }
 
 /// Shared observations produced by recording storage wrappers.
@@ -621,9 +693,19 @@ impl Recordings {
     fn write(&self, options: WriteOptions) {
         self.state.lock().writes.push(options);
     }
+
+    fn remove(&self, partition: &str, name: Option<&[u8]>) {
+        self.state
+            .lock()
+            .removes
+            .push((partition.into(), name.map(<[u8]>::to_vec)));
+    }
 }
 
-/// Context wrapper that records options supplied to every opened blob.
+/// Context wrapper that records options supplied to every opened blob and every removal.
+///
+/// Removal batches use the default [crate::Storage::start_remove_many], which removes each blob
+/// through this wrapper's [crate::Storage::remove].
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone)]
 pub struct RecordingContext<E> {
@@ -652,35 +734,7 @@ impl<E> RecordingContext<E> {
 forward_context!(RecordingContext, recordings);
 
 #[cfg(any(test, feature = "test-utils"))]
-impl<E: Spawner> Spawner for RecordingContext<E> {
-    fn shared(mut self, blocking: bool) -> Self {
-        self.inner = self.inner.shared(blocking);
-        self
-    }
-
-    fn dedicated(mut self) -> Self {
-        self.inner = self.inner.dedicated();
-        self
-    }
-
-    fn spawn<F, Fut, T>(self, f: F) -> Handle<T>
-    where
-        F: FnOnce(Self) -> Fut + Send + 'static,
-        Fut: Future<Output = T> + Send + 'static,
-        T: Send + 'static,
-    {
-        let recordings = self.recordings;
-        self.inner.spawn(move |inner| f(Self { inner, recordings }))
-    }
-
-    async fn stop(self, value: i32, timeout: Option<std::time::Duration>) -> Result<(), Error> {
-        self.inner.stop(value, timeout).await
-    }
-
-    fn stopped(&self) -> Signal {
-        self.inner.stopped()
-    }
-}
+forward_spawner!(RecordingContext, recordings);
 
 #[cfg(any(test, feature = "test-utils"))]
 impl<E: crate::Storage> crate::Storage for RecordingContext<E> {
@@ -704,7 +758,9 @@ impl<E: crate::Storage> crate::Storage for RecordingContext<E> {
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
-        self.inner.remove(partition, name).await
+        self.inner.remove(partition, name).await?;
+        self.recordings.remove(partition, name);
+        Ok(())
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
@@ -803,29 +859,10 @@ impl<B> MigratingReadBlob<B> {
     pub fn reads(&self) -> usize {
         self.reads.load(Ordering::Relaxed)
     }
-}
 
-#[cfg(any(test, feature = "test-utils"))]
-impl<B: Blob> Blob for MigratingReadBlob<B> {
-    async fn read_at(
-        &self,
-        offset: u64,
-        len: usize,
-        options: ReadOptions,
-    ) -> Result<IoBufsMut, Error> {
-        self.read_at_buf(offset, len, IoBufMut::with_capacity(len), options)
-            .await
-    }
-
-    async fn read_at_buf(
-        &self,
-        offset: u64,
-        len: usize,
-        bufs: impl Into<IoBufsMut> + Send,
-        options: ReadOptions,
-    ) -> Result<IoBufsMut, Error> {
+    async fn handoff<T>(&self, read: impl Future<Output = T>) -> T {
         self.reads.fetch_add(1, Ordering::Relaxed);
-        let mut read = Box::pin(self.inner.read_at_buf(offset, len, bufs, options));
+        let mut read = Box::pin(read);
 
         // Capture exactly one backend poll, then yield before exposing its result. Requiring a
         // pending result lets a test establish that a task handoff carries unresolved backend I/O.
@@ -842,6 +879,209 @@ impl<B: Blob> Blob for MigratingReadBlob<B> {
             Poll::Ready(result) => result,
             Poll::Pending => read.await,
         }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl<B: Blob> Blob for MigratingReadBlob<B> {
+    async fn read_at(
+        &self,
+        offset: u64,
+        len: usize,
+        options: ReadOptions,
+    ) -> Result<IoBufsMut, Error> {
+        self.handoff(self.inner.read_at(offset, len, options)).await
+    }
+
+    async fn read_at_buf(
+        &self,
+        offset: u64,
+        len: usize,
+        bufs: impl Into<IoBufsMut> + Send,
+        options: ReadOptions,
+    ) -> Result<IoBufsMut, Error> {
+        self.handoff(self.inner.read_at_buf(offset, len, bufs, options))
+            .await
+    }
+
+    async fn write_at(
+        &self,
+        offset: u64,
+        bufs: impl Into<IoBufs> + Send,
+        options: WriteOptions,
+    ) -> Result<(), Error> {
+        self.inner.write_at(offset, bufs, options).await
+    }
+
+    async fn resize(&self, len: u64) -> Result<(), Error> {
+        self.inner.resize(len).await
+    }
+
+    async fn sync(&self) -> Result<(), Error> {
+        self.inner.sync().await
+    }
+
+    async fn start_sync(&self) -> Handle<()> {
+        self.inner.start_sync().await
+    }
+}
+
+/// An operation held at a gate armed by [Gates::arm] until explicitly released.
+pub struct Gated {
+    /// Lets the gated operation proceed.
+    pub release: oneshot::Sender<()>,
+
+    /// Resolves once the gated operation reaches the gate.
+    pub blocked: oneshot::Receiver<()>,
+}
+
+/// Coordinates one-shot gates for the operations a wrapper intercepts: blob reads for a
+/// [DelayedReadContext] or [DelayedReadBlob], and [crate::Storage::open_versioned] for a
+/// [DelayedOpenContext].
+#[derive(Clone, Default)]
+pub struct Gates {
+    waiters: Arc<Mutex<VecDeque<GateWaiter>>>,
+}
+
+impl Gates {
+    /// Blocks the next gated operation and returns handles for observing and releasing it.
+    pub fn arm(&self) -> Gated {
+        let (release, release_rx) = oneshot::channel();
+        let (entered, blocked) = oneshot::channel();
+        self.waiters.lock().push_back(GateWaiter {
+            entered,
+            release: release_rx,
+        });
+        Gated { release, blocked }
+    }
+
+    async fn wait(&self) -> Result<(), Error> {
+        let Some(waiter) = self.waiters.lock().pop_front() else {
+            return Ok(());
+        };
+        waiter.entered.send_lossy(());
+        waiter.release.await.map_err(|_| Error::Closed)
+    }
+}
+
+struct GateWaiter {
+    entered: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+/// Context wrapper that can gate the next [crate::Storage::open_versioned] call in tests.
+#[derive(Clone)]
+pub struct DelayedOpenContext<E> {
+    pub inner: E,
+    pub pending: Gates,
+}
+
+forward_context!(DelayedOpenContext, pending);
+
+forward_spawner!(DelayedOpenContext, pending);
+
+impl<E: crate::Storage> crate::Storage for DelayedOpenContext<E> {
+    type Blob = E::Blob;
+
+    async fn open_versioned(
+        &self,
+        partition: &str,
+        name: &[u8],
+        versions: std::ops::RangeInclusive<BlobVersion>,
+    ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        self.pending.wait().await?;
+        self.inner.open_versioned(partition, name, versions).await
+    }
+
+    forward_remove_and_scan!();
+}
+
+/// Context wrapper whose blobs can gate the next [Blob] read in tests.
+#[derive(Clone)]
+pub struct DelayedReadContext<E> {
+    pub inner: E,
+    pub pending: Gates,
+}
+
+forward_context!(DelayedReadContext, pending);
+
+forward_spawner!(DelayedReadContext, pending);
+
+impl<E: crate::Storage> crate::Storage for DelayedReadContext<E> {
+    type Blob = DelayedReadBlob<E::Blob>;
+
+    async fn open_versioned(
+        &self,
+        partition: &str,
+        name: &[u8],
+        versions: std::ops::RangeInclusive<BlobVersion>,
+    ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        let (inner, len, version) = self.inner.open_versioned(partition, name, versions).await?;
+        Ok((
+            DelayedReadBlob {
+                inner,
+                pending: self.pending.clone(),
+            },
+            len,
+            version,
+        ))
+    }
+
+    forward_remove_and_scan!();
+}
+
+/// Blob wrapper that can gate the next read before accessing the inner blob.
+///
+/// A batched read waits at one gate for all of its ranges, then reads them through the inner
+/// blob's batched path.
+#[derive(Clone)]
+pub struct DelayedReadBlob<B> {
+    inner: B,
+    pending: Gates,
+}
+
+impl<B: Blob> Blob for DelayedReadBlob<B> {
+    async fn read_at_buf(
+        &self,
+        offset: u64,
+        len: usize,
+        bufs: impl Into<IoBufsMut> + Send,
+        options: ReadOptions,
+    ) -> Result<IoBufsMut, Error> {
+        self.pending.wait().await?;
+        self.inner.read_at_buf(offset, len, bufs, options).await
+    }
+
+    async fn read_at(
+        &self,
+        offset: u64,
+        len: usize,
+        options: ReadOptions,
+    ) -> Result<IoBufsMut, Error> {
+        self.pending.wait().await?;
+        self.inner.read_at(offset, len, options).await
+    }
+
+    fn read_many(
+        &self,
+        ranges: &[(u64, usize)],
+        options: ReadOptions,
+    ) -> impl futures::Stream<Item = Result<(usize, IoBufsMut), Error>> + Send {
+        stream::once(self.pending.wait()).flat_map(move |gate| match gate {
+            Ok(()) => Either::Left(self.inner.read_many(ranges, options)),
+            Err(err) => Either::Right(stream::once(future::ready(Err(err)))),
+        })
+    }
+
+    async fn start_read_many(
+        &self,
+        ranges: &[(u64, usize)],
+        options: ReadOptions,
+    ) -> Handle<Vec<IoBufsMut>> {
+        if let Err(err) = self.pending.wait().await {
+            return Handle::ready(Err(err));
+        }
+        self.inner.start_read_many(ranges, options).await
     }
 
     async fn write_at(
@@ -875,35 +1115,7 @@ pub struct DelayedSyncContext<E> {
 
 forward_context!(DelayedSyncContext, pending);
 
-impl<E: Spawner> Spawner for DelayedSyncContext<E> {
-    fn shared(mut self, blocking: bool) -> Self {
-        self.inner = self.inner.shared(blocking);
-        self
-    }
-
-    fn dedicated(mut self) -> Self {
-        self.inner = self.inner.dedicated();
-        self
-    }
-
-    fn spawn<F, Fut, T>(self, f: F) -> Handle<T>
-    where
-        F: FnOnce(Self) -> Fut + Send + 'static,
-        Fut: Future<Output = T> + Send + 'static,
-        T: Send + 'static,
-    {
-        let pending = self.pending;
-        self.inner.spawn(move |inner| f(Self { inner, pending }))
-    }
-
-    async fn stop(self, value: i32, timeout: Option<std::time::Duration>) -> Result<(), Error> {
-        self.inner.stop(value, timeout).await
-    }
-
-    fn stopped(&self) -> Signal {
-        self.inner.stopped()
-    }
-}
+forward_spawner!(DelayedSyncContext, pending);
 
 impl<E: crate::Storage> crate::Storage for DelayedSyncContext<E> {
     type Blob = DelayedSyncBlob<E::Blob>;
@@ -925,12 +1137,142 @@ impl<E: crate::Storage> crate::Storage for DelayedSyncContext<E> {
         ))
     }
 
+    forward_remove_and_scan!();
+}
+
+/// Removal batches parked by a [DeferredRemoveContext] until a test releases them.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Clone, Default)]
+pub struct DeferredRemoves {
+    batches: Arc<Mutex<VecDeque<DeferredBatch>>>,
+}
+
+/// A parked removal batch, the removal it follows, and the sender completing it.
+#[cfg(any(test, feature = "test-utils"))]
+type DeferredBatch = (
+    Vec<(String, Vec<u8>)>,
+    Option<crate::Removal>,
+    oneshot::Sender<Result<(), Error>>,
+);
+
+#[cfg(any(test, feature = "test-utils"))]
+impl DeferredRemoves {
+    /// Return the number of parked batches.
+    pub fn len(&self) -> usize {
+        self.batches.lock().len()
+    }
+
+    /// Return whether no batch is parked.
+    pub fn is_empty(&self) -> bool {
+        self.batches.lock().is_empty()
+    }
+
+    /// Return, for each parked batch oldest first, whether it was submitted with a batch to
+    /// follow.
+    pub fn follows(&self) -> Vec<bool> {
+        self.batches
+            .lock()
+            .iter()
+            .map(|(_, after, _)| after.is_some())
+            .collect()
+    }
+
+    /// Run every parked batch through `storage` in submission order, completing its removal.
+    ///
+    /// `storage` must be the context the [DeferredRemoveContext] wraps, or one beneath it. Given
+    /// the deferring context or a wrapper that forwards batches to it, the batch is parked again
+    /// and this call never returns.
+    pub async fn release<S: crate::Storage>(&self, storage: &S) {
+        while self.release_one(storage).await {}
+    }
+
+    /// Run the oldest parked batch through `storage`, completing its removal. Returns false if no
+    /// batch is parked. `storage` is as in [Self::release].
+    pub async fn release_one<S: crate::Storage>(&self, storage: &S) -> bool {
+        let Some((removals, after, done)) = self.batches.lock().pop_front() else {
+            return false;
+        };
+        done.send_lossy(storage.start_remove_many(removals, after).await.await);
+        true
+    }
+}
+
+/// Context wrapper that parks every [crate::Storage::start_remove_many] batch until its
+/// [DeferredRemoves] releases it, simulating deletions still in flight at a crash. A batch naming
+/// an invalid partition fails at submission instead.
+///
+/// Open, scan, and remove go straight to the wrapped context without waiting for parked batches,
+/// so this wrapper does not model the runtime's ordering. A released batch waits for its `after`,
+/// so batches must be released in dependency order.
+///
+/// A wrapper around this one that removes a batch's blobs through its own
+/// [crate::Storage::remove], as [RecordingContext] and [MutationFaultContext] do, hands this
+/// context no batch to park. Put this wrapper outside those.
+#[cfg(any(test, feature = "test-utils"))]
+#[derive(Clone)]
+pub struct DeferredRemoveContext<E> {
+    /// Wrapped context.
+    pub inner: E,
+    /// Parked removal batches shared by this context and its children.
+    pub removes: DeferredRemoves,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl<E> DeferredRemoveContext<E> {
+    /// Wrap `inner` and return both the context and its parked batches.
+    pub fn new(inner: E) -> (Self, DeferredRemoves) {
+        let removes = DeferredRemoves::default();
+        (
+            Self {
+                inner,
+                removes: removes.clone(),
+            },
+            removes,
+        )
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+forward_context!(DeferredRemoveContext, removes);
+
+#[cfg(any(test, feature = "test-utils"))]
+forward_spawner!(DeferredRemoveContext, removes);
+
+#[cfg(any(test, feature = "test-utils"))]
+impl<E: crate::Storage> crate::Storage for DeferredRemoveContext<E> {
+    type Blob = E::Blob;
+
+    async fn open_versioned(
+        &self,
+        partition: &str,
+        name: &[u8],
+        versions: std::ops::RangeInclusive<BlobVersion>,
+    ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        self.inner.open_versioned(partition, name, versions).await
+    }
+
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
         self.inner.remove(partition, name).await
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
         self.inner.scan(partition).await
+    }
+
+    async fn start_remove_many(
+        &self,
+        removals: Vec<(String, Vec<u8>)>,
+        after: Option<crate::Removal>,
+    ) -> crate::Removal {
+        if let Err(error) = crate::storage::validate_removals(&removals) {
+            return crate::Removal::ready(Err(error));
+        }
+        let (sender, receiver) = oneshot::channel();
+        self.removes
+            .batches
+            .lock()
+            .push_back((removals, after, sender));
+        crate::Removal::submitted(Handle::from_receiver(receiver))
     }
 }
 
@@ -983,7 +1325,8 @@ impl<B: Blob> Blob for DelayedSyncBlob<B> {
         bufs: impl Into<IoBufs> + Send,
         options: WriteOptions,
     ) -> Result<(), Error> {
-        if !options.contains(WriteOptions::SYNC) || !self.pending.tracking() {
+        let bufs = bufs.into();
+        if bufs.is_empty() || !options.contains(WriteOptions::SYNC) || !self.pending.tracking() {
             return self.inner.write_at(offset, bufs, options).await;
         }
         self.inner
@@ -1190,8 +1533,12 @@ impl PendingSyncs {
     }
 }
 
-/// Controls a [WriteFaultContext]: while armed, every `write_at` fails with an
-/// injected error. Successful writes are counted.
+/// Controls a [WriteFaultContext]: while armed, every non-empty `write_at` within the
+/// signed file extent fails with an injected error. Successful such writes are counted.
+///
+/// Because the wrapper does not inspect the inner blob's header size, a write ending within a
+/// header's length below `i64::MAX` is still faulted rather than returning
+/// [Error::OffsetOverflow].
 #[derive(Clone, Default)]
 pub struct WriteFaults {
     state: Arc<Mutex<WriteFaultState>>,
@@ -1264,13 +1611,7 @@ impl<E: crate::Storage> crate::Storage for WriteFaultContext<E> {
         ))
     }
 
-    async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
-        self.inner.remove(partition, name).await
-    }
-
-    async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
-        self.inner.scan(partition).await
-    }
+    forward_remove_and_scan!();
 }
 
 /// Blob wrapper that fails `write_at` while its [WriteFaults] is armed.
@@ -1305,6 +1646,15 @@ impl<B: Blob> Blob for WriteFaultBlob<B> {
         bufs: impl Into<IoBufs> + Send,
         options: WriteOptions,
     ) -> Result<(), Error> {
+        let bufs = bufs.into();
+        let len = bufs.len() as u64;
+        if len == 0
+            || offset
+                .checked_add(len)
+                .is_none_or(|end| end > i64::MAX as u64)
+        {
+            return self.inner.write_at(offset, bufs, options).await;
+        }
         self.faults.check()?;
         self.inner.write_at(offset, bufs, options).await?;
         self.faults.note();
@@ -1353,13 +1703,7 @@ impl<E: crate::Storage> crate::Storage for SyncFaultContext<E> {
         ))
     }
 
-    async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
-        self.inner.remove(partition, name).await
-    }
-
-    async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
-        self.inner.scan(partition).await
-    }
+    forward_remove_and_scan!();
 }
 
 /// Blob wrapper that fails `sync` and `start_sync` when marked faulty.
@@ -1420,7 +1764,10 @@ impl<B: Blob> Blob for SyncFaultBlob<B> {
 /// Controls a [MutationFaultContext]: after a set number of mutating operations succeed, every
 /// later one fails with an injected error or never completes.
 ///
-/// A mutating operation is a blob creation, write, resize, sync, started sync, or removal.
+/// A mutating operation is a blob creation, nonempty write, resize, sync, started sync, or removal.
+/// Because the wrapper does not inspect the inner blob's header size, a write or resize ending
+/// within a header's length below `i64::MAX` still counts against the allowance rather than
+/// returning [Error::OffsetOverflow].
 #[derive(Clone, Default)]
 pub struct MutationFaults {
     state: Arc<Mutex<MutationFaultState>>,
@@ -1499,6 +1846,9 @@ impl MutationFaults {
 /// Context wrapper whose mutating storage operations fail or park once the shared
 /// [MutationFaults] has let its allowed number succeed. Such an operation never reaches the
 /// wrapped storage.
+///
+/// Removal batches use the default [crate::Storage::start_remove_many], which removes each blob
+/// through this wrapper's [crate::Storage::remove].
 #[derive(Clone)]
 pub struct MutationFaultContext<E> {
     pub inner: E,
@@ -1546,6 +1896,7 @@ impl<E: crate::Storage> crate::Storage for MutationFaultContext<E> {
         name: &[u8],
         versions: std::ops::RangeInclusive<BlobVersion>,
     ) -> Result<(Self::Blob, u64, BlobVersion), Error> {
+        crate::storage::validate_names(partition, Some(name))?;
         // Opening a blob that is not stored creates it. Creation is a mutation.
         let stored = match self.inner.scan(partition).await {
             Ok(names) => names.iter().any(|stored| stored == name),
@@ -1567,6 +1918,7 @@ impl<E: crate::Storage> crate::Storage for MutationFaultContext<E> {
     }
 
     async fn remove(&self, partition: &str, name: Option<&[u8]>) -> Result<(), Error> {
+        crate::storage::validate_names(partition, name)?;
         self.faults.check().await?;
         self.inner.remove(partition, name).await
     }
@@ -1608,12 +1960,22 @@ impl<B: Blob> Blob for MutationFaultBlob<B> {
         bufs: impl Into<IoBufs> + Send,
         options: WriteOptions,
     ) -> Result<(), Error> {
-        self.faults.check().await?;
+        let bufs = bufs.into();
+        let len = bufs.len() as u64;
+        if len > 0
+            && offset
+                .checked_add(len)
+                .is_some_and(|end| end <= i64::MAX as u64)
+        {
+            self.faults.check().await?;
+        }
         self.inner.write_at(offset, bufs, options).await
     }
 
     async fn resize(&self, len: u64) -> Result<(), Error> {
-        self.faults.check().await?;
+        if len <= i64::MAX as u64 {
+            self.faults.check().await?;
+        }
         self.inner.resize(len).await
     }
 
@@ -1634,8 +1996,21 @@ impl<B: Blob> Blob for MutationFaultBlob<B> {
 mod tests {
     use super::*;
     use crate::{Clock, IoBufMut, Runner, Sink, Spawner, Storage as _, Stream, deterministic};
+    use commonware_formatting::hex;
     use commonware_macros::select;
     use std::{thread::sleep, time::Duration};
+
+    #[test]
+    fn migrating_read_preserves_range_errors() {
+        deterministic::Runner::default().start(|context| async move {
+            let (blob, _) = context.open("partition", b"blob").await.unwrap();
+            let blob = MigratingReadBlob::new(blob, false);
+            assert!(matches!(
+                blob.read_at(0, usize::MAX, ReadOptions::default()).await,
+                Err(Error::OffsetOverflow)
+            ));
+        });
+    }
 
     #[test]
     fn mutation_faults_fail_after_allowed_operations() {
@@ -1649,10 +2024,17 @@ mod tests {
 
             // Two mutations succeed, then every later one fails, whatever its kind.
             faults.allow(2);
+            blob.write_at(8, b"", WriteOptions::default())
+                .await
+                .unwrap();
             blob.write_at(0, b"data", WriteOptions::default())
                 .await
                 .unwrap();
             blob.sync().await.unwrap();
+            assert!(matches!(
+                blob.write_at(u64::MAX, b"", WriteOptions::SYNC).await,
+                Err(Error::OffsetOverflow)
+            ));
             assert!(!faults.failed());
             assert!(blob.resize(2).await.is_err());
             assert!(faults.failed());
@@ -1696,6 +2078,8 @@ mod tests {
             blob.write_at(0, b"data", WriteOptions::default())
                 .await
                 .unwrap();
+            let mut empty = Box::pin(blob.write_at(8, b"", WriteOptions::SYNC));
+            assert!(matches!(poll!(empty.as_mut()), Poll::Ready(Ok(()))));
             assert!(!faults.parked());
             let mut resize = Box::pin(blob.resize(2));
             assert!(poll!(resize.as_mut()).is_pending());
@@ -1737,10 +2121,137 @@ mod tests {
                     reads: vec![ReadOptions::DONT_CACHE, ReadOptions::default()],
                     batches: Vec::new(),
                     writes: vec![WriteOptions::DONT_CACHE],
+                    removes: Vec::new(),
                 }
             );
             recordings.clear();
             assert_eq!(recordings.snapshot(), RecordingSnapshot::default());
+        });
+    }
+
+    /// Batches parked through a context and its child keep their submission order and lineage
+    /// until released. A failure reaches the batch that follows it, and a batch whose caller
+    /// dropped its handle still runs.
+    #[test]
+    fn deferred_remove_context_parks_batches_until_released() {
+        deterministic::Runner::default().start(|context| async move {
+            let storage = context.child("release");
+            let (context, removes) = DeferredRemoveContext::new(context);
+            let child = context.child("child");
+            for name in [b"a", b"b", b"c"] {
+                drop(context.open("deferred", name).await.unwrap());
+            }
+            let batch = |names: &[&[u8]]| -> Vec<(String, Vec<u8>)> {
+                names
+                    .iter()
+                    .map(|name| ("deferred".to_string(), name.to_vec()))
+                    .collect()
+            };
+            let missing = |result: Option<Result<(), Error>>| {
+                matches!(result, Some(Err(Error::BlobMissing(partition, name)))
+                    if partition == "deferred" && name == hex(b"missing"))
+            };
+
+            // Park a failing batch, a batch following it through the child, and a batch whose
+            // handle is dropped. Nothing runs yet.
+            let failing = context
+                .start_remove_many(batch(&[b"a", b"missing"]), None)
+                .await;
+            let following = child
+                .start_remove_many(batch(&[b"b"]), Some(failing.clone()))
+                .await;
+            drop(context.start_remove_many(batch(&[b"c"]), None).await);
+            assert_eq!(removes.len(), 3);
+            assert_eq!(removes.follows(), vec![false, true, false]);
+            assert!(failing.peek().is_none() && following.peek().is_none());
+            assert_eq!(context.scan("deferred").await.unwrap().len(), 3);
+
+            // A batch naming an invalid partition fails at submission and is not parked.
+            let invalid = context
+                .start_remove_many(vec![("invalid/partition".into(), b"a".to_vec())], None)
+                .await;
+            assert!(matches!(
+                invalid.peek(),
+                Some(Err(Error::PartitionNameInvalid(_)))
+            ));
+            assert_eq!(removes.len(), 3);
+
+            // Release in submission order. The failing batch stops at its missing blob.
+            assert!(removes.release_one(&storage).await);
+            assert!(missing(failing.peek()));
+            assert_eq!(
+                context.scan("deferred").await.unwrap(),
+                vec![b"b".to_vec(), b"c".to_vec()]
+            );
+
+            // The following batch reports the same failure and removes nothing.
+            assert!(removes.release_one(&storage).await);
+            assert!(missing(following.peek()));
+
+            // The batch with no remaining handle still runs.
+            removes.release(&storage).await;
+            assert!(removes.is_empty());
+            assert!(!removes.release_one(&storage).await);
+            assert_eq!(context.scan("deferred").await.unwrap(), vec![b"b".to_vec()]);
+        });
+    }
+
+    /// A wrapper that does not intercept removal hands a batch to the context it wraps, so a
+    /// deferring context parks the batch wherever it sits in the nesting.
+    #[test]
+    fn pass_through_context_forwards_batches() {
+        deterministic::Runner::default().start(|context| async move {
+            let (deferred, removes) = DeferredRemoveContext::new(context.child("deferred"));
+            let outer = SyncFaultContext {
+                inner: deferred,
+                fail_partition: "none".into(),
+            };
+            drop(outer.open("forwarded", b"a").await.unwrap());
+
+            // The batch reaches the deferring context, which parks it.
+            let batch = vec![("forwarded".to_string(), b"a".to_vec())];
+            let removal = outer.start_remove_many(batch, None).await;
+            assert_eq!(removes.len(), 1);
+            assert!(removal.peek().is_none());
+            assert_eq!(outer.scan("forwarded").await.unwrap().len(), 1);
+
+            // Releasing it removes the blob.
+            removes.release(&context).await;
+            removal.await.unwrap();
+            assert!(outer.scan("forwarded").await.unwrap().is_empty());
+        });
+    }
+
+    /// A recording context records each successful named and whole-partition removal, including
+    /// those of a batch, and no failed one.
+    #[test]
+    fn recording_context_records_successful_removals() {
+        deterministic::Runner::default().start(|context| async move {
+            let (context, recordings) = RecordingContext::new(context);
+            for (partition, name) in [("recording", b"a"), ("recording", b"b"), ("other", b"a")] {
+                drop(context.open(partition, name).await.unwrap());
+            }
+
+            context.remove("recording", Some(b"a")).await.unwrap();
+            assert!(context.remove("recording", Some(b"missing")).await.is_err());
+            context
+                .start_remove_many(vec![("recording".into(), b"b".to_vec())], None)
+                .await
+                .await
+                .unwrap();
+            context.remove("other", None).await.unwrap();
+            assert!(context.remove("other", None).await.is_err());
+
+            assert_eq!(
+                recordings.snapshot().removes,
+                vec![
+                    ("recording".to_string(), Some(b"a".to_vec())),
+                    ("recording".to_string(), Some(b"b".to_vec())),
+                    ("other".to_string(), None),
+                ]
+            );
+            recordings.clear();
+            assert!(recordings.snapshot().removes.is_empty());
         });
     }
 
@@ -1770,8 +2281,188 @@ mod tests {
                 reads: vec![ReadOptions::DONT_CACHE, ReadOptions::DONT_CACHE],
                 batches: Vec::new(),
                 writes: Vec::new(),
+                removes: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn delayed_read_blob_forwards_read_options() {
+        deterministic::Runner::default().start(|context| async move {
+            let (inner, recordings) = RecordingContext::new(context);
+            let context = DelayedReadContext {
+                inner,
+                pending: Gates::default(),
+            };
+
+            assert_read_options_forwarded(&context, &recordings, "delayed_read").await;
+        });
+    }
+
+    #[test]
+    fn delayed_read_blob_forwards_resize_and_sync() {
+        deterministic::Runner::default().start(|context| async move {
+            let context = DelayedReadContext {
+                inner: context,
+                pending: Gates::default(),
+            };
+            let (blob, _) = context.open("delayed_read_sync", b"blob").await.unwrap();
+            blob.write_at(0, b"data", WriteOptions::default())
+                .await
+                .unwrap();
+            blob.resize(2).await.unwrap();
+            blob.sync().await.unwrap();
+            blob.start_sync().await.await.unwrap();
+            let read = blob.read_at(0, 2, ReadOptions::default()).await.unwrap();
+            assert_eq!(read.coalesce(), b"da");
+        });
+    }
+
+    #[test]
+    fn delayed_read_blob_gates_a_batched_read_once() {
+        deterministic::Runner::default().start(|context| async move {
+            let (inner, recordings) = RecordingContext::new(context);
+            let gates = Gates::default();
+            let context = DelayedReadContext {
+                inner,
+                pending: gates.clone(),
+            };
+            let (blob, _) = context.open("delayed_read_many", b"blob").await.unwrap();
+            blob.write_at(0, b"data", WriteOptions::default())
+                .await
+                .unwrap();
+            recordings.clear();
+
+            // One armed gate holds every range of a batched read before any reaches storage.
+            let Gated { release, blocked } = gates.arm();
+            let read = blob
+                .read_many(&[(0, 2), (2, 2)], ReadOptions::default())
+                .collect::<Vec<_>>();
+            let control = async {
+                blocked.await.unwrap();
+                assert_eq!(recordings.snapshot(), RecordingSnapshot::default());
+                release.send(()).unwrap();
+            };
+            let (mut reads, ()) = futures::join!(read, control);
+            reads.sort_by_key(|read| read.as_ref().map(|(index, _)| *index).ok());
+            let reads = reads
+                .into_iter()
+                .map(|read| read.map(|(_, bufs)| bufs.coalesce()))
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(reads, [b"da".as_slice(), b"ta".as_slice()]);
+            assert_eq!(recordings.snapshot().batches, vec![2]);
+            recordings.clear();
+
+            // A started batch waits at the gate the same way.
+            let Gated { release, blocked } = gates.arm();
+            let read = async {
+                blob.start_read_many(&[(0, 4)], ReadOptions::default())
+                    .await
+                    .await
+            };
+            let control = async {
+                blocked.await.unwrap();
+                assert_eq!(recordings.snapshot(), RecordingSnapshot::default());
+                release.send(()).unwrap();
+            };
+            let (reads, ()) = futures::join!(read, control);
+            let mut reads = reads.unwrap().into_iter();
+            assert_eq!(reads.next().unwrap().coalesce(), b"data");
+            assert!(reads.next().is_none());
+            assert_eq!(recordings.snapshot().batches, vec![1]);
+
+            // Dropping the release fails the gated batch.
+            let Gated {
+                release,
+                blocked: _blocked,
+            } = gates.arm();
+            drop(release);
+            let reads = blob
+                .read_many(&[(0, 2), (2, 2)], ReadOptions::default())
+                .collect::<Vec<_>>()
+                .await;
+            assert!(matches!(reads.as_slice(), [Err(Error::Closed)]));
+        });
+    }
+
+    #[test]
+    fn delayed_open_context_gates_the_next_open() {
+        deterministic::Runner::default().start(|context| async move {
+            let gates = Gates::default();
+            let context = DelayedOpenContext {
+                inner: context,
+                pending: gates.clone(),
+            };
+
+            // An open with no armed gate proceeds at once.
+            drop(context.open("delayed_open", b"free").await.unwrap());
+
+            // An armed gate holds the next open until it is released.
+            let Gated { release, blocked } = gates.arm();
+            let handle = context.child("gated_open").spawn(|context| async move {
+                context
+                    .open("delayed_open", b"gated")
+                    .await
+                    .map(|(_, len)| len)
+            });
+            blocked.await.unwrap();
+            release.send(()).unwrap();
+            assert_eq!(handle.await.unwrap().unwrap(), 0);
+
+            // Dropping the release fails the gated open.
+            let Gated {
+                release,
+                blocked: _blocked,
+            } = gates.arm();
+            drop(release);
+            assert!(matches!(
+                context.open("delayed_open", b"closed").await,
+                Err(Error::Closed)
+            ));
+        });
+    }
+
+    #[test]
+    fn delayed_open_context_forwards_spawner_configuration() {
+        deterministic::Runner::default().start(|context| async move {
+            let context = DelayedOpenContext {
+                inner: context,
+                pending: Gates::default(),
+            };
+            let shared = context.child("shared").shared(true).spawn(|_| async { 1 });
+            let dedicated = context
+                .child("dedicated")
+                .dedicated()
+                .spawn(|_| async { 2 });
+            assert_eq!(shared.await.unwrap() + dedicated.await.unwrap(), 3);
+            context.stop(0, None).await.unwrap();
+        });
+    }
+
+    #[test]
+    fn delayed_sync_blob_empty_sync_write_preserves_gate() {
+        deterministic::Runner::default().start(|context| async move {
+            let (inner, _) = context.open("delayed_sync", b"blob").await.unwrap();
+            let (blob, pending) = DelayedSyncBlob::new(inner);
+            pending.arm();
+
+            assert!(matches!(
+                blob.write_at(u64::MAX, b"", WriteOptions::SYNC).await,
+                Err(Error::OffsetOverflow)
+            ));
+            assert!(matches!(
+                poll!(std::pin::pin!(blob.write_at(1, b"", WriteOptions::SYNC))),
+                Poll::Ready(Ok(()))
+            ));
+            assert_eq!(pending.calls(), 0);
+
+            let mut sync = std::pin::pin!(blob.sync());
+            assert!(poll!(sync.as_mut()).is_pending());
+            assert_eq!(pending.calls(), 1);
+            next_pending_sync(&pending).release.send(Ok(())).unwrap();
+            sync.await.unwrap();
+        });
     }
 
     #[test]

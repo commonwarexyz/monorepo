@@ -113,6 +113,7 @@ where
     test_replay_at_exact_size(&indexed_factory).await;
     test_multiple_prunes(&indexed_factory).await;
     test_prune_beyond_size(&indexed_factory).await;
+    test_prune_target_matches_prune(&indexed_factory).await;
     test_persistence_basic(&indexed_factory).await;
     test_persistence_after_prune(&indexed_factory).await;
     test_read_by_position(&indexed_factory).await;
@@ -513,6 +514,50 @@ where
         .map(|_| ());
     assert!(matches!(res, Err(Error::ItemPruned(5))));
 
+    journal.destroy().await.unwrap();
+}
+
+/// Check the predicted and actual retained start for each prune request.
+pub(super) async fn assert_prune_target<J: Mutable>(mut journal: J, cases: &[(u64, u64)]) -> J {
+    for &(request, expected) in cases {
+        let start = journal.bounds().start;
+        assert_eq!(
+            journal.prune_target(request),
+            expected,
+            "prune_target({request})"
+        );
+        let advanced;
+        (journal, advanced) = journal.prune(request).await.unwrap();
+        assert_eq!(journal.bounds().start, expected, "prune({request})");
+        assert_eq!(advanced, expected > start);
+    }
+    journal
+}
+
+/// Test that [Mutable::prune_target] predicts the retained start [Mutable::prune] leaves.
+async fn test_prune_target_matches_prune<F, J>(factory: &F)
+where
+    F: Fn(String) -> BoxFuture<'static, Result<J, Error>>,
+    J: Mutable<Item = u64>,
+{
+    let mut journal = factory("prune-target".into()).await.unwrap();
+    for i in 0..45u64 {
+        (journal, _) = journal.append(&i).await.unwrap();
+    }
+    let journal = assert_prune_target(
+        journal,
+        &[
+            (0, 0),
+            (5, 0),
+            (10, 10),
+            (19, 10),
+            (20, 20),
+            (33, 30),
+            (u64::MAX, 40),
+            (45, 40),
+        ],
+    )
+    .await;
     journal.destroy().await.unwrap();
 }
 
@@ -1019,6 +1064,13 @@ where
 
     let items = journal.read_many(&[1, 4, 12]).await.unwrap();
     assert_eq!(items, vec![100, 400, 1200]);
+
+    let borrowed = [&1u64, &4, &12];
+    assert_eq!(journal.read_many(&borrowed).await.unwrap(), items);
+    assert_eq!(
+        journal.try_read_many_sync(&borrowed),
+        journal.try_read_many_sync(&[1, 4, 12])
+    );
 
     journal.destroy().await.unwrap();
 }
@@ -1989,12 +2041,16 @@ async fn test_prune_waits_for_pending_sync<F, Fut, J>(
     }
     assert!(pending.starts() > 0);
 
+    let entered = pending.entered();
     let prune = journal.prune(3);
     futures::pin_mut!(prune);
-    assert!(
-        prune.as_mut().now_or_never().is_none(),
-        "prune proceeded while the rollover sync was pending"
-    );
+    while pending.entered() == entered {
+        assert!(
+            prune.as_mut().now_or_never().is_none(),
+            "prune proceeded while the rollover sync was pending"
+        );
+        reschedule().await;
+    }
     pending.unblock();
     let (journal, _) = prune.await.unwrap();
     assert_eq!(journal.bounds(), 3..4);

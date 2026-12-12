@@ -38,17 +38,17 @@ use commonware_codec::{
 };
 use commonware_consensus::{
     Block as ConsensusBlock, BoundedBlock, CertifiableBlock, Heightable, Reporters,
-    marshal::{
-        self,
-        ancestry::Ancestry,
-        core::{Actor as MarshalActor, CommitmentFallback, Mailbox as MarshalMailbox},
-        resolver::p2p as marshal_resolver,
-        standard::{Deferred, Standard},
-    },
     simplex::{
         self,
         config::{ForwardPolicy, SkipPolicy},
         elector::RoundRobin,
+        marshal::{
+            self,
+            ancestry::Ancestry,
+            core::{Actor as MarshalActor, CommitmentFallback, Mailbox as MarshalMailbox},
+            resolver::p2p as marshal_resolver,
+            standard::{Deferred, Standard},
+        },
         types::{Context, Finalization},
     },
     types::{Epoch, Epocher as _, FixedEpocher, Height, Round, TermLength, View, ViewDelta},
@@ -79,8 +79,8 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     archive::prunable,
-    journal::contiguous::fixed::Config as FixedLogConfig,
-    mmr::{self, Location, full::Config as MmrJournalConfig},
+    journal::{authenticated::Config as MerkleConfig, contiguous::fixed::Config as FixedLogConfig},
+    mmr::{self, Location},
     qmdb::{any::unordered::fixed, sync::Target},
     translator::TwoCap,
 };
@@ -1274,14 +1274,11 @@ impl EngineDefinition for ReshareEngine {
         }
 
         let db_config = fixed::Config {
-            merkle: MmrJournalConfig {
-                journal_partition: format!("{partition_prefix}-qmdb-mmr-journal"),
-                metadata_partition: format!("{partition_prefix}-qmdb-mmr-metadata"),
-                items_per_blob: NZU64!(11),
-                write_buffer: IO_BUFFER_SIZE,
+            merkle: MerkleConfig {
+                partition: format!("{partition_prefix}-qmdb-mmr-metadata"),
                 replay_buffer: IO_BUFFER_SIZE,
                 strategy: Sequential,
-                page_cache: page_cache.clone(),
+                resident_height: Default::default(),
             },
             log: FixedLogConfig {
                 partition: format!("{partition_prefix}-qmdb-log-journal"),
@@ -1293,7 +1290,7 @@ impl EngineDefinition for ReshareEngine {
             translator: TwoCap,
             init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
-            init_concurrency: (),
+            init_concurrency: NZUsize!(2),
         };
 
         let (qmdb_resolver_actor, qmdb_sync_resolver) = qmdb_resolver::Actor::new(
@@ -1302,6 +1299,7 @@ impl EngineDefinition for ReshareEngine {
                 peer_provider: dkg_manager.clone(),
                 blocker: oracle.control(public_key.clone()),
                 database: None,
+                operation_codec_config: (),
                 mailbox_size: NZUsize!(100),
                 me: Some(public_key.clone()),
                 fetch_timeout: NZDuration!(Duration::from_secs(2)),
@@ -1439,9 +1437,9 @@ impl EngineDefinition for ReshareEngine {
                     replay_buffer: IO_BUFFER_SIZE,
                     write_buffer: IO_BUFFER_SIZE,
                     page_cache: page_cache.clone(),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_millis(500),
+                    timeout_retry: NZDuration!(Duration::from_millis(500)),
                     fetch_timeout: NZDuration!(Duration::from_secs(2)),
                     fetch_retry_delay: Duration::from_secs(2),
                     view_retention: ViewDelta::new(10),
@@ -1763,7 +1761,7 @@ pub(super) fn height_round(height: Height) -> Round {
 pub(super) fn stable_leaders() -> RoundRobin {
     RoundRobin::default().with_term(
         TermLength::new(NZU32!(2)),
-        Duration::from_secs(5),
+        NZDuration!(Duration::from_secs(5)),
         ViewDelta::new(2),
     )
 }

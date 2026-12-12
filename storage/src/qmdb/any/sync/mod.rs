@@ -1,6 +1,6 @@
 //! Shared synchronization logic for [crate::qmdb::any] databases.
 //! Contains the implementation of [crate::qmdb::sync::Database] for [Db], covering every
-//! variant (ordered/unordered, fixed/variable, any snapshot index).
+//! variant (ordered/unordered, fixed/variable, any key index).
 //!
 //! Callers verifying `any` sync proofs directly should use [`crate::qmdb::ProofExt::verify`].
 
@@ -8,9 +8,9 @@ use crate::{
     Context,
     index::{Factory as IndexFactory, Unordered},
     journal::{authenticated, contiguous::Mutable},
-    merkle::{self, Location, full},
+    merkle::{self, Location},
     qmdb::{
-        self, SnapshotBuild,
+        self, IndexBuild,
         any::{
             Config,
             db::Db,
@@ -32,23 +32,23 @@ pub(crate) mod tests;
 
 /// Shared helper to build a [Db] from sync components.
 #[allow(clippy::too_many_arguments)]
-async fn build_db<F, E, U, I, H, C, const N: usize, S>(
+async fn build_db<F, E, U, I, H, C, S>(
     context: E,
-    merkle_config: full::Config<S>,
+    merkle_config: authenticated::Config<S>,
     log: C,
     translator: I::Translator,
     pinned_nodes: Option<Vec<H::Digest>>,
     range: NonEmptyRange<Location<F>>,
     apply_batch_size: NonZeroU64,
-    init_concurrency: <I as SnapshotBuild<F>>::Concurrency,
+    init_concurrency: NonZeroUsize,
     init_buffer: NonZeroUsize,
     cache_size: Option<NonZeroUsize>,
-) -> Result<Db<F, E, C, I, H, U, N, S>, qmdb::Error<F>>
+) -> Result<Db<F, E, C, I, H, U, S>, qmdb::Error<F>>
 where
     F: merkle::Family,
     E: Context + Spawner,
     U: Update,
-    I: IndexFactory + SnapshotBuild<F>,
+    I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     C: Mutable<Item = Operation<F, U>> + 'static,
     S: Strategy,
@@ -56,33 +56,26 @@ where
 {
     let hasher = qmdb::hasher::<H>();
 
-    let merkle = full::Merkle::<F, _, _, S>::init_sync(
-        context.child("merkle"),
-        full::SyncConfig {
-            config: merkle_config,
-            range: range.clone(),
-            pinned_nodes,
-        },
-    )
-    .await?;
-
     let index = I::new(context.child("index"), translator);
 
     let log = authenticated::Journal::<F, _, _, _, S>::from_components(
-        merkle,
+        context.child("merkle"),
+        &merkle_config,
         log,
         hasher,
+        range.start(),
+        pinned_nodes.unwrap_or_default(),
         apply_batch_size,
     )
     .await?;
-    let snapshot_context = context.child("snapshot");
+    let index_context = context.child("index_build");
     // Built from the pristine context: its node is never spawn-consumed. The sync driver
     // task typically hands the finished database off; the long-lived owner re-arms with
     // set_floor_prefetch_context.
     let floor_prefetch_spawn = crate::qmdb::any::db::warm_spawner(context.child("floor_prefetch"));
     let metrics = Metrics::new(context);
     let db = Db::init_from_log(
-        snapshot_context,
+        index_context,
         index,
         log,
         None,
@@ -97,7 +90,7 @@ where
     Ok(db)
 }
 
-impl<F, E, C, I, H, U, const N: usize, S> sync::Database for Db<F, E, C, I, H, U, N, S>
+impl<F, E, C, I, H, U, S> sync::Database for Db<F, E, C, I, H, U, S>
 where
     F: merkle::Family,
     E: Context + Spawner,
@@ -107,7 +100,7 @@ where
             Config = <C as sync::Journal<F>>::Config,
         > + sync::Journal<F, Context = E, Op = Operation<F, U>>
         + 'static,
-    I: IndexFactory + SnapshotBuild<F> + Unordered<Value = Location<F>>,
+    I: IndexFactory + IndexBuild<F> + Unordered<Value = Location<F>>,
     H: Hasher,
     U: Update,
     S: Strategy,
@@ -118,12 +111,7 @@ where
     type Op = Operation<F, U>;
     type Journal = C;
     type Hasher = H;
-    type Config = Config<
-        I::Translator,
-        <C as sync::Journal<F>>::Config,
-        S,
-        <I as SnapshotBuild<F>>::Concurrency,
-    >;
+    type Config = Config<I::Translator, <C as sync::Journal<F>>::Config, S>;
     type Digest = H::Digest;
 
     async fn init(
@@ -131,70 +119,7 @@ where
         config: Self::Config,
         max_size: Option<Location<F>>,
     ) -> Result<Self, qmdb::Error<F>> {
-        crate::qmdb::any::init_with_bitmap::<F, E, U, H, I, C, S, N>(
-            context, config, None, max_size, None,
-        )
-        .await
-    }
-
-    async fn from_sync_result(
-        context: Self::Context,
-        config: Self::Config,
-        log: Self::Journal,
-        pinned_nodes: Option<Vec<Self::Digest>>,
-        range: NonEmptyRange<Location<F>>,
-        apply_batch_size: NonZeroU64,
-    ) -> Result<Self, qmdb::Error<F>> {
-        build_db::<F, _, U, _, H, _, N, _>(
-            context,
-            config.merkle,
-            log,
-            config.translator,
-            pinned_nodes,
-            range,
-            apply_batch_size,
-            config.init_concurrency,
-            config.init_buffer,
-            config.init_cache,
-        )
-        .await
-    }
-
-    async fn persist_sync_result(self) -> Result<Self, qmdb::Error<F>> {
-        Ok(self)
-    }
-
-    async fn discard_local_state(
-        context: Self::Context,
-        config: &Self::Config,
-    ) -> Result<(), qmdb::Error<F>> {
-        qmdb::sync::discard_local_state::<F, _, H, S>(context, config.merkle.clone()).await
-    }
-
-    async fn local_pinned_nodes(
-        context: Self::Context,
-        config: &Self::Config,
-        target: &qmdb::sync::Target<Self::Family, Self::Digest>,
-        journal: &Self::Journal,
-    ) -> Result<Option<Vec<Self::Digest>>, qmdb::Error<F>> {
-        if target.range.start() == Location::new(0)
-            || !qmdb::sync::journal_covers_range(journal.bounds(), &target.range)
-        {
-            return Ok(None);
-        }
-
-        // The inactivity floor is carried by the last commit operation rather than being
-        // the target range's start.
-        let inactivity_floor =
-            qmdb::find_inactivity_floor_at::<F, _>(journal, target.range.end()).await?;
-
-        qmdb::sync::local_pinned_nodes::<F, _, H, S>(
-            context,
-            config.merkle.clone(),
-            target,
-            inactivity_floor,
-        )
-        .await
+        crate::qmdb::any::init_with_bitmap(context, config, None, max_size, None).await
     }
 
     fn target(&self) -> sync::Target<F, H::Digest> {
@@ -209,5 +134,66 @@ where
         target: &sync::Target<F, H::Digest>,
     ) -> Result<Self, qmdb::Error<F>> {
         self.prune(target.range.start()).await
+    }
+}
+
+impl<F, E, C, I, H, U, S> sync::Hooks<Self> for Db<F, E, C, I, H, U, S>
+where
+    F: merkle::Family,
+    E: Context + Spawner,
+    C: crate::journal::authenticated::Backing<
+            E,
+            Item = Operation<F, U>,
+            Config = <C as sync::Journal<F>>::Config,
+        > + sync::Journal<F, Context = E, Op = Operation<F, U>>
+        + 'static,
+    I: IndexFactory + IndexBuild<F> + Unordered<Value = Location<F>>,
+    H: Hasher,
+    U: Update,
+    S: Strategy,
+    Operation<F, U>: Codec,
+{
+    async fn from_sync_result(
+        context: E,
+        config: <Self as sync::Database>::Config,
+        log: C,
+        pinned_nodes: Option<Vec<H::Digest>>,
+        range: NonEmptyRange<Location<F>>,
+        apply_batch_size: NonZeroU64,
+    ) -> Result<Self, qmdb::Error<F>> {
+        build_db::<F, _, U, _, H, _, _>(
+            context,
+            config.merkle,
+            log,
+            config.translator,
+            pinned_nodes,
+            range,
+            apply_batch_size,
+            config.init_concurrency,
+            config.init_buffer,
+            config.init_cache,
+        )
+        .await
+    }
+
+    async fn persist_sync_result(mut self) -> Result<Self, qmdb::Error<F>> {
+        self.log = self.log.persist_boundary().await?;
+        Ok(self)
+    }
+
+    async fn discard_local_state(
+        context: E,
+        config: &<Self as sync::Database>::Config,
+    ) -> Result<(), qmdb::Error<F>> {
+        Ok(authenticated::discard_frontier::<F, _, H, S>(context, &config.merkle).await?)
+    }
+
+    async fn local_pinned_nodes(
+        context: E,
+        config: &<Self as sync::Database>::Config,
+        target: &sync::Target<F, H::Digest>,
+        journal: &C,
+    ) -> Result<Option<Vec<H::Digest>>, qmdb::Error<F>> {
+        qmdb::sync::local_pinned_nodes::<F, _, H, S>(context, &config.merkle, target, journal).await
     }
 }

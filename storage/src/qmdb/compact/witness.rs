@@ -116,6 +116,7 @@ where
 }
 
 /// A witness whose commit has been checked and whose root and commit proof are derived from it.
+#[derive(Clone)]
 pub(super) struct VerifiedWitness<F: Family, D: Digest, O: Operation<F>> {
     pub(super) witness: Witness<F, D, O>,
     /// Inactivity floor declared by the commit.
@@ -241,9 +242,8 @@ where
     let last_commit_loc = size - 1;
     let inactive_peaks = F::inactive_peaks(size, inactivity_floor_loc);
     let root = mem.root(&hasher, inactive_peaks)?;
-    let pinned_nodes = F::nodes_to_pin(last_commit_loc)
-        .map(|pos| *mem.get_node_unchecked(pos))
-        .collect::<Vec<_>>();
+    let mut pinned_nodes = Vec::with_capacity(F::nodes_to_pin(last_commit_loc).count());
+    pinned_nodes.extend(F::nodes_to_pin(last_commit_loc).map(|pos| *mem.get_node_unchecked(pos)));
     let proof = mem.proof(&hasher, last_commit_loc, inactive_peaks)?;
     Ok(VerifiedWitness {
         witness: Witness {

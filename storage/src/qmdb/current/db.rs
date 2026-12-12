@@ -34,12 +34,10 @@ use commonware_runtime::{
         histogram::{ScopedTimer, Timed},
     },
 };
-use commonware_utils::{
-    Widen,
-    bitmap::{self, Readable as _},
-    sequence::prefixed_u64::U64,
-};
+use commonware_utils::{Widen, bitmap, sequence::prefixed_u64::U64};
 use core::{borrow::Borrow, num::NonZeroU64};
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -49,9 +47,10 @@ use tracing::{error, warn};
 /// Ops-tree roots at the grafting height for the graftable bitmap chunks not wholly below the
 /// inactivity floor.
 ///
-/// Merkleization re-grafts a dirty chunk from its retained root, since the ops tree may have
-/// flushed that node from memory. Roots are stored densely from chunk `start`. The ops tree only
-/// appends, so a retained root never changes.
+/// Merkleization re-grafts a dirty chunk from its retained root without reading the ops tree,
+/// which need not hold that node in memory when its resident height exceeds the grafting height.
+/// Roots are stored densely from chunk `start`. The ops tree only appends, so a retained root
+/// never changes.
 pub(super) struct GraftRoots<D> {
     start: usize,
     roots: VecDeque<D>,
@@ -109,7 +108,7 @@ impl<D: Copy> GraftRoots<D> {
         self.roots.extend(chunks.map(|chunk| {
             ops_tree
                 .get_node(graft_root_position::<F, N>(chunk))
-                .expect("newly graftable root must be in the in-memory ops tree")
+                .expect("newly graftable root must be available")
         }));
     }
 
@@ -225,7 +224,7 @@ pub struct Db<
     /// An authenticated database that provides the ability to prove whether a key ever had a
     /// specific value. Owns the activity-status bitmap (`any.bitmap`) that this layer reads to
     /// install grafted-tree updates and serve proofs.
-    pub(super) any: any::Db<F, E, C, I, H, U, N, S>,
+    pub(super) any: any::Db<F, E, C, I, H, U, S, N>,
 
     /// Each leaf corresponds to a complete bitmap chunk at the grafting height.
     /// See the [grafted leaf formula](super) in the module documentation.
@@ -233,13 +232,13 @@ pub struct Db<
     /// Internal nodes are hashed using their position in the ops tree rather than their
     /// grafted position.
     ///
-    /// Held in an [`Arc`] so merkleize can hand a zero-copy, immutable snapshot to the
+    /// Held in an [`Arc`] so merkleize can hand a zero-copy, immutable view to the
     /// grafted-layer hashing job running off the calling task. Mutations go through
-    /// [`Arc::make_mut`]: they are in-place while no snapshot is held and copy-on-write
-    /// otherwise, so a snapshot never observes later mutations.
+    /// [`Arc::make_mut`]: they are in-place while no view is held and copy-on-write
+    /// otherwise, so a view never observes later mutations.
     pub(super) grafted_tree: Arc<Mem<F, H::Digest>>,
 
-    /// Ops-tree roots at the grafting height, kept in memory across journal flushes.
+    /// Ops-tree roots at the grafting height, held whatever the ops tree's resident height.
     pub(super) graft_roots: GraftRoots<H::Digest>,
 
     /// Persists:
@@ -262,9 +261,9 @@ pub struct Db<
     pub(super) metrics: Metrics<E>,
 
     /// Test-only: park [Self::prune] after the pruning-metadata sync, before the log prune,
-    /// so tests can drop the pending future at that exact point.
+    /// raising the flag once parked so tests can drop the pending future at that exact point.
     #[cfg(test)]
-    pub(super) halt_before_prune_log: bool,
+    pub(super) halt_before_prune_log: Option<Arc<AtomicBool>>,
 }
 
 impl<F, E, C, I, H, U, const N: usize, S> std::fmt::Debug for Db<F, E, C, I, H, U, N, S>
@@ -307,7 +306,7 @@ where
         self.any.inactivity_floor()
     }
 
-    /// Whether the snapshot currently has no active keys.
+    /// Whether the index currently has no active keys.
     pub const fn is_empty(&self) -> bool {
         self.any.is_empty()
     }
@@ -330,10 +329,29 @@ where
         self.any.get_many(keys).await
     }
 
+    /// Return a future that reads the storage holding the applied operations of `keys` into
+    /// the page cache. Merkleizing a change to the keys reads no Merkle node from storage. See
+    /// [`any::Db::prefetch`](crate::qmdb::any::Db::prefetch).
+    pub fn prefetch<Q: Borrow<U::Key>>(
+        &self,
+        keys: &[Q],
+    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S, Q> {
+        self.any.prefetch(keys)
+    }
+
+    /// Return a future that reads the first `candidates` active operations at or above the
+    /// inactivity floor into the page cache. See
+    /// [`any::Db::prefetch_floor`](crate::qmdb::any::Db::prefetch_floor).
+    pub fn prefetch_floor(
+        &self,
+        candidates: usize,
+    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
+        self.any.prefetch_floor(candidates)
+    }
+
     /// Return the retained operation range `[start, end)`.
     ///
-    /// Proof generation also requires the necessary Merkle nodes to be retained. Proofs against
-    /// [`Self::root`] also require the operations' bitmap chunks to be retained.
+    /// Proofs against [`Self::root`] also require the operations' bitmap chunks to be retained.
     pub fn bounds(&self) -> std::ops::Range<Location<F>> {
         self.any.bounds()
     }
@@ -344,7 +362,7 @@ where
     /// that contain a bit below `len()` are readable. Calling `get_chunk()` or `get_bit()` for a
     /// pruned or out-of-bounds location panics.
     pub fn bitmap(&self) -> &impl bitmap::Readable<N> {
-        self.any.bitmap.as_ref()
+        &self.any.bitmap
     }
 
     /// Returns a virtual [`crate::merkle::storage::Storage`] view over the grafted tree and ops
@@ -356,7 +374,7 @@ where
         grafting::Storage::<F, H, _, _>::new(
             &self.grafted_tree,
             grafting::height::<N>(),
-            &self.any.log.merkle,
+            &self.any.log,
         )
     }
 
@@ -390,8 +408,8 @@ where
         &self.ops_root_witness
     }
 
-    /// Snapshot of the grafted tree for use in batch chains.
-    pub(super) fn grafted_snapshot(&self) -> Arc<merkle::batch::MerkleizedBatch<F, H::Digest, S>> {
+    /// View of the grafted tree for use in batch chains.
+    pub(super) fn grafted_batch(&self) -> Arc<merkle::batch::MerkleizedBatch<F, H::Digest, S>> {
         merkle::batch::MerkleizedBatch::from_mem_with_strategy(
             &self.grafted_tree,
             self.strategy.clone(),
@@ -406,7 +424,7 @@ where
         let storage = self.grafted_storage();
         let ops_root = self.any.root();
         OperationProof::new::<H, _>(
-            self.any.bitmap.as_ref(),
+            &self.any.bitmap,
             &storage,
             self.any.inactivity_floor_loc,
             loc,
@@ -445,7 +463,7 @@ where
         let storage = self.grafted_storage();
         let ops_root = self.any.root();
         RangeProof::new_with_ops::<H, _, _, N>(
-            self.any.bitmap.as_ref(),
+            &self.any.bitmap,
             &storage,
             &self.any.log,
             RangeProofSpec {
@@ -475,7 +493,8 @@ where
     ///
     /// Unlike [`range_proof`](Self::range_proof) which returns grafted proofs incorporating the
     /// activity bitmap, this returns ops-tree Merkle proofs suitable for state sync. Direct
-    /// verifiers should use [`crate::qmdb::ProofExt::verify`].
+    /// verifiers should use [`crate::qmdb::ProofExt::verify`]. Commit-boundary requirements and
+    /// errors follow [`crate::qmdb::any::Db::historical_proof`].
     pub async fn ops_historical_proof(
         &self,
         historical_size: Location<F>,
@@ -589,7 +608,7 @@ where
     }
 
     /// Prunes historical operations prior to `prune_loc`. This does not affect the db's root or
-    /// snapshot.
+    /// index.
     ///
     /// `prune` requires no prior commit. After a crash, the database remains recoverable;
     /// uncommitted operations are not guaranteed to survive.
@@ -638,7 +657,8 @@ where
         self = self.sync_metadata().await?;
 
         #[cfg(test)]
-        if self.halt_before_prune_log {
+        if let Some(halted) = &self.halt_before_prune_log {
+            halted.store(true, Ordering::Release);
             std::future::pending::<()>().await;
         }
 
@@ -652,7 +672,6 @@ where
     pub(crate) async fn sync_metadata(mut self) -> Result<Self, Error<F>> {
         self.metadata.clear();
 
-        // Snapshot the pruning boundary under the read lock; the guard drops before any await.
         let pruned_chunks_u64 = self.any.bitmap.pruned_chunks() as u64;
 
         // Write the number of pruned chunks.
@@ -680,8 +699,10 @@ where
     ///
     /// Awaiting the returned [Handle] provides the same durability guarantee as [Self::commit],
     /// plus a best-effort attempt to bound the recovery needed on startup.
-    /// Bitmap metadata is not persisted by this call or by [Self::commit]. A new sync waits for
-    /// the prior sync before starting. Failures surface as described on
+    /// Bitmap metadata is not persisted by this call or by [Self::commit]. A new call waits for
+    /// the current tail's prior data sync (and offsets sync for variable journals) before
+    /// starting its own (joining any pending rollover on the returned handle), and for the prior
+    /// watermark sync only if it starts a new one. Failures surface as described on
     /// [`any::Db::start_sync`](crate::qmdb::any::Db::start_sync).
     #[tracing::instrument(name = "qmdb.current.db.start_sync", level = "info", skip_all)]
     #[boxed]
@@ -784,10 +805,10 @@ where
         self.any = self.any.apply_batch(Arc::clone(&batch.inner)).await?;
 
         // Retain the roots of chunks that became graftable in the operations just applied, then
-        // release the roots of chunks wholly below the new inactivity floor. The any layer applies
-        // without flushing, so its in-memory ops tree still holds every newly graftable root.
+        // release the roots of chunks wholly below the new inactivity floor. The batch retains
+        // these nodes independently of the ops tree's resident height.
         self.graft_roots
-            .extend_to::<F, N>(*batch.grafted.leaves() as usize, self.any.log.merkle.mem());
+            .extend_to::<F, N>(*batch.grafted.leaves() as usize, &batch.inner.journal_batch);
         self.graft_roots
             .release_below_floor::<N>(self.any.inactivity_floor_loc);
         Arc::make_mut(&mut self.grafted_tree).apply_batch(&batch.grafted)?;
@@ -795,6 +816,46 @@ where
         self.ops_root_witness = batch.ops_root_witness.clone();
         self.update_metrics();
         Ok(self)
+    }
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl<F, E, C, I, H, U, const N: usize, S> Db<F, E, C, I, H, U, N, S>
+where
+    F: merkle::Graftable,
+    E: Context,
+    C: crate::journal::contiguous::Snapshottable<Item = Operation<F, U>>,
+    I: UnorderedIndex<Value = Location<F>>,
+    H: Hasher,
+    U: Update,
+    S: Strategy,
+    Operation<F, U>: Codec,
+{
+    /// Capture an owned immutable snapshot of the database's operations log, with bounds
+    /// frozen at capture. The snapshot includes applied-but-uncommitted operations.
+    /// It serves the ops-tree proofs state sync needs. Grafted proofs require the live bitmap,
+    /// which keeps no history, so those remain live-only.
+    ///
+    /// Capture behaves as
+    /// [`authenticated::Journal::snapshot`](crate::journal::authenticated::Journal::snapshot)
+    /// describes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the capture fails, which consumes the database.
+    #[boxed]
+    pub async fn snapshot(
+        mut self,
+    ) -> Result<
+        (
+            Self,
+            crate::journal::authenticated::Snapshot<F, C::Reader, H, S>,
+        ),
+        Error<F>,
+    > {
+        let log;
+        (self.any, log) = self.any.snapshot().await?;
+        Ok((self, log))
     }
 }
 
@@ -966,8 +1027,7 @@ pub(super) fn combine_roots<H: Hasher>(
     }
 }
 
-/// Gather the components that bind an ops root to a canonical [Db] root using
-/// memory-resident nodes.
+/// Gather the components that bind an ops root to a canonical [Db] root using nodes held in memory.
 ///
 /// See the [Root structure](super) section in the module documentation.
 ///
@@ -1009,7 +1069,7 @@ pub(super) fn compute_ops_root_witness<
 /// and the witness.
 pub(super) async fn rebuild_grafted_tree<F, H, S, const N: usize>(
     bitmap: &impl bitmap::Readable<N>,
-    pinned_nodes: &[H::Digest],
+    pinned_nodes: Vec<H::Digest>,
     ops_tree: &(impl MerkleStorage<F, Digest = H::Digest> + Readable<Family = F, Digest = H::Digest>),
     inactivity_floor: Location<F>,
     strategy: &S,
@@ -1038,7 +1098,7 @@ where
     Ok((grafted_tree, graft_roots, witness))
 }
 
-/// Compute the root of the grafted structure from its memory-resident peaks.
+/// Compute the root of the grafted structure from its peaks held in memory.
 ///
 /// Only **graftable** chunks (those whose h=G ancestor has been born in the ops tree) are
 /// committed by the grafted tree. The most recently completed but ungraftable chunk, if
@@ -1052,13 +1112,14 @@ fn compute_grafted_root<F: merkle::Graftable, H: Hasher>(
     let size = storage.size();
     let leaves = Location::try_from(size)?;
 
-    // Collect peak digests of the grafted structure.
-    let mut peaks: Vec<H::Digest> = Vec::new();
+    // Collect peak digests of the grafted structure, which has at most `MAX_PINNED_NODES` peaks.
+    let mut peaks = [H::Digest::EMPTY; merkle::MAX_PINNED_NODES];
+    let mut count = 0;
     for (peak_pos, _) in F::peaks(size) {
-        let digest = storage
+        peaks[count] = storage
             .get_node(peak_pos)
             .ok_or_else(|| merkle::Error::<F>::MissingNode(peak_pos))?;
-        peaks.push(digest);
+        count += 1;
     }
 
     let inactive_peaks =
@@ -1070,7 +1131,7 @@ fn compute_grafted_root<F: merkle::Graftable, H: Hasher>(
     // below G (raw, because its chunk is pending and its digest is hashed directly into the
     // canonical root rather than through the tree). Bagging is a straight fold; no per-chunk
     // transformation is needed.
-    Ok(hasher.root(leaves, inactive_peaks, peaks.iter())?)
+    Ok(hasher.root(leaves, inactive_peaks, peaks[..count].iter())?)
 }
 
 /// Resolve each bitmap chunk's covering ops-tree node, returning
@@ -1079,27 +1140,34 @@ fn compute_grafted_root<F: merkle::Graftable, H: Hasher>(
 ///
 /// Callers must pass only **graftable** chunks (those whose h=G ancestor has already been born in
 /// the ops tree). Each graftable chunk has exactly one covering ops node at height G, looked up via
-/// [`merkle::Graftable::subtree_root_position`]. Chunk indices must be strictly increasing.
+/// [`merkle::Family::subtree_root_position`]. Chunk indices must be strictly increasing.
 pub(super) async fn read_graft_inputs<F: merkle::Graftable, D: Digest, const N: usize>(
     ops_tree: &impl MerkleStorage<F, Digest = D>,
     chunks: impl IntoIterator<Item = (usize, [u8; N])>,
 ) -> Result<Vec<(usize, D, [u8; N])>, Error<F>> {
     // Each graftable chunk has a single h=G ancestor at the deterministic
-    // `subtree_root_position(chunk_idx << G, G)`.
-    let chunks: Vec<(usize, [u8; N])> = chunks.into_iter().collect();
-    let positions: Vec<Position<F>> = chunks
+    // `subtree_root_position(chunk_idx << G, G)`. Its digest is filled in once read.
+    let mut inputs: Vec<(usize, D, [u8; N])> = chunks
+        .into_iter()
+        .map(|(chunk_idx, chunk)| (chunk_idx, D::EMPTY, chunk))
+        .collect();
+    let positions: Vec<Position<F>> = inputs
         .iter()
-        .map(|&(chunk_idx, _)| graft_root_position::<F, N>(chunk_idx))
+        .map(|&(chunk_idx, ..)| graft_root_position::<F, N>(chunk_idx))
         .collect();
 
     // Chunk indices ascend and subtree roots ascend with their leaf ranges, satisfying
     // `get_nodes`'s ordering requirement.
     let nodes = ops_tree.get_nodes(&positions).await?;
-    Ok(chunks
-        .into_iter()
-        .zip(nodes)
-        .map(|((chunk_idx, chunk), digest)| (chunk_idx, digest, chunk))
-        .collect())
+    assert_eq!(
+        nodes.len(),
+        inputs.len(),
+        "get_nodes must return one node per position"
+    );
+    for (input, digest) in inputs.iter_mut().zip(nodes) {
+        input.1 = digest;
+    }
+    Ok(inputs)
 }
 
 /// Build a grafted [Mem] from scratch using bitmap chunks and the ops tree, and return it with
@@ -1124,7 +1192,7 @@ pub(super) async fn build_grafted_tree<
     const N: usize,
 >(
     bitmap: &impl bitmap::Readable<N>,
-    pinned_nodes: &[H::Digest],
+    pinned_nodes: Vec<H::Digest>,
     ops_tree: &impl MerkleStorage<F, Digest = H::Digest>,
     ops_leaves: Location<F>,
     strategy: &S,
@@ -1156,7 +1224,7 @@ pub(super) async fn build_grafted_tree<
     // Build the base grafted tree: either from pruned components or empty.
     let mut grafted_tree = if pruned_chunks > 0 {
         let grafted_pruning_boundary = Location::<F>::new(pruned_chunks as u64);
-        Mem::from_components(Vec::new(), grafted_pruning_boundary, pinned_nodes.to_vec())
+        Mem::from_components(Vec::new(), grafted_pruning_boundary, pinned_nodes)
             .map_err(|_| Error::<F>::DataCorrupted("grafted tree rebuild failed"))?
     } else {
         Mem::new()
@@ -1253,18 +1321,21 @@ mod tests {
                 tests::{fixed_config, variable_config},
                 unordered::{fixed, variable},
             },
+            floor::Hold,
+            sync::source::tests::{assert_snapshot_serves, serve_encoded, snapshot_requests},
         },
-        translator::OneCap,
+        translator::{OneCap, TwoCap},
     };
-    use commonware_codec::FixedSize;
-    use commonware_cryptography::{Sha256, sha256};
+    use commonware_codec::FixedSize as _;
+    use commonware_cryptography::{Crc32, Sha256, crc32, sha256};
     use commonware_macros::test_traced;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
         Error as RuntimeError, Runner as _, Storage as _, Supervisor as _, deterministic,
         mocks::{MutationFaultContext, MutationFaults},
+        reschedule,
     };
-    use commonware_utils::{NZU64, bitmap::Prunable as PrunableBitMap};
+    use commonware_utils::{NZU64, bitmap::Prunable as PrunableBitMap, probability};
     use std::future::Future;
 
     const N: usize = sha256::Digest::SIZE;
@@ -1642,6 +1713,45 @@ mod tests {
         });
     }
 
+    /// A snapshot serves what the operations log served at capture while the database updates
+    /// the captured keys, flipping their activity bits and raising the floor past a bitmap chunk,
+    /// and prunes past them.
+    #[test_traced]
+    fn test_snapshot_serves_like_live_log() {
+        let executor = deterministic::Runner::default();
+        executor.start(|ctx| async move {
+            let db = MmrDb::init(
+                ctx.child("storage"),
+                fixed_config::<OneCap>("snapshot-churn"),
+                None,
+            )
+            .await
+            .unwrap();
+            let db = populate_fixed_db::<mmr::Family, _>(db, 0, 10).await;
+            let earlier = db.bounds().end;
+            let db = populate_fixed_db::<mmr::Family, _>(db, 10, 10).await;
+            let latest = db.bounds().end;
+            let requests = snapshot_requests(earlier, latest);
+            let expected = serve_encoded(&db.any, &requests).await;
+            let (mut db, snapshot) = db.snapshot().await.unwrap();
+
+            let mut rounds = 0;
+            while db.sync_boundary() <= latest {
+                rounds += 1;
+                assert!(
+                    rounds <= 64,
+                    "floor never rose past the captured operations"
+                );
+                db = populate_fixed_db::<mmr::Family, _>(db, 0, 20).await;
+            }
+            let boundary = db.sync_boundary();
+            db = db.prune(boundary).await.unwrap();
+            assert!(db.bounds().start >= latest);
+            assert_snapshot_serves(&snapshot, &requests, &expected, latest).await;
+
+            db.destroy().await.unwrap();
+        });
+    }
     /// Reading a retained graft root never consults the fallback tree, even after a prefix release.
     #[test]
     fn test_retained_graft_reads() {
@@ -1737,7 +1847,12 @@ mod tests {
                 let pos = graft_root_position::<F, 32>(chunk);
                 assert_eq!(
                     db.graft_roots.get(chunk),
-                    db.any.log.merkle.get_node(pos).await.unwrap()
+                    db.any
+                        .log
+                        .merkle
+                        .get_node(&db.any.log.journal, &db.any.log.hasher, pos)
+                        .await
+                        .unwrap()
                 );
             }
         }
@@ -1911,6 +2026,8 @@ mod tests {
     /// The floor advances past the durable commit's floor through proportional rewrites of every
     /// key, or with `fixed`, through a fixed policy that replaces or evicts every update.
     async fn prune_dropped_before_log_prune(ctx: deterministic::Context, fixed: bool) {
+        // Discard unsynced data on reopen so recovery relies only on what prune durably synced.
+        ctx.storage_fault_config().write().reopen_flush_rate = probability!(0.0);
         let partition = if fixed {
             "prune-park-fixed"
         } else {
@@ -1978,15 +2095,19 @@ mod tests {
 
         // Drop the production prune future while it is parked after the metadata sync, before
         // the log prune: a genuine cancellation at that await.
-        db.halt_before_prune_log = true;
+        let halted = Arc::new(AtomicBool::new(false));
+        db.halt_before_prune_log = Some(halted.clone());
         let boundary = db.sync_boundary();
         {
             let fut = db.prune(boundary);
             futures::pin_mut!(fut);
-            assert!(
-                futures::poll!(fut.as_mut()).is_pending(),
-                "prune must park before the log prune"
-            );
+            while !halted.load(Ordering::Acquire) {
+                assert!(
+                    futures::poll!(fut.as_mut()).is_pending(),
+                    "prune must park before the log prune"
+                );
+                reschedule().await;
+            }
         }
 
         // Reopening must succeed and recover the post-batch state: prune committed the buffered
@@ -2037,7 +2158,7 @@ mod tests {
             let mut next_idx = 0;
             db = populate_fixed_db::<mmr::Family, _>(db, next_idx, 256).await;
             next_idx += 256;
-            while partial_chunk::<_, 32>(db.any.bitmap.as_ref()).is_some() {
+            while partial_chunk::<_, 32>(&db.any.bitmap).is_some() {
                 db = populate_fixed_db::<mmr::Family, _>(db, next_idx, 1).await;
                 next_idx += 1;
             }
@@ -2118,6 +2239,137 @@ mod tests {
         });
     }
 
+    /// Apply `writes` keys under the given ops-tree `resident_height` and return the root. With
+    /// `descendant`, the applied batch is a child whose parent holds the writes and is dropped
+    /// first. The applied and reopened roots must match the merkleized root.
+    async fn run<F: crate::merkle::Graftable>(
+        context: deterministic::Context,
+        resident_height: u32,
+        writes: u16,
+        descendant: bool,
+    ) -> crc32::Digest {
+        // CRC32's four-byte digest permits 16-byte bitmap chunks, which graft at height 7.
+        type TestDb<F> = fixed::Db<
+            F,
+            deterministic::Context,
+            sha256::Digest,
+            sha256::Digest,
+            Crc32,
+            TwoCap,
+            16,
+            Sequential,
+        >;
+
+        // Open a database whose ops tree caches nodes at or above `resident_height`. At height 8
+        // the resident cache excludes the height-7 graft roots.
+        let mut cfg = fixed_config::<TwoCap>("graft-height");
+        cfg.merkle.resident_height =
+            crate::journal::authenticated::ResidentHeight::new(resident_height).unwrap();
+        let db = TestDb::<F>::init(context.child("initial"), cfg.clone(), None)
+            .await
+            .unwrap();
+
+        // Write enough keys that applying the batch completes bitmap chunks and must record their
+        // graft roots.
+        let mut batch = db.new_batch();
+        for i in 0..writes {
+            let key = Sha256::hash(&[&i.to_be_bytes()]);
+            batch = batch.write(key, Some(key));
+        }
+        let parent = batch.merkleize_with(&db, &mut Hold).await.unwrap();
+
+        // A child applied after its parent is dropped must still supply the graft roots for
+        // chunks the parent completed.
+        let batch = if descendant {
+            let child = parent
+                .new_batch::<Crc32>()
+                .write(Sha256::hash(&[b"child"]), Some(Sha256::hash(&[b"value"])))
+                .merkleize_with(&db, &mut Hold)
+                .await
+                .unwrap();
+            drop(parent);
+            child
+        } else {
+            parent
+        };
+
+        // The applied root matches the merkleized root, and each numbered key is readable.
+        db.validate_batch(&batch).unwrap();
+        let expected = batch.root();
+        let db = db.apply_batch(batch).await.unwrap();
+        assert_eq!(db.root(), expected);
+        for i in 0..writes {
+            let key = Sha256::hash(&[&i.to_be_bytes()]);
+            assert_eq!(db.get(&key).await.unwrap(), Some(key));
+        }
+
+        // A committed database reopens with the same root.
+        let db = db.commit().await.unwrap();
+        drop(db);
+        let db = TestDb::<F>::init(context.child("reopen"), cfg, None)
+            .await
+            .unwrap();
+        assert_eq!(db.root(), expected);
+        db.destroy().await.unwrap();
+        expected
+    }
+
+    #[test]
+    fn test_graft_roots_below_resident_height_mmr() {
+        deterministic::Runner::default().start(|context| async move {
+            // Resident height 7 caches the height-7 graft roots and height 8 excludes them. Both
+            // must produce the same root.
+            let expected = run::<mmr::Family>(context.child("control"), 7, 254, false).await;
+            assert_eq!(
+                run::<mmr::Family>(context.child("candidate"), 8, 254, false).await,
+                expected
+            );
+        });
+    }
+
+    #[test]
+    fn test_graft_roots_below_resident_height_mmb() {
+        deterministic::Runner::default().start(|context| async move {
+            // Resident height 7 caches the height-7 graft roots and height 8 excludes them. Both
+            // must produce the same root.
+            let expected =
+                run::<crate::merkle::mmb::Family>(context.child("control"), 7, 381, false).await;
+            assert_eq!(
+                run::<crate::merkle::mmb::Family>(context.child("candidate"), 8, 381, false).await,
+                expected
+            );
+        });
+    }
+
+    #[test]
+    fn test_graft_roots_with_dropped_ancestor_mmr() {
+        deterministic::Runner::default().start(|context| async move {
+            // Resident height 8 excludes the height-7 graft roots from the resident cache, so a
+            // child applied after its parent is dropped must carry them. Both heights must produce
+            // the same root.
+            let expected = run::<mmr::Family>(context.child("control"), 7, 254, true).await;
+            assert_eq!(
+                run::<mmr::Family>(context.child("candidate"), 8, 254, true).await,
+                expected
+            );
+        });
+    }
+
+    #[test]
+    fn test_graft_roots_with_dropped_ancestor_mmb() {
+        deterministic::Runner::default().start(|context| async move {
+            // Resident height 8 excludes the height-7 graft roots from the resident cache, so a
+            // child applied after its parent is dropped must carry them. Both heights must produce
+            // the same root.
+            let expected =
+                run::<crate::merkle::mmb::Family>(context.child("control"), 7, 381, true).await;
+            assert_eq!(
+                run::<crate::merkle::mmb::Family>(context.child("candidate"), 8, 381, true).await,
+                expected
+            );
+        });
+    }
+
     /// The context a database under an interrupted destroy runs on. It can stop the destroy
     /// before any mutation.
     type FaultedContext = MutationFaultContext<deterministic::Context>;
@@ -2147,8 +2399,8 @@ mod tests {
     type FixedDbConfig = Config<OneCap, FConfig, Sequential>;
     type VariableDbConfig = Config<OneCap, VConfig<((), ())>, Sequential>;
 
-    /// Partitions of the operations log, then of the Merkle structure. Destroy removes them in
-    /// that order before the grafted metadata.
+    /// Partitions of the operations log, then of the frontier. Destroy removes them in that order
+    /// before the grafted metadata.
     type Stages = [Vec<String>; 2];
 
     /// Where an interrupted destroy stopped, in the order destroy reaches each outcome.
@@ -2159,11 +2411,11 @@ mod tests {
         Unchanged,
         /// Destroy stopped while removing the log, and the database reopens new.
         InLog,
-        /// Destroy stopped after removing the log, while removing the Merkle structure, and the
-        /// database reopens new.
-        InMerkle,
-        /// Destroy stopped after removing the log and the Merkle structure, while removing the
-        /// grafted metadata, and the database reopens new.
+        /// Destroy stopped after removing the log, while removing the frontier, and the database
+        /// reopens new.
+        InFrontier,
+        /// Destroy stopped after removing the log and the frontier, while removing the grafted
+        /// metadata, and the database reopens new.
         InGraftedMetadata,
         /// Destroy completed.
         Completed,
@@ -2181,8 +2433,11 @@ mod tests {
     /// Stop the destroy of a pruned database holding several commits before its first mutation,
     /// then its second, and so on until one destroy completes. Reopen the database after each
     /// and require that destroy stopped at each of its outcomes, in order.
+    ///
+    /// With `reorder`, pending storage mutations land in any order the blob contract allows.
     fn interrupted_destroy_reopens<F, DB, Fut>(
         stages: &Stages,
+        reorder: bool,
         open: impl Fn(FaultedContext) -> Fut,
     ) where
         F: merkle::Graftable,
@@ -2195,6 +2450,12 @@ mod tests {
         let mut interrupted = 0;
         loop {
             let outcome = deterministic::Runner::default().start(|ctx| async move {
+                ctx.storage_fault_config().write().reorder_rate = if reorder {
+                    probability!(0.75)
+                } else {
+                    probability!(0.0)
+                };
+
                 // Record the digest of empty storage and the state of a new database. A
                 // completed destroy must restore the former.
                 let empty = ctx.storage_audit();
@@ -2207,7 +2468,7 @@ mod tests {
                 let fresh = (db.bounds(), db.root());
 
                 // Commit twice and prune to the sync boundary, so the grafted metadata records
-                // pruned chunks above a pruned log and Merkle structure.
+                // pruned chunks above a pruned log and frontier.
                 let db = populate_fixed_db::<F, _>(db, 0, 384).await;
                 let db = populate_fixed_db::<F, _>(db, 0, 384).await;
                 let boundary = db.sync_boundary();
@@ -2253,7 +2514,7 @@ mod tests {
                         panic!("{scenario}: must not reopen at its last commit without its log")
                     }
                     (false, 0) => Interrupted::InLog,
-                    (false, 1) => Interrupted::InMerkle,
+                    (false, 1) => Interrupted::InFrontier,
                     (false, _) => Interrupted::InGraftedMetadata,
                 };
                 assert!(
@@ -2295,7 +2556,7 @@ mod tests {
         for outcome in [
             Interrupted::Unchanged,
             Interrupted::InLog,
-            Interrupted::InMerkle,
+            Interrupted::InFrontier,
             Interrupted::InGraftedMetadata,
             Interrupted::Completed,
         ] {
@@ -2305,28 +2566,21 @@ mod tests {
             );
         }
 
-        // Destroy stages the log's clear, then removes every partition of the log and of the
-        // Merkle structure and the partition of the grafted metadata, so it can stop at least
-        // once before each.
+        // Destroy stages the log's clear, then removes every partition of the log, the frontier
+        // and the grafted metadata, so it can stop at least once before each.
         let partitions: u64 = stages.iter().map(|stage| stage.len() as u64).sum();
         assert!(interrupted >= partitions + 2, "{interrupted}");
     }
 
-    /// Partitions of the Merkle structure configured by `cfg`.
+    /// Partitions of the frontier configured by `cfg`.
     fn merkle_partitions(cfg: &MerkleConfig<Sequential>) -> Vec<String> {
-        let journal = &cfg.journal_partition;
-        vec![
-            cfg.metadata_partition.clone(),
-            format!("{journal}-blobs"),
-            format!("{journal}-metadata"),
-        ]
+        vec![cfg.partition.clone()]
     }
 
-    /// A configuration of a database over a fixed log, and the partitions of its log and Merkle
-    /// structure. Its journals keep few blobs once pruned, so destroy has few places to stop.
+    /// A configuration of a database over a fixed log, and the partitions of its log and
+    /// frontier. Its log keeps few blobs once pruned, so destroy has few places to stop.
     fn fixed_destroy_config() -> (FixedDbConfig, Stages) {
         let mut cfg = fixed_config::<OneCap>("interrupted-destroy");
-        cfg.merkle.items_per_blob = NZU64!(512);
         cfg.log.items_per_blob = NZU64!(512);
         let log = &cfg.log.partition;
         let stages = [
@@ -2337,11 +2591,9 @@ mod tests {
     }
 
     /// A configuration of a database over a variable log, and the partitions of its log and
-    /// Merkle structure. Its journals keep few blobs once pruned, so destroy has few places to
-    /// stop.
+    /// frontier. Its log keeps few blobs once pruned, so destroy has few places to stop.
     fn variable_destroy_config() -> (VariableDbConfig, Stages) {
         let mut cfg = variable_config::<OneCap>("interrupted-destroy");
-        cfg.merkle.items_per_blob = NZU64!(512);
         cfg.log.items_per_section = NZU64!(512);
         let log = &cfg.log.partition;
         let stages = [
@@ -2362,9 +2614,11 @@ mod tests {
     #[test]
     fn issue_5668_regression_interrupted_destroy_reopens_fixed_mmr() {
         let (cfg, stages) = fixed_destroy_config();
-        interrupted_destroy_reopens(&stages, |ctx| {
-            FixedDb::<mmr::Family>::init(ctx, cfg.clone(), None)
-        });
+        for reorder in [false, true] {
+            interrupted_destroy_reopens(&stages, reorder, |ctx| {
+                FixedDb::<mmr::Family>::init(ctx, cfg.clone(), None)
+            });
+        }
     }
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5668.
@@ -2374,9 +2628,11 @@ mod tests {
     #[test]
     fn issue_5668_regression_interrupted_destroy_reopens_fixed_mmb() {
         let (cfg, stages) = fixed_destroy_config();
-        interrupted_destroy_reopens(&stages, |ctx| {
-            FixedDb::<mmb::Family>::init(ctx, cfg.clone(), None)
-        });
+        for reorder in [false, true] {
+            interrupted_destroy_reopens(&stages, reorder, |ctx| {
+                FixedDb::<mmb::Family>::init(ctx, cfg.clone(), None)
+            });
+        }
     }
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5668.
@@ -2386,9 +2642,11 @@ mod tests {
     #[test]
     fn issue_5668_regression_interrupted_destroy_reopens_variable_mmr() {
         let (cfg, stages) = variable_destroy_config();
-        interrupted_destroy_reopens(&stages, |ctx| {
-            VariableDb::<mmr::Family>::init(ctx, cfg.clone(), None)
-        });
+        for reorder in [false, true] {
+            interrupted_destroy_reopens(&stages, reorder, |ctx| {
+                VariableDb::<mmr::Family>::init(ctx, cfg.clone(), None)
+            });
+        }
     }
 
     /// Regression test for https://github.com/commonwarexyz/monorepo/issues/5668.
@@ -2398,8 +2656,10 @@ mod tests {
     #[test]
     fn issue_5668_regression_interrupted_destroy_reopens_variable_mmb() {
         let (cfg, stages) = variable_destroy_config();
-        interrupted_destroy_reopens(&stages, |ctx| {
-            VariableDb::<mmb::Family>::init(ctx, cfg.clone(), None)
-        });
+        for reorder in [false, true] {
+            interrupted_destroy_reopens(&stages, reorder, |ctx| {
+                VariableDb::<mmb::Family>::init(ctx, cfg.clone(), None)
+            });
+        }
     }
 }

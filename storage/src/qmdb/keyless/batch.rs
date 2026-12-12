@@ -44,8 +44,8 @@ where
     /// Authenticated journal batch for computing the speculative Merkle root.
     journal_batch: authenticated::UnmerkleizedBatch<F, H, Operation<F, V>, S>,
 
-    /// Pending appends.
-    appends: Vec<V::Value>,
+    /// Pending appends, held as the operations the batch records for them.
+    appends: Vec<Operation<F, V>>,
 
     /// Parent batch in the chain. `None` for batches created directly from the DB.
     parent: Option<MerkleizedParent<F, H, V, S>>,
@@ -81,20 +81,20 @@ where
 /// align with the newest end of the journal batch's ancestor chunks, and detached clones can hold
 /// older chunks beyond those. A batch from [`Db::to_batch`] has no chunk, but its tip is its
 /// recorded boundary, so no location in range selects it.
-fn read_chain_op<F: Family, D: Digest, V: ValueEncoding, S: Strategy>(
-    batch: &MerkleizedBatch<F, D, V, S>,
+fn read_chain_op<'a, F: Family, D: Digest, V: ValueEncoding, S: Strategy>(
+    batch: &'a MerkleizedBatch<F, D, V, S>,
     loc: u64,
-) -> Option<Operation<F, V>>
+) -> Option<&'a Operation<F, V>>
 where
     Operation<F, V>: EncodeShared,
 {
     // A chunk holds one batch's operations and ends at that batch's tip, so it covers the
     // locations in `[end - items.len(), end)`.
-    let read = |end: u64, items: &[Operation<F, V>]| {
+    let read = |end: u64, items: &'a [Operation<F, V>]| -> Option<&'a Operation<F, V>> {
         let start = end - items.len() as u64;
         (start..end)
             .contains(&loc)
-            .then(|| items[(loc - start) as usize].clone())
+            .then(|| &items[(loc - start) as usize])
     };
 
     // This batch's own chunk ends at its tip.
@@ -130,7 +130,7 @@ where
 /// at the same commitment rejects it alike. The journal retains every location at or above the
 /// floor, unless the database was recovered or synced with its floor below its retained start
 /// (see [`Db::init`]).
-fn check_floor<F: Family>(loc: Location<F>, floor: Location<F>) -> Result<(), Error<F>> {
+pub(super) fn check_floor<F: Family>(loc: Location<F>, floor: Location<F>) -> Result<(), Error<F>> {
     if loc < floor {
         return Err(Error::BelowInactivityFloor(loc));
     }
@@ -208,7 +208,7 @@ where
 
     /// Append a value.
     pub fn append(mut self, value: V::Value) -> Self {
-        self.appends.push(value);
+        self.appends.push(Operation::Append(value));
         self
     }
 
@@ -245,7 +245,7 @@ where
         // Check this batch's pending appends.
         if loc_val >= self.base.size {
             let idx = (loc_val - *self.base.size) as usize;
-            return Ok(Some(self.appends[idx].clone()));
+            return Ok(self.appends[idx].as_value().cloned());
         }
         check_floor(loc, self.floor(&*db))?;
 
@@ -253,7 +253,7 @@ where
             && loc_val >= parent.bounds.db.size
             && let Some(op) = read_chain_op(parent, loc_val)
         {
-            return Ok(op.into_value());
+            return Ok(op.as_value().cloned());
         }
 
         // Fall through to base DB.
@@ -296,7 +296,7 @@ where
             // Check this batch's pending appends.
             if loc_val >= self.base.size {
                 let idx = (loc_val - *self.base.size) as usize;
-                results.push(Some(self.appends[idx].clone()));
+                results.push(self.appends[idx].as_value().cloned());
                 continue;
             }
 
@@ -305,7 +305,7 @@ where
                 && loc_val >= parent.bounds.db.size
                 && let Some(op) = read_chain_op(parent, loc_val)
             {
-                results.push(op.into_value());
+                results.push(op.as_value().cloned());
                 continue;
             }
 
@@ -362,8 +362,8 @@ where
         let start_floor = self.floor(&*db);
 
         // Build operations: one Append per value, then Commit.
-        let mut ops: Vec<Operation<F, V>> = Vec::with_capacity(self.appends.len() + 1);
-        ops.extend(self.appends.into_iter().map(Operation::Append));
+        let mut ops = self.appends;
+        ops.reserve_exact(1); // Keeps a full vector from doubling to fit the Commit.
         ops.push(Operation::Commit(metadata, inactivity_floor));
 
         let total_size = self.base.size + ops.len() as u64;
@@ -404,7 +404,7 @@ where
 {
     /// Iterate over ancestor batches (parent first, then grandparent, etc.).
     pub(super) fn ancestors(&self) -> impl Iterator<Item = Arc<Self>> + use<F, D, V, S> {
-        chain::ancestors(self.parent.clone(), |batch| batch.parent.as_ref())
+        chain::ancestors(self.parent.as_ref(), |batch| batch.parent.as_ref())
     }
 
     /// The [`Commitment`] this batch commits to.
@@ -435,17 +435,17 @@ where
     /// [`crate::qmdb::ProofExt::verify`]. Together with [`Self::pinned_nodes`] they verify via
     /// [`crate::qmdb::ProofExt::verify_with_pinned_nodes`].
     ///
-    /// Nodes of unapplied ancestors are read through the chain, so those ancestors must still be
-    /// held. Nodes below the chain are read from `db`'s [Merkle store][crate::merkle::mem::Mem],
-    /// which retains them at least until this batch's changes are flushed (by a commit or sync
-    /// after apply).
+    /// Nodes appended by unapplied ancestors come from the records this batch retained when it
+    /// was merkleized. Nodes below the chain are read from `db`'s
+    /// [Merkle store][crate::merkle::mem::Mem], which retains them at least until this batch's
+    /// changes are flushed (by a commit or sync after apply).
     ///
     /// # Errors
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain,
-    /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned or belongs to a
-    /// dropped unapplied ancestor, and [`crate::merkle::Error::Empty`] if the batch has no
-    /// operations (such as a batch from [`Db::to_batch`]).
+    /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned, and
+    /// [`crate::merkle::Error::Empty`] if the batch has no operations (such as a batch from
+    /// [`Db::to_batch`]).
     pub fn proof<E, C, H>(&self, db: &Db<F, E, V, C, H, S>) -> Result<Proof<F, D>, Error<F>>
     where
         E: Context,
@@ -464,16 +464,15 @@ where
     /// compact state and replay the operations. The operations, [`Self::proof`], and pinned
     /// nodes verify against [`Self::root`] via [`crate::qmdb::ProofExt::verify_with_pinned_nodes`].
     ///
-    /// Nodes of unapplied ancestors are read through the chain, so those ancestors must still be
-    /// held. Nodes below the chain are read from `db`'s [Merkle store][crate::merkle::mem::Mem],
-    /// which retains them at least until this batch's changes are flushed (by a commit or sync
-    /// after apply).
+    /// Nodes appended by unapplied ancestors come from the records this batch retained when it
+    /// was merkleized. Nodes below the chain are read from `db`'s
+    /// [Merkle store][crate::merkle::mem::Mem], which retains them at least until this batch's
+    /// changes are flushed (by a commit or sync after apply).
     ///
     /// # Errors
     ///
     /// Returns [`Error::StaleRead`] if `db` is not at a state of this batch's chain, and
-    /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned or belongs to a
-    /// dropped unapplied ancestor.
+    /// [`crate::merkle::Error::ElementPruned`] if a required node has been pruned.
     pub fn pinned_nodes<E, C, H>(&self, db: &Db<F, E, V, C, H, S>) -> Result<Vec<D>, Error<F>>
     where
         E: Context,
@@ -519,7 +518,7 @@ where
         if loc_val >= self.bounds.db.size
             && let Some(op) = read_chain_op(self, loc_val)
         {
-            return Ok(op.into_value());
+            return Ok(op.as_value().cloned());
         }
 
         // Fall through to base DB.
@@ -564,7 +563,7 @@ where
             if loc_val >= self.bounds.db.size
                 && let Some(op) = read_chain_op(self, loc_val)
             {
-                results.push(op.into_value());
+                results.push(op.as_value().cloned());
                 continue;
             }
 

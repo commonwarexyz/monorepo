@@ -1,22 +1,29 @@
 //! Verification of Merkle proofs over QMDB operations through [ProofExt].
 
 use crate::{
-    merkle::{Error, Family, Location, Position, Proof, verification::ProofStore},
+    merkle::{Error, Family, Location, Position, Proof, WriteLeaf, verification::ProofStore},
     qmdb,
 };
-use bytes::Bytes;
 use commonware_codec::Encode;
 use commonware_cryptography::{Digest, DigestOf, Hasher};
 
 /// Digests extracted from a verified proof, paired with their Merkle positions.
 pub type ExtractedDigests<F, H> = Vec<(Position<F>, DigestOf<H>)>;
 
+mod sealed {
+    /// Carries [`super::ProofExt`]'s parameters, so a proof cannot be given an implementation for
+    /// another family or digest.
+    pub trait Sealed<F, D> {}
+}
+
 /// Verification of [Proof]s over QMDB operations.
 ///
 /// Unlike [Proof]'s own methods, which take pre-encoded elements and a hasher, these take the
 /// operations and a [Hasher] type, and encode and hash them the same way QMDB databases do. A
 /// proof from a database therefore verifies against that database's root.
-pub trait ProofExt<F: Family, D: Digest> {
+///
+/// Sealed: implemented by a [Proof] for its own family and digest.
+pub trait ProofExt<F: Family, D: Digest>: sealed::Sealed<F, D> {
     /// Return true if the proof authenticates `ops` at the locations starting at `start_loc` in
     /// the database with the provided `root`.
     ///
@@ -80,12 +87,15 @@ pub trait ProofExt<F: Family, D: Digest> {
     ) -> bool;
 }
 
-/// Encode `ops` as the elements a Merkle proof authenticates.
-fn encode_ops<'a, O: Encode + 'a>(
+/// Wrap `ops` as [`WriteLeaf`] elements so proof verification encodes each operation into one
+/// reusable scratch buffer.
+fn leaf_ops<'a, O: Encode + 'a>(
     ops: impl IntoIterator<Item = &'a O, IntoIter: ExactSizeIterator>,
-) -> impl ExactSizeIterator<Item = Bytes> {
-    ops.into_iter().map(Encode::encode)
+) -> impl ExactSizeIterator<Item = WriteLeaf<'a, O>> {
+    ops.into_iter().map(WriteLeaf)
 }
+
+impl<F: Family, D: Digest> sealed::Sealed<F, D> for Proof<F, D> {}
 
 impl<F: Family, D: Digest> ProofExt<F, D> for Proof<F, D> {
     fn verify<'a, H: Hasher<Digest = D>, O: Encode + 'a>(
@@ -94,7 +104,7 @@ impl<F: Family, D: Digest> ProofExt<F, D> for Proof<F, D> {
         ops: impl IntoIterator<Item = &'a O, IntoIter: ExactSizeIterator>,
         root: &D,
     ) -> bool {
-        self.verify_range_inclusion(&qmdb::hasher::<H>(), start_loc, encode_ops(ops), root)
+        self.verify_range_inclusion_leaves(&qmdb::hasher::<H>(), start_loc, leaf_ops(ops), root)
     }
 
     fn verify_with_pinned_nodes<'a, H: Hasher<Digest = D>, O: Encode + 'a>(
@@ -104,10 +114,10 @@ impl<F: Family, D: Digest> ProofExt<F, D> for Proof<F, D> {
         pinned_nodes: &[D],
         root: &D,
     ) -> bool {
-        self.verify_range_inclusion_with_pinned_nodes(
+        self.verify_range_inclusion_with_pinned_nodes_leaves(
             &qmdb::hasher::<H>(),
             start_loc,
-            encode_ops(ops),
+            leaf_ops(ops),
             pinned_nodes,
             root,
         )
@@ -119,10 +129,10 @@ impl<F: Family, D: Digest> ProofExt<F, D> for Proof<F, D> {
         ops: impl IntoIterator<Item = &'a O, IntoIter: ExactSizeIterator>,
         root: &D,
     ) -> Result<ExtractedDigests<F, H>, Error<F>> {
-        self.verify_range_inclusion_and_extract_digests(
+        self.verify_range_inclusion_and_extract_digests_leaves(
             &qmdb::hasher::<H>(),
             start_loc,
-            encode_ops(ops),
+            leaf_ops(ops),
             root,
         )
     }
@@ -133,7 +143,7 @@ impl<F: Family, D: Digest> ProofExt<F, D> for Proof<F, D> {
         ops: impl IntoIterator<Item = &'a O, IntoIter: ExactSizeIterator>,
         root: &D,
     ) -> Result<ProofStore<F, D>, Error<F>> {
-        ProofStore::new(&qmdb::hasher::<H>(), self, start_loc, encode_ops(ops), root)
+        ProofStore::new_leaves(&qmdb::hasher::<H>(), self, start_loc, leaf_ops(ops), root)
     }
 
     fn verify_multi<'a, H: Hasher<Digest = D>, O: Encode + 'a>(
@@ -141,11 +151,11 @@ impl<F: Family, D: Digest> ProofExt<F, D> for Proof<F, D> {
         ops: impl IntoIterator<Item = &'a (Location<F>, O)>,
         root: &D,
     ) -> bool {
-        let elements = ops
+        let elements: Vec<_> = ops
             .into_iter()
-            .map(|(loc, op)| (*loc, op.encode()))
-            .collect::<Vec<_>>();
-        self.verify_multi_inclusion(&qmdb::hasher::<H>(), &elements, root)
+            .map(|(loc, op)| (*loc, WriteLeaf(op)))
+            .collect();
+        self.verify_multi_inclusion_leaves(&qmdb::hasher::<H>(), &elements, root)
     }
 }
 
@@ -767,5 +777,74 @@ mod tests {
     #[test_traced]
     fn test_multi_proof_single_element_mmb() {
         multi_proof_single_element_inner::<mmb::Family>();
+    }
+
+    fn verify_variable_length_ops_inner<F: Family>() {
+        let hasher = test_hasher();
+        let mut merkle = Mem::<F, Digest>::new();
+
+        // Mix long and short variable-length operations so scratch-buffer reuse is exercised when
+        // a shorter leaf follows a longer one.
+        let operations: Vec<Vec<u8>> = vec![
+            vec![0xAB; 64],
+            vec![0x01; 3],
+            Vec::new(),
+            vec![0xCD; 128],
+            vec![0x02],
+        ];
+        {
+            let mut batch = merkle.new_batch();
+            for op in &operations {
+                let encoded = op.encode();
+                batch = batch.add(&hasher, &encoded);
+            }
+            let batch = batch.merkleize(&merkle, &hasher);
+            merkle.apply_batch(&batch).unwrap();
+        }
+        let root = merkle.root(&hasher, 0).unwrap();
+
+        let proof = qmdb_range_proof(
+            &hasher,
+            &merkle,
+            0,
+            Location::<F>::new(0)..Location::<F>::new(operations.len() as u64),
+        );
+        assert!(proof.verify::<Sha256, _>(Location::<F>::new(0), &operations, &root));
+        assert!(proof.verify_with_pinned_nodes::<Sha256, _>(
+            Location::<F>::new(0),
+            &operations,
+            &[],
+            &root,
+        ));
+        assert!(
+            proof
+                .verify_and_extract_digests::<Sha256, _>(Location::<F>::new(0), &operations, &root)
+                .is_ok()
+        );
+
+        let proof_store = proof
+            .to_proof_store::<Sha256, _>(Location::<F>::new(0), &operations, &root)
+            .unwrap();
+        let locs = [
+            Location::<F>::new(0),
+            Location::<F>::new(3),
+            Location::<F>::new(4),
+        ];
+        let multi_proof = proof_store.multi_proof(&locs, &[]).unwrap();
+        let selected: Vec<_> = locs
+            .iter()
+            .map(|&loc| (loc, operations[*loc as usize].clone()))
+            .collect();
+        assert!(multi_proof.verify_multi::<Sha256, _>(&selected, &root));
+    }
+
+    #[test_traced]
+    fn test_verify_variable_length_ops_mmr() {
+        verify_variable_length_ops_inner::<mmr::Family>();
+    }
+
+    #[test_traced]
+    fn test_verify_variable_length_ops_mmb() {
+        verify_variable_length_ops_inner::<mmb::Family>();
     }
 }
