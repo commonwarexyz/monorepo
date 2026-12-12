@@ -22,7 +22,8 @@ use crate::{
                 mailbox::{Completed, Inbox, Message, Observed, Query},
                 tasks::{TaskError, TaskPermit, TaskReservations},
                 telemetry::{
-                    Correlation, PeerActivity, Telemetry, TraceContext, metrics::ViewProofKind,
+                    Correlation, PeerActivity, Telemetry, TraceContext,
+                    metrics::{ViewProofKind, ViewProofSource},
                     round_timeout_span,
                 },
             },
@@ -34,7 +35,7 @@ use crate::{
             IdentifiedArtifact, Input, InputTicket, Issued, JobId, PollResult, StepStatus,
             ViewTimer, VoteBuild,
         },
-        types::{Activity, Artifact},
+        types::{Activity, Artifact, ArtifactKind},
     },
     types::{Epoch, Participant, Round, View},
 };
@@ -51,7 +52,7 @@ use commonware_runtime::{
     utils::reschedule,
 };
 use commonware_utils::{SystemTimeExt as _, ordered::Quorum as _};
-use std::{collections::BTreeMap, mem::size_of_val, sync::Arc, task::Poll};
+use std::{collections::BTreeMap, sync::Arc, task::Poll};
 use tracing::{Span, debug, debug_span, info_span};
 
 /// An inspection query the voter accepted but has not answered.
@@ -287,16 +288,16 @@ where
                 }
                 CoreTurn::Input(serviced) => {
                     self.hooks.serviced(&serviced);
-                    if serviced.observed_items > 0 {
-                        self.correlation
-                            .admit_observations(
-                                &self.telemetry.metrics,
-                                serviced.transition.status(),
-                                serviced.ticket,
-                                serviced.observed_items,
-                                serviced.final_chunk,
-                            )
-                            .at(&span)?;
+                    if let StepStatus::Observed(results) = serviced.transition.status() {
+                        for result in results {
+                            if let Some(kind) = ViewProofKind::of(result.kind) {
+                                self.telemetry.metrics.admit_view_proof(
+                                    ViewProofSource::Network,
+                                    kind,
+                                    result.status(),
+                                );
+                            }
+                        }
                     }
                     let input = self.correlation.context(serviced.ticket).at(&span)?;
                     if let Some((source, kind)) = input.view_proof
@@ -787,7 +788,7 @@ where
         Ok(())
     }
 
-    /// Stages one observed batch in the core and binds the view-proof kinds it carries.
+    /// Stages one observed batch in the core.
     fn observe_network(
         &mut self,
         artifacts: Vec<IdentifiedArtifact<T::Scheme, DigestOf<T>>>,
@@ -800,17 +801,14 @@ where
                     .record_arrival(block.header().block_ref::<T::Hasher>(), arrived_at);
             }
         }
-        let mut proof_kinds = artifacts
-            .iter()
-            .map(|identified| ViewProofKind::of(&identified.artifact))
-            .collect::<Vec<_>>();
-        // The ingress actor measured each artifact's encoded length at admission.
+        // Charge the encoded input, its identifier and the kind returned on admission.
         let resident_bytes = artifacts
             .iter()
             .try_fold(artifact_bytes, |total, identified| {
-                total.checked_add(identified.id.encode_size())
+                total
+                    .checked_add(identified.id.encode_size())?
+                    .checked_add(size_of::<ArtifactKind>())
             })
-            .and_then(|bytes| bytes.checked_add(size_of_val(proof_kinds.as_slice())))
             .ok_or(CoreError::CapacityOverflow)?;
         debug_assert_eq!(
             artifact_bytes,
@@ -820,9 +818,7 @@ where
                 .sum::<usize>(),
             "the cohort's measured weight matches its artifacts"
         );
-        proof_kinds.reverse();
-        let ticket = self.track_in_round(|core| core.observe(artifacts, resident_bytes))?;
-        self.correlation.observed(ticket, proof_kinds)?;
+        self.track_in_round(|core| core.observe(artifacts, resident_bytes))?;
         Ok(())
     }
 

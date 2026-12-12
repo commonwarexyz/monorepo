@@ -15,8 +15,8 @@ use crate::{
             artifact::{Dependency, IdentifiedArtifact},
             capability::{Capabilities, Capability, ResolverCommand},
             durability::{
-                Change, DomainEvent, DurableEffect, EffectCompletion, EffectId, EffectResult,
-                ReplayError, SignRequest,
+                Change, Cursor, DomainEvent, DurableEffect, EffectCompletion, EffectId,
+                EffectResult, ReplayError, SignRequest,
             },
             finality::FinalityUpdate,
             input::{Input, PollResult, Step, StepError, StepStatus},
@@ -28,7 +28,7 @@ use crate::{
             view::{HistoryRecord, LeaderHistory},
         },
         scheme::Scheme,
-        types::{Activity, Artifact, ArtifactId, ChainId, FinalityFact, LqcProof},
+        types::{Activity, Artifact, ArtifactId, ChainId},
     },
     types::{Height, Participant, View},
 };
@@ -39,9 +39,6 @@ use std::{
     num::NonZeroUsize,
     sync::Arc,
 };
-
-/// A verified L-QC with the finality fact it proves.
-type Certified<S, D> = (FinalityFact<D>, LqcProof<S, D>);
 
 /// Reports one reconstructed leader history record.
 pub(super) fn history_accepted<S: Scheme, D: Digest>(
@@ -103,8 +100,13 @@ pub(crate) struct SigningBatchPass<S: Scheme, D: Digest> {
     prepared: Vec<Arc<Artifact<S, D>>>,
     ids: Vec<ArtifactId<D>>,
     unique: BTreeSet<ArtifactId<D>>,
+    runs: DaRuns,
+}
+
+/// Consecutive heights and exact reservations for one signing batch.
+struct DaRuns {
     /// The last DA-vote height accepted per chain, enforcing consecutive runs.
-    da_runs: BTreeMap<ChainId, Height>,
+    heights: BTreeMap<ChainId, Height>,
     /// DA-vote requests observed so far.
     da_seen: usize,
     da_reservation_matches: bool,
@@ -122,17 +124,21 @@ impl<S: Scheme, D: Digest> SigningBatchPass<S, D> {
             prepared: Vec::new(),
             ids: Vec::new(),
             unique: BTreeSet::new(),
-            da_runs: BTreeMap::new(),
-            da_seen: 0,
-            da_reservation_matches: true,
-            all_da_votes: true,
+            runs: DaRuns {
+                heights: BTreeMap::new(),
+                da_seen: 0,
+                da_reservation_matches: true,
+                all_da_votes: true,
+            },
         }
     }
+}
 
+impl DaRuns {
     /// Records the DA-vote shape of the request at `index`: a batch may carry several chains
     /// and, per chain, one run of strictly consecutive heights, since each DA vote counts as
     /// sent for the next one's eligibility within the same authorization.
-    fn note_request(
+    fn note<S: Scheme, D: Digest>(
         &mut self,
         request: &SignRequest<S, D>,
         chains: usize,
@@ -146,10 +152,10 @@ impl<S: Scheme, D: Digest> SigningBatchPass<S, D> {
         let chain = header.chain();
         let in_committee = (chain.get() as usize) < chains;
         let run_ordered = self
-            .da_runs
+            .heights
             .get(&chain)
             .is_none_or(|last| header.height() == last.next());
-        self.da_runs.insert(chain, header.height());
+        self.heights.insert(chain, header.height());
         self.da_seen += 1;
         self.all_da_votes &= in_committee && run_ordered;
         self.da_reservation_matches &= reserved == Some(request);
@@ -187,7 +193,7 @@ impl<S: Scheme, D: Digest> InputPass<S, D> {
         })
     }
 
-    /// Returns whether the pass observes a cohort, whose units are artifacts.
+    #[cfg(test)]
     pub(crate) const fn observes(&self) -> bool {
         matches!(self.0, PassKind::Observe(_))
     }
@@ -438,19 +444,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             let (requests, signer) = match &pass.phase {
                 SigningBatchPassPhase::Start => {
                     processed += 1;
-                    if !self.is_current(pass.issued)
-                        || self
-                            .completions
-                            .pending_signing
-                            .contains_key(&pass.issued.id())
-                        || !self.contains_durable_effect(pass.issued.id())
-                    {
+                    let Some(effect) = self.signing_candidate(pass.issued) else {
                         pass.phase = SigningBatchPassPhase::Complete;
                         return Ok(Drive::done(processed, Step::stale()));
-                    }
-                    let effect = self
-                        .durable_effect(pass.issued.id())
-                        .expect("the signing reservation was checked above");
+                    };
                     let DurableEffect::Sign(effect) = effect else {
                         return Err(StepError::EffectMismatch);
                     };
@@ -469,9 +466,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     pass.phase = SigningBatchPassPhase::Prepare { requests, signer };
                     continue;
                 }
-                SigningBatchPassPhase::Prepare { requests, signer } => {
-                    (Arc::clone(requests), *signer)
-                }
+                SigningBatchPassPhase::Prepare { requests, signer } => (requests, *signer),
                 SigningBatchPassPhase::Complete => unreachable!("the loop excludes completion"),
             };
             let artifact = pass
@@ -483,7 +478,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             if !request.matches_context(self.profile.protocol().epoch()) {
                 return Err(StepError::UnauthorizedEffect);
             }
-            pass.note_request(
+            pass.runs.note(
                 request,
                 self.profile.codec().chains(),
                 self.chain.issued_signing_request(pass.issued, index),
@@ -501,47 +496,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             if pass.ids.len() < pass.total {
                 continue;
             }
-            let current = self
-                .durable_effect(pass.issued.id())
-                .filter(|_| self.is_current(pass.issued));
-            let Some(effect) = current else {
-                pass.phase = SigningBatchPassPhase::Complete;
-                return Ok(Drive::done(processed, Step::stale()));
-            };
-            let DurableEffect::Sign(effect) = &effect else {
-                return Err(StepError::EffectMismatch);
-            };
-            if !Arc::ptr_eq(effect.shared(), &requests) {
-                return Err(StepError::EffectMismatch);
-            }
-            let timeout_pair = matches!(requests.as_ref(), [
-                SignRequest::NoVote { round: left },
-                SignRequest::Nullify { round: right },
-            ] if left == right);
-            let da_votes = pass.all_da_votes && pass.da_seen == pass.total;
-            if !timeout_pair && !da_votes {
-                return Err(StepError::UnauthorizedEffect);
-            }
-            if da_votes
-                && (!pass.da_reservation_matches
-                    || self.chain.issued_signing_batch_len(pass.issued) != Some(pass.total))
-            {
-                return Err(StepError::EffectMismatch);
-            }
-            if self.store.artifacts.len() + pass.ids.len()
-                > self.profile.resources().max_cached_artifacts()
-            {
-                return Err(StepError::LocalArtifactReservation);
-            }
-            let artifacts = Arc::from(take(&mut pass.prepared));
-            let ids = take(&mut pass.ids);
-            self.completions.pending_signing.insert(
-                pass.issued.id(),
-                PendingSigningCompletion::Batch { artifacts, ids },
-            );
-            self.scheduler
-                .enqueue(WorkKey::CompleteEffect(pass.issued.id()));
+            let step = self.finish_signing_batch(pass)?;
             pass.phase = SigningBatchPassPhase::Complete;
+            return Ok(Drive::done(processed, step));
         }
 
         Ok(Drive {
@@ -549,6 +506,51 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             complete: matches!(pass.phase, SigningBatchPassPhase::Complete),
             output: Step::from(StepStatus::Accepted),
         })
+    }
+
+    /// Recheck the exact reservation after the last yield, then admit the whole batch.
+    fn finish_signing_batch(
+        &mut self,
+        pass: &mut SigningBatchPass<S, H::Digest>,
+    ) -> Result<Step<S, H::Digest>, StepError> {
+        let SigningBatchPassPhase::Prepare { requests, .. } = &pass.phase else {
+            unreachable!("a prepared batch has held requests");
+        };
+        let Some(effect) = self.signing_candidate(pass.issued) else {
+            return Ok(Step::stale());
+        };
+        let DurableEffect::Sign(effect) = &effect else {
+            return Err(StepError::EffectMismatch);
+        };
+        if !Arc::ptr_eq(effect.shared(), requests) {
+            return Err(StepError::EffectMismatch);
+        }
+        let timeout_pair = matches!(requests.as_ref(), [
+                SignRequest::NoVote { round: left },
+                SignRequest::Nullify { round: right },
+            ] if left == right);
+        let da_votes = pass.runs.all_da_votes && pass.runs.da_seen == pass.total;
+        if !timeout_pair && !da_votes {
+            return Err(StepError::UnauthorizedEffect);
+        }
+        if da_votes
+            && (!pass.runs.da_reservation_matches
+                || self.chain.issued_signing_batch_len(pass.issued) != Some(pass.total))
+        {
+            return Err(StepError::EffectMismatch);
+        }
+        if self.store.artifacts.len() + pass.ids.len()
+            > self.profile.resources().max_cached_artifacts()
+        {
+            return Err(StepError::LocalArtifactReservation);
+        }
+        let artifacts = Arc::from(take(&mut pass.prepared));
+        let ids = take(&mut pass.ids);
+        self.schedule_signature(
+            pass.issued.id(),
+            PendingSigningCompletion::Batch { artifacts, ids },
+        );
+        Ok(Step::from(StepStatus::Accepted))
     }
 
     /// Performs at most `budget` machine-owned semantic work quanta.
@@ -624,6 +626,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         });
         accepted.sort_unstable_by_key(|(observation, id, _)| (*observation, *id));
         let mut activities = Vec::with_capacity(accepted.len() + updates.len() + histories.len());
+        let placed = self.place_facts(&histories, &updates);
         let mut certified = Vec::new();
         for update in updates {
             match update {
@@ -631,7 +634,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     activities.push(Activity::LeaderFinalized { fact })
                 }
                 FinalityUpdate::Advanced(fact) => {
-                    activities.push(Activity::LeaderFinalityUpdated { fact });
+                    activities.push(Activity::LeaderFinalityUpdated { fact })
                 }
                 FinalityUpdate::Certified(fact, proof) => certified.push((fact, proof)),
             }
@@ -640,7 +643,20 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.push_acceptance(artifact_id, artifact, &mut activities);
         }
         activities.extend(histories.into_iter().map(history_accepted));
-        self.report_placement(certified, &mut activities);
+        activities.extend(placed);
+        for (fact, proof) in certified {
+            let records = self.placement.proven(proof.lqc().leader().history());
+            let floor = self.report_floor(ArtifactId::new(proof.id().get()));
+            self.pipeline.report(
+                floor,
+                Activity::Proven {
+                    proof,
+                    fact,
+                    records,
+                },
+                &mut activities,
+            );
+        }
         (activities, self.placement.take_halts())
     }
 
@@ -702,60 +718,62 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.views.report_history(LeaderHistory::new(block, leader));
     }
 
-    /// Appends the placement that the reported history records and finality facts, and the
-    /// facts of `certified` L-QCs, advance, then reports every certified L-QC with the records
-    /// its placement queued.
-    pub(super) fn report_placement(
+    /// Apply all openings before direct finality, then apply each certificate's own
+    /// projection. The caller emits the placement runs after the history reports.
+    pub(super) fn place_facts(
         &mut self,
-        certified: Vec<Certified<S, H::Digest>>,
-        activities: &mut Vec<Activity<S, H::Digest>>,
-    ) {
+        histories: &[HistoryRecord<H::Digest>],
+        updates: &[FinalityUpdate<S, H::Digest>],
+    ) -> Vec<Activity<S, H::Digest>> {
         let mut placed = Vec::new();
-        // Records first: a fact of this drain then finds every record the drain reconstructed.
-        for activity in activities.iter() {
-            if let Activity::HistoryAccepted {
-                view,
-                leader,
-                commitment,
+        for (source, record) in histories {
+            self.placement.history(
+                source.view,
+                source.leader,
+                source.history,
                 record,
-            } = activity
-            {
-                self.placement
-                    .history(*view, *leader, *commitment, record, &mut placed);
-            }
+                &mut placed,
+            );
         }
-        for activity in activities.iter() {
-            if let Activity::LeaderFinalized { fact } | Activity::LeaderFinalityUpdated { fact } =
-                activity
-            {
+        for update in updates {
+            if let FinalityUpdate::Finalized(fact) | FinalityUpdate::Advanced(fact) = update {
                 self.placement.finality(fact, &mut placed);
             }
         }
-        for (fact, _) in &certified {
-            self.placement.finality(fact, &mut placed);
+        for update in updates {
+            if let FinalityUpdate::Certified(fact, _) = update {
+                self.placement.finality(fact, &mut placed);
+            }
         }
-        activities.append(&mut placed);
-        for (fact, proof) in certified {
-            let records = self.placement.proven(proof.lqc().leader().history());
-            activities.push(Activity::Proven {
-                proof,
-                fact,
-                records,
-            });
-        }
+        placed
     }
 
-    /// Appends the activity reporting one accepted artifact.
+    fn report_floor(&self, id: ArtifactId<H::Digest>) -> Cursor {
+        // A proof can outlive its cache entry in the same drain. In that case
+        // conservatively cover all local signatures staged before this report.
+        self.store
+            .artifacts
+            .get(&id)
+            .map_or(self.pipeline.own_exposure, |entry| {
+                entry.local_exposure.unwrap_or(self.pipeline.acked)
+            })
+    }
+
     pub(super) fn push_acceptance(
-        &self,
+        &mut self,
         artifact_id: ArtifactId<H::Digest>,
         artifact: Arc<Artifact<S, H::Digest>>,
         activities: &mut Vec<Activity<S, H::Digest>>,
     ) {
-        activities.push(Activity::ProtocolAccepted {
-            artifact_id,
-            artifact,
-        });
+        let floor = self.report_floor(artifact_id);
+        self.pipeline.report(
+            floor,
+            Activity::ProtocolAccepted {
+                artifact_id,
+                artifact,
+            },
+            activities,
+        );
     }
 
     fn discard_activities(&mut self) {

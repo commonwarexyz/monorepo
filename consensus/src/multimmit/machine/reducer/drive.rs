@@ -2,6 +2,7 @@
 
 use super::{
     machine::{DaOrder, Machine, ViewCertificates},
+    persistence::DeferredRelease,
     store::ArtifactState,
 };
 use crate::{
@@ -128,10 +129,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.observe_derived_vqc(&certificate, observation)
     }
 
-    pub(super) fn sync_signing_completions(&mut self) {
-        for id in self.completions.pending_signing.keys().copied() {
-            self.scheduler.enqueue(WorkKey::CompleteEffect(id));
-        }
+    pub(super) fn wake_pending_crypto(&mut self) {
         if !self.completions.pending_crypto.is_empty() || self.completions.prepared_lqc.is_some() {
             self.scheduler.enqueue(WorkKey::CompleteCrypto);
         }
@@ -142,6 +140,17 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return (View::zero(), None);
         };
         (anchor.view(), Some(anchor.id::<H>()))
+    }
+
+    /// Forwarding can fill the final staged slot. Only derive the successor from the
+    /// updated retirement ledgers if even a non-coalescing event can still be staged.
+    fn stage_forwarding(
+        &mut self,
+        forwarding: Change<S, H::Digest>,
+        capabilities: &mut Capabilities<S, H::Digest>,
+    ) -> Result<bool, StepError> {
+        capabilities.extend(self.reserve_change(forwarding)?);
+        Ok(self.has_persistence_capacity())
     }
 
     pub(super) fn drive_finality_component(&mut self) -> WorkResult<S, H::Digest> {
@@ -173,13 +182,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 // The ordinary frontier stays authoritative for forwarding order, so the next
                 // pending artifact forwards regardless of whether it is the floor's own V-QC.
                 if let Some(forwarding) = self.next_artifact_forwarding(None)? {
-                    capabilities.extend(self.reserve_change(forwarding)?);
-                    // Stage the floor only once the view's first-V-QC forwarding duty is durable
-                    // and another barrier slot remains (a forwarding event that opens the last
-                    // staged barrier can leave no room for a follow-up that cannot coalesce into
-                    // it), recomputing the retirement ledgers the forwarding may have changed. A
-                    // different same-view anchor is carried by the proposal that selects it.
-                    if self.has_persistence_capacity()
+                    if self.stage_forwarding(forwarding, &mut capabilities)?
                         && self.durable.state.vqc_forwarded(floor_view)
                         && let Some(change) = self.next_finality_floor_change()
                         && let Change::FinalityFloorAdvanced {
@@ -538,12 +541,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 && matches!(&change, Change::ArtifactForwarded { artifact, .. }
                     if artifact.view() == Some(self.durable.state.view))
                 && budget.try_spend(1);
-            capabilities.extend(self.reserve_change(change)?);
-            // A forwarding event that opens the last staged barrier can leave no room for a
-            // follow-up that cannot coalesce into it (combined bytes over MAX_BATCH_BYTES); stop
-            // here when no barrier slot remains so the follow-up exit waits for a persistence
-            // acknowledgement instead of failing with PersistenceCapacity.
-            if !unblocks || !self.has_persistence_capacity() {
+            if !self.stage_forwarding(change, capabilities)? || !unblocks {
                 return Ok(WorkStatus::Requeue);
             }
         }
@@ -583,6 +581,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 SendRequest::new(recipient, Arc::new(Artifact::DaCertificate(certificate)))
             })
             .collect();
+        if self.pipeline.own_exposure > self.pipeline.acked {
+            self.pipeline.defer(DeferredRelease::Forward(requests));
+            return None;
+        }
         Some(Capability::Forward(requests))
     }
 

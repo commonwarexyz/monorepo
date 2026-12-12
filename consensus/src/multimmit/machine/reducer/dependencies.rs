@@ -268,7 +268,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         validated_vqc: Option<ValidatedVqc<H::Digest>>,
     ) -> Result<(), StepError> {
         let entry = &self.store.artifacts[&id];
-        let dependency_protected = entry.dependency_protected;
+        let dependency_protected = entry.local_exposure.is_some();
         let dependency = entry
             .artifact
             .dependency()
@@ -323,7 +323,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     self.store
                         .artifacts
                         .get(waiter)
-                        .is_some_and(|entry| !entry.dependency_protected)
+                        .is_some_and(|entry| entry.local_exposure.is_none())
                 })
                 .collect()
         };
@@ -362,7 +362,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let ArtifactState::Waiting(missing) = &entry.state else {
             return false;
         };
-        !entry.dependency_protected && !self.has_retained_provider(*missing)
+        entry.local_exposure.is_none() && !self.has_retained_provider(*missing)
     }
 
     /// Evicts one refetchable future-view artifact to admit a self-certifying view proof.
@@ -740,7 +740,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                         )?;
                     }
                 }
-                existing.dependency_protected = true;
+                existing.local_exposure = Some(self.pipeline.own_exposure);
                 existing.state.clone()
             };
             self.release_dependency_slot(id);
@@ -766,7 +766,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 provisions,
                 observation,
                 state: ArtifactState::Dropped,
-                dependency_protected: true,
+                local_exposure: Some(self.pipeline.own_exposure),
                 future,
                 view_observed: false,
                 dependency_slot: false,
