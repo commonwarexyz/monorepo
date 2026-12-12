@@ -477,12 +477,31 @@ fn pruning_drops_old_blocks_but_keeps_the_floor_servable() {
             }
             harness.settle(Duration::from_millis(10)).await;
         }
+        // Wait for a missing block at a height that the prune will make unreachable.
+        let mut other = Script::new(123);
+        let missing = other.certify([1, 0]).blocks[0][0].reference();
+        let mut subscription = Box::pin(mailbox.subscribe_block(missing));
+        let mut fetch = Box::pin(mailbox.fetch_block(missing));
+        assert!(futures::poll!(&mut subscription).is_pending());
+        assert!(futures::poll!(&mut fetch).is_pending());
+        mailbox.progress().await.unwrap();
+
         mailbox.prune(OutputIndex::new(second)).await.unwrap();
+        assert!(matches!(subscription.await, Err(Error::Rejected(_))));
+        assert!(matches!(fetch.await, Err(Error::Rejected(_))));
         let progress = mailbox.progress().await.unwrap();
         assert!(progress.floor.is_some());
         // Blocks below the floor's boundary are gone; the boundary blocks stay.
         let first = harness.script.views[0].blocks[0][0].reference();
         assert!(mailbox.get_block(first).await.unwrap().is_none());
+        assert!(matches!(
+            mailbox.fetch_block(first).await,
+            Err(Error::Rejected(_))
+        ));
+        assert!(matches!(
+            mailbox.subscribe_block(first).await,
+            Err(Error::Rejected(_))
+        ));
         for tip in &harness.script.tips[2] {
             assert!(mailbox.get_block(*tip).await.unwrap().is_some());
         }
