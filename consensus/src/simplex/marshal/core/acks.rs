@@ -13,6 +13,8 @@ use std::{
 #[pin_project]
 pub(super) struct PendingAck<A: Acknowledgement> {
     pub(super) height: Height,
+    /// Encoded size of the block.
+    pub(super) bytes: u64,
     #[pin]
     pub(super) receiver: A::Waiter,
 }
@@ -81,16 +83,17 @@ impl<A: Acknowledgement> PendingAcks<A> {
     pub(super) fn complete_current(
         &mut self,
         result: <A::Waiter as Future>::Output,
-    ) -> (Height, <A::Waiter as Future>::Output) {
-        let PendingAck { height, .. } = self.current.take().expect("ack state must be present");
+    ) -> (Height, u64, <A::Waiter as Future>::Output) {
+        let PendingAck { height, bytes, .. } =
+            self.current.take().expect("ack state must be present");
         if let Some(next) = self.queue.pop_front() {
             self.current.replace(next);
         }
-        (height, result)
+        (height, bytes, result)
     }
 
     /// If the current ack is already resolved, takes it and arms the next ack.
-    pub(super) fn pop_ready(&mut self) -> Option<(Height, <A::Waiter as Future>::Output)> {
+    pub(super) fn pop_ready(&mut self) -> Option<(Height, u64, <A::Waiter as Future>::Output)> {
         let pending = self.current.as_mut()?;
         let result = Pin::new(&mut pending.receiver).now_or_never()?;
         Some(self.complete_current(result))
@@ -108,6 +111,7 @@ mod tests {
         (
             PendingAck {
                 height: Height::new(height),
+                bytes: height + 100,
                 receiver,
             },
             ack,
@@ -137,14 +141,16 @@ mod tests {
         assert!(pending.pop_ready().is_none());
 
         first_ack.acknowledge();
-        let (height, result) = pending.pop_ready().expect("first ack should be ready");
+        let (height, bytes, result) = pending.pop_ready().expect("first ack should be ready");
         assert_eq!(height, Height::new(8));
+        assert_eq!(bytes, 108);
         assert!(result.is_ok());
 
-        let (height, result) = pending
+        let (height, bytes, result) = pending
             .pop_ready()
             .expect("queued ready ack should be armed next");
         assert_eq!(height, Height::new(9));
+        assert_eq!(bytes, 109);
         assert!(result.is_ok());
         assert!(pending.has_capacity());
     }
