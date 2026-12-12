@@ -1938,6 +1938,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "bls12381")]
     impl<S: Scheme> Scheme for Recording<S> {
         type Signature = S::Signature;
 
