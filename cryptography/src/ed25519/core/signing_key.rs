@@ -1,9 +1,10 @@
 use super::{Error, Signature, VerificationKey, VerificationKeyBytes};
 use commonware_formatting::Hex;
-use core::convert::TryFrom;
+use core::convert::{TryFrom, TryInto};
 use curve25519_dalek::{constants, scalar::Scalar};
 use rand_core::CryptoRng;
 use sha2::{Digest, Sha512, digest::Update};
+use zeroize::Zeroizing;
 
 /// An Ed25519 signing key.
 ///
@@ -86,33 +87,35 @@ impl TryFrom<&[u8]> for SigningKey {
 impl From<[u8; 32]> for SigningKey {
     #[allow(non_snake_case)]
     fn from(seed: [u8; 32]) -> Self {
+        let seed = Zeroizing::new(seed);
+
         // Expand the seed to a 64-byte array with SHA512.
-        let h = Sha512::digest(&seed[..]);
+        let h = Zeroizing::new(Sha512::digest(&seed[..]));
 
         // Scalar-scalar arithmetic in `sign` requires the reduced representation.
         let s = {
-            let mut scalar_bytes = [0u8; 32];
+            let mut scalar_bytes = Zeroizing::new([0u8; 32]);
             scalar_bytes[..].copy_from_slice(&h.as_slice()[0..32]);
             scalar_bytes[0] &= 248;
             scalar_bytes[31] &= 127;
             scalar_bytes[31] |= 64;
-            Scalar::from_bytes_mod_order(scalar_bytes)
+            Zeroizing::new(Scalar::from_bytes_mod_order(*scalar_bytes))
         };
 
         // Extract and cache the high half.
         let prefix = {
-            let mut prefix = [0u8; 32];
+            let mut prefix = Zeroizing::new([0u8; 32]);
             prefix[..].copy_from_slice(&h.as_slice()[32..64]);
             prefix
         };
 
         // Compute the public key as A = [s]B.
-        let A = &s * constants::ED25519_BASEPOINT_TABLE;
+        let A = &*s * constants::ED25519_BASEPOINT_TABLE;
 
         Self {
-            seed,
-            s,
-            prefix,
+            seed: *seed,
+            s: *s,
+            prefix: *prefix,
             vk: VerificationKey {
                 minus_A: -A,
                 A_bytes: VerificationKeyBytes(A.compress().to_bytes()),
@@ -140,9 +143,21 @@ impl SigningKey {
     /// Create a signature on `msg` using this key.
     #[allow(non_snake_case)]
     pub fn sign(&self, msg: &[u8]) -> Signature {
-        let r = Scalar::from_hash(Sha512::default().chain(&self.prefix[..]).chain(msg));
+        let r = {
+            let hash = Zeroizing::new(
+                Sha512::default()
+                    .chain(&self.prefix[..])
+                    .chain(msg)
+                    .finalize(),
+            );
+            let hash: &[u8; 64] = hash
+                .as_slice()
+                .try_into()
+                .expect("SHA-512 output is 64 bytes");
+            Zeroizing::new(Scalar::from_bytes_mod_order_wide(hash))
+        };
 
-        let R_bytes = (&r * constants::ED25519_BASEPOINT_TABLE)
+        let R_bytes = (&*r * constants::ED25519_BASEPOINT_TABLE)
             .compress()
             .to_bytes();
 
@@ -153,7 +168,7 @@ impl SigningKey {
                 .chain(msg),
         );
 
-        let s_bytes = (r + k * self.s).to_bytes();
+        let s_bytes = (*r + k * self.s).to_bytes();
 
         Signature { R_bytes, s_bytes }
     }
