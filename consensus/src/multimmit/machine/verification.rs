@@ -361,3 +361,27 @@ impl<S: Scheme, D: Digest> VerificationCompletion<S, D> {
             .find_map(|(candidate, validated)| (*candidate == index).then_some(validated))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_evidence_keeps_the_next_hit_across_gaps_and_yields() {
+        let mut evidence = VecDeque::from([(1, 'a'), (4, 'b'), (5, 'c')]);
+        let capacity = evidence.capacity();
+        for (start, end) in [(0, 1), (1, 4), (4, 7)] {
+            for index in start..end {
+                let expected = match index {
+                    1 => Some('a'),
+                    4 => Some('b'),
+                    5 => Some('c'),
+                    _ => None,
+                };
+                assert_eq!(take_at(&mut evidence, index), expected);
+                assert_eq!(evidence.capacity(), capacity);
+            }
+        }
+        assert!(evidence.is_empty());
+    }
+}

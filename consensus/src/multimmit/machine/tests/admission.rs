@@ -19,7 +19,7 @@ use crate::{
             durability::{Change, EffectCompletion, SignRequest, Snapshot},
             input::{Input, ObservationStatus, Rejection, StepError, StepStatus},
             job::{Generation, Issued},
-            reducer::machine::Machine,
+            reducer::{InputPass, machine::Machine},
             testing::{
                 CapabilitiesExt as _, Drive as _, EffectExt, Until, VerifyJobExt as _, cohort,
             },
@@ -903,6 +903,18 @@ fn ingress_bounds_apply_before_verification() {
         leader_artifact(&other, 1)
     };
 
+    let kinds = [far.kind(), wrong_epoch.kind()];
+    let mut split = InputPass::new(cohort::<Sha256, _>(vec![far.clone(), wrong_epoch.clone()]));
+    for (index, kind) in kinds.into_iter().enumerate() {
+        let turn = machine.advance(&mut split, 1).unwrap();
+        assert_eq!(turn.complete, index == 1);
+        let StepStatus::Observed(items) = turn.output.status() else {
+            panic!("one observation per turn");
+        };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind, kind);
+        assert!(items[0].id().is_none());
+    }
     let step = machine
         .step(cohort::<Sha256, _>(vec![far, wrong_epoch]))
         .unwrap();
