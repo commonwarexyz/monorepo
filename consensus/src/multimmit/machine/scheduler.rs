@@ -33,10 +33,10 @@ pub(crate) enum WorkKey {
 /// Effect keys reserved up front; larger outbox limits grow the queues on demand.
 const MAX_PREALLOCATED_EFFECTS: usize = 1 << 16;
 
-/// A FIFO that keeps at most one queued copy of each semantic work key.
+/// A FIFO with one key per runnable job. Component and crypto wakeups coalesce
+/// here. The pending signing map controls admission of individual effect keys.
 pub(crate) struct Scheduler {
     ready: VecDeque<WorkKey>,
-    queued_effects: Vec<EffectId>,
     crypto_queued: bool,
     components_queued: [bool; ProtocolComponent::COUNT],
 }
@@ -47,13 +47,12 @@ impl Scheduler {
         // One ready key per queued effect, plus the crypto key and one key per component.
         Self {
             ready: VecDeque::with_capacity(effects + ProtocolComponent::ALL.len() + 1),
-            queued_effects: Vec::with_capacity(effects),
             crypto_queued: false,
             components_queued: [false; ProtocolComponent::COUNT],
         }
     }
 
-    /// Queues `key` at the tail unless it is already ready.
+    /// Queues `key` at the tail coalescing shared wakeups.
     pub(crate) fn enqueue(&mut self, key: WorkKey) {
         if !self.mark_queued(key) {
             return;
@@ -61,7 +60,7 @@ impl Scheduler {
         self.ready.push_back(key);
     }
 
-    /// Queues `key` ahead of other ready work unless it is already queued.
+    /// Queues `key` ahead of other ready work coalescing shared wakeups.
     pub(crate) fn enqueue_front(&mut self, key: WorkKey) {
         if !self.mark_queued(key) {
             return;
@@ -91,13 +90,7 @@ impl Scheduler {
 
     fn mark_queued(&mut self, key: WorkKey) -> bool {
         match key {
-            WorkKey::CompleteEffect(id) => {
-                let Err(position) = self.queued_effects.binary_search(&id) else {
-                    return false;
-                };
-                self.queued_effects.insert(position, id);
-                true
-            }
+            WorkKey::CompleteEffect(_) => true,
             WorkKey::CompleteCrypto => !core::mem::replace(&mut self.crypto_queued, true),
             WorkKey::Drive(component) => {
                 let queued = &mut self.components_queued[component as usize];
@@ -108,13 +101,7 @@ impl Scheduler {
 
     fn mark_ready(&mut self, key: WorkKey) -> bool {
         match key {
-            WorkKey::CompleteEffect(id) => {
-                let Ok(position) = self.queued_effects.binary_search(&id) else {
-                    return false;
-                };
-                self.queued_effects.remove(position);
-                true
-            }
+            WorkKey::CompleteEffect(_) => true,
             WorkKey::CompleteCrypto => core::mem::replace(&mut self.crypto_queued, false),
             WorkKey::Drive(component) => {
                 core::mem::replace(&mut self.components_queued[component as usize], false)

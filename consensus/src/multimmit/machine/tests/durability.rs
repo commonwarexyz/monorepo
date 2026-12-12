@@ -645,7 +645,7 @@ fn barrier_acknowledgements_are_exact_and_ordered() {
         .job
         .clone();
     assert_ne!(queued.id(), first.id());
-    assert!(!machine.pipeline.staged.back().unwrap().emitted);
+    assert!(!machine.pipeline.staged.back().unwrap().issued());
     assert!(matches!(
         machine.step(Input::Persisted(queued.ack())),
         Err(StepError::CompletionMismatch)

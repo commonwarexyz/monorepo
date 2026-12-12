@@ -61,13 +61,16 @@ fn sign_self_admits_before_publication_attempt() {
     // journal immediately so it can join the sync pipeline behind the signing authorization.
     let completed = machine.settle(completed, Until::CursorAdvance);
     assert_eq!(machine.inspect().ready_artifacts(), &[id]);
-    assert!(completed.activities().iter().any(|activity| matches!(
-        activity,
-        Activity::ProtocolAccepted {
-            artifact_id,
-            artifact: accepted,
-        } if *artifact_id == id && accepted.as_ref() == &artifact
-    )));
+    let reported = |activity: &Activity<_, _>| {
+        matches!(
+            activity,
+            Activity::ProtocolAccepted {
+                artifact_id,
+                artifact: accepted,
+            } if *artifact_id == id && accepted.as_ref() == &artifact
+        )
+    };
+    assert!(!completed.activities().iter().any(reported));
     let signed_barrier = completed.persist_job();
     let inspection = machine.inspect();
     let outbox = inspection.outbox();
@@ -131,7 +134,16 @@ fn sign_self_admits_before_publication_attempt() {
     assert_eq!(*recorded_publication, publication);
     assert!(matches!(recorded.as_ref(), [recorded] if recorded.as_ref() == &artifact));
 
+    assert!(!acknowledged.activities().iter().any(reported));
     let published = machine.persist(&signed_barrier, Until::CursorAdvance);
+    assert_eq!(
+        published
+            .activities()
+            .iter()
+            .filter(|a| reported(a))
+            .count(),
+        1
+    );
     let mut publications = published
         .capabilities()
         .iter()
@@ -211,13 +223,12 @@ fn signed_completion_reaches_the_journal_behind_an_inflight_barrier() {
     // The active sync cannot cover the later append, but the journal can append behind it and
     // include every urgent tail event in exactly one successor sync.
     let staged = machine.poll(NonZeroUsize::MIN).unwrap();
-    assert!(staged.activities().iter().any(|activity| matches!(
-        activity,
-        Activity::ProtocolAccepted {
-            artifact_id: accepted,
-            artifact: reported,
-        } if *accepted == artifact_id && reported.as_ref() == &artifact
-    )));
+    let reported = |activity: &Activity<_, _>| {
+        matches!(activity,
+        Activity::ProtocolAccepted { artifact_id: accepted, artifact: reported }
+        if *accepted == artifact_id && reported.as_ref() == &artifact)
+    };
+    assert!(!staged.activities().iter().any(reported));
     assert_eq!(machine.inspect().ready_artifacts(), &[artifact_id]);
     assert!(
         !staged.has(|effect| matches!(effect, Capability::Verify(_))
@@ -268,7 +279,16 @@ fn signed_completion_reaches_the_journal_behind_an_inflight_barrier() {
         "the signed transition was already handed to the journal"
     );
 
+    assert!(!resumed.activities().iter().any(reported));
     let published = machine.persist(&signed.job, Until::CursorAdvance);
+    assert_eq!(
+        published
+            .activities()
+            .iter()
+            .filter(|a| reported(a))
+            .count(),
+        1
+    );
     let publication = published
         .find(|capability| match capability {
             Capability::Released(job) => Some(job),

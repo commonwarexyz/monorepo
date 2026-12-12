@@ -39,6 +39,7 @@ use crate::multimmit::{
     config::{Profile, ResourceLimits},
     machine::{artifact::IdentifiedArtifact, durability::EffectResult},
     scheme::Scheme,
+    types::{Activity, DaCertificate},
 };
 use commonware_codec::EncodeSize as _;
 use commonware_cryptography::{Digest, Hasher};
@@ -61,21 +62,40 @@ const LOCAL_COMPLETION_HEADROOM: usize = 4;
 /// [`CoreLimits::derive`] sizes every lane from the same resources and `chains`, so an artifact
 /// byte limit whose product with this multiple fits cannot overflow a lane.
 pub(crate) fn max_lane_artifacts(resources: &ResourceLimits, chains: usize) -> Option<usize> {
-    // One observation retains two artifact ceilings (see `CoreLimits::derive`).
+    lane_budgets(resources, chains)?
+        .iter()
+        .map(|b| b.artifacts)
+        .max()
+}
+
+/// Lane size before scaling by the encoded artifact ceiling.
+struct LaneBudget {
+    items: usize,
+    artifacts: usize,
+}
+
+fn lane_budgets(resources: &ResourceLimits, chains: usize) -> Option<[LaneBudget; Lane::COUNT]> {
+    // One observation retains the artifact plus its source and content id. The second
+    // ceiling covers both identities without depending on the runtime's key type.
     let batch = resources.max_verification_batch().checked_mul(2)?;
-    let local = resources
-        .max_inflight_verifications()
+    let peer = resources.max_inflight_verifications();
+    let local = peer
         .checked_add(resources.max_outbox_effects())?
-        .checked_add(LOCAL_COMPLETION_HEADROOM)?
-        .checked_mul(batch)?;
-    let peer = resources.max_inflight_verifications().checked_mul(batch)?;
-    Some(
-        local
-            .max(peer)
-            .max(resources.max_dependency_waiters().checked_add(chains)?)
-            .max(TIMER_LANE_ITEMS)
-            .max(PERSISTENCE_LANE_ITEMS),
-    )
+        .checked_add(LOCAL_COMPLETION_HEADROOM)?;
+    let local_artifacts = local.checked_mul(batch)?;
+    let peer_artifacts = peer.checked_mul(batch)?;
+    // View-proof waiters plus one certificate request per chain.
+    let resolver = resources.max_dependency_waiters().checked_add(chains)?;
+    Some(Lane::ALL.map(|lane| {
+        let (items, artifacts) = match lane {
+            Lane::PersistenceCompletion => (PERSISTENCE_LANE_ITEMS, 1),
+            Lane::LocalCompletion => (local, local_artifacts),
+            Lane::Timer => (TIMER_LANE_ITEMS, TIMER_LANE_ITEMS),
+            Lane::ResolverResult => (resolver, resolver),
+            Lane::PeerObservation => (peer, peer_artifacts),
+        };
+        LaneBudget { items, artifacts }
+    }))
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -130,52 +150,18 @@ impl CoreLimits {
     /// Derives queue limits from the reducer's already-validated resource profile.
     pub(super) fn derive<H: Hasher, S: Scheme>(machine: &Machine<H, S>) -> Result<Self, CoreError> {
         let resources = machine.profile().resources();
-        let max_batch = resources.max_verification_batch();
-        let artifact_bytes = resources.max_artifact_bytes();
-        // One observation retains the artifact plus its fixed committee source and content id.
-        // The artifact ceiling dominates either cryptographic identity, so two ceilings per item
-        // are a conservative bound without coupling the runtime's public-key type into Machine.
-        let batch_bytes = max_batch
-            .checked_mul(artifact_bytes)
-            .and_then(|bytes| bytes.checked_mul(2))
+        let budgets = lane_budgets(&resources, machine.profile().codec().chains())
             .ok_or(CoreError::CapacityOverflow)?;
-        let local_items = resources
-            .max_inflight_verifications()
-            .checked_add(resources.max_outbox_effects())
-            .and_then(|items| items.checked_add(LOCAL_COMPLETION_HEADROOM))
-            .ok_or(CoreError::CapacityOverflow)?;
-        // View-proof requests share the dependency-work bound; DA-certificate requests add at
-        // most one per chain.
-        let resolver_items = resources
-            .max_dependency_waiters()
-            .checked_add(machine.profile().codec().chains())
-            .ok_or(CoreError::CapacityOverflow)?;
-        let peer_items = resources.max_inflight_verifications();
-        let local_bytes = local_items
-            .checked_mul(batch_bytes)
-            .ok_or(CoreError::CapacityOverflow)?;
-        let timer_bytes = artifact_bytes
-            .checked_mul(TIMER_LANE_ITEMS)
-            .ok_or(CoreError::CapacityOverflow)?;
-        let resolver_bytes = resolver_items
-            .checked_mul(artifact_bytes)
-            .ok_or(CoreError::CapacityOverflow)?;
-        let peer_bytes = peer_items
-            .checked_mul(batch_bytes)
-            .ok_or(CoreError::CapacityOverflow)?;
-
-        let lanes = Lane::ALL.map(|lane| match lane {
-            Lane::PersistenceCompletion => LaneLimit::new(PERSISTENCE_LANE_ITEMS, artifact_bytes),
-            Lane::LocalCompletion => LaneLimit::new(local_items, local_bytes),
-            Lane::Timer => LaneLimit::new(TIMER_LANE_ITEMS, timer_bytes),
-            Lane::ResolverResult => LaneLimit::new(resolver_items, resolver_bytes),
-            Lane::PeerObservation => LaneLimit::new(peer_items, peer_bytes),
-        });
-        if lanes
-            .iter()
-            .any(|limit| limit.items == 0 || limit.bytes == 0)
-        {
-            return Err(CoreError::ZeroCapacity);
+        let mut lanes = [LaneLimit::new(0, 0); Lane::COUNT];
+        for (lane, budget) in lanes.iter_mut().zip(budgets) {
+            let bytes = budget
+                .artifacts
+                .checked_mul(resources.max_artifact_bytes())
+                .ok_or(CoreError::CapacityOverflow)?;
+            if budget.items == 0 || bytes == 0 {
+                return Err(CoreError::ZeroCapacity);
+            }
+            *lane = LaneLimit::new(budget.items, bytes);
         }
         Ok(Self { lanes })
     }
@@ -206,8 +192,6 @@ pub(crate) struct ServicedInput<S: Scheme, D: Digest> {
     pub(crate) ticket: InputTicket,
     #[cfg(test)]
     pub(crate) lane: Lane,
-    /// Number of observation items consumed from this ticket by the step.
-    pub(crate) observed_items: usize,
     /// Whether this ticket has no resumable suffix.
     pub(crate) final_chunk: bool,
     pub(crate) transition: Step<S, D>,
@@ -298,6 +282,22 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
     /// work around them. The machine still checks the offer's generation and reports a stale one.
     pub(crate) fn offer(&mut self, offer: DaVotesOffer<S, H::Digest>) -> StepStatus<H::Digest> {
         self.machine.offer_da_votes(offer)
+    }
+
+    /// A locally assembled receipt can carry a share admitted before its journal sync.
+    /// Keep the receipt private until all such shares are covered.
+    pub(crate) fn receipt(
+        &mut self,
+        receipt: DaCertificate<S, H::Digest>,
+    ) -> Option<Activity<S, H::Digest>> {
+        let pipeline = &mut self.machine.pipeline;
+        let report = Activity::Receipt { receipt };
+        if pipeline.own_exposure > pipeline.acked {
+            pipeline.hold_report(pipeline.own_exposure, report);
+            None
+        } else {
+            Some(report)
+        }
     }
 
     /// Reserves lane capacity for `input` and queues it.
@@ -413,7 +413,6 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
 
         let queue = &mut self.queues[index];
         let queued = queue.front_mut().ok_or(CoreError::SchedulerInvariant)?;
-        let observes = queued.pass.observes();
         let advance = self.machine.advance(&mut queued.pass, available)?;
         let ticket = queued.ticket;
         if advance.processed > available {
@@ -447,7 +446,6 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
             ticket,
             #[cfg(test)]
             lane,
-            observed_items: if observes { advance.processed } else { 0 },
             final_chunk: advance.complete,
             transition: advance.output,
         }))
@@ -1002,7 +1000,6 @@ mod tests {
         };
         assert_eq!(serviced.ticket, ticket);
         assert!(serviced.final_chunk);
-        assert_eq!(serviced.observed_items, 0);
         assert_eq!(core.service.remaining_core(), CORE_BUDGET - 1);
         assert!(!core.has_pending_inputs());
     }

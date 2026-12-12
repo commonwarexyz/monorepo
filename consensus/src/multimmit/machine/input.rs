@@ -19,7 +19,10 @@ use crate::{
             vote_body::VoteBuilds,
         },
         scheme::Scheme,
-        types::{Activity, ArtifactId, BlockRef, ChainId, DaCertificate, SignedTransactionBlock},
+        types::{
+            Activity, ArtifactId, ArtifactKind, BlockRef, ChainId, DaCertificate,
+            SignedTransactionBlock,
+        },
     },
     types::Height,
 };
@@ -153,6 +156,7 @@ impl Rejection {
 /// Result of admitting one item in an observation cohort.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ObservationResult<D: Digest> {
+    pub(crate) kind: ArtifactKind,
     pub(crate) id: Option<ArtifactId<D>>,
     pub(crate) status: ObservationStatus,
 }

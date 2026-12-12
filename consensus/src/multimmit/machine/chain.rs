@@ -21,7 +21,7 @@ use crate::{
         scheme::Scheme,
         types::{
             Artifact, ArtifactId, BlockRef, ChainId, ChainLimits, CodecConfig, Context,
-            DaCertificate, PathLimits, SignedTransactionBlock, TransactionBlockHeader,
+            DaCertificate, PathLimits, SignedTransactionBlock,
         },
     },
     types::{Epoch, Height, Participant, View},
@@ -273,7 +273,7 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
 
     /// Routes a chain's current durable DA choices above the anchor to its chain plane so the
     /// plane's eligibility read-copy stays a lower-bound mirror of the machine's durable record.
-    fn emit_validator_chosen(&mut self, chain: ChainId) {
+    pub(super) fn emit_validator_chosen(&mut self, chain: ChainId) {
         let choices = self.da.choices_above_floor(chain);
         self.capabilities.push(Capability::Validator(
             chain,
@@ -442,16 +442,6 @@ impl<S: Scheme, D: Digest> ChainState<S, D> {
             .iter()
             .map(|header| (Context::from(header), header.body_digest()))
             .collect()
-    }
-
-    /// Records one durable DA choice and routes the surviving choices to its chain plane.
-    pub(crate) fn observe_da_choice<H: Hasher<Digest = D>>(
-        &mut self,
-        header: &TransactionBlockHeader<D>,
-    ) -> Result<(), ChainError> {
-        self.da.observe_choice::<H>(header)?;
-        self.emit_validator_chosen(header.chain());
-        Ok(())
     }
 
     /// Returns the eligible data-availability votes a validator may reserve; see

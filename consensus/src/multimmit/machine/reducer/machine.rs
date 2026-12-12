@@ -646,7 +646,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     );
                 }
                 Artifact::DaVote(vote)
-                    if !entry.dependency_protected
+                    if entry.local_exposure.is_none()
                         && vote.header().height()
                             > self.durable.state.certified_tips[vote.header().chain().index()]
                                 .height() =>

@@ -16,7 +16,7 @@ use crate::{
             ValidatorCommand,
         },
         scheme::{Generic, Scheme},
-        types::{Activity, ChainId},
+        types::ChainId,
     },
 };
 use commonware_actor::mailbox;
@@ -340,7 +340,9 @@ where
                     return Ok(());
                 }
                 self.telemetry.metrics.receipts.inc();
-                let _ = self.reporter.report(Activity::Receipt { receipt });
+                if let Some(activity) = self.machine.receipt(receipt) {
+                    let _ = self.reporter.report(activity);
+                }
             }
             ChainUpdate::DaVoteReady(offer) => {
                 let status = self.machine.offer(offer);
