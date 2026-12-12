@@ -21,21 +21,33 @@ proof dependencies.
 | [`environment/harness.rs`](../../consensus/src/simplex/formal/environment/harness.rs) | Focused production selector adapters for proposal evidence and the same-term timeout lookup. |
 | [`fuzz.rs`](../../consensus/src/simplex/formal/fuzz.rs) and [`tests.rs`](../../consensus/src/simplex/formal/tests.rs) | Arbitrary claim dispatch and native exercises of the production decisions. |
 
-## What is proved
+## Ranked claim index
 
-| Property | Claims | Kind |
-| --- | --- | --- |
-| Live and replayed votes select the proposal bound by their evidence. | `vote_subjects_follow_round_evidence` | Safety and liveness |
-| Incompatible round-local reservations are excluded. | `signer_discipline`, `withhold_finalize_on_equivocation` | Safety |
-| Compatible vote orders and certificate-first replay permit finalization. | `permissive_signing`, `finalize_other_notarized_subject` | Liveness |
-| Publication waits for journal sync. | `publication_waits_for_sync` | Safety |
-| Sync releases the publication guard. | `sync_releases_publication` | Liveness |
-| Pruning and startup preserve the recovered frontier and signing discipline. | `pruning_preserves_anchor`, `skipped_vote_stays_retired`, `durable_anchor_survives_floor`, `replay_preserves_signing_reservations`, `crash_preserves_vote_discipline` | Safety |
-| Incompatible certificates are excluded and finalization has a matching notarization. | `certified_quorum_exclusion`, `finalization_has_matching_notarization` | Safety |
-| Finalized paths within the rotating epoch agree through their earlier tip, and independently observed output logs agree by prefix. | `finalized_rotating_prefix`, `causal_rotating_prefix` | Safety |
-| A same-term nullify blocks finalization until a covering finalization heals it. | `stable_term_finalize_heals` | Safety and liveness |
-| Stable-term finalization excludes a covering nullification, and handoff requires explicit parent evidence. | `stable_cover_exclusion`, `handoff_finality_requires_parent`, `handoff_finality_has_anchored_signer` | Safety |
-| A scheduled collector with enough valid votes issues a certificate under the assembly contract. | `conditional_collector_progress` | Liveness |
+The claims appear in this order in the Rust source.
+
+| Rank | Claim | Property | Kind |
+| --- | --- | --- | --- |
+| 1 | [`causal_rotating_prefix`](../../consensus/src/simplex/formal/claims.rs#L35) | Independently observed rotating-epoch output logs agree by prefix. | Safety |
+| 2 | [`finalized_rotating_prefix`](../../consensus/src/simplex/formal/claims.rs#L60) | Finalized paths in a rotating epoch agree through the earlier tip. | Safety |
+| 3 | [`certified_quorum_exclusion`](../../consensus/src/simplex/formal/claims.rs#L89) | Incompatible statements in one round cannot both have quorum certificates. | Safety |
+| 4 | [`finalization_has_matching_notarization`](../../consensus/src/simplex/formal/claims.rs#L102) | Finalization has a matching notarization received by an honest finalizer. | Safety |
+| 5 | [`signer_discipline`](../../consensus/src/simplex/formal/claims.rs#L114) | Incompatible round-local signing reservations are excluded. | Safety |
+| 6 | [`crash_preserves_vote_discipline`](../../consensus/src/simplex/formal/claims.rs#L172) | A published vote still constrains same-round signing after a crash and replay. | Safety |
+| 7 | [`replay_preserves_signing_reservations`](../../consensus/src/simplex/formal/claims.rs#L188) | Replaying a local vote restores its signing reservations. | Safety |
+| 8 | [`durable_anchor_survives_floor`](../../consensus/src/simplex/formal/claims.rs#L229) | The recovered frontier and durable anchor both cover the startup floor and prior anchor. | Safety |
+| 9 | [`publication_waits_for_sync`](../../consensus/src/simplex/formal/claims.rs#L249) | Freshly appended votes wait for journal sync before publication. | Safety |
+| 10 | [`pruning_preserves_anchor`](../../consensus/src/simplex/formal/claims.rs#L260) | Pruning preserves a durable finalization anchor. | Safety |
+| 11 | [`skipped_vote_stays_retired`](../../consensus/src/simplex/formal/claims.rs#L273) | The signing fence covers the view of a vote skipped beneath the startup floor. | Safety |
+| 12 | [`vote_subjects_follow_round_evidence`](../../consensus/src/simplex/formal/claims.rs#L290) | Live and replayed votes select the proposal bound by their evidence. | Safety and liveness |
+| 13 | [`withhold_finalize_on_equivocation`](../../consensus/src/simplex/formal/claims.rs#L329) | The voter withholds finalization of a conflicting replacement proposal. | Safety |
+| 14 | [`stable_cover_exclusion`](../../consensus/src/simplex/formal/claims.rs#L356) | Stable-term finalization excludes a covering nullification. | Safety |
+| 15 | [`stable_term_finalize_heals`](../../consensus/src/simplex/formal/claims.rs#L376) | A covering finalization lifts a same-term nullify block. | Safety and liveness |
+| 16 | [`handoff_finality_requires_parent`](../../consensus/src/simplex/formal/claims.rs#L413) | An early leader still needs explicit predecessor evidence to finalize after replay. | Safety |
+| 17 | [`handoff_finality_has_anchored_signer`](../../consensus/src/simplex/formal/claims.rs#L479) | The child's notarization and finalization quorums share an honest signer with authenticated parent evidence. | Safety |
+| 18 | [`conditional_collector_progress`](../../consensus/src/simplex/formal/claims.rs#L518) | A scheduled collector with enough valid votes issues a certificate under the assembly contract. | Liveness |
+| 19 | [`permissive_signing`](../../consensus/src/simplex/formal/claims.rs#L552) | Compatible vote orders allow nullify retries and finalization without a prior local notarize. | Liveness |
+| 20 | [`finalize_other_notarized_subject`](../../consensus/src/simplex/formal/claims.rs#L573) | Certificate-first replay allows finalization of the certified proposal despite a local notarize for another subject. | Liveness |
+| 21 | [`sync_releases_publication`](../../consensus/src/simplex/formal/claims.rs#L595) | Successful sync releases the publication guard. | Liveness |
 
 ## Evidence supplied to the claims
 

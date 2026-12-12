@@ -405,31 +405,6 @@ structure formal.claims.inputs.ConditionalCollectorProgress where
   batchable : Bool
   optimistic_success : Bool
 
-/-- [commonware_verification_simplex::recovery::JournalWrites]
-    Source: '../../consensus/src/simplex/recovery.rs', lines 36:0-38:1 -/
-structure recovery.JournalWrites where
-  «section» : Option Std.U64
-
-/-- Trait declaration: [commonware_verification_simplex::formal::environment::model::quorum::Pair]
-    Source: '../../consensus/src/simplex/formal/environment/model/quorum.rs', lines 76:0-79:1 -/
-structure formal.environment.model.quorum.Pair (Self : Type _) where
-  supports : Self → formal.environment.model.quorum.Member → RustM (Bool ×
-    Bool)
-  witness : Self → formal.environment.model.quorum.Member → RustM Bool
-
-/-- [commonware_verification_simplex::formal::environment::model::quorum::Exclusion]
-    Source: '../../consensus/src/simplex/formal/environment/model/quorum.rs', lines 81:0-81:39 -/
-def formal.environment.model.quorum.Exclusion :=
-  formal.claims.terms.Statement × formal.claims.terms.Statement
-
-/-- [commonware_verification_simplex::formal::environment::model::ancestry::Comparison]
-    Source: '../../consensus/src/simplex/formal/environment/model/ancestry.rs', lines 25:0-29:1
-    Visibility: public -/
-structure formal.environment.model.ancestry.Comparison where
-  equal_prefix : Bool
-  same_parent : Bool
-  admitted : Bool
-
 /-- [commonware_verification_simplex::formal::environment::model::history::Head]
     Source: '../../consensus/src/simplex/formal/environment/model/history.rs', lines 85:0-94:1
     Visibility: public -/
@@ -489,6 +464,31 @@ structure formal.environment.model.history.Totals where
   right : Std.U64
   faults : Std.U64
 
+/-- Trait declaration: [commonware_verification_simplex::formal::environment::model::quorum::Pair]
+    Source: '../../consensus/src/simplex/formal/environment/model/quorum.rs', lines 76:0-79:1 -/
+structure formal.environment.model.quorum.Pair (Self : Type _) where
+  supports : Self → formal.environment.model.quorum.Member → RustM (Bool ×
+    Bool)
+  witness : Self → formal.environment.model.quorum.Member → RustM Bool
+
+/-- [commonware_verification_simplex::formal::environment::model::quorum::Exclusion]
+    Source: '../../consensus/src/simplex/formal/environment/model/quorum.rs', lines 81:0-81:39 -/
+def formal.environment.model.quorum.Exclusion :=
+  formal.claims.terms.Statement × formal.claims.terms.Statement
+
+/-- [commonware_verification_simplex::recovery::JournalWrites]
+    Source: '../../consensus/src/simplex/recovery.rs', lines 36:0-38:1 -/
+structure recovery.JournalWrites where
+  «section» : Option Std.U64
+
+/-- [commonware_verification_simplex::formal::environment::model::ancestry::Comparison]
+    Source: '../../consensus/src/simplex/formal/environment/model/ancestry.rs', lines 25:0-29:1
+    Visibility: public -/
+structure formal.environment.model.ancestry.Comparison where
+  equal_prefix : Bool
+  same_parent : Bool
+  admitted : Bool
+
 /-- [commonware_verification_simplex::formal::environment::model::quorum::StableTerm]
     Source: '../../consensus/src/simplex/formal/environment/model/quorum.rs', lines 166:0-171:1
     Visibility: public -/
@@ -504,15 +504,15 @@ structure formal.environment.model.quorum.StableTerm where
 def formal.environment.harness.blocking_timeout.closure := Option Std.U64
 
 /-- [commonware_verification_simplex::formal::claims::handoff_finality_requires_parent::{closure#2}]
-    Source: '../../consensus/src/simplex/formal/claims.rs', lines 540:58-542:5 -/
+    Source: '../../consensus/src/simplex/formal/claims.rs', lines 459:58-461:5 -/
 def formal.claims.handoff_finality_requires_parent.closure_2 := Std.U64 × Bool
 
 /-- [commonware_verification_simplex::formal::claims::handoff_finality_requires_parent::{closure#1}]
-    Source: '../../consensus/src/simplex/formal/claims.rs', lines 537:75-539:5 -/
+    Source: '../../consensus/src/simplex/formal/claims.rs', lines 456:75-458:5 -/
 def formal.claims.handoff_finality_requires_parent.closure_1 := Bool × Bool
 
 /-- [commonware_verification_simplex::formal::claims::handoff_finality_requires_parent::{closure}]
-    Source: '../../consensus/src/simplex/formal/claims.rs', lines 512:90-514:9 -/
+    Source: '../../consensus/src/simplex/formal/claims.rs', lines 431:90-433:9 -/
 @[reducible]
 def formal.claims.handoff_finality_requires_parent.closure := Option Std.U64
 
