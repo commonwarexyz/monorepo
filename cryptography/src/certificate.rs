@@ -652,7 +652,7 @@ where
 /// the scope was built with [`Scoped::full`]:
 ///
 /// ```text
-///   built with          verifies certificates   into_verifier()
+///   built with          verifies certificates   into_verifier(), as_verifier()
 ///   Scoped::verifier    yes                     None
 ///   Scoped::full        yes                     the value, with its Roster and all else it implements
 /// ```
@@ -686,6 +686,11 @@ impl<S: Verifier> Scoped<S> {
     /// Returns the value the scope holds, or `None` for a verify-only scope.
     pub fn into_verifier(self) -> Option<Arc<S>> {
         self.full.then_some(self.verifier)
+    }
+
+    /// Borrows the value the scope holds, or returns `None` for a verify-only scope.
+    pub fn as_verifier(&self) -> Option<&S> {
+        self.full.then_some(&*self.verifier)
     }
 }
 
@@ -1477,6 +1482,8 @@ mod tests {
         );
 
         // A verify-only scope never yields its scheme; a full scope always does.
+        assert!(as_verifier.as_verifier().is_none());
+        assert_eq!(as_scheme.as_verifier().unwrap().me(), schemes[0].me());
         assert!(as_verifier.into_verifier().is_none());
         assert!(as_scheme.into_verifier().is_some());
 
