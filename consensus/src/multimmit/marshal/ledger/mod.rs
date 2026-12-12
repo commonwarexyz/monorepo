@@ -158,6 +158,7 @@ pub(super) enum Event<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     OpenedBlocks(Stream, Result<Opened<E, Block<H, B>>, StoreError>),
     OpenedProofs(Result<Opened<E, Part<S, H::Digest>>, StoreError>),
     Canceled,
+    BufferClosed,
     Served,
     Task(commonware_runtime::Error),
 }
@@ -264,11 +265,14 @@ where
     waiting: Waiters<BlockRef<H::Digest>, Option<Block<H, B>>>,
     /// Requests borrowing idle fetch capacity for the public mailbox.
     public_fetches: BTreeSet<Key<H::Digest>>,
+    /// Exact lookups being checked. A replacement caller joins the same verification.
+    verifying_lqcs: HashSet<CertificateId<H::Digest>>,
     /// Blocks looked up in the broadcast buffer.
     buffering: HashSet<BlockRef<H::Digest>>,
     /// Broadcast-buffer subscriptions, each cancelled by dropping its sender: when its last
     /// subscriber leaves or the block is held.
-    subscribing: HashMap<BlockRef<H::Digest>, oneshot::Sender<()>>,
+    subscribing: HashMap<BlockRef<H::Digest>, custody::Subscription>,
+    buffer_closed: bool,
 
     /// Peer requests being answered.
     serving: usize,
@@ -395,8 +399,10 @@ where
             subscribers: Waiters::new(limits.mailbox_size.get()),
             waiting: Waiters::new(limits.mailbox_size.get()),
             public_fetches: BTreeSet::new(),
+            verifying_lqcs: HashSet::new(),
             buffering: HashSet::new(),
             subscribing: HashMap::new(),
+            buffer_closed: false,
             serving: 0,
             parked: Vec::new(),
             asked: requests::Requests::new(),
@@ -510,10 +516,10 @@ where
         self.drive_feed()?;
         self.drive_order()?;
         self.drive_dispatch()?;
+        self.drive_floors()?;
         self.drive_acquire();
         self.reassert();
         self.drive_walk();
-        self.drive_floors()?;
         self.drive_custody();
         self.drive_storage()?;
         self.drive_meta();
@@ -563,6 +569,12 @@ where
         metrics
             .progress_waiters
             .observe(self.progress_waiters.len(), limits.mailbox_size.get());
+        metrics
+            .floor_waiters
+            .observe(self.floor_queries(), limits.mailbox_size.get());
+        metrics
+            .certificate_verifications
+            .observe(self.verifying_lqcs.len(), limits.max_serving.get());
         metrics.waiter_replies.observe(
             replies
                 + self.progress_waiters.len()
@@ -742,6 +754,11 @@ where
             Event::OpenedProofs(opened) => {
                 self.proofs.finish_open(opened.map_err(storage)?);
                 self.retry_parked();
+            }
+            Event::BufferClosed => {
+                // Local staging and proven delivery can still satisfy subscribers.
+                self.buffer_closed = true;
+                self.subscribing.clear();
             }
             Event::Canceled => {}
             Event::Served => self.serving -= 1,

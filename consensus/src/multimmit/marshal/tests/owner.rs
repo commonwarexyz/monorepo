@@ -120,7 +120,6 @@ fn parked_callers_have_separate_key_fanout_and_custody_budgets() {
             Err(Error::Busy)
         ));
         drop(extra);
-        harness.settle(Duration::from_millis(300)).await;
         let mut replacement = Box::pin(mailbox.subscribe_block(first));
         assert!(futures::poll!(&mut replacement).is_pending());
         mailbox.put_block(Arc::clone(&blocks[0])).await.unwrap();
@@ -251,7 +250,6 @@ fn proven_delivery_reclaims_credit_from_a_stalled_caller() {
         holder.put_block(Arc::clone(&later)).await.unwrap();
         assert_eq!(lookup.await.unwrap().reference(), later.reference());
         drop(certificate);
-        harness.settle(Duration::from_millis(300)).await;
         assert!(
             follower
                 .get_certificate(harness.script.views[0].lqc.id::<Sha256>())
@@ -259,6 +257,111 @@ fn proven_delivery_reclaims_credit_from_a_stalled_caller() {
                 .unwrap()
                 .is_some()
         );
+    });
+}
+
+#[test]
+fn restart_reclaims_saturated_custody_fetch_and_waiter_slots() {
+    runner(53).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 53, 2).await;
+        let blocks = harness.script.certify([2, 0]).blocks[0].clone();
+        let size = blocks
+            .iter()
+            .map(|block| block.encode_size())
+            .max()
+            .unwrap();
+        harness.limits.mailbox_size = NZUsize!(1);
+        harness.limits.max_block_bytes = NZUsize!(size);
+        harness.limits.max_staged_bytes = NZUsize!(size);
+        harness.limits.max_response_bytes = NZUsize!(size + 9);
+        harness.limits.max_fetch_bytes = NZUsize!(size + 9);
+        harness.start(0).await;
+        harness.start(1).await;
+        let mailbox = harness.mailbox(1);
+        let gate = harness.nodes[1].as_ref().unwrap().opens.arm();
+        let custody = mailbox.stage_block(Arc::clone(&blocks[0])).await.unwrap();
+        gate.blocked.await.unwrap();
+        let mut missing = Box::pin(mailbox.fetch_block(blocks[1].reference()));
+        let mut listener = Box::pin(mailbox.subscribe_block(blocks[0].reference()));
+        assert!(futures::poll!(&mut missing).is_pending());
+        assert!(futures::poll!(&mut listener).is_pending());
+        harness.settle(Duration::from_millis(100)).await;
+        assert_eq!(counter(&context, "ledger_fetch_bytes"), size as u64);
+        assert_eq!(
+            counter(&context, "ledger_staged_bytes"),
+            blocks[0].encode_size() as u64
+        );
+        assert!(matches!(
+            mailbox.stage_block(Arc::clone(&blocks[1])).await,
+            Err(Error::Busy)
+        ));
+        assert!(matches!(
+            mailbox.subscribe_block(blocks[1].reference()).await,
+            Err(Error::Busy)
+        ));
+        harness.crash(1).await;
+        assert!(matches!(missing.await, Err(Error::Closed)));
+        assert!(matches!(listener.await, Err(Error::Closed)));
+        assert!(matches!(custody.wait().await, Err(Error::Closed)));
+        drop(gate.release);
+
+        harness.start(1).await;
+        let recovered = harness.mailbox(1);
+        recovered.put_block(Arc::clone(&blocks[0])).await.unwrap();
+        harness
+            .mailbox(0)
+            .put_block(Arc::clone(&blocks[1]))
+            .await
+            .unwrap();
+        harness.script.prove(&recovered, 0);
+        let delivered = harness.wait_delivered(1, 2).await;
+        assert_eq!(stream(&delivered), numbered(1, &blocks));
+    });
+}
+
+#[test]
+fn a_replacement_caller_joins_the_running_certificate_verification() {
+    runner(51).start(|context| async move {
+        let mut harness = Harness::new(context, 51, 2).await;
+        let id = harness.script.certify([1, 0]).lqc.id::<Sha256>();
+        harness.start(0).await;
+        harness.start(1).await;
+        let holder = harness.mailbox(0);
+        harness.script.stage(&holder, 0).await;
+        harness.script.prove(&holder, 0);
+        harness.wait_delivered(0, 1).await;
+        let client = harness.mailbox(1);
+        let node = harness.nodes[1].as_ref().unwrap();
+        let release = node.verifier.pause();
+        let mut first = Box::pin(client.fetch_certificate(id));
+        assert!(futures::poll!(&mut first).is_pending());
+        harness.settle(Duration::from_millis(200)).await;
+        assert_eq!(node.verifier.started(), 1);
+        drop(first);
+        harness.settle(Duration::from_millis(300)).await;
+        let mut second = Box::pin(client.fetch_certificate(id));
+        assert!(futures::poll!(&mut second).is_pending());
+        harness.settle(Duration::from_millis(200)).await;
+        assert_eq!(node.verifier.started(), 1);
+        release.send(()).unwrap();
+        assert_eq!(second.await.unwrap().id::<Sha256>(), id);
+    });
+}
+
+#[test]
+fn closing_the_broadcast_buffer_keeps_local_custody_subscriptions_alive() {
+    runner(52).start(|context| async move {
+        let mut harness = Harness::new(context, 52, 1).await;
+        harness.start(0).await;
+        let block = Arc::clone(&harness.script.certify([1, 0]).blocks[0][0]);
+        let mailbox = harness.mailbox(0);
+        let mut waiting = Box::pin(mailbox.subscribe_block(block.reference()));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        harness.settle(Duration::from_millis(10)).await;
+        harness.nodes[0].as_ref().unwrap().broadcast.abort();
+        harness.settle(Duration::from_millis(10)).await;
+        mailbox.put_block(Arc::clone(&block)).await.unwrap();
+        assert_eq!(waiting.await.unwrap(), block);
     });
 }
 
@@ -430,7 +533,8 @@ fn record_feed_accepts_exact_fit_and_discards_everything_on_overflow() {
         assert_eq!(feed.lane.report(pair.clone()), Feedback::Ok);
         assert_eq!(feed.lane.take().unwrap().records.len(), 2);
 
-        let feed = Feed::new(&context.child("overflow"), CHAINS, 3 * bytes - 1);
+        let overflow = context.child("overflow");
+        let feed = Feed::new(&overflow, CHAINS, 3 * bytes - 1);
         let reporters = Arc::clone(&feed.lane);
         let before = Arc::strong_count(record);
         assert_eq!(feed.lane.report(single.clone()), Feedback::Ok);

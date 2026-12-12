@@ -4,10 +4,15 @@ use super::super::input::Reply;
 use crate::multimmit::marshal::Error;
 use std::collections::BTreeMap;
 
+struct Pending<T> {
+    reply: Reply<T>,
+    local_only: bool,
+}
+
 /// Each class has its own allowance, so a stalled lookup cannot consume a producer's slot.
 /// Keep one reply per distinct target and another mailbox of duplicates across all targets.
 pub(super) struct Waiters<K, T> {
-    by_key: BTreeMap<K, Vec<Reply<T>>>,
+    by_key: BTreeMap<K, Vec<Pending<T>>>,
     replies: usize,
     limit: usize,
 }
@@ -33,7 +38,16 @@ impl<K: Copy + Ord, T> Waiters<K, T> {
         self.by_key.contains_key(key)
     }
 
-    pub(super) fn can_park(&self, key: &K) -> bool {
+    pub(super) fn can_park(&mut self, key: &K) -> bool {
+        if self.fits(key) {
+            return true;
+        }
+        // Cancellation does not wake the owner. Reclaim abandoned slots before refusing.
+        self.sweep();
+        self.fits(key)
+    }
+
+    fn fits(&self, key: &K) -> bool {
         if self.by_key.contains_key(key) {
             self.replies - self.by_key.len() < self.limit
         } else {
@@ -42,25 +56,32 @@ impl<K: Copy + Ord, T> Waiters<K, T> {
     }
 
     pub(super) fn park(&mut self, key: K, reply: Reply<T>) -> bool {
+        self.insert(key, reply, false)
+    }
+
+    fn insert(&mut self, key: K, reply: Reply<T>, local_only: bool) -> bool {
         if !self.can_park(&key) {
             let _ = reply.send(Err(Error::Busy));
             return false;
         }
-        self.by_key.entry(key).or_default().push(reply);
+        self.by_key
+            .entry(key)
+            .or_default()
+            .push(Pending { reply, local_only });
         self.replies += 1;
         true
     }
 
-    pub(super) fn remove(&mut self, key: &K) -> Vec<Reply<T>> {
+    pub(super) fn remove(&mut self, key: &K) -> impl Iterator<Item = Reply<T>> + use<K, T> {
         let replies = self.by_key.remove(key).unwrap_or_default();
         self.replies -= replies.len();
-        replies
+        replies.into_iter().map(|pending| pending.reply)
     }
 
     pub(super) fn sweep(&mut self) {
         self.by_key.retain(|_, replies| {
             let before = replies.len();
-            replies.retain(|reply| !reply.is_closed());
+            replies.retain(|pending| !pending.reply.is_closed());
             self.replies -= before - replies.len();
             !replies.is_empty()
         });
@@ -72,10 +93,56 @@ impl<K: Copy + Ord, T> Waiters<K, T> {
                 return true;
             }
             self.replies -= replies.len();
-            for reply in replies.drain(..) {
+            for Pending { reply, .. } in replies.drain(..) {
                 let _ = reply.send(Err(Error::Rejected(reason)));
             }
             false
+        });
+    }
+}
+
+impl<K: Copy + Ord, T> Waiters<K, Option<T>> {
+    pub(super) fn lookup(&mut self, key: K, reply: Reply<Option<T>>, fetch: bool) -> bool {
+        self.insert(key, reply, !fetch)
+    }
+
+    /// A rebase can discard a local read's index entry while the read is in flight.
+    /// Only explicit fetches may keep waiting for peers.
+    pub(super) fn finish_local_misses(&mut self, retained: impl Fn(K) -> bool) {
+        self.by_key.retain(|key, replies| {
+            if !retained(*key) {
+                for pending in replies.extract_if(.., |pending| pending.local_only) {
+                    self.replies -= 1;
+                    let _ = pending.reply.send(Ok(None));
+                }
+            }
+            !replies.is_empty()
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_runtime::{Runner as _, deterministic};
+    use commonware_utils::channel::oneshot;
+
+    #[test]
+    fn rebase_answers_only_local_reads_on_a_shared_key() {
+        deterministic::Runner::default().start(|_| async move {
+            let mut waiters = Waiters::<u8, Option<u8>>::new(1);
+            let (get, local) = oneshot::channel();
+            let (fetch, remote) = oneshot::channel();
+            assert!(waiters.lookup(1, get, false));
+            assert!(waiters.lookup(1, fetch, true));
+            waiters.finish_local_misses(|_| false);
+            assert_eq!(local.await.unwrap().unwrap(), None);
+            assert_eq!(waiters.counts(), (1, 1));
+            for reply in waiters.remove(&1) {
+                let _ = reply.send(Ok(Some(42)));
+            }
+            assert_eq!(remote.await.unwrap().unwrap(), Some(42));
+            assert_eq!(waiters.counts(), (0, 0));
         });
     }
 }
