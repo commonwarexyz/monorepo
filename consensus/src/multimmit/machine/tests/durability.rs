@@ -1,11 +1,11 @@
 //! Barrier acknowledgement, exposure floor, replay, and restore tests.
 
 use super::fixtures::{
-    Harness, TEST_RESOURCES, TestMachine, active_driver, active_machine, attestation, digest,
-    durable_effect, durable_job, leader, leader_artifact, lqc, no_vote, nullify, observe,
-    proposal_request, proposal_request_with_parent, queued_effect_id, sign_job, snapshot_reason,
-    start_profile, symbolic_da_certificate, symbolic_nullification, transition_reason,
-    unacknowledged_proposal, view_messages, view_one_vqc, view_vote, vqc,
+    Harness, TEST_RESOURCES, TestMachine, active_driver, active_machine, attestation,
+    da_run_headers, digest, durable_effect, durable_job, leader, leader_artifact, lqc, no_vote,
+    nullify, observe, proposal_request, proposal_request_with_parent, queued_effect_id, sign_job,
+    snapshot_reason, start_profile, symbolic_da_certificate, symbolic_nullification,
+    transition_reason, unacknowledged_proposal, view_messages, view_one_vqc, view_vote, vqc,
 };
 use crate::{
     Epochable as _, Viewable as _,
@@ -35,8 +35,9 @@ use crate::{
         mocks::Bls,
         storage::{JournalConfig, JournalRecord},
         types::{
-            Anchor, Artifact, BlockRef, ChainId, ChainProposal, LeaderBlock, SignedLeaderBlock,
-            SignedTransactionBlock, TransactionBlockHeader, ViewMessage, ViewProof,
+            Activity, Anchor, Artifact, BlockRef, ChainId, ChainProposal, LeaderBlock,
+            SignedLeaderBlock, SignedTransactionBlock, TransactionBlockHeader, ViewMessage,
+            ViewProof,
         },
     },
     types::{Height, Participant, Round, View, ViewDelta},
@@ -742,6 +743,38 @@ fn aggregate_publication_defers_to_the_signature_exposure_floor() {
         matches!(durable_effect(effect).and_then(EffectExt::broadcast_one), Some(artifact)
             if artifact.as_ref() == &aggregate)
     }));
+}
+
+#[test]
+fn receipt_reports_follow_the_covering_signature_barrier() {
+    let (machine, completed) = unacknowledged_proposal();
+    let barrier = completed.persist_job();
+    let header = da_run_headers(&machine, 0, 1, "receipt").pop().unwrap();
+    let receipt = symbolic_da_certificate(header, 19);
+    let mut core = CoreState::new(machine).unwrap();
+
+    assert!(core.receipt(receipt.clone()).is_none());
+    core.enqueue(Input::Persisted(barrier.ack())).unwrap();
+    let CoreTurn::Input(serviced) = core.next_action(|_| {}).unwrap() else {
+        panic!("the journal acknowledgement is the only queued input");
+    };
+    let mut receipts = serviced
+        .transition
+        .activities()
+        .iter()
+        .filter_map(|activity| {
+            if let Activity::Receipt { receipt } = activity {
+                Some(receipt)
+            } else {
+                None
+            }
+        });
+    assert_eq!(receipts.next(), Some(&receipt));
+    assert_eq!(receipts.next(), None);
+    assert!(matches!(
+        core.receipt(receipt.clone()),
+        Some(Activity::Receipt { receipt: ready }) if ready == receipt
+    ));
 }
 
 #[test]
