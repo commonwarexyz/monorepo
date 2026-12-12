@@ -159,6 +159,7 @@ pub enum Activity<S: Scheme, D: Digest> {
     },
     /// An authenticated artifact entered the ready set. Local signatures and aggregates
     /// are reported only after the journal covers the signatures they can expose.
+    /// A producer's locally assembled DA certificate also waits for its durable record.
     ProtocolAccepted {
         /// Stable identifier for the canonical artifact.
         artifact_id: ArtifactId<D>,
@@ -203,7 +204,7 @@ pub enum Activity<S: Scheme, D: Digest> {
     ///
     /// A receipt verifies with [`Generic::verify_receipt`](crate::multimmit::scheme::Generic::verify_receipt),
     /// and as an ordinary DA certificate too. The engine neither persists nor publishes it:
-    /// it is reported at most once per block, after the block's `n - 2f` certificate, and a
+    /// it is reported at most once per block, after the block's certificate is durable, and a
     /// restart or a vote lost after its signer recorded the certificate can leave a block without
     /// one.
     Receipt {

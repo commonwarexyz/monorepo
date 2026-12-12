@@ -18,7 +18,7 @@ use crate::{
             view::ViewTimer,
         },
         scheme::Scheme,
-        types::{Activity, Anchor, Artifact, ArtifactId, BlockRef},
+        types::{Activity, Anchor, Artifact, ArtifactId, BlockRef, DaCertificate},
     },
     types::{Round, View},
 };
@@ -158,6 +158,29 @@ impl<S: Scheme, D: Digest> Pipeline<S, D> {
         }
     }
 
+    /// A receipt is itself a portable DA certificate. The recovery task may form
+    /// it as soon as staging confirms the anchor, before that advance is durable.
+    pub(in crate::multimmit::machine) fn receipt(
+        &mut self,
+        receipt: DaCertificate<S, D>,
+    ) -> Option<Activity<S, D>> {
+        let header = receipt.header();
+        let advance = self
+            .staged
+            .iter()
+            .flat_map(|batch| batch.job.events())
+            .find(|event| {
+                matches!(event.change(), Change::DaCertificateAdvanced { artifact, .. }
+                if matches!(artifact.as_ref(), Artifact::DaCertificate(cert)
+                    if cert.header().chain() == header.chain()
+                        && cert.header().height() >= header.height()))
+            });
+        let floor = advance.map_or(self.own_exposure, |event| {
+            event.cursor().max(self.own_exposure)
+        });
+        self.report(floor, Activity::Receipt { receipt })
+    }
+
     /// A promotion may wait on a dependency long after its signing turn. Find the
     /// covering batch even if a later signature has since advanced the exposure floor.
     pub(in crate::multimmit::machine) fn report(
@@ -178,7 +201,7 @@ impl<S: Scheme, D: Digest> Pipeline<S, D> {
             .staged
             .iter_mut()
             .find(|batch| batch.job.last_cursor() >= floor)
-            .expect("a pending signature has a covering batch");
+            .expect("a pending report has a covering batch");
         batch.reports.push(report);
         None
     }
