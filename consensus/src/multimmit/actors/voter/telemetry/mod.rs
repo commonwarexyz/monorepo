@@ -14,7 +14,7 @@ mod vote_build;
 use crate::{
     multimmit::{
         actors::voter::tasks::TaskReservations,
-        machine::CoreState,
+        machine::{CoreState, Lane, MAX_STAGED_BARRIERS},
         scheme::Scheme,
         types::{BlockRef, TransactionBlockHeader},
     },
@@ -167,25 +167,49 @@ impl<D: Digest> Telemetry<D> {
             .proposal_anchor_view
             .try_set(progress.proposal_anchor_view.get());
         let _ = metrics.produced_blocks.try_set(progress.produced_blocks);
-        let _ = metrics
-            .artifact_cache_occupancy
-            .try_set(progress.artifact_cache_occupancy);
-        let _ = metrics
-            .artifact_cache_capacity
-            .try_set(progress.artifact_cache_capacity);
+        let resources = machine.machine().profile().resources();
+        metrics.artifact_cache_occupancy.observe(
+            progress.artifact_cache_occupancy,
+            progress.artifact_cache_capacity,
+        );
+        metrics.dependency_waiters.observe(
+            progress.dependency_waiters,
+            resources.max_dependency_waiters(),
+        );
+        metrics
+            .outbox_effects
+            .observe(progress.outbox_occupancy, resources.max_outbox_effects());
+        metrics.ready_work.observe(progress.ready_work);
+        let (used, peak) = machine.lane_bytes(Lane::PeerObservation);
+        metrics
+            .peer_input_bytes
+            .observe(used, machine.observation_capacity_bytes());
+        metrics.peer_input_bytes.used.record_peak(peak);
+        let (used, peak) = machine.lane_bytes(Lane::LocalCompletion);
+        metrics.completion_bytes.observe(used);
+        metrics.completion_bytes.record_peak(peak);
+        let (used, peak) = machine.verification_bytes();
+        metrics.verification_bytes.observe(used);
+        metrics.verification_bytes.record_peak(peak);
         let _ = metrics
             .remote_artifact_capacity
             .try_set(progress.remote_artifact_capacity);
         let _ = metrics
             .local_artifact_capacity
             .try_set(progress.local_artifact_capacity);
-        let _ = metrics
-            .verification_jobs
-            .try_set(progress.verification_jobs);
-        let _ = metrics
-            .verification_job_capacity
-            .try_set(progress.verification_job_capacity);
-        let _ = metrics.future_artifacts.try_set(progress.future_artifacts);
+        metrics.verification_jobs.observe(
+            progress.verification_jobs,
+            progress.verification_job_capacity,
+        );
+        metrics.verification_artifacts.observe(
+            progress.verification_artifacts,
+            resources
+                .max_verification_batch()
+                .saturating_mul(progress.verification_job_capacity),
+        );
+        metrics
+            .future_artifacts
+            .observe(progress.future_artifacts, resources.max_future_artifacts());
         let _ = metrics
             .view_timeout_cutoff_vote
             .try_set(usize::from(progress.timeout_cutoff_vote));
@@ -266,9 +290,9 @@ impl<D: Digest> Telemetry<D> {
         let _ = metrics
             .nullification_suffix
             .try_set(machine.machine().nullification_suffix() as usize);
-        let _ = metrics
+        metrics
             .staged_batches
-            .try_set(machine.machine().staged_barriers());
+            .observe(machine.machine().staged_barriers(), MAX_STAGED_BARRIERS);
     }
 
     /// Adds the time since `started` to the voter's busy-time counter.

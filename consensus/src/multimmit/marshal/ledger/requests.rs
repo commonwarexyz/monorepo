@@ -27,6 +27,10 @@ impl<D: Digest> Requests<D> {
         }
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.inflight.len()
+    }
+
     /// Returns whether `key` is in flight.
     pub(super) fn in_flight(&self, key: &Key<D>) -> bool {
         self.inflight.contains_key(key)

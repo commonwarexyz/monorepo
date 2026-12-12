@@ -204,7 +204,7 @@ where
     .await?;
 
     let (sender, mailbox) = mpsc::channel(limits.mailbox_size.get());
-    let feed = Feed::new(chains, limits.max_record_backlog_bytes.get());
+    let feed = Feed::new(&context, chains, limits.max_record_backlog_bytes.get());
     let (deliveries_sender, deliveries) = mpsc::channel(PEER_QUEUE);
     let (requests_sender, requests) = mpsc::channel(PEER_QUEUE);
     let bridge = Bridge::new(

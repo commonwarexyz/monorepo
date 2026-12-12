@@ -135,7 +135,6 @@ where
         for block in ahead {
             self.read_body(block);
         }
-        self.metrics.hot_bytes.set(self.hot.bytes as i64);
         Ok(())
     }
 

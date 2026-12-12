@@ -206,7 +206,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.profile
             .resources()
             .max_outbox_effects()
-            .saturating_sub(self.durable_effect_count() + self.pending_artifact_reservations())
+            .saturating_sub(self.outbox_occupancy())
+    }
+
+    /// Outbox entries and the outstanding work that already owns a future entry.
+    pub(crate) fn outbox_occupancy(&self) -> usize {
+        self.durable_effect_count() + self.pending_artifact_reservations()
     }
 
     pub(crate) fn durable_effect_count(&self) -> usize {

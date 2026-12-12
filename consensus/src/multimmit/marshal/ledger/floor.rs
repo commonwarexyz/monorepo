@@ -147,6 +147,7 @@ where
         reply: crate::multimmit::marshal::input::FloorReply<S, H::Digest>,
     ) {
         if self.floor_waiters.len() >= self.limits.mailbox_size.get() {
+            self.metrics.waiters_busy.inc();
             let _ = reply.send(Err(Error::Busy));
             return;
         }
@@ -159,6 +160,7 @@ where
     /// Starts installing `floor`.
     pub(super) fn install_floor(&mut self, floor: Floor<S, H::Digest>, reply: Reply<()>) {
         if self.install.is_some() {
+            self.metrics.waiters_busy.inc();
             let _ = reply.send(Err(Error::Busy));
             return;
         }
@@ -503,7 +505,6 @@ where
         // Bodies held in memory go with their blocks.
         let index = self.blocks.index();
         self.hot.retain(|block| index.admits(block.reference()));
-        self.metrics.hot_bytes.set(self.hot.bytes as i64);
         Ok(())
     }
 
@@ -515,6 +516,7 @@ where
             .iter()
             .any(|waiter| matches!(waiter, Waiter::Prune { .. }))
         {
+            self.metrics.waiters_busy.inc();
             let _ = reply.send(Err(Error::Busy));
             return;
         }

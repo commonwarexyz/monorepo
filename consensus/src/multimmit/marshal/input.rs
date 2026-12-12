@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     multimmit::{
+        actors::BudgetMetrics,
         scheme::Scheme,
         types::{
             Activity, ArtifactKind, BlockRef, Body, CertificateId, CodecConfig, FinalityFact, Lqc,
@@ -20,6 +21,10 @@ use commonware_actor::Feedback;
 use commonware_codec::{Decode as _, Encode as _, EncodeSize as _};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_resolver::{Consumer, Delivery, Outcome, p2p::Producer};
+use commonware_runtime::{
+    Metrics,
+    telemetry::metrics::{Counter, MetricsExt as _},
+};
 use commonware_utils::{
     channel::{mpsc, oneshot},
     sync::Mutex,
@@ -125,13 +130,21 @@ pub(crate) struct Feed<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> Feed<S, D> {
-    pub(crate) fn new(chains: usize, max_record_bytes: usize) -> Self {
+    pub(crate) fn new(context: &impl Metrics, chains: usize, max_record_bytes: usize) -> Self {
+        let backlog = BudgetMetrics::new(
+            context,
+            "record_backlog_bytes",
+            "encoded history bytes awaiting the owner",
+        );
+        backlog.observe(0, max_record_bytes);
         let (signal, receiver) = mpsc::channel(1);
         Self {
             lane: Arc::new(Lane {
                 fed: Mutex::new(Some(Fed::empty(chains))),
                 signal,
                 max_record_bytes,
+                backlog,
+                overflows: context.counter("record_overflows", "terminal record backlog overflows"),
             }),
             signal: receiver,
         }
@@ -141,6 +154,7 @@ impl<S: Scheme, D: Digest> Feed<S, D> {
 impl<S: Scheme, D: Digest> Drop for Feed<S, D> {
     fn drop(&mut self) {
         self.lane.fed.lock().take();
+        self.lane.backlog.used.observe(0);
     }
 }
 
@@ -154,6 +168,8 @@ pub(crate) struct Lane<S: Scheme, D: Digest> {
     fed: Mutex<Option<Fed<S, D>>>,
     signal: mpsc::Sender<()>,
     max_record_bytes: usize,
+    backlog: BudgetMetrics,
+    overflows: Counter,
 }
 
 impl<S: Scheme, D: Digest> Lane<S, D> {
@@ -161,6 +177,7 @@ impl<S: Scheme, D: Digest> Lane<S, D> {
     pub(crate) fn take(&self) -> Option<Fed<S, D>> {
         let mut slot = self.fed.lock();
         let chains = slot.as_ref()?.released.len();
+        self.backlog.used.observe(0);
         slot.replace(Fed::empty(chains))
     }
 
@@ -193,10 +210,13 @@ impl<S: Scheme, D: Digest> Lane<S, D> {
                         .filter(|&bytes| bytes <= self.max_record_bytes)
                 });
                 let Some(total) = total else {
+                    self.overflows.inc();
+                    self.backlog.used.observe(0);
                     *slot = None;
                     return Feedback::Closed;
                 };
                 fed.record_bytes = total;
+                self.backlog.observe(total, self.max_record_bytes);
                 fed.records.extend(records.iter().cloned());
                 if fed.proofs.len() == LANE_PROOFS {
                     fed.proofs.pop_front();

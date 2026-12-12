@@ -518,7 +518,57 @@ where
         self.drive_storage()?;
         self.drive_meta();
         self.drive_progress();
+        self.record_usage();
         Ok(())
+    }
+
+    /// Sample the owner once per turn, after it has moved work between queues.
+    fn record_usage(&self) {
+        let metrics = &self.metrics;
+        let limits = &self.limits;
+        metrics
+            .fetch_bytes
+            .observe(self.fetch_bytes() as usize, limits.max_fetch_bytes.get());
+        metrics
+            .bulk_pending_bytes
+            .observe(self.blocks.pending_bytes(Stream::Bulk) as usize);
+        metrics.staged_bytes.observe(
+            self.blocks.pending_bytes(Stream::Custody) as usize,
+            limits.max_staged_bytes.get(),
+        );
+        metrics
+            .hot_bytes
+            .observe(self.hot.bytes, limits.max_hot_bytes.get());
+        metrics
+            .serving
+            .observe(self.serving, limits.max_serving.get());
+        metrics
+            .parked_requests
+            .observe(self.parked.len(), limits.max_serving.get());
+        metrics
+            .pending_acks
+            .observe(self.delivery.outstanding(), limits.max_pending_acks.get());
+        metrics.inflight_requests.observe(self.asked.len());
+        let classes = [
+            self.custody.counts(),
+            self.waiting.counts(),
+            self.subscribers.counts(),
+            self.certificate_waiters.counts(),
+        ];
+        let capacity = limits.mailbox_size.get().saturating_mul(classes.len());
+        let keys = classes.iter().map(|(keys, _)| keys).sum::<usize>();
+        let replies = classes.iter().map(|(_, replies)| replies).sum::<usize>();
+        metrics.waiter_keys.observe(keys, capacity);
+        metrics.duplicate_replies.observe(replies - keys, capacity);
+        metrics
+            .progress_waiters
+            .observe(self.progress_waiters.len(), limits.mailbox_size.get());
+        metrics.waiter_replies.observe(
+            replies
+                + self.progress_waiters.len()
+                + self.floor_waiters.len()
+                + usize::from(self.install.is_some()),
+        );
     }
 
     /// Spawns `job`, turning its result into an event.
@@ -803,7 +853,6 @@ where
             let _ = waiter.send(Ok(Some(Arc::clone(&block))));
         }
         self.hot.insert(block);
-        self.metrics.hot_bytes.set(self.hot.bytes as i64);
     }
 
     /// Queues a block for `stream` and holds its body in memory.
