@@ -548,18 +548,36 @@ fn calibrate_durable_scenario(seed: u64) -> DurableScenario {
 }
 
 fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: u64) {
-    let role = Role::Validator(Participant::new(0));
     let application = MockApplication::new();
     application.pause_building();
-    let recovered_application = application.clone();
-    let first_gates = TestGates::default();
-    let first_hooks = TestHooks::default();
-    let reporter = TestReporter::default();
-    let expected = scenario.signing.block.clone();
-    let first_expected = expected.clone();
-    let first_scenario = scenario.clone();
+    let first_app = application.clone();
+    let first = scenario.clone();
     let runner = DeterministicRunner::timed(Duration::from_secs(10));
-    let (mut exposure, checkpoint) = runner.start_and_recover(move |context| async move {
+    let (exposure, checkpoint) = runner.start_and_recover(move |context| async move {
+        first.crash_at(context, cut, seed, first_app).await
+    });
+
+    application.permit_builds(1);
+    DeterministicRunner::from(checkpoint).start(move |context| async move {
+        scenario
+            .recover(context, cut, seed, application, exposure)
+            .await;
+    });
+}
+
+impl DurableScenario {
+    async fn crash_at(
+        &self,
+        context: DeterministicContext,
+        cut: DurabilityCut,
+        seed: u64,
+        application: MockApplication,
+    ) -> ExposureLedger {
+        let role = Role::Validator(Participant::new(0));
+        let first_gates = TestGates::default();
+        let first_hooks = TestHooks::default();
+        let reporter = TestReporter::default();
+        let expected = &self.signing.block;
         let limits = VoterLimits {
             checkpoint_interval: if cut.checkpointing() {
                 NZU64!(1)
@@ -582,52 +600,36 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
         let (_, mut data_rx) = node.peer(1, 0).await;
         let mut exposure = ExposureLedger::default();
 
-        if matches!(cut, DurabilityCut::Journal(BarrierCut::AfterAck)) {
+        let mut gate = if cut.checkpointing()
+            || matches!(cut, DurabilityCut::Journal(BarrierCut::AfterAck))
+        {
             application.permit_builds(1);
             let block = wait_for_slot_block(
                 &context,
                 &node,
                 &mut data_rx,
                 &mut exposure,
-                first_expected.header().chain(),
-                first_expected.header().height(),
-                first_expected.signer(),
+                expected.header().chain(),
+                expected.header().height(),
+                expected.signer(),
             )
             .await;
-            first_scenario.signing.check_outputs(
-                BarrierCut::AfterAck,
-                &reporter.activities(),
-                Some(&block),
-            );
-            node.crash(&context).await;
-            return exposure;
-        }
-        let mut gate = if cut.checkpointing() {
-            application.permit_builds(1);
-            let block = wait_for_slot_block(
-                &context,
-                &node,
-                &mut data_rx,
-                &mut exposure,
-                first_expected.header().chain(),
-                first_expected.header().height(),
-                first_expected.signer(),
-            )
-            .await;
-            assert_eq!(
-                block, first_expected,
-                "checkpoint setup changed the durable subject"
-            );
+            self.signing
+                .check_outputs(BarrierCut::AfterAck, &reporter.activities(), Some(&block));
+            if !cut.checkpointing() {
+                node.crash(&context).await;
+                return exposure;
+            }
             assert_eq!(
                 slot_publications(
                     &first_hooks.durable_effects(),
-                    first_expected.header().chain(),
-                    first_expected.header().height(),
+                    expected.header().chain(),
+                    expected.header().height(),
                 ),
                 exact_block_publication(
-                    first_scenario.signing.publication,
-                    first_scenario.signing.generation,
-                    first_expected.clone(),
+                    self.signing.publication,
+                    self.signing.generation,
+                    expected.clone(),
                 )
             );
             match cut {
@@ -637,21 +639,18 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
                 _ => unreachable!("checkpoint cuts were filtered"),
             }
         } else {
+            let generation = Generation::new(self.signing.generation);
+            let cursor = Cursor::new(self.signing.publication.get());
             let gate = match cut {
-                DurabilityCut::Journal(BarrierCut::BeforeAppend) => first_gates
-                    .arm_append_covering(
-                        Generation::new(first_scenario.signing.generation),
-                        Cursor::new(first_scenario.signing.publication.get()),
-                    ),
-                DurabilityCut::AppendBeforeSync => first_gates.arm_start_sync_covering(
-                    Generation::new(first_scenario.signing.generation),
-                    Cursor::new(first_scenario.signing.publication.get()),
-                ),
-                DurabilityCut::Journal(BarrierCut::AfterAppend) => first_gates
-                    .arm_after_sync_covering(
-                        Generation::new(first_scenario.signing.generation),
-                        Cursor::new(first_scenario.signing.publication.get()),
-                    ),
+                DurabilityCut::Journal(BarrierCut::BeforeAppend) => {
+                    first_gates.arm_append_covering(generation, cursor)
+                }
+                DurabilityCut::AppendBeforeSync => {
+                    first_gates.arm_start_sync_covering(generation, cursor)
+                }
+                DurabilityCut::Journal(BarrierCut::AfterAppend) => {
+                    first_gates.arm_after_sync_covering(generation, cursor)
+                }
                 _ => unreachable!("journal cuts were filtered"),
             };
             application.permit_builds(1);
@@ -673,53 +672,62 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
         )
         .await;
         if !cut.checkpointing() {
-            let journal_cut = match cut {
-                DurabilityCut::Journal(cut) => cut,
-                DurabilityCut::AppendBeforeSync => BarrierCut::BeforeAppend,
-                _ => unreachable!(),
-            };
-            first_scenario.signing.check_outputs(
-                journal_cut,
-                &reporter.activities(),
-                exposure.block(
-                    first_expected.header().chain(),
-                    first_expected.header().height(),
-                    first_expected.signer(),
-                ),
-            );
-            assert!(
-                exposure
-                    .block(
-                        first_expected.header().chain(),
-                        first_expected.header().height(),
-                        first_expected.signer(),
-                    )
-                    .is_none(),
-                "{cut:?} exposed a signed block before its barrier acknowledgement"
-            );
-            assert_eq!(
-                first_hooks.durable_effects(),
-                first_scenario.before_publication,
-                "{cut:?} executed a durable effect outside the calibrated pre-release map"
-            );
-            assert!(
-                slot_publications(
-                    &first_hooks.durable_effects(),
-                    first_expected.header().chain(),
-                    first_expected.header().height(),
-                )
-                .is_empty(),
-                "{cut:?} executed its publication before acknowledgement"
-            );
+            self.check_private(cut, &reporter, &exposure, &first_hooks);
         }
         node.crash(&context).await;
         drop(gate);
         exposure
-    });
+    }
 
-    recovered_application.permit_builds(1);
-    let recovered_hooks = TestHooks::default();
-    DeterministicRunner::from(checkpoint).start(move |context| async move {
+    fn check_private(
+        &self,
+        cut: DurabilityCut,
+        reporter: &TestReporter,
+        exposure: &ExposureLedger,
+        first_hooks: &TestHooks<Bls<MinPk>, Sha256Digest>,
+    ) {
+        let expected = &self.signing.block;
+        let journal_cut = match cut {
+            DurabilityCut::Journal(cut) => cut,
+            DurabilityCut::AppendBeforeSync => BarrierCut::BeforeAppend,
+            _ => unreachable!(),
+        };
+        self.signing.check_outputs(
+            journal_cut,
+            &reporter.activities(),
+            exposure.block(
+                expected.header().chain(),
+                expected.header().height(),
+                expected.signer(),
+            ),
+        );
+        assert_eq!(
+            first_hooks.durable_effects(),
+            self.before_publication,
+            "{cut:?} executed a durable effect outside the calibrated pre-release map"
+        );
+        assert!(
+            slot_publications(
+                &first_hooks.durable_effects(),
+                expected.header().chain(),
+                expected.header().height(),
+            )
+            .is_empty(),
+            "{cut:?} executed its publication before acknowledgement"
+        );
+    }
+
+    async fn recover(
+        &self,
+        context: DeterministicContext,
+        cut: DurabilityCut,
+        seed: u64,
+        recovered_application: MockApplication,
+        mut exposure: ExposureLedger,
+    ) {
+        let role = Role::Validator(Participant::new(0));
+        let expected = &self.signing.block;
+        let recovered_hooks = TestHooks::default();
         let node = NodeBuilder::new(seed, role, "durability_node")
             .attachments(Attachments {
                 application: recovered_application,
@@ -762,6 +770,18 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
         )
         .await;
 
+        self.check_recovered(cut, &node, &exposure, &recovered_hooks, block);
+    }
+
+    fn check_recovered(
+        &self,
+        cut: DurabilityCut,
+        node: &Node,
+        exposure: &ExposureLedger,
+        recovered_hooks: &TestHooks<Bls<MinPk>, Sha256Digest>,
+        block: SignedTransactionBlock<Bls<MinPk>, Sha256Digest>,
+    ) {
+        let expected = self.signing.block.clone();
         let alternate = node.committee.signed_block(
             ChainId::new(0),
             MockApplication::block_digest(Context::from(expected.header()), b"mock payload 2"),
@@ -800,8 +820,8 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
             assert_eq!(
                 publications,
                 exact_block_publication(
-                    scenario.signing.publication,
-                    scenario.signing.generation + 1,
+                    self.signing.publication,
+                    self.signing.generation + 1,
                     expected,
                 ),
                 "{cut:?} did not reissue the exact durable obligation"
@@ -816,15 +836,15 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
             assert_eq!(attempts.len(), 1);
             assert_eq!(
                 attempts[0].generation,
-                Generation::new(scenario.signing.generation + 1)
+                Generation::new(self.signing.generation + 1)
             );
             assert_eq!(
                 attempts[0].effect,
                 DurableEffect::broadcast(Arc::new(Artifact::TransactionBlock(block)))
             );
-            assert!(id.get() >= scenario.signing.publication.get());
+            assert!(id.get() >= self.signing.publication.get());
         }
-    });
+    }
 }
 
 #[test_traced]

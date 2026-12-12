@@ -966,11 +966,11 @@ fn certificate_first_delivery_preserves_other_chain_progress() {
             .await;
             cluster.set_proposal_policy(policy);
             cluster.start_all().await;
+            // The producer sends both its block and DA certificate on the data
+            // plane. The laggard must learn the certificate through a proposal.
             cluster.block(Plane::Data, 0, 5);
             cluster.set_directed_success_rate(2, 5, 0.75).await;
             cluster.app(0).permit_builds(1);
-            cluster.app(1).permit_builds(4);
-            let start = context.current();
             let reached = cluster
                 .wait_until(
                     &[5],
@@ -980,8 +980,11 @@ fn certificate_first_delivery_preserves_other_chain_progress() {
                 )
                 .await;
             assert!(reached, "{policy:?} did not deliver the certificate");
-            let laggard = cluster.inspect(5).await.unwrap();
-            assert_eq!(laggard.chain_progress()[0].da_voted(), Height::zero());
+            // The DA-vote watermark also advances on retirement. Check the actual
+            // application calls to distinguish certification from prior validation.
+            assert!(cluster.app(5).log().lock().verifications.is_empty());
+            let start = context.current();
+            cluster.app(1).permit_builds(4);
             cluster
                 .wait_finalized(&cluster.all_nodes(), &[1], 4, Duration::from_secs(30))
                 .await;
