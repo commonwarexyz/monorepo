@@ -14,7 +14,10 @@ use crate::{
         config::Role,
         machine::{
             BarrierAck, Cursor, DurableEffect, EffectId, Generation,
-            testing::{EffectExt, fixtures::DischargeFamily},
+            testing::{
+                EffectExt,
+                fixtures::{BarrierCut, DischargeFamily},
+            },
         },
         mocks::{Bls, MockApplication},
         testing::expect_before,
@@ -693,6 +696,7 @@ fn resolver_retention_obeys_its_signature_exposure_boundary() {
 
 #[test_traced]
 fn crash_after_successor_append_releases_only_recovered_successors() {
+    let cut = BarrierCut::AfterAppend;
     for (index, family) in DischargeFamily::ALL.into_iter().enumerate() {
         let seed = 100 + index as u64;
         let application = MockApplication::new();
@@ -806,12 +810,14 @@ fn crash_after_successor_append_releases_only_recovered_successors() {
                     generation_point.result,
                 )
             );
-            assert!(
-                !recovered_hooks
+            let expected = cut.recovered(Some(prepared.predecessor), successor);
+            assert_eq!(
+                recovered_hooks
                     .live_publications()
-                    .contains(&prepared.predecessor)
+                    .contains(&prepared.predecessor),
+                expected == Some(prepared.predecessor)
             );
-            if let Some(successor) = successor {
+            if let Some(successor) = expected {
                 let recovered =
                     wait_for_successor_publication(&context, &recovered_hooks, &prepared.successor)
                         .await;

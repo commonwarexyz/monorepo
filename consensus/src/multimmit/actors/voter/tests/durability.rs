@@ -1,8 +1,8 @@
 //! Journal stall and durability-cut exposure tests.
 
 use super::harness::{
-    Attachments, DurableLedger, ExposureLedger, Node, NodeBuilder, slot_publications, voter_limits,
-    wait_for_live_publication, wait_for_slot_block,
+    Attachments, DurableLedger, ExposureLedger, Node, NodeBuilder, TestReporter, profile,
+    slot_publications, voter_limits, wait_for_live_publication, wait_for_slot_block,
 };
 use crate::{
     multimmit::{
@@ -14,7 +14,8 @@ use crate::{
         config::Role,
         machine::{
             Cursor, DurableEffect, EffectId, Generation, MAX_STAGED_BARRIERS, Publication,
-            SendRequest, SignRequest, testing::EffectExt,
+            SendRequest, SignRequest,
+            testing::{EffectExt, fixtures::BarrierCut, signing::SigningCase},
         },
         mocks::{Bls, Committee, MockApplication},
         storage::partitions,
@@ -365,9 +366,8 @@ fn quiet_voter_syncs_its_buffered_journal_prefix_on_demand() {
 
 #[derive(Clone, Copy, Debug)]
 enum DurabilityCut {
-    BeforeAppend,
+    Journal(BarrierCut),
     AppendBeforeSync,
-    SyncBeforeAck,
     BeforeCheckpoint,
     CheckpointBeforePrune,
     AfterSuccessfulPrune,
@@ -384,7 +384,7 @@ impl DurabilityCut {
     const fn durable_subject(self) -> bool {
         matches!(
             self,
-            Self::SyncBeforeAck
+            Self::Journal(BarrierCut::AfterAppend | BarrierCut::AfterAck)
                 | Self::BeforeCheckpoint
                 | Self::CheckpointBeforePrune
                 | Self::AfterSuccessfulPrune
@@ -394,9 +394,7 @@ impl DurabilityCut {
 
 #[derive(Clone)]
 struct DurableScenario {
-    publication: EffectId,
-    generation: u64,
-    block: SignedTransactionBlock<Bls<MinPk>, Sha256Digest>,
+    signing: SigningCase,
     before_publication: DurableLedger,
 }
 
@@ -505,8 +503,8 @@ fn calibrate_durable_scenario(seed: u64) -> DurableScenario {
         ChainId::new(0),
         MockApplication::block_digest(context, b"mock payload 1"),
     );
-    let generation = 1;
-    let publication = EffectId::from_cursor(Cursor::new(3));
+    let signing = SigningCase::first(expected_block.clone());
+    let generation = signing.generation;
     let expected_ledger = exact_durable_ledger(&committee, &expected_block, generation);
     let before_publication = exact_private_ledger(&committee, &expected_block, generation);
     let runner = DeterministicRunner::timed(Duration::from_secs(10));
@@ -543,9 +541,7 @@ fn calibrate_durable_scenario(seed: u64) -> DurableScenario {
         let ledger = hooks.durable_effects();
         assert_eq!(ledger, expected_ledger, "the fixture ledger changed");
         DurableScenario {
-            publication,
-            generation,
-            block,
+            signing,
             before_publication,
         }
     })
@@ -558,7 +554,8 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
     let recovered_application = application.clone();
     let first_gates = TestGates::default();
     let first_hooks = TestHooks::default();
-    let expected = scenario.block.clone();
+    let reporter = TestReporter::default();
+    let expected = scenario.signing.block.clone();
     let first_expected = expected.clone();
     let first_scenario = scenario.clone();
     let runner = DeterministicRunner::timed(Duration::from_secs(10));
@@ -574,6 +571,7 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
         let node = NodeBuilder::new(seed, role, "durability_node")
             .attachments(Attachments {
                 application: application.clone(),
+                reporter: reporter.clone(),
                 hooks: first_hooks.clone().with_gates(first_gates.clone()),
                 ..Attachments::default()
             })
@@ -584,6 +582,26 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
         let (_, mut data_rx) = node.peer(1, 0).await;
         let mut exposure = ExposureLedger::default();
 
+        if matches!(cut, DurabilityCut::Journal(BarrierCut::AfterAck)) {
+            application.permit_builds(1);
+            let block = wait_for_slot_block(
+                &context,
+                &node,
+                &mut data_rx,
+                &mut exposure,
+                first_expected.header().chain(),
+                first_expected.header().height(),
+                first_expected.signer(),
+            )
+            .await;
+            first_scenario.signing.check_outputs(
+                BarrierCut::AfterAck,
+                &reporter.activities(),
+                Some(&block),
+            );
+            node.crash(&context).await;
+            return exposure;
+        }
         let mut gate = if cut.checkpointing() {
             application.permit_builds(1);
             let block = wait_for_slot_block(
@@ -607,8 +625,8 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
                     first_expected.header().height(),
                 ),
                 exact_block_publication(
-                    first_scenario.publication,
-                    first_scenario.generation,
+                    first_scenario.signing.publication,
+                    first_scenario.signing.generation,
                     first_expected.clone(),
                 )
             );
@@ -620,18 +638,20 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
             }
         } else {
             let gate = match cut {
-                DurabilityCut::BeforeAppend => first_gates.arm_append_covering(
-                    Generation::new(first_scenario.generation),
-                    Cursor::new(first_scenario.publication.get()),
-                ),
+                DurabilityCut::Journal(BarrierCut::BeforeAppend) => first_gates
+                    .arm_append_covering(
+                        Generation::new(first_scenario.signing.generation),
+                        Cursor::new(first_scenario.signing.publication.get()),
+                    ),
                 DurabilityCut::AppendBeforeSync => first_gates.arm_start_sync_covering(
-                    Generation::new(first_scenario.generation),
-                    Cursor::new(first_scenario.publication.get()),
+                    Generation::new(first_scenario.signing.generation),
+                    Cursor::new(first_scenario.signing.publication.get()),
                 ),
-                DurabilityCut::SyncBeforeAck => first_gates.arm_after_sync_covering(
-                    Generation::new(first_scenario.generation),
-                    Cursor::new(first_scenario.publication.get()),
-                ),
+                DurabilityCut::Journal(BarrierCut::AfterAppend) => first_gates
+                    .arm_after_sync_covering(
+                        Generation::new(first_scenario.signing.generation),
+                        Cursor::new(first_scenario.signing.publication.get()),
+                    ),
                 _ => unreachable!("journal cuts were filtered"),
             };
             application.permit_builds(1);
@@ -653,6 +673,20 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
         )
         .await;
         if !cut.checkpointing() {
+            let journal_cut = match cut {
+                DurabilityCut::Journal(cut) => cut,
+                DurabilityCut::AppendBeforeSync => BarrierCut::BeforeAppend,
+                _ => unreachable!(),
+            };
+            first_scenario.signing.check_outputs(
+                journal_cut,
+                &reporter.activities(),
+                exposure.block(
+                    first_expected.header().chain(),
+                    first_expected.header().height(),
+                    first_expected.signer(),
+                ),
+            );
             assert!(
                 exposure
                     .block(
@@ -765,7 +799,11 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
         if cut.durable_subject() {
             assert_eq!(
                 publications,
-                exact_block_publication(scenario.publication, scenario.generation + 1, expected,),
+                exact_block_publication(
+                    scenario.signing.publication,
+                    scenario.signing.generation + 1,
+                    expected,
+                ),
                 "{cut:?} did not reissue the exact durable obligation"
             );
         } else {
@@ -778,13 +816,13 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
             assert_eq!(attempts.len(), 1);
             assert_eq!(
                 attempts[0].generation,
-                Generation::new(scenario.generation + 1)
+                Generation::new(scenario.signing.generation + 1)
             );
             assert_eq!(
                 attempts[0].effect,
                 DurableEffect::broadcast(Arc::new(Artifact::TransactionBlock(block)))
             );
-            assert!(id.get() >= scenario.publication.get());
+            assert!(id.get() >= scenario.signing.publication.get());
         }
     });
 }
@@ -793,10 +831,14 @@ fn exercise_durability_cut(cut: DurabilityCut, scenario: DurableScenario, seed: 
 fn durability_cut_matrix_reissues_and_retires_exact_obligations() {
     let seed = 80;
     let scenario = calibrate_durable_scenario(seed);
+    let committee = Committee::<Bls<MinPk>>::builder(seed, 6).build();
+    let profile = profile(&committee, Role::Validator(Participant::new(0)));
+    for cut in BarrierCut::ALL {
+        scenario.signing.exercise_machine(profile.clone(), cut);
+        exercise_durability_cut(DurabilityCut::Journal(cut), scenario.clone(), seed);
+    }
     for cut in [
-        DurabilityCut::BeforeAppend,
         DurabilityCut::AppendBeforeSync,
-        DurabilityCut::SyncBeforeAck,
         DurabilityCut::BeforeCheckpoint,
         DurabilityCut::CheckpointBeforePrune,
         DurabilityCut::AfterSuccessfulPrune,

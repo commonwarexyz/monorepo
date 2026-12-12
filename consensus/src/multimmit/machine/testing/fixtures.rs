@@ -433,6 +433,20 @@ pub(crate) enum BarrierCut {
     AfterAck,
 }
 
+#[cfg(test)]
+impl BarrierCut {
+    /// A symbolic append advances the durable prefix. The live actor also exercises
+    /// the physical write before sync, where either prefix can survive.
+    pub(crate) const ALL: [Self; 3] = [Self::BeforeAppend, Self::AfterAppend, Self::AfterAck];
+
+    pub(crate) fn recovered<T>(self, before: T, after: T) -> T {
+        match self {
+            Self::BeforeAppend => before,
+            Self::AfterAppend | Self::AfterAck => after,
+        }
+    }
+}
+
 /// One family of durable facts that discharges a publication, as [`DischargeKind`] names them.
 #[cfg(test)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
