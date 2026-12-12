@@ -67,9 +67,6 @@ pub(crate) enum FloorPosition {
     Retired,
 }
 
-/// One artifact promoted to [`ArtifactState::Ready`], as admission telemetry needs it.
-pub(crate) type ReadyPromotion<S, D> = (Observation, ArtifactId<D>, Arc<Artifact<S, D>>);
-
 /// A chain position and the signer of one data-availability vote at it.
 pub(crate) type VoteSlotKey = (ChainId, Height, Participant);
 
@@ -114,7 +111,7 @@ pub(crate) struct ArtifactStore<S: Scheme, D: Digest> {
     /// Admission telemetry needs the set of newly ready artifacts, and the retained map holds
     /// hundreds of entries: tracking promotions as they happen keeps every step and poll off a
     /// full scan. Entries are drained by both, so a promotion is never reported twice.
-    pub(in crate::multimmit::machine) newly_ready: Vec<ReadyPromotion<S, D>>,
+    pub(in crate::multimmit::machine) newly_ready: Vec<(Observation, ArtifactId<D>)>,
     /// Reused canonical encoding buffer for machine-validated local artifacts.
     pub(in crate::multimmit::machine) id_scratch: Vec<u8>,
     /// The input cohort the next observation belongs to.
