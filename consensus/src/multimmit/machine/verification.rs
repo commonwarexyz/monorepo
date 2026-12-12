@@ -11,7 +11,7 @@ use crate::{
     types::{Participant, View},
 };
 use commonware_cryptography::Digest;
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 type ValidatedVqcs<D> = Vec<(usize, ValidatedVqc<D>)>;
 type ValidatedLqcs<S, D> = Vec<(usize, ValidatedLqc<S, D>)>;
@@ -220,9 +220,19 @@ impl<D: Digest> Verdict<D> {
 pub(crate) struct VerificationCompletion<S: Scheme, D: Digest> {
     issued: Issued<JobId>,
     verdicts: Vec<Verdict<D>>,
-    validated_vqcs: ValidatedVqcs<D>,
-    validated_lqcs: ValidatedLqcs<S, D>,
-    da_equivocators: DaEquivocators,
+    validated_vqcs: VecDeque<(usize, ValidatedVqc<D>)>,
+    validated_lqcs: VecDeque<(usize, ValidatedLqc<S, D>)>,
+    da_equivocators: VecDeque<(usize, Participant)>,
+}
+
+/// The apply cursor visits every ticket in order, including gaps in this sparse list.
+fn take_at<T>(items: &mut VecDeque<(usize, T)>, index: usize) -> Option<T> {
+    let (next, _) = items.front()?;
+    debug_assert!(*next >= index);
+    if *next != index {
+        return None;
+    }
+    items.pop_front().map(|(_, value)| value)
 }
 
 impl<S: Scheme, D: Digest> VerificationCompletion<S, D> {
@@ -235,9 +245,9 @@ impl<S: Scheme, D: Digest> VerificationCompletion<S, D> {
         Self {
             issued,
             verdicts,
-            validated_vqcs: Vec::new(),
-            validated_lqcs: Vec::new(),
-            da_equivocators: Vec::new(),
+            validated_vqcs: VecDeque::new(),
+            validated_lqcs: VecDeque::new(),
+            da_equivocators: VecDeque::new(),
         }
     }
 
@@ -259,14 +269,20 @@ impl<S: Scheme, D: Digest> VerificationCompletion<S, D> {
                 .iter()
                 .all(|(index, _)| *index < verdicts.len())
         );
+        debug_assert!(
+            da_equivocators
+                .iter()
+                .all(|(index, _)| *index < verdicts.len())
+        );
+        debug_assert!(da_equivocators.windows(2).all(|pair| pair[0].0 < pair[1].0));
         debug_assert!(validated_vqcs.windows(2).all(|pair| pair[0].0 < pair[1].0));
         debug_assert!(validated_lqcs.windows(2).all(|pair| pair[0].0 < pair[1].0));
         Self {
             issued,
             verdicts,
-            validated_vqcs,
-            validated_lqcs,
-            da_equivocators,
+            validated_vqcs: validated_vqcs.into(),
+            validated_lqcs: validated_lqcs.into(),
+            da_equivocators: da_equivocators.into(),
         }
     }
 
@@ -282,29 +298,17 @@ impl<S: Scheme, D: Digest> VerificationCompletion<S, D> {
 
     /// Takes the V-QC validation the verifier derived for item `index`, if any.
     pub(crate) fn take_validated_vqc(&mut self, index: usize) -> Option<ValidatedVqc<D>> {
-        let position = self
-            .validated_vqcs
-            .iter()
-            .position(|(candidate, _)| *candidate == index)?;
-        Some(self.validated_vqcs.swap_remove(position).1)
+        take_at(&mut self.validated_vqcs, index)
     }
 
     /// Takes the L-QC validation the verifier derived for item `index`, if any.
     pub(crate) fn take_validated_lqc(&mut self, index: usize) -> Option<ValidatedLqc<S, D>> {
-        let position = self
-            .validated_lqcs
-            .iter()
-            .position(|(candidate, _)| *candidate == index)?;
-        Some(self.validated_lqcs.swap_remove(position).1)
+        take_at(&mut self.validated_lqcs, index)
     }
 
     /// Takes the participant item `index` proved to equivocate on DA shares, if any.
     pub(crate) fn take_da_equivocator(&mut self, index: usize) -> Option<Participant> {
-        let position = self
-            .da_equivocators
-            .iter()
-            .position(|(candidate, _)| *candidate == index)?;
-        Some(self.da_equivocators.swap_remove(position).1)
+        take_at(&mut self.da_equivocators, index)
     }
 
     /// Returns the bytes the completion holds, or `None` on overflow.
