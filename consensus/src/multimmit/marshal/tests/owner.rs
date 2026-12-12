@@ -6,16 +6,21 @@ use crate::{
     multimmit::{
         actors::util::Completion,
         marshal::{
-            Error, Mailbox,
-            input::{Feed, Message},
+            Bridge, Error, Key, Limits, Mailbox,
+            input::{Delivered, Feed, Message},
+            wire,
         },
+        testing::TestBody,
     },
 };
 use commonware_actor::Feedback;
 use commonware_codec::EncodeSize as _;
+use commonware_cryptography::Sha256;
+use commonware_resolver::{Consumer as _, Delivery, Outcome};
 use commonware_runtime::{Clock as _, Runner as _, Spawner as _, Supervisor as _};
-use commonware_utils::{NZUsize, channel::mpsc};
+use commonware_utils::{NZUsize, channel::mpsc, vec::NonEmptyVec};
 use std::{
+    num::NonZeroU16,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -78,6 +83,11 @@ fn a_stalled_append_keeps_its_fetch_credit_until_storage_finishes() {
         assert!(futures::poll!(&mut third).is_pending());
         harness.settle(Duration::from_millis(200)).await;
         assert_eq!(counter(&context, "ledger_fetches_total"), 1);
+        assert_eq!(
+            counter(&context, "ledger_fetch_bytes"),
+            blocks[0].encode_size() as u64
+        );
+        assert_eq!(counter(&context, "ledger_fetch_bytes_peak"), size as u64);
         assert!(futures::poll!(&mut second).is_pending());
         gate.release.send(()).unwrap();
         second.await.unwrap();
@@ -150,6 +160,148 @@ fn canceling_a_missing_fetch_returns_its_last_credit() {
         assert!(futures::poll!(&mut next).is_pending());
         drop(missing);
         assert_eq!(next.await.unwrap().reference(), blocks[1].reference());
+    });
+}
+
+#[test]
+fn bridge_checks_the_whole_response_and_each_block() {
+    runner(48).start(|_| async move {
+        let mut script = Script::new(48);
+        let mut blocks = script.certify([2, 0]).blocks[0].clone();
+        blocks.reverse();
+        let size = blocks
+            .iter()
+            .map(|block| block.encode_size())
+            .max()
+            .unwrap();
+        let bytes = wire::encode_blocks::<Sha256, TestBody>(&blocks);
+        for (block_limit, response_limit, valid) in [
+            (size, bytes.len(), true),
+            (size - 1, bytes.len(), false),
+            (size, bytes.len() - 1, false),
+        ] {
+            let mut limits = Limits::for_block_bytes(NZUsize!(block_limit));
+            limits.max_response_bytes = NZUsize!(response_limit);
+            let (sender, mut deliveries) = mpsc::channel(1);
+            let mut bridge = Bridge::<Sha256, S, TestBody>::new(
+                sender,
+                mpsc::channel(1).0,
+                script.codec(),
+                (),
+                &limits,
+            );
+            let response = bridge.deliver(
+                Delivery {
+                    key: Key::Blocks {
+                        head: blocks[0].reference(),
+                        len: NonZeroU16::new(2).unwrap(),
+                    },
+                    subscribers: NonEmptyVec::new(((), tracing::Span::none())),
+                },
+                bytes.clone(),
+            );
+            if valid {
+                let Delivered::Blocks {
+                    blocks: received, ..
+                } = deliveries.try_recv().unwrap()
+                else {
+                    panic!("expected a range");
+                };
+                assert_eq!(received, blocks);
+            } else {
+                assert_eq!(response.await.unwrap(), Outcome::Invalid);
+                assert!(deliveries.try_recv().is_err());
+            }
+        }
+    });
+}
+
+#[test]
+fn proven_delivery_reclaims_credit_from_a_stalled_caller() {
+    runner(49).start(|context| async move {
+        let mut harness = Harness::new(context, 49, 2).await;
+        let one = NZUsize!(harness.limits.max_block_bytes.get() + 9);
+        harness.limits.max_response_bytes = one;
+        harness.limits.max_fetch_bytes = one;
+        harness.limits.mailbox_size = NZUsize!(1);
+        harness.start(0).await;
+        harness.start(1).await;
+        let block = Arc::clone(&harness.script.certify([1, 0]).blocks[0][0]);
+        let later = Arc::clone(&harness.script.certify([1, 0]).blocks[0][0]);
+        let holder = harness.mailbox(0);
+        holder.put_block(Arc::clone(&block)).await.unwrap();
+        let follower = harness.mailbox(1);
+        let mut lookup = Box::pin(follower.fetch_block(later.reference()));
+        assert!(futures::poll!(&mut lookup).is_pending());
+        harness.settle(Duration::from_millis(50)).await;
+        let mut certificate =
+            Box::pin(follower.fetch_certificate(harness.script.views[1].lqc.id::<Sha256>()));
+        assert!(futures::poll!(&mut certificate).is_pending());
+        harness.settle(Duration::from_millis(50)).await;
+        assert!(matches!(
+            follower
+                .fetch_certificate(harness.script.views[0].lqc.id::<Sha256>())
+                .await,
+            Err(Error::Busy)
+        ));
+        harness.script.prove(&follower, 0);
+        let delivered = harness.wait_delivered(1, 1).await;
+        assert_eq!(delivered[0].block.reference(), block.reference());
+        assert!(futures::poll!(&mut lookup).is_pending());
+        holder.put_block(Arc::clone(&later)).await.unwrap();
+        assert_eq!(lookup.await.unwrap().reference(), later.reference());
+        drop(certificate);
+        harness.settle(Duration::from_millis(300)).await;
+        assert!(
+            follower
+                .get_certificate(harness.script.views[0].lqc.id::<Sha256>())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    });
+}
+
+#[test]
+fn a_broadcast_waits_for_staging_credit_and_recovers_after_append() {
+    runner(50).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 50, 2).await;
+        let blocks = harness.script.certify([2, 0]).blocks[0].clone();
+        let size = blocks
+            .iter()
+            .map(|block| block.encode_size())
+            .max()
+            .unwrap();
+        harness.limits.max_block_bytes = NZUsize!(size);
+        harness.limits.max_staged_bytes = NZUsize!(size);
+        harness.start(0).await;
+        harness.start(1).await;
+        let mailbox = harness.mailbox(1);
+        let mut subscription = Box::pin(mailbox.subscribe_block(blocks[1].reference()));
+        assert!(futures::poll!(&mut subscription).is_pending());
+        harness.settle(Duration::from_millis(10)).await;
+        let gate = harness.nodes[1].as_ref().unwrap().opens.arm();
+        let custody = mailbox.stage_block(Arc::clone(&blocks[0])).await.unwrap();
+        gate.blocked.await.unwrap();
+        assert!(matches!(
+            mailbox.stage_block(Arc::clone(&blocks[1])).await,
+            Err(Error::Busy)
+        ));
+        harness.broadcast(0, &blocks[1]);
+        harness.settle(Duration::from_millis(100)).await;
+        assert!(
+            mailbox
+                .get_block(blocks[1].reference())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        gate.release.send(()).unwrap();
+        custody.wait().await.unwrap();
+        assert_eq!(subscription.await.unwrap(), blocks[1]);
+        assert_eq!(counter(&context, "ledger_stage_busy_total"), 1);
+        assert_eq!(counter(&context, "ledger_staged_bytes_peak"), size as u64);
+        assert_eq!(counter(&context, "ledger_staged_bytes"), 0);
     });
 }
 

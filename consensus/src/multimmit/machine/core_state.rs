@@ -901,8 +901,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn core_services_simultaneous_five_source_flood_with_exact_weights() {
+    fn running_core() -> (CoreState<Sha256, Bls<MinPk>>, Epoch, BarrierAck) {
         let committee = Committee::<Bls<MinPk>>::builder(73, 6).build();
         let epoch = committee.config.epoch();
         let profile = Profile::new::<Bls<MinPk>>(
@@ -934,7 +933,51 @@ mod tests {
             }
         }
 
-        let mut core = CoreState::new(machine).unwrap();
+        (CoreState::new(machine).unwrap(), epoch, start_ack)
+    }
+
+    #[test]
+    fn saturated_lanes_reject_one_more_and_return_every_charge() {
+        let (mut core, epoch, ack) = running_core();
+        for lane in Lane::ALL {
+            let index = lane.index();
+            core.limits.lanes[index].items = 1;
+            let input = || continuously_ready_input(epoch, lane, 1, ack);
+            let charge = if lane == Lane::PeerObservation {
+                core.observation_capacity_bytes()
+            } else {
+                0
+            };
+            core.admit(input(), charge).unwrap();
+            let before = core.usage[index];
+            assert!(!core.can_admit(lane));
+            assert_eq!(core.admit(input(), 1), Err(CoreError::LaneItemsFull(lane)));
+            assert_eq!(core.usage[index], before);
+        }
+        assert_eq!(
+            core.lane_bytes(Lane::PeerObservation).0,
+            core.observation_capacity_bytes()
+        );
+        let verified = core.verification_bytes().0;
+        assert!(verified > 0);
+        for _ in Lane::ALL {
+            assert!(matches!(
+                core.service_input(false).unwrap(),
+                CoreTurn::Input(_)
+            ));
+        }
+        assert_eq!(core.verification_bytes(), (0, verified));
+        assert_eq!(core.usage, [LaneUsage::default(); Lane::COUNT]);
+        for lane in Lane::ALL {
+            assert!(core.can_admit(lane));
+            core.admit(continuously_ready_input(epoch, lane, 2, ack), 1)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn core_services_simultaneous_five_source_flood_with_exact_weights() {
+        let (mut core, epoch, start_ack) = running_core();
         let lanes = [
             Lane::PersistenceCompletion,
             Lane::LocalCompletion,
