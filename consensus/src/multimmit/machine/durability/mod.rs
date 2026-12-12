@@ -45,9 +45,8 @@ mod state;
 
 pub(crate) use codec::{DomainEventCodecConfig, SnapshotCodecConfig};
 pub(crate) use effect::{
-    DurableEffect, DurableJob, EffectCompletion, EffectResult, Proposal, ProposalParent,
-    ProposalPublication, ProposalRequest, Publication, Retained, SendRequest, SignEffect,
-    SignRequest,
+    DurableEffect, DurableJob, Proposal, ProposalParent, ProposalPublication, ProposalRequest,
+    Publication, Retained, SendRequest, SignEffect, SignRequest, SigningCompletion,
 };
 pub(crate) use event::{BarrierAck, Change, ChangeKind, DomainEvent, PersistDirective, PersistJob};
 pub use event::{ReplayError, TransitionReason};

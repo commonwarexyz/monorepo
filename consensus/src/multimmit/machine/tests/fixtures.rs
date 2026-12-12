@@ -17,9 +17,9 @@ use crate::{
             },
             core_state::{CoreState, InputTicket},
             durability::{
-                BarrierAck, Change, ChangeKind, DurableEffect, DurableJob, EffectCompletion,
-                EffectId, PersistDirective, PersistJob, ProposalParent, ProposalRequest,
-                ReplayError, SignRequest, SnapshotReason, TransitionReason,
+                BarrierAck, Change, ChangeKind, DurableEffect, DurableJob, EffectId,
+                PersistDirective, PersistJob, ProposalParent, ProposalRequest, ReplayError,
+                SignRequest, SigningCompletion, SnapshotReason, TransitionReason,
             },
             finality::LqcAggregateJob,
             input::{DaVotesOffer, Input, ObservationStatus, Step, StepStatus},
@@ -889,7 +889,7 @@ pub(super) fn unacknowledged_proposal() -> (TestMachine, Step<Bls<MinPk>, Digest
     let sign = sign_job(&reserved);
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
     let completed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
                 proposed,

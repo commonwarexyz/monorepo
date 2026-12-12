@@ -30,14 +30,14 @@
 //! applies it at once, outside the lanes and the budget.
 
 use super::{
-    durability::{DomainEvent, EffectCompletion, ReplayError, Snapshot},
+    durability::{DomainEvent, ReplayError, SigningCompletion, Snapshot},
     input::{DaVotesOffer, Input, PollResult, Step, StepError, StepStatus},
     reducer::{InputPass, machine::Machine},
     scheduler::{FairCursor, Lane, ServiceCycle, ServiceError},
 };
 use crate::multimmit::{
     config::{Profile, ResourceLimits},
-    machine::{artifact::IdentifiedArtifact, durability::EffectResult},
+    machine::artifact::IdentifiedArtifact,
     scheme::Scheme,
     types::{Activity, DaCertificate},
 };
@@ -504,7 +504,7 @@ const fn input_lane<S: Scheme, D: Digest>(input: &Input<S, D>) -> Lane {
         Input::Start
         | Input::RecoveryComplete
         | Input::Verified(_)
-        | Input::EffectCompleted(_)
+        | Input::SigningCompleted(_)
         | Input::BlockBuilt(_)
         | Input::BlockCustodied(_)
         | Input::CustodyCancelled(_)
@@ -526,10 +526,7 @@ fn input_bytes<S: Scheme, D: Digest>(
         Input::Verified(completion) => completion
             .resident_bytes()
             .ok_or(CoreError::CapacityOverflow)?,
-        Input::EffectCompleted(EffectCompletion {
-            result: EffectResult::Signed(artifacts),
-            ..
-        }) => artifacts
+        Input::SigningCompleted(SigningCompletion { artifacts, .. }) => artifacts
             .iter()
             .try_fold(size_of_val(input), |total, artifact| {
                 total.checked_add(artifact.encode_size())
