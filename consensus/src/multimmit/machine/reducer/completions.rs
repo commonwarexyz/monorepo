@@ -16,6 +16,7 @@ use crate::{
             durability::{Change, DurableEffect, EffectCompletion, EffectId, EffectResult},
             finality::PreparedLqc,
             input::{CryptoCompletion, ObservationStatus, Step, StepError, StepStatus},
+            job::Issued,
             producer::{
                 BuildCompletion, BuildOutcome, CustodyCancellation, CustodyCompletion,
                 ProductionTimer,
@@ -32,7 +33,7 @@ use crate::{
 };
 use commonware_cryptography::{Digest, Hasher};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
     sync::Arc,
 };
 
@@ -428,20 +429,39 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Ok(capabilities)
     }
 
+    /// An effect stays eligible across a yield only while its reservation is live and
+    /// another completion has not already claimed its slot.
+    pub(super) fn signing_candidate(
+        &self,
+        issued: Issued<EffectId>,
+    ) -> Option<DurableEffect<S, H::Digest>> {
+        if !self.is_current(issued) || self.completions.pending_signing.contains_key(&issued.id()) {
+            return None;
+        }
+        self.durable_effect(issued.id())
+    }
+
+    /// One pending result owns one FIFO key, until its turn consumes both.
+    pub(super) fn schedule_signature(
+        &mut self,
+        id: EffectId,
+        completion: PendingSigningCompletion<S, H::Digest>,
+    ) {
+        let Entry::Vacant(slot) = self.completions.pending_signing.entry(id) else {
+            unreachable!("the live completion was checked before admission");
+        };
+        slot.insert(completion);
+        self.scheduler.enqueue(WorkKey::CompleteEffect(id));
+    }
+
     pub(super) fn complete_effect(
         &mut self,
         completion: EffectCompletion<S, H::Digest>,
     ) -> Result<Step<S, H::Digest>, StepError> {
         let id = completion.issued.id();
-        if !self.is_current(completion.issued)
-            || self.completions.pending_signing.contains_key(&id)
-            || !self.contains_durable_effect(id)
-        {
+        let Some(effect) = self.signing_candidate(completion.issued) else {
             return Ok(Step::stale());
-        }
-        let effect = self
-            .durable_effect(id)
-            .expect("live durable effect was checked above");
+        };
         if !effect.authorized::<H>(&self.profile) {
             return Err(StepError::UnauthorizedEffect);
         }
@@ -467,9 +487,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 block: block.header().block_ref::<H>(),
             });
         }
-        let replaced = self.completions.pending_signing.insert(id, completion);
-        debug_assert!(replaced.is_none(), "one completion is prepared per effect");
-        self.scheduler.enqueue(WorkKey::CompleteEffect(id));
+        self.schedule_signature(id, completion);
         Ok(step)
     }
 
@@ -502,14 +520,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     fn stage_signing_completion(
         &mut self,
         id: EffectId,
-        completion: PendingSigningCompletion<S, H::Digest>,
+        completion: &PendingSigningCompletion<S, H::Digest>,
     ) -> Result<Capabilities<S, H::Digest>, StepError> {
         if !self.durable.state.signing_reservations.contains_key(&id) {
             return Ok(Capabilities::new());
         }
 
         let publication = self.next_effect_id()?;
-        let change = match &completion {
+        let change = match completion {
             PendingSigningCompletion::One { artifact, .. } => Change::SignedArtifacts {
                 sign: id,
                 publication,
@@ -523,9 +541,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         };
         let capabilities = self.reserve_change(change)?;
         match completion {
-            PendingSigningCompletion::One { artifact, id } => self.self_admit(artifact, id)?,
+            PendingSigningCompletion::One { artifact, id } => {
+                self.self_admit(Arc::clone(artifact), *id)?
+            }
             PendingSigningCompletion::Batch { artifacts, ids } => {
-                for (artifact, id) in artifacts.iter().cloned().zip(ids) {
+                for (artifact, id) in artifacts.iter().cloned().zip(ids.iter().copied()) {
                     self.self_admit(artifact, id)?;
                 }
             }
@@ -534,12 +554,18 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     }
 
     pub(super) fn drive_signing_completion(&mut self, id: EffectId) -> WorkResult<S, H::Digest> {
-        let Some(completion) = self.completions.pending_signing.get(&id).cloned() else {
+        let Some(completion) = self.completions.pending_signing.remove(&id) else {
             return Ok((WorkStatus::Complete, Capabilities::new()));
         };
-        let capabilities = self.stage_signing_completion(id, completion)?;
-        self.completions.pending_signing.remove(&id);
-        Ok((WorkStatus::Complete, capabilities))
+        match self.stage_signing_completion(id, &completion) {
+            Ok(capabilities) => Ok((WorkStatus::Complete, capabilities)),
+            Err(error) => {
+                // Preserve the pending work and its place even for direct machine callers.
+                self.completions.pending_signing.insert(id, completion);
+                self.scheduler.enqueue_front(WorkKey::CompleteEffect(id));
+                Err(error)
+            }
+        }
     }
 
     pub(super) fn drive_crypto_completion(&mut self) -> WorkResult<S, H::Digest> {

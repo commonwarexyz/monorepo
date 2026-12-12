@@ -1,6 +1,8 @@
 //! Local block building, custody, checkpointing, and signed-publication tests.
 
-use super::harness::{Attachments, NodeBuilder, da_certificate, next_block, voter_limits};
+use super::harness::{
+    Attachments, NodeBuilder, TestReporter, da_certificate, next_block, voter_limits,
+};
 use crate::{
     Epochable as _,
     multimmit::{
@@ -9,7 +11,7 @@ use crate::{
         mocks::{Bls, Committee, MockApplication},
         storage::partitions,
         testing::{expect_before, expect_within},
-        types::{ChainId, Context},
+        types::{Activity, Artifact, ChainId, Context},
         wire::{CertificateMessage, DataMessage, Envelope, EnvelopeConfig},
     },
     types::{Participant, View},
@@ -414,6 +416,7 @@ fn publication_waits_for_the_covering_barrier_sync() {
         let mut build = application.gate_build();
         application.permit_builds(1);
         let gates = TestGates::default();
+        let reporter = TestReporter::default();
         let node = NodeBuilder::new(
             81,
             Role::Validator(Participant::new(0)),
@@ -421,6 +424,7 @@ fn publication_waits_for_the_covering_barrier_sync() {
         )
         .attachments(Attachments {
             application,
+            reporter: reporter.clone(),
             hooks: TestHooks::default().with_gates(gates.clone()),
             ..Attachments::default()
         })
@@ -453,6 +457,25 @@ fn publication_waits_for_the_covering_barrier_sync() {
             () = context.sleep(STORAGE_DELAY) => {},
         }
 
+        let reported = || {
+            reporter
+                .activities()
+                .into_iter()
+                .filter(|activity| {
+                    matches!(
+                        activity, Activity::ProtocolAccepted { artifact, .. }
+                            if matches!(artifact.as_ref(), Artifact::TransactionBlock(_))
+                    )
+                })
+                .count()
+        };
+        assert_eq!(reported(), 0);
+        assert!(
+            reporter
+                .activities()
+                .iter()
+                .any(|a| matches!(a, Activity::TransactionProposed { .. }))
+        );
         publication_sync.release();
         expect_within(
             &context,
@@ -460,7 +483,8 @@ fn publication_waits_for_the_covering_barrier_sync() {
             next_block(&node, &mut data_rx),
             "the durable signed wave never reached the wire",
         )
-        .await
+        .await;
+        assert_eq!(reported(), 1);
     });
 }
 

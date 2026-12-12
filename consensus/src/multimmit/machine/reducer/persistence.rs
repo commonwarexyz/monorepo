@@ -10,7 +10,8 @@ use crate::{
             da::released,
             durability::{
                 BarrierAck, BatchId, Change, Cursor, DomainEvent, DurableEffect, DurableJob,
-                EffectId, PersistDirective, PersistJob, Publication, ReplayError, TransitionReason,
+                EffectId, PersistDirective, PersistJob, Publication, ReplayError, SendRequest,
+                TransitionReason,
             },
             input::{Step, StepError, StepStatus},
             job::{Generation, Issued},
@@ -45,6 +46,7 @@ pub(crate) const MAX_STAGED_BARRIERS: usize = MAX_INFLIGHT_BARRIERS + 2;
 #[derive(Clone, Debug)]
 pub(crate) enum DeferredRelease<S: Scheme, D: Digest> {
     Outbox(EffectId),
+    Forward(Vec<SendRequest<S, D>>),
     Retain(Arc<Artifact<S, D>>),
 }
 
@@ -71,17 +73,31 @@ pub(crate) struct FrozenAcknowledgement<S: Scheme, D: Digest> {
 #[derive(Clone, Debug)]
 pub(crate) struct PendingPersistence<S: Scheme, D: Digest> {
     pub(crate) job: PersistJob<S, D>,
-    /// Independently verifiable publications released only after this batch enters the journal.
-    pub(crate) release_after_enqueue: Vec<DurableJob<S, D>>,
-    /// Whether the batch has been handed to the driver as a [`Capability::Journal`].
-    pub(crate) emitted: bool,
-    /// Acknowledgement work derived before later transitions can retire referenced outbox entries.
-    pub(crate) acknowledgement: Option<FrozenAcknowledgement<S, D>>,
-    /// Encoded bytes accumulated by the batch, for the journal's record-size bound.
-    pub(crate) bytes: usize,
+    phase: BatchPhase<S, D>,
+    /// Ready local artifacts and proofs covered by this batch, in reporting order.
+    reports: Vec<Activity<S, D>>,
+}
+
+#[derive(Clone, Debug)]
+enum BatchPhase<S: Scheme, D: Digest> {
+    Staged {
+        bytes: usize,
+        release_after_enqueue: Vec<DurableJob<S, D>>,
+    },
+    Issued(FrozenAcknowledgement<S, D>),
 }
 
 impl<S: Scheme, D: Digest> PendingPersistence<S, D> {
+    pub(crate) const fn issued(&self) -> bool {
+        matches!(self.phase, BatchPhase::Issued(_))
+    }
+
+    fn forced(&self) -> bool {
+        self.job.urgent()
+            || matches!(&self.phase,
+            BatchPhase::Staged { release_after_enqueue, .. } if !release_after_enqueue.is_empty())
+    }
+
     pub(crate) fn starts_generation(&self) -> bool {
         self.job
             .events()
@@ -124,6 +140,35 @@ pub(crate) struct Pipeline<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> Pipeline<S, D> {
+    pub(super) fn defer(&mut self, release: DeferredRelease<S, D>) {
+        self.deferred_releases
+            .push_back((self.own_exposure, release));
+    }
+
+    /// A promotion may wait on a dependency long after its signing turn. Find the
+    /// covering batch even if a later signature has since advanced the exposure floor.
+    pub(super) fn report(
+        &mut self,
+        floor: Cursor,
+        report: Activity<S, D>,
+        ready: &mut Vec<Activity<S, D>>,
+    ) {
+        if floor <= self.acked {
+            ready.push(report);
+        } else {
+            self.hold_report(floor, report);
+        }
+    }
+
+    pub(crate) fn hold_report(&mut self, floor: Cursor, report: Activity<S, D>) {
+        let batch = self
+            .staged
+            .iter_mut()
+            .find(|batch| batch.job.last_cursor() >= floor)
+            .expect("a pending signature has a covering batch");
+        batch.reports.push(report);
+    }
+
     pub(super) const fn new() -> Self {
         Self {
             staged: VecDeque::new(),
@@ -184,9 +229,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let retired_before = self.durable.state.retired_view;
         let bytes = event.encode_size();
         let target = if self.pipeline.staged.back().is_some_and(|open| {
-            !open.emitted
-                && open.job.events().len() < MAX_BATCH_EVENTS
-                && open.bytes.saturating_add(bytes) <= MAX_BATCH_BYTES
+            matches!(open.phase, BatchPhase::Staged { bytes: held, .. }
+                if open.job.events().len() < MAX_BATCH_EVENTS
+                    && held.saturating_add(bytes) <= MAX_BATCH_BYTES)
         }) {
             BatchTarget::Open
         } else {
@@ -210,7 +255,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             )));
         }
         let release = self.release_policy(&event, cursor, &mut capabilities);
-        self.retain_or_defer_aggregate(&event, &mut capabilities);
         self.rearm_view_timer(&event, view_before, &mut capabilities);
         self.stage_event(event, release, bytes, target, generation, previous)?;
         Ok(capabilities)
@@ -234,14 +278,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             urgent,
             release_after_enqueue,
         };
+        self.retain_or_defer_aggregate(event, capabilities);
         let Some(id) = event.change().queued_effect() else {
             return release(None);
         };
         if event.change().records_local_signature() {
             self.pipeline.own_exposure = cursor;
-            self.pipeline
-                .deferred_releases
-                .push_back((cursor, DeferredRelease::Outbox(id)));
+            self.pipeline.defer(DeferredRelease::Outbox(id));
             return StagedRelease {
                 urgent: true,
                 release_after_enqueue: None,
@@ -258,9 +301,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .get(&id)
             .is_some_and(|entry| entry.publication().references_own_signature(me));
         if referenced && self.pipeline.own_exposure > self.pipeline.acked {
-            self.pipeline
-                .deferred_releases
-                .push_back((self.pipeline.own_exposure, DeferredRelease::Outbox(id)));
+            // Resolver custody exposes the same bytes as the publication.
+            if let Change::ArtifactForwarded { artifact, .. } = event.change() {
+                self.pipeline
+                    .defer(DeferredRelease::Retain(Arc::clone(artifact)));
+            }
+            self.pipeline.defer(DeferredRelease::Outbox(id));
             release(None)
         } else if matches!(event.change(), Change::ArtifactForwarded { .. }) {
             release(self.release_outbox_job(id))
@@ -287,10 +333,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         // Aggregates may contain our shares. Their metadata is reconstructible, but exposing the
         // proof still requires durability of every fresh local signature it could carry.
         if self.pipeline.own_exposure > self.pipeline.acked {
-            self.pipeline.deferred_releases.push_back((
-                self.pipeline.own_exposure,
-                DeferredRelease::Retain(Arc::clone(artifact)),
-            ));
+            self.pipeline
+                .defer(DeferredRelease::Retain(Arc::clone(artifact)));
         } else {
             capabilities.push(Capability::Retain(Arc::clone(artifact)));
         }
@@ -350,11 +394,18 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .staged
                 .back_mut()
                 .expect("an appendable persistence batch remains staged");
+            let BatchPhase::Staged {
+                bytes: held,
+                release_after_enqueue: jobs,
+            } = &mut open.phase
+            else {
+                unreachable!("only a staged tail admits events");
+            };
             open.job.push_event(event, urgent);
             if let Some(job) = release_after_enqueue {
-                open.release_after_enqueue.push(job);
+                jobs.push(job);
             }
-            open.bytes = open.bytes.saturating_add(bytes);
+            *held += bytes;
             return Ok(());
         }
         let id = BatchId::new(self.pipeline.next_barrier);
@@ -366,10 +417,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let job = PersistJob::new(id, generation, previous, vec![event], urgent);
         self.pipeline.staged.push_back(PendingPersistence {
             job,
-            release_after_enqueue: release_after_enqueue.into_iter().collect(),
-            emitted: false,
-            acknowledgement: None,
-            bytes,
+            phase: BatchPhase::Staged {
+                release_after_enqueue: release_after_enqueue.into_iter().collect(),
+                bytes,
+            },
+            reports: Vec::new(),
         });
         Ok(())
     }
@@ -383,40 +435,18 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
     /// Urgent work and publications awaiting enqueue make every earlier batch eligible; repeated
     /// polls hand that prefix to the journal without allowing a later range to overtake it.
     pub(super) fn next_staged_index(&self) -> Option<usize> {
-        let staged = self.pipeline.staged.len();
-        let inflight = self
-            .pipeline
-            .staged
-            .iter()
-            .filter(|batch| batch.emitted)
-            .count();
-        let force_through = self
-            .pipeline
-            .staged
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, batch)| {
-                !batch.emitted && (batch.job.urgent() || !batch.release_after_enqueue.is_empty())
-            })
-            .map(|(index, _)| index);
-        for (index, batch) in self.pipeline.staged.iter().enumerate() {
-            if batch.emitted {
-                continue;
-            }
-            let forced = force_through.is_some_and(|through| index <= through);
-            if inflight >= MAX_INFLIGHT_BARRIERS && !forced {
-                break;
-            }
-            let last = index + 1 == staged;
-            let full =
-                batch.job.events().len() >= MAX_BATCH_EVENTS || batch.bytes >= MAX_BATCH_BYTES;
-            if last && staged > 1 && !full && !forced {
-                return None;
-            }
+        // Issuance and acknowledgement both consume a prefix. A forced tail must be
+        // reachable even when ordinary work has filled every in-flight slot.
+        let staged = &self.pipeline.staged;
+        let index = staged.iter().position(|batch| !batch.issued())?;
+        if staged.iter().skip(index).any(PendingPersistence::forced) {
             return Some(index);
         }
-        None
+        let first = &staged[index];
+        let full = first.job.events().len() >= MAX_BATCH_EVENTS
+            || matches!(first.phase, BatchPhase::Staged { bytes, .. } if bytes >= MAX_BATCH_BYTES);
+        let ready = index == 0 || index + 1 < staged.len() || full;
+        (index < MAX_INFLIGHT_BARRIERS && ready).then_some(index)
     }
 
     fn freeze_persistence(
@@ -428,6 +458,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         FrozenAcknowledgement<S, H::Digest>,
     ) {
         let mut staged_retention = Vec::new();
+        for release in &release_after_enqueue {
+            if let DurableEffect::Publish(publication) = release.request() {
+                Self::extend_publication(publication, &mut staged_retention);
+            }
+        }
         let mut retention = Vec::new();
         let mut retirements = Vec::new();
         let mut forwarded_nullifications = 0usize;
@@ -462,7 +497,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     artifact,
                     ..
                 } => {
-                    staged_retention.push(Arc::clone(artifact));
                     retirements.extend(retired);
                     forwarded_nullifications +=
                         usize::from(matches!(artifact.as_ref(), Artifact::Nullification(_)));
@@ -511,14 +545,18 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let Some(index) = self.next_staged_index() else {
             return Capabilities::new();
         };
-        let batch = &self.pipeline.staged[index];
-        let job = batch.job.clone();
-        let release_after_enqueue = batch.release_after_enqueue.clone();
-        let (persist, acknowledgement) = self.freeze_persistence(job, release_after_enqueue);
         let batch = &mut self.pipeline.staged[index];
-        batch.emitted = true;
-        debug_assert!(batch.acknowledgement.is_none());
-        batch.acknowledgement = Some(acknowledgement);
+        let BatchPhase::Staged {
+            release_after_enqueue,
+            ..
+        } = &mut batch.phase
+        else {
+            unreachable!("the selected batch is staged");
+        };
+        let releases = std::mem::take(release_after_enqueue);
+        let job = batch.job.clone();
+        let (persist, acknowledgement) = self.freeze_persistence(job, releases);
+        self.pipeline.staged[index].phase = BatchPhase::Issued(acknowledgement);
         vec![Capability::Journal(persist)]
     }
 
@@ -546,7 +584,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if completion.generation() < pending.job.generation() {
             return Ok(Step::stale());
         }
-        if !pending.emitted
+        if !pending.issued()
             || completion.barrier() != pending.job.id()
             || completion.generation() != pending.job.generation()
             || completion.cursor() != pending.job.last_cursor()
@@ -560,9 +598,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .pop_front()
             .expect("persistence job was just matched");
         let starts_generation = pending.starts_generation();
-        let acknowledgement = pending
-            .acknowledgement
-            .expect("an emitted persistence job freezes its acknowledgement directives");
+        let BatchPhase::Issued(acknowledgement) = pending.phase else {
+            unreachable!("only issued batches are acknowledged");
+        };
         self.pipeline.acked = completion.cursor();
         self.pipeline.last_barrier = Some(completion);
         let FrozenAcknowledgement {
@@ -579,11 +617,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             });
         }
         if starts_generation {
-            // Re-releasing the recovered outbox subsumes its deferred entries. Process-local
-            // resolver proofs keep their individual signature floors across this boundary.
-            self.pipeline
-                .deferred_releases
-                .retain(|(_, release)| matches!(release, DeferredRelease::Retain(_)));
+            // A later staged signature may already be in the outbox. Only recovered
+            // effects precede the generation event. Later ones keep their own gates.
+            let recovered_through = EffectId::from_cursor(pending.job.previous());
             let mut released = self
                 .durable
                 .state
@@ -591,6 +627,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .keys()
                 .copied()
                 .chain(self.durable.state.outbox.keys().copied())
+                .filter(|id| *id <= recovered_through)
                 .collect::<Vec<_>>();
             released.sort_unstable();
             self.release_outbox(released, &mut capabilities);
@@ -605,13 +642,16 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .pop_front()
                 .expect("the deferred front was just inspected");
             match release {
+                DeferredRelease::Forward(requests) => {
+                    capabilities.push(Capability::Forward(requests))
+                }
                 DeferredRelease::Outbox(id) => self.release_outbox([id], &mut capabilities),
                 DeferredRelease::Retain(artifact) => {
                     capabilities.push(Capability::Retain(artifact))
                 }
             }
         }
-        self.sync_signing_completions();
+        self.wake_pending_crypto();
         self.wake_components();
         // Acknowledgement may unblock the next batch in the pipeline.
         capabilities.extend(self.emit_staged());
@@ -619,6 +659,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             capabilities.push(Capability::Retire(retirements));
         }
         let mut step = Step::new(StepStatus::Accepted, capabilities);
+        step.activities = pending.reports;
         step.activities.extend(
             certified
                 .into_iter()
@@ -690,13 +731,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         // Recovery never reports, so a restarted engine reports the history of the leaders its
         // retained state still proves once more.
         self.report_finality_histories();
-        activities.extend(
-            self.views
-                .take_histories()
-                .into_iter()
-                .map(history_accepted),
-        );
-        self.report_placement(Vec::new(), &mut activities);
+        let histories = self.views.take_histories();
+        let placed = self.place_facts(&histories, &[]);
+        activities.extend(histories.into_iter().map(history_accepted));
+        activities.extend(placed);
         let _ = self.placement.take_halts();
         Ok(activities)
     }

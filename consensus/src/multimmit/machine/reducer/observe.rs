@@ -63,8 +63,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 provisions,
             } = identified;
             let observation = Observation::new(cohort, index as u32);
+            let kind = artifact.kind();
             if let Some(rejection) = self.precheck_unidentified(&artifact) {
                 results.push(ObservationResult {
+                    kind,
                     id: None,
                     status: ObservationStatus::Rejected(rejection),
                 });
@@ -100,6 +102,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
             if status != ObservationStatus::Scheduled {
                 results.push(ObservationResult {
+                    kind,
                     id: Some(id),
                     status,
                 });
@@ -127,6 +130,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .get_or_insert_with(|| Vec::with_capacity(artifact_count))
                 .push(VerificationItem::new(ticket, artifact, known));
             results.push(ObservationResult {
+                kind,
                 id: Some(id),
                 status,
             });
@@ -198,7 +202,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 provisions,
                 observation,
                 state: ArtifactState::Pending(ticket),
-                dependency_protected: false,
+                local_exposure: None,
                 future,
                 view_observed: false,
                 dependency_slot,

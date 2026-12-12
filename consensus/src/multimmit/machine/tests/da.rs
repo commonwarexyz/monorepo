@@ -2122,3 +2122,32 @@ fn forged_fake_header_votes_cannot_squat_honest_da_votes() {
         header.height()
     );
 }
+
+#[test]
+fn a_reservation_emits_one_choice_snapshot_per_chain() {
+    let profile = Harness::validator(0)
+        .participants(6)
+        .depth(64)
+        .resources(
+            TEST_RESOURCES
+                .with_max_cached_artifacts(NZUsize!(128))
+                .with_max_inflight_verifications(NZUsize!(3))
+                .with_max_outbox_effects(NZUsize!(128)),
+        )
+        .profile();
+    let (mut machine, _) = start_profile(profile);
+    let headers = da_run_headers(&machine, 1, DA_VOTE_RUN as u64, "choice snapshot");
+    let routed = route_blocks(&mut machine, 1, &headers);
+    let opened = offer_eligible(&mut machine, 1, &routed);
+    assert_eq!(reserved_da_runs(&opened.persist_job()), vec![headers]);
+    let lengths = machine
+        .chain
+        .take_capabilities()
+        .into_iter()
+        .filter_map(|cap| match cap {
+            Capability::Validator(_, ValidatorCommand::Chosen(choices)) => Some(choices.len()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(lengths, vec![DA_VOTE_RUN]);
+}
