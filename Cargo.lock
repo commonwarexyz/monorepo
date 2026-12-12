@@ -2313,6 +2313,8 @@ dependencies = [
  "bytes",
  "commonware-codec",
  "commonware-cryptography",
+ "commonware-cryptography-fn-dsa",
+ "commonware-formatting",
  "commonware-math",
  "commonware-parallel",
  "commonware-runtime",
