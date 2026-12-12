@@ -22,7 +22,7 @@
 //!
 //! Consensus orders signed headers, not bodies, so its traffic does not grow with payload size, and
 //! a slow or unavailable body delays only its own chain. The protocol follows the
-//! [Multimmit specification](https://arxiv.org/abs/2607.21021v5), and
+//! [Multimmit specification](https://arxiv.org/abs/2607.21021v7), and
 //! [Terminology](docs::state_machine#terminology) defines the terms these docs use.
 //!
 //! # Lifecycle
