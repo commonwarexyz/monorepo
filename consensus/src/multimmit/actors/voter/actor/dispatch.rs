@@ -210,7 +210,7 @@ where
             }
             DurableEffect::Publish(Publication::Propose(publication)) => {
                 let transmission = self.egress.frame_proposal(&publication);
-                self.install(id, generation, vec![transmission])?;
+                self.install(id, generation, vec![transmission]);
             }
             DurableEffect::Publish(Publication::Send(requests)) => {
                 self.send(id, generation, &requests)?;
@@ -230,7 +230,8 @@ where
         for artifact in artifacts {
             transmissions.push(self.frame(artifact, None)?);
         }
-        self.install(id, generation, transmissions)
+        self.install(id, generation, transmissions);
+        Ok(())
     }
 
     /// Frames each request's artifact for its recipient and installs them as one publication.
@@ -245,7 +246,8 @@ where
             let recipient = self.recipient(request.recipient())?;
             transmissions.push(self.frame(request.artifact(), Some(recipient))?);
         }
-        self.install(id, generation, transmissions)
+        self.install(id, generation, transmissions);
+        Ok(())
     }
 
     /// Sends each request's artifact once to its recipient, outside the durable outbox.

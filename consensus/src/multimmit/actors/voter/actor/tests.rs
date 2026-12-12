@@ -32,8 +32,8 @@ use crate::{
         config::{Profile, Role, Tuning},
         machine::{
             Capability, ChainCommand, CoreState, CoreTurn, Cursor, DaVotesOffer, DurableEffect,
-            DurableJob, EffectCompletion, EffectId, Generation, Input, Issued, JobId, Lane,
-            Observation, PersistJob, Publication, SendRequest, TimerCommand, VerificationItem,
+            DurableJob, EffectId, Generation, Input, Issued, JobId, Lane, Observation, PersistJob,
+            Publication, SendRequest, SigningCompletion, TimerCommand, VerificationItem,
             VerificationTicket, VerifyJob,
         },
         mocks::{Bls, Committee, Fixture, MockApplication, RecordingRelay, RecordingReporter},
@@ -829,7 +829,7 @@ impl Startup<'_> {
                         .map(|request| Arc::new(request.sign(&self.committee.signers[0]).unwrap()))
                         .collect();
                     machine
-                        .enqueue(Input::EffectCompleted(EffectCompletion::signed(
+                        .enqueue(Input::SigningCompleted(SigningCompletion::new(
                             job.issued(),
                             artifacts,
                         )))

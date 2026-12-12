@@ -101,9 +101,9 @@ pub(crate) use durability::Change;
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) use durability::DischargeKind;
 pub(crate) use durability::{
-    BarrierAck, DomainEvent, DomainEventCodecConfig, DurableEffect, DurableJob, EffectCompletion,
-    PersistDirective, PersistJob, ProposalParent, ProposalPublication, Publication, SendRequest,
-    SignRequest, Snapshot, SnapshotCodecConfig,
+    BarrierAck, DomainEvent, DomainEventCodecConfig, DurableEffect, DurableJob, PersistDirective,
+    PersistJob, ProposalParent, ProposalPublication, Publication, SendRequest, SignRequest,
+    SigningCompletion, Snapshot, SnapshotCodecConfig,
 };
 pub use durability::{BatchId, Cursor, EffectId, ReplayError, SnapshotReason, TransitionReason};
 pub(crate) use eligibility::{

@@ -15,7 +15,7 @@ use crate::{
             capability::{Capability, ChainCommand},
             chain::{ChainState, forwards_at},
             durability::{
-                EffectCompletion, PersistDirective, SendRequest, Snapshot, SnapshotReason,
+                PersistDirective, SendRequest, SigningCompletion, Snapshot, SnapshotReason,
             },
             input::{CryptoCompletion, Input, ObservationStatus, Rejection, Step, StepStatus},
             reducer::machine::Machine,
@@ -643,7 +643,7 @@ fn a_validator_sends_its_payment_chain_share_to_the_producer_only() {
     // The node's own share is published to the chain's producer and never pooled here.
     let vote = DaVote::new(payment, threshold_share(5));
     let completed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(Artifact::DaVote(vote))],
         )))
