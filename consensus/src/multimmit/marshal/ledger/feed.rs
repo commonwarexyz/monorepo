@@ -82,7 +82,7 @@ where
         }
         for run in fed.placed {
             let chain = run.tip().chain().get() as usize;
-            let Some(delivered) = self.delivered.get(chain) else {
+            let Some(delivered) = self.delivery.tips().get(chain) else {
                 continue;
             };
             if run.height() <= delivered.height() {
@@ -293,7 +293,7 @@ where
             index: self.proofs.index(),
             order: &self.order,
             facts: &self.facts,
-            delivered: &self.delivered,
+            delivered: self.delivery.tips(),
         };
         let (missing, closed) = self.ends.settle(&view);
         for id in missing {
@@ -345,7 +345,7 @@ where
             index: self.proofs.index(),
             order: &self.order,
             facts: &self.facts,
-            delivered: &self.delivered,
+            delivered: self.delivery.tips(),
         };
         for closed in self.ends.reached(index, &view) {
             self.proofs.insert_cut(closed.history, closed.entry);
