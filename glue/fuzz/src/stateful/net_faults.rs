@@ -1,0 +1,553 @@
+//! Clogs and slow links on the database-adapter target: an environment fault
+//! at the channel layer, with every identity correct (R28).
+//!
+//! The faults are the consensus fuzzers' own, used as they are rather than
+//! copied (R16's one exception): a clog holds what one node sends or receives
+//! for a while and then delivers it in arrival order, at the receivers
+//! ([`clog`]); a slow plan gives every directed pair a speed class for the
+//! whole run and, on some pairs, short spells of extra latency ([`slow`]).
+//! Neither changes what a message says, and neither touches the twins,
+//! rollback, or any other target: every hook here does nothing unless
+//! [`NetFaults::run`] armed a plan on this thread.
+//!
+//! Both plans come from the input's tail, from disjoint bytes: the slow plan
+//! from the last [`PLAN_TAIL_BYTES`], the clog plan from the
+//! [`PLAN_TAIL_BYTES`] before them. The input itself decodes from all bytes,
+//! exactly as the database-adapter target's does. The clogs are drawn for the
+//! consensus fuzzers' 30 s fault phase, and a restart run here ends within
+//! about 10 s, so every clog's start and length are divided by
+//! [`CLOG_SCALE`].
+
+use super::{
+    PublicKey,
+    db_restarts::run_stateful_db_restarts,
+    input::StatefulDbRestartsFuzzInput,
+    runner::{self, LINK, Reportable, RunReport},
+};
+use arbitrary::{Arbitrary, Unstructured};
+use commonware_consensus_fuzz_core::{
+    clog::{self, Clog, ClogPlan, Clogged, PLAN_TAIL_BYTES},
+    slow::{self, SlowPlan, Slowed},
+};
+use commonware_p2p::simulated::{Link, Oracle, Receiver};
+use commonware_runtime::{Supervisor as _, deterministic};
+use std::{fmt, time::Duration};
+
+/// Every drawn clog starts and lasts this many times sooner and shorter, so
+/// that it lands within the first 10 s of the run.
+pub const CLOG_SCALE: u32 = 3;
+
+/// The input of the clogged database-adapter target.
+pub type StatefulDbRestartsClogFuzzInput = NetFaults<StatefulDbRestartsFuzzInput>;
+
+/// A target's input `inner` with the clogs and slow links of its run.
+#[derive(Clone, Debug)]
+pub struct NetFaults<I> {
+    /// The target's own input.
+    pub inner: I,
+    /// The clogs of the run.
+    pub clogs: ClogPlan,
+    /// The slow links of the run.
+    pub slow: SlowPlan,
+}
+
+impl<'a, I: Arbitrary<'a>> NetFaults<I> {
+    /// The plans of the fuzzer's input `data`. An input no longer than the
+    /// minimum size of `I` has neither plan, and one no longer than that size
+    /// plus [`PLAN_TAIL_BYTES`] has no clog plan, so the empty and minimal
+    /// inputs keep the fault-free baseline and the two plans never read the
+    /// same byte.
+    pub fn plans_of(data: &[u8]) -> (ClogPlan, SlowPlan) {
+        let minimum = I::size_hint(0).0;
+        let clogs = if data.len() <= minimum + PLAN_TAIL_BYTES {
+            ClogPlan::default()
+        } else {
+            scaled(&ClogPlan::draw(&data[..data.len() - PLAN_TAIL_BYTES]))
+        };
+        let slow = if data.len() <= minimum {
+            SlowPlan::default()
+        } else {
+            SlowPlan::draw(data)
+        };
+        (clogs, slow)
+    }
+}
+
+/// `plan` with every clog's start and length divided by [`CLOG_SCALE`], each
+/// length at least 1 ms. The clogs keep their strict order of start and of
+/// end; two that end at the same instant may end up to 1 ns apart, as the start
+/// and the length are rounded down apart.
+fn scaled(plan: &ClogPlan) -> ClogPlan {
+    ClogPlan::new(
+        plan.clogs()
+            .iter()
+            .map(|clog| Clog {
+                start: clog.start / CLOG_SCALE,
+                length: (clog.length / CLOG_SCALE).max(Duration::from_millis(1)),
+                ..*clog
+            })
+            .collect(),
+    )
+}
+
+impl<'a, I: Arbitrary<'a>> Arbitrary<'a> for NetFaults<I> {
+    fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {
+        let (clogs, slow) = Self::plans_of(u.peek_bytes(u.len()).unwrap_or_default());
+        Ok(Self {
+            inner: I::arbitrary(u)?,
+            clogs,
+            slow,
+        })
+    }
+
+    fn arbitrary_take_rest(u: Unstructured<'a>) -> arbitrary::Result<Self> {
+        let (clogs, slow) = Self::plans_of(u.peek_bytes(u.len()).unwrap_or_default());
+        Ok(Self {
+            inner: I::arbitrary_take_rest(u)?,
+            clogs,
+            slow,
+        })
+    }
+
+    /// The lower bound of `I`; the plans read bytes beyond those `I` needs.
+    fn size_hint(depth: usize) -> (usize, Option<usize>) {
+        (I::size_hint(depth).0, None)
+    }
+
+    fn try_size_hint(
+        depth: usize,
+    ) -> Result<(usize, Option<usize>), arbitrary::MaxRecursionReached> {
+        Ok((I::try_size_hint(depth)?.0, None))
+    }
+}
+
+impl<I> NetFaults<I> {
+    /// Runs `f` on the inner input with both plans armed on this thread, and
+    /// reports what they did. The plans are disarmed when `f` returns or
+    /// unwinds.
+    pub fn run(self, f: impl FnOnce(I) -> RunReport) -> NetFaultsReport {
+        let Self { inner, clogs, slow } = self;
+        Clogged { inner, plan: clogs }.run(|inner| {
+            let (run, slowed) = Slowed { inner, plan: slow }.run(|inner| {
+                let run = f(inner);
+                (run, slowed())
+            });
+            NetFaultsReport {
+                run,
+                held: clog::held_this_run(),
+                slowed,
+            }
+        })
+    }
+}
+
+/// The links of this run that a slow plan changed: the links it gave a pair
+/// with a slower class, and every link a spell installed.
+fn slowed() -> usize {
+    slow::log()
+        .iter()
+        .filter(|call| {
+            call.spell.is_some() || call.latency != LINK.latency || call.jitter != LINK.jitter
+        })
+        .count()
+}
+
+/// What a run of the clogged database-adapter target measured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetFaultsReport {
+    /// What the restart cluster's checks compared.
+    pub run: RunReport,
+    /// Messages a clog held at a receiver before it delivered them.
+    pub held: usize,
+    /// Links the slow plan changed: those it gave a pair with a slower class,
+    /// and every link a spell installed.
+    pub slowed: usize,
+}
+
+impl fmt::Display for NetFaultsReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} held={} slowed={}", self.run, self.held, self.slowed)
+    }
+}
+
+impl Reportable for NetFaultsReport {
+    fn measured(&self) -> bool {
+        self.run.measured()
+    }
+}
+
+/// libFuzzer entry point.
+pub fn fuzz_stateful_cert_mock_restarts_db_clog(input: StatefulDbRestartsClogFuzzInput) {
+    let raw_bytes = input.inner.raw_bytes.clone();
+    let controls = format!(
+        "{:?} clogs={:?} slow={:?}",
+        input.inner, input.clogs, input.slow
+    );
+    runner::report_input(&controls, &raw_bytes, || {
+        run_stateful_db_restarts_clog(input)
+    });
+}
+
+/// Run one restart schedule over the selected database backend with the
+/// input's clogs and slow links, and return what it measured.
+///
+/// A run is fully determined by its input.
+pub fn run_stateful_db_restarts_clog(input: StatefulDbRestartsClogFuzzInput) -> NetFaultsReport {
+    input.run(run_stateful_db_restarts)
+}
+
+/// The context of the clogs a network about to start will carry, when this
+/// run armed a clog plan; no context is created otherwise.
+pub(super) fn clog_context(context: &deterministic::Context) -> Option<deterministic::Context> {
+    clog::armed().then(|| context.child("clogs"))
+}
+
+/// Start the armed plans on a network whose links are not installed yet.
+pub(super) fn attach(clogs: Option<&deterministic::Context>, participants: &[PublicKey]) {
+    if let Some(clogs) = clogs {
+        clog::attach(clogs, participants);
+    }
+    slow::attach(&slow::MARSHAL_CLASSES);
+}
+
+/// The link to install from participant `sender` to participant `receiver`
+/// in place of `base`: `base` slowed by the pair's class, or `base` itself
+/// outside a slowed run.
+pub(super) fn link(sender: usize, receiver: usize, base: &Link) -> Link {
+    slow::link(sender, receiver, base)
+}
+
+/// Start the slow plan's spells on a network whose links are installed.
+pub(super) fn spells(
+    context: &deterministic::Context,
+    oracle: &Oracle<PublicKey, deterministic::Context>,
+    participants: &[PublicKey],
+) {
+    slow::spells(context, oracle, participants);
+}
+
+/// A receiver of `identity` behind the clogs of this run; a plain forwarder
+/// outside a clogged run.
+pub(super) fn wrap(
+    identity: &PublicKey,
+    receiver: Receiver<PublicKey>,
+) -> clog::Receiver<PublicKey> {
+    clog::wrap(identity, receiver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stateful::{
+        NUM_IDENTITIES,
+        input::{DatabaseKind, PruneControls},
+    };
+    use commonware_consensus::types::TermLength;
+    use commonware_consensus_fuzz_core::{
+        clog::{CLOG_WINDOW, Dir},
+        slow::{NODES, Spell},
+    };
+    use commonware_utils::NZU32;
+
+    fn tape(seed: u8) -> Vec<u8> {
+        (0..96u8)
+            .map(|byte| byte.wrapping_mul(31).wrapping_add(seed))
+            .collect()
+    }
+
+    fn inner(
+        database: DatabaseKind,
+        required_heights: u8,
+        restarts: u8,
+        seed: u8,
+    ) -> StatefulDbRestartsFuzzInput {
+        StatefulDbRestartsFuzzInput {
+            database,
+            required_heights,
+            term_length: TermLength::new(NZU32!(1)),
+            restarts,
+            prune: Some(PruneControls {
+                maintenance_interval: 1,
+                retained_marshal_blocks: 1,
+                retained_qmdb_blocks: 0,
+            }),
+            raw_bytes: tape(seed),
+        }
+    }
+
+    /// A clog of `node` holding `dir` from `start` for `length`, in
+    /// milliseconds.
+    const fn clog(node: u8, dir: Dir, start: u64, length: u64) -> Clog {
+        Clog {
+            node,
+            dir,
+            start: Duration::from_millis(start),
+            length: Duration::from_millis(length),
+        }
+    }
+
+    /// Every pair on `class`, with `spells` on top.
+    fn slow(class: u8, spells: Vec<Spell>) -> SlowPlan {
+        let mut classes = [[class; NODES]; NODES];
+        for (node, row) in classes.iter_mut().enumerate() {
+            row[node] = 0;
+        }
+        SlowPlan::new(classes).with_spells(spells)
+    }
+
+    /// Every class, on the pairs of `sender + receiver` modulo the classes,
+    /// with `spells` on top.
+    fn mixed(spells: Vec<Spell>) -> SlowPlan {
+        let mut classes = [[0; NODES]; NODES];
+        for (sender, row) in classes.iter_mut().enumerate() {
+            for (receiver, class) in row.iter_mut().enumerate() {
+                if sender != receiver {
+                    *class = ((sender + receiver) % slow::CLASSES) as u8;
+                }
+            }
+        }
+        SlowPlan::new(classes).with_spells(spells)
+    }
+
+    /// A spell on `sender -> receiver` from `start` for `length`, adding
+    /// `extra`, in milliseconds.
+    const fn spell(sender: usize, receiver: usize, start: u64, length: u64, extra: u64) -> Spell {
+        Spell {
+            sender,
+            receiver,
+            start: Duration::from_millis(start),
+            length: Duration::from_millis(length),
+            extra: Duration::from_millis(extra),
+        }
+    }
+
+    /// A run, with the spells the slow plan installed.
+    fn run(input: StatefulDbRestartsClogFuzzInput) -> (NetFaultsReport, usize) {
+        let mut spells = 0;
+        let report = input.run(|inner| {
+            let report = run_stateful_db_restarts(inner);
+            spells = slow::log()
+                .iter()
+                .filter(|call| call.spell.is_some())
+                .count();
+            report
+        });
+        (report, spells)
+    }
+
+    /// The bytes of a decoded fixed input: a spread of every byte value,
+    /// different for each seed.
+    fn bytes(seed: u32, len: u32) -> Vec<u8> {
+        (0..len)
+            .map(|index| {
+                (index.wrapping_mul(2_654_435_761u32.wrapping_add(seed * 977)) >> 13) as u8
+                    ^ (seed as u8).wrapping_mul(37)
+            })
+            .collect()
+    }
+
+    fn decode(bytes: &[u8]) -> StatefulDbRestartsClogFuzzInput {
+        StatefulDbRestartsClogFuzzInput::arbitrary_take_rest(Unstructured::new(bytes))
+            .expect("every input decodes")
+    }
+
+    /// The explicit plans, one per adapter: clogs of each direction, every
+    /// slow class, and spells, all early in the run.
+    fn planned() -> Vec<StatefulDbRestartsClogFuzzInput> {
+        vec![
+            NetFaults {
+                inner: inner(DatabaseKind::Any, 6, 2, 3),
+                clogs: ClogPlan::new(vec![clog(1, Dir::Both, 300, 2_000)]),
+                slow: slow(2, vec![spell(0, 2, 200, 100, 800)]),
+            },
+            NetFaults {
+                inner: inner(DatabaseKind::ImmutableStandard, 4, 2, 3),
+                clogs: ClogPlan::new(vec![
+                    clog(2, Dir::Receive, 100, 1_500),
+                    clog(3, Dir::Send, 800, 1_000),
+                ]),
+                slow: slow(
+                    1,
+                    vec![spell(1, 0, 400, 50, 2_000), spell(3, 2, 100, 20, 300)],
+                ),
+            },
+            NetFaults {
+                inner: inner(DatabaseKind::KeylessStandard, 5, 3, 7),
+                clogs: ClogPlan::new(vec![clog(0, Dir::Send, 500, 3_000)]),
+                slow: mixed(vec![spell(2, 1, 900, 100, 250)]),
+            },
+            NetFaults {
+                inner: inner(DatabaseKind::Current, 4, 2, 11),
+                clogs: ClogPlan::new(vec![clog(3, Dir::Receive, 200, 1_200)]),
+                slow: slow(1, vec![spell(0, 1, 300, 50, 600)]),
+            },
+            NetFaults {
+                inner: inner(DatabaseKind::ImmutableCompact, 4, 2, 13),
+                clogs: ClogPlan::new(vec![
+                    clog(1, Dir::Send, 100, 800),
+                    clog(2, Dir::Both, 600, 900),
+                ]),
+                slow: mixed(vec![spell(3, 0, 250, 20, 1_000)]),
+            },
+            NetFaults {
+                inner: inner(DatabaseKind::KeylessCompact, 4, 2, 17),
+                clogs: ClogPlan::new(vec![clog(0, Dir::Both, 400, 1_500)]),
+                slow: slow(2, vec![spell(1, 3, 150, 100, 400)]),
+            },
+        ]
+    }
+
+    /// The slow plan reads the last [`PLAN_TAIL_BYTES`] bytes and the clog
+    /// plan the [`PLAN_TAIL_BYTES`] before them, scaled by [`CLOG_SCALE`] into
+    /// the first 10 s; an input of at most [`PLAN_TAIL_BYTES`] bytes has a slow
+    /// plan only, and the empty input neither.
+    #[test]
+    fn the_plans_read_disjoint_tail_bytes() {
+        let none = NetFaults::<StatefulDbRestartsFuzzInput>::plans_of(&[]);
+        assert_eq!(none, (ClogPlan::default(), SlowPlan::default()));
+        for len in 1..=PLAN_TAIL_BYTES {
+            let data = bytes(1, len as u32);
+            let (clogs, slow) = NetFaults::<StatefulDbRestartsFuzzInput>::plans_of(&data);
+            assert!(clogs.is_empty(), "{len} bytes drew a clog plan");
+            assert_eq!(slow, SlowPlan::draw(&data));
+            assert!(!slow.is_empty(), "{len} bytes drew no slow plan");
+        }
+        let mut clogged = 0;
+        for seed in 0..32 {
+            let data = bytes(seed, 64);
+            let (clogs, slow) = NetFaults::<StatefulDbRestartsFuzzInput>::plans_of(&data);
+            let drawn = ClogPlan::draw(&data[..data.len() - PLAN_TAIL_BYTES]);
+            assert_eq!(clogs.clogs().len(), drawn.clogs().len());
+            for (clog, drawn) in clogs.clogs().iter().zip(drawn.clogs()) {
+                assert_eq!((clog.node, clog.dir), (drawn.node, drawn.dir));
+                assert_eq!(clog.start, drawn.start / CLOG_SCALE);
+                assert_eq!(clog.length, drawn.length / CLOG_SCALE);
+                assert!(!clog.length.is_zero(), "{clog:?}");
+                assert!(
+                    clog.start + clog.length <= CLOG_WINDOW / CLOG_SCALE,
+                    "{clog:?}"
+                );
+            }
+            assert_eq!(slow, SlowPlan::draw(&data));
+            clogged += usize::from(!clogs.is_empty());
+
+            // A byte of the last tail moves only the slow plan, and a byte of
+            // the tail before it only the clog plan.
+            for (index, moves_clogs) in [(data.len() - 1, false), (data.len() - 17, true)] {
+                let mut other = data.clone();
+                other[index] ^= 0xff;
+                let (other_clogs, other_slow) =
+                    NetFaults::<StatefulDbRestartsFuzzInput>::plans_of(&other);
+                if moves_clogs {
+                    assert_eq!(other_slow, slow);
+                } else {
+                    assert_eq!(other_clogs, clogs);
+                }
+            }
+        }
+        assert!(clogged > 0, "no input drew a clog plan");
+    }
+
+    /// The empty input runs the database-adapter target's baseline: no clog,
+    /// no slow link, and every check measured.
+    #[test]
+    fn the_empty_input_runs_the_fault_free_baseline() {
+        let input = decode(&[]);
+        assert!(input.clogs.is_empty() && input.slow.is_empty());
+        let baseline = run_stateful_db_restarts(input.inner.clone());
+        let (report, spells) = run(input);
+        assert!(report.measured(), "{report}");
+        assert_eq!((report.held, report.slowed, spells), (0, 0, 0), "{report}");
+        assert_eq!(report.run, baseline);
+    }
+
+    /// Without plans, every adapter's run is the database-adapter target's run
+    /// on the same input: the hooks change nothing outside an armed run.
+    #[test]
+    fn a_run_without_plans_is_the_database_adapter_run() {
+        for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
+            let inner = inner(database, 3, 2, index as u8);
+            let (report, _) = run(NetFaults {
+                inner: inner.clone(),
+                clogs: ClogPlan::default(),
+                slow: SlowPlan::default(),
+            });
+            assert_eq!(report.run, run_stateful_db_restarts(inner), "{report}");
+            assert_eq!((report.held, report.slowed), (0, 0), "{report}");
+        }
+    }
+
+    /// Each explicit plan holds messages, slows links by class, installs
+    /// spells, restarts nodes under pruning, and reads state back where the
+    /// adapter keeps history, and the run is measured. Every adapter has one.
+    #[test]
+    fn clogs_and_slow_links_reach_restarted_runs() {
+        let planned = planned();
+        let mut databases: Vec<_> = planned.iter().map(|input| input.inner.database).collect();
+        databases.sort_by_key(|database| *database as u8);
+        assert_eq!(databases, DatabaseKind::ALL);
+        for input in planned {
+            let (report, spells) = run(input);
+            assert!(report.measured(), "{report}");
+            assert!(report.held > 0, "nothing held: {report}");
+            assert!(spells > 0, "no spell installed: {report}");
+            assert!(report.slowed > spells, "no class link slowed: {report}");
+            assert!(report.run.counts.restarts > 0, "{report}");
+            // Every plan prunes; only `any` moves its oldest retained height
+            // within so short a run.
+            if report.run.database == "any" {
+                assert!(report.run.counts.prunes > 0, "{report}");
+            }
+            // The compact adapters keep no history to read back.
+            if report.run.database.ends_with("compact") {
+                assert_eq!(report.run.counts.fold_checks, None, "{report}");
+            } else {
+                assert!(report.run.counts.fold_checks > Some(0), "{report}");
+            }
+            assert_eq!(report.run.counts.correct_nodes, NUM_IDENTITIES as usize);
+        }
+    }
+
+    /// The same input runs the same way (I6).
+    #[test]
+    fn a_faulted_run_is_reproducible() {
+        let input = planned().remove(0);
+        assert_eq!(run(input.clone()), run(input));
+        let input = decode(&bytes(24, 160));
+        assert_eq!(run(input.clone()), run(input));
+    }
+
+    /// The pinned measurements of the empty input, the explicit plans, and
+    /// a decoded input whose scaled clog plan holds.
+    #[test]
+    fn fixed_inputs_measure_as_pinned() {
+        let mut inputs = vec![decode(&[])];
+        inputs.extend(planned());
+        inputs.push(decode(&bytes(24, 160)));
+        let measured: Vec<String> = inputs
+            .into_iter()
+            .map(|input| {
+                let (report, spells) = run(input);
+                format!(
+                    "{} held={} slowed={} spells={spells}",
+                    runner::pins::cluster(&report.run),
+                    report.held,
+                    report.slowed
+                )
+            })
+            .collect();
+        runner::pins::assert_pinned(
+            &measured,
+            &[
+                "suffix 4 5 0 8 10 12 0 0 0 1 held=0 slowed=0 spells=0",
+                "suffix 4 7 0 18 14 24 8 0 0 2 held=48 slowed=14 spells=2",
+                "suffix 4 5 0 12 10 16 0 0 0 2 held=31 slowed=16 spells=4",
+                "suffix 4 6 0 15 11 21 0 0 0 3 held=55 slowed=12 spells=2",
+                "suffix 4 8 0 18 16 25 0 0 0 2 held=34 slowed=14 spells=2",
+                "suffix 4 5 0 12 8 0 0 0 0 2 held=36 slowed=12 spells=2",
+                "suffix 4 6 0 15 12 0 0 0 0 2 held=14 slowed=14 spells=2",
+                "suffix 4 10 0 27 20 36 19 0 0 2 held=182 slowed=33 spells=22",
+            ],
+        );
+    }
+}

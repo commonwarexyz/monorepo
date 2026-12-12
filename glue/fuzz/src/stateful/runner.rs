@@ -10,6 +10,8 @@
 //! timeout, and the invariants are then checked over whatever was observed,
 //! including nothing.
 
+#[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+use super::net_faults;
 use super::{
     NAMESPACE, NUM_IDENTITIES, PublicKey, RESTART_DOWNTIME, Scheme,
     app::{Block, CorrectApp},
@@ -58,7 +60,8 @@ const REPORT_ENV: &str = "GLUE_FUZZ_LOG";
 /// Every directed link stays up for the whole run. A driver that partitions the
 /// network does so on channels, by splitting them or by narrowing whom one node
 /// sends a message to by the view the message names, never by manipulating
-/// links.
+/// links. Only the clogged database-adapter target changes links: its slow
+/// plan slows them by time, never by view.
 pub(crate) const LINK: Link = Link {
     latency: Duration::from_millis(10),
     jitter: Duration::from_millis(1),
@@ -104,7 +107,7 @@ pub struct RunReport {
 
 impl RunReport {
     /// The report of a run that never started. `keyed` says whether its
-    /// adapter keeps the keyed workload, whose read-backs are then counted as
+    /// adapter's state is read back, its read-backs then counted as
     /// zero rather than absent.
     pub(super) const fn skipped(
         target: &'static str,
@@ -452,6 +455,8 @@ pub(crate) async fn network_sized(
     tracked_peer_sets: NonZeroUsize,
     max_size: u32,
 ) -> Oracle<PublicKey, deterministic::Context> {
+    #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+    let clogs = net_faults::clog_context(context);
     let (network, oracle) = SimulatedNetwork::new_with_peers(
         context.child("network"),
         NetworkConfig {
@@ -464,17 +469,25 @@ pub(crate) async fn network_sized(
     )
     .await;
     network.start();
-    for sender in participants.iter() {
-        for receiver in participants.iter() {
+    #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+    net_faults::attach(clogs.as_ref(), participants);
+    for (sender_index, sender) in participants.iter().enumerate() {
+        for (receiver_index, receiver) in participants.iter().enumerate() {
             if sender == receiver {
                 continue;
             }
+            #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+            let link = net_faults::link(sender_index, receiver_index, &link);
+            #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
+            let _ = (sender_index, receiver_index);
             oracle
                 .add_link(sender.clone(), receiver.clone(), link.clone())
                 .await
                 .expect("link must be installed");
         }
     }
+    #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+    net_faults::spells(context, &oracle, participants);
     oracle
 }
 
@@ -775,7 +788,7 @@ pub(super) fn measure<B: Backend, M: Marshal, EC>(
         sync_starts,
         synced_nodes,
         restarts: observations.iter().map(EngineObservations::restarts).sum(),
-        fold_checks: B::KEYED.then_some(fold_checks),
+        fold_checks: B::READS_BACK.then_some(fold_checks),
         fold_keys,
     };
     RunReport {

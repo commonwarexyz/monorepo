@@ -202,6 +202,14 @@ bench = false
 required-features = ["base"]
 
 [[bin]]
+name = "exp_simplex_cert_mock_compound"
+path = "fuzz_targets/exp_simplex_cert_mock_compound.rs"
+test = false
+doc = false
+bench = false
+required-features = ["base"]
+
+[[bin]]
 name = "exp_simplex_cert_mock_knobs"
 path = "fuzz_targets/exp_simplex_cert_mock_knobs.rs"
 test = false

@@ -249,19 +249,20 @@ mod tests {
         runner::pins::assert_pinned(
             &measured,
             &[
-                "suffix 4 6 0 12 13 17 0 0 0 1",
-                "suffix 4 21 0 57 42 77 56 0 0 3",
-                "suffix 4 13 0 34 26 46 26 0 0 2",
-                "suffix 4 16 0 42 29 58 38 0 0 2",
-                "suffix 4 12 0 30 21 41 21 0 0 2",
-                "suffix 4 7 0 15 12 21 0 0 0 1",
-                "suffix 4 8 0 17 12 24 6 0 0 2",
+                "suffix 4 6 0 10 9 14 0 0 0 1",
+                "suffix 4 21 0 57 42 77 59 0 0 3",
+                "suffix 4 13 0 34 26 46 29 0 0 2",
+                "suffix 4 13 0 36 26 49 33 0 0 2",
+                "suffix 4 12 0 30 25 42 26 0 0 2",
+                "suffix 4 7 0 16 12 22 0 0 0 1",
+                "suffix 4 8 0 17 12 24 9 0 0 2",
             ],
         );
     }
 
     /// Every application on every node reads the applied state back (I14),
-    /// at least the counter and the height key of the applied height. `any` and `current` record the oldest retained
+    /// at least the counter, the accounts, the pool slots and the height key of
+    /// the applied height. `any` and `current` record the oldest retained
     /// location at every application, so I9 checks each application of a
     /// correct node once: as many read-backs as I9 checks means every
     /// application was read back.
@@ -270,7 +271,7 @@ mod tests {
         let report = measured(input(2, 1, 1, 0));
         let checks = report.counts.fold_checks.expect("any keeps keyed state");
         assert_eq!(checks, report.counts.retention_checks, "{report}");
-        assert!(report.counts.fold_keys >= 2 * checks, "{report}");
+        assert!(report.counts.fold_keys >= 9 * checks, "{report}");
     }
 
     /// Runs `input`, which must fail I14 at a correct engine that applied
@@ -317,7 +318,8 @@ mod tests {
     /// with the check itself unchanged.
     #[test]
     fn a_counter_perturbed_where_it_is_read_fails_the_fold() {
-        let _planted = crate::stateful::app::plant::arm(2);
+        use crate::stateful::backend::plant;
+        let _planted = plant::observe(plant::Observed::ValueAbove(2));
         assert_fold_fails(input(2, 1, 1, 0), "the counter key held 3, expected 2");
     }
 

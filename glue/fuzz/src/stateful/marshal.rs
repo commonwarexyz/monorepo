@@ -31,7 +31,10 @@
     feature = "stateful-probe"
 ))]
 use super::MAILBOX_SIZE;
-use super::{Ctx, Digest, EPOCH_LENGTH, PublicKey, Scheme, app::Block, backend::Runtime};
+use super::{
+    Ctx, Digest, EPOCH_LENGTH, PublicKey, Scheme, app::Block, backend::Runtime,
+    stack::ChannelReceiver,
+};
 use commonware_actor::Feedback;
 use commonware_codec::Read;
 use commonware_consensus::{
@@ -45,10 +48,7 @@ use commonware_consensus::{
     types::{Epoch, View},
 };
 use commonware_cryptography::{Digest as DigestTrait, Digested, certificate::ConstantProvider};
-use commonware_p2p::{
-    Sender as SenderTrait,
-    simulated::{Oracle, Receiver},
-};
+use commonware_p2p::{Sender as SenderTrait, simulated::Oracle};
 use commonware_runtime::deterministic;
 use futures::future::BoxFuture;
 
@@ -97,7 +97,7 @@ pub(super) trait Marshal: Clone + Send + Sync + 'static {
         oracle: &Oracle<PublicKey, deterministic::Context>,
         identity: PublicKey,
         provider: Provider,
-        channel: (impl SenderTrait<PublicKey = PublicKey>, Receiver<PublicKey>),
+        channel: (impl SenderTrait<PublicKey = PublicKey>, ChannelReceiver),
     ) -> Self::Buffer;
 
     /// Wrap the erased stateful mailbox into the Simplex automaton, relay, and reporter.
@@ -362,7 +362,7 @@ mod standard {
             oracle: &Oracle<PublicKey, deterministic::Context>,
             identity: PublicKey,
             _provider: Provider,
-            channel: (impl SenderTrait<PublicKey = PublicKey>, Receiver<PublicKey>),
+            channel: (impl SenderTrait<PublicKey = PublicKey>, ChannelReceiver),
         ) -> Self::Buffer {
             let (engine, buffer) = buffered::Engine::new(
                 context,
@@ -497,7 +497,7 @@ mod coding {
             oracle: &Oracle<PublicKey, deterministic::Context>,
             identity: PublicKey,
             provider: Provider,
-            channel: (impl SenderTrait<PublicKey = PublicKey>, Receiver<PublicKey>),
+            channel: (impl SenderTrait<PublicKey = PublicKey>, ChannelReceiver),
         ) -> Self::Buffer {
             let (engine, shards) = shards::Engine::new(
                 context,

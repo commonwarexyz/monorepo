@@ -39,6 +39,7 @@ mod block_disrupter;
 mod cache_pressure;
 mod coding_disrupter;
 pub mod coding_stack;
+mod compound;
 mod crash;
 #[cfg(test)]
 mod golden;
@@ -54,6 +55,9 @@ mod trusted;
 pub mod twins;
 
 pub use block_disrupter::HeightOffset;
+pub use compound::{
+    Report as CompoundReport, fuzz_marshal_coding_compound, fuzz_marshal_standard_compound,
+};
 pub use crash::{Crash, Crashed, MAX_ACK_DELAY, MAX_DOWN, MAX_ISOLATE, MAX_START};
 pub use gray::{fuzz_marshal_coding_gray_failure, fuzz_marshal_standard_gray_failure};
 pub use input::{

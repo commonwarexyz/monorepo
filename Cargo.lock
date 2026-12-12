@@ -2372,6 +2372,7 @@ dependencies = [
  "commonware-codec",
  "commonware-coding",
  "commonware-consensus",
+ "commonware-consensus-fuzz-core",
  "commonware-cryptography",
  "commonware-glue",
  "commonware-macros",

@@ -4,8 +4,13 @@
 //! database type and its configuration, the valid workload one block applies
 //! to a batch, the extraction of a block's [`StateCommitment`] from a
 //! merkleized batch, its conversion to the adapter's exact sync target, the
-//! canonical root of the applied database, and the read-back of the keyed
-//! workload's state that I14 judges. The commitment itself is one
+//! canonical root of the applied database, and the read-back that I14
+//! judges. The keyed adapters, `any` and `current`, read their keys back and
+//! judge them against the keyed workload's closed form; the standard
+//! append-only adapters, immutable and keyless, read their writes back from
+//! the operation log and judge them against the append-only closed form; the
+//! compact adapters support no historical reads and read nothing back. The
+//! commitment itself is one
 //! type for every backend, so the block consensus carries does not vary with
 //! the backend. Everything else (runtime setup, networking, scheduling,
 //! waiters, reporting, and the invariants) is shared, and the stateful actor
@@ -50,7 +55,7 @@ use commonware_storage::{
     merkle::Location,
     mmr,
     qmdb::{
-        self,
+        self, ProofExt as _,
         sync::{Source, Target},
     },
 };
@@ -74,6 +79,7 @@ pub(super) use immutable_backend::{ImmutableCompact, ImmutableStandard};
 ))]
 pub(super) use keyless_backend::{KeylessCompact, KeylessStandard};
 use std::{
+    collections::BTreeMap,
     fmt::{self, Debug},
     future::Future,
     iter,
@@ -243,7 +249,13 @@ impl Transition {
 
     /// The value one block records under an append-only workload.
     fn value(&self) -> Digest {
-        u64_to_digest(self.height.get().wrapping_add(self.bump))
+        #[allow(unused_mut)]
+        let mut value = self.height.get().wrapping_add(self.bump);
+        #[cfg(test)]
+        if let Some(plant::Workload::ValueAbove(_)) = plant::workload(self.height.get()) {
+            value += 1;
+        }
+        u64_to_digest(value)
     }
 }
 
@@ -294,16 +306,13 @@ pub(super) trait Backend: Clone + Send + Sync + 'static {
     /// or `None` for an adapter whose retention is not observable.
     fn prune_floor(commitment: &StateCommitment) -> Option<u64>;
 
-    /// Whether the workload keeps the keyed state that I14 reads back.
-    const KEYED: bool;
+    /// Whether I14 reads the workload's state back from this adapter.
+    const READS_BACK: bool;
 
-    /// The values `keys` hold in the applied database, in order, or `None`
-    /// for an adapter whose workload keeps no keyed state, which reads
-    /// nothing.
-    fn read_back(
-        db: &Self::Db,
-        keys: &[Digest],
-    ) -> impl Future<Output = Option<Result<Vec<Option<Digest>>, qmdb::Error<mmr::Family>>>> + Send;
+    /// Read the applied database's state back and judge it against the
+    /// closed form of `plan`, or `None` for an adapter that supports no
+    /// historical reads, which reads nothing.
+    fn read_back(db: &Self::Db, plan: &FoldPlan) -> impl Future<Output = Option<StateFold>> + Send;
 }
 
 /// The retention observables of a journaled adapter: its operation log's
@@ -339,62 +348,98 @@ macro_rules! compact_retention {
     };
 }
 
-/// The read-back of an adapter whose workload keeps no keyed state.
+/// The read-back of a compact adapter, which supports no historical reads.
 #[cfg(any(
     feature = "stateful-cert-mock-restarts-db",
     feature = "stateful-cert-mock-rollback-db",
     feature = "stateful-db-sync"
 ))]
-macro_rules! no_keyed_state {
+macro_rules! no_read_back {
     () => {
-        const KEYED: bool = false;
+        const READS_BACK: bool = false;
 
-        async fn read_back(
-            _db: &Self::Db,
-            _keys: &[Digest],
-        ) -> Option<Result<Vec<Option<Digest>>, qmdb::Error<mmr::Family>>> {
+        async fn read_back(_db: &Self::Db, _plan: &FoldPlan) -> Option<StateFold> {
             None
         }
     };
 }
 
-/// The keyed workload of `any` and `current`, and its read-back.
+/// The keyed workload of `any` and `current`, and its read-back. The module
+/// that expands it defines `prove`, which proves the state a sweep reads
+/// against the database's root.
 macro_rules! keyed_state {
     () => {
-        /// Bump a counter and record the height.
+        /// Bump a counter, record the height, open the accounts at height 1
+        /// or move a balance between two of them, and insert or delete one
+        /// pool key.
         async fn execute(
             transition: Transition,
             mut batches: Batches<Self>,
         ) -> MerkleizedBatches<Self> {
             let height = transition.height.get();
             #[allow(unused_mut)]
-            let (mut bump, mut record) = (transition.bump, true);
+            let (mut bump, mut record, mut credit, mut pool) =
+                (transition.bump, true, true, Some(pool_write(height)));
             #[cfg(test)]
             match plant::workload(height) {
                 Some(plant::Workload::CounterAbove(_)) => bump += 1,
                 Some(plant::Workload::SkipHeightKey(_)) => record = false,
-                None => {}
+                Some(plant::Workload::DebitOnly(_)) => credit = false,
+                Some(plant::Workload::KeepPooled(_)) => {
+                    pool = pool.filter(|(_, value)| value.is_some())
+                }
+                Some(plant::Workload::SkipReinsert(_)) => {
+                    pool = pool.filter(|(_, value)| value.is_none())
+                }
+                Some(plant::Workload::ValueAbove(_)) | None => {}
             }
-            let counter = counter_key();
-            let current = batches
-                .get(&counter)
-                .await
-                .expect("counter read must succeed")
-                .map_or(0, |value| digest_to_u64(&value));
-            batches = batches.write(counter, Some(u64_to_digest(current + bump)));
+            let read = async |batches: &Batches<Self>, key: Digest| {
+                batches
+                    .get(&key)
+                    .await
+                    .expect("keyed read must succeed")
+                    .map_or(0, |value| digest_to_u64(&value))
+            };
+            let counter = read(&batches, counter_key()).await;
+            batches = batches.write(
+                counter_key(),
+                Some(u64_to_digest(counter.wrapping_add(bump))),
+            );
             if record {
                 batches = batches.write(height_key(height), Some(u64_to_digest(height)));
+            }
+            if height == 1 {
+                for account in 0..ACCOUNTS {
+                    batches =
+                        batches.write(account_key(account), Some(u64_to_digest(INITIAL_BALANCE)));
+                }
+            } else {
+                let (from, to, amount) = transfer(height);
+                let debited = read(&batches, account_key(from)).await.wrapping_sub(amount);
+                let credited = read(&batches, account_key(to)).await.wrapping_add(amount);
+                batches = batches.write(account_key(from), Some(u64_to_digest(debited)));
+                if credit {
+                    batches = batches.write(account_key(to), Some(u64_to_digest(credited)));
+                }
+            }
+            if let Some((slot, value)) = pool {
+                batches = batches.write(pool_key(slot), value.map(u64_to_digest));
             }
             batches.merkleize().await.expect("merkleize must succeed")
         }
 
-        const KEYED: bool = true;
+        const READS_BACK: bool = true;
 
-        async fn read_back(
-            db: &Self::Db,
-            keys: &[Digest],
-        ) -> Option<Result<Vec<Option<Digest>>, qmdb::Error<mmr::Family>>> {
-            Some(db.get_many(keys).await)
+        /// Read every key of the plan, and on a sweep prove the state with
+        /// the module's `prove`.
+        async fn read_back(db: &Self::Db, plan: &FoldPlan) -> Option<StateFold> {
+            let read = observed(plan.height, db.get_many(&plan.keys()).await);
+            let proved = if plan.sweep {
+                prove(db, plan).await
+            } else {
+                Ok(())
+            };
+            Some(plan.judge(read, proved))
         }
     };
 }
@@ -409,48 +454,134 @@ pub(super) fn height_key(height: u64) -> Digest {
     Sha256::hash(&[&height.to_be_bytes()])
 }
 
-/// One key the keyed workload writes.
+/// The accounts the keyed workload moves balances between.
+const ACCOUNTS: u64 = 4;
+
+/// The balance every account opens with at height 1, so the accounts hold
+/// `ACCOUNTS * INITIAL_BALANCE` together at every height from 1 on.
+const INITIAL_BALANCE: u64 = 1_000_000;
+
+/// The keys the keyed workload inserts, deletes, and re-inserts in turn.
+const POOL: u64 = 3;
+
+/// The key the keyed workload keeps account `account` under.
+pub(super) fn account_key(account: u64) -> Digest {
+    Sha256::hash(&[b"account", &account.to_be_bytes()])
+}
+
+/// The key the keyed workload keeps pool slot `slot` under.
+pub(super) fn pool_key(slot: u64) -> Digest {
+    Sha256::hash(&[b"pool", &slot.to_be_bytes()])
+}
+
+/// The transfer of height `height`, above 1: the account debited, the
+/// account credited, and the amount.
+const fn transfer(height: u64) -> (u64, u64, u64) {
+    (height % ACCOUNTS, (height + 1) % ACCOUNTS, 1 + height % 3)
+}
+
+/// The pool write of height `height`, from 1: the slot, and the value it
+/// inserts, or `None` for a delete. Each slot is written every `POOL`
+/// heights, inserted and deleted in turn, so a delete never meets an absent
+/// key and a re-insert brings a new value.
+const fn pool_write(height: u64) -> (u64, Option<u64>) {
+    let (slot, phase) = ((height - 1) % POOL, (height - 1) / POOL);
+    (slot, if phase % 2 == 0 { Some(height) } else { None })
+}
+
+/// The balance of `account` once `height` is applied, a function of the
+/// height alone.
+fn balance(account: u64, height: u64) -> Option<u64> {
+    (height >= 1).then(|| {
+        (2..=height).fold(INITIAL_BALANCE, |balance, at| {
+            let (from, to, amount) = transfer(at);
+            match account {
+                _ if account == from => balance.wrapping_sub(amount),
+                _ if account == to => balance.wrapping_add(amount),
+                _ => balance,
+            }
+        })
+    })
+}
+
+/// The value pool slot `slot` holds once `height` is applied: its last
+/// write at or below the height.
+const fn pooled(slot: u64, height: u64) -> Option<u64> {
+    if height <= slot {
+        return None;
+    }
+    pool_write(height - (height - 1 - slot) % POOL).1
+}
+
+/// One key or write the read-back of I14 judges.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FoldKey {
     /// The counter key.
     Counter,
+    /// The key of an account.
+    Account(u64),
+    /// The key of a pool slot.
+    Pool(u64),
     /// The height key of a height.
     Height(u64),
+    /// The write of a height in an append-only workload.
+    Write(u64),
 }
 
 impl fmt::Display for FoldKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Counter => f.write_str("the counter key"),
+            Self::Account(account) => write!(f, "the key of account {account}"),
+            Self::Pool(slot) => write!(f, "the key of pool slot {slot}"),
             Self::Height(height) => write!(f, "the height key of {height}"),
+            Self::Write(height) => write!(f, "the write of height {height}"),
         }
     }
 }
 
-/// How a read-back departed from the closed form of the keyed workload.
+/// A value as a mismatch shows it: the integer the workload wrote when the
+/// digest encodes one, its hex otherwise, or "nothing".
+fn shown(value: Option<Digest>) -> String {
+    match value {
+        None => "nothing".to_string(),
+        Some(digest) if digest == u64_to_digest(digest_to_u64(&digest)) => {
+            digest_to_u64(&digest).to_string()
+        }
+        Some(digest) => digest.to_string(),
+    }
+}
+
+/// How a read-back departed from the closed form of its workload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum FoldMismatch {
     /// The read failed, or returned a value count other than the key count.
     Read(String),
+    /// The accounts read held another total than the one they opened with.
+    Conservation { found: u64 },
     /// A key held a value other than the closed form's. `None` means absent.
     Value {
         key: FoldKey,
         expected: Option<u64>,
         found: Option<Digest>,
     },
+    /// A proof against the database's root failed, or the state it proved
+    /// departed from the closed form.
+    Proof(String),
+    /// The append-only log did not have the size or layout the closed form
+    /// gives it.
+    Log(String),
 }
 
 impl fmt::Display for FoldMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let shown = |value: Option<Digest>| match value {
-            None => "nothing".to_string(),
-            Some(digest) if digest == u64_to_digest(digest_to_u64(&digest)) => {
-                digest_to_u64(&digest).to_string()
-            }
-            Some(digest) => digest.to_string(),
-        };
         match self {
             Self::Read(error) => write!(f, "the read-back failed: {error}"),
+            Self::Conservation { found } => write!(
+                f,
+                "the accounts held {found} together, expected {}",
+                ACCOUNTS * INITIAL_BALANCE
+            ),
             Self::Value {
                 key,
                 expected,
@@ -461,70 +592,139 @@ impl fmt::Display for FoldMismatch {
                 shown(*found),
                 shown(expected.map(u64_to_digest)),
             ),
+            Self::Proof(error) => write!(f, "the proof failed: {error}"),
+            Self::Log(error) => write!(f, "the log departed from its layout: {error}"),
         }
     }
 }
 
-/// What one read-back of the keyed workload's state found.
+/// What one read-back of a workload's state found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct StateFold {
     /// The height the database held.
     pub(super) height: u64,
     /// The value the counter key held, if any.
     pub(super) counter: Option<u64>,
-    /// The keys read.
+    /// The keys or writes read.
     pub(super) keys: usize,
-    /// The first key, in read order, that departed from the closed form.
+    /// The first departure from the closed form, in the order the checks run.
     pub(super) mismatch: Option<FoldMismatch>,
 }
 
+/// What an append-only read-back found for its writes, in height order: the
+/// values of the operations a proof authenticated, then the values read back
+/// through the database's own reads.
+type Writes = (Vec<Option<Digest>>, Vec<Option<Digest>>);
+
 /// The keys one read-back covers and the closed form of I14 they are judged
-/// against: a database that applied `height` under the correct bump holds the
-/// counter key with `height` and the height key of every `k` in `1..=height`
-/// with `k`, and no height key above `height`.
+/// against. A database that applied `height` under the correct bump holds:
+/// - in the keyed workload, the counter key with `height`, every account
+///   with its [`balance`], every pool slot with its [`pooled`] value, the
+///   height key of every `k` in `1..=height` with `k`, and no height key
+///   above `height`;
+/// - in an append-only workload, the write of every `k` in `1..=height` at
+///   location `2k - 1` with `k + 1`, behind the initial commit and with a
+///   commit after each write, and nothing beyond location `2 * height`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FoldPlan {
     height: u64,
-    /// The lowest height key read.
+    /// The lowest height key or write read.
     lowest: u64,
     /// The highest height key read; the keys above `height` must be absent.
     highest: u64,
+    /// Whether this read-back covers every height and proves what it reads.
+    sweep: bool,
 }
 
 impl FoldPlan {
-    /// A read-back at `height` of the counter, of every height key in
-    /// `1..=height` if `sweep` and of the height key of `height` alone
-    /// otherwise, and of the height keys `height + 1..=absent_through`.
+    /// A read-back at `height` of the counter, the accounts, the pool, every
+    /// height key or write in `1..=height` if `sweep` and that of `height`
+    /// alone otherwise, and of the height keys `height + 1..=absent_through`.
+    /// A sweep also proves what it reads against the database's root.
     pub(super) fn new(height: u64, absent_through: u64, sweep: bool) -> Self {
         Self {
             height,
             lowest: if sweep { 1 } else { height.max(1) },
             highest: absent_through.max(height),
+            sweep,
         }
     }
 
-    /// Every key read, in order, with the value the closed form gives it.
+    /// Every key the keyed workload's read-back reads, in order, with the
+    /// value the closed form gives it.
     fn expected(&self) -> impl Iterator<Item = (FoldKey, Option<u64>)> + '_ {
-        iter::once((FoldKey::Counter, (self.height > 0).then_some(self.height))).chain(
-            (self.lowest..=self.highest)
-                .map(|key| (FoldKey::Height(key), (key <= self.height).then_some(key))),
-        )
+        let height = self.height;
+        iter::once((FoldKey::Counter, (height > 0).then_some(height)))
+            .chain(
+                (0..ACCOUNTS)
+                    .map(move |account| (FoldKey::Account(account), balance(account, height))),
+            )
+            .chain((0..POOL).map(move |slot| (FoldKey::Pool(slot), pooled(slot, height))))
+            .chain(
+                (self.lowest..=self.highest)
+                    .map(move |key| (FoldKey::Height(key), (key <= height).then_some(key))),
+            )
+    }
+
+    /// The keyed workload's whole state once the height is applied: every
+    /// key it holds, with its value.
+    fn active(&self) -> BTreeMap<Digest, (FoldKey, u64)> {
+        let height = self.height;
+        let mut active = BTreeMap::new();
+        if height == 0 {
+            return active;
+        }
+        let mut hold = |key: FoldKey, value: Option<u64>| {
+            if let Some(value) = value {
+                active.insert(key.digest(), (key, value));
+            }
+        };
+        hold(FoldKey::Counter, Some(height));
+        for account in 0..ACCOUNTS {
+            hold(FoldKey::Account(account), balance(account, height));
+        }
+        for slot in 0..POOL {
+            hold(FoldKey::Pool(slot), pooled(slot, height));
+        }
+        for key in 1..=height {
+            hold(FoldKey::Height(key), Some(key));
+        }
+        active
+    }
+
+    /// The first departure of a proven state, every key with its value, from
+    /// the keyed workload's whole state.
+    fn departure(&self, proved: &BTreeMap<Digest, Digest>) -> Option<String> {
+        let active = self.active();
+        active
+            .iter()
+            .find(|(digest, (_, value))| proved.get(*digest) != Some(&u64_to_digest(*value)))
+            .map(|(digest, (key, value))| {
+                format!(
+                    "{key} proved {}, expected {value}",
+                    shown(proved.get(digest).copied())
+                )
+            })
+            .or_else(|| {
+                proved
+                    .keys()
+                    .find(|digest| !active.contains_key(*digest))
+                    .map(|digest| format!("the key {digest} proved present, expected absent"))
+            })
     }
 
     /// The keys to read, in the order [`Self::judge`] expects their values.
     pub(super) fn keys(&self) -> Vec<Digest> {
-        self.expected()
-            .map(|(key, _)| match key {
-                FoldKey::Counter => counter_key(),
-                FoldKey::Height(height) => height_key(height),
-            })
-            .collect()
+        self.expected().map(|(key, _)| key.digest()).collect()
     }
 
-    /// Judge the values [`Self::keys`] held against the closed form.
+    /// Judge the values [`Self::keys`] held, and the verdict of the proofs
+    /// the backend took of them, against the closed form: first the read,
+    /// then the accounts' total, then each key in order, then the proofs.
     pub(super) fn judge(
         &self,
         read: Result<Vec<Option<Digest>>, qmdb::Error<mmr::Family>>,
+        proved: Result<(), String>,
     ) -> StateFold {
         let keys = self.expected().count();
         let mut fold = StateFold {
@@ -548,66 +748,331 @@ impl FoldPlan {
             }
         };
         fold.counter = values[0].map(|value| digest_to_u64(&value));
-        fold.mismatch = self
-            .expected()
-            .zip(values)
-            .find(|((_, expected), found)| *found != expected.map(u64_to_digest))
-            .map(|((key, expected), found)| FoldMismatch::Value {
-                key,
-                expected,
-                found,
-            });
+        let balances: Option<Vec<u64>> = values[1..=ACCOUNTS as usize]
+            .iter()
+            .map(|value| value.map(|value| digest_to_u64(&value)))
+            .collect();
+        fold.mismatch = balances
+            .map(|balances| balances.into_iter().fold(0u64, u64::wrapping_add))
+            .filter(|total| self.height > 0 && *total != ACCOUNTS * INITIAL_BALANCE)
+            .map(|found| FoldMismatch::Conservation { found })
+            .or_else(|| {
+                self.expected()
+                    .zip(values)
+                    .find(|((_, expected), found)| *found != expected.map(u64_to_digest))
+                    .map(|((key, expected), found)| FoldMismatch::Value {
+                        key,
+                        expected,
+                        found,
+                    })
+            })
+            .or_else(|| proved.err().map(FoldMismatch::Proof));
         fold
+    }
+
+    /// Judge an append-only log of `size` operations whose writes from height
+    /// `first` on, in order, held `read`: the values of the operations a
+    /// proof authenticated (`None` for one that is not a write), then the
+    /// values read back through the database's own reads. Writes below
+    /// `first` were pruned and are not judged.
+    fn judge_writes(&self, size: u64, first: u64, read: Result<Writes, FoldMismatch>) -> StateFold {
+        let writes = (self.height + 1).saturating_sub(first);
+        let mut fold = StateFold {
+            height: self.height,
+            counter: None,
+            keys: writes as usize,
+            mismatch: None,
+        };
+        let expected_size = 2 * self.height + 1;
+        if size != expected_size {
+            fold.mismatch = Some(FoldMismatch::Log(format!(
+                "{size} operations, expected {expected_size}"
+            )));
+            return fold;
+        }
+        let (proved, values) = match read {
+            Ok(read) => read,
+            Err(mismatch) => {
+                fold.mismatch = Some(mismatch);
+                return fold;
+            }
+        };
+        let departure = |found: Vec<Option<Digest>>| {
+            (first..=self.height)
+                .zip(found)
+                .find(|(height, found)| *found != Some(u64_to_digest(height + 1)))
+                .map(|(height, found)| FoldMismatch::Value {
+                    key: FoldKey::Write(height),
+                    expected: Some(height + 1),
+                    found,
+                })
+        };
+        fold.mismatch = if proved.len() as u64 != writes {
+            Some(FoldMismatch::Proof(format!(
+                "{} writes proved of {writes}",
+                proved.len()
+            )))
+        } else if let Some(mismatch) = departure(proved) {
+            Some(mismatch)
+        } else if values.len() as u64 != writes {
+            Some(FoldMismatch::Read(format!(
+                "{} values for {writes} writes",
+                values.len()
+            )))
+        } else {
+            departure(values)
+        };
+        fold
+    }
+
+    /// The height of the first write an append-only read-back reads: its
+    /// lowest height, or the lowest whose write lies at or above `floor`, the
+    /// database's inactivity floor (what `get_many` serves from); `None` if it
+    /// reads no write. A log pruned above the floor fails the read.
+    fn first_write(&self, floor: u64) -> Option<u64> {
+        let lowest = self.lowest.max(floor / 2 + 1);
+        (lowest <= self.height).then_some(lowest)
     }
 }
 
-/// Faults planted in the keyed workload for the negative controls of I14,
-/// reachable from tests only, so no fuzz input changes.
+impl FoldKey {
+    /// The key the keyed workload keeps this entry under.
+    fn digest(self) -> Digest {
+        match self {
+            Self::Counter => counter_key(),
+            Self::Account(account) => account_key(account),
+            Self::Pool(slot) => pool_key(slot),
+            Self::Height(height) => height_key(height),
+            Self::Write(_) => unreachable!("a write has no key"),
+        }
+    }
+}
+
+/// The root a proof is checked against: the database's, unless a test plants
+/// a corrupted one at this height.
+fn proof_root(height: u64, root: Digest) -> Digest {
+    #[cfg(test)]
+    if let Some(corrupted) = plant::corrupted_root(height, root) {
+        return corrupted;
+    }
+    let _ = height;
+    root
+}
+
+/// The values a read-back observes: what the database returned, unless a
+/// test plants a wrong first value at this height.
+fn observed<E>(
+    height: u64,
+    read: Result<Vec<Option<Digest>>, E>,
+) -> Result<Vec<Option<Digest>>, E> {
+    #[cfg(test)]
+    let read = plant::observed(height, read);
+    let _ = height;
+    read
+}
+
+/// What an append-only read-back read through the database's own reads;
+/// tests count these reads, so a read-back that skips them is caught.
+#[cfg(any(
+    feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
+    feature = "stateful-db-sync"
+))]
+fn read_through<T>(read: T) -> T {
+    #[cfg(test)]
+    plant::note_read_through();
+    read
+}
+
+/// Faults planted in the workloads and their read-backs for the negative
+/// controls of I14, reachable from tests only, so no fuzz input changes.
 #[cfg(test)]
 pub(super) mod plant {
-    use std::cell::Cell;
+    use super::{Digest, digest_to_u64, u64_to_digest};
+    use std::{cell::Cell, thread::LocalKey};
 
-    /// A fault in the keyed workload at one height, on every database that
-    /// executes it.
+    /// A fault in a workload at one height, on every database that executes
+    /// it.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(in super::super) enum Workload {
         /// Write the counter one above its value at this height.
         CounterAbove(u64),
         /// Skip the write of this height's key.
         SkipHeightKey(u64),
+        /// Debit this height's transfer without crediting it.
+        DebitOnly(u64),
+        /// Skip this height's pool delete, so the key it deletes stays.
+        KeepPooled(u64),
+        /// Skip this height's pool re-insert, so the key stays deleted.
+        SkipReinsert(u64),
+        /// Append or set this height's value one above the correct one.
+        ValueAbove(u64),
+    }
+
+    impl Workload {
+        pub(in super::super) const fn height(self) -> u64 {
+            match self {
+                Self::CounterAbove(at)
+                | Self::SkipHeightKey(at)
+                | Self::DebitOnly(at)
+                | Self::KeepPooled(at)
+                | Self::SkipReinsert(at)
+                | Self::ValueAbove(at) => at,
+            }
+        }
+    }
+
+    /// A fault at the observation boundary of I14: in the first read-back
+    /// at one height on this thread, after the database answered.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) enum Observed {
+        /// The first value read is one above what the database returned.
+        ValueAbove(u64),
+        /// The root the proofs are checked against has one byte flipped.
+        RootCorrupted(u64),
     }
 
     thread_local! {
         static WORKLOAD: Cell<Option<Workload>> = const { Cell::new(None) };
+        static OBSERVED: Cell<Option<Observed>> = const { Cell::new(None) };
+        static READS_THROUGH: Cell<usize> = const { Cell::new(0) };
     }
 
     /// Plant `workload` in every execution on this thread until the returned
     /// guard drops, which restores what was planted before, also when the
     /// test unwinds.
-    pub(in super::super) fn arm(workload: Workload) -> Armed {
+    pub(in super::super) fn arm(workload: Workload) -> Armed<Workload> {
         Armed {
+            slot: &WORKLOAD,
             previous: WORKLOAD.replace(Some(workload)),
         }
     }
 
-    /// Guard of [`arm`]: restores the previous plant on drop.
-    #[must_use = "the plant is removed when the guard drops"]
-    pub(in super::super) struct Armed {
-        previous: Option<Workload>,
-    }
-
-    impl Drop for Armed {
-        fn drop(&mut self) {
-            WORKLOAD.set(self.previous);
+    /// Plant `observed` in the read-backs on this thread until the returned
+    /// guard drops, as [`arm`] does.
+    pub(in super::super) fn observe(observed: Observed) -> Armed<Observed> {
+        Armed {
+            slot: &OBSERVED,
+            previous: OBSERVED.replace(Some(observed)),
         }
     }
 
+    /// Guard of [`arm`] and [`observe`]: restores the previous plant on drop.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(in super::super) struct Armed<T: Copy + 'static> {
+        slot: &'static LocalKey<Cell<Option<T>>>,
+        previous: Option<T>,
+    }
+
+    impl<T: Copy + 'static> Drop for Armed<T> {
+        fn drop(&mut self) {
+            self.slot.set(self.previous);
+        }
+    }
+
+    /// Count one append-only read through the database's own reads.
+    pub(super) fn note_read_through() {
+        READS_THROUGH.set(READS_THROUGH.get() + 1);
+    }
+
+    /// The append-only reads through the database counted on this thread.
+    pub(in super::super) fn reads_through() -> usize {
+        READS_THROUGH.get()
+    }
+
     /// The fault planted at `height`, if any.
-    pub(super) fn workload(height: u64) -> Option<Workload> {
-        WORKLOAD.get().filter(|planted| match planted {
-            Workload::CounterAbove(at) | Workload::SkipHeightKey(at) => *at == height,
+    pub(in super::super) fn workload(height: u64) -> Option<Workload> {
+        WORKLOAD.get().filter(|planted| planted.height() == height)
+    }
+
+    /// The corrupted root the first proof check at `height` sees, if planted;
+    /// the plant is then spent.
+    pub(super) fn corrupted_root(height: u64, root: Digest) -> Option<Digest> {
+        (OBSERVED.get() == Some(Observed::RootCorrupted(height))).then(|| {
+            OBSERVED.set(None);
+            let mut bytes: [u8; 32] = root.as_ref().try_into().expect("digest is 32 bytes");
+            bytes[31] ^= 1;
+            Digest::from(bytes)
         })
     }
+
+    /// The values the first read-back at `height` observes: what the
+    /// database returned, with the first value one above it if planted; the
+    /// plant is then spent.
+    pub(super) fn observed<E>(
+        height: u64,
+        mut read: Result<Vec<Option<Digest>>, E>,
+    ) -> Result<Vec<Option<Digest>>, E> {
+        if OBSERVED.get() == Some(Observed::ValueAbove(height)) {
+            OBSERVED.set(None);
+            if let Ok(values) = &mut read
+                && let Some(first) = values.first_mut()
+            {
+                *first = Some(u64_to_digest(
+                    first.map_or(0, |value| digest_to_u64(&value)) + 1,
+                ));
+            }
+        }
+        read
+    }
+}
+
+/// The values of the writes among `ops`, an append-only log's operations
+/// from the write of height `first` on, in which a commit follows every
+/// write: `value` gives an operation's written value, and `None` for a
+/// commit. A commit where a write belongs yields `None`, which the closed
+/// form judges; a write where a commit belongs departs from the layout.
+#[cfg(any(
+    feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
+    feature = "stateful-db-sync"
+))]
+fn written<O>(
+    first: u64,
+    ops: &[O],
+    value: impl Fn(&O) -> Option<Digest>,
+) -> Result<Vec<Option<Digest>>, FoldMismatch> {
+    let mut writes = Vec::with_capacity(ops.len() / 2);
+    for (index, op) in ops.iter().enumerate() {
+        match (index % 2, value(op)) {
+            (0, found) => writes.push(found),
+            (_, None) => {}
+            (_, Some(_)) => {
+                return Err(FoldMismatch::Log(format!(
+                    "location {} holds a write, expected a commit",
+                    2 * first + index as u64 - 1
+                )));
+            }
+        }
+    }
+    Ok(writes)
+}
+
+/// Prove `ops`, the operations from location `start` on, against `root`.
+#[cfg(any(
+    feature = "stateful-cert-mock-restarts-db",
+    feature = "stateful-cert-mock-rollback-db",
+    feature = "stateful-db-sync"
+))]
+fn proven<O: commonware_codec::Encode>(
+    proof: &commonware_storage::merkle::Proof<mmr::Family, Digest>,
+    start: u64,
+    count: u64,
+    ops: &[O],
+    root: Digest,
+) -> Result<(), FoldMismatch> {
+    if ops.len() as u64 != count {
+        return Err(FoldMismatch::Proof(format!(
+            "{} operations proved of {count}",
+            ops.len()
+        )));
+    }
+    if !proof.verify::<Sha256, _>(Location::new(start), ops, &root) {
+        return Err(FoldMismatch::Proof(format!(
+            "the operations from location {start} did not verify against the root"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn u64_to_digest(value: u64) -> Digest {
@@ -660,7 +1125,10 @@ mod any_backend {
     //! The `any` adapter: keyed reads and writes over an unordered fixed-value QMDB.
 
     use super::*;
-    use commonware_storage::{qmdb::any, translator::TwoCap};
+    use commonware_storage::{
+        qmdb::{any, any::unordered::Update},
+        translator::TwoCap,
+    };
 
     /// The `any` adapter.
     #[derive(Clone, Copy, Debug, Default)]
@@ -668,6 +1136,45 @@ mod any_backend {
 
     type Db =
         any::unordered::fixed::Db<mmr::Family, Runtime, Digest, Digest, Sha256, TwoCap, Sequential>;
+
+    /// Prove every operation from the inactivity floor to the tip against
+    /// the root, and fold them in order into the state they leave: every
+    /// operation below the floor is inactive, so that is the whole state,
+    /// and it must equal the closed form's.
+    pub(super) async fn prove(db: &Db, plan: &FoldPlan) -> Result<(), String> {
+        let (floor, end) = (db.inactivity_floor(), db.bounds().end);
+        let count = end.as_u64().saturating_sub(floor.as_u64());
+        let Some(max_ops) = NonZeroU64::new(count) else {
+            return Err(format!(
+                "no operation from the floor {floor} to the end {end}"
+            ));
+        };
+        let (proof, ops) = db
+            .proof(floor, max_ops)
+            .await
+            .map_err(|error| error.to_string())?;
+        if ops.len() as u64 != count {
+            return Err(format!("{} operations proved of {count}", ops.len()));
+        }
+        if !proof.verify::<Sha256, _>(floor, &ops, &proof_root(plan.height, db.root())) {
+            return Err(format!(
+                "the operations from the floor {floor} did not verify against the root"
+            ));
+        }
+        let mut proved = BTreeMap::new();
+        for op in ops {
+            match op {
+                any::unordered::fixed::Operation::Update(Update(key, value)) => {
+                    proved.insert(key, value);
+                }
+                any::unordered::fixed::Operation::Delete(key) => {
+                    proved.remove(&key);
+                }
+                any::unordered::fixed::Operation::Commit(..) => {}
+            }
+        }
+        plan.departure(&proved).map_or(Ok(()), Err)
+    }
 
     impl Backend for Any {
         const NAME: &'static str = "any";
@@ -723,7 +1230,7 @@ mod current_backend {
     use super::*;
     use commonware_cryptography::Digest as _;
     use commonware_storage::{
-        qmdb::{any, current},
+        qmdb::{any, current, value::FixedEncoding},
         translator::TwoCap,
     };
 
@@ -747,6 +1254,40 @@ mod current_backend {
         CHUNK_BYTES,
         Sequential,
     >;
+
+    /// Prove every key the plan reads against the canonical root: a key the
+    /// closed form holds proves its value, and a key it does not hold has no
+    /// proof.
+    pub(super) async fn prove(db: &Db, plan: &FoldPlan) -> Result<(), String> {
+        let root = proof_root(plan.height, db.root());
+        for (key, expected) in plan.expected() {
+            let digest = key.digest();
+            match (db.key_value_proof(&digest).await, expected) {
+                (Ok((proof, value)), Some(expected)) => {
+                    if value != u64_to_digest(expected) {
+                        return Err(format!(
+                            "{key} proved {}, expected {expected}",
+                            shown(Some(value))
+                        ));
+                    }
+                    if !proof.verify::<Sha256, FixedEncoding<Digest>, _>(digest, value, &root) {
+                        return Err(format!(
+                            "the proof of {key} did not verify against the root"
+                        ));
+                    }
+                }
+                (Ok((_, value)), None) => {
+                    return Err(format!(
+                        "{key} proved {}, expected absent",
+                        shown(Some(value))
+                    ));
+                }
+                (Err(qmdb::Error::KeyNotFound), None) => {}
+                (Err(error), _) => return Err(format!("the proof of {key} failed: {error}")),
+            }
+        }
+        Ok(())
+    }
 
     impl Backend for Current {
         const NAME: &'static str = "current";
@@ -868,7 +1409,51 @@ mod immutable_backend {
 
         journaled_retention!();
 
-        no_keyed_state!();
+        const READS_BACK: bool = true;
+
+        /// Prove the writes of the plan's heights from the log, check each
+        /// value and the log's size against the closed form, and read every
+        /// proven key back through the index.
+        async fn read_back(db: &Self::Db, plan: &FoldPlan) -> Option<StateFold> {
+            let first = plan.first_write(db.inactivity_floor().as_u64());
+            let read = async |first: u64| {
+                let (start, count) = (2 * first - 1, 2 * (plan.height + 1 - first));
+                let (proof, ops) = db
+                    .proof(Location::new(start), NZU64!(count))
+                    .await
+                    .map_err(|error| FoldMismatch::Read(error.to_string()))?;
+                proven(
+                    &proof,
+                    start,
+                    count,
+                    &ops,
+                    proof_root(plan.height, db.root()),
+                )?;
+                let keys: Vec<Digest> = ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        immutable::fixed::Operation::Set(key, _) => Some(*key),
+                        immutable::fixed::Operation::Commit(..) => None,
+                    })
+                    .collect();
+                let proved = written(first, &ops, |op| match op {
+                    immutable::fixed::Operation::Set(_, value) => Some(*value),
+                    immutable::fixed::Operation::Commit(..) => None,
+                })?;
+                let values = observed(plan.height, read_through(db.get_many(&keys).await))
+                    .map_err(|error| FoldMismatch::Read(error.to_string()))?;
+                Ok((proved, values))
+            };
+            let read = match first {
+                Some(first) => read(first).await,
+                None => Ok((Vec::new(), Vec::new())),
+            };
+            Some(plan.judge_writes(
+                db.bounds().end.as_u64(),
+                first.unwrap_or(plan.height + 1),
+                read,
+            ))
+        }
     }
 
     /// The compact immutable adapter, which retains only the current Merkle
@@ -921,7 +1506,7 @@ mod immutable_backend {
 
         compact_retention!();
 
-        no_keyed_state!();
+        no_read_back!();
     }
 }
 
@@ -990,7 +1575,47 @@ mod keyless_backend {
 
         journaled_retention!();
 
-        no_keyed_state!();
+        const READS_BACK: bool = true;
+
+        /// Prove the writes of the plan's heights from the log, check each
+        /// value and the log's size against the closed form, and read every
+        /// write back by its location.
+        async fn read_back(db: &Self::Db, plan: &FoldPlan) -> Option<StateFold> {
+            let first = plan.first_write(db.inactivity_floor().as_u64());
+            let read = async |first: u64| {
+                let (start, count) = (2 * first - 1, 2 * (plan.height + 1 - first));
+                let (proof, ops) = db
+                    .proof(Location::new(start), NZU64!(count))
+                    .await
+                    .map_err(|error| FoldMismatch::Read(error.to_string()))?;
+                proven(
+                    &proof,
+                    start,
+                    count,
+                    &ops,
+                    proof_root(plan.height, db.root()),
+                )?;
+                let proved = written(first, &ops, |op| match op {
+                    keyless::fixed::Operation::Append(value) => Some(*value),
+                    keyless::fixed::Operation::Commit(..) => None,
+                })?;
+                let locations: Vec<Location<mmr::Family>> = (first..=plan.height)
+                    .map(|height| Location::new(2 * height - 1))
+                    .collect();
+                let values = observed(plan.height, read_through(db.get_many(&locations).await))
+                    .map_err(|error| FoldMismatch::Read(error.to_string()))?;
+                Ok((proved, values))
+            };
+            let read = match first {
+                Some(first) => read(first).await,
+                None => Ok((Vec::new(), Vec::new())),
+            };
+            Some(plan.judge_writes(
+                db.bounds().end.as_u64(),
+                first.unwrap_or(plan.height + 1),
+                read,
+            ))
+        }
     }
 
     /// The compact keyless adapter, which retains only the current Merkle
@@ -1042,7 +1667,7 @@ mod keyless_backend {
 
         compact_retention!();
 
-        no_keyed_state!();
+        no_read_back!();
     }
 }
 
@@ -1105,99 +1730,374 @@ mod tests {
         (databases, commitment, matches)
     }
 
-    /// The read-back of I14 after one block: the keyed adapters hold the
-    /// closed form, read through `get_many`, with the height keys above the
-    /// block absent; the other adapters read nothing.
+    /// Apply heights `1..=heights` to a fresh database of backend `B` on
+    /// partitions named by `prefix`, under the correct bump, and return the
+    /// read-back of `plan(height)` after each height.
+    async fn read_backs<B: Backend>(
+        context: &deterministic::Context,
+        prefix: &str,
+        heights: u64,
+        plan: impl Fn(u64) -> FoldPlan,
+    ) -> Vec<Option<StateFold>> {
+        let databases = fresh::<B>(context, prefix).await;
+        let mut folds = Vec::new();
+        for height in 1..=heights {
+            apply_height::<B>(&databases, height).await;
+            let db = databases.read().await;
+            folds.push(B::read_back(&db, &plan(height)).await);
+        }
+        folds
+    }
+
+    /// A fresh database of backend `B` on partitions named by `prefix`.
+    async fn fresh<B: Backend>(context: &deterministic::Context, prefix: &str) -> Databases<B> {
+        let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+        Databases::<B>::init(
+            YieldingSyncContext::new(context.child("db"), yielding_sync::turns()),
+            B::config(&format!("{prefix}-{}", B::NAME), page_cache),
+            None,
+        )
+        .await
+    }
+
+    /// Execute `height` under the correct bump and apply it, through the
+    /// batch, merkleize, and apply path the stateful actor drives.
+    async fn apply_height<B: Backend>(databases: &Databases<B>, height: u64) {
+        let batches = databases.new_batches().await;
+        let merkleized = B::execute(
+            Transition {
+                view: View::new(height),
+                parent: u64_to_digest(height - 1),
+                height: Height::new(height),
+                bump: 1,
+            },
+            batches,
+        )
+        .await;
+        databases.apply(merkleized).await;
+    }
+
+    /// The departure of the first read-back that departs, which must be the
+    /// one at `at`, over heights `1..=heights` of backend `B` on partitions
+    /// named by `prefix`, every read-back a sweep.
+    async fn departure<B: Backend>(
+        context: &deterministic::Context,
+        prefix: &str,
+        heights: u64,
+        at: u64,
+    ) -> FoldMismatch {
+        let folds = read_backs::<B>(context, prefix, heights, |height| {
+            FoldPlan::new(height, heights, true)
+        })
+        .await;
+        let mut departures = folds
+            .into_iter()
+            .map(|fold| fold.expect("the backend reads back"))
+            .filter_map(|fold| fold.mismatch.map(|mismatch| (fold.height, mismatch)));
+        let (height, mismatch) = departures.next().expect("a read-back departs");
+        assert_eq!(height, at, "{mismatch}");
+        mismatch
+    }
+
+    /// The read-back of I14 on every adapter, after every one of nine
+    /// heights, which open and move every account and insert, delete, and
+    /// re-insert every pool slot: the four adapters that keep history hold
+    /// the closed form on a sweep and on a read of one height, and the
+    /// compact adapters read nothing.
     #[test]
-    fn one_block_reads_back_its_closed_form() {
+    fn every_adapter_reads_back_its_closed_form() {
         deterministic::Runner::default().start(|context| async move {
-            async fn check<B: Backend>(context: &deterministic::Context) -> Option<StateFold> {
-                let (databases, _, _) = applied_block::<B>(context, "read-back").await;
-                let plan = FoldPlan::new(1, 3, true);
-                let db = databases.read().await;
-                B::read_back(&db, &plan.keys())
-                    .await
-                    .map(|read| plan.judge(read))
+            async fn check<B: Backend>(context: &deterministic::Context, keys: u64) {
+                for sweep in [true, false] {
+                    let prefix = format!("read-back-{sweep}");
+                    let folds = read_backs::<B>(context, &prefix, 9, |height| {
+                        FoldPlan::new(height, height + 2, sweep)
+                    })
+                    .await;
+                    for (height, fold) in (1..).zip(folds) {
+                        if !B::READS_BACK {
+                            assert_eq!(fold, None);
+                            continue;
+                        }
+                        let fold = fold.expect("the backend reads back");
+                        assert_eq!(fold.mismatch, None, "{} at {height}", B::NAME);
+                        let read = if sweep { height } else { 1 };
+                        assert_eq!(fold.keys as u64, keys + read, "{} at {height}", B::NAME);
+                    }
+                }
             }
-            let closed = Some(StateFold {
-                height: 1,
-                counter: Some(1),
-                keys: 4,
-                mismatch: None,
-            });
-            assert_eq!(check::<Any>(&context).await, closed);
-            assert_eq!(check::<Current>(&context).await, closed);
-            assert_eq!(check::<ImmutableStandard>(&context).await, None);
-            assert_eq!(check::<ImmutableCompact>(&context).await, None);
-            assert_eq!(check::<KeylessStandard>(&context).await, None);
-            assert_eq!(check::<KeylessCompact>(&context).await, None);
+            check::<Any>(&context, 1 + ACCOUNTS + POOL + 2).await;
+            check::<Current>(&context, 1 + ACCOUNTS + POOL + 2).await;
+            check::<ImmutableStandard>(&context, 0).await;
+            check::<KeylessStandard>(&context, 0).await;
+            check::<ImmutableCompact>(&context, 0).await;
+            check::<KeylessCompact>(&context, 0).await;
         });
     }
 
-    /// Each planted workload fault changes the key it names, and the
-    /// read-back finds the change.
+    /// The accounts hold their opening total at every height, each transfer
+    /// moves a balance between two distinct accounts, and every pool slot is
+    /// inserted, deleted, and re-inserted with a new value, a delete never
+    /// meeting an absent key.
+    #[test]
+    fn the_closed_form_conserves_and_cycles_the_pool() {
+        assert!((0..ACCOUNTS).all(|account| balance(account, 0).is_none()));
+        assert!((0..POOL).all(|slot| pooled(slot, 0).is_none()));
+        for height in 1..=200 {
+            let total = (0..ACCOUNTS)
+                .map(|account| balance(account, height).expect("opened at height 1"))
+                .fold(0u64, u64::wrapping_add);
+            assert_eq!(total, ACCOUNTS * INITIAL_BALANCE, "at {height}");
+            let (slot, value) = pool_write(height);
+            assert_eq!(pooled(slot, height), value, "at {height}");
+            if value.is_none() {
+                assert!(pooled(slot, height - 1).is_some(), "at {height}");
+            }
+        }
+        assert_ne!(balance(2, 2), Some(INITIAL_BALANCE));
+        let (from, to, _) = transfer(3);
+        assert_ne!(from, to);
+        assert_eq!(
+            (1..=9).map(|height| pooled(0, height)).collect::<Vec<_>>(),
+            [1, 1, 1]
+                .map(Some)
+                .into_iter()
+                .chain([None, None, None])
+                .chain([7, 7, 7].map(Some))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            FoldPlan::new(5, 5, true).active().len() as u64,
+            1 + ACCOUNTS + 1 + 5
+        );
+    }
+
+    /// An append-only read-back starts at the write of its lowest height, or
+    /// at the first write the log still retains.
+    #[test]
+    fn an_append_only_read_back_skips_pruned_writes() {
+        let sweep = FoldPlan::new(5, 5, true);
+        assert_eq!(sweep.first_write(0), Some(1));
+        assert_eq!(sweep.first_write(1), Some(1));
+        assert_eq!(sweep.first_write(2), Some(2));
+        assert_eq!(sweep.first_write(4), Some(3));
+        assert_eq!(sweep.first_write(10), None);
+        assert_eq!(FoldPlan::new(5, 5, false).first_write(0), Some(5));
+        assert_eq!(FoldPlan::new(0, 0, true).first_write(0), None);
+    }
+
+    /// Each planted workload fault, on every database that executes it,
+    /// departs from the closed form at its height with the departure it
+    /// names; the faults of the keyed workload on both keyed adapters.
     #[test]
     fn planted_workload_faults_depart_from_the_closed_form() {
-        for (planted, departure) in [
+        let value = |key, expected, found: Option<u64>| FoldMismatch::Value {
+            key,
+            expected,
+            found: found.map(u64_to_digest),
+        };
+        let keyed = [
             (
                 plant::Workload::CounterAbove(1),
-                FoldMismatch::Value {
-                    key: FoldKey::Counter,
-                    expected: Some(1),
-                    found: Some(u64_to_digest(2)),
-                },
+                value(FoldKey::Counter, Some(1), Some(2)),
             ),
             (
                 plant::Workload::SkipHeightKey(1),
-                FoldMismatch::Value {
-                    key: FoldKey::Height(1),
-                    expected: Some(1),
-                    found: None,
+                value(FoldKey::Height(1), Some(1), None),
+            ),
+            (
+                plant::Workload::DebitOnly(2),
+                FoldMismatch::Conservation {
+                    found: ACCOUNTS * INITIAL_BALANCE - 3,
                 },
+            ),
+            (
+                plant::Workload::KeepPooled(4),
+                value(FoldKey::Pool(0), None, Some(1)),
+            ),
+            (
+                plant::Workload::SkipReinsert(7),
+                value(FoldKey::Pool(0), Some(7), None),
+            ),
+        ];
+        for (planted, expected) in keyed {
+            let _planted = plant::arm(planted);
+            let at = planted.height();
+            deterministic::Runner::default().start(|context| async move {
+                assert_eq!(departure::<Any>(&context, "planted", 9, at).await, expected);
+                assert_eq!(
+                    departure::<Current>(&context, "planted", 9, at).await,
+                    expected
+                );
+            });
+        }
+        let _planted = plant::arm(plant::Workload::ValueAbove(2));
+        deterministic::Runner::default().start(|context| async move {
+            let expected = value(FoldKey::Write(2), Some(3), Some(4));
+            assert_eq!(
+                departure::<ImmutableStandard>(&context, "planted", 4, 2).await,
+                expected
+            );
+            assert_eq!(
+                departure::<KeylessStandard>(&context, "planted", 4, 2).await,
+                expected
+            );
+        });
+    }
+
+    /// A root corrupted where the proofs are checked fails the proof of every
+    /// adapter that keeps history, and a value perturbed after the database
+    /// answered fails the read of each append-only adapter.
+    #[test]
+    fn planted_observations_depart_from_the_closed_form() {
+        deterministic::Runner::default().start(|context| async move {
+            async fn proof<B: Backend>(context: &deterministic::Context) {
+                let _planted = plant::observe(plant::Observed::RootCorrupted(3));
+                let mismatch = departure::<B>(context, "root", 4, 3).await;
+                assert!(matches!(mismatch, FoldMismatch::Proof(_)), "{mismatch}");
+                assert!(
+                    mismatch
+                        .to_string()
+                        .contains("did not verify against the root"),
+                    "{mismatch}"
+                );
+            }
+            proof::<Any>(&context).await;
+            proof::<Current>(&context).await;
+            proof::<ImmutableStandard>(&context).await;
+            proof::<KeylessStandard>(&context).await;
+            async fn value<B: Backend>(context: &deterministic::Context) {
+                let _planted = plant::observe(plant::Observed::ValueAbove(3));
+                assert_eq!(
+                    departure::<B>(context, "value", 4, 3).await,
+                    FoldMismatch::Value {
+                        key: FoldKey::Write(1),
+                        expected: Some(2),
+                        found: Some(u64_to_digest(3)),
+                    }
+                );
+            }
+            value::<ImmutableStandard>(&context).await;
+            value::<KeylessStandard>(&context).await;
+        });
+    }
+
+    /// The proofs of the keyed adapters find a key kept past its delete and
+    /// a key never re-inserted by themselves, whatever the reads found: on
+    /// `any` the proven state has a key too many or one missing, and on
+    /// `current` the absent key has a proof, or the present one has none.
+    #[test]
+    fn keyed_proofs_find_a_kept_or_a_missing_key() {
+        for (planted, any, current) in [
+            (
+                plant::Workload::KeepPooled(4),
+                format!("the key {} proved present, expected absent", pool_key(0)),
+                "the key of pool slot 0 proved 1, expected absent".to_string(),
+            ),
+            (
+                plant::Workload::SkipReinsert(7),
+                "the key of pool slot 0 proved nothing, expected 7".to_string(),
+                format!(
+                    "the proof of the key of pool slot 0 failed: {}",
+                    qmdb::Error::<mmr::Family>::KeyNotFound
+                ),
             ),
         ] {
             let _planted = plant::arm(planted);
             deterministic::Runner::default().start(|context| async move {
-                let (databases, _, _) = applied_block::<Any>(&context, "planted").await;
-                let plan = FoldPlan::new(1, 1, true);
+                async fn proved<B: Backend>(
+                    context: &deterministic::Context,
+                    at: u64,
+                ) -> Databases<B> {
+                    let databases = fresh::<B>(context, "prove").await;
+                    for height in 1..=at {
+                        apply_height::<B>(&databases, height).await;
+                    }
+                    databases
+                }
+                let at = planted.height();
+                let plan = FoldPlan::new(at, at, true);
+                let databases = proved::<Any>(&context, at).await;
                 let db = databases.read().await;
-                let read = Any::read_back(&db, &plan.keys())
-                    .await
-                    .expect("any keeps keyed state");
-                assert_eq!(plan.judge(read).mismatch, Some(departure));
+                assert_eq!(any_backend::prove(&db, &plan).await, Err(any));
+                let databases = proved::<Current>(&context, at).await;
+                let db = databases.read().await;
+                assert_eq!(current_backend::prove(&db, &plan).await, Err(current));
             });
         }
     }
 
-    /// A planted workload fault is removed when the control that planted it
-    /// panics, so it cannot reach a later test on the same thread.
+    /// Every append-only read-back that reads a write reads it back through
+    /// the database's own reads, once: the index of immutable standard and
+    /// the locations of keyless standard.
     #[test]
-    fn a_planted_workload_is_removed_when_its_control_panics() {
+    fn append_only_read_backs_read_through_the_database() {
+        deterministic::Runner::default().start(|context| async move {
+            async fn reads<B: Backend>(context: &deterministic::Context) -> usize {
+                let before = plant::reads_through();
+                for sweep in [true, false] {
+                    let prefix = format!("through-{sweep}");
+                    read_backs::<B>(context, &prefix, 4, |height| {
+                        FoldPlan::new(height, height, sweep)
+                    })
+                    .await;
+                }
+                plant::reads_through() - before
+            }
+            assert_eq!(reads::<ImmutableStandard>(&context).await, 8);
+            assert_eq!(reads::<KeylessStandard>(&context).await, 8);
+            assert_eq!(reads::<Any>(&context).await, 0);
+        });
+    }
+
+    /// A planted fault is removed when the control that planted it panics, so
+    /// it cannot reach a later test on the same thread.
+    #[test]
+    fn a_planted_fault_is_removed_when_its_control_panics() {
         let unwound = std::panic::catch_unwind(|| {
             let _planted = plant::arm(plant::Workload::CounterAbove(1));
+            let _observed = plant::observe(plant::Observed::RootCorrupted(1));
             assert!(plant::workload(1).is_some());
             panic!("a control fails");
         });
         assert!(unwound.is_err());
         assert_eq!(plant::workload(1), None);
+        assert_eq!(plant::corrupted_root(1, Digest::EMPTY), None);
     }
 
-    /// The closed form judges every key it reads, in order, and a read that
-    /// returns another number of values than keys.
+    /// The closed form judges the accounts' total before any key, then every
+    /// key it reads, in order, then the proofs, and a read that returns
+    /// another number of values than keys.
     #[test]
     fn the_closed_form_judges_every_key() {
         let plan = FoldPlan::new(2, 3, false);
+        let fixed: Vec<Digest> = iter::once(counter_key())
+            .chain((0..ACCOUNTS).map(account_key))
+            .chain((0..POOL).map(pool_key))
+            .collect();
         assert_eq!(
             plan.keys(),
-            vec![counter_key(), height_key(2), height_key(3)]
+            [fixed.clone(), vec![height_key(2), height_key(3)]].concat()
         );
         assert_eq!(
             FoldPlan::new(2, 0, true).keys(),
-            vec![counter_key(), height_key(1), height_key(2)]
+            [fixed, vec![height_key(1), height_key(2)]].concat()
         );
-        let judged = |values: [Option<u64>; 3]| {
-            plan.judge(Ok(values.map(|value| value.map(u64_to_digest)).to_vec()))
-                .mismatch
+        let correct: Vec<Option<u64>> = plan.expected().map(|(_, value)| value).collect();
+        let judged = |values: &[Option<u64>], proved: Result<(), String>| {
+            plan.judge(
+                Ok(values
+                    .iter()
+                    .map(|value| value.map(u64_to_digest))
+                    .collect()),
+                proved,
+            )
+            .mismatch
+        };
+        let with = |index: usize, value: Option<u64>| {
+            let mut values = correct.clone();
+            values[index] = value;
+            values
         };
         let departure = |key, expected, found: Option<u64>| {
             Some(FoldMismatch::Value {
@@ -1206,28 +2106,82 @@ mod tests {
                 found: found.map(u64_to_digest),
             })
         };
-        assert_eq!(judged([Some(2), Some(2), None]), None);
+        assert_eq!(judged(&correct, Ok(())), None);
         assert_eq!(
-            judged([Some(3), Some(2), None]),
+            judged(&with(0, Some(3)), Ok(())),
             departure(FoldKey::Counter, Some(2), Some(3))
         );
+        let account = balance(2, 2);
         assert_eq!(
-            judged([Some(2), None, None]),
-            departure(FoldKey::Height(2), Some(2), None)
+            judged(&with(3, account.map(|balance| balance + 1)), Ok(())),
+            Some(FoldMismatch::Conservation {
+                found: ACCOUNTS * INITIAL_BALANCE + 1
+            })
         );
         assert_eq!(
-            judged([Some(2), Some(2), Some(3)]),
+            judged(&with(3, None), Ok(())),
+            departure(FoldKey::Account(2), account, None)
+        );
+        assert_eq!(
+            judged(&with(6, Some(9)), Ok(())),
+            departure(FoldKey::Pool(1), Some(2), Some(9))
+        );
+        assert_eq!(
+            judged(&with(9, Some(3)), Ok(())),
             departure(FoldKey::Height(3), None, Some(3))
         );
         assert_eq!(
-            plan.judge(Ok(vec![None])).mismatch,
-            Some(FoldMismatch::Read("1 values for 3 keys".to_string()))
+            judged(&with(0, Some(3)), Err("forged".to_string())),
+            departure(FoldKey::Counter, Some(2), Some(3))
+        );
+        assert_eq!(
+            judged(&correct, Err("forged".to_string())),
+            Some(FoldMismatch::Proof("forged".to_string()))
+        );
+        assert_eq!(
+            plan.judge(Ok(vec![None]), Ok(())).mismatch,
+            Some(FoldMismatch::Read("1 values for 10 keys".to_string()))
         );
         assert_eq!(
             departure(FoldKey::Height(3), None, Some(3))
                 .expect("a departure")
                 .to_string(),
             "the height key of 3 held 3, expected nothing"
+        );
+        assert_eq!(
+            FoldMismatch::Conservation { found: 7 }.to_string(),
+            "the accounts held 7 together, expected 4000000"
+        );
+    }
+
+    /// The closed form of an append-only log judges its size first, then the
+    /// proven writes, then the writes read back.
+    #[test]
+    fn the_closed_form_judges_every_write() {
+        let plan = FoldPlan::new(2, 2, true);
+        let writes = |values: [u64; 2]| values.map(|value| Some(u64_to_digest(value))).to_vec();
+        let judged = |size, proved, values| {
+            plan.judge_writes(size, 1, Ok((writes(proved), writes(values))))
+                .mismatch
+        };
+        assert_eq!(judged(5, [2, 3], [2, 3]), None);
+        assert_eq!(
+            judged(7, [2, 3], [2, 3]),
+            Some(FoldMismatch::Log("7 operations, expected 5".to_string()))
+        );
+        let departure = |height, found| {
+            Some(FoldMismatch::Value {
+                key: FoldKey::Write(height),
+                expected: Some(height + 1),
+                found: Some(u64_to_digest(found)),
+            })
+        };
+        assert_eq!(judged(5, [2, 4], [2, 9]), departure(2, 4));
+        assert_eq!(judged(5, [2, 3], [9, 3]), departure(1, 9));
+        assert_eq!(
+            plan.judge_writes(5, 2, Ok((writes([3, 4]), Vec::new())))
+                .mismatch,
+            Some(FoldMismatch::Proof("2 writes proved of 1".to_string()))
         );
     }
 

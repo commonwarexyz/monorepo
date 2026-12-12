@@ -115,8 +115,9 @@ produces, and on whether a block verifies.
 
 - **R1 — Focused fuzz targets.** The feature MUST expose independently runnable libFuzzer targets
   for Twins safety over the standard marshal, Twins safety over the coding marshal, restart
-  recovery, database-adapter coverage under restart recovery, rollback over every database
-  adapter, late-joiner state sync, database-set state sync, and the Stateful probe protocol.
+  recovery, database-adapter coverage under restart recovery, the same under clogs and slow
+  links, rollback over every database adapter, late-joiner state sync, database-set state sync,
+  and the Stateful probe protocol.
   Targets MAY share library machinery, but each distinct search space MUST retain its own corpus so
   progress in one does not displace inputs for another.
 - **R2 — Thin targets.** Every fuzz-target file MUST only instantiate libFuzzer and invoke a
@@ -185,7 +186,10 @@ produces, and on whether a block verifies.
 - **R16 — Self-contained.** The feature MUST NOT depend on `commonware-consensus-fuzz-*`. The twins
   driver and channel-splitting logic are re-derived in `glue/fuzz` from the published crates. The
   corresponding code in `consensus/fuzz` is a reference to model on, not a dependency, and this
-  duplication is deliberate.
+  duplication is deliberate. There is one exception (R28): the clogged database-adapter target
+  uses the consensus fuzzers' clogs and slow links from `commonware-consensus-fuzz-core` as they
+  are, through an optional dependency that only its feature enables. Every other target builds
+  without it.
 - **R17 — Non-blocking peer policy.** Simulated networks carrying adversarial traffic MUST set
   `disconnect_on_block` to `false` so blocking one peer does not prevent the harness from continuing
   to explore later faulty messages.
@@ -201,7 +205,10 @@ produces, and on whether a block verifies.
   requirement.
 - **R19 — Adapter-correct workload.** The fuzz application MUST respect the selected database
   model: immutable adapters receive only fresh-key inserts, keyless adapters receive appends, and
-  compact adapters are not assumed to support historical reads. Every proposed or verified block
+  compact adapters are not assumed to support historical reads. The keyed adapters, `any` and
+  `current`, receive updates and deletes: each block bumps a counter, records its height, moves a
+  balance between two of a fixed set of accounts, and inserts, deletes, or re-inserts one key of a
+  small pool, each a function of the height. Every proposed or verified block
   MUST commit to the selected adapter's exact sync target. For `current`, the application MUST
   additionally commit to and verify the canonical state root separately because its sync target
   covers the operations root and range rather than the canonical root. Application behavior MUST
@@ -224,7 +231,7 @@ produces, and on whether a block verifies.
   deterministic restart driver, the real Stateful stack, and the safety predicates through a
   statically dispatched, harness-local backend abstraction. Adapter-specific
   code MUST be limited to database types and configuration, valid batch operations, sync-target
-  construction, canonical-commitment extraction, and reading back the keyed workload's state for
+  construction, canonical-commitment extraction, and reading back the workload's state for
   I14. The feature MUST NOT duplicate the complete
   runner or node stack for each adapter or add dynamic dispatch to the path through the Stateful
   actor and its adapter; the only erasure is the one R23 places at the consensus boundary.
@@ -277,6 +284,25 @@ produces, and on whether a block verifies.
   Every run MUST report whether its rollback staged and whether it was superseded. A run whose
   rollback did not stage is vacuous. A vacuous run, and a run that staged but was not superseded
   before the timeout, are reported and are not failures.
+- **R28 — Clogs and slow links.** The clogged database-adapter target MUST run the
+  database-adapter target's run (§7.2) with two time-based environment faults at the channel
+  layer, drawn from its input (§7.7):
+  - clogs, which hold what one node sends or receives for a while and then deliver it in arrival
+    order;
+  - slow links, which give every directed pair a speed class for the whole run, with short spells
+    of extra latency on some pairs. Spells swap a pair's link out and back in, and a message sent
+    during a swap is dropped. So a spell is a delay plus a short loss at its start and at its end.
+
+  These are the only faults that change delivery by time rather than by the view a message names.
+  No other target arms them: the Twins targets and the rollback target keep their view-derived
+  routing (§11). R8, R12 and R16's exception apply:
+  - no progress is asserted;
+  - all four identities are correct, and at most one is down at a time;
+  - the faults are the consensus fuzzers' own (R16).
+
+  Every run MUST report how many messages a clog held and how many links the slow plan changed. A
+  run whose plans held or slowed nothing is not a failure and is not unmeasured: a clog can start
+  after a fast run has ended.
 
 ## 4. Properties
 
@@ -327,7 +353,7 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 - `app.rs` — the correct application and the faulty application.
 - `backend.rs` — statically dispatched database types, configurations, valid workload operations,
   the shared commitment with its conversion to each adapter's sync target, and the closed form of
-  the keyed workload with its read-back (I14).
+  the workloads with their read-backs (I14).
 - `probe.rs` — deterministic Probe topology, adversarial event driver, global source-state model,
   and Probe-specific oracles.
 - `state_sync.rs` — the late-joiner driver of R25.
@@ -337,6 +363,8 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   configuration, and the phase loop that crashes and recovers the runtime.
 - `rollback.rs` — the rollback driver of §7.6: the plan and its decoding, the leader lookup, the
   view-scoped partition, the leader's crash, and the report of whether the rollback staged.
+- `net_faults.rs` — the clogged database-adapter target of §7.7: its input, the two plans drawn
+  from it, the hooks through which the network and the channels take them, and its report.
 - `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart,
   database-adapter, and rollback targets.
 - `invariants.rs` — the checks in §8.
@@ -347,6 +375,7 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_twins_coding.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts_db.rs`
+- `glue/fuzz/fuzz_targets/stateful_cert_mock_restarts_db_clog.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_rollback_db.rs`
 - `glue/fuzz/fuzz_targets/stateful_cert_mock_state_sync.rs`
 - `glue/fuzz/fuzz_targets/stateful_db_sync.rs`
@@ -371,6 +400,8 @@ The existing infrastructure must be reused as much as possible.
 - The deterministic runtime and its storage, from `commonware_runtime::deterministic`.
 - The database-set traits and QMDB adapters in `glue::stateful::db`, and the QMDB implementations
   they wrap in `commonware_storage::qmdb`.
+- The consensus fuzzers' clogs (`clog`) and slow links (`slow`), from
+  `commonware-consensus-fuzz-core`, for the clogged database-adapter target only (R16, R28).
 - The parts of `commonware_glue::simulate`, behind the `test-utils` feature, that fit. Note the
   limit: that harness keys engines one-per-identity and does not split channels, so it cannot host
   Twins and is not the driver.
@@ -419,7 +450,10 @@ target contains none either: its partition and its leader's crash are environmen
 Crash and restart of correct identities is an environment fault, not adversarial behaviour; it is
 specified in §7. So is the rollback partition (§7.6): it drops some messages that `L` sends
 and, when the plan confines `P`, some votes that `P` sends. It never alters a message, and never
-sends one to an identity the engine did not address.
+sends one to an identity the engine did not address. So are the clogs and slow links of the
+clogged database-adapter target (§7.7). They delay messages, and a spell's swap drops the
+messages sent during it. They never alter a message, and never send one to an identity the
+engine did not address.
 
 ## 7. Run structures
 
@@ -457,7 +491,8 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    partitions are retained, forcing reconciliation and lazy recovery.
 3. **Measurement.** The run ends when every correct node applies the required heights or the bounded
    timeout expires. I1-I4 and I9 are checked using the same observations and predicates as
-   before, and I14 for the `any` and `current` adapters. A stalled run is not a liveness failure.
+   before, and I14 for every adapter but the compact ones. A stalled run is not a liveness
+   failure.
 4. **Durability.** Every storage sync of an engine waits 16 scheduler turns before it reaches
    storage, so a crash can land while one is in flight; a restart aborts the engine and awaits its
    task before the partitions reopen; I13 is checked.
@@ -514,7 +549,7 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    anchor, nothing is left to advance through, and the set is reopened there. Otherwise a runtime
    crash comes in a second pass (step 5), and the set is then rewound to the anchor and advanced
    again. Every re-executed height MUST reproduce the recorded targets and roots. The synced
-   set's members that hold the keyed workload are read back (I14) after convergence, after the
+   set's members whose adapter is not compact are read back (I14) after convergence, after the
    prune, after every re-executed height, and after every reopen. The serving and divergent sets
    are not read.
 5. **Crash.** A height above the anchor and a crash point are drawn from the runtime RNG. The
@@ -565,7 +600,7 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    from `O1` and `O2` only for the views of the target term.
 4. **Measurement.** The run ends when every node has applied the required heights in views
    after the target term, or when the bounded timeout expires. I1-I4, I9 and I13 are checked as
-   in §7.2, and I14 for the `any` and `current` adapters. A stalled run is not a liveness
+   in §7.2, and I14 for every adapter but the compact ones. A stalled run is not a liveness
    failure.
 5. **Report.** The rollback **staged** if all of these hold:
    - `L` sent its notarize vote for a proposal of `v`;
@@ -575,6 +610,37 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 
    It was **superseded** if it staged and `O1` or `O2` applied a height in a view after the
    target term. The report also counts the messages the filter withheld.
+
+### 7.7 Clogged database-adapter target
+
+1. **Setup.** As in §7.2. The input decodes from all of its bytes exactly as the database-adapter
+   target's does, and two plans are drawn beside it from its tail, from disjoint bytes:
+   - the slow plan, from the last 16 bytes;
+   - the clog plan, from the 16 bytes before them.
+
+   An input no longer than the database-adapter input's minimum size has neither plan, and one at
+   most 16 bytes longer has no clog plan. So the empty input runs the database-adapter target's
+   baseline, without faults.
+2. **Faults.**
+   - The clog plan is empty for half of the inputs and otherwise holds one to three clogs. Each
+     holds what one node sends, receives, or both, from a start to an end within 10 s of the
+     network's start: the consensus fuzzers draw it for a 30 s fault phase, and the start and the
+     length of every clog are divided by 3 (a length is at least 1 ms), because a restart run ends
+     within about 10 s. The clogs keep their strict order of start and of end (two that end
+     together may end up to 1 ns apart). A held message waits at its receiver and is delivered,
+     in arrival order, when no clog holds it any longer.
+   - The slow plan gives each directed pair one of four classes of added latency and jitter (the
+     marshal classes, up to 300 ms / 59 ms more than the 10 ms / 1 ms link), for the whole run.
+     It also gives some pairs spells of up to 5 s more latency, each lasting 5 to 100 ms and
+     starting within 30 s.
+
+   There is no GST: nothing heals, and nothing is required to progress. A restart re-registers
+   the node's channels behind the same clogs. No other link change happens in the run, so a
+   spell never meets another one.
+3. **Measurement.** As in §7.2: I1-I4, I9 and I13 are checked, and I14 for every adapter but the
+   compact ones. A stalled run is not a liveness failure.
+4. **Report.** The run's report, plus the messages the clogs held and the links the slow plan
+   changed (class links and spell links).
 
 ## 8. Invariants (must hold at the measurement point)
 
@@ -586,9 +652,9 @@ to every target. I7-I8 apply to the probe target. I9 applies to every cluster ta
 I10 to the state-sync target, and I11 to the database-set target. I12 applies to the probe target
 and to every cluster target. I13 applies to the restart, database-adapter, state-sync, and
 rollback targets. I14 applies to correct nodes in the Twins, restart, database-adapter,
-state-sync, and rollback targets whose adapter is `any` or `current`, and to the members of
-those adapters in the database-set target. The immutable, keyless, and compact adapters keep no
-keyed state that the workload of R19 can read back, so they read nothing.
+state-sync, and rollback targets whose adapter is `any`, `current`, immutable standard, or
+keyless standard, and to the members of those adapters in the database-set target. The compact
+adapters support no historical reads (R19), so they read nothing.
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
@@ -691,25 +757,43 @@ keyed state that the workload of R19 can read back, so they read nothing.
   The first delivery after the start MUST be at least `marshal_durable + 1`, or 0 when
   `marshal_durable` is absent, and at most `max_inflight + 1`, or 0 when there is no
   `max_inflight`.
-- **I14 — Applied-state fold.** The keyed workload of `any` and `current` writes, at height `k`,
-  the counter key with the counter's value plus the transition's bump, and the height key of `k`
-  with `k`. Every correct block applies the bump 1, so a node that applied height `h` MUST hold
-  the counter key with `h`, the height key of every `k` in `1..=h` with `k`, and no height key of
-  `h + 1..=m`, where `m` is the highest height the node applied before. This closed form is a
-  function of `h` alone. A fold over a node's `finalized` calls is not the model: those calls
-  skip the heights a peer sync brings in and repeat heights after a crash. The observable is the
-  value `get` returns for each key, read by the correct application in `finalized` while the
-  database holds exactly height `h`, and recorded with the height. Every application of a height
-  reads the counter, the height key of `h`, and the height keys of `h + 1..=m`; the first
-  application after each start, and every application of a height that is a power of two, read
-  every height key of `1..=h`. A read that fails, a counter or a height key of `1..=h` that is
-  absent or holds another value, and a height key of `h + 1..=m` that is present each violate
-  I14. In the database-set target the same closed form holds for every synced member that keeps
-  the keyed workload, at every point §7.5 names, with every height key of `1..=h` read and the
-  absent keys running to the newest height the serving set applied. The canonical root
-  authenticates the operation log but not the index that `get` searches, so a key the index lost
-  or kept after a rewind leaves every root, and with it I2, unchanged. A state that every correct
-  node holds identically wrong is invisible to I2; I14 checks it against the model.
+- **I14 — Applied-state fold.** The keyed workload of `any` and `current` writes, at height `k`:
+  the counter key with the counter's value plus the transition's bump; the height key of `k`
+  with `k`; at height 1, every one of four account keys with a fixed opening balance, and above
+  it, a transfer of an amount that depends on `k` from one account to another, both named by
+  `k`; and one key of a pool of three, chosen by `k`, which the workload inserts with the value
+  `k` and deletes in turn, so each pool key is inserted, deleted, and re-inserted with a new
+  value. Every correct block applies the bump 1, so a node that applied height `h` MUST hold the
+  counter key with `h`, every account with its balance after the transfers of `2..=h`, the four
+  together with four opening balances, every pool key with the value of its last insert at or
+  below `h` or absent if a delete followed it, the height key of every `k` in `1..=h` with `k`,
+  and no height key of `h + 1..=m`, where `m` is the highest height the node applied before.
+  The append-only workloads write, at height `k`, one value, `k` plus the bump, under a fresh
+  key or as an append, and commit: a node of immutable or keyless standard that applied `h` MUST
+  hold that value in the write at location `2k - 1` for every `k` in `1..=h` its log retains,
+  and exactly `2h + 1` operations. These closed forms are functions of `h` alone. A fold over a
+  node's `finalized` calls is not the model: those calls skip the heights a peer sync brings in
+  and repeat heights after a crash. The observable is the value the database's own reads return
+  for each key or write, read by the correct application in `finalized` while the database holds
+  exactly height `h`, and recorded with the height. On `any` and `current`, every application
+  of a height reads the counter, the accounts, the pool, the height key of `h`, and the height
+  keys of `h + 1..=m`. On immutable and keyless standard, every application of a height reads
+  the write of `h`, proven against the database's root, and the log's size. The compact
+  adapters read nothing back. The first application after each start, and every application
+  of a height that is a power of two, sweep: they read every height key, or every retained
+  write, of `1..=h`, and the keyed adapters then prove what they read against the database's
+  root. On `any` the sweep proves every operation from the inactivity floor to the tip and
+  folds them into the state they leave, which MUST equal the closed form's whole state, no key
+  more or less; on `current` it proves each key the closed form holds against the canonical
+  root, and finds no proof for each key it does not hold. A read or a proof that fails, accounts
+  whose total is not the opening total, a key or write the closed form holds that is absent or
+  holds another value, a key it does not hold that is present, and a log of another size each
+  violate I14. In the database-set target the same closed forms hold for every synced member
+  that keeps history, at every point §7.5 names, each read a sweep, with the absent keys running
+  to the newest height the serving set applied. The canonical root authenticates the operation
+  log but not the index that `get` searches, so a key the index lost or kept after a rewind
+  leaves every root, and with it I2, unchanged. A state that every correct node holds
+  identically wrong is invisible to I2; I14 checks it against the model.
 
   An I14 failure while I1 and I2 pass means every correct node holds the same wrong state, so the
   model or the system under test is wrong. It is reported as a candidate defect once it
@@ -790,12 +874,22 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    a static history, a moving tip, and peers that answer almost only from the divergent set, and
    keep the fuzzer-found input whose final served height went unannounced as a fixed regression
    case for the terminal-tip rule of §7.5. The rollback scenarios pin the empty input and three
-   fixed inputs. Each of them stages its rollback and sees it superseded.
+   fixed inputs. Each of them stages its rollback and sees it superseded. The clogged
+   database-adapter scenarios pin the empty input, which runs without faults, and seven faulted
+   inputs:
+   - six explicit plans, one for each adapter, whose clogs and spells all fall early in the run;
+   - one decoded input whose scaled clog plan holds messages.
+
+   Each explicit plan runs with pruning, holds messages, slows links by class, installs spells,
+   and restarts nodes. Each reads state back (I14), except over the compact adapters, which have
+   none to read. The plan over `any` also moves its oldest retained height. A run without plans
+   measures exactly what the database-adapter target measures on the same input.
 
 6. **The fuzz targets build.**
    `cargo +nightly fuzz build --fuzz-dir glue/fuzz <target>` completes with no warnings and no
    errors for `stateful_cert_mock_twins`, `stateful_cert_mock_twins_coding`,
-   `stateful_cert_mock_state_sync`, and `stateful_db_sync` (acceptance criterion 1). The coding
+   `stateful_cert_mock_state_sync`, `stateful_cert_mock_restarts_db_clog`, and `stateful_db_sync`
+   (acceptance criterion 1). The coding
    target is built with only its own feature enabled, so the standard targets are confirmed not
    to pull in the erasure coding stack.
 
@@ -827,7 +921,7 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    I14 (`fold_checks`, `fold_keys`; the database-set target reports `read_backs`). Across the
    suite every one of these counts MUST be above zero. A run that stalled and measured nothing
    MUST be reported as unmeasured, with its reason, and never counted as passing; a cluster run
-   over `any` or `current`, and a database-set run whose set holds one of them, with no I14
+   over an adapter that is not compact, and a database-set run whose set holds one, with no I14
    read-back is unmeasured too.
 
    As a negative control, an auditor perturbs the database root observed for one correct engine at
@@ -837,13 +931,16 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    earlier. `invariants.rs` MUST NOT be changed for this control: the defect is introduced at the
    observation boundary, not in the check.
 
-   I14 has three negative controls of its own, each a test-only fault that no fuzz input can
-   reach. The shared workload writes the counter one above its value at one height, or skips the
-   height key at one height, on every node: every correct node then holds the same wrong state,
-   so I1 and I2 pass and I14 fails, in a cluster target and in the database-set target, where the
-   serving and synced sets agree and I11 passes too. The value one engine reads at one height is
-   perturbed after the read, at the observation boundary: I14 fails, I1 and I2 pass, and
-   `invariants.rs` is unchanged.
+   I14 has negative controls of its own, each a test-only fault that no fuzz input can reach.
+   The shared workload, at one height and on every node, writes the counter one above its
+   value, skips the height key, debits a transfer without crediting it, keeps a pool key it
+   should delete, skips a pool key's re-insert, or writes an append-only value one above the
+   correct one: every correct node then holds the same wrong state, so I1 and I2 pass and I14
+   fails, with the accounts' total for the transfer, in a cluster target and in the
+   database-set target, where the serving and synced sets agree and I11 passes too. At the
+   observation boundary, after the database answered, the value one engine reads at one height
+   is perturbed, or the root its proofs are checked against has one byte flipped: I14 fails, I1
+   and I2 pass, and `invariants.rs` is unchanged.
 
 Passing steps 1-7, plus the negative control in step 8, constitutes acceptance of this
 specification.
@@ -867,6 +964,12 @@ reference implementation and may change without amending this document.
   split MUST derive the view from the message itself rather than from ambient state, so that
   routing a message never depends on when it is routed. Channels whose traffic carries no
   determinable view MUST follow the single stated rule required by A1.
+- **Clogs and slow links.** They change delivery by time, never by view, and only in the clogged
+  database-adapter target. Their hooks sit in the network and channel construction every target
+  shares, and do nothing unless that target armed a plan on the run's thread. In a build without
+  its feature, they are not compiled at all. A clog holds messages at the receivers and leaves
+  the links as they are. A slow link replaces the link the harness installs. Neither changes a
+  message or its recipients.
 - **Rollback partition.** The rollback partition is not a split. It filters what `L` sends on
   every view-addressable channel and, when the plan confines `P`, `P`'s notarize and finalize
   votes. It narrows the recipients of such a message whose view lies in the target term, and

@@ -25,6 +25,7 @@ dkg-state-sync = [ "dkg" ]
 stateful-all = [
 	"stateful-cert-mock-restarts",
 	"stateful-cert-mock-restarts-db",
+	"stateful-cert-mock-restarts-db-clog",
 	"stateful-cert-mock-rollback-db",
 	"stateful-cert-mock-state-sync",
 	"stateful-cert-mock-twins",
@@ -41,6 +42,10 @@ mocks = [
 dkg = [ "mocks" ]
 stateful-cert-mock-restarts = [ "mocks" ]
 stateful-cert-mock-restarts-db = [ "mocks" ]
+stateful-cert-mock-restarts-db-clog = [
+	"dep:commonware-consensus-fuzz-core",
+	"stateful-cert-mock-restarts-db",
+]
 stateful-cert-mock-rollback-db = [ "mocks" ]
 stateful-cert-mock-twins = [ "mocks" ]
 stateful-cert-mock-twins-coding = [ "dep:commonware-coding", "mocks" ]
@@ -66,6 +71,7 @@ commonware-broadcast.workspace = true
 commonware-codec.workspace = true
 commonware-coding = { workspace = true, optional = true }
 commonware-consensus = { workspace = true, features = ["mocks"] }
+commonware-consensus-fuzz-core = { path = "../../consensus/fuzz/experimental/core", optional = true }
 commonware-cryptography = { workspace = true, features = ["mocks"] }
 commonware-glue.workspace = true
 commonware-macros.workspace = true
@@ -159,6 +165,14 @@ bench = false
 name = "stateful_cert_mock_restarts_db"
 path = "fuzz_targets/stateful_cert_mock_restarts_db.rs"
 required-features = [ "stateful-cert-mock-restarts-db" ]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stateful_cert_mock_restarts_db_clog"
+path = "fuzz_targets/stateful_cert_mock_restarts_db_clog.rs"
+required-features = [ "stateful-cert-mock-restarts-db-clog" ]
 test = false
 doc = false
 bench = false

@@ -1,0 +1,555 @@
+//! Compound runs of the end-to-end disrupter
+//! (`exp_marshal_e2e_standard_deferred_cert_mock_compound` and
+//! `exp_marshal_e2e_coding_cert_mock_compound`): clogs, slow links and one
+//! crash stacked on one run, coordinated by the fault budget.
+//!
+//! The input is a [`FaultEnvelope`] around [`MarshalDisrupterInput`]. Its third
+//! axis is a crash ([`Crash::draw`] over the envelope's crash stream), run as a
+//! `_crash` target runs it: a cut from the end of the lead-in, an honest node
+//! on a side without a quorum crashed and restarted on its own storage before
+//! GST, its votes and finalizations judged at the crash and at the restart
+//! (the durability bracket). A run with a crash or slow links lasts until GST,
+//! [`FAULT_PHASE`] after setup; every clog ends by then.
+//!
+//! Before the run `prepare` builds the run's [`FaultBudget`] of four
+//! validators and one tolerated fault, with its barrier at [`FAULT_PHASE`]:
+//! - an input with no axis gets reliable links, so the empty input runs the
+//!   fault-free baseline;
+//! - a run that checks only safety (a faulty application, or a sampled handoff,
+//!   lookahead or term length) enters [`Phase::SafetyOnly`] first;
+//! - the Byzantine node is a persistent fault; a crash makes its victim
+//!   [`Fault::Crashed`] until the restart and every node
+//!   [`Fault::Partitioned`] until GST, as does the input's own cut without a
+//!   crash; degraded links make the last node [`Fault::Slowed`] until GST; the
+//!   clogs and slow links go through [`FaultEnvelope::admit`].
+//!
+//! The runner records the restart ([`fault_budget::healed`]) and, at the
+//! heal, opens the budget's measured window (`progress::open_window`), which
+//! panics if a temporary fault is still recorded. A run that reaches its
+//! targets before GST without a crash or slow links ends without a heal and
+//! leaves the window closed.
+
+use super::{
+    Crash, Crashed, MarshalDisrupterInput,
+    app::ApplicationChoice,
+    coding_stack::CommitmentOf,
+    invariants::Liveness,
+    runner::{run_coding_disrupter, run_standard_disrupter},
+    twins::SchemeOf,
+};
+use commonware_consensus::{
+    marshal::mocks::harness::{LINK, NUM_VALIDATORS},
+    simplex::scheme::Scheme as SimplexScheme,
+};
+use commonware_consensus_fuzz_core::{
+    BYZANTINE_IDX, FAULT_PHASE, clog,
+    fault_budget::{self, Fault, FaultBudget, Lifetime, Phase},
+    fault_envelope::{Axes, CRASH_TAG, FaultEnvelope, Heal, grant},
+    simplex::Simplex,
+    slow,
+};
+use commonware_utils::{Faults as _, N3f1};
+use std::fmt;
+
+/// What one compound run did, read at its end.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    /// The axes of the run.
+    pub axes: Axes,
+    /// The crash of the run, if the budget admitted one.
+    pub crash: Option<Crash>,
+    /// The messages the clogs held.
+    pub held: usize,
+    /// The links the slow plan changed before GST: the slower class links and
+    /// every link a spell installed. With degraded links the degraded pairs
+    /// count too, as their links differ from the default.
+    pub slowed: usize,
+    /// The validators the budget recorded as faulty before GST.
+    pub faulty_before_gst: usize,
+    /// The budget at the end of the run.
+    pub budget: FaultBudget,
+}
+
+impl fmt::Display for Report {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "axes={} crash={} held={} slowed={} faulty_before_gst={} {}",
+            self.axes,
+            self.crash.is_some(),
+            self.held,
+            self.slowed,
+            self.faulty_before_gst,
+            self.budget
+        )
+    }
+}
+
+/// The entry of `exp_marshal_e2e_standard_deferred_cert_mock_compound`: the
+/// standard deferred disrupter run of `envelope`'s input with its stacked
+/// faults (see the module documentation).
+pub fn fuzz_marshal_standard_compound<P: Simplex>(
+    envelope: FaultEnvelope<MarshalDisrupterInput>,
+) -> Report {
+    run(envelope, false, |input| {
+        let _ = run_standard_disrupter::<P>(input, None, None, None);
+    })
+}
+
+/// The entry of `exp_marshal_e2e_coding_cert_mock_compound`: the coding
+/// disrupter run of `envelope`'s input with its stacked faults.
+pub fn fuzz_marshal_coding_compound<P>(envelope: FaultEnvelope<MarshalDisrupterInput>) -> Report
+where
+    P: Simplex,
+    SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
+{
+    run(envelope, true, |input| {
+        let _ = run_coding_disrupter::<P>(input, false, None);
+    })
+}
+
+/// The run `f` of the prepared input; `coding` names the coding stack.
+pub(crate) fn run(
+    envelope: FaultEnvelope<MarshalDisrupterInput>,
+    coding: bool,
+    f: impl FnOnce(MarshalDisrupterInput),
+) -> Report {
+    let (envelope, crash, budget) = prepare(envelope, coding);
+    run_prepared(envelope, crash, budget, f)
+}
+
+/// The run of [`run`] after [`prepare`].
+fn run_prepared(
+    envelope: FaultEnvelope<MarshalDisrupterInput>,
+    crash: Option<Crash>,
+    budget: FaultBudget,
+    f: impl FnOnce(MarshalDisrupterInput),
+) -> Report {
+    let axes = envelope.axes;
+    let faulty_before_gst = budget.faulty();
+    let (held, slowed, budget) = envelope.run(budget, |inner| {
+        Crashed { inner, crash }.run(f);
+        let slowed = slow::log()
+            .iter()
+            .filter(|call| {
+                call.spell.is_some()
+                    || (!call.after_gst
+                        && (call.latency, call.jitter) != (LINK.latency, LINK.jitter))
+            })
+            .count();
+        let budget = fault_budget::peek().expect("the budget is armed");
+        (clog::held_this_run(), slowed, budget)
+    });
+    Report {
+        axes,
+        crash,
+        held,
+        slowed,
+        faulty_before_gst,
+        budget,
+    }
+}
+
+/// Whether the disrupter run of `input` checks progress: as the runners
+/// decide it for the plain disrupter.
+fn liveness(input: &MarshalDisrupterInput, coding: bool) -> Liveness {
+    if !coding && input.application == ApplicationChoice::Faulty {
+        return Liveness::SafetyOnly;
+    }
+    Liveness::sampled(input.handoff, input.optimistic_views, input.term_length)
+}
+
+/// The run's crash and budget, with every planned fault asked for; the
+/// envelope keeps the clogs and slow links the budget grants.
+pub(crate) fn prepare(
+    mut envelope: FaultEnvelope<MarshalDisrupterInput>,
+    coding: bool,
+) -> (
+    FaultEnvelope<MarshalDisrupterInput>,
+    Option<Crash>,
+    FaultBudget,
+) {
+    let n = NUM_VALIDATORS as usize;
+    let until_gst = Lifetime::Temporary {
+        heal_by: FAULT_PHASE,
+    };
+    // An input with no axis runs the fault-free baseline: the inner decoder
+    // gives the empty input degraded links, which are a fault.
+    if envelope.axes.bits() == 0 {
+        envelope.inner.degraded_network = false;
+    }
+    let input = &envelope.inner;
+    let mut budget = FaultBudget::new(n, N3f1::max_faults(n) as usize).with_barrier(FAULT_PHASE);
+    if liveness(input, coding) == Liveness::SafetyOnly {
+        budget.enter(Phase::SafetyOnly);
+    }
+    grant(
+        &mut budget,
+        BYZANTINE_IDX,
+        Fault::Byzantine,
+        Lifetime::Persistent,
+    );
+
+    let crash = envelope
+        .third(CRASH_TAG)
+        .and_then(|stream| Crash::draw(&stream))
+        .filter(|crash| {
+            let plan = crash.plan(&input.partition);
+            let restart = Lifetime::Temporary {
+                heal_by: plan.start + plan.isolate + plan.down,
+            };
+            budget.request(plan.victim, Fault::Crashed, restart) == fault_budget::Decision::Granted
+        });
+    if crash.is_some() || input.partition.set_partition().is_some() {
+        for node in 0..n {
+            grant(&mut budget, node, Fault::Partitioned, until_gst);
+        }
+    }
+    if input.degraded_network {
+        grant(&mut budget, n - 1, Fault::Slowed, until_gst);
+    }
+    envelope.admit(
+        &mut budget,
+        n,
+        Heal {
+            clogs_by: Some(FAULT_PHASE),
+            slow_by: FAULT_PHASE,
+        },
+    );
+    (envelope, crash, budget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::marshal::end_to_end::{HeightOffset, runner::seams};
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use commonware_consensus::{
+        Handoff,
+        simplex::ForwardPolicy,
+        types::{TermLength, ViewDelta},
+    };
+    use commonware_consensus_fuzz_core::{
+        SimplexCertificateMock, fault_envelope::Plans, strategy::StrategyChoice, utils::Partition,
+    };
+    use commonware_utils::TestRng;
+    use rand::Rng as _;
+    use std::{collections::BTreeMap, panic};
+
+    fn decode(data: &[u8]) -> FaultEnvelope<MarshalDisrupterInput> {
+        FaultEnvelope::arbitrary_take_rest(Unstructured::new(data)).expect("decodes")
+    }
+
+    fn bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut data = vec![0u8; len];
+        TestRng::new(seed).fill_bytes(&mut data);
+        data
+    }
+
+    /// The entry of the stack, with the restarts the run recorded.
+    fn entry(data: &[u8], coding: bool) -> (Report, usize) {
+        seams::reset();
+        let report = if coding {
+            fuzz_marshal_coding_compound::<SimplexCertificateMock>(decode(data))
+        } else {
+            fuzz_marshal_standard_compound::<SimplexCertificateMock>(decode(data))
+        };
+        let restarts = seams::take_trace()
+            .into_iter()
+            .filter(|event| matches!(event, seams::Event::Restarted(..)))
+            .count();
+        (report, restarts)
+    }
+
+    /// The checked disrupter input of the runner's tests: single-view terms,
+    /// no lookahead, handoff `Wait`, the always-accepting application.
+    fn checked(raw_bytes: Vec<u8>, required_containers: u64) -> MarshalDisrupterInput {
+        MarshalDisrupterInput {
+            raw_bytes,
+            required_containers,
+            term_length: TermLength::ONE,
+            optimistic_views: ViewDelta::zero(),
+            handoff: Handoff::Wait,
+            height_offset: HeightOffset::Zero,
+            application: ApplicationChoice::AlwaysAccept,
+            degraded_network: false,
+            partition: Partition::Connected,
+            strategy: StrategyChoice::AnyScope,
+            forwarding: ForwardPolicy::Disabled,
+        }
+    }
+
+    /// The disrupter run of the stack, without the entry's prints.
+    fn stack(input: MarshalDisrupterInput, coding: bool) {
+        if coding {
+            let _ = run_coding_disrupter::<SimplexCertificateMock>(input, false, None);
+        } else {
+            let _ = run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
+        }
+    }
+
+    fn checked_run(seed: u64, coding: bool) -> (Report, usize) {
+        let data = bytes(seed, 64);
+        let envelope = FaultEnvelope::new(checked(data.clone(), 3), Plans::of(&data, 0));
+        seams::reset();
+        let report = run(envelope, coding, |input| stack(input, coding));
+        let restarts = seams::take_trace()
+            .into_iter()
+            .filter(|event| matches!(event, seams::Event::Restarted(..)))
+            .count();
+        (report, restarts)
+    }
+
+    /// Seeds whose plans stack all three axes, each firing on both stacks with
+    /// the checked input.
+    const PINNED: [u64; 3] = [30, 40, 76];
+
+    /// The empty input runs the fault-free baseline: no axis, reliable links
+    /// (the envelope clears the inner decoder's degraded links), no crash,
+    /// nothing held or slowed, no restart, and only the Byzantine node in the
+    /// budget. It reaches its targets before GST, so the window never opens.
+    #[test]
+    fn the_empty_input_runs_the_fault_free_baseline() {
+        for coding in [false, true] {
+            let (envelope, crash, budget) = prepare(decode(&[]), coding);
+            assert!(!envelope.inner.degraded_network && crash.is_none());
+            assert_eq!(budget.faulty(), 1);
+            assert_eq!(budget.faults(BYZANTINE_IDX), vec![Fault::Byzantine]);
+            assert!(budget.faults(NUM_VALIDATORS as usize - 1).is_empty());
+            let (report, restarts) = entry(&[], coding);
+            assert_eq!(report.axes, Axes::default());
+            assert_eq!(
+                (report.crash, report.held, report.slowed, restarts),
+                (None, 0, 0, 0),
+                "coding={coding}"
+            );
+            assert_eq!(report.faulty_before_gst, 1, "{report}");
+        }
+    }
+
+    /// Each pinned run arms all three axes, and each fires: the clogs hold
+    /// messages, the slow classes change links, the victim crashes and restarts
+    /// once (its durability bracket judged at the crash and at the restart,
+    /// which the restart event follows). More than `f` validators are faulty
+    /// before GST, and the measured window opens with only the Byzantine node
+    /// faulty.
+    #[test]
+    fn every_stacked_axis_fires_on_the_pinned_inputs() {
+        for coding in [false, true] {
+            for seed in PINNED {
+                let (report, restarts) = checked_run(seed, coding);
+                assert_eq!(
+                    report.axes,
+                    Axes::new(Axes::CLOG | Axes::SLOW | Axes::THIRD)
+                );
+                assert!(report.crash.is_some() && restarts == 1, "{report}");
+                assert!(report.held > 0 && report.slowed > 0, "{report}");
+                assert!(report.faulty_before_gst > 1, "{report}");
+                assert_eq!(report.budget.phase(), Phase::MeasuredProgress, "{report}");
+                assert_eq!(report.budget.faulty(), 1, "{report}");
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_inputs_measure_as_pinned() {
+        let rows = |coding| -> Vec<String> {
+            std::iter::once(entry(&[], coding))
+                .chain(PINNED.map(|seed| checked_run(seed, coding)))
+                .map(|(report, restarts)| format!("{report} restarts={restarts}"))
+                .collect()
+        };
+        assert_eq!(
+            rows(false),
+            [
+                "axes=none crash=false held=0 slowed=0 faulty_before_gst=1 \
+                 phase=pre-gst faulty=1/4 f=1 granted=1 refused=0 restarts=0",
+                "axes=clog+slow+third crash=true held=137 slowed=13 faulty_before_gst=4 \
+                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 restarts=1",
+                "axes=clog+slow+third crash=true held=98 slowed=14 faulty_before_gst=4 \
+                 phase=measured-progress faulty=1/4 f=1 granted=12 refused=0 restarts=1",
+                "axes=clog+slow+third crash=true held=390 slowed=13 faulty_before_gst=4 \
+                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 restarts=1",
+            ]
+        );
+        assert_eq!(
+            rows(true),
+            [
+                "axes=none crash=false held=0 slowed=0 faulty_before_gst=1 \
+                 phase=pre-gst faulty=1/4 f=1 granted=1 refused=0 restarts=0",
+                "axes=clog+slow+third crash=true held=4 slowed=13 faulty_before_gst=4 \
+                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 restarts=1",
+                "axes=clog+slow+third crash=true held=77 slowed=14 faulty_before_gst=4 \
+                 phase=measured-progress faulty=1/4 f=1 granted=12 refused=0 restarts=1",
+                "axes=clog+slow+third crash=true held=4881 slowed=13 faulty_before_gst=4 \
+                 phase=measured-progress faulty=1/4 f=1 granted=13 refused=0 restarts=1",
+            ]
+        );
+    }
+
+    /// The coding runner runs a slowed run without a crash as the standard
+    /// runner does: it starts the plan's spells, lasts until GST, heals the
+    /// links there and opens the measured window. The spell starts after the
+    /// run would have reached its targets without a GST.
+    #[test]
+    fn a_coding_run_with_slow_links_lasts_until_gst() {
+        let mut envelope = FaultEnvelope::new(checked(vec![7], 3), Plans::default());
+        envelope.axes = Axes::new(Axes::SLOW);
+        envelope.slow = slow::SlowPlan::default().with_spells(vec![slow::Spell {
+            sender: 1,
+            receiver: 2,
+            start: std::time::Duration::from_secs(10),
+            length: std::time::Duration::from_millis(50),
+            extra: std::time::Duration::from_millis(500),
+        }]);
+        let (mut spells, mut healed) = (0, 0);
+        let report = run(envelope, true, |input| {
+            stack(input, true);
+            let log = slow::log();
+            spells = log.iter().filter(|call| call.spell.is_some()).count();
+            healed = log.iter().filter(|call| call.after_gst).count();
+        });
+        assert!(
+            spells > 0 && healed > 0 && report.crash.is_none(),
+            "{report}"
+        );
+        assert_eq!(report.budget.phase(), Phase::MeasuredProgress, "{report}");
+        assert_eq!(report.budget.faulty(), 1, "{report}");
+    }
+
+    #[test]
+    fn a_compound_run_is_reproducible() {
+        for coding in [false, true] {
+            assert_eq!(
+                checked_run(PINNED[0], coding),
+                checked_run(PINNED[0], coding)
+            );
+        }
+    }
+
+    /// A temporary fault the run never heals stops it at the heal barrier with
+    /// the budget's named panic, before the post-GST wait.
+    #[test]
+    fn an_unhealed_fault_stops_the_run_at_the_barrier() {
+        for coding in [false, true] {
+            let data = bytes(PINNED[0], 64);
+            let input = checked(data.clone(), 3);
+            let (envelope, crash, mut budget) =
+                prepare(FaultEnvelope::new(input, Plans::of(&data, 0)), coding);
+            let victim = crash
+                .expect("a crash")
+                .plan(&envelope.inner.partition)
+                .victim;
+            let other = if victim == 2 { 3 } else { 2 };
+            grant(
+                &mut budget,
+                other,
+                Fault::Crashed,
+                Lifetime::Temporary {
+                    heal_by: FAULT_PHASE,
+                },
+            );
+            let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                run_prepared(envelope, crash, budget, |input| stack(input, coding))
+            }))
+            .expect_err("the barrier panics");
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(
+                message,
+                format!("fault budget: validator {other} still crashed at the heal barrier"),
+                "coding={coding}"
+            );
+            assert!(!fault_budget::armed());
+        }
+    }
+
+    /// A compound run whose restarted node cannot progress after GST fails with
+    /// the named progress panic, not the runtime timeout.
+    #[test]
+    fn a_compound_stall_after_gst_names_its_failure() {
+        for coding in [false, true] {
+            let data = bytes(PINNED[0], 64);
+            let (_, crash, _) = prepare(
+                FaultEnvelope::new(checked(data.clone(), 3), Plans::of(&data, 0)),
+                coding,
+            );
+            let victim = crash.expect("a crash").plan(&Partition::Connected).victim;
+            seams::reset();
+            seams::force_phase2_miss(vec![victim]);
+            let payload = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+                run(
+                    FaultEnvelope::new(checked(data.clone(), 3), Plans::of(&data, 0)),
+                    coding,
+                    |input| stack(input, coding),
+                )
+            }))
+            .expect_err("the victim cannot reach its target");
+            seams::reset();
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                message.starts_with("marshal: no post-GST progress within"),
+                "coding={coding}: {message}"
+            );
+        }
+    }
+
+    /// The 400-input sweep of each stack: seeds 0 to 399, 256 bytes each,
+    /// through the target's entry. Every run must pass; the counts say how
+    /// often each axis was armed and fired.
+    #[test]
+    #[ignore]
+    fn sweep() {
+        for coding in [false, true] {
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for seed in 0..400 {
+                let (report, restarts) = entry(&bytes(seed, 256), coding);
+                for (name, hit) in [
+                    ("clog_armed", report.axes.clog()),
+                    ("clog_held", report.held > 0),
+                    ("slow_armed", report.axes.slow()),
+                    ("slow_changed", report.slowed > 0),
+                    ("crash", report.crash.is_some()),
+                    ("restarted", restarts > 0),
+                    ("all_axes", report.axes.bits() == 7),
+                    ("faulty_above_f_before_gst", report.faulty_before_gst > 1),
+                    ("measured", report.budget.phase() == Phase::MeasuredProgress),
+                    ("safety_only", report.budget.phase() == Phase::SafetyOnly),
+                    ("refused", report.budget.refused() > 0),
+                ] {
+                    *counts.entry(name).or_default() += usize::from(hit);
+                }
+            }
+            println!("SWEEP marshal compound coding={coding} runs=400 {counts:?}");
+        }
+    }
+
+    /// The checked sweep: decoded inputs rarely check progress, so seeds 0 to
+    /// 399 also run with the checked input and the plans of their 64 bytes.
+    /// Every run must pass, a measured one included.
+    #[test]
+    #[ignore]
+    fn checked_sweep() {
+        for coding in [false, true] {
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for seed in 0..400 {
+                let (report, restarts) = checked_run(seed, coding);
+                for (name, hit) in [
+                    ("clog_held", report.held > 0),
+                    ("slow_changed", report.slowed > 0),
+                    ("restarted", restarts > 0),
+                    ("all_axes", report.axes.bits() == 7),
+                    ("measured", report.budget.phase() == Phase::MeasuredProgress),
+                ] {
+                    *counts.entry(name).or_default() += usize::from(hit);
+                }
+            }
+            println!("SWEEP marshal compound checked coding={coding} runs=400 {counts:?}");
+        }
+    }
+}
