@@ -3653,7 +3653,7 @@ mod tests {
     }
 
     /// Checks that a peer is dialed at the record with the highest timestamp held for it, under
-    /// the suite of its latest set, whichever suite that record was verified under. The peer
+    /// the suite of its latest set, whichever accepted suite that record was verified under. The peer
     /// moves from X to Y and its record at Y arrives under the older suite.
     #[test]
     fn test_dial_address_is_the_newest_record() {
@@ -3680,7 +3680,8 @@ mod tests {
     }
 
     /// Checks that an older record under the latest suite, such as a replayed one, does not move
-    /// the dial address, and that a record with the same timestamp does not either.
+    /// the dial address while a newer record is held under another accepted suite. Of two
+    /// records with the same timestamp the one under the suite of the newest set is dialed.
     #[test]
     fn test_older_record_does_not_move_the_dial_address() {
         deterministic::Runner::default().start(|context| async move {
@@ -3698,12 +3699,15 @@ mod tests {
             directory.update_peers(vec![(Signed::Keyed(create_info(&peer_signer, y, 30)), 1)]);
 
             // An older record at X under the latest suite is held for that suite and leaves the
-            // dial address, and so does one with the same timestamp.
+            // dial address.
             directory.update_peers(vec![(Signed::Keyed(create_info(&peer_signer, x, 20)), 2)]);
             assert_eq!(dialed(&mut directory, &peer), (Ingress::Socket(y), 2));
+
+            // One with the same timestamp as the record at Y is dialed, as the newest set
+            // registers its suite.
             context.sleep(Duration::from_millis(200)).await;
             directory.update_peers(vec![(Signed::Keyed(create_info(&peer_signer, x, 30)), 2)]);
-            assert_eq!(dialed(&mut directory, &peer), (Ingress::Socket(y), 2));
+            assert_eq!(dialed(&mut directory, &peer), (Ingress::Socket(x), 2));
         });
     }
 

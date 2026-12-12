@@ -30,10 +30,9 @@ pub enum Address<N: Array> {
 
     /// Discovered this peer's address from other peers.
     ///
-    /// Holds the record with the highest timestamp stored for the peer under any suite, which the
-    /// peer is dialed at. Only a record with a strictly higher timestamp replaces it, and it stays
-    /// when the suite it was verified under is evicted. The `usize` indicates the number of times
-    /// dialing this record has failed.
+    /// Holds the record the peer is dialed at: the newest one held under a suite the peer is
+    /// accepted under ([Record::redial]). The `usize` indicates the number of times dialing
+    /// this record has failed.
     Discovered(Signed<N>, usize),
 }
 
@@ -118,9 +117,8 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
     /// `suite`.
     ///
     /// The record keeps `info` under `suite` if the peer is accepted under `suite` and `info`
-    /// is strictly newer than the one held under `suite`. The peer is then dialed at `info` if it
-    /// is strictly newer than the record it is dialed at, and the count of failed dials restarts.
-    /// Returns true if the update was successful.
+    /// is strictly newer than the one held under `suite`. The peer is then dialed at the newest
+    /// record held ([Self::redial]). Returns true if the update was successful.
     pub fn update(&mut self, suite: S, mut info: Signed<N>) -> bool {
         if matches!(self.address, Address::Myself) {
             return false;
@@ -149,19 +147,52 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
         }
         info.detach_signature();
         match held {
-            Some((_, prev)) => *prev = info.clone(),
-            None => self.records.push((suite, info.clone())),
+            Some((_, prev)) => *prev = info,
+            None => self.records.push((suite, info)),
         }
-
-        // Dial the peer at the newest record stored for it, whatever its suite.
-        let newer = match &self.address {
-            Address::Discovered(dialed, _) => info.timestamp() > dialed.timestamp(),
-            _ => true,
-        };
-        if newer {
-            self.address = Address::Discovered(info, 0);
-        }
+        self.redial();
         true
+    }
+
+    /// Dials the peer at the newest record held for it. Records are held only under suites the
+    /// peer is accepted under, so a record whose suite was evicted has no say:
+    ///
+    /// ```text
+    ///   records held             dialed at
+    ///   suite 1: Y, time 200     Y, the newest
+    ///   suite 2: X, time 100
+    ///
+    ///   suite 2: X, time 100     X, once suite 1 is evicted
+    ///
+    ///   none                     the last address, until a record arrives
+    /// ```
+    ///
+    /// Of records with the same timestamp, the one under the suite of the newest set is dialed.
+    /// The count of failed dials restarts when the address changes or the record is newer than
+    /// the one dialed before. It is kept otherwise.
+    fn redial(&mut self) {
+        let mut newest: Option<&Signed<N>> = None;
+        for suite in self.suites() {
+            let held = self.records.iter().find(|(held, _)| *held == suite);
+            if let Some((_, info)) = held
+                && newest.is_none_or(|newest| info.timestamp() > newest.timestamp())
+            {
+                newest = Some(info);
+            }
+        }
+        let Some(newest) = newest else {
+            return;
+        };
+        let fails = match &self.address {
+            Address::Discovered(dialed, fails)
+                if dialed.ingress() == newest.ingress()
+                    && dialed.timestamp() >= newest.timestamp() =>
+            {
+                *fails
+            }
+            _ => 0,
+        };
+        self.address = Address::Discovered(newest.clone(), fails);
     }
 
     /// Increase the count of primary peer sets this peer is part of.
@@ -204,8 +235,9 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
         self.refresh();
     }
 
-    /// Mark a connected connection stale, and drop a record held for sharing, if the peer is no
-    /// longer accepted under its peer suite. The record the peer is dialed at stays.
+    /// Mark a connected connection stale, and drop a record, if the peer is no longer accepted
+    /// under its suite. The peer is then dialed at the newest record still held
+    /// ([Self::redial]).
     ///
     /// A connected connection of a bootstrapper is never marked stale here. Its peer suite is a
     /// suite a tracked set registers, the bootstrapper's suite, or a suite of the bootstrapper
@@ -228,6 +260,7 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
             self.dialing.invalidate(|suite| accepted.contains(suite));
         }
         self.records.retain(|(suite, _)| accepted.contains(suite));
+        self.redial();
     }
 
     /// Returns whether the peer is accepted under `suite`, as [Self::suites] lists.
@@ -460,8 +493,7 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
             .map(|(_, info)| info)
     }
 
-    /// Returns the discovered record the peer is dialed at: the one with the highest timestamp
-    /// stored for it under any suite.
+    /// Returns the discovered record the peer is dialed at ([Self::redial]).
     pub const fn discovered(&self) -> Option<&Signed<N>> {
         match &self.address {
             Address::Discovered(info, _) => Some(info),
@@ -784,7 +816,7 @@ mod tests {
 
     /// Checks that failed dials count against the dial address and restart when a strictly newer
     /// record replaces it, whatever suite that record was verified under. A record with the same
-    /// timestamp leaves both.
+    /// timestamp under an older suite leaves both.
     #[test]
     fn test_failed_dials_follow_the_dial_address() {
         let mut record = Record::<PublicKey, u8>::unknown();
@@ -822,6 +854,119 @@ mod tests {
         assert!(matches!(&record.address, Address::Discovered(_, 0)));
         record.dial_failure(&y_ingress);
         assert!(matches!(&record.address, Address::Discovered(_, 1)));
+    }
+
+    /// Checks that a peer is not dialed at a record whose suite was evicted while a record is
+    /// held under a suite still accepted, although the evicted one carries the later timestamp.
+    ///
+    /// ```text
+    ///   suite 1, set 0     record at Y, timestamp 200     dialed while suite 1 is accepted
+    ///   suite 2, set 1     record at X, timestamp 100     dialed once set 0 is evicted
+    /// ```
+    #[test]
+    fn test_dial_address_leaves_an_evicted_suite() {
+        let mut record = Record::<PublicKey, u8>::unknown();
+        record.register(0, 1);
+        record.register(1, 2);
+
+        // Under suite 1, a record with a later timestamp than the one under suite 2.
+        let later = create_peer_info::<PrivateKey>(1, test_socket2(), 200);
+        assert!(record.update(1, later.clone()));
+        let current = create_peer_info::<PrivateKey>(1, test_socket(), 100);
+        assert!(record.update(2, current.clone()));
+        assert_eq!(record.ingress(), Some(later.ingress()));
+
+        // Set 0 is evicted, and suite 1 with it.
+        record.unregister(0);
+        assert_eq!(record.ingress(), Some(current.ingress()));
+
+        // The record under suite 2 arrives again and changes nothing.
+        assert!(!record.update(2, current));
+        assert_eq!(record.ingress(), Some(&Ingress::from(test_socket())));
+    }
+
+    /// Checks that the address of a peer whose only record was dropped with its suite is kept,
+    /// with its count of failed dials, until a record under an accepted suite arrives. That
+    /// record is dialed whatever its timestamp, and the count restarts.
+    #[test]
+    fn test_dial_address_without_a_record_gives_way_to_the_first_accepted_one() {
+        let mut record = Record::<PublicKey, u8>::unknown();
+        record.register(0, 1);
+        record.register(1, 2);
+
+        // The only record is held under suite 1, and two dials of it fail.
+        let later = create_peer_info::<PrivateKey>(1, test_socket2(), 200);
+        assert!(record.update(1, later.clone()));
+        record.dial_failure(later.ingress());
+        record.dial_failure(later.ingress());
+
+        // Set 0 is evicted. No record is held, so the address and the count stay.
+        record.unregister(0);
+        assert!(record.records.is_empty());
+        assert_eq!(record.ingress(), Some(later.ingress()));
+        assert!(matches!(&record.address, Address::Discovered(_, 2)));
+
+        // A record under suite 2 with an older timestamp arrives and is dialed.
+        let current = create_peer_info::<PrivateKey>(1, test_socket(), 100);
+        assert!(record.update(2, current.clone()));
+        assert_eq!(record.ingress(), Some(current.ingress()));
+        assert!(matches!(&record.address, Address::Discovered(_, 0)));
+    }
+
+    /// Checks the count of failed dials when an eviction drops the record a peer is dialed at.
+    /// The count is kept when the newest record still held gives the same address, and
+    /// restarts when it gives another.
+    #[rstest]
+    // The record under suite 2 is the one dropped with suite 1.
+    #[case::same_record(test_socket2(), 200, 2)]
+    // An older record at the same address.
+    #[case::same_address(test_socket2(), 100, 2)]
+    // An older record at another address.
+    #[case::another_address(test_socket(), 100, 0)]
+    fn test_failed_dials_across_an_eviction(
+        #[case] socket: SocketAddr,
+        #[case] timestamp: u64,
+        #[case] fails: usize,
+    ) {
+        let mut record = Record::<PublicKey, u8>::unknown();
+        record.register(0, 1);
+        record.register(1, 2);
+
+        // The peer is dialed at the record under suite 1, and two dials of it fail.
+        let dialed = create_peer_info::<PrivateKey>(1, test_socket2(), 200);
+        assert!(record.update(1, dialed.clone()));
+        let kept = create_peer_info::<PrivateKey>(1, socket, timestamp);
+        assert!(record.update(2, kept.clone()));
+        record.dial_failure(dialed.ingress());
+        record.dial_failure(dialed.ingress());
+        assert!(matches!(&record.address, Address::Discovered(_, 2)));
+
+        // Set 0 is evicted, and the peer is dialed at the record under suite 2.
+        record.unregister(0);
+        assert!(compare_optional_peer_info(record.discovered(), &kept));
+        assert!(matches!(&record.address, Address::Discovered(_, count) if *count == fails));
+    }
+
+    /// Checks that of two records with the same timestamp the one under the suite of the
+    /// newest set is dialed, in whichever order they arrive.
+    #[rstest]
+    #[case::newest_suite_first(true)]
+    #[case::newest_suite_last(false)]
+    fn test_dial_address_of_equal_timestamps_follows_the_newest_set(#[case] newest_first: bool) {
+        let mut record = Record::<PublicKey, u8>::unknown();
+        record.register(0, 1);
+        record.register(1, 2);
+        let older_suite = (1, create_peer_info::<PrivateKey>(1, test_socket2(), 100));
+        let newest_suite = (2, create_peer_info::<PrivateKey>(1, test_socket(), 100));
+        let expected = newest_suite.1.ingress().clone();
+        let mut arrivals = [newest_suite, older_suite];
+        if !newest_first {
+            arrivals.reverse();
+        }
+        for (suite, info) in arrivals {
+            assert!(record.update(suite, info));
+        }
+        assert_eq!(record.ingress(), Some(&expected));
     }
 
     #[test]

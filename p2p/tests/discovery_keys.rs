@@ -1677,6 +1677,74 @@ fn bootstrapper_link_moves_without_a_gap_when_a_set_names_another_key() {
     });
 }
 
+/// A key that a peer has left stops deciding where the peer is dialed once its suite is evicted.
+/// Node P holds k0 and k1 and starts first. A second node runs under P's name with k0 alone, at
+/// another address, as whoever else holds P's old key does. It starts later, so its record
+/// carries the later timestamp, and while set 0 is tracked the hub and node A dial P's name
+/// there. Sets 1 and 2 give P the key k1 and evict set 0. A then dials P at its own address and
+/// links under k1. A is secondary in every set, so no node dials it and only A dials P.
+///
+/// ```text
+///   tracked sets     records A holds for P                  A dials P at
+///   0                k0: the other address, later           the other address
+///   0, 1             k0: as above   k1: P's address         the other address, the newest
+///   1, 2             k1: P's address                        P's address
+/// ```
+#[test_traced]
+fn peer_is_dialed_at_its_own_address_once_its_old_key_is_evicted() {
+    run(35, |context| async move {
+        let (hub, a, p, other) = (0, 1, 2, 3);
+        let mut net = Net::new(
+            context.child("net"),
+            vec![
+                labeled(120, &[30]),
+                labeled(121, &[20]),
+                labeled(122, &[10, 11]),
+                labeled(122, &[10]),
+            ],
+        );
+        let primary = |seed: u64| [(hub, 30), (p, seed)];
+        let secondary = [(a, 20)];
+
+        // P starts first and tracks no set yet, so no node links with it. The other holder of
+        // k0 starts later under the same name.
+        net.start(hub, &[], 2);
+        net.start(a, &[(hub, x(30))], 2);
+        net.start(p, &[(hub, x(30))], 2);
+        context.sleep(Duration::from_secs(1)).await;
+        net.start(other, &[(hub, x(30))], 2);
+
+        // Set 0 gives P's name the key k0. The hub and A link with the holder of k0 and keep
+        // its record.
+        net.track_all(&[hub, a, other], 0, Entry::X(1), &primary(10), &secondary);
+        net.linked(hub, p, &x(30), &x(10)).await;
+        net.linked(a, p, &x(20), &x(10)).await;
+
+        // Set 1 gives P the key k1. P links with the hub under it, and A learns P's record
+        // under k1 from the hub. A still dials the address of the newer record, where no node
+        // holds k1, so its link stays under k0.
+        let since = net.mark();
+        net.track(p, 0, Entry::X(1), &primary(10), &secondary);
+        net.track_all(&[hub, a, p], 1, Entry::X(1), &primary(11), &secondary);
+        net.linked(hub, p, &x(30), &x(11)).await;
+        net.wait("A must verify the record of P under k1", || {
+            net.verified(since, a, p, &x(11)).is_some()
+        })
+        .await;
+        context.sleep(Duration::from_secs(2)).await;
+        assert_eq!(net.links(a, p), [(x(20), x(10))]);
+
+        // Set 2 evicts set 0, and k0 with it. A dials P at its own address and links under k1.
+        net.track_all(&[hub, a, p], 2, Entry::X(1), &primary(11), &secondary);
+        net.linked(a, p, &x(20), &x(11)).await;
+        let start = context.current();
+        context.sleep(Duration::from_secs(2)).await;
+        net.flowing(a, p, start);
+        assert_eq!(net.links(a, p), [(x(20), x(11))]);
+        net.all_records_verify();
+    });
+}
+
 /// A bootstrapper that no set names holds k0 and k1, k1 added last. It answers one validator
 /// under k0 and another under k1. Both links stay, and the bootstrapper never dials either
 /// validator.

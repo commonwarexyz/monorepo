@@ -291,17 +291,29 @@
 //! strictly newer than that of the `Info` it holds for the peer under the same suite, it updates
 //! its local `Record`. This updated `Info` is also used in future gossip messages for sets that
 //! register that suite. A peer is dialed at the `Info` with the highest timestamp held for it
-//! under any suite, under its candidate pairs ([Keys and Links](#keys-and-links)). Only an `Info`
-//! with a strictly higher timestamp replaces it, and failed dials count against it until then.
-//! The peer is still dialed there once the suite it was verified under is evicted, though that
-//! `Info` is no longer shared. Each peer attests its own address upon startup, with one address
+//! under a suite it is still accepted under, under its candidate pairs
+//! ([Keys and Links](#keys-and-links)). Failed dials count against that address until the peer is
+//! dialed at another address or a newer `Info` arrives. Evicting a suite drops the `Info` held
+//! under it, so a record verified under an evicted suite has no say in where the peer is dialed:
+//!
+//! ```text
+//!   records held for P        P is dialed at
+//!   suite 1: Y, time 200      Y, the newest
+//!   suite 2: X, time 100
+//!
+//!   suite 2: X, time 100      X, once suite 1 is evicted
+//!
+//!   none                      the last address, until a record under an accepted suite arrives
+//! ```
+//!
+//! Each peer attests its own address upon startup, with one address
 //! and timestamp for the life of the process, so a higher timestamp means a later start. It signs
 //! that address once per own suite, on first use. Immediately after establishing a connection
 //! (following the cryptographic handshake) it sends that record signed with the key the
 //! connection authenticated it with, and the peer checks it under the suite it authenticated the
 //! node under. If a peer connects using an outdated address record, the greeting of the peer being
-//! dialed corrects it promptly, provided its timestamp is strictly newer than that of the record
-//! the peer is dialed at.
+//! dialed corrects it promptly, provided no record with a newer timestamp is held for the peer
+//! under another accepted suite.
 //!
 //! To initiate the discovery process, a peer needs a list of `bootstrappers` (defined in
 //! [Config]): known peer names, their ingress addresses, and the suite used to reach each one
