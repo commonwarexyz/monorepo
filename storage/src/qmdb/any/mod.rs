@@ -148,9 +148,7 @@ use tracing::warn;
 pub mod batch;
 mod db;
 pub use db::Db;
-pub(crate) use db::read_many_map;
-#[commonware_macros::stability(ALPHA)]
-pub(crate) use db::warm_spawner;
+pub(crate) use db::{read_many_map, warm_spawner};
 pub mod operation;
 pub use operation::{COMMIT_CONTEXT, DELETE_CONTEXT, UPDATE_CONTEXT};
 pub mod ordered;
