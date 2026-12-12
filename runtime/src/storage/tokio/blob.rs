@@ -95,9 +95,11 @@ impl Cache {
 /// Every operation retains the file, carrying the directory hold into the blocking pool and
 /// keeping the open's settlement pending until the operation finishes. Dropping the last
 /// reference performs no I/O: it records what the open left unflushed for the next open of the
-/// blob to establish before that open returns.
+/// blob to establish before that open returns. It closes the file on the blocking pool, since the
+/// last close of a removed file frees the file's storage.
 struct Shared {
-    file: Held,
+    /// Present until drop, which closes it on the blocking pool.
+    file: Option<Held>,
     tracker: Tracker,
     durability: Mutex<()>,
     pending: Arc<Pending>,
@@ -132,6 +134,8 @@ struct Hooks {
     /// Ranges batched reads served from their direct reads rather than a positioned fallback.
     #[cfg(target_os = "linux")]
     direct_reads: std::sync::atomic::AtomicUsize,
+    /// Receives the thread that closes the file once the open drops.
+    closed: Mutex<Option<oneshot::Sender<std::thread::ThreadId>>>,
 }
 
 #[cfg(test)]
@@ -157,21 +161,42 @@ impl Deref for Shared {
     type Target = File;
 
     fn deref(&self) -> &File {
-        &self.file
+        self.file.as_ref().expect("file is present until drop")
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        let Some(sender) = self.promise.take() else {
-            return;
+        if let Some(sender) = self.promise.take() {
+            self.pending.settle(
+                &self.key,
+                sender,
+                self.tracker.is_dirty(),
+                self.tracker.failure(),
+            );
+        }
+
+        // The last close of a removed file frees its storage, which can take milliseconds for a
+        // large file, so close the descriptors on the blocking pool. The directory hold moves with
+        // the file and is released once both descriptors close.
+        let file = self.file.take();
+        #[cfg(target_os = "linux")]
+        let direct = self.direct.take();
+        #[cfg(not(target_os = "linux"))]
+        let direct = ();
+        #[cfg(test)]
+        let closed = self.test.closed.lock().take();
+        let close = move || {
+            drop((direct, file));
+            #[cfg(test)]
+            if let Some(closed) = closed {
+                let _ = closed.send(std::thread::current().id());
+            }
         };
-        self.pending.settle(
-            &self.key,
-            sender,
-            self.tracker.is_dirty(),
-            self.tracker.failure(),
-        );
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => drop(runtime.spawn_blocking(close)),
+            Err(_) => close(),
+        }
     }
 }
 
@@ -189,11 +214,12 @@ impl Shared {
         // Data durability is the contract. `sync_data` covers the bytes and metadata required to
         // retrieve them, including file size, while avoiding timestamp-only journal commits.
         // Other platforms retain `sync_all` for their platform-specific guarantees.
+        let file: &File = self;
         cfg_if! {
             if #[cfg(target_os = "linux")] {
-                let result = self.file.sync_data();
+                let result = file.sync_data();
             } else {
-                let result = self.file.sync_all();
+                let result = file.sync_all();
             }
         }
         let (partition, name) = &self.key;
@@ -292,7 +318,7 @@ impl Blob {
         generation: Arc<Generation>,
     ) -> Self {
         let shared = Arc::new(Shared {
-            file: Held::new(file, hold),
+            file: Some(Held::new(file, hold)),
             tracker: Tracker::default(),
             durability: Mutex::new(()),
             pending: generation.pending.clone(),
@@ -2329,6 +2355,27 @@ mod tests {
         ));
         assert!(blob.shared.tracker.is_dirty());
         drop(blob);
+        drop(storage);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Dropping the last handle to a removed blob closes its file on the blocking pool, so the
+    /// dropping thread does not wait for the file's storage to be freed.
+    #[tokio::test]
+    async fn test_last_drop_closes_file_on_blocking_pool() {
+        let (storage, directory) = storage_for_reopen_test("close_on_blocking_pool", Layout::ALL);
+        let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+        blob.write_at(0, vec![1u8; 4096], WriteOptions::SYNC)
+            .await
+            .unwrap();
+        let (closed, closing) = oneshot::channel();
+        *blob.shared.test.closed.lock() = Some(closed);
+        storage.remove("partition", Some(b"blob")).await.unwrap();
+
+        drop(blob);
+        let closer = closing.await.unwrap();
+        assert_ne!(closer, std::thread::current().id());
+
         drop(storage);
         std::fs::remove_dir_all(directory).unwrap();
     }
