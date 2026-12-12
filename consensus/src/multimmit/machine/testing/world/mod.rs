@@ -10,24 +10,23 @@ use super::{
         BarrierCut, TestConfig, attestation, digest, symbolic_lqc, symbolic_vqc, threshold_share,
         unsigned_nullification, vote,
     },
+    inline::InlineChain,
 };
 use crate::{
     Epochable as _, Viewable as _,
     multimmit::{
-        actors::voter::validation_parallelism,
         config::{Profile, Role, Tuning},
         machine::{
             capability::{
-                AppJob, Capability, CryptoJob, ObservedBlock, ResolverCommand, TimerCommand,
-                ValidatorCommand,
+                AppJob, Capability, CryptoJob, ResolverCommand, TimerCommand, ValidatorCommand,
             },
             durability::{
                 Change, Cursor, DomainEvent, DurableEffect, DurableJob, EffectCompletion, EffectId,
-                PersistDirective, PersistJob, Publication, Retained, SignRequest, Snapshot,
+                PersistDirective, PersistJob, ProposalPublication, Publication, Retained,
+                SendRequest, SignRequest, Snapshot,
             },
-            eligibility::{BlockValidity, ChainEligibility, ValidationCompletion},
             finality::LqcAggregateCompletion,
-            input::{CryptoCompletion, DaVotesOffer, Input, Step, StepError, StepStatus},
+            input::{CryptoCompletion, Input, Step, StepError, StepStatus},
             job::{Generation, Issued},
             producer::{BuildCompletion, CustodyCompletion, ProductionTimer},
             reducer::machine::{Inspection, Machine},
@@ -87,85 +86,42 @@ enum MalformedCompletion {
     WrongObservation,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Action {
-    Start {
-        replica: usize,
-    },
-    Deliver {
-        replica: usize,
-        artifact: usize,
-    },
-    DeliverPair {
-        replica: usize,
-        artifacts: [usize; 2],
-    },
-    Verify {
-        replica: usize,
-        order: CompletionOrder,
-        valid: bool,
-    },
-    Block {
-        replica: usize,
-    },
-    MalformedVerify {
-        replica: usize,
-        kind: MalformedCompletion,
-    },
-    Persist {
-        replica: usize,
-    },
-    Poll {
-        replica: usize,
-    },
-    FireTimer {
-        replica: usize,
-    },
-    FireProductionTimer {
-        replica: usize,
-    },
-    ProducerWake {
-        replica: usize,
-    },
-    Build {
-        replica: usize,
-        empty: bool,
-    },
-    Custody {
-        replica: usize,
-        order: CompletionOrder,
-    },
-    HandleResolutionEffect {
-        replica: usize,
-    },
-    Resolve {
-        replica: usize,
-    },
-    AggregateVqc {
-        replica: usize,
-        order: CompletionOrder,
-    },
-    AggregateLqc {
-        replica: usize,
-        order: CompletionOrder,
-    },
-    Sign {
-        replica: usize,
-        order: CompletionOrder,
-    },
-    SignBatch {
-        replica: usize,
-        order: CompletionOrder,
-    },
-    AcknowledgeDelivery {
-        replica: usize,
-    },
-    CrashAfterAppend {
-        replica: usize,
-    },
-    CrashAndRestore {
-        replica: usize,
-    },
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Action {
+    replica: usize,
+    kind: ActionKind,
+}
+
+impl Action {
+    const fn new(replica: usize, kind: ActionKind) -> Self {
+        Self { replica, kind }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionKind {
+    Start,
+    Deliver { artifact: usize },
+    DeliverPair { artifacts: [usize; 2] },
+    Verify { order: CompletionOrder, valid: bool },
+    Block,
+    MalformedVerify { kind: MalformedCompletion },
+    Persist,
+    Poll,
+    FireTimer,
+    FireProductionTimer,
+    ProducerWake,
+    Build { empty: bool },
+    Custody { order: CompletionOrder },
+    HandleResolutionEffect,
+    Resolve,
+    AggregateVqc { order: CompletionOrder },
+    AggregateLqc { order: CompletionOrder },
+    Sign { order: CompletionOrder },
+    SignBatch { order: CompletionOrder },
+    AcknowledgeDelivery,
+    CrashAfterAppend,
+    CrashAndRestore,
 }
 
 #[derive(Debug)]
@@ -386,26 +342,13 @@ impl Fixture {
 
 /// Builds one deterministic DA-eligibility state per producer chain, anchored at genesis, each
 /// within its chain's own pipeline window.
-fn build_eligibility(profile: &Profile<Digest>) -> Vec<ChainEligibility<Bls<MinPk>, Digest>> {
-    let items = validation_parallelism(profile);
-    let bytes = items.saturating_mul(profile.resources().max_artifact_bytes());
+fn build_eligibility(profile: &Profile<Digest>) -> Vec<InlineChain> {
     profile
         .protocol()
         .genesis()
         .tips()
         .iter()
-        .zip(profile.protocol().chain_limits().iter())
-        .enumerate()
-        .map(|(chain, (tip, limits))| {
-            ChainEligibility::new(
-                ChainId::new(chain as u32),
-                u64::from(limits.pipeline_window()),
-                items,
-                bytes,
-                *tip,
-                Generation::new(1),
-            )
-        })
+        .map(|tip| InlineChain::new(profile, *tip, Generation::new(1)))
         .collect()
 }
 
@@ -422,7 +365,7 @@ struct ReplicaDriver {
     runner: Driver<Sha256, Bls<MinPk>>,
     // The per-chain remote chain planes the runtime tasks own, simulated inline here so the
     // pure-Core world drives the same DA-vote offers the tasks would.
-    validators: Vec<ChainEligibility<Bls<MinPk>, Digest>>,
+    validators: Vec<InlineChain>,
     pending: VecDeque<Capability<Bls<MinPk>, Digest>>,
     view_timer: Option<ViewTimer>,
     production_timer: Option<ProductionTimer<Digest>>,
@@ -591,16 +534,16 @@ impl<'a> World<'a> {
     fn replay(fixture: &'a Fixture, actions: &[Action]) -> Self {
         let mut world = Self::new(fixture);
         for action in actions {
-            world.apply(action.clone());
+            world.apply(*action);
         }
         world
     }
 
     fn apply(&mut self, action: Action) {
-        let replica = action.replica().unwrap();
+        let replica = action.replica;
         // Actions that complete an input return its step; the rest update the world directly.
-        let step = match action.clone() {
-            Action::Block { .. } => {
+        let step = match action.kind {
+            ActionKind::Block => {
                 let Capability::Quarantine(participants) =
                     self.take(replica, CompletionOrder::Oldest, Capability::is_quarantine)
                 else {
@@ -618,7 +561,7 @@ impl<'a> World<'a> {
                 );
                 None
             }
-            Action::HandleResolutionEffect { .. } => {
+            ActionKind::HandleResolutionEffect => {
                 self.take(
                     replica,
                     CompletionOrder::Oldest,
@@ -626,43 +569,22 @@ impl<'a> World<'a> {
                 );
                 None
             }
-            Action::MalformedVerify { kind, .. } => {
+            ActionKind::MalformedVerify { kind } => {
                 self.submit_malformed_verification(replica, kind);
                 None
             }
-            Action::Poll { .. } => {
-                let due = self.replicas[replica].driver.runner.vote_build_due();
-                let result = self.replicas[replica]
-                    .driver
-                    .runner
-                    .poll_with(self.poll_budget)
-                    .unwrap();
-                // The voter opens a vote-build span before a poll the machine says begins the pass, so
-                // that poll must begin it.
-                assert!(
-                    !due || result
-                        .vote_builds
-                        .into_iter()
-                        .any(|build| matches!(build, VoteBuild::Started { .. })),
-                    "a poll reported as beginning the vote pass did not begin it"
-                );
-                self.replicas[replica].driver.poll_ready = self.replicas[replica]
-                    .driver
-                    .runner
-                    .machine()
-                    .work_remaining();
-                self.replicas[replica].counters.polls += 1;
-                self.queue_effects(replica, result.into_capabilities());
+            ActionKind::Poll => {
+                self.poll(replica);
                 None
             }
-            Action::Start { .. } => Some(
+            ActionKind::Start => Some(
                 self.replicas[replica]
                     .driver
                     .runner
                     .submit(Input::Start)
                     .unwrap(),
             ),
-            Action::FireTimer { .. } => {
+            ActionKind::FireTimer => {
                 let timer = self.replicas[replica]
                     .driver
                     .view_timer
@@ -676,7 +598,7 @@ impl<'a> World<'a> {
                         .unwrap(),
                 )
             }
-            Action::FireProductionTimer { .. } => {
+            ActionKind::FireProductionTimer => {
                 let timer = self.replicas[replica]
                     .driver
                     .production_timer
@@ -690,43 +612,15 @@ impl<'a> World<'a> {
                         .unwrap(),
                 )
             }
-            Action::ProducerWake { .. } => Some(
+            ActionKind::ProducerWake => Some(
                 self.replicas[replica]
                     .driver
                     .runner
                     .submit(Input::ProducerWake)
                     .unwrap(),
             ),
-            Action::Build { empty, .. } => {
-                let Capability::Application(AppJob::Build(job)) =
-                    self.take(replica, CompletionOrder::Oldest, Capability::is_build)
-                else {
-                    unreachable!()
-                };
-                let commitment = (!empty).then(|| {
-                    digest(
-                        format!(
-                            "fuzz build replica {replica} generation {} id {:?} parent {:?}",
-                            job.issued().generation().get(),
-                            job.issued().id(),
-                            job.parent()
-                        )
-                        .as_bytes(),
-                    )
-                });
-                Some(
-                    self.replicas[replica]
-                        .driver
-                        .runner
-                        .submit(Input::BlockBuilt(BuildCompletion::new(
-                            job.issued(),
-                            job.parent(),
-                            commitment,
-                        )))
-                        .unwrap(),
-                )
-            }
-            Action::Custody { order, .. } => {
+            ActionKind::Build { empty } => Some(self.build(replica, empty)),
+            ActionKind::Custody { order } => {
                 let Capability::Application(AppJob::Custody(job)) =
                     self.take(replica, order, Capability::is_custody)
                 else {
@@ -743,7 +637,7 @@ impl<'a> World<'a> {
                         .unwrap(),
                 )
             }
-            Action::Deliver { artifact, .. } => {
+            ActionKind::Deliver { artifact } => {
                 self.replicas[replica].counters.deliveries += 1;
                 self.record_external_artifacts(replica, [artifact]);
                 Some(
@@ -756,7 +650,7 @@ impl<'a> World<'a> {
                         .unwrap(),
                 )
             }
-            Action::DeliverPair { artifacts, .. } => {
+            ActionKind::DeliverPair { artifacts } => {
                 self.replicas[replica].counters.deliveries += artifacts.len();
                 self.record_external_artifacts(replica, artifacts);
                 Some(
@@ -772,54 +666,12 @@ impl<'a> World<'a> {
                         .unwrap(),
                 )
             }
-            Action::Verify { order, valid, .. } => {
-                let Capability::Verify(job) = self.take(replica, order, Capability::is_verify)
-                else {
-                    unreachable!()
-                };
-                let completion = SymbolicVerifier::new(valid).complete(&job);
-                let artifacts = job
-                    .items()
-                    .iter()
-                    .map(|item| item.ticket().artifact())
-                    .collect::<Vec<_>>();
-                if valid {
-                    for item in job.items() {
-                        self.register_authenticated_successor(replica, item.artifact().clone());
-                    }
-                }
-                self.replicas[replica].counters.verifications += 1;
-                Some(self.replicas[replica]
-                    .driver.runner
-                    .submit(Input::Verified(completion))
-                    .unwrap_or_else(|error| {
-                        panic!(
-                            "replica {replica} failed verification in view {:?} for {artifacts:?}: {error:?}",
-                            self.replicas[replica].driver.runner.inspect().view(),
-                        )
-                    }))
-            }
-            Action::Persist { .. } => {
-                let Capability::Journal(directive) =
-                    self.take(replica, CompletionOrder::Oldest, Capability::is_journal)
-                else {
-                    unreachable!()
-                };
-                let PersistDirective {
-                    job,
-                    staged_retention,
-                    release_after_enqueue,
-                    ..
-                } = directive;
-                self.append(replica, &job);
-                Self::assert_staged_custody(&staged_retention, &release_after_enqueue);
-                self.queue_effects(
-                    replica,
-                    release_after_enqueue.into_iter().map(Capability::Released),
-                );
+            ActionKind::Verify { order, valid } => Some(self.verify(replica, order, valid)),
+            ActionKind::Persist => {
+                let job = self.append_next(replica);
                 Some(self.acknowledge(replica, &job))
             }
-            Action::Resolve { .. } => {
+            ActionKind::Resolve => {
                 let Capability::Resolver(ResolverCommand::Resolve(job)) =
                     self.take(replica, CompletionOrder::Oldest, Capability::is_resolve)
                 else {
@@ -841,137 +693,15 @@ impl<'a> World<'a> {
                         .unwrap(),
                 )
             }
-            Action::AggregateVqc { order, .. } => {
-                let Capability::Crypto(CryptoJob::AggregateVqc(job)) =
-                    self.take(replica, order, Capability::is_aggregate_vqc)
-                else {
-                    unreachable!()
-                };
-                let certificate = symbolic_vqc(
-                    job.leader().clone(),
-                    &job.messages().collect::<Vec<_>>(),
-                    self.fixture.profiles[replica].codec(),
-                );
-                self.register_authenticated_successor(replica, Artifact::Vqc(certificate.clone()));
-                self.replicas[replica].counters.vqcs += 1;
-                Some(
-                    self.replicas[replica]
-                        .driver
-                        .runner
-                        .submit(Input::Crypto(CryptoCompletion::Vqc(Box::new(
-                            VqcAggregateCompletion::prepare::<Sha256>(
-                                &job,
-                                certificate,
-                                self.fixture.profiles[replica].codec(),
-                            )
-                            .expect("symbolic V-QCs match their transcripts"),
-                        ))))
-                        .unwrap(),
-                )
+            ActionKind::AggregateVqc { order } => Some(self.aggregate_vqc(replica, order)),
+            ActionKind::AggregateLqc { order } => Some(self.aggregate_lqc(replica, order)),
+            ActionKind::Sign { order } => {
+                Some(self.execute_signing(replica, order, Capability::is_sign))
             }
-            Action::AggregateLqc { order, .. } => {
-                let Capability::Crypto(CryptoJob::AggregateLqc(job)) =
-                    self.take(replica, order, Capability::is_aggregate_lqc)
-                else {
-                    unreachable!()
-                };
-                let certificate = symbolic_lqc(
-                    job.leader().clone(),
-                    job.votes(),
-                    self.fixture.profiles[replica].codec(),
-                );
-                self.register_authenticated_successor(replica, Artifact::Lqc(certificate.clone()));
-                self.replicas[replica].counters.lqcs += 1;
-                Some(
-                    self.replicas[replica]
-                        .driver
-                        .runner
-                        .submit(Input::Crypto(CryptoCompletion::Lqc(Box::new(
-                            LqcAggregateCompletion::prepare::<Sha256>(
-                                &job,
-                                certificate,
-                                self.fixture.profiles[replica].codec(),
-                            )
-                            .expect("symbolic L-QCs match their votes"),
-                        ))))
-                        .unwrap(),
-                )
+            ActionKind::SignBatch { order } => {
+                Some(self.execute_signing(replica, order, Capability::is_sign_batch))
             }
-            Action::Sign { order, .. } => {
-                let Capability::Released(job) = self.take(replica, order, Capability::is_sign)
-                else {
-                    unreachable!()
-                };
-                let Some(requests @ [request]) = job.request().sign_requests() else {
-                    unreachable!()
-                };
-                let artifact = Arc::new(sign(request, REPLICA_PARTICIPANTS[replica]));
-                let publication = Publication::signed(
-                    requests,
-                    &Arc::from([Arc::clone(&artifact)]),
-                    self.replicas[replica].driver.runner.profile().protocol(),
-                )
-                .expect("a completed signing request has a publication shape");
-                self.schedule_signing(
-                    replica,
-                    job.issued().id(),
-                    vec![(artifact.id::<Sha256>(), request.clone())],
-                    publication,
-                );
-                self.replicas[replica].counters.signatures += 1;
-                Some(
-                    self.replicas[replica]
-                        .driver
-                        .runner
-                        .submit(Input::EffectCompleted(EffectCompletion::signed(
-                            job.issued(),
-                            vec![artifact],
-                        )))
-                        .unwrap(),
-                )
-            }
-            Action::SignBatch { order, .. } => {
-                let Capability::Released(job) =
-                    self.take(replica, order, Capability::is_sign_batch)
-                else {
-                    unreachable!()
-                };
-                let Some(requests) = job.request().sign_requests() else {
-                    unreachable!()
-                };
-                let artifacts = requests
-                    .iter()
-                    .map(|request| Arc::new(sign(request, REPLICA_PARTICIPANTS[replica])))
-                    .collect::<Vec<_>>();
-                let publication = Publication::signed(
-                    requests,
-                    &artifacts.iter().cloned().collect(),
-                    self.replicas[replica].driver.runner.profile().protocol(),
-                )
-                .expect("a completed signing batch has a publication shape");
-                self.schedule_signing(
-                    replica,
-                    job.issued().id(),
-                    artifacts
-                        .iter()
-                        .zip(requests.iter())
-                        .map(|(artifact, request)| (artifact.id::<Sha256>(), request.clone()))
-                        .collect(),
-                    publication,
-                );
-                self.replicas[replica].counters.signatures += artifacts.len();
-                Some(
-                    self.replicas[replica]
-                        .driver
-                        .runner
-                        .submit(Input::EffectCompleted(EffectCompletion::signed(
-                            job.issued(),
-                            artifacts,
-                        )))
-                        .unwrap(),
-                )
-            }
-            Action::AcknowledgeDelivery { .. } => {
+            ActionKind::AcknowledgeDelivery => {
                 let effect = self.take(replica, CompletionOrder::Oldest, Capability::is_publish);
                 let (id, generation) = delivery_correlation(&effect);
                 self.record_delivery(replica, id, generation);
@@ -985,33 +715,229 @@ impl<'a> World<'a> {
                         .unwrap(),
                 )
             }
-            Action::CrashAfterAppend { .. } => {
-                let Capability::Journal(directive) =
-                    self.take(replica, CompletionOrder::Oldest, Capability::is_journal)
-                else {
-                    unreachable!()
-                };
-                let PersistDirective {
-                    job,
-                    staged_retention,
-                    release_after_enqueue,
-                    ..
-                } = directive;
-                self.append(replica, &job);
-                Self::assert_staged_custody(&staged_retention, &release_after_enqueue);
-                self.queue_effects(
-                    replica,
-                    release_after_enqueue.into_iter().map(Capability::Released),
-                );
+            ActionKind::CrashAfterAppend => {
+                self.append_next(replica);
                 Some(self.crash_and_restore(replica))
             }
-            Action::CrashAndRestore { .. } => Some(self.crash_and_restore(replica)),
+            ActionKind::CrashAndRestore => Some(self.crash_and_restore(replica)),
         };
         if let Some(step) = step {
             self.replicas[replica].driver.poll_ready = true;
             self.queue_effects(replica, step.into_capabilities());
         }
         self.finish_action(replica, action);
+    }
+
+    fn append_next(&mut self, replica: usize) -> PersistJob<Bls<MinPk>, Digest> {
+        let Capability::Journal(directive) =
+            self.take(replica, CompletionOrder::Oldest, Capability::is_journal)
+        else {
+            unreachable!()
+        };
+        let PersistDirective {
+            job,
+            staged_retention,
+            release_after_enqueue,
+            ..
+        } = directive;
+        self.append(replica, &job);
+        Self::assert_staged_custody(&staged_retention, &release_after_enqueue);
+        self.queue_effects(
+            replica,
+            release_after_enqueue.into_iter().map(Capability::Released),
+        );
+        job
+    }
+
+    fn execute_signing(
+        &mut self,
+        replica: usize,
+        order: CompletionOrder,
+        select: fn(&Capability<Bls<MinPk>, Digest>) -> bool,
+    ) -> Step<Bls<MinPk>, Digest> {
+        let Capability::Released(job) = self.take(replica, order, select) else {
+            unreachable!()
+        };
+        let requests = job.request().sign_requests().expect("selected signing job");
+        let artifacts = requests
+            .iter()
+            .map(|request| Arc::new(sign(request, REPLICA_PARTICIPANTS[replica])))
+            .collect::<Vec<_>>();
+        let publication = expected_publication(
+            requests,
+            &artifacts,
+            self.fixture.profiles[replica].protocol().producers(),
+        );
+        self.schedule_signing(
+            replica,
+            job.issued().id(),
+            artifacts
+                .iter()
+                .zip(requests)
+                .map(|(artifact, request)| (artifact.id::<Sha256>(), request.clone()))
+                .collect(),
+            publication,
+        );
+        let state = &mut self.replicas[replica];
+        state.counters.signatures += artifacts.len();
+        state
+            .driver
+            .runner
+            .submit(Input::EffectCompleted(EffectCompletion::signed(
+                job.issued(),
+                artifacts,
+            )))
+            .unwrap()
+    }
+
+    fn aggregate_vqc(
+        &mut self,
+        replica: usize,
+        order: CompletionOrder,
+    ) -> Step<Bls<MinPk>, Digest> {
+        let Capability::Crypto(CryptoJob::AggregateVqc(job)) =
+            self.take(replica, order, Capability::is_aggregate_vqc)
+        else {
+            unreachable!()
+        };
+        let certificate = symbolic_vqc(
+            job.leader().clone(),
+            &job.messages().collect::<Vec<_>>(),
+            self.fixture.profiles[replica].codec(),
+        );
+        self.register_authenticated_successor(replica, Artifact::Vqc(certificate.clone()));
+        self.replicas[replica].counters.vqcs += 1;
+
+        self.replicas[replica]
+            .driver
+            .runner
+            .submit(Input::Crypto(CryptoCompletion::Vqc(Box::new(
+                VqcAggregateCompletion::prepare::<Sha256>(
+                    &job,
+                    certificate,
+                    self.fixture.profiles[replica].codec(),
+                )
+                .expect("symbolic V-QCs match their transcripts"),
+            ))))
+            .unwrap()
+    }
+
+    fn aggregate_lqc(
+        &mut self,
+        replica: usize,
+        order: CompletionOrder,
+    ) -> Step<Bls<MinPk>, Digest> {
+        let Capability::Crypto(CryptoJob::AggregateLqc(job)) =
+            self.take(replica, order, Capability::is_aggregate_lqc)
+        else {
+            unreachable!()
+        };
+        let certificate = symbolic_lqc(
+            job.leader().clone(),
+            job.votes(),
+            self.fixture.profiles[replica].codec(),
+        );
+        self.register_authenticated_successor(replica, Artifact::Lqc(certificate.clone()));
+        self.replicas[replica].counters.lqcs += 1;
+
+        self.replicas[replica]
+            .driver
+            .runner
+            .submit(Input::Crypto(CryptoCompletion::Lqc(Box::new(
+                LqcAggregateCompletion::prepare::<Sha256>(
+                    &job,
+                    certificate,
+                    self.fixture.profiles[replica].codec(),
+                )
+                .expect("symbolic L-QCs match their votes"),
+            ))))
+            .unwrap()
+    }
+
+    fn build(&mut self, replica: usize, empty: bool) -> Step<Bls<MinPk>, Digest> {
+        let Capability::Application(AppJob::Build(job)) =
+            self.take(replica, CompletionOrder::Oldest, Capability::is_build)
+        else {
+            unreachable!()
+        };
+        let commitment = (!empty).then(|| {
+            digest(
+                format!(
+                    "fuzz build replica {replica} generation {} id {:?} parent {:?}",
+                    job.issued().generation().get(),
+                    job.issued().id(),
+                    job.parent()
+                )
+                .as_bytes(),
+            )
+        });
+
+        self.replicas[replica]
+            .driver
+            .runner
+            .submit(Input::BlockBuilt(BuildCompletion::new(
+                job.issued(),
+                job.parent(),
+                commitment,
+            )))
+            .unwrap()
+    }
+
+    fn verify(
+        &mut self,
+        replica: usize,
+        order: CompletionOrder,
+        valid: bool,
+    ) -> Step<Bls<MinPk>, Digest> {
+        let Capability::Verify(job) = self.take(replica, order, Capability::is_verify) else {
+            unreachable!()
+        };
+        let completion = SymbolicVerifier::new(valid).complete(&job);
+        let artifacts = job
+            .items()
+            .iter()
+            .map(|item| item.ticket().artifact())
+            .collect::<Vec<_>>();
+        if valid {
+            for item in job.items() {
+                self.register_authenticated_successor(replica, item.artifact().clone());
+            }
+        }
+        self.replicas[replica].counters.verifications += 1;
+        self.replicas[replica]
+                    .driver.runner
+                    .submit(Input::Verified(completion))
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "replica {replica} failed verification in view {:?} for {artifacts:?}: {error:?}",
+                            self.replicas[replica].driver.runner.inspect().view(),
+                        )
+                    })
+    }
+
+    fn poll(&mut self, replica: usize) {
+        let due = self.replicas[replica].driver.runner.vote_build_due();
+        let result = self.replicas[replica]
+            .driver
+            .runner
+            .poll_with(self.poll_budget)
+            .unwrap();
+        // The voter opens a vote-build span before a poll the machine says begins the pass, so
+        // that poll must begin it.
+        assert!(
+            !due || result
+                .vote_builds
+                .into_iter()
+                .any(|build| matches!(build, VoteBuild::Started { .. })),
+            "a poll reported as beginning the vote pass did not begin it"
+        );
+        self.replicas[replica].driver.poll_ready = self.replicas[replica]
+            .driver
+            .runner
+            .machine()
+            .work_remaining();
+        self.replicas[replica].counters.polls += 1;
+        self.queue_effects(replica, result.into_capabilities());
     }
 
     fn finish_action(&mut self, replica: usize, action: Action) {
@@ -1774,50 +1700,6 @@ impl<'a> World<'a> {
         );
     }
 
-    /// Simulates one remote validator task: stores the routed block, validates it (the world's
-    /// deterministic verdict is always valid), and offers the eligible run.
-    fn observe_validator_block(
-        &mut self,
-        replica: usize,
-        id: ArtifactId<Digest>,
-        observation: Observation,
-        block: Arc<SignedTransactionBlock<Bls<MinPk>, Digest>>,
-        custodied: bool,
-    ) {
-        let chain = block.header().chain();
-        self.replicas[replica].counters.validations += 1;
-        {
-            let validator = &mut self.replicas[replica].driver.validators[chain.get() as usize];
-            validator.observe::<Sha256>(id, observation, block, custodied);
-            while let Some(job) = validator.ready_validation() {
-                let completion = ValidationCompletion::new(job.issued(), BlockValidity::Valid);
-                validator.complete_validation(completion);
-            }
-        }
-        self.offer_da_votes(replica, chain);
-    }
-
-    /// Recomputes one chain's eligible run and feeds it to the machine's frontier shadow.
-    fn offer_da_votes(&mut self, replica: usize, chain: ChainId) {
-        let cap = self.replicas[replica]
-            .driver
-            .runner
-            .profile()
-            .protocol()
-            .chain_limits()
-            .get(chain)
-            .expect("the chain is in the epoch")
-            .pipeline_window() as usize;
-        let run = self.replicas[replica].driver.validators[chain.get() as usize].eligible_run(cap);
-        let runner = &mut self.replicas[replica].driver.runner;
-        runner.offer_da_votes(DaVotesOffer {
-            generation: runner.generation(),
-            chain,
-            candidates: run.run,
-            ready_through: run.ready_through,
-        });
-    }
-
     fn queue_effects(
         &mut self,
         replica: usize,
@@ -1831,28 +1713,15 @@ impl<'a> World<'a> {
             match effect {
                 // The runtime routes these to the per-chain validator tasks; the pure-Core world
                 // drives the same planes inline and offers the resulting run back to the machine.
-                Capability::Validator(
-                    _,
-                    ValidatorCommand::Observe(ObservedBlock {
-                        id,
-                        observation,
-                        block,
-                        custodied,
-                    }),
-                ) => {
-                    self.observe_validator_block(replica, id, observation, block, custodied);
-                    continue;
-                }
-                Capability::Validator(_, ValidatorCommand::AnchorAdvanced(anchor)) => {
-                    let chain = anchor.chain().get() as usize;
-                    self.replicas[replica].driver.validators[chain].advance_anchor(anchor);
-                    self.offer_da_votes(replica, anchor.chain());
-                    continue;
-                }
-                Capability::Validator(chain, ValidatorCommand::Chosen(choices)) => {
-                    self.replicas[replica].driver.validators[chain.get() as usize]
-                        .note_chosen(choices);
-                    self.offer_da_votes(replica, chain);
+                Capability::Validator(chain, command) => {
+                    let state = &mut self.replicas[replica];
+                    if matches!(command, ValidatorCommand::Observe(_)) {
+                        state.counters.validations += 1;
+                    }
+                    let plane = &mut state.driver.validators[chain.get() as usize];
+                    plane.apply(command);
+                    let runner = &mut state.driver.runner;
+                    runner.offer_da_votes(plane.offer(runner.generation()));
                     continue;
                 }
                 Capability::Acknowledged { .. }
@@ -2089,7 +1958,7 @@ impl<'a> World<'a> {
                 Until::Persist => self
                     .schedulable_action(replica, verification, validation, local)
                     .expect("the crash cut must reach a persistence barrier"),
-                Until::Quiesce if persist => Action::Persist { replica },
+                Until::Quiesce if persist => Action::new(replica, ActionKind::Persist),
                 Until::Quiesce => {
                     let Some(action) =
                         self.schedulable_action(replica, verification, validation, local)
@@ -2135,66 +2004,73 @@ impl<'a> World<'a> {
         local: bool,
     ) -> Option<Action> {
         if self.has(replica, Capability::is_quarantine) {
-            return Some(Action::Block { replica });
+            return Some(Action::new(replica, ActionKind::Block));
         }
         if self.has(replica, Capability::is_verify) {
-            return Some(Action::Verify {
+            return Some(Action::new(
                 replica,
-                order: verification,
-                valid: true,
-            });
+                ActionKind::Verify {
+                    order: verification,
+                    valid: true,
+                },
+            ));
         }
         if self.has(replica, Capability::is_aggregate_vqc) {
-            return Some(Action::AggregateVqc {
+            return Some(Action::new(
                 replica,
-                order: verification,
-            });
+                ActionKind::AggregateVqc {
+                    order: verification,
+                },
+            ));
         }
         if self.has(replica, Capability::is_aggregate_lqc) {
-            return Some(Action::AggregateLqc {
+            return Some(Action::new(
                 replica,
-                order: verification,
-            });
+                ActionKind::AggregateLqc {
+                    order: verification,
+                },
+            ));
         }
         if self.has(replica, Capability::is_custody) {
-            return Some(Action::Custody {
+            return Some(Action::new(
                 replica,
-                order: validation,
-            });
+                ActionKind::Custody { order: validation },
+            ));
         }
         if local && self.has(replica, Capability::is_build) {
-            return Some(Action::Build {
-                replica,
-                empty: true,
-            });
+            return Some(Action::new(replica, ActionKind::Build { empty: true }));
         }
         if self.has(replica, Capability::is_resolve)
             && self.replicas[replica].driver.pending.iter().any(|effect| {
                 matches!(effect, Capability::Resolver(ResolverCommand::Resolve(job)) if self.fixture.resolution(job.view()).is_some())
             })
         {
-            return Some(Action::Resolve { replica });
+            return Some(Action::new(replica, ActionKind::Resolve));
         }
         if self.has(replica, Capability::is_resolver_control) {
-            return Some(Action::HandleResolutionEffect { replica });
+            return Some(Action::new(replica, ActionKind::HandleResolutionEffect));
         }
         if self.replicas[replica].driver.poll_ready {
-            return Some(Action::Poll { replica });
+            return Some(Action::new(replica, ActionKind::Poll));
         }
         if self.has(replica, Capability::is_publish) {
-            return Some(Action::AcknowledgeDelivery { replica });
+            return Some(Action::new(replica, ActionKind::AcknowledgeDelivery));
         }
         if local && self.has(replica, Capability::is_sign) {
-            return Some(Action::Sign {
+            return Some(Action::new(
                 replica,
-                order: verification,
-            });
+                ActionKind::Sign {
+                    order: verification,
+                },
+            ));
         }
         if local && self.has(replica, Capability::is_sign_batch) {
-            return Some(Action::SignBatch {
+            return Some(Action::new(
                 replica,
-                order: verification,
-            });
+                ActionKind::SignBatch {
+                    order: verification,
+                },
+            ));
         }
         None
     }
@@ -2339,32 +2215,47 @@ fn record_local_signature(
     exposed.push((slot, artifact.id::<Sha256>()));
 }
 
-impl Action {
-    const fn replica(&self) -> Option<usize> {
-        match self {
-            Self::Start { replica }
-            | Self::Deliver { replica, .. }
-            | Self::DeliverPair { replica, .. }
-            | Self::Verify { replica, .. }
-            | Self::Block { replica }
-            | Self::MalformedVerify { replica, .. }
-            | Self::Persist { replica }
-            | Self::Poll { replica }
-            | Self::FireTimer { replica }
-            | Self::FireProductionTimer { replica }
-            | Self::ProducerWake { replica }
-            | Self::Build { replica, .. }
-            | Self::Custody { replica, .. }
-            | Self::HandleResolutionEffect { replica }
-            | Self::Resolve { replica }
-            | Self::AggregateVqc { replica, .. }
-            | Self::AggregateLqc { replica, .. }
-            | Self::Sign { replica, .. }
-            | Self::SignBatch { replica, .. }
-            | Self::AcknowledgeDelivery { replica }
-            | Self::CrashAfterAppend { replica }
-            | Self::CrashAndRestore { replica } => Some(*replica),
+/// Derive the exact wire audience and order from the authorized requests. The
+/// reducer independently constructs the actual publication from signed artifacts.
+fn expected_publication(
+    requests: &[SignRequest<Bls<MinPk>, Digest>],
+    artifacts: &[Arc<Artifact<Bls<MinPk>, Digest>>],
+    producers: &[Participant],
+) -> Publication<Bls<MinPk>, Digest> {
+    assert_eq!(requests.len(), artifacts.len());
+    match requests {
+        [SignRequest::LeaderBlock(request)] => {
+            let Artifact::LeaderBlock(block) = artifacts[0].as_ref() else {
+                panic!("proposal must sign a leader block");
+            };
+            Publication::Propose(ProposalPublication::new(
+                Arc::new(block.clone()),
+                request.parent().clone(),
+                request.attach_parent(),
+            ))
         }
+        [SignRequest::DaVote(_), ..] => {
+            let sends = requests
+                .iter()
+                .zip(artifacts)
+                .map(|(request, artifact)| {
+                    let SignRequest::DaVote(block) = request else {
+                        panic!("every directed request must be a DA vote");
+                    };
+                    SendRequest::new(
+                        producers[block.header().chain().get() as usize],
+                        Arc::clone(artifact),
+                    )
+                })
+                .collect();
+            Publication::Send(sends)
+        }
+        [
+            SignRequest::NoVote { round: left },
+            SignRequest::Nullify { round: right },
+        ] if left == right => Publication::Broadcast(artifacts.into()),
+        [_] => Publication::Broadcast(artifacts.into()),
+        _ => panic!("unexpected signing batch"),
     }
 }
 
@@ -2445,7 +2336,7 @@ impl Scenario {
         let fixture = Fixture::new(self.blocks);
         let mut world = World::with_poll_budget(&fixture, self.poll_budget);
         for replica in 0..REPLICAS {
-            world.apply(Action::Start { replica });
+            world.apply(Action::new(replica, ActionKind::Start));
             world.drive(
                 replica,
                 Until::Quiesce,
@@ -2455,7 +2346,7 @@ impl Scenario {
             );
         }
 
-        world.apply(Action::ProducerWake { replica: 0 });
+        world.apply(Action::new(0, ActionKind::ProducerWake));
         world.drive(
             0,
             Until::Quiesce,
@@ -2464,10 +2355,7 @@ impl Scenario {
             false,
         );
         assert!(world.has(0, Capability::is_build));
-        world.apply(Action::Build {
-            replica: 0,
-            empty: false,
-        });
+        world.apply(Action::new(0, ActionKind::Build { empty: false }));
         world.drive(
             0,
             Until::Quiesce,
@@ -2476,10 +2364,7 @@ impl Scenario {
             false,
         );
         assert!(world.has(0, Capability::is_build));
-        world.apply(Action::Build {
-            replica: 0,
-            empty: true,
-        });
+        world.apply(Action::new(0, ActionKind::Build { empty: true }));
         world.drive(
             0,
             Until::Quiesce,
@@ -2489,23 +2374,31 @@ impl Scenario {
         );
 
         for (replica, knobs) in self.replicas.iter().enumerate() {
-            world.apply(Action::DeliverPair {
+            world.apply(Action::new(
                 replica,
-                artifacts: [FIRST_TRANSACTION_BLOCK, FIRST_TRANSACTION_BLOCK + 1],
-            });
-            world.apply(Action::Deliver {
+                ActionKind::DeliverPair {
+                    artifacts: [FIRST_TRANSACTION_BLOCK, FIRST_TRANSACTION_BLOCK + 1],
+                },
+            ));
+            world.apply(Action::new(
                 replica,
-                artifact: VIEW_ONE_LEADER,
-            });
-            world.apply(Action::MalformedVerify {
+                ActionKind::Deliver {
+                    artifact: VIEW_ONE_LEADER,
+                },
+            ));
+            world.apply(Action::new(
                 replica,
-                kind: knobs.malformed,
-            });
-            world.apply(Action::Verify {
+                ActionKind::MalformedVerify {
+                    kind: knobs.malformed,
+                },
+            ));
+            world.apply(Action::new(
                 replica,
-                order: CompletionOrder::Oldest,
-                valid: false,
-            });
+                ActionKind::Verify {
+                    order: CompletionOrder::Oldest,
+                    valid: false,
+                },
+            ));
             world.drive(
                 replica,
                 Until::Quiesce,
@@ -2534,10 +2427,12 @@ impl Scenario {
                 votes.push(VIEW_ONE_LEADER);
             }
             for artifact in &votes {
-                world.apply(Action::Deliver {
+                world.apply(Action::new(
                     replica,
-                    artifact: *artifact,
-                });
+                    ActionKind::Deliver {
+                        artifact: *artifact,
+                    },
+                ));
             }
             let verification = order(self.replicas[replica].newest_verification);
             world.drive(
@@ -2563,7 +2458,7 @@ impl Scenario {
             let transactions =
                 transaction_order(self.blocks, self.replicas[replica].reverse_blocks);
             for artifact in transactions {
-                world.apply(Action::Deliver { replica, artifact });
+                world.apply(Action::new(replica, ActionKind::Deliver { artifact }));
             }
             let verification = order(self.replicas[replica].newest_verification);
             world.drive(replica, Until::Quiesce, verification, verification, false);
@@ -2578,19 +2473,23 @@ impl Scenario {
                 artifacts.reverse();
             }
             if self.replicas[replica].proposal_first {
-                world.apply(Action::Deliver {
+                world.apply(Action::new(
                     replica,
-                    artifact: VIEW_TWO_LEADER,
-                });
+                    ActionKind::Deliver {
+                        artifact: VIEW_TWO_LEADER,
+                    },
+                ));
             }
             for artifact in artifacts {
-                world.apply(Action::Deliver { replica, artifact });
+                world.apply(Action::new(replica, ActionKind::Deliver { artifact }));
             }
             if !self.replicas[replica].proposal_first {
-                world.apply(Action::Deliver {
+                world.apply(Action::new(
                     replica,
-                    artifact: VIEW_TWO_LEADER,
-                });
+                    ActionKind::Deliver {
+                        artifact: VIEW_TWO_LEADER,
+                    },
+                ));
             }
             let verification = order(self.replicas[replica].newest_verification);
             world.drive(
@@ -2625,7 +2524,7 @@ impl Scenario {
                 artifacts.reverse();
             }
             for artifact in artifacts {
-                world.apply(Action::Deliver { replica, artifact });
+                world.apply(Action::new(replica, ActionKind::Deliver { artifact }));
             }
         }
 
@@ -2633,29 +2532,37 @@ impl Scenario {
             let verification = order(self.replicas[replica].newest_verification);
             world.drive(replica, Until::Quiesce, verification, verification, false);
             let action = if world.has(replica, Capability::is_sign) {
-                Action::Sign {
+                Action::new(
                     replica,
-                    order: verification,
-                }
+                    ActionKind::Sign {
+                        order: verification,
+                    },
+                )
             } else {
                 assert!(world.has(replica, Capability::is_sign_batch));
-                Action::SignBatch {
+                Action::new(
                     replica,
-                    order: verification,
-                }
+                    ActionKind::SignBatch {
+                        order: verification,
+                    },
+                )
             };
             world.apply(action);
             world.drive(replica, Until::Persist, verification, verification, true);
             match self.replicas[replica].crash {
-                None => world.apply(Action::Persist { replica }),
-                Some(BarrierCut::BeforeAppend) => world.apply(Action::CrashAndRestore { replica }),
-                Some(BarrierCut::AfterAppend) => world.apply(Action::CrashAfterAppend { replica }),
+                None => world.apply(Action::new(replica, ActionKind::Persist)),
+                Some(BarrierCut::BeforeAppend) => {
+                    world.apply(Action::new(replica, ActionKind::CrashAndRestore))
+                }
+                Some(BarrierCut::AfterAppend) => {
+                    world.apply(Action::new(replica, ActionKind::CrashAfterAppend))
+                }
                 Some(BarrierCut::AfterAck) => {
-                    world.apply(Action::Persist { replica });
+                    world.apply(Action::new(replica, ActionKind::Persist));
                     if world.has(replica, Capability::is_publish) {
-                        world.apply(Action::AcknowledgeDelivery { replica });
+                        world.apply(Action::new(replica, ActionKind::AcknowledgeDelivery));
                     }
-                    world.apply(Action::CrashAndRestore { replica });
+                    world.apply(Action::new(replica, ActionKind::CrashAndRestore));
                 }
             }
         }
@@ -2671,7 +2578,7 @@ impl Scenario {
                     .discharged_publications
                     .is_empty()
             );
-            world.apply(Action::CrashAndRestore { replica });
+            world.apply(Action::new(replica, ActionKind::CrashAndRestore));
             let verification = order(knobs.newest_verification);
             world.drive(replica, Until::Quiesce, verification, verification, true);
         }

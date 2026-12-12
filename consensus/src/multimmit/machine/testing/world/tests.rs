@@ -8,6 +8,47 @@ use super::{
 use crate::multimmit::machine::testing::{VerifyJobExt as _, fixtures::unsigned_da_certificate};
 use commonware_invariants::minifuzz;
 
+#[test]
+fn signing_oracle_detects_missing_or_swapped_directed_votes() {
+    let producers = vec![Participant::new(2), Participant::new(5)];
+    let protocol = TestConfig::new(PARTICIPANTS)
+        .producers(producers.clone())
+        .build();
+    let requests = producers
+        .iter()
+        .enumerate()
+        .map(|(index, producer)| {
+            let header = TransactionBlockHeader::new(
+                protocol.epoch(),
+                ChainId::new(index as u32),
+                Height::new(1),
+                protocol.genesis().tips()[index].digest(),
+                digest(b"vote"),
+            )
+            .unwrap();
+            SignRequest::DaVote(Arc::new(SignedTransactionBlock::new(
+                header,
+                attestation(producer.get()),
+            )))
+        })
+        .collect::<Vec<_>>();
+    let artifacts = requests
+        .iter()
+        .map(|request| Arc::new(sign(request, 0)))
+        .collect::<Vec<_>>();
+    let expected = expected_publication(&requests, &artifacts, &producers);
+    let actual = Publication::signed(&requests, &artifacts.into(), &protocol).unwrap();
+    assert_eq!(actual, expected);
+    let Publication::Send(sends) = actual else {
+        panic!("directed votes")
+    };
+    assert_ne!(
+        expected,
+        Publication::Send(Arc::from([sends[1].clone(), sends[0].clone()]))
+    );
+    assert_ne!(expected, Publication::Send(Arc::from([sends[0].clone()])));
+}
+
 fn prefix_crash_plan() -> ReplayPlan {
     let (plan, _) = Scenario::new(
         6,
@@ -47,17 +88,17 @@ fn crash_prefix_can_interrupt_recovery() {
     let crash = plan
         .actions
         .iter()
-        .position(|action| matches!(action, Action::CrashAndRestore { .. }))
+        .position(|action| matches!(action.kind, ActionKind::CrashAndRestore))
         .expect("the scenario contains a recovery prefix");
     let mut world = World::replay(&fixture, &plan.actions[..=crash]);
-    let replica = plan.actions[crash].replica().unwrap();
+    let replica = plan.actions[crash].replica;
     assert!(
         world.replicas[replica]
             .publication_oracle
             .recovery_expected
             .is_some()
     );
-    world.apply(Action::CrashAndRestore { replica });
+    world.apply(Action::new(replica, ActionKind::CrashAndRestore));
     world.drive(
         replica,
         Until::Quiesce,
@@ -98,7 +139,10 @@ fn crash_prefix_oracle_rejects_unacknowledged_signature() {
 
 mod successor_matrix {
     use super::*;
-    use crate::{multimmit::machine::durability::ChangeKind, types::ViewDelta};
+    use crate::{
+        multimmit::machine::{durability::ChangeKind, testing::fixtures::DischargeFamily},
+        types::ViewDelta,
+    };
 
     /// The suite these tests run on.
     type Suite = Bls<MinPk>;
@@ -629,6 +673,20 @@ mod successor_matrix {
 
     fn run_successor_case(fixture: &Fixture, family: SuccessorFamily, cut: BarrierCut) {
         let (mut runner, predecessor) = prepare_publication_case(fixture, family);
+        let predicate = match family {
+            SuccessorFamily::Da => DischargeFamily::BlockCertifiedAtLeast,
+            SuccessorFamily::ForwardedExit => DischargeFamily::ExitReplacedAfter,
+            SuccessorFamily::ViewRetention | SuccessorFamily::FinalityFloor => {
+                DischargeFamily::ViewRetired
+            }
+        };
+        let snapshot = runner.machine().live_snapshot_for_test();
+        let discharges = snapshot.outbox()[&predecessor.id].discharges();
+        assert!(
+            discharges
+                .iter()
+                .any(|rule| DischargeFamily::of(&rule.until()) == predicate)
+        );
         let (target, replacement) = successor_barrier(fixture, &mut runner, family);
         if replacement.is_some() {
             // A replacement publication is identified by the barrier's only event.
@@ -660,13 +718,12 @@ mod successor_matrix {
             .into_iter()
             .map(|(id, publication)| (id, publication.effect))
             .collect::<BTreeMap<_, _>>();
-        let expected = if cut == BarrierCut::BeforeAppend {
-            BTreeMap::from([(predecessor.id, predecessor.effect)])
-        } else {
+        let expected = cut.recovered(
+            BTreeMap::from([(predecessor.id, predecessor.effect)]),
             replacement
                 .map(|effect| BTreeMap::from([(replacement_id, effect)]))
-                .unwrap_or_default()
-        };
+                .unwrap_or_default(),
+        );
         assert_eq!(actual, expected, "failed {family:?} at {cut:?}");
     }
 
@@ -679,11 +736,7 @@ mod successor_matrix {
             SuccessorFamily::ViewRetention,
             SuccessorFamily::FinalityFloor,
         ];
-        let cuts = [
-            BarrierCut::BeforeAppend,
-            BarrierCut::AfterAppend,
-            BarrierCut::AfterAck,
-        ];
+        let cuts = BarrierCut::ALL;
         let mut covered = BTreeSet::new();
         for family in families {
             for cut in cuts {
