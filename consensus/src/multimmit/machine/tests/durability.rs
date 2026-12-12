@@ -800,8 +800,9 @@ fn forwarding_requires_both_enqueue_and_local_signature_coverage() {
         );
         assert_eq!(
             directive
-                .staged_retention
+                .release_after_enqueue
                 .iter()
+                .flat_map(DurableJob::forwarded_proofs)
                 .any(|a| a.as_ref() == &proof),
             !local
         );

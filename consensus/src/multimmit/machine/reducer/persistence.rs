@@ -10,8 +10,7 @@ use crate::{
             da::released,
             durability::{
                 BarrierAck, BatchId, Change, Cursor, DomainEvent, DurableEffect, DurableJob,
-                EffectId, PersistDirective, PersistJob, Publication, ReplayError, SendRequest,
-                TransitionReason,
+                EffectId, PersistDirective, PersistJob, ReplayError, SendRequest, TransitionReason,
             },
             input::{Step, StepError, StepStatus},
             job::{Generation, Issued},
@@ -230,11 +229,13 @@ enum BatchTarget {
 }
 
 /// How the batch that stages one event releases its work.
-struct StagedRelease<S: Scheme, D: Digest> {
-    /// Whether the batch must reach the journal without waiting for more events.
-    urgent: bool,
-    /// A publication released once the batch enters the journal.
-    release_after_enqueue: Option<DurableJob<S, D>>,
+enum StagedRelease<S: Scheme, D: Digest> {
+    /// No work depends on this append. The batch can absorb more events.
+    Coalesce,
+    /// Force the covering sync, including every preceding batch.
+    Urgent,
+    /// The voter must enqueue the append before taking custody or transmitting.
+    AfterEnqueue(DurableJob<S, D>),
 }
 
 impl<H: Hasher, S: Scheme> Machine<H, S> {
@@ -292,97 +293,72 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 self.durable.state.retired_view,
             )));
         }
-        let release = self.release_policy(&event, cursor, &mut capabilities);
+        let release = self.release_policy(&event, &mut capabilities);
         self.rearm_view_timer(&event, view_before, &mut capabilities);
         self.stage_event(event, release, bytes, target, generation, previous)?;
         Ok(capabilities)
     }
 
-    /// Decides when the outbox action an applied event queues may leave the process.
-    ///
-    /// Returns whether the event's batch is urgent and the publication to release only once the
-    /// batch enters the journal; every other released action is pushed to `capabilities` or
-    /// deferred until a barrier acknowledges its event or the own-signature exposure floor.
+    /// Classifies each change at staging. A forward has two prerequisites: its
+    /// own append must be enqueued and any local signature it exposes must be durable.
     fn release_policy(
         &mut self,
         event: &DomainEvent<S, H::Digest>,
-        cursor: Cursor,
         capabilities: &mut Capabilities<S, H::Digest>,
     ) -> StagedRelease<S, H::Digest> {
-        // The recovered outbox re-releases at the generation barrier's acknowledgement, when
-        // every recovered record is durable again under the new generation.
-        let urgent = matches!(event.change(), Change::GenerationAdvanced(_));
-        let release = |release_after_enqueue| StagedRelease {
-            urgent,
-            release_after_enqueue,
-        };
-        self.retain_or_defer_aggregate(event, capabilities);
-        let Some(id) = event.change().queued_effect() else {
-            return release(None);
-        };
-        if event.change().records_local_signature() {
-            self.pipeline.own_exposure = cursor;
-            self.pipeline.defer(DeferredRelease::Outbox(id));
-            return StagedRelease {
-                urgent: true,
-                release_after_enqueue: None,
-            };
-        }
-        if matches!(event.change(), Change::DaCertificateAdvanced { .. }) {
-            // Peers retire their DA-vote publications once they hold the certificate, and only the
-            // producer can rebuild it from those votes. Releasing it before its record is durable
-            // could leave the network certified above a producer that crashed without the record.
-            self.pipeline.defer_at(cursor, DeferredRelease::Outbox(id));
-            return StagedRelease {
-                urgent: true,
-                release_after_enqueue: None,
-            };
-        }
-        if matches!(event.change(), Change::ArtifactForwarded { .. }) {
-            // Enqueue is mandatory even when an older signature has not synced.
-            // Check the second condition when issuing this batch.
-            return release(self.release_outbox_job(id));
-        }
-        let me = match self.profile.role() {
-            Role::Validator(participant) => Some(participant),
-            Role::Observer => None,
-        };
-        let referenced = self
-            .durable
-            .state
-            .outbox
-            .get(&id)
-            .is_some_and(|entry| entry.publication().references_own_signature(me));
-        if referenced && self.pipeline.own_exposure > self.pipeline.acked {
-            self.pipeline.defer(DeferredRelease::Outbox(id));
-            release(None)
-        } else {
-            self.release_outbox([id], capabilities);
-            release(None)
-        }
-    }
-
-    /// Retains a created aggregate or new finality proof for the resolver, or defers it behind the
-    /// own-signature exposure floor.
-    fn retain_or_defer_aggregate(
-        &mut self,
-        event: &DomainEvent<S, H::Digest>,
-        capabilities: &mut Capabilities<S, H::Digest>,
-    ) {
-        let (Change::ViewCertificateCreated { artifact }
-        | Change::FinalityFloorAdvanced {
-            proof: artifact, ..
-        }) = event.change()
-        else {
-            return;
-        };
-        // Aggregates may contain our shares. Their metadata is reconstructible, but exposing the
-        // proof still requires durability of every fresh local signature it could carry.
-        if self.pipeline.own_exposure > self.pipeline.acked {
-            self.pipeline
-                .defer(DeferredRelease::Retain(Arc::clone(artifact)));
-        } else {
-            capabilities.push(Capability::Retain(Arc::clone(artifact)));
+        match event.change() {
+            // Only the generation acknowledgement can reissue the recovered outbox.
+            Change::GenerationAdvanced(_) => StagedRelease::Urgent,
+            Change::SignedArtifacts { publication, .. } => {
+                self.pipeline.own_exposure = event.cursor();
+                self.pipeline.defer(DeferredRelease::Outbox(*publication));
+                StagedRelease::Urgent
+            }
+            // Peers retire shares on receipt. The producer must be able to recover
+            // its certificate without collecting those shares a second time.
+            Change::DaCertificateAdvanced {
+                publication: Some(id),
+                ..
+            } => {
+                self.pipeline
+                    .defer_at(event.cursor(), DeferredRelease::Outbox(*id));
+                StagedRelease::Urgent
+            }
+            Change::ArtifactForwarded { publication, .. } => self
+                .release_outbox_job(*publication)
+                .map_or(StagedRelease::Coalesce, StagedRelease::AfterEnqueue),
+            Change::OutboxQueued { id, effect } => {
+                let me = match self.profile.role() {
+                    Role::Validator(participant) => Some(participant),
+                    Role::Observer => None,
+                };
+                if self.pipeline.own_exposure > self.pipeline.acked
+                    && effect
+                        .publication()
+                        .is_some_and(|p| p.references_own_signature(me))
+                {
+                    self.pipeline.defer(DeferredRelease::Outbox(*id));
+                } else {
+                    self.release_outbox([*id], capabilities);
+                }
+                StagedRelease::Coalesce
+            }
+            Change::ViewCertificateCreated { artifact }
+            | Change::FinalityFloorAdvanced {
+                proof: artifact, ..
+            } => {
+                if self.pipeline.own_exposure > self.pipeline.acked {
+                    self.pipeline
+                        .defer(DeferredRelease::Retain(Arc::clone(artifact)));
+                } else {
+                    capabilities.push(Capability::Retain(Arc::clone(artifact)));
+                }
+                StagedRelease::Coalesce
+            }
+            Change::DaCertificateAdvanced {
+                publication: None, ..
+            }
+            | Change::ViewAdvanced { .. } => StagedRelease::Coalesce,
         }
     }
 
@@ -430,10 +406,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         generation: Generation,
         previous: Cursor,
     ) -> Result<(), StepError> {
-        let StagedRelease {
-            urgent,
-            release_after_enqueue,
-        } = release;
+        let (urgent, release_after_enqueue) = match release {
+            StagedRelease::Coalesce => (false, None),
+            StagedRelease::Urgent => (true, None),
+            StagedRelease::AfterEnqueue(job) => (false, Some(job)),
+        };
         if target == BatchTarget::Open {
             let open = self
                 .pipeline
@@ -495,20 +472,9 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         (index < MAX_INFLIGHT_BARRIERS && ready).then_some(index)
     }
 
-    fn freeze_persistence(
-        &self,
-        job: PersistJob<S, H::Digest>,
-        release_after_enqueue: Vec<DurableJob<S, H::Digest>>,
-    ) -> (
-        PersistDirective<S, H::Digest>,
-        FrozenAcknowledgement<S, H::Digest>,
-    ) {
-        let mut staged_retention = Vec::new();
-        for release in &release_after_enqueue {
-            if let DurableEffect::Publish(publication) = release.request() {
-                Self::extend_publication(publication, &mut staged_retention);
-            }
-        }
+    /// Freeze only the obligations that the acknowledgement must still honor
+    /// if later events retire the corresponding outbox entries before sync.
+    fn freeze_persistence(job: &PersistJob<S, H::Digest>) -> FrozenAcknowledgement<S, H::Digest> {
         let mut retention = Vec::new();
         let mut retirements = Vec::new();
         let mut forwarded_nullifications = 0usize;
@@ -516,14 +482,25 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
         for event in job.events() {
             match event.change() {
-                Change::SignedArtifacts { publication, .. } => {
-                    if let Some(publication) = self.durable.state.publication(publication) {
-                        Self::extend_publication(publication, &mut retention);
-                    }
-                }
+                // Signing produces blocks, votes and shares. The resolver serves
+                // only view proofs and DA certificates.
+                Change::SignedArtifacts { .. } => {}
                 Change::OutboxQueued { effect, .. } => {
                     if let Some(publication) = effect.publication() {
-                        Self::extend_publication(publication, &mut retention);
+                        retention.extend(
+                            publication
+                                .artifacts()
+                                .filter(|artifact| {
+                                    matches!(
+                                        artifact.as_ref(),
+                                        Artifact::Vqc(_)
+                                            | Artifact::Lqc(_)
+                                            | Artifact::Nullification(_)
+                                            | Artifact::DaCertificate(_)
+                                    )
+                                })
+                                .cloned(),
+                        );
                     }
                 }
                 Change::DaCertificateAdvanced {
@@ -562,29 +539,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
         retirements.sort_unstable();
         retirements.dedup();
-        (
-            PersistDirective {
-                job,
-                staged_retention,
-                release_after_enqueue,
-            },
-            FrozenAcknowledgement {
-                retention,
-                retirements,
-                forwarded_nullifications,
-                certified,
-            },
-        )
-    }
-
-    /// Stages a publication's artifacts for resolver custody.
-    ///
-    /// A proposal's block and parent are not staged.
-    fn extend_publication(
-        publication: &Publication<S, H::Digest>,
-        retention: &mut Vec<Arc<Artifact<S, H::Digest>>>,
-    ) {
-        retention.extend(publication.artifacts().cloned());
+        FrozenAcknowledgement {
+            retention,
+            retirements,
+            forwarded_nullifications,
+            certified,
+        }
     }
 
     /// An independent peer proof travels with its append. A local proof that
@@ -595,14 +555,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             // A later staged transition already retired this forward.
             return false;
         };
+        if self.pipeline.own_exposure <= self.pipeline.acked {
+            return true;
+        }
         let floor = self.exposure_floor(ids[0]);
         if floor <= self.pipeline.acked {
             return true;
         }
-        let DurableEffect::Publish(publication) = release.request() else {
-            unreachable!("only forwards travel with an append")
-        };
-        for artifact in publication.artifacts() {
+        for artifact in release.forwarded_proofs() {
             self.pipeline
                 .defer_at(floor, DeferredRelease::Retain(Arc::clone(artifact)));
         }
@@ -622,14 +582,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         else {
             unreachable!("the selected batch is staged");
         };
-        let mut releases = std::mem::take(release_after_enqueue);
+        let mut release_after_enqueue = std::mem::take(release_after_enqueue);
         let job = batch.job.clone();
-        if self.pipeline.own_exposure > self.pipeline.acked {
-            releases.retain(|release| self.forward_on_enqueue(release));
-        }
-        let (persist, acknowledgement) = self.freeze_persistence(job, releases);
-        self.pipeline.staged[index].phase = BatchPhase::Issued(acknowledgement);
-        vec![Capability::Journal(persist)]
+        release_after_enqueue.retain(|release| self.forward_on_enqueue(release));
+        self.pipeline.staged[index].phase = BatchPhase::Issued(Self::freeze_persistence(&job));
+        vec![Capability::Journal(PersistDirective {
+            job,
+            release_after_enqueue,
+        })]
     }
 
     /// Acknowledges the oldest in-flight barrier and releases its external effects.

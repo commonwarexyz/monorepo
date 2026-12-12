@@ -728,12 +728,11 @@ impl<'a> World<'a> {
         };
         let PersistDirective {
             job,
-            staged_retention,
             release_after_enqueue,
             ..
         } = directive;
         self.append(replica, &job);
-        Self::assert_staged_custody(&staged_retention, &release_after_enqueue);
+        Self::assert_staged_custody(&release_after_enqueue);
         self.queue_effects(
             replica,
             release_after_enqueue.into_iter().map(Capability::Released),
@@ -1307,12 +1306,10 @@ impl<'a> World<'a> {
         step
     }
 
-    fn assert_staged_custody(
-        staged: &[Arc<Artifact<Bls<MinPk>, Digest>>],
-        released: &[DurableJob<Bls<MinPk>, Digest>],
-    ) {
-        let staged = staged
+    fn assert_staged_custody(released: &[DurableJob<Bls<MinPk>, Digest>]) {
+        let staged = released
             .iter()
+            .flat_map(DurableJob::forwarded_proofs)
             .map(|artifact| artifact.id::<Sha256>())
             .collect::<BTreeSet<_>>();
         // A proposal's block and parent are not staged for resolver custody.
