@@ -26,6 +26,9 @@
 //!   with a relaxed `fetch_or` of the bit of the wait it is about to enter,
 //!   and disarms with a relaxed `fetch_and` that clears that bit, unless a
 //!   relaxed load finds a notification already cleared it.
+//! - A pool wake may read the waiter bits with a relaxed load
+//!   ([`Unparker::is_waiting`]), only as a hint of which worker a futex wake
+//!   would have to reach. It can be stale as soon as it is read.
 //!
 //! The release increment and the acquire observation make a notification's
 //! condition visible to the checks that follow the observation. The other
@@ -47,7 +50,7 @@
 //!
 //! The worker waits on the word in two places: in the ring through a one-shot
 //! `IORING_OP_FUTEX_WAIT` while it has unfinished requests, and with a thread
-//! futex wait ([`Parker::park`]) when fully idle. Before either queues, the
+//! futex wait ([`Parker::wait`]) when fully idle. Before either queues, the
 //! kernel compares the word with the armed snapshot under its futex lock and
 //! fails the wait at once if they differ.
 //!
@@ -115,10 +118,11 @@
 //! The types bound who waits. A word has one [`Parker`], which is neither
 //! [`Clone`] nor [`Sync`], so one thread at a time can arm it or wait on it,
 //! and the arguments of a ring wait can be taken only from a live [`ArmGuard`].
-//! [`Unparker`]s can only notify. The rest of the bound rests on each worker
-//! owning one driver. The driver stages a ring wait while it holds the guard
-//! that supplied the arguments, and stages another only after reaping the
-//! completion of the last, so at most one ring wait is live.
+//! [`Unparker`]s can only notify, and read the waiter bits as a hint. The
+//! rest of the bound rests on each worker owning one driver. The driver stages
+//! a ring wait while it holds the guard that supplied the arguments, and
+//! stages another only after reaping the completion of the last, so at most
+//! one ring wait is live.
 //!
 //! The kernel keeps only the word's address for a queued ring wait, so the
 //! driver holds an [`Unparker`] of the word until it has reaped or cancelled
@@ -199,7 +203,7 @@ const _: () = assert!(
 );
 
 /// RAII guard of one arm, which disarms the word on drop. [`Parker::arm_ring`]
-/// returns one, and [`Parker::park`] holds one through its wait.
+/// returns one, and [`Parker::wait`] holds one through its wait.
 pub struct ArmGuard<'a> {
     /// Owner of the word to disarm when the guard is dropped.
     parker: &'a Parker,
@@ -407,6 +411,37 @@ impl Deref for Word {
     }
 }
 
+/// How a thread park ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// The park returned without blocking: a notification arrived since the
+    /// observation, the deadline had passed, or the kernel refused to block.
+    Skipped,
+    /// A wake ended the blocking wait after this long.
+    Woken(Duration),
+    /// The blocking wait timed out or was interrupted, which Loom models do
+    /// not exercise.
+    #[cfg(not(feature = "loom"))]
+    Ended,
+}
+
+impl Wait {
+    /// How long the blocking wait lasted when a wake ended it, which feeds
+    /// adaptive spinning.
+    pub const fn woken(self) -> Option<Duration> {
+        if let Self::Woken(duration) = self {
+            Some(duration)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the thread blocked, and so may have run elsewhere after.
+    pub const fn blocked(self) -> bool {
+        !matches!(self, Self::Skipped)
+    }
+}
+
 /// The worker's handle on its word: the only one that can observe, arm, and
 /// wait.
 ///
@@ -495,45 +530,51 @@ impl Parker {
         }
     }
 
-    /// Park while idle until a notification or the optional absolute deadline,
-    /// comparing against the sequence observed as `seen`.
-    ///
-    /// Returns how long the thread blocked when a wake ended the wait, which
-    /// feeds adaptive spinning. The wake is usually this park's notification,
-    /// but a delayed wake syscall of an earlier thread park's notification
-    /// also counts. Returns `None` without blocking when a notification arrived
-    /// since `seen` or the deadline has elapsed, and after an interruption or
-    /// a timeout, so timer expiry does not count as a quick notification wake.
-    /// The futex timeout is computed from the clock reading that also times the
-    /// sleep, taken immediately before it. Every return disarms the word,
-    /// including skipped sleeps.
+    /// How long [`Self::wait`] blocked when a wake ended it, which feeds
+    /// adaptive spinning, or `None` when it did not block, and after an
+    /// interruption or a timeout, so timer expiry does not count as a quick
+    /// notification wake.
+    #[cfg(test)]
     pub fn park(&self, seen: u32, deadline: Option<Instant>) -> Option<Duration> {
+        self.wait(seen, deadline).woken()
+    }
+
+    /// Park while idle until a notification or the optional absolute deadline,
+    /// comparing against the sequence observed as `seen`, and report whether
+    /// the thread blocked and how the wait ended. The wake is usually this
+    /// park's notification, but a delayed wake syscall of an earlier thread
+    /// park's notification also counts. The park returns without blocking when
+    /// a notification arrived since `seen` or the deadline has elapsed. The futex
+    /// timeout is computed from the clock reading that also times the sleep,
+    /// taken immediately before it. Every return disarms the word, including
+    /// skipped sleeps.
+    pub fn wait(&self, seen: u32, deadline: Option<Instant>) -> Wait {
         let arm = self.arm_waiter(seen, THREAD);
         if !arm.still_idle() {
-            return None;
+            return Wait::Skipped;
         }
 
         self.futex_wait(arm.snapshot(), deadline)
     }
 
-    /// Sleep on the word for the fully idle path, returning how long the
-    /// thread blocked when a wake ended the sleep.
+    /// Sleep on the word for the fully idle path, reporting whether it blocked
+    /// and how long a wake that ended the sleep took.
     ///
     /// `snapshot` must be the exact post-arm word from the atomic transition
     /// that set the thread bit. The wait blocks only while the word still
     /// equals it, which closes the race between arming and a concurrent
     /// notification. Its futex bitset is the thread bit, so a ring wake whose
     /// syscall was delayed past its park passes over it. A stale snapshot, an
-    /// elapsed deadline, `EINTR`, `EAGAIN`, `ETIMEDOUT`, and an unexpected error
-    /// all return `None`, and the caller rechecks its sources with the
-    /// deadline unchanged.
+    /// elapsed deadline, `EAGAIN`, and an unexpected error return without
+    /// blocking, and `EINTR` and `ETIMEDOUT` after it. Either way the caller
+    /// rechecks its sources with the deadline unchanged.
     #[cfg(not(feature = "loom"))]
-    fn futex_wait(&self, snapshot: u32, deadline: Option<Instant>) -> Option<Duration> {
+    fn futex_wait(&self, snapshot: u32, deadline: Option<Instant>) -> Wait {
         // This is only a same-word equality check before entering the
         // syscall. It relies only on modification order of this atomic, so
         // `Relaxed` is sufficient.
         if self.word.load(Ordering::Relaxed) != snapshot {
-            return None;
+            return Wait::Skipped;
         }
 
         // This reading times the sleep and the deadline's remaining time.
@@ -547,7 +588,7 @@ impl Parker {
             Some(deadline) => {
                 let remaining = deadline.saturating_duration_since(now);
                 if remaining.is_zero() {
-                    return None;
+                    return Wait::Skipped;
                 }
 
                 let mut clock = libc::timespec {
@@ -597,18 +638,19 @@ impl Parker {
             )
         };
         if ret == 0 {
-            return Some(now.elapsed());
+            return Wait::Woken(now.elapsed());
         }
 
         let err = std::io::Error::last_os_error();
         match err.raw_os_error() {
-            Some(libc::EINTR | libc::EAGAIN | libc::ETIMEDOUT) => None,
+            Some(libc::EINTR | libc::ETIMEDOUT) => Wait::Ended,
+            Some(libc::EAGAIN) => Wait::Skipped,
             _ => {
                 // An unexpected futex wait error means the kernel
                 // refused to block, so the safe fallback is to return to
                 // userspace and re-check the word rather than panic.
                 warn!("futex wait failed: {err}");
-                None
+                Wait::Skipped
             }
         }
     }
@@ -622,7 +664,7 @@ impl Parker {
     /// for a park, as in production, and the ring bit for the fresh ring waits
     /// that the models block in the same way.
     #[cfg(feature = "loom")]
-    fn futex_wait(&self, snapshot: u32, deadline: Option<Instant>) -> Option<Duration> {
+    fn futex_wait(&self, snapshot: u32, deadline: Option<Instant>) -> Wait {
         let now = Instant::now();
 
         // Loom models notification races, not the kernel's timer queue. An
@@ -630,14 +672,14 @@ impl Parker {
         // still ahead is ignored, so the wait compares and queues as an untimed
         // wait does.
         if deadline.is_some_and(|deadline| deadline <= now) {
-            return None;
+            return Wait::Skipped;
         }
 
         // The bucket lock orders this compare against every wake, as in the
         // kernel, so the load needs no ordering of its own.
         let mut queue = self.word.futex.lock().unwrap();
         if self.word.load(Ordering::Relaxed) != snapshot {
-            return None;
+            return Wait::Skipped;
         }
 
         let waiter = Waiter::Thread {
@@ -653,7 +695,7 @@ impl Parker {
             );
             queue = self.word.futex_waiters.wait(queue).unwrap();
         }
-        Some(now.elapsed())
+        Wait::Woken(now.elapsed())
     }
 }
 
@@ -693,6 +735,15 @@ impl Unparker {
                 self.futex_wake(RING);
             }
         }
+    }
+
+    /// Whether the worker has armed its word for a thread or ring wait that
+    /// no notification has ended yet, so a notification would have to wake
+    /// it from a blocking wait rather than reach it while it spins. A hint
+    /// that can be stale as soon as it is read.
+    #[inline]
+    pub fn is_waiting(&self) -> bool {
+        self.word.load(Ordering::Relaxed) & WAITERS != 0
     }
 
     /// Whether this handle notifies the word of `parker`.
@@ -1082,7 +1133,7 @@ pub mod tests {
 
         // A wait on the stale snapshot returns at once instead of blocking,
         // through the userspace equality check or the futex EAGAIN path.
-        assert!(parker.futex_wait(arm.snapshot(), None).is_none());
+        assert_eq!(parker.futex_wait(arm.snapshot(), None), Wait::Skipped);
         drop(arm);
 
         // The notification was counted and the guard disarmed.
@@ -1923,7 +1974,7 @@ mod loom_tests {
             assert_eq!(notifications(&unparker), 2);
             assert!(!waiting(&unparker));
             assert_eq!(parker.word.futex.lock().unwrap().wakes, 1);
-            assert!(parker.futex_wait(guard.snapshot(), None).is_none());
+            assert_eq!(parker.futex_wait(guard.snapshot(), None), Wait::Skipped);
             drop(guard);
             assert!(!waiting(&unparker));
         });

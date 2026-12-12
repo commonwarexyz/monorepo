@@ -9044,13 +9044,15 @@ fn test_refused_return_after_a_strategy_build_is_a_refused_home() {
 
     // The kernel lets worker zero take the starting mask to build a strategy
     // but refuses its return home. An automatic runner goes on with worker
-    // zero on the starting mask.
+    // zero on the starting mask and without its worker map.
     Runner::new(planned(4)).start(move |context| async move {
         assert_ne!(CpuSet::current(), Some(start));
+        assert!(context.shared.pool.map().is_some());
         let denied = placement_tests::deny_after(1);
         let strategy = context.strategy(NZUsize!(2));
         drop(denied);
         assert_eq!(CpuSet::current(), Some(start));
+        assert!(context.shared.pool.map().is_none());
         drop(strategy);
     });
     assert_eq!(CpuSet::current(), Some(start));
@@ -9081,7 +9083,8 @@ fn test_refused_return_after_a_panicking_strategy_build_is_a_refused_home() {
     // Worker zero, homed on the first domain, takes a mask that the kernel
     // narrows to that domain and one CPU of the second, short of the strategy
     // group there, so the build panics, and the kernel then refuses its return
-    // home. The refused home's panic replaces the build's.
+    // home. The refused home's panic replaces the build's, and the worker map
+    // is off.
     let home = placement_tests::set(domains[0].iter().copied());
     let narrowed = placement_tests::set(domains[0].iter().chain(&domains[1][..1]).copied());
     let cfg = config()
@@ -9095,6 +9098,7 @@ fn test_refused_return_after_a_panicking_strategy_build_is_a_refused_home() {
         });
     Runner::new(cfg).start(move |context| async move {
         assert_eq!(CpuSet::current(), Some(home));
+        assert!(context.shared.pool.map().is_some());
         let clip = placement_tests::clip_to(narrowed);
         let denied = placement_tests::deny_after(1);
         let result = catch_unwind(AssertUnwindSafe(|| context.strategy(NZUsize!(2))));
@@ -9105,12 +9109,13 @@ fn test_refused_return_after_a_panicking_strategy_build_is_a_refused_home() {
             "{message}"
         );
         assert_eq!(CpuSet::current(), Some(narrowed));
+        assert!(context.shared.pool.map().is_none());
     });
     assert_eq!(CpuSet::current(), Some(start));
 
-    // An automatic runner handles the refused return home and then resumes
-    // the panic of a build that fails, as one that takes over the calling
-    // thread does when a group has a home.
+    // An automatic runner handles the refused return home, which turns its
+    // worker map off, and then resumes the panic of a build that fails, as
+    // one that takes over the calling thread does when a group has a home.
     Runner::new(planned(4)).start(move |context| async move {
         let parallelism = context.strategy_parallelism();
         let rayon = context.shared.rayon.as_ref().unwrap();
@@ -9123,6 +9128,7 @@ fn test_refused_return_after_a_panicking_strategy_build_is_a_refused_home() {
             return placement_tests::skip(TEST, "no strategy group has a home");
         }
         assert_ne!(CpuSet::current(), Some(start));
+        assert!(context.shared.pool.map().is_some());
         let builder = ThreadPoolBuilder::new(parallelism).use_current_thread();
         let denied = placement_tests::deny_after(1);
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -9135,6 +9141,103 @@ fn test_refused_return_after_a_panicking_strategy_build_is_a_refused_home() {
             "{message}"
         );
         assert_eq!(CpuSet::current(), Some(start));
+        assert!(context.shared.pool.map().is_none());
     });
     assert_eq!(CpuSet::current(), Some(start));
+}
+
+#[test]
+fn test_placement_map_needs_every_home() {
+    let Some((_injected, _, _start)) = inject_pairs("test_placement_map_needs_every_home") else {
+        return;
+    };
+
+    // Two homes of two workers each give the pool a map.
+    Runner::new(planned(4)).start(|context| async move {
+        let map = context
+            .shared
+            .pool
+            .map()
+            .expect("two homes must give a map");
+        assert_eq!(map.peers(0), 0b0011);
+        assert_eq!(map.peers(3), 0b1100);
+    });
+
+    // A refused home, of a pool worker or of worker zero, disables it before
+    // the root runs.
+    for refused in [2, 0] {
+        let _refused = placement_tests::refuse(refused);
+        Runner::new(planned(4)).start(|context| async move {
+            assert!(context.shared.placement.is_some());
+            assert!(context.shared.pool.map().is_none());
+        });
+    }
+
+    // One domain's worth of workers has no map.
+    Runner::new(planned(2)).start(|context| async move {
+        assert!(context.shared.placement.is_some());
+        assert!(context.shared.pool.map().is_none());
+    });
+}
+
+#[test]
+fn test_placement_map_follows_drift_through_waits() {
+    let Some((_injected, _, _start)) =
+        inject_pairs("test_placement_map_follows_drift_through_waits")
+    else {
+        return;
+    };
+    Runner::new(planned(4)).start(|context| async move {
+        let homes = context.shared.placement.as_ref().unwrap().homes().to_vec();
+        assert!(context.shared.pool.map().is_some());
+
+        // Worker zero moves to worker two's domain and sleeps with nothing else
+        // to wake it, so only a timeout ends its wait, and the map goes off.
+        assert!(homes[2].apply());
+        context.sleep(Duration::from_millis(20)).await;
+        assert!(context.shared.pool.map().is_none());
+
+        // Back home, the next timed wait turns the map on again.
+        assert!(homes[0].apply());
+        context.sleep(Duration::from_millis(20)).await;
+        assert!(context.shared.pool.map().is_some());
+
+        // A wait that a notification ends samples the CPU as well.
+        let notified = || {
+            let (sender, receiver) = oneshot::channel();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                let _ = sender.send(());
+            });
+            receiver
+        };
+        assert!(homes[2].apply());
+        notified().await.unwrap();
+        assert!(context.shared.pool.map().is_none());
+        assert!(homes[0].apply());
+        notified().await.unwrap();
+        assert!(context.shared.pool.map().is_some());
+
+        // With a receive in flight on worker zero, its waits are in its
+        // io_uring ring, and these sample the CPU too.
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let fd: Arc<OwnedFd> = Arc::new(socket.into());
+        let mut recv = Operation::register(Request::Recv(RecvRequest {
+            fd,
+            buf: IoBufMut::with_capacity(1),
+            offset: 0,
+            len: 1,
+            exact: true,
+            deadline: None,
+        }));
+        assert!(futures::poll!(&mut recv).is_pending());
+        assert!(homes[2].apply());
+        context.sleep(Duration::from_millis(20)).await;
+        assert!(context.shared.pool.map().is_none());
+        assert!(homes[0].apply());
+        context.sleep(Duration::from_millis(20)).await;
+        assert!(context.shared.pool.map().is_some());
+        assert!(futures::poll!(&mut recv).is_pending());
+    });
 }

@@ -225,19 +225,21 @@ impl Local {
             && !self.closing
             && seat.ready.stolen() != 0
         {
-            seat.pool.offer(&mut seat.ready);
+            seat.pool.offer(&mut seat.ready, seat.index);
         }
     }
 
-    /// This worker's run queue and pool, for a runnable of the task set
-    /// `owner`, when this worker is a pool worker that polls that set's tasks
-    /// and is not closing. A closing worker polls nothing more, so it serves no
-    /// task set.
+    /// This worker's run queue, pool and index, for a runnable of the task
+    /// set `owner`, when this worker is a pool worker that polls that set's
+    /// tasks and is not closing. A closing worker polls nothing more, so it
+    /// serves no task set.
     #[inline]
-    pub fn seat_for(&mut self, owner: NonZeroU64) -> Option<(&mut Ready, &Pool)> {
+    pub fn seat_for(&mut self, owner: NonZeroU64) -> Option<(&mut Ready, &Pool, u32)> {
         let Self { seat, closing, .. } = self;
         match seat {
-            Some(seat) if seat.tasks == owner && !*closing => Some((&mut seat.ready, &seat.pool)),
+            Some(seat) if seat.tasks == owner && !*closing => {
+                Some((&mut seat.ready, &seat.pool, seat.index))
+            }
             _ => None,
         }
     }
@@ -794,10 +796,16 @@ impl Wake for RootWaker {
 mod tests {
     use super::*;
     #[cfg(not(feature = "loom"))]
-    use crate::iouring::sched::{
-        pool::{Origin, Placed},
-        task::{AfterPoll, Runnable, Task, tests::task_of, with_root_poll},
-        tasks::Tasks,
+    use crate::iouring::{
+        engine::park::tests::notifications,
+        placement::{WorkerMap, tests as placement_tests},
+        sched::{
+            idle::{Park, Searcher},
+            pool::{Origin, Placed},
+            queues::Ready,
+            task::{AfterPoll, Runnable, Task, tests::task_of, with_root_poll},
+            tasks::Tasks,
+        },
     };
 
     /// A poll's second spawn takes back its first and pushes both into the
@@ -859,9 +867,9 @@ mod tests {
                 Task::new(std::future::pending::<()>(), &tasks, Arc::downgrade(&pool));
             {
                 let mut local = local.borrow_mut();
-                let (ready, pool) = local.seat_for(tasks.id()).unwrap();
+                let (ready, pool, _) = local.seat_for(tasks.id()).unwrap();
                 assert!(matches!(
-                    pool.place(ready, Origin::Wake, wake),
+                    pool.place(ready, 0, Origin::Wake, wake),
                     Placed::Local
                 ));
             }
@@ -887,9 +895,9 @@ mod tests {
                 Task::new(std::future::pending::<()>(), &tasks, Arc::downgrade(&pool));
             {
                 let mut local = local.borrow_mut();
-                let (ready, pool) = local.seat_for(tasks.id()).unwrap();
+                let (ready, pool, _) = local.seat_for(tasks.id()).unwrap();
                 assert!(matches!(
-                    pool.place(ready, Origin::Wake, wake),
+                    pool.place(ready, 0, Origin::Wake, wake),
                     Placed::Local
                 ));
             }
@@ -992,7 +1000,7 @@ mod tests {
             Arc::downgrade(&pool),
         );
 
-        pool.inject(burst_runnable);
+        pool.inject(burst_runnable, None);
         let poll = |runnable: Runnable, task: Task| {
             assert_eq!(task_of(&runnable).as_ptr(), task.as_ptr());
             assert!(matches!(runnable.poll(tasks.id()), AfterPoll::Retire(_)));
@@ -1004,6 +1012,54 @@ mod tests {
         take_local().discard();
         assert_eq!(local_len(), 0);
         assert!(!pool.has_global());
+    }
+
+    /// A seated worker's exported spawns carry its index to the claim: in a
+    /// pool whose workers 0-1 and 2-3 share fake domains, the pair worker
+    /// three exports claims its parked peer, worker two, first, even when the
+    /// thread runs on the other domain's CPU, and then the lowest worker.
+    #[test]
+    #[cfg(not(feature = "loom"))]
+    fn test_exported_spawns_claim_the_spawners_peer() {
+        let _cpu = placement_tests::on_cpu(0);
+        let (pool, parkers) = Pool::with_map(4, WorkerMap::fake(&[2, 2]));
+        let pool = Arc::new(pool);
+        let tasks = Arc::new(Tasks::new(1));
+        let local = Rc::new(RefCell::new(
+            Local::new(&parkers[3], 64, 1, Some((3, pool.clone(), tasks.id()))).unwrap(),
+        ));
+        let _scope = Scope::install(local);
+        let readies: Vec<Ready> = (0..3).map(|index| pool.queue(index).owner()).collect();
+        let mut parked: Vec<Searcher<'_>> = (0..3).map(|index| pool.searcher(index)).collect();
+        for (searcher, ready) in parked.iter_mut().zip(&readies) {
+            assert_eq!(searcher.prepare_park(ready), Park::Wait);
+        }
+
+        let spawned: Vec<Task> = with_root_poll(|| {
+            (0..2)
+                .map(|_| {
+                    let (task, runnable) =
+                        Task::new(std::future::pending::<()>(), &tasks, Arc::downgrade(&pool));
+                    runnable.spawn();
+                    task
+                })
+                .collect()
+        });
+        let notified = |index: u32| notifications(&pool.mailbox(index).unparker) != 0;
+        assert!(notified(2) && notified(0));
+        assert!(!notified(1) && pool.idle().is_idle(1));
+
+        pool.close();
+        for searcher in &mut parked {
+            searcher.finish_park();
+        }
+        for searcher in &mut parked {
+            searcher.leave_search();
+        }
+        assert_eq!(pool.idle().search_count(), 0);
+        for task in spawned {
+            task.clear();
+        }
     }
 
     /// In a pool of one worker, every spawn of a poll stays in the worker's

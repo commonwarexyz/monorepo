@@ -190,8 +190,8 @@
 //!
 //! ```text
 //! worker zero                            worker i (1..n)
-//!   Pool::new (mailboxes, run queues,
-//!     timers, parkers)
+//!   Pool::with_map (mailboxes, run
+//!     queues, timers, parkers)
 //!   enter, start worker i ------------->   enter, report ready
 //!   build and drive the root               drive tasks
 //!   root ends: close the task set,
@@ -236,15 +236,18 @@
 //! and the last finish.
 
 use super::{
-    idle::{Idle, MAX_WORKERS, Searcher},
+    idle::{Idle, Lowest, MAX_WORKERS, Near, Searcher},
     queue::{Overflow, Push},
     queues::{LocalQueue, Queues, Ready},
     task::{Polling, Runnable, SpawnPlacement},
     timers::Timers,
 };
-use crate::iouring::engine::{
-    mailbox::{Mailbox, Message},
-    park::Parker,
+use crate::iouring::{
+    engine::{
+        mailbox::{Mailbox, Message},
+        park::Parker,
+    },
+    placement::WorkerMap,
 };
 use crossbeam_utils::CachePadded;
 use std::{
@@ -320,6 +323,11 @@ pub struct Pool {
     /// before the other fields drop. Padded, like the global queue and its
     /// length, so parks, pushes, and takes do not contend for one cache line.
     idle: CachePadded<Idle>,
+    /// Which workers share a cache domain, when the pool's homes lie in two
+    /// or more domains, each within one. Read-mostly: only a refused home and
+    /// a worker's drift out of or back into its home's domain write it. Off
+    /// the idle state's line, and only orders claims.
+    map: Option<WorkerMap>,
     /// Every pool worker's mailbox, indexed by worker.
     mailboxes: Box<[Arc<Mailbox>]>,
     /// The global queue and the shared end of every pool worker's run queue.
@@ -334,11 +342,29 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// [`Self::with_map`] without a map.
+    #[cfg(test)]
+    pub fn new(workers: usize) -> (Self, Vec<Parker>) {
+        Self::with_map(workers, None)
+    }
+
+    /// [`Self::with_map`] over [`WorkerMap::fake`] domains of `blocks`
+    /// workers each, in worker order. Under Loom, every thread looks up as on
+    /// CPU one ([`WorkerMap::current`]), so a push from outside the pool
+    /// prefers the second block's workers, and a model can make that
+    /// preference differ from the lowest published worker.
+    #[cfg(all(test, feature = "loom"))]
+    pub fn mapped(blocks: &[usize]) -> (Self, Vec<Parker>) {
+        Self::with_map(blocks.iter().sum(), WorkerMap::fake(blocks))
+    }
+
     /// The state for a pool of `workers` workers, with a mailbox and an empty
     /// run queue for each, and the parker of each worker's word, in worker
-    /// order. Each worker must start with its parker. Panics unless there are
-    /// between one and [`MAX_WORKERS`] workers.
-    pub fn new(workers: usize) -> (Self, Vec<Parker>) {
+    /// order. `map` records which workers share a cache domain, if the
+    /// workers' homes span two or more. Each worker must start with its
+    /// parker. Panics unless there are between one and [`MAX_WORKERS`]
+    /// workers.
+    pub fn with_map(workers: usize, map: Option<WorkerMap>) -> (Self, Vec<Parker>) {
         // The idle set has one bit per worker.
         assert!(
             (1..=MAX_WORKERS).contains(&workers),
@@ -356,6 +382,7 @@ impl Pool {
 
         let pool = Self {
             idle: CachePadded::new(Idle::new(parkers.iter().map(Parker::unparker).collect())),
+            map,
             mailboxes,
             queues: Queues::new(workers),
             timers: (0..workers)
@@ -374,6 +401,31 @@ impl Pool {
     /// Number of workers in the pool, worker zero included.
     pub fn workers(&self) -> usize {
         self.mailboxes.len()
+    }
+
+    /// The map of which workers share a cache domain, unless the pool has
+    /// none, a home was refused, or a worker last woke outside its home's
+    /// domain.
+    #[inline]
+    pub fn map(&self) -> Option<&WorkerMap> {
+        self.map.as_ref().filter(|map| map.is_enabled())
+    }
+
+    /// Stop using the worker map for good, since worker `index`'s home was
+    /// refused.
+    pub fn refuse_home(&self, index: u32) {
+        if let Some(map) = &self.map {
+            map.refuse(index);
+        }
+    }
+
+    /// Records whether worker `index` runs in its home's domain, after a
+    /// blocking wait. Without a map, nothing.
+    #[inline]
+    pub fn check_home(&self, index: u32) {
+        if let Some(map) = &self.map {
+            map.check_current(index);
+        }
     }
 
     /// The part of worker `index` in searching and waking, unpublished and
@@ -428,9 +480,12 @@ impl Pool {
     /// Queue `runnable` for any worker and wake a parked one, or discard it
     /// once the queue has closed. The task set closed first, so teardown clears
     /// its task or already has.
+    ///
+    /// `from` is the pushing pool worker, or `None` for a thread outside the
+    /// pool, which orders the claim when the pool spans cache domains.
     #[inline]
-    pub fn inject(&self, runnable: Runnable) {
-        self.inject_batch(iter::once(runnable));
+    pub fn inject(&self, runnable: Runnable, from: Option<u32>) {
+        self.inject_batch(iter::once(runnable), from);
     }
 
     /// Queue two new tasks' first runnables, oldest first, for any worker under
@@ -440,8 +495,8 @@ impl Pool {
     /// the second waiting behind it.
     ///
     /// [`Global::push_offered`]: super::queues::Global::push_offered
-    pub fn inject_pair(&self, first: Runnable, second: Runnable) {
-        self.inject_offered([first, second].into_iter(), 2);
+    pub fn inject_pair(&self, first: Runnable, second: Runnable, from: Option<u32>) {
+        self.inject_offered([first, second].into_iter(), 2, from);
     }
 
     /// Move the runnables that the last steal into a pool worker's run queue
@@ -452,7 +507,7 @@ impl Pool {
     /// stays reachable by any worker until its poll. Only the owner's pops
     /// take from `ready`, so a runnable a thief's claim holds stays with that
     /// thief. With none left, this takes no lock and wakes no worker. The
-    /// caller owns `ready` for a worker in this pool.
+    /// caller owns `ready` for worker `index` in this pool.
     ///
     /// May run with the worker's `Local` mutably borrowed, as
     /// [`Self::enqueue`] may.
@@ -460,19 +515,29 @@ impl Pool {
     /// [`Ready::stolen`]: super::queue::Owner::stolen
     /// [`Global::push_offered`]: super::queues::Global::push_offered
     #[cold]
-    pub fn offer(&self, ready: &mut Ready) {
+    pub fn offer(&self, ready: &mut Ready, index: u32) {
         if ready.stolen() == 0 {
             return;
         }
-        self.inject_offered(iter::from_fn(|| ready.pop_stolen()), 1);
+        self.inject_offered(iter::from_fn(|| ready.pop_stolen()), 1, Some(index));
     }
 
     /// Queue `runnables` for any worker under one lock, in the range that
     /// takes return one at a time, and wake up to `wakes` parked workers, or
     /// discard them once the queue has closed.
-    fn inject_offered<I: Iterator<Item = Runnable>>(&self, runnables: I, wakes: usize) {
+    fn inject_offered<I: Iterator<Item = Runnable>>(
+        &self,
+        runnables: I,
+        wakes: usize,
+        from: Option<u32>,
+    ) {
         match self.queues.global().push_offered(runnables) {
-            Ok(()) => self.idle.notify_global_n(wakes),
+            // With a map, the claims prefer the workers near the pusher, and
+            // otherwise take the lowest published workers.
+            Ok(()) => match self.map() {
+                None => self.idle.notify_global_n(wakes, Lowest),
+                Some(map) => self.idle.notify_global_n(wakes, Near::of(map, from)),
+            },
             // Discarded after the lock is released.
             Err(refused) => {
                 for runnable in refused {
@@ -485,9 +550,9 @@ impl Pool {
     /// Queue `runnables` for any worker under one lock and wake a parked
     /// worker, or discard them once the queue has closed, as [`Self::inject`]
     /// does.
-    fn inject_batch<I: Iterator<Item = Runnable>>(&self, runnables: I) {
+    fn inject_batch<I: Iterator<Item = Runnable>>(&self, runnables: I, from: Option<u32>) {
         // Discarded after the lock is released.
-        if let Err(refused) = self.push_batch(runnables) {
+        if let Err(refused) = self.push_batch(runnables, from) {
             for runnable in refused {
                 runnable.discard();
             }
@@ -497,9 +562,19 @@ impl Pool {
     /// Queue `runnables` for any worker under one lock and wake a parked
     /// worker. Once the queue has closed, returns them for the caller to
     /// discard.
-    fn push_batch<I: Iterator<Item = Runnable>>(&self, runnables: I) -> Result<(), I> {
+    fn push_batch<I: Iterator<Item = Runnable>>(
+        &self,
+        runnables: I,
+        from: Option<u32>,
+    ) -> Result<(), I> {
         self.queues.global().push(runnables)?;
-        self.idle.notify_global();
+
+        // With a map, the claim prefers the workers near the pusher, and
+        // otherwise takes the lowest published worker.
+        match self.map() {
+            None => self.idle.notify_global(Lowest),
+            Some(map) => self.idle.notify_global(Near::of(map, from)),
+        }
         Ok(())
     }
 
@@ -537,16 +612,22 @@ impl Pool {
     /// [`Self::enqueue_spawned`] does. What the result holds, the caller pushes
     /// into the global queue once it holds no worker borrow. A spawn belongs
     /// to the poll running on the current thread, if any. The caller owns
-    /// `ready` for a worker in this pool, and the runnable belongs to this
-    /// pool's task set.
+    /// `ready` for worker `index` in this pool, and the runnable belongs to
+    /// this pool's task set.
     #[inline]
-    pub fn place(&self, ready: &mut Ready, origin: Origin, runnable: Runnable) -> Placed {
+    pub fn place(
+        &self,
+        ready: &mut Ready,
+        index: u32,
+        origin: Origin,
+        runnable: Runnable,
+    ) -> Placed {
         if matches!(origin, Origin::Wake) {
-            self.enqueue(ready, runnable);
+            self.enqueue(ready, index, runnable);
             return Placed::Local;
         }
         if self.workers() == 1 {
-            self.enqueue_spawned(ready, runnable);
+            self.enqueue_spawned(ready, index, runnable);
             return Placed::Local;
         }
 
@@ -569,7 +650,7 @@ impl Pool {
                 if matches!(placement, SpawnPlacement::First) && matches!(pushed, Push::Pushed(_)) {
                     Polling::remember_spawn_candidate();
                 }
-                self.queued(pushed);
+                self.queued(pushed, index);
                 Placed::Local
             }
         }
@@ -586,25 +667,25 @@ impl Pool {
     /// May run with the worker's `Local` mutably borrowed. Queueing and
     /// discarding runnable references must not invoke user code.
     #[inline]
-    pub fn enqueue(&self, ready: &mut Ready, runnable: Runnable) {
+    pub fn enqueue(&self, ready: &mut Ready, index: u32, runnable: Runnable) {
         let push = ready.push(runnable);
-        self.queued(push);
+        self.queued(push, index);
     }
 
     /// Queue a new task's first runnable as [`Self::enqueue`] does, marked
     /// so that another worker can steal it even while it is alone in the run
     /// queue.
     #[inline]
-    pub fn enqueue_spawned(&self, ready: &mut Ready, runnable: Runnable) {
+    pub fn enqueue_spawned(&self, ready: &mut Ready, index: u32, runnable: Runnable) {
         let push = ready.push_marked(runnable);
-        self.queued(push);
+        self.queued(push, index);
     }
 
-    /// Finish a push into a pool worker's run queue as [`Self::enqueue`]
+    /// Finish a push into worker `index`'s run queue as [`Self::enqueue`]
     /// describes: kick for a backlog, or move what a full run queue handed
     /// back into the global queue.
     #[inline]
-    fn queued(&self, push: Push<'_, Runnable>) {
+    fn queued(&self, push: Push<'_, Runnable>, index: u32) {
         match push {
             Push::Pushed(len) => {
                 // The length comes from the push's head snapshot, so a steal
@@ -614,8 +695,8 @@ impl Pool {
                     self.idle.kick();
                 }
             }
-            Push::Overflow(batch, runnable) => self.overflow(batch, runnable),
-            Push::Claimed(runnable) => self.inject(runnable),
+            Push::Overflow(batch, runnable) => self.overflow(batch, runnable, index),
+            Push::Claimed(runnable) => self.inject(runnable, Some(index)),
         }
     }
 
@@ -623,10 +704,10 @@ impl Pool {
     /// queue in one batch. A closed queue hands them back, and they are
     /// discarded. The task set closed first, so teardown clears their tasks.
     #[inline(never)]
-    fn overflow(&self, batch: Overflow<'_, Runnable>, runnable: Runnable) {
+    fn overflow(&self, batch: Overflow<'_, Runnable>, runnable: Runnable, index: u32) {
         #[cfg(test)]
         tests::before_overflow(self);
-        self.inject_batch(batch.chain(iter::once(runnable)));
+        self.inject_batch(batch.chain(iter::once(runnable)), Some(index));
     }
 
     /// Count one more pool worker that shutdown waits for. Each worker enters
@@ -1009,7 +1090,7 @@ pub mod tests {
         /// Queue `runnable` for any worker and wake a parked one, as
         /// [`Pool::inject`] does, but return it once the queue has closed.
         pub fn push(&self, runnable: Runnable) -> Result<(), Runnable> {
-            self.push_batch(iter::once(runnable))
+            self.push_batch(iter::once(runnable), None)
                 .map_err(|mut refused| refused.next().unwrap())
         }
 
@@ -1076,7 +1157,7 @@ pub mod tests {
         let older = push(&pool, &set);
         let (first, first_runnable) = task(&set);
         let (second, second_runnable) = task(&set);
-        pool.inject_pair(first_runnable, second_runnable);
+        pool.inject_pair(first_runnable, second_runnable, None);
         let later = [push(&pool, &set), push(&pool, &set)];
 
         let mut ready = ready(&pool, 0);
@@ -1125,11 +1206,11 @@ pub mod tests {
         }
     }
 
-    /// Queue `count` new tasks' runnables in worker `from`'s run queue
+    /// Queue `count` new tasks' runnables in another worker's run queue
     /// `source`, and steal half of them into `into`, worker `index`'s empty
     /// run queue, which records them as its stolen range. Returns the tasks,
     /// oldest first.
-    fn stage_stolen(
+    pub fn stage_stolen(
         pool: &Pool,
         set: &Tasks,
         source: &mut Ready,
@@ -1171,7 +1252,7 @@ pub mod tests {
         let source = stage_stolen(&pool, &set, &mut one, 0, &mut zero, 6);
         let (pushed, runnable) = task(&set);
         queue(&mut zero, runnable);
-        pool.offer(&mut zero);
+        pool.offer(&mut zero, 0);
         assert_eq!(zero.len(), 1);
         let later: Vec<Task> = (0..4).map(|_| push(&pool, &set)).collect();
 
@@ -1203,10 +1284,10 @@ pub mod tests {
         let set = Tasks::new(1);
         let (mut zero, mut one, mut two) = (ready(&pool, 0), ready(&pool, 1), ready(&pool, 2));
         let first = stage_stolen(&pool, &set, &mut one, 0, &mut zero, 2);
-        pool.offer(&mut zero);
+        pool.offer(&mut zero, 0);
         let between = push(&pool, &set);
         let mut more = stage_stolen(&pool, &set, &mut two, 0, &mut zero, 2);
-        pool.offer(&mut zero);
+        pool.offer(&mut zero, 0);
         let after: Vec<Task> = (0..4).map(|_| push(&pool, &set)).collect();
 
         // Each offered runnable and the push between them come alone, then
@@ -1236,7 +1317,7 @@ pub mod tests {
         let tasks = stage_stolen(&pool, &set, &mut one, 0, &mut zero, 4);
         assert_eq!(refs(&tasks[0]), 2);
         pool.close();
-        pool.offer(&mut zero);
+        pool.offer(&mut zero, 0);
         assert!(zero.is_empty());
         assert!(!pool.has_global());
         for task in &tasks[..2] {
@@ -1257,7 +1338,7 @@ pub mod tests {
         let (mut zero, mut one) = (ready(&pool, 0), ready(&pool, 1));
         let tasks = stage_stolen(&pool, &set, &mut one, 0, &mut zero, 8);
         let claim = pool.queue(0).hold_claim(2);
-        pool.offer(&mut zero);
+        pool.offer(&mut zero, 0);
         assert!(zero.is_empty());
 
         // The claim keeps the two oldest, and the global queue gets the other
@@ -1654,7 +1735,7 @@ pub mod tests {
         let older = push(&pool, &set);
         let (first, first_runnable) = task(&set);
         let (second, second_runnable) = task(&set);
-        pool.inject_pair(first_runnable, second_runnable);
+        pool.inject_pair(first_runnable, second_runnable, None);
         let later = [push(&pool, &set), push(&pool, &set)];
 
         let mut ready = ready(&pool, 0);
@@ -1783,7 +1864,7 @@ pub mod tests {
         let mut tasks = Vec::new();
         for _ in 0..=CAPACITY {
             let (task, runnable) = task(&set);
-            pool.enqueue(&mut ready, runnable);
+            pool.enqueue(&mut ready, 0, runnable);
             tasks.push(task);
         }
         assert_eq!(ready.len(), HALF);
@@ -1803,7 +1884,7 @@ pub mod tests {
         pool.close();
         for _ in 0..=CAPACITY {
             let (task, runnable) = task(&set);
-            pool.enqueue(&mut ready, runnable);
+            pool.enqueue(&mut ready, 0, runnable);
             tasks.push(task);
         }
         assert_eq!(ready.len(), HALF);
@@ -1838,7 +1919,7 @@ pub mod tests {
             }
 
             let (pushed, runnable) = task(&set);
-            pool.enqueue(&mut ready, runnable);
+            pool.enqueue(&mut ready, 0, runnable);
             assert_eq!(ready.len(), CAPACITY - HALF);
             if open {
                 let runnable = pool.pop().unwrap();
@@ -2007,7 +2088,7 @@ pub mod tests {
 
         // Spawned alone: stealable and stolen, but not stolen again.
         let (spawned, runnable) = task(&set);
-        pool.enqueue_spawned(&mut zero, runnable);
+        pool.enqueue_spawned(&mut zero, 0, runnable);
         assert!(pool.has_stealable(1));
         assert!(pool.steal(1, 0, &mut one));
         assert!(!pool.has_stealable(2));
@@ -2018,7 +2099,7 @@ pub mod tests {
 
         // Woken alone at the next count: neither reported nor stolen.
         let (woken, runnable) = task(&set);
-        pool.enqueue(&mut zero, runnable);
+        pool.enqueue(&mut zero, 0, runnable);
         assert!(!pool.has_stealable(1));
         assert!(!pool.steal(1, 0, &mut one));
         zero.pop().unwrap().discard();
