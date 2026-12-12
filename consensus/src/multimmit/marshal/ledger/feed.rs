@@ -57,10 +57,11 @@ where
 {
     /// Takes what consensus reported.
     pub(super) fn on_feed(&mut self) -> Result<(), Error> {
-        let fed = self.lane.take();
-        if fed.overflowed {
-            return Err(failed(Cause::Backlog));
-        }
+        let fed = self
+            .feed
+            .lane
+            .take()
+            .ok_or_else(|| failed(Cause::Backlog))?;
         for record in fed.records {
             let commitment = record.commitment::<H>();
             if self.proofs.insert_record(commitment, Arc::clone(&record)) {
