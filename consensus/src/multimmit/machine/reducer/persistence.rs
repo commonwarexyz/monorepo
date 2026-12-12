@@ -92,7 +92,7 @@ impl<S: Scheme, D: Digest> PendingPersistence<S, D> {
         matches!(self.phase, BatchPhase::Issued(_))
     }
 
-    fn forced(&self) -> bool {
+    const fn forced(&self) -> bool {
         self.job.urgent()
             || matches!(&self.phase,
             BatchPhase::Staged { release_after_enqueue, .. } if !release_after_enqueue.is_empty())
