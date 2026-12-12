@@ -305,9 +305,10 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
     let _ = running.join().await;
     application_handle.abort();
     let _ = application_handle.await;
+    let result = marshal_services.stop(stopped).await;
     network_handle.abort();
     let _ = network_handle.await;
-    marshal_services.stop(stopped).await;
+    result.expect("marshal shuts down cleanly");
     drop(trace_guard);
 }
 
