@@ -1,13 +1,10 @@
-//! Requests to peers: those in flight with the bytes they reserve, and those waiting for the
-//! fetch budget, oldest first.
-//!
-//! One structure owns both, with every key and every requested head indexed, so deduplicating a
-//! want or a fetch is O(1).
+//! In-flight requests and their reserved bytes. Demand stays with the order, floor,
+//! placement hint, or waiting caller until the next turn has credit to issue it.
 
 use crate::multimmit::{marshal::wire::Key, types::BlockRef};
 use commonware_cryptography::Digest;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     time::SystemTime,
 };
 
@@ -17,31 +14,17 @@ pub(super) struct Requests<D: Digest> {
     inflight: HashMap<Key<D>, (u64, SystemTime)>,
     /// Bytes reserved by requests in flight.
     bytes: u64,
-    /// Requests over the budget, oldest first; entries whose key left `waiting` are stale.
-    deferred: VecDeque<(Key<D>, u64)>,
-    /// Keys deferred and not yet issued or evicted.
-    waiting: HashSet<Key<D>>,
-    /// Heads of the block requests in flight or deferred, with how many requests name each.
+    /// Heads of the block requests in flight, with how many requests name each.
     heads: HashMap<BlockRef<D>, u32>,
-    /// Most deferred requests.
-    max_deferred: usize,
 }
 
 impl<D: Digest> Requests<D> {
-    pub(super) fn new(max_deferred: usize) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             inflight: HashMap::new(),
             bytes: 0,
-            deferred: VecDeque::new(),
-            waiting: HashSet::new(),
             heads: HashMap::new(),
-            max_deferred,
         }
-    }
-
-    /// Returns whether `key` is in flight or deferred.
-    pub(super) fn contains(&self, key: &Key<D>) -> bool {
-        self.inflight.contains_key(key) || self.waiting.contains(key)
     }
 
     /// Returns whether `key` is in flight.
@@ -49,7 +32,7 @@ impl<D: Digest> Requests<D> {
         self.inflight.contains_key(key)
     }
 
-    /// Returns whether a block request with `head` is in flight or deferred.
+    /// Returns whether a block request with `head` is in flight.
     pub(super) fn requests_head(&self, head: &BlockRef<D>) -> bool {
         self.heads.contains_key(head)
     }
@@ -89,43 +72,6 @@ impl<D: Digest> Requests<D> {
         self.bytes += reserve;
     }
 
-    /// Defers `key` until the budget has room, evicting the oldest deferred request when full.
-    pub(super) fn defer(&mut self, key: Key<D>, reserve: u64) {
-        if self.waiting.len() == self.max_deferred {
-            // The oldest deferred request is the least likely to still be needed; a position
-            // that still needs its block wants it again.
-            while let Some((oldest, _)) = self.deferred.pop_front() {
-                if self.waiting.remove(&oldest) {
-                    self.unname(&oldest);
-                    break;
-                }
-            }
-        }
-        self.name(&key);
-        self.waiting.insert(key);
-        self.deferred.push_back((key, reserve));
-    }
-
-    /// Returns the oldest deferred request without taking it.
-    pub(super) fn next_deferred(&mut self) -> Option<(Key<D>, u64)> {
-        while let Some(&(key, reserve)) = self.deferred.front() {
-            if self.waiting.contains(&key) {
-                return Some((key, reserve));
-            }
-            self.deferred.pop_front();
-        }
-        None
-    }
-
-    /// Takes the oldest deferred request, which [`Self::next_deferred`] returned.
-    pub(super) fn take_deferred(&mut self) {
-        if let Some((key, _)) = self.deferred.pop_front()
-            && self.waiting.remove(&key)
-        {
-            self.unname(&key);
-        }
-    }
-
     /// Settles `key` in flight, returning whether it was.
     pub(super) fn settle(&mut self, key: &Key<D>) -> bool {
         let Some((reserve, _)) = self.inflight.remove(key) else {
@@ -149,8 +95,6 @@ impl<D: Digest> Requests<D> {
             canceled.insert(*key);
             false
         });
-        self.waiting.retain(keep);
-        self.deferred.retain(|(key, _)| keep(key));
         self.heads.retain(|head, _| admits(*head));
         canceled
     }
@@ -195,66 +139,47 @@ mod tests {
     }
 
     #[test]
-    fn keys_and_heads_are_tracked_while_in_flight_or_deferred() {
-        let mut requests = Requests::new(4);
+    fn each_range_returns_its_credit_once() {
+        let mut requests = Requests::new();
         let (short, long) = (blocks(9, 1), blocks(9, 4));
         let Key::Blocks { head, .. } = short else {
             unreachable!()
         };
         requests.issue(short, 10, at(0));
-        requests.defer(long, 40);
-        assert!(requests.contains(&short) && requests.in_flight(&short));
-        assert!(requests.contains(&long) && !requests.in_flight(&long));
-        assert_eq!(requests.bytes(), 10);
+        requests.issue(long, 40, at(0));
+        assert_eq!(requests.bytes(), 50);
         assert!(requests.requests_head(&head));
 
         // The head stays named until both requests naming it are gone.
         assert!(requests.settle(&short));
         assert!(!requests.settle(&short));
         assert!(requests.requests_head(&head));
-        assert_eq!(requests.next_deferred(), Some((long, 40)));
-        requests.take_deferred();
+        assert_eq!(requests.bytes(), 40);
+        assert!(requests.settle(&long));
         assert!(!requests.requests_head(&head));
         assert!(requests.idle() && requests.bytes() == 0);
     }
 
     #[test]
     fn pruning_releases_the_fetch_budget_and_only_drops_excluded_heads() {
-        let mut requests = Requests::new(4);
+        let mut requests = Requests::new();
         let old = blocks(2, 1);
         let Key::Blocks { head, .. } = old else {
             unreachable!()
         };
         requests.issue(old, 10, at(0));
-        requests.defer(blocks(2, 2), 20);
         requests.issue(blocks(3, 1), 10, at(1));
-        requests.defer(blocks(4, 1), 10);
         let canceled = requests.prune_blocks(|block| block.height() >= Height::new(3));
         assert_eq!(canceled, HashSet::from([old]));
         assert!(!requests.requests_head(&head));
         assert!(!requests.settle(&old));
         assert_eq!(requests.bytes(), 10);
         assert!(requests.in_flight(&blocks(3, 1)));
-        assert_eq!(requests.next_deferred(), Some((blocks(4, 1), 10)));
-    }
-
-    #[test]
-    fn a_full_deferral_queue_evicts_its_oldest_request() {
-        let mut requests = Requests::new(2);
-        for head in 1..=3 {
-            requests.defer(blocks(head, 1), 1);
-        }
-        assert!(!requests.contains(&blocks(1, 1)));
-        assert_eq!(requests.next_deferred(), Some((blocks(2, 1), 1)));
-        requests.take_deferred();
-        assert_eq!(requests.next_deferred(), Some((blocks(3, 1), 1)));
-        requests.take_deferred();
-        assert_eq!(requests.next_deferred(), None);
     }
 
     #[test]
     fn stale_requests_are_reasserted_once_per_period_in_key_order() {
-        let mut requests = Requests::new(4);
+        let mut requests = Requests::new();
         for head in [7, 3, 5] {
             requests.issue(blocks(head, 1), 1, at(0));
         }

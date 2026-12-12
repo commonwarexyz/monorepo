@@ -28,6 +28,7 @@ mod hot;
 pub(super) mod order;
 mod requests;
 mod serve;
+mod waiters;
 mod window;
 
 use super::{
@@ -50,7 +51,7 @@ use crate::{
         order::{Lanes, SweepFact},
         scheme::Scheme,
         types::{
-            BlockRef, Body, CertificateId, CodecConfig, LqcProof, TipRecord, TransactionBlock,
+            BlockRef, Body, CertificateId, CodecConfig, Lqc, LqcProof, TipRecord, TransactionBlock,
         },
     },
     types::Height,
@@ -68,10 +69,11 @@ use commonware_utils::{
 use futures::FutureExt as _;
 use order::{Boundary, Order, Target};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::Arc,
     time::{Duration, SystemTime},
 };
+use waiters::Waiters;
 use window::DeliveryWindow;
 
 /// Most inputs of each kind the owner takes in one turn before driving its machines.
@@ -113,7 +115,7 @@ pub(super) enum Verify<D: commonware_cryptography::Digest> {
     /// on the peer's response.
     Proof(D, Arc<TipRecord<D>>, oneshot::Sender<Outcome>),
     /// An L-QC fetched by identifier, with the verdict on the peer's response.
-    Fetched(oneshot::Sender<Outcome>),
+    Fetched(CertificateId<D>, oneshot::Sender<Outcome>),
     /// The anchor of a floor being installed.
     Floor,
 }
@@ -125,8 +127,14 @@ pub(super) type Proven<S, D> = (LqcProof<S, D>, Arc<SweepFact<D>>);
 /// height of every chain.
 pub(super) type End<D> = (CertificateId<D>, D, Vec<Height>);
 
-/// Callers waiting on exact blocks.
-type Waiters<D, T> = HashMap<BlockRef<D>, Vec<oneshot::Sender<Result<T, Error>>>>;
+type CertificateWaiters<S, D> = Waiters<CertificateId<D>, Option<Arc<Lqc<S, D>>>>;
+
+/// The range a broadcast lookup should fetch on a miss.
+#[derive(Clone, Copy)]
+pub(super) struct Probe {
+    low: Height,
+    speculative: bool,
+}
 
 /// A completed job.
 pub(super) enum Event<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
@@ -146,9 +154,10 @@ pub(super) enum Event<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     ),
     Fact(CertificateId<H::Digest>, Option<Arc<SweepFact<H::Digest>>>),
     Verified(Verify<H::Digest>, Option<Proven<S, H::Digest>>),
-    Buffered(BlockRef<H::Digest>, Option<Height>, Option<Block<H, B>>),
+    Buffered(BlockRef<H::Digest>, Option<Probe>, Option<Block<H, B>>),
     OpenedBlocks(Stream, Result<Opened<E, Block<H, B>>, StoreError>),
     OpenedProofs(Result<Opened<E, Part<S, H::Digest>>, StoreError>),
+    Canceled,
     Served,
     Task(commonware_runtime::Error),
 }
@@ -195,6 +204,7 @@ where
     S: Scheme,
     B: Body<H>,
     P: PublicKey,
+    R: Resolver<Key = Key<H::Digest>, Subscriber = ()>,
 {
     context: E,
     codec: CodecConfig,
@@ -247,13 +257,13 @@ where
     delivery: DeliveryWindow<H::Digest>,
 
     /// Custody tokens waiting for their blocks to become durable.
-    custody: Waiters<H::Digest, ()>,
+    custody: Waiters<BlockRef<H::Digest>, ()>,
     /// Subscriptions waiting for their blocks to become durable.
-    subscribers: Waiters<H::Digest, Block<H, B>>,
+    subscribers: Waiters<BlockRef<H::Digest>, Block<H, B>>,
     /// Lookups and fetches waiting for their blocks.
-    waiting: Waiters<H::Digest, Option<Block<H, B>>>,
-    /// Blocks fetched from peers on request, whether or not they are held.
-    fetching: HashSet<BlockRef<H::Digest>>,
+    waiting: Waiters<BlockRef<H::Digest>, Option<Block<H, B>>>,
+    /// Requests borrowing idle fetch capacity for the public mailbox.
+    public_fetches: BTreeSet<Key<H::Digest>>,
     /// Blocks looked up in the broadcast buffer.
     buffering: HashSet<BlockRef<H::Digest>>,
     /// Broadcast-buffer subscriptions, each cancelled by dropping its sender: when its last
@@ -285,7 +295,7 @@ where
     /// Floor and prune requests waiting for answers.
     floor_waiters: Vec<floor::Waiter<S, H::Digest>>,
     /// Certificate requests waiting for answers.
-    certificate_waiters: Vec<custody::CertificateWaiter<S, H::Digest>>,
+    certificate_waiters: CertificateWaiters<S, H::Digest>,
     /// Progress subscriptions waiting for progress to differ from theirs.
     progress_waiters: Vec<custody::ProgressWaiter<H::Digest>>,
 }
@@ -381,15 +391,15 @@ where
             target: None,
             ends: ends::Ends::new(ordinal),
             delivery: DeliveryWindow::new(state.ack),
-            custody: HashMap::new(),
-            subscribers: HashMap::new(),
-            waiting: HashMap::new(),
-            fetching: HashSet::new(),
+            custody: Waiters::new(limits.mailbox_size.get()),
+            subscribers: Waiters::new(limits.mailbox_size.get()),
+            waiting: Waiters::new(limits.mailbox_size.get()),
+            public_fetches: BTreeSet::new(),
             buffering: HashSet::new(),
             subscribing: HashMap::new(),
             serving: 0,
             parked: Vec::new(),
-            asked: requests::Requests::new(deliver::MAX_DEFERRED),
+            asked: requests::Requests::new(),
             hints: vec![None; codec.chains()],
             walk: None,
             last_proof: now,
@@ -398,7 +408,7 @@ where
             writing: None,
             install: None,
             floor_waiters: Vec::new(),
-            certificate_waiters: Vec::new(),
+            certificate_waiters: Waiters::new(limits.mailbox_size.get()),
             progress_waiters: Vec::new(),
             limits,
             meta,
@@ -593,7 +603,7 @@ where
                 let done = done.map_err(storage)?;
                 match self.blocks.finish(stream, done) {
                     // Appended fetched blocks free fetch budget.
-                    blocks::Finished::Appended => self.issue_deferred(),
+                    blocks::Finished::Appended => {}
                     blocks::Finished::Cut(durability) => {
                         self.jobs
                             .push(async move { Event::BlocksDurable(stream, durability.await) });
@@ -683,6 +693,7 @@ where
                 self.proofs.finish_open(opened.map_err(storage)?);
                 self.retry_parked();
             }
+            Event::Canceled => {}
             Event::Served => self.serving -= 1,
             Event::Task(error) => return Err(failed(Cause::Task(error))),
         }
@@ -788,10 +799,8 @@ where
     /// Takes a block into memory and wakes whatever waits for it.
     fn on_block(&mut self, block: Block<H, B>) {
         let reference = block.reference();
-        if let Some(waiters) = self.waiting.remove(&reference) {
-            for waiter in waiters {
-                let _ = waiter.send(Ok(Some(Arc::clone(&block))));
-            }
+        for waiter in self.waiting.remove(&reference) {
+            let _ = waiter.send(Ok(Some(Arc::clone(&block))));
         }
         self.hot.insert(block);
         self.metrics.hot_bytes.set(self.hot.bytes as i64);
@@ -803,6 +812,21 @@ where
             return;
         }
         self.on_block(block);
+    }
+}
+
+impl<E, H, S, B, P, R, V, A> Drop for Ledger<E, H, S, B, P, R, V, A>
+where
+    E: Context + Spawner,
+    H: Hasher,
+    S: Scheme,
+    B: Body<H>,
+    P: PublicKey,
+    R: Resolver<Key = Key<H::Digest>, Subscriber = ()>,
+{
+    fn drop(&mut self) {
+        // This resolver delivers exclusively to the bridge of this owner.
+        let _ = self.resolver.retain(|_, _| false);
     }
 }
 
