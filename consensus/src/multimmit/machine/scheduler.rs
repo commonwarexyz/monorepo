@@ -109,6 +109,11 @@ impl Scheduler {
         }
     }
 
+    /// Number of runnable keys, including coalesced component wakeups.
+    pub(crate) fn len(&self) -> usize {
+        self.ready.len()
+    }
+
     /// Returns whether at least one semantic work key is ready.
     pub(crate) fn has_work(&self) -> bool {
         !self.ready.is_empty()

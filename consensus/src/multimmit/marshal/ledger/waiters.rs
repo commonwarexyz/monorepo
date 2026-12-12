@@ -21,6 +21,10 @@ impl<K: Copy + Ord, T> Waiters<K, T> {
         }
     }
 
+    pub(super) fn counts(&self) -> (usize, usize) {
+        (self.by_key.len(), self.replies)
+    }
+
     pub(super) fn keys(&self) -> impl Iterator<Item = &K> {
         self.by_key.keys()
     }

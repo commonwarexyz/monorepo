@@ -73,7 +73,11 @@ where
     /// Answers a peer request, or drops it. A request for data marshal holds but cannot read yet
     /// (its segment is opening, or its rows are not yet cut) is parked until storage progresses.
     pub(super) fn on_request(&mut self, request: Request<H::Digest>) {
-        if self.serving >= self.limits.max_serving.get() || request.reply.is_closed() {
+        if request.reply.is_closed() {
+            return;
+        }
+        if self.serving >= self.limits.max_serving.get() {
+            self.metrics.serve_dropped.inc();
             return;
         }
         let Request { key, reply } = request;
@@ -289,6 +293,8 @@ where
         }
         if self.parked.len() < self.limits.max_serving.get() {
             self.parked.push(request);
+        } else {
+            self.metrics.serve_dropped.inc();
         }
     }
 

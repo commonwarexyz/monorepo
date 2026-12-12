@@ -1,5 +1,6 @@
 //! Metrics registered by the resolver actor.
 
+use crate::multimmit::actors::Depth;
 use commonware_runtime::{
     Metrics as MetricsTrait,
     telemetry::metrics::{Counter, Histogram, MetricsExt as _, histogram},
@@ -7,6 +8,10 @@ use commonware_runtime::{
 
 /// Resolver actor metrics.
 pub(super) struct Metrics {
+    pub(super) subscribers: Depth,
+    pub(super) pending_local: Depth,
+    pub(super) codec_jobs: Depth,
+    pub(super) pending_verdicts: Depth,
     /// Machine resolution requests accepted.
     pub(crate) requests: Counter,
     /// Requests completed with a usable proof.
@@ -24,6 +29,22 @@ pub(super) struct Metrics {
 impl Metrics {
     pub(crate) fn new<E: MetricsTrait>(context: &E) -> Self {
         Self {
+            subscribers: Depth::new(
+                context,
+                "subscribers",
+                "outstanding view and certificate jobs",
+            ),
+            pending_local: Depth::new(
+                context,
+                "pending_local",
+                "local proofs awaiting materialization",
+            ),
+            codec_jobs: Depth::new(context, "codec_jobs", "codec jobs awaiting completion"),
+            pending_verdicts: Depth::new(
+                context,
+                "pending_verdicts",
+                "deliveries awaiting subscriber verdicts",
+            ),
             requests: context.counter("requests", "machine resolution requests accepted"),
             resolved: context.counter("resolved", "requests completed with the exact object"),
             mismatched: context.counter(

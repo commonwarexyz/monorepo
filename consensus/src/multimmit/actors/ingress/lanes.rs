@@ -185,6 +185,9 @@ pub(super) struct Lanes<P: PublicKey, S: Scheme, D: Digest> {
     certificates: Lane<P, S, D>,
     data: Vec<Lane<P, S, D>>,
     items: usize,
+    bytes: usize,
+    pub(super) lane_peak: (usize, usize),
+    pub(super) peer_peak: (usize, usize),
     next_plane: Plane,
     next_chain: usize,
     peer_items: usize,
@@ -200,6 +203,9 @@ impl<P: PublicKey, S: Scheme, D: Digest> Lanes<P, S, D> {
             certificates: Lane::new(),
             data: (0..chains).map(|_| Lane::new()).collect(),
             items: 0,
+            bytes: 0,
+            lane_peak: (0, 0),
+            peer_peak: (0, 0),
             next_plane: Plane::Consensus,
             next_chain: 0,
             peer_items,
@@ -211,6 +217,10 @@ impl<P: PublicKey, S: Scheme, D: Digest> Lanes<P, S, D> {
     /// Returns the number of buffered artifacts across all lanes.
     pub(super) const fn items(&self) -> usize {
         self.items
+    }
+
+    pub(super) const fn bytes(&self) -> usize {
+        self.bytes
     }
 
     fn lane_mut(&mut self, lane: LaneId) -> &mut Lane<P, S, D> {
@@ -265,7 +275,14 @@ impl<P: PublicKey, S: Scheme, D: Digest> Lanes<P, S, D> {
         buffered.groups.push_back(group);
         target.items += items;
         target.bytes += bytes;
+        let peer = (buffered.items, buffered.bytes);
+        let lane = (target.items, target.bytes);
+        self.lane_peak.0 = self.lane_peak.0.max(lane.0);
+        self.lane_peak.1 = self.lane_peak.1.max(lane.1);
+        self.peer_peak.0 = self.peer_peak.0.max(peer.0);
+        self.peer_peak.1 = self.peer_peak.1.max(peer.1);
         self.items += items;
+        self.bytes += bytes;
         Ok(())
     }
 
@@ -288,6 +305,7 @@ impl<P: PublicKey, S: Scheme, D: Digest> Lanes<P, S, D> {
             target.ready.push_back(peer.clone());
         }
         self.items -= items;
+        self.bytes -= group.bytes();
         Some((peer, group))
     }
 

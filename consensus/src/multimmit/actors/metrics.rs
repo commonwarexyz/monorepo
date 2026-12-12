@@ -3,8 +3,85 @@
 use crate::multimmit::wire::Plane;
 use commonware_runtime::{
     Metrics,
-    telemetry::metrics::{CounterFamily, EncodeLabelSet, MetricsExt as _},
+    telemetry::metrics::{Counter, CounterFamily, EncodeLabelSet, Gauge, MetricsExt as _},
 };
+
+/// A depth sampled by its single owner. Avoid atomic writes when the depth is unchanged.
+#[derive(Clone)]
+pub(in crate::multimmit) struct Depth {
+    current: Gauge,
+    peak: Gauge,
+}
+
+impl Depth {
+    pub(in crate::multimmit) fn new(context: &impl Metrics, name: &str, help: &str) -> Self {
+        Self {
+            current: context.gauge(name, help),
+            peak: context.gauge(format!("{name}_peak"), format!("peak {help}")),
+        }
+    }
+
+    pub(in crate::multimmit) fn observe(&self, used: usize) {
+        let value = i64::try_from(used).unwrap_or(i64::MAX);
+        if self.current.get() != value {
+            self.current.set(value);
+            self.record_peak(used);
+        }
+    }
+
+    pub(in crate::multimmit) fn record_peak(&self, used: usize) {
+        let value = i64::try_from(used).unwrap_or(i64::MAX);
+        if self.peak.get() < value {
+            self.peak.set(value);
+        }
+    }
+
+    pub(in crate::multimmit) fn get(&self) -> i64 {
+        self.current.get()
+    }
+}
+
+/// One hard limit, its sampled usage, and transitions into saturation. Rejected work is
+/// counted separately at admission, since a request can exceed the remaining headroom.
+#[derive(Clone)]
+pub(in crate::multimmit) struct BudgetMetrics {
+    pub(in crate::multimmit) used: Depth,
+    capacity: Gauge,
+    saturated: Counter,
+}
+
+impl BudgetMetrics {
+    pub(in crate::multimmit) fn new(context: &impl Metrics, name: &str, help: &str) -> Self {
+        Self::named(context, name, &format!("{name}_capacity"), help)
+    }
+
+    pub(in crate::multimmit) fn named(
+        context: &impl Metrics,
+        name: &str,
+        capacity: &str,
+        help: &str,
+    ) -> Self {
+        Self {
+            used: Depth::new(context, name, help),
+            capacity: context.gauge(capacity, format!("maximum {help}")),
+            saturated: context.counter(
+                format!("{name}_saturated"),
+                format!("transitions to capacity for {help}"),
+            ),
+        }
+    }
+
+    pub(in crate::multimmit) fn observe(&self, used: usize, limit: usize) {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        if self.capacity.get() != limit {
+            self.capacity.set(limit);
+        }
+        if used >= limit as usize && self.used.get() < limit {
+            self.saturated.inc();
+        }
+        self.used.observe(used);
+    }
+}
 
 /// Stage latency buckets in seconds: 1ms steps to 10ms, 5ms to 100ms, 10ms to 250ms, tail to 30s.
 pub(super) const STAGE_LATENCY: [f64; 58] = [

@@ -211,6 +211,9 @@ pub(crate) struct CoreState<H: Hasher, S: Scheme> {
     limits: CoreLimits,
     queues: [VecDeque<QueuedInput<S, H::Digest>>; Lane::COUNT],
     usage: [LaneUsage; Lane::COUNT],
+    peak_bytes: [usize; Lane::COUNT],
+    verification_bytes: usize,
+    peak_verification_bytes: usize,
     cursor: FairCursor,
     service: ServiceCycle,
     next_ticket: u64,
@@ -243,6 +246,9 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
             limits,
             queues: std::array::from_fn(|_| VecDeque::new()),
             usage: [LaneUsage::default(); Lane::COUNT],
+            peak_bytes: [0; Lane::COUNT],
+            verification_bytes: 0,
+            peak_verification_bytes: 0,
             cursor: FairCursor::new(),
             service: ServiceCycle::new(),
             next_ticket: 0,
@@ -324,13 +330,21 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
             .next_ticket
             .checked_add(1)
             .ok_or(CoreError::TicketExhausted)?;
+        self.peak_bytes[index] = self.peak_bytes[index].max(total_bytes);
         self.usage[index] = LaneUsage {
             items,
             bytes: total_bytes,
         };
+        let pass = InputPass::new(input);
+        if pass.is_verification() {
+            // Already included in the checked local-completion charge.
+            self.verification_bytes += bytes;
+            self.peak_verification_bytes =
+                self.peak_verification_bytes.max(self.verification_bytes);
+        }
         self.queues[index].push_back(QueuedInput {
             ticket,
-            pass: InputPass::new(input),
+            pass,
             bytes,
         });
         Ok(ticket)
@@ -421,6 +435,9 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
             })?;
         if advance.complete {
             let queued = queue.pop_front().ok_or(CoreError::SchedulerInvariant)?;
+            if queued.pass.is_verification() {
+                self.verification_bytes -= queued.bytes;
+            }
             let usage = &mut self.usage[index];
             usage.items = usage
                 .items
@@ -478,6 +495,23 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
     /// Returns the machine this core schedules.
     pub(crate) const fn machine(&self) -> &Machine<H, S> {
         &self.machine
+    }
+
+    /// Current and high-water byte charges. Only peer-supplied lanes enforce a byte cap.
+    pub(crate) const fn lane_bytes(&self, lane: Lane) -> (usize, usize) {
+        (
+            self.usage[lane.index()].bytes,
+            self.peak_bytes[lane.index()],
+        )
+    }
+
+    /// Resident charge of queued verification results, including partially consumed passes.
+    pub(crate) const fn verification_bytes(&self) -> (usize, usize) {
+        (self.verification_bytes, self.peak_verification_bytes)
+    }
+
+    pub(crate) const fn observation_capacity_bytes(&self) -> usize {
+        self.limits.lane(Lane::PeerObservation).bytes
     }
 
     /// Returns whether one more item can be received without consuming its source.
