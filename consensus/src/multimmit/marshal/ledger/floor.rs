@@ -494,6 +494,7 @@ where
             .rebase(durable.base, durable.floor)
             .map_err(super::storage)?;
         self.blocks.prune(&durable.retained);
+        self.prune_waiters();
         // Bodies held in memory go with their blocks.
         let index = self.blocks.index();
         self.hot.retain(|block| index.admits(block.reference()));

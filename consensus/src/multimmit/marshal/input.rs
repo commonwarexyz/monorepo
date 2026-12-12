@@ -42,15 +42,11 @@ pub(crate) enum Message<H: Hasher, S: Scheme, B: Body<H>> {
         block: Block<H, B>,
         reply: Reply<Custody>,
     },
-    /// Return a held block.
-    Get {
+    /// Return a held block, optionally fetching it from peers.
+    Lookup {
         block: BlockRef<H::Digest>,
+        fetch: bool,
         reply: Reply<Option<Block<H, B>>>,
-    },
-    /// Return a block, fetching it from peers when not held.
-    Fetch {
-        block: BlockRef<H::Digest>,
-        reply: Reply<Block<H, B>>,
     },
     /// Return a block once it is held durably, from custody or the broadcast buffer.
     Subscribe {

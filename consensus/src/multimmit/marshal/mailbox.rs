@@ -155,7 +155,8 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
         &self,
         reference: BlockRef<H::Digest>,
     ) -> Result<Option<Block<H, B>>, Error> {
-        self.request(|reply| Message::Get {
+        self.request(|reply| Message::Lookup {
+            fetch: false,
             block: reference,
             reply,
         })
@@ -163,17 +164,20 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
     }
 
     /// Returns the block with exactly `reference`, asking peers when it is not held. Dropping the
-    /// future stops waiting.
+    /// future stops waiting. Returns [`Error::Rejected`] if retention excludes the block.
     pub async fn fetch_block(&self, reference: BlockRef<H::Digest>) -> Result<Block<H, B>, Error> {
-        self.request(|reply| Message::Fetch {
+        self.request(|reply| Message::Lookup {
+            fetch: true,
             block: reference,
             reply,
         })
-        .await
+        .await?
+        .ok_or(Error::Closed)
     }
 
     /// Returns the block with exactly `reference` once marshal holds it durably, from local
-    /// custody or the broadcast buffer. Never asks peers.
+    /// custody or the broadcast buffer. Never asks peers. Returns [`Error::Rejected`] if
+    /// retention excludes the block.
     pub async fn subscribe_block(
         &self,
         reference: BlockRef<H::Digest>,
