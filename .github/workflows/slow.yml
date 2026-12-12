@@ -289,6 +289,8 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
     - name: Configure swap
       uses: ./.github/actions/swap
+    - name: Clear disk space
+      uses: ./.github/actions/disk
     - name: Run setup
       uses: ./.github/actions/setup
       with:
