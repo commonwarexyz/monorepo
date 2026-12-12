@@ -250,7 +250,12 @@ where
             return;
         }
         if !self.admits(bytes) {
-            let Some(key @ Key::Blocks { .. }) = self.public_fetches.first().copied() else {
+            let Some(key) = self
+                .public_fetches
+                .iter()
+                .find(|key| matches!(key, Key::Blocks { .. }))
+                .copied()
+            else {
                 return;
             };
             self.cancel_public(key);
@@ -276,7 +281,8 @@ where
         let Probe { low, speculative } = probe;
         // The buffer probe already reserved one block. Extend the request only into free
         // space. Each missing ancestor is requested again until the path is complete.
-        let available = self.limits.max_fetch_bytes.get() as u64 - self.fetch_bytes();
+        let available =
+            (self.limits.max_fetch_bytes.get() as u64).saturating_sub(self.fetch_bytes());
         let block = self.limits.max_block_bytes.get() as u64;
         let response = self.limits.max_response_bytes.get() as u64;
         // A stalled placement hint may never receive a response. Leave a full probe for
@@ -434,10 +440,19 @@ where
                 self.verify(super::Verify::Proof(commitment, record, verdict), id, lqc);
             }
             Delivered::Lqc { id, lqc, verdict } => {
-                if !self.asked.in_flight(&Key::Lqc { id }) {
+                let key = Key::Lqc { id };
+                if !self.asked.in_flight(&key) {
                     let _ = verdict.send(Outcome::Ignored);
                     return Ok(());
                 }
+                // Missing keys must not occupy verification slots while waiting on peers.
+                if self.verifying_lqcs.len() >= self.limits.max_serving.get() {
+                    let _ = verdict.send(Outcome::Unresolved);
+                    return Ok(());
+                }
+                self.asked.settle(&key);
+                self.public_fetches.remove(&key);
+                self.verifying_lqcs.insert(id);
                 self.verify(super::Verify::Fetched(id, verdict), id, lqc);
             }
         }
