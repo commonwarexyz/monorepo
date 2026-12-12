@@ -803,6 +803,10 @@ fn da_vote_choice_is_durable_and_sent_only_to_the_producer() {
     let completed = machine.settle(completed, Until::CursorAdvance);
     assert!(machine.store.artifacts.contains_key(&vote_id));
     let published = machine.persist(&completed.persist_job(), Until::CursorAdvance);
+    assert!(
+        !published.has(|effect| matches!(effect, Capability::Acknowledged { .. })),
+        "a DA share has no resolver custody"
+    );
     let send = published
         .find(|capability| match capability {
             Capability::Released(job) => Some(job),
