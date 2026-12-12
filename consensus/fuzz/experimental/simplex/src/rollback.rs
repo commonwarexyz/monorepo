@@ -411,6 +411,17 @@ pub(crate) fn run_once<P: Simplex>(input: FuzzInput) -> String {
             lookahead,
             input.handoff,
         );
+        #[cfg(test)]
+        {
+            use crate::chaos::runner::seams::{self, Plant};
+            if let Some(Plant::Block { by, of }) =
+                seams::take(|plant| matches!(plant, Plant::Block { .. }))
+            {
+                let mut control = oracle.control(participants[by].clone());
+                #[allow(clippy::disallowed_methods, reason = "a planted fault")]
+                let _ = commonware_p2p::Blocker::block(&mut control, participants[of].clone());
+            }
+        }
         let blocked = oracle.blocked().await.expect("the network runs");
         assert!(
             blocked.is_empty(),
@@ -781,6 +792,58 @@ mod tests {
             }
         }
         leaders_seen
+    }
+
+    /// The first plan of [`every_plan_dimension_stages_and_supersedes`]: it
+    /// crashes and restarts `L`, and passes on an input of zeros.
+    const CRASHING: RollbackPlan = RollbackPlan {
+        term_offset: 1,
+        peer: 0,
+        cut: true,
+        isolate_peer: false,
+        crash: true,
+        stage_delay: Duration::ZERO,
+        down: Duration::ZERO,
+    };
+
+    /// The message the run of zeros under [`CRASHING`] fails with while
+    /// `plant` is planted.
+    fn planted_failure(plant: crate::chaos::runner::seams::Plant) -> String {
+        let _planted = crate::chaos::runner::seams::plant(plant);
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rollback_run(&RollbackInput::new(vec![0; 8]), CRASHING)
+        }))
+        .expect_err("the planted run must fail");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .expect("a check fails with a formatted message")
+    }
+
+    /// A live control of the check that no validator blocked another: one
+    /// validator blocks another after the rejoin.
+    #[test]
+    fn a_blocked_peer_fails_the_rollback() {
+        let message = planted_failure(crate::chaos::runner::seams::Plant::Block { by: 0, of: 1 });
+        assert!(
+            message.starts_with("simplex rollback: a validator blocked another: "),
+            "{message}"
+        );
+    }
+
+    /// A live control of the durability check of `L`'s restart: its
+    /// reporter holds an own nullify its journal never held.
+    #[test]
+    fn an_undurable_vote_fails_the_restart_of_the_leader() {
+        let message = planted_failure(crate::chaos::runner::seams::Plant::UndurableVote);
+        assert!(
+            message.starts_with("Invariant violation: validator ")
+                && message.ends_with(
+                    " reported its own nullify vote in view 1006 before it was durable (journal \
+                     floor 1)"
+                ),
+            "{message}"
+        );
     }
 
     #[test]

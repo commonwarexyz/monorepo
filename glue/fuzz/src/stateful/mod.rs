@@ -44,6 +44,8 @@
 //! - `restarts` is the environment driver: four correct engines, crashed and
 //!   restarted on a schedule.
 //! - `db_restarts` runs the restart driver over every database backend.
+//! - `net_faults` runs the database-adapter restart cluster with clogs and
+//!   slow links (the consensus fuzzers' plans) on its network.
 //! - `rollback` runs the restart cluster over every database backend with one
 //!   role-aware fault: the leader of a target term reaches one peer alone,
 //!   the other three supersede the term, and the leader crashes and restarts
@@ -77,6 +79,8 @@ mod db_sync;
 pub(crate) mod input;
 mod invariants;
 mod marshal;
+#[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+mod net_faults;
 #[cfg(any(
     feature = "dkg",
     feature = "stateful-cert-mock-rollback-db",
@@ -122,6 +126,11 @@ pub use input::{
 };
 pub use invariants::Counts;
 use marshal::Marshal;
+#[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+pub use net_faults::{
+    NetFaults, NetFaultsReport, StatefulDbRestartsClogFuzzInput,
+    fuzz_stateful_cert_mock_restarts_db_clog, run_stateful_db_restarts_clog,
+};
 #[cfg(feature = "stateful-probe")]
 pub use probe::{ProbeReport, fuzz_stateful_probe, run_stateful_probe};
 #[cfg(any(

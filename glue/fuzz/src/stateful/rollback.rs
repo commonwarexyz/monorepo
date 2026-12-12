@@ -22,7 +22,7 @@
 //! 3. **Measurement.** The run ends when every node has applied the required
 //!    heights in views after the target term, or at the timeout, and the
 //!    restart cluster's checks run over all four: I1-I4, I9, I13, and I14 for
-//!    the keyed adapters. No progress is asserted.
+//!    every adapter but the compact ones. No progress is asserted.
 //!
 //! The filter only narrows recipients, by the view each message names, and
 //! never delays a message: Glue keeps its links up and partitions on channels
@@ -1269,16 +1269,16 @@ mod tests {
                 seed,
             ));
             match database {
-                DatabaseKind::Any | DatabaseKind::Current => {
-                    assert!(
-                        report
-                            .run
-                            .counts
-                            .fold_checks
-                            .is_some_and(|checks| checks > 0)
-                    );
+                DatabaseKind::ImmutableCompact | DatabaseKind::KeylessCompact => {
+                    assert_eq!(report.run.counts.fold_checks, None);
                 }
-                _ => assert_eq!(report.run.counts.fold_checks, None),
+                _ => assert!(
+                    report
+                        .run
+                        .counts
+                        .fold_checks
+                        .is_some_and(|checks| checks > 0)
+                ),
             }
             crashed.insert(report.plan.crash);
             confined.insert(report.plan.confine_peer);
@@ -1347,7 +1347,7 @@ mod tests {
         runner::pins::assert_pinned(
             &measured,
             &[
-                "suffix 4 7 0 18 14 24 4 0 0 1 {term_offset=4 peer=0 confine_peer=false \
+                "suffix 4 7 0 18 14 24 8 0 0 1 {term_offset=4 peer=0 confine_peer=false \
                  leader=crash stage_delay_ms=200 down_ms=0} view=6 leader=2 peer=0 withheld=3",
                 "suffix 4 11 0 27 20 37 0 0 0 1 {term_offset=2 peer=1 confine_peer=true \
                  leader=crash stage_delay_ms=50 down_ms=1000} view=5 leader=3 peer=1 withheld=4",

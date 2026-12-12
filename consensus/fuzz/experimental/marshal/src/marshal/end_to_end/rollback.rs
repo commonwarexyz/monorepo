@@ -46,8 +46,8 @@ use super::{
     gray::NO_PROGRESS,
     input::MarshalDisrupterInput,
     runner::{
-        MARSHAL_LIVENESS_WINDOW, POLL, delivered, run_coding_disrupter, run_standard_disrupter,
-        signer_of, wait_for_targets,
+        MARSHAL_LIVENESS_WINDOW, POLL, delivered, highest_delivered, run_coding_disrupter,
+        run_standard_disrupter, signer_of, wait_for_targets,
     },
     twins::{PublicKeyOf, SchemeOf, stack::stall_state},
 };
@@ -351,6 +351,12 @@ impl<K: PublicKey, D: Digest> Driver<K, D> {
             tests::record_stall(self.stall(context, apps, stack));
         }
 
+        #[cfg(test)]
+        if let Some((by, of)) = tests::take_planted_block() {
+            let mut control = oracle.control(self.participants[by].clone());
+            #[allow(clippy::disallowed_methods, reason = "a planted fault")]
+            let _ = commonware_p2p::Blocker::block(&mut control, self.participants[of].clone());
+        }
         let blocked = oracle.blocked().await.expect("the network runs");
         assert!(
             blocked.is_empty(),
@@ -462,11 +468,29 @@ impl<K: PublicKey, D: Digest> Schedule<K, D> {
         }
     }
 
-    /// Until the crash block reads the victim: the crash's lead-in, or until a
-    /// node reaches the trigger view.
-    pub(super) async fn lead_in(&mut self, context: &deterministic::Context) {
+    /// Until the crash block reads the victim: the crash's lead-in, until
+    /// `victim` has delivered the plan's heights (`lead_in` of [`crash::Plan`]) or
+    /// [`crash::MAX_START`] has passed; or until a node reaches the trigger
+    /// view.
+    pub(super) async fn lead_in<BL: Block>(
+        &mut self,
+        context: &deterministic::Context,
+        victim: &Application<BL>,
+    ) {
         match self {
-            Self::Crash(plan) => context.sleep(plan.start).await,
+            Self::Crash(plan) => {
+                let target = plan.lead_in;
+                let deadline = context.current() + crash::MAX_START;
+                while highest_delivered(victim) < target {
+                    let Ok(remaining) = deadline.duration_since(context.current()) else {
+                        break;
+                    };
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    context.sleep(POLL.min(remaining)).await;
+                }
+            }
             Self::Rollback(driver) => driver.trigger(context).await,
         }
     }
@@ -526,7 +550,9 @@ impl<K: PublicKey, D: Digest> Schedule<K, D> {
         apps: &[(usize, Application<BL>)],
         stack: &str,
     ) {
-        self.lead_in(context).await;
+        if let Self::Rollback(driver) = self {
+            driver.trigger(context).await;
+        }
         self.cut(context, oracle, participants).await;
         self.down(context, apps, stack).await;
         self.heal(context, oracle, apps, stack).await;
@@ -584,10 +610,13 @@ async fn poll_until(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_consensus::types::Height;
     use commonware_consensus_fuzz_core::{
         SimplexCertificateMock,
+        clog::CLOG_STEP,
         rollback::{DOWN_STEP, Event, MAX_DOWN_STEPS, Report, STAGE_DELAYS_MS},
     };
+    use commonware_runtime::Runner as _;
 
     type P = SimplexCertificateMock;
 
@@ -607,6 +636,33 @@ mod tests {
         /// The state [`Driver::stall`] gave at the end of the last captured
         /// rejoin phase on this thread.
         static STALL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        /// The pair `(by, of)` a [`BlockPlanted`] plants: right before the
+        /// check that no validator blocked another, `by` blocks `of`.
+        static PLANTED_BLOCK: std::cell::Cell<Option<(usize, usize)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// The block planted for the next check that no validator blocked
+    /// another on this thread; it is then spent.
+    pub(super) fn take_planted_block() -> Option<(usize, usize)> {
+        PLANTED_BLOCK.take()
+    }
+
+    /// While alive, plants a block of `of` by `by` in the next rejoin check on
+    /// this thread; on drop, also on unwind, restores the previous plant.
+    #[must_use = "the plant is removed when the guard drops"]
+    struct BlockPlanted(Option<(usize, usize)>);
+
+    impl BlockPlanted {
+        fn new(by: usize, of: usize) -> Self {
+            Self(PLANTED_BLOCK.replace(Some((by, of))))
+        }
+    }
+
+    impl Drop for BlockPlanted {
+        fn drop(&mut self) {
+            PLANTED_BLOCK.set(self.0);
+        }
     }
 
     /// Whether the rejoin phase reads [`Driver::stall`] for a test.
@@ -715,6 +771,97 @@ mod tests {
             report.phases[1].1[0].target,
             report.held,
         )
+    }
+
+    /// The victim's application, delivered `heights` blocks one every
+    /// `every` from a task of `context`.
+    fn delivering(
+        context: &deterministic::Context,
+        heights: u64,
+        every: Duration,
+    ) -> Application<
+        commonware_consensus::marshal::mocks::block::EmptyBlock<commonware_cryptography::Sha256>,
+    > {
+        use commonware_consensus::{
+            Reporter as _,
+            marshal::{
+                Update,
+                mocks::block::{EmptyBlock, ready},
+            },
+        };
+        use commonware_runtime::{Spawner as _, Supervisor as _};
+        use commonware_utils::acknowledgement::{Acknowledgement as _, Exact};
+        let application = Application::default();
+        let mut sink = application.clone();
+        context
+            .child("deliveries")
+            .spawn(move |context| async move {
+                for height in 1..=heights {
+                    context.sleep(every).await;
+                    let digest = commonware_cryptography::sha256::Digest::from([height as u8; 32]);
+                    let block = EmptyBlock::new(digest, Height::new(height), height);
+                    let (ack, _waiter) = Exact::handle();
+                    sink.report(Update::Block(ready(block), ack));
+                }
+            });
+        application
+    }
+
+    /// How long the lead-in of a crash drawn with `start` lasts for `victim`.
+    async fn lead_in<B: Block>(
+        context: &deterministic::Context,
+        start: Duration,
+        victim: &Application<B>,
+    ) -> Duration {
+        let plan = crash::Crash {
+            node: 0,
+            cut: 0,
+            start,
+            isolate: Duration::ZERO,
+            down: CLOG_STEP,
+            ack_delay: Duration::ZERO,
+        }
+        .plan(&Partition::Connected);
+        let mut schedule = Schedule::<
+            commonware_cryptography::ed25519::PublicKey,
+            commonware_cryptography::sha256::Digest,
+        >::Crash(plan);
+        let begun = context.current();
+        schedule.lead_in(context, victim).await;
+        context.current().duration_since(begun).unwrap()
+    }
+
+    /// A crash's lead-in lasts until the victim has delivered the heights its
+    /// drawn start names, one per five steps rounded up: here two heights,
+    /// delivered at 400 ms, well before the drawn 1 s. A lead-in of zero cuts
+    /// at once.
+    #[test]
+    fn a_crash_lead_in_waits_for_the_victims_deliveries() {
+        deterministic::Runner::default().start(|context| async move {
+            let victim = delivering(&context, 3, Duration::from_millis(200));
+            assert_eq!(
+                lead_in(&context, Duration::ZERO, &victim).await,
+                Duration::ZERO
+            );
+            let waited = lead_in(&context, Duration::from_secs(1), &victim).await;
+            assert!(
+                waited >= Duration::from_millis(400) && waited <= Duration::from_millis(400) + POLL,
+                "{waited:?}"
+            );
+            assert_eq!(highest_delivered(&victim), 2);
+        });
+    }
+
+    /// A victim that never delivers is cut at [`crash::MAX_START`], so the
+    /// crash still restarts before GST.
+    #[test]
+    fn a_stalled_crash_lead_in_ends_at_its_fallback() {
+        deterministic::Runner::default().start(|context| async move {
+            let victim = delivering(&context, 0, Duration::ZERO);
+            for start in [CLOG_STEP, crash::MAX_START] {
+                assert_eq!(lead_in(&context, start, &victim).await, crash::MAX_START);
+            }
+        });
     }
 
     #[test]
@@ -887,6 +1034,28 @@ mod tests {
             let captured = rollback_run(stack, run.clone(), plan);
             assert!(capture.take().is_some(), "{stack:?}");
             assert_ne!(first, captured, "{stack:?}");
+        }
+    }
+
+    /// A live control of the check that no validator blocked another: on
+    /// each stack, one validator blocks another after the rejoin phase of the
+    /// empty input, which passes unplanted.
+    #[test]
+    fn a_blocked_peer_fails_the_rollback() {
+        for stack in STACKS {
+            let _planted = BlockPlanted::new(0, 1);
+            let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                entry(stack, RollbackInput::new(Vec::new()))
+            }))
+            .expect_err("the planted run must fail");
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .expect("the check fails with a formatted message");
+            assert!(
+                message.starts_with("marshal rollback: a validator blocked another: "),
+                "{stack:?}: {message}"
+            );
         }
     }
 }

@@ -54,3 +54,16 @@ pub(crate) mod runner;
 pub(crate) mod schedule;
 pub(crate) mod twins;
 pub(crate) mod watch;
+
+/// Serializes the chaos episodes of a test binary: every episode writes the
+/// process-global [`log`], so a test that compares trails reads only its own
+/// while it holds this.
+#[cfg(test)]
+static EPISODE: commonware_utils::sync::Mutex<()> = commonware_utils::sync::Mutex::new(());
+
+/// Holds [`EPISODE`] until the guard drops. Not reentrant: a holder must not
+/// start an episode through `fuzz`.
+#[cfg(test)]
+pub(crate) fn episode_held() -> commonware_utils::sync::MutexGuard<'static, ()> {
+    EPISODE.lock()
+}

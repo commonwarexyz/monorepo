@@ -22,14 +22,15 @@
 //! forwards into the forwarded log.
 //!
 //! The run ends once every honest node has finalized `required_containers`
-//! containers; a stall ends it in the runtime's timeout panic. After [`SETTLE`] it
-//! reads the block list once and evaluates the logs with [`evaluate`]. A pair is an
-//! obligation at a node when the node took both votes, recorded the first and was
-//! certain to admit the second ([`obligations`]). Every obligation must have its
-//! evidence in the raw log (`C4-I1`) and in the forwarded log (`C4-I2`), every node
-//! with an obligation must have blocked the equivocator (`C4-I3`), and no evidence
-//! may name another signer (`C4-I4`). The safety invariants of the Standard driver
-//! run last.
+//! containers. A node that has not done so by the end of its window fails the run
+//! with a panic that starts with [`NO_PROGRESS`], before the runtime's timeout.
+//! After [`SETTLE`] it reads the block list once and evaluates the logs with
+//! [`evaluate`]. A pair is an obligation at a node when the node took both votes,
+//! recorded the first and was certain to admit the second ([`obligations`]). Every
+//! obligation must have its evidence in the raw log (`C4-I1`) and in the forwarded
+//! log (`C4-I2`), every node with an obligation must have blocked the equivocator
+//! (`C4-I3`), and no evidence may name another signer (`C4-I4`). The safety
+//! invariants of the Standard driver run last.
 //!
 //! One run may hold no obligation. [`check_floors`] asserts over the reports of
 //! [`fixed_corpus`] that every kind was measured, also after the certificate of its
@@ -40,7 +41,7 @@
 //! votes, and evidence across a restart.
 
 pub use crate::flood::stream_at;
-use crate::{flood::Tape, invariants};
+use crate::{counted_deadline, counted_phase, flood::Tape, invariants, join_counted};
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_actor::Feedback;
 use commonware_codec::{Copying, DecodeExt, Encode};
@@ -62,7 +63,9 @@ use commonware_consensus_fuzz_core::{
     FuzzInput as BaseInput, MAX_RAW_BYTES, MAX_TERM_LENGTH, N4F1C3, PublicKeyOf, ReporterWiring,
     bounded_fuzz_runtime_config,
     byzantine::Counting,
-    clog, reach, sample_optimistic_views, setup_network,
+    clog,
+    progress::Watch,
+    reach, sample_optimistic_views, setup_network,
     simplex::{Simplex, SimplexEd25519},
     simplex_audit::{ActivityRecorder, summaries},
     start_validator_engine,
@@ -78,7 +81,6 @@ use commonware_p2p::{
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock, IoBuf, Metrics, Runner, Spawner, Supervisor as _, deterministic};
 use commonware_utils::{NZU32, SystemTimeExt as _, TestRng, probability, sync::Mutex};
-use futures::future::join_all;
 use rand::{Rng, RngExt as _};
 use std::{
     collections::BTreeMap,
@@ -139,6 +141,9 @@ pub const ACTOR: &str = "equivocator";
 
 /// Participant index of the equivocator.
 pub const EQUIVOCATOR: usize = BYZANTINE_IDX;
+
+/// The start of the failure message of a run whose honest nodes stop finalizing.
+pub const NO_PROGRESS: &str = "simplex evidence: no progress";
 
 /// The honest participant [`Picks::by_type`] looks at.
 pub const PICK_NODE: usize = 1;
@@ -313,6 +318,10 @@ pub enum Plant {
     /// votes of honest participant `signer` (another one than `node`). `C4-I4` must
     /// fire.
     FalseEvidence { node: usize, signer: usize },
+    /// No link into an honest participant is up for the whole run, so no honest
+    /// node hears another participant and none gathers a quorum. The run must
+    /// fail with [`NO_PROGRESS`].
+    Isolate,
 }
 
 /// The plan of one view.
@@ -1599,13 +1608,14 @@ fn false_evidence(scheme: &Scheme) -> Exported {
 /// # Panics
 ///
 /// Panics with every violated invariant, one per line and each with its id first,
-/// or with the runtime's timeout when the honest nodes stop finalizing.
+/// or with [`NO_PROGRESS`] when the honest nodes stop finalizing.
 pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Outcome {
     let base = base(input);
     let drawn = Arc::new(AtomicU64::new(0));
     let tape: deterministic::BoxDynRng = Box::new(Tape::new(&input.raw_bytes, drawn.clone()));
-    let cfg =
-        bounded_fuzz_runtime_config(&input.raw_bytes, input.required_containers, 0).with_rng(tape);
+    let cfg = bounded_fuzz_runtime_config(&input.raw_bytes, input.required_containers, 0)
+        .with_rng(tape)
+        .with_timeout(Some(counted_deadline(input.required_containers)));
     let required = input.required_containers;
     let link = Link {
         latency: Duration::from_millis(input.latency_ms),
@@ -1619,10 +1629,21 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Outcome {
         optimistic_views: input.optimistic_views,
     };
     deterministic::Runner::new(cfg).start(move |mut context| async move {
+        let started = context.current();
         let config = base.configuration;
         let (mut oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &base).await;
         link_peers(&mut oracle, &participants, Action::Update(link), None).await;
+        if plant == Some(Plant::Isolate) {
+            for to in (config.faults as usize)..(config.n as usize) {
+                for from in (0..participants.len()).filter(|from| *from != to) {
+                    oracle
+                        .remove_link(participants[from].clone(), participants[to].clone())
+                        .await
+                        .expect("every participant is linked");
+                }
+            }
+        }
 
         let equivocator = participants[EQUIVOCATOR].clone();
         let trace = Arc::new(Mutex::new(Adversary::default()));
@@ -1784,9 +1805,15 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Outcome {
 
         clog::settle().await;
         let mut finalizers = Vec::new();
+        let mut watches = Vec::new();
         for node in nodes.iter_mut() {
             let (_, mut monitor) = node.recorder.subscribe().await;
             let reporter = node.recorder.recording().inner().clone();
+            watches.push(Watch {
+                node: node.index,
+                baseline: reporter.finalizations.lock().len() as u64,
+                target: required,
+            });
             finalizers.push(
                 context
                     .child("finalizer")
@@ -1798,7 +1825,22 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Outcome {
                     }),
             );
         }
-        join_all(finalizers).await;
+        join_counted(
+            &context,
+            &counted_phase(NO_PROGRESS, started, required),
+            finalizers,
+            &watches,
+            &participants,
+            |index| {
+                let node = nodes
+                    .iter()
+                    .find(|node| node.index == index)
+                    .expect("every watched node is honest");
+                node.recorder.recording().inner().finalizations.lock().len() as u64
+            },
+            String::new,
+        )
+        .await;
         let finalized_at = context.current().epoch();
         context.sleep(SETTLE).await;
 

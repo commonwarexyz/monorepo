@@ -446,9 +446,14 @@ pub struct StatefulStateSyncFuzzInput {
     pub join_after: u8,
     /// Operations the joiner fetches and applies per sync step.
     pub sync_batch: NonZeroU64,
-    /// Crash the joiner this many steps of ten simulated milliseconds after
-    /// it starts, before the general restart schedule, so a sync in flight is
-    /// interrupted and must resume.
+    /// Crash the joiner once, before the general restart schedule, at the
+    /// stage of its life these steps pick: below 14, during its sync, that
+    /// many steps of ten simulated milliseconds after it starts, so a sync in
+    /// flight is interrupted and must resume; below 28, at its handoff, its
+    /// first applied height; from 28 on, once it has applied two to five
+    /// heights, at most one fewer than `required_heights` (at once, during the
+    /// sync, when that is one). A stage the joiner does not reach within three
+    /// seconds crashes it where it is.
     pub joiner_crash: Option<u8>,
     /// Number of scheduled crash/restart events over every node.
     pub restarts: u8,

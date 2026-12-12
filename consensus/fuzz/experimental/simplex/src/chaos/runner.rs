@@ -228,8 +228,83 @@ pub(crate) async fn check_durable_restart<P, R, L>(
         u64::from(mv.generation()),
     )
     .await;
+    #[cfg(test)]
+    match seams::take(|plant| {
+        matches!(
+            plant,
+            seams::Plant::UndurableVote | seams::Plant::LostFrontier
+        )
+    }) {
+        Some(seams::Plant::UndurableVote) => {
+            crate::blackout::plant_undurable_nullify::<P, L>(summary, mv.validator().clone());
+        }
+        Some(seams::Plant::LostFrontier) => {
+            mv.advance_journal_frontier(&commonware_consensus_fuzz_core::JournaledVotes::<
+                Sha256Digest,
+            > {
+                floor: journaled.floor,
+                max_finalized: Some(View::new(u64::MAX)),
+                ..Default::default()
+            });
+        }
+        _ => {}
+    }
     invariants::check_reported_votes_durable(mv.validator(), summary, &journaled);
     mv.advance_journal_frontier(&journaled);
+}
+
+/// Test-only faults planted on the durable-restart path of every runner and
+/// at the end of a rollback run. Nothing on a normal run or in a fuzz binary
+/// reads them.
+#[cfg(test)]
+pub(crate) mod seams {
+    use std::cell::Cell;
+
+    /// One planted fault, spent by the first place that applies it, so it
+    /// reaches one validator.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Plant {
+        /// At a durable restart, the retained reporter gets an own nullify no
+        /// journal holds ([`crate::blackout::plant_undurable_nullify`]).
+        UndurableVote,
+        /// At a durable restart, the journal frontier is first given a read
+        /// whose highest finalization is the last view, so the real read loses
+        /// ground against it.
+        LostFrontier,
+        /// Right before a rollback run checks that no validator blocked
+        /// another, validator `by` blocks validator `of`.
+        Block { by: usize, of: usize },
+    }
+
+    thread_local! {
+        static PLANT: Cell<Option<Plant>> = const { Cell::new(None) };
+    }
+
+    /// Guard of [`plant`]: restores the previous plant on drop, also when the
+    /// test unwinds.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(crate) struct Planted(Option<Plant>);
+
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            PLANT.set(self.0);
+        }
+    }
+
+    /// Plant `plant` in the runs on this thread until the returned guard
+    /// drops.
+    pub(crate) fn plant(plant: Plant) -> Planted {
+        Planted(PLANT.replace(Some(plant)))
+    }
+
+    /// The planted fault if `applies` accepts it; it is then spent.
+    pub(crate) fn take(applies: impl FnOnce(Plant) -> bool) -> Option<Plant> {
+        let planted = PLANT.get().filter(|plant| applies(*plant));
+        if planted.is_some() {
+            PLANT.set(None);
+        }
+        planted
+    }
 }
 
 /// Durable restart: abort both handles (no-op after a crash), wait `downtime`,
@@ -768,6 +843,64 @@ mod tests {
         assert!(all_nodes_reached(&[7, 8, 7], &live, 7));
     }
 
+    /// Steps and finalizations of the episodes the planted controls run:
+    /// enough for seed 7 to restart a validator durably.
+    const PLANTED_STEPS: usize = 8;
+
+    /// The message the chaos episode of `seed` fails with while `plant` is
+    /// planted, with syncs suspending as in the fuzz entry, so its durable
+    /// restarts are judged. The same episode passes unplanted.
+    fn planted_failure(seed: u64, plant: seams::Plant) -> String {
+        let _episode = crate::chaos::episode_held();
+        let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+        let mut input = chaos_input(seed);
+        input.required_containers = PLANTED_STEPS as u64;
+        run_with::<SimplexCertificateMock>(input.clone(), PLANTED_STEPS);
+        let _ = log::take();
+        let _planted = seams::plant(plant);
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_with::<SimplexCertificateMock>(input, PLANTED_STEPS)
+        }))
+        .expect_err("the planted episode must fail");
+        let _ = log::take();
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .expect("an invariant fails with a formatted message")
+    }
+
+    /// A live control of the durability check of a chaos restart: the
+    /// restarted validator's reporter holds an own nullify its journal never
+    /// held.
+    #[test]
+    fn an_undurable_vote_fails_a_chaos_restart() {
+        let message = planted_failure(7, seams::Plant::UndurableVote);
+        assert!(
+            message.starts_with("Invariant violation: validator ")
+                && message.ends_with(
+                    " reported its own nullify vote in view 1022 before it was durable (journal \
+                     floor 11)"
+                ),
+            "{message}"
+        );
+    }
+
+    /// A live control of the journal frontier of a chaos restart: an earlier
+    /// read of the restarted validator's journal held a finalization at the
+    /// last view, which the real read falls short of.
+    #[test]
+    fn a_lost_frontier_fails_a_chaos_restart() {
+        let message = planted_failure(7, seams::Plant::LostFrontier);
+        assert!(
+            message.starts_with("Invariant violation: validator ")
+                && message.ends_with(&format!(
+                    " highest journaled finalization moved from {} to 21 across a restart",
+                    u64::MAX
+                )),
+            "{message}"
+        );
+    }
+
     /// Full deterministic episodes across several seeds, then a byte-exact
     /// replay check (chaos has no cross-input state). One test, not two: the
     /// decision log is process-global, so concurrent test threads would
@@ -775,6 +908,7 @@ mod tests {
     #[test]
     #[ignore]
     fn episodes_complete_and_replay_exactly() {
+        let _episode = crate::chaos::episode_held();
         for seed in [7u64, 21, 42] {
             run_with::<SimplexCertificateMock>(chaos_input(seed), TEST_STEPS);
             let _ = log::take();
@@ -796,6 +930,7 @@ mod tests {
     #[test]
     #[ignore]
     fn auditor_state_replays_with_sync_suspension() {
+        let _episode = crate::chaos::episode_held();
         let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
         let input = |seed| {
             let mut input = chaos_input(seed);
@@ -829,6 +964,7 @@ mod tests {
     #[test]
     #[ignore]
     fn cert_mock_episode_completes() {
+        let _episode = crate::chaos::episode_held();
         for seed in [3u64, 19, 55] {
             run_with::<SimplexCertificateMock>(chaos_input(seed), TEST_STEPS);
             let _ = log::take();

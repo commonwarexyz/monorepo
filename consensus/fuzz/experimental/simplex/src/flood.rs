@@ -14,8 +14,9 @@
 //! began, so a test can repeat them on [`stream_at`].
 //!
 //! The run ends once every honest node has finalized `required_containers`
-//! containers; a stall ends it in the runtime's timeout panic (`C6-I4`). After
-//! [`SETTLE`] it checks the three bounds of
+//! containers. A node that has not done so by the end of its window fails the run
+//! with a panic that starts with [`NO_PROGRESS`] (`C6-I4`), before the runtime's
+//! timeout. After [`SETTLE`] it checks the three bounds of
 //! [`commonware_consensus_fuzz_core::state_bounds`] (`C6-I1` to `C6-I3`) for every
 //! honest node and then the safety invariants of the Standard driver.
 //!
@@ -23,7 +24,7 @@
 //! by class. One run asserts nothing about these counts; [`check_floors`] does, over
 //! the reports of [`fixed_corpus`] (`C6-I5`).
 
-use crate::invariants;
+use crate::{counted_deadline, counted_phase, invariants, join_counted};
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_codec::{Copying, DecodeExt, Encode};
 use commonware_consensus::{
@@ -39,7 +40,9 @@ use commonware_consensus_fuzz_core::{
     FuzzInput as BaseInput, MAX_RAW_BYTES, MAX_TERM_LENGTH, N4F1C3, PublicKeyOf, ReporterWiring,
     SimplexCertificateMock, block_relay,
     byzantine::Counting,
-    clog, fuzz_mailbox_size, fuzz_runtime_timeout, sample_optimistic_views, setup_network,
+    clog, fuzz_mailbox_size,
+    progress::Watch,
+    sample_optimistic_views, setup_network,
     simplex::Simplex,
     simplex_audit::{ActivityRecorder, Event, summaries},
     spawn_filtered_validator_with_reporter,
@@ -51,7 +54,6 @@ use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_p2p::{CheckedSender, LimitedSender, Receiver, Recipients};
 use commonware_runtime::{Clock, IoBuf, Metrics, Runner, Spawner, Supervisor as _, deterministic};
 use commonware_utils::{FuzzRng, NZU32, SystemTimeExt as _, sync::Mutex};
-use futures::future::join_all;
 use rand::{Rng, RngExt as _, TryCryptoRng, TryRng};
 use std::{
     collections::BTreeMap,
@@ -116,6 +118,9 @@ pub const ACTOR: &str = "flooder";
 
 /// Participant index of the flooder.
 pub const FLOODER: usize = BYZANTINE_IDX;
+
+/// The start of the failure message of a run whose honest nodes stop finalizing.
+pub const NO_PROGRESS: &str = "simplex flood: no progress";
 
 /// The kinds a [`FloodClass::Far`] vote is drawn from.
 const KINDS: [VoteKind; 3] = [VoteKind::Notarize, VoteKind::Nullify, VoteKind::Finalize];
@@ -231,7 +236,7 @@ pub enum Plant {
     DuplicateVotes { node: usize },
     /// Honest participant `node` has no link to the other two honest participants
     /// for the whole run. The flooder never votes honestly, so no quorum is left and
-    /// the run must end in the runtime's timeout panic.
+    /// the run must fail with [`NO_PROGRESS`].
     Isolate { node: usize },
     /// The taps do not count the [`FloodClass::Sweep`] votes they see; what is sent,
     /// taken and recorded does not change. [`check_floors`] must fail.
@@ -640,51 +645,52 @@ where
                 trace.heard.push(View::new(view));
                 trace.heard.len() - 1
             };
-            let Some((start, class, scheduled_at)) = next else {
-                continue;
-            };
-            if view < start {
-                continue;
-            }
-
-            let sampled_at = self.drawn.load(Ordering::Relaxed);
-            let choices = sample_burst(&mut self.context, class, View::new(seen));
-            let votes = self.encode(&choices);
-            {
-                let mut sent = self.sent.lock();
-                for vote in &votes {
-                    sent.entry(vote.clone()).or_insert(class);
+            // The start view of the next burst is drawn after a burst is sent, so the
+            // vote that triggered that burst can already reach it: then the next burst
+            // starts on the same vote.
+            while let Some((start, class, scheduled_at)) = next {
+                if seen < start {
+                    break;
                 }
-            }
-            let index = {
-                let mut trace = self.trace.lock();
-                trace.bursts.push(Burst {
-                    class,
-                    start: View::new(start),
-                    trigger,
-                    seen: View::new(seen),
-                    scheduled_at,
-                    sampled_at,
-                    votes: Vec::with_capacity(votes.len()),
-                });
-                trace.bursts.len() - 1
-            };
-            for vote in votes {
-                self.send(&vote).await;
-                self.trace.lock().bursts[index].votes.push(vote);
-            }
+                let sampled_at = self.drawn.load(Ordering::Relaxed);
+                let choices = sample_burst(&mut self.context, class, View::new(seen));
+                let votes = self.encode(&choices);
+                {
+                    let mut sent = self.sent.lock();
+                    for vote in &votes {
+                        sent.entry(vote.clone()).or_insert(class);
+                    }
+                }
+                let index = {
+                    let mut trace = self.trace.lock();
+                    trace.bursts.push(Burst {
+                        class,
+                        start: View::new(start),
+                        trigger,
+                        seen: View::new(seen),
+                        scheduled_at,
+                        sampled_at,
+                        votes: Vec::with_capacity(votes.len()),
+                    });
+                    trace.bursts.len() - 1
+                };
+                for vote in votes {
+                    self.send(&vote).await;
+                    self.trace.lock().bursts[index].votes.push(vote);
+                }
 
-            let started = index as u64 + 1;
-            next = (started < u64::from(self.bursts)).then(|| {
-                let scheduled_at = self.drawn.load(Ordering::Relaxed);
-                let (start, class) = sample_next(
-                    &mut self.context,
-                    View::new(start),
-                    View::new(self.last_start),
-                    u64::from(self.bursts) - started - 1,
-                );
-                (start.get(), class, Some(scheduled_at))
-            });
+                let started = index as u64 + 1;
+                next = (started < u64::from(self.bursts)).then(|| {
+                    let scheduled_at = self.drawn.load(Ordering::Relaxed);
+                    let (start, class) = sample_next(
+                        &mut self.context,
+                        View::new(start),
+                        View::new(self.last_start),
+                        u64::from(self.bursts) - started - 1,
+                    );
+                    (start.get(), class, Some(scheduled_at))
+                });
+            }
         }
     }
 }
@@ -791,18 +797,19 @@ fn recorded(bursts: &[Burst], peer_votes: &[PeerVote<Sha256Digest>]) -> ClassCou
 ///
 /// # Panics
 ///
-/// Panics with the id of the violated invariant first, or with the runtime's
-/// timeout when the honest nodes stop finalizing.
+/// Panics with the id of the violated invariant first, or with [`NO_PROGRESS`]
+/// when the honest nodes stop finalizing.
 pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
     let base = base(input);
     let drawn = Arc::new(AtomicU64::new(0));
     let tape: deterministic::BoxDynRng = Box::new(Tape::new(&input.raw_bytes, drawn.clone()));
     let cfg = deterministic::Config::new()
         .with_rng(tape)
-        .with_timeout(Some(fuzz_runtime_timeout(input.required_containers, 0)));
+        .with_timeout(Some(counted_deadline(input.required_containers)));
     let required = input.required_containers;
     let bursts = input.bursts;
     deterministic::Runner::new(cfg).start(move |mut context| async move {
+        let started = context.current();
         let config = base.configuration;
         let (oracle, participants, schemes, mut registrations) =
             setup_network::<P>(&mut context, &base).await;
@@ -897,9 +904,15 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
 
         clog::settle().await;
         let mut finalizers = Vec::new();
+        let mut watches = Vec::new();
         for node in nodes.iter_mut() {
             let (_, mut monitor) = node.recorder.subscribe().await;
             let reporter = node.recorder.recording().inner().clone();
+            watches.push(Watch {
+                node: node.index,
+                baseline: reporter.finalizations.lock().len() as u64,
+                target: required,
+            });
             finalizers.push(
                 context
                     .child("finalizer")
@@ -911,7 +924,30 @@ pub fn run_planted(input: &FuzzInput, plant: Option<Plant>) -> Report {
                     }),
             );
         }
-        join_all(finalizers).await;
+        join_counted(
+            &context,
+            &counted_phase(NO_PROGRESS, started, required),
+            finalizers,
+            &watches,
+            &participants,
+            |index| {
+                let node = nodes
+                    .iter()
+                    .find(|node| node.index == index)
+                    .expect("every watched node is honest");
+                node.recorder.recording().inner().finalizations.lock().len() as u64
+            },
+            || {
+                let trace = trace.lock();
+                let votes: usize = trace.bursts.iter().map(|burst| burst.votes.len()).sum();
+                format!(
+                    " flood={{bursts={} votes={votes} heard={}}}",
+                    trace.bursts.len(),
+                    trace.heard.len()
+                )
+            },
+        )
+        .await;
         let finalized_at = context.current().epoch();
         context.sleep(SETTLE).await;
 

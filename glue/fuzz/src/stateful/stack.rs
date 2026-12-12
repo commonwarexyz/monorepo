@@ -50,7 +50,7 @@ use commonware_glue::stateful::{
 };
 use commonware_p2p::{
     Receiver as ReceiverTrait, Sender as SenderTrait,
-    simulated::{Oracle, Receiver, Sender},
+    simulated::{Oracle, Sender},
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{
@@ -143,11 +143,17 @@ pub(crate) fn archive_config<C>(
     }
 }
 
+/// The receiving end of a simulated channel: behind the clogs of the run when
+/// the clogged database-adapter target is built, a plain forwarder whenever
+/// no clog is armed.
+#[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+pub(super) type ChannelReceiver = commonware_consensus_fuzz_core::clog::Receiver<PublicKey>;
+/// The receiving end of a simulated channel.
+#[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
+pub(super) type ChannelReceiver = commonware_p2p::simulated::Receiver<PublicKey>;
+
 /// An unsplit simulated channel endpoint.
-type Endpoint = (
-    Sender<PublicKey, deterministic::Context>,
-    Receiver<PublicKey>,
-);
+type Endpoint = (Sender<PublicKey, deterministic::Context>, ChannelReceiver);
 
 /// The channels a correct identity's single engine owns, none of them split.
 pub(super) type WholeChannels = EngineChannels<
@@ -161,11 +167,11 @@ pub(super) type WholeChannels = EngineChannels<
 /// The channel endpoints one engine owns. An engine without a probe channel
 /// neither discovers nor serves finalized floors.
 pub(super) struct EngineChannels<VS, CS, RS, BS, FS> {
-    pub(super) vote: (VS, Receiver<PublicKey>),
-    pub(super) certificate: (CS, Receiver<PublicKey>),
-    pub(super) simplex_resolver: (RS, Receiver<PublicKey>),
-    pub(super) broadcast: (BS, Receiver<PublicKey>),
-    pub(super) backfill: (FS, Receiver<PublicKey>),
+    pub(super) vote: (VS, ChannelReceiver),
+    pub(super) certificate: (CS, ChannelReceiver),
+    pub(super) simplex_resolver: (RS, ChannelReceiver),
+    pub(super) broadcast: (BS, ChannelReceiver),
+    pub(super) backfill: (FS, ChannelReceiver),
     pub(super) database: Endpoint,
     pub(super) probe: Option<Endpoint>,
 }
@@ -362,14 +368,17 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             },
         )
         .await;
-    observations.note_startup(Startup {
+    let startup = Startup {
         requested: state_sync,
         should_sync: should_state_sync,
         resumed,
         sync_height: plan.completed(),
         floor_round: plan.floor().map(|floor| floor.round()).or(floor_round),
         marshal_processed: floor.processed().map(|processed| processed.height()),
-    });
+    };
+    #[cfg(test)]
+    let startup = super::backend::plant::started(startup);
+    observations.note_startup(startup);
 
     // Database sync resolver: fetches during state sync and serves peers once
     // the stateful actor attaches the database.
@@ -398,11 +407,13 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     let (database_sender, database_receiver) = channels.database;
     let sender = identity.clone();
     let (database_sender, _) = database_sender.split_with(move |_, intended, payload| {
+        let len = payload.as_ref().len();
+        #[cfg(test)]
+        let len = super::backend::plant::payload_len(len, max_payload);
         assert!(
-            payload.as_ref().len() <= max_payload,
-            "I12 violated: the database resolver of {sender} sent a payload of {} bytes, over \
-             its limit of {max_payload}",
-            payload.as_ref().len()
+            len <= max_payload,
+            "I12 violated: the database resolver of {sender} sent a payload of {len} bytes, \
+             over its limit of {max_payload}",
         );
         Some(intended.clone())
     });
@@ -494,10 +505,13 @@ pub(super) async fn register_channels(
 ) -> RawChannels {
     let control = oracle.control(identity.clone());
     let register = async |channel| {
-        control
+        let (sender, receiver) = control
             .register(channel, TEST_QUOTA)
             .await
-            .expect("channel registration failed")
+            .expect("channel registration failed");
+        #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+        let receiver = super::net_faults::wrap(identity, receiver);
+        (sender, receiver)
     };
     RawChannels {
         vote: register(CHANNEL_VOTE).await,
@@ -539,5 +553,5 @@ impl RawChannels {
 /// Assert the receiver trait is in scope for both channel shapes.
 const _: fn() = || {
     fn assert_receiver<R: ReceiverTrait<PublicKey = PublicKey>>() {}
-    assert_receiver::<Receiver<PublicKey>>();
+    assert_receiver::<ChannelReceiver>();
 };

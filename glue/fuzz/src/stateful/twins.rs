@@ -117,7 +117,7 @@ where
         input.sustained,
         input.case_selector,
     ) else {
-        return RunReport::skipped(target, B::NAME, M::NAME, B::KEYED, Outcome::NoCase);
+        return RunReport::skipped(target, B::NAME, M::NAME, B::READS_BACK, Outcome::NoCase);
     };
     let term_length = input.term_length;
     let elector = Scripted::new(round_robin(term_length), scenario.clone());
@@ -602,7 +602,7 @@ mod tests {
             assert!(report.measured(), "{report}");
             let checks = report.counts.fold_checks.expect("any keeps keyed state");
             assert_eq!(checks, report.counts.retention_checks, "{report}");
-            assert!(report.counts.fold_keys >= 2 * checks, "{report}");
+            assert!(report.counts.fold_keys >= 9 * checks, "{report}");
         }
     }
 

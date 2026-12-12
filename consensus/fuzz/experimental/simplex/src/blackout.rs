@@ -14,7 +14,11 @@
 //! absent when `absent` is on (it never runs an engine, so the three live
 //! validators are exactly a quorum), lossless links between live validators, and
 //! up to [`MAX_BLACKOUTS`] blackouts in sequence on the same cluster. A blackout
-//! runs connected, removes every link between live validators, records whether
+//! runs connected until every validator of its crash set has finalized the views
+//! its `start_ms` names past the frontier at the previous heal (see
+//! [`START_MS_PER_VIEW`]), or
+//! for [`MAX_START_MS`] at most, removes every link between live validators,
+//! records whether
 //! every validator of the crash set has reported its own nullify for its current
 //! view, crashes the crash set at one instant, waits, restores the links and
 //! restarts the crashed validators on their storage.
@@ -41,7 +45,7 @@ use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::{
     Handoff, IndexSubscription, Monitor as _,
     simplex::{
-        ForwardPolicy,
+        ForwardPolicy, elector,
         mocks::{relay, reporter},
     },
     types::{TermLength, View, ViewDelta},
@@ -86,6 +90,10 @@ pub const MIN_BLACKOUTS: usize = 1;
 pub const MAX_BLACKOUTS: usize = 3;
 /// Upper bound of the connected run before a blackout, in milliseconds.
 pub const MAX_START_MS: u64 = 3_000;
+/// Milliseconds of a drawn `start_ms` per view the crash set finalizes before a
+/// blackout: the connected run waits for `start_ms / START_MS_PER_VIEW` views,
+/// rounded up, so a `start_ms` of zero cuts at once.
+pub const START_MS_PER_VIEW: u64 = 500;
 /// Upper bound of the isolation before the crash, in milliseconds. Decoded in
 /// reverse, so a short input gets the longest isolation.
 pub const MAX_ISOLATE_MS: u64 = 5_000;
@@ -111,10 +119,39 @@ pub const LIVENESS_WINDOW: Duration = Duration::from_secs(120);
 /// the baseline always dominates it.
 const REQUIRED_CONTAINERS: u64 = 1;
 
+#[cfg(test)]
+std::thread_local! {
+    /// Whether a [`StalledLeadIn`] on this thread keeps every blackout's
+    /// connected run from reaching its views.
+    static STALLED_LEAD_IN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While alive, no blackout's connected run on this thread reaches its views,
+/// so each lasts until its fallback.
+#[cfg(test)]
+#[must_use]
+pub(crate) struct StalledLeadIn(bool);
+
+#[cfg(test)]
+impl StalledLeadIn {
+    pub(crate) fn new() -> Self {
+        Self(STALLED_LEAD_IN.replace(true))
+    }
+}
+
+#[cfg(test)]
+impl Drop for StalledLeadIn {
+    fn drop(&mut self) {
+        STALLED_LEAD_IN.set(self.0);
+    }
+}
+
 /// One blackout of the script.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Blackout {
-    /// Connected run before the links are removed.
+    /// Connected run before the links are removed, drawn as a time: the views
+    /// every validator of the crash set finalizes first, one per
+    /// [`START_MS_PER_VIEW`], rounded up, waited for at most [`MAX_START_MS`].
     pub start_ms: u64,
     /// Isolation before the crash.
     pub isolate_ms: u64,
@@ -130,6 +167,12 @@ pub struct Blackout {
 }
 
 impl Blackout {
+    /// The views every validator of the crash set finalizes, past the frontier
+    /// at the previous heal, before this blackout removes the links.
+    pub const fn lead_in_views(&self) -> u64 {
+        self.start_ms.div_ceil(START_MS_PER_VIEW)
+    }
+
     /// The participant indices this blackout crashes, in index order.
     pub fn crash_set(&self, absent: bool) -> Vec<usize> {
         let live = live_validators(absent);
@@ -212,6 +255,11 @@ pub struct BlackoutReport {
     pub all_nullified: bool,
     /// The values the cut read, one per validator of the crash set.
     pub cut: Vec<CutValue>,
+    /// Every validator of the crash set had reported a finalization above the
+    /// frontier at the previous heal (at the run's start, for the first
+    /// blackout) when the links were removed: it crashed with state newer
+    /// than its last restart.
+    pub crashed_with_state: bool,
 }
 
 /// The result of one run.
@@ -252,6 +300,29 @@ pub enum Plant {
 /// Views above the highest view a reporter holds a vote for, at which
 /// [`Plant::UndurableVote`] puts its nullify.
 const PLANTED_VIEW_GAP: u64 = 1_000;
+
+/// Gives `summary` an own nullify of `validator` at [`PLANTED_VIEW_GAP`] views
+/// above the highest view it holds a vote for: a vote no journal holds.
+pub(crate) fn plant_undurable_nullify<P: Simplex, L: elector::Config<P::Scheme>>(
+    summary: &reporter::Reporter<deterministic::Context, P::Scheme, L, Sha256Digest>,
+    validator: PublicKeyOf<P>,
+) {
+    let highest = [
+        summary.notarizes.lock().keys().max().copied(),
+        summary.nullifies.lock().keys().max().copied(),
+        summary.finalizes.lock().keys().max().copied(),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .map_or(0, |view| view.get());
+    summary
+        .nullifies
+        .lock()
+        .entry(View::new(highest + PLANTED_VIEW_GAP))
+        .or_default()
+        .insert(validator);
+}
 
 /// One step of a run, for tests that check the script's order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -764,9 +835,40 @@ async fn blackout_phase(
         let crash_set = blackout.crash_set(input.absent);
         if resumed != Some(index) {
             recorder.push(&context, Observation::BlackoutStarted { index });
-            context
-                .sleep(Duration::from_millis(blackout.start_ms))
-                .await;
+            // The connected run lasts until every validator of the crash set
+            // finalizes the blackout's views past the frontier at the previous
+            // heal, or until its fallback.
+            settle_frontier(&mut clock, &reporters, &live);
+            let healed_at = live.iter().map(|&i| clock.latest[i]).max().unwrap_or(0);
+            let views = blackout.lead_in_views();
+            #[cfg(test)]
+            let views = if STALLED_LEAD_IN.get() && views > 0 {
+                u64::MAX / 2
+            } else {
+                views
+            };
+            if views > 0 {
+                let deadline = context.current() + Duration::from_millis(MAX_START_MS);
+                let target = healed_at.saturating_add(views - 1);
+                'lead_in: for &i in &crash_set {
+                    let node = HashSet::from([i]);
+                    while clock.latest[i] <= target {
+                        let boundary = wait_for_step_boundary(
+                            &mut context,
+                            &mut clock,
+                            &node,
+                            target,
+                            deadline,
+                        )
+                        .await;
+                        if matches!(boundary, StepBoundary::Timeout) {
+                            break 'lead_in;
+                        }
+                    }
+                }
+            }
+            settle_frontier(&mut clock, &reporters, &live);
+            let crashed_with_state = crash_set.iter().all(|&i| clock.latest[i] > healed_at);
             links.isolate(&mut recorder, &context).await;
             context
                 .sleep(Duration::from_millis(blackout.isolate_ms))
@@ -799,6 +901,7 @@ async fn blackout_phase(
                 crash_set: crash_set.clone(),
                 all_nullified: all_nullified(&cut),
                 cut,
+                crashed_with_state,
             });
 
             // The runtime crash stops every validator at the instant of the cut.
@@ -901,23 +1004,10 @@ async fn blackout_phase(
                         && let Plant::UndurableVote { validator } = plant
                         && validator == i
                     {
-                        let reporter = mv.reporter();
-                        let reporter = reporter.inner();
-                        let highest = [
-                            reporter.notarizes.lock().keys().max().copied(),
-                            reporter.nullifies.lock().keys().max().copied(),
-                            reporter.finalizes.lock().keys().max().copied(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .max()
-                        .map_or(0, |view| view.get());
-                        reporter
-                            .nullifies
-                            .lock()
-                            .entry(View::new(highest + PLANTED_VIEW_GAP))
-                            .or_default()
-                            .insert(participants_ref[validator].clone());
+                        plant_undurable_nullify::<P, _>(
+                            mv.reporter().inner(),
+                            participants_ref[validator].clone(),
+                        );
                     }
                     restart_durable::<P>(
                         &mut mv,
@@ -1126,6 +1216,84 @@ mod tests {
     use commonware_parallel::Sequential;
     use commonware_runtime::Runner as _;
     use commonware_utils::non_empty;
+
+    /// The longest the links' removal takes after the connected run.
+    const UNLINK: Duration = Duration::from_millis(20);
+
+    /// The simulated time from a blackout's start to its links' removal,
+    /// which takes up to [`UNLINK`] after the connected run ends.
+    fn connected_run(events: &[Observed]) -> Duration {
+        let at = |pick: fn(&Observation) -> bool| {
+            events
+                .iter()
+                .find(|event| pick(&event.what))
+                .expect("the blackout ran")
+                .at
+        };
+        at(|event| matches!(event, Observation::Isolated))
+            - at(|event| matches!(event, Observation::BlackoutStarted { index: 0 }))
+    }
+
+    /// A blackout's connected run lasts until its crash set has finalized the
+    /// views its `start_ms` names, well before the drawn time, so the crash
+    /// set crashes with state; a cluster that never reaches them is cut at
+    /// [`MAX_START_MS`], with the same script after it.
+    #[test]
+    fn a_blackout_waits_for_finalizations_then_falls_back() {
+        let input = FuzzInput {
+            raw_bytes: vec![7; 8],
+            absent: true,
+            latency_ms: 10,
+            jitter_ms: 10,
+            blackouts: vec![Blackout {
+                start_ms: MAX_START_MS,
+                isolate_ms: 500,
+                crash_mask: 0,
+                down_ms: 0,
+                stagger_ms: 0,
+                relink_first: true,
+            }],
+        };
+        assert_eq!(input.blackouts[0].lead_in_views(), 6);
+        let (report, events) = run_observed(input.clone(), Plant::None);
+        let paced = connected_run(&events);
+        assert!(paced < Duration::from_millis(MAX_START_MS), "{paced:?}");
+        assert!(report.blackouts[0].crashed_with_state, "{report:?}");
+
+        let _stalled = StalledLeadIn::new();
+        let (report, events) = run_observed(input, Plant::None);
+        let fallback = Duration::from_millis(MAX_START_MS);
+        let stalled = connected_run(&events);
+        assert!(
+            stalled >= fallback && stalled <= fallback + UNLINK,
+            "{stalled:?}"
+        );
+        assert_eq!(report.blackouts.len(), 1);
+    }
+
+    /// A `start_ms` of zero cuts at once, with no wait for progress.
+    #[test]
+    fn a_blackout_drawn_at_zero_cuts_at_once() {
+        let blackout = Blackout {
+            start_ms: 0,
+            isolate_ms: 500,
+            crash_mask: 0,
+            down_ms: 0,
+            stagger_ms: 0,
+            relink_first: true,
+        };
+        assert_eq!(blackout.lead_in_views(), 0);
+        let input = FuzzInput {
+            raw_bytes: vec![7; 8],
+            absent: true,
+            latency_ms: 10,
+            jitter_ms: 10,
+            blackouts: vec![blackout],
+        };
+        let (_, events) = run_observed(input, Plant::None);
+        let immediate = connected_run(&events);
+        assert!(immediate <= UNLINK, "{immediate:?}");
+    }
 
     /// A reporter that admits a finalization below one it reported leaves its monitor on the
     /// lower view; the settled frontier keeps the higher one.

@@ -130,14 +130,28 @@ type Variant = Standard<ProbeBlock>;
 /// must fit the limit the probe gives for the committee.
 fn assert_within_limit(payload: &[u8]) {
     let limit = max_payload_size::<Variant, Scheme>(COMMITTEE);
+    let len = payload.len();
+    #[cfg(test)]
+    let len = super::backend::plant::payload_len(len, limit);
     assert!(
-        payload.len() <= limit,
-        "I12 violated: a probe sent a payload of {} bytes, over its limit of {limit}",
-        payload.len()
+        len <= limit,
+        "I12 violated: a probe sent a payload of {len} bytes, over its limit of {limit}",
     );
 }
 
 type Floor = Finalization<Scheme, Digest>;
+
+/// The floor recorded for one the discovering probe emitted: one view above
+/// it if a test plants that, which spends the plant.
+#[cfg(test)]
+fn floor_as_recorded(mut floor: Floor) -> Floor {
+    use super::backend::plant::{Reported, spend};
+    if spend(Reported::FloorAbove) {
+        let round = floor.proposal.round;
+        floor.proposal.round = Round::new(round.epoch(), round.view().next());
+    }
+    floor
+}
 type Mailbox = ProbeMailbox<Scheme, Variant>;
 type Marshal = MarshalMailbox<Scheme, Variant>;
 type RawSender = Sender<PublicKey, deterministic::Context>;
@@ -426,9 +440,17 @@ impl Ledger {
 impl Witness for Ledger {
     fn delivered(&self, peer: &PublicKey, bytes: &[u8]) {
         self.note_delivery(peer.clone(), bytes.to_vec());
+        #[cfg(test)]
+        if super::backend::plant::spend(super::backend::plant::Reported::BlockPhantom) {
+            self.note_block(peer.clone());
+        }
     }
 
     fn blocked(&self, peer: &PublicKey) {
+        #[cfg(test)]
+        if super::backend::plant::spend(super::backend::plant::Reported::BlockUnseen) {
+            return;
+        }
         self.note_block(peer.clone());
     }
 }
@@ -1016,6 +1038,8 @@ impl Harness {
         self.subscriptions
             .retain_mut(|subscription| match subscription.try_recv() {
                 Ok(floor) => {
+                    #[cfg(test)]
+                    let floor = floor_as_recorded(floor);
                     resolved.push(floor);
                     false
                 }
@@ -1414,6 +1438,7 @@ const _: fn() = || {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stateful::backend::plant::{self, Reported};
 
     fn tape(seed: u8) -> Vec<u8> {
         (0..64u8)
@@ -1827,6 +1852,74 @@ mod tests {
         let first = run_stateful_probe(input([1, 3, 2], program(&[0, 2, 1]), 25));
         let second = run_stateful_probe(input([1, 3, 2], program(&[0, 2, 1]), 25));
         assert_eq!(first, second);
+    }
+
+    /// Runs `input`, which resolves unplanted, with `planted` in what the
+    /// harness records of the probes, and returns the message it fails with.
+    fn reported_failure(input: StatefulProbeFuzzInput, planted: Reported) -> String {
+        let _planted = plant::report(planted);
+        runner::failure(|| run_stateful_probe(input))
+    }
+
+    /// A live control of I7: the floor the discovering probe emits is
+    /// recorded one view above the finalization it carries, which no source
+    /// supplied.
+    #[test]
+    fn a_floor_recorded_above_its_sample_fails_provenance() {
+        let message = reported_failure(
+            input([1, 3, 2], program(&[0, 2, 1]), 1),
+            Reported::FloorAbove,
+        );
+        assert!(message.starts_with("I7 violated: floor "), "{message}");
+    }
+
+    /// A live control of I8: the block the discovering probe places on a
+    /// pending member for its truncated response goes unrecorded.
+    #[test]
+    fn a_block_gone_unrecorded_fails_isolation() {
+        let mut events = program(&[]);
+        events.push(ProbeEvent::Truncate { source: 0, keep: 9 });
+        events.push(ProbeEvent::Release { source: 1 });
+        events.push(ProbeEvent::Release { source: 2 });
+        let message = reported_failure(input([2, 3, 1], events, 5), Reported::BlockUnseen);
+        assert!(message.starts_with("I8 violated: "), "{message}");
+        assert!(
+            message.contains(" bytes known as Other at traffic index "),
+            "{message}"
+        );
+    }
+
+    /// A live control of I8: the first valid response the discovering probe
+    /// takes is recorded as blocked.
+    #[test]
+    fn a_valid_response_recorded_blocked_fails_isolation() {
+        let message = reported_failure(
+            input([1, 3, 2], program(&[0, 2, 1]), 1),
+            Reported::BlockPhantom,
+        );
+        assert!(message.starts_with("I8 violated: "), "{message}");
+        assert!(
+            message.contains(" was blocked for its own valid response at traffic index "),
+            "{message}"
+        );
+    }
+
+    /// A live control of I12: the first payload a probe hands to the
+    /// network is measured one byte over its limit.
+    #[test]
+    fn a_payload_measured_over_its_limit_fails_payload_limits() {
+        let limit = max_payload_size::<Variant, Scheme>(COMMITTEE);
+        let message = reported_failure(
+            input([1, 3, 2], program(&[0, 2, 1]), 1),
+            Reported::PayloadOver,
+        );
+        assert_eq!(
+            message,
+            format!(
+                "I12 violated: a probe sent a payload of {} bytes, over its limit of {limit}",
+                limit + 1
+            )
+        );
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.

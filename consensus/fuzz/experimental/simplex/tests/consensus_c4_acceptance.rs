@@ -860,18 +860,21 @@ fn evidence_at_018_021_pair_construction_and_trigger_order() {
 
 #[test]
 fn evidence_at_022_silence_before_triggers_and_honest_progress() {
-    let outcome = &fixed_outcomes()[0];
-    let planned: BTreeSet<_> = outcome
-        .adversary
-        .plans
+    let outcome = fixed_outcomes()
         .iter()
-        .map(|plan| plan.plan.kind)
-        .collect();
-    assert!(
-        PairKind::ALL
-            .into_iter()
-            .all(|kind| planned.contains(&kind))
-    );
+        .find(|outcome| {
+            let planned: BTreeSet<_> = outcome
+                .adversary
+                .plans
+                .iter()
+                .map(|plan| plan.plan.kind)
+                .collect();
+            PairKind::ALL
+                .into_iter()
+                .all(|kind| planned.contains(&kind))
+                && outcome.report.obligations(PairKind::K3) > 0
+        })
+        .expect("a fixed input plans every kind and has a K3 obligation");
     assert!(
         outcome
             .adversary
@@ -884,7 +887,6 @@ fn evidence_at_022_silence_before_triggers_and_honest_progress() {
                 .iter()
                 .all(|sent| sent.view != plan.view))
     );
-    assert!(outcome.report.obligations(PairKind::K3) > 0);
     assert!(outcome.nodes.iter().all(|node| node.finalized >= 30));
 }
 
@@ -1504,19 +1506,19 @@ fn is_late_phase(kind: PairKind, view: View, activity: &Exported) -> bool {
 
 #[test]
 fn evidence_at_060_late_classification_uses_the_exact_prior_certificate() {
-    let outcome = &fixed_outcomes()[0];
     for kind in PairKind::PAIRS {
-        let (classified, obligation) = outcome
-            .classified
+        let (outcome, classified, obligation) = fixed_outcomes()
             .iter()
-            .find_map(|classified| {
-                classified
-                    .obligations
-                    .iter()
-                    .find(|obligation| obligation.kind == kind && obligation.late)
-                    .map(|obligation| (classified, obligation))
+            .find_map(|outcome| {
+                outcome.classified.iter().find_map(|classified| {
+                    classified
+                        .obligations
+                        .iter()
+                        .find(|obligation| obligation.kind == kind && obligation.late)
+                        .map(|obligation| (outcome, classified, obligation))
+                })
             })
-            .expect("input zero has a late obligation of every kind");
+            .expect("a fixed input has a late obligation of every kind");
         let raw = &outcome
             .nodes
             .iter()

@@ -2,7 +2,8 @@
 //!
 //! Every identity runs one engine of the correct application, the network is
 //! whole for the whole run, and the only fault is environmental: correct
-//! identities are crashed and restarted on a schedule drawn from the tape. A
+//! identities are crashed and restarted on a schedule drawn from the tape, each
+//! restart paced by its victim's progress ([`runner::paced_restarts`]). A
 //! restart retains the node's storage, so the rebuilt engine reconciles its
 //! database set against marshal's processed anchor and comes back with an empty
 //! pending map, forcing lazy recovery on its next proposal or verification.
@@ -86,6 +87,10 @@ async fn run<B: Backend>(
         );
     }
 
+    // The clogs of a clogged run start at its first applied height.
+    #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+    super::net_faults::open_on_progress(&context, &observations);
+
     // The scheduler runs the events one at a time, so at most one correct
     // identity is ever down.
     let mut restart_rng = FuzzRng::new(entropy);
@@ -100,12 +105,7 @@ async fn run<B: Backend>(
     );
     let outcome = {
         let run = async {
-            for (delay, victim) in events {
-                context.sleep(delay).await;
-                correct[victim]
-                    .restart(&context, &cluster, runner::downtime())
-                    .await;
-            }
+            runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
             join_all(waiters).await;
         };
         select! {
@@ -170,6 +170,10 @@ mod tests {
         assert!(
             report.counts.restarts > 0,
             "restart schedule executed nothing: {report}"
+        );
+        assert!(
+            report.counts.live_restarts > 0,
+            "no restart met a node with state from its start: {report}"
         );
         report
     }
@@ -249,19 +253,20 @@ mod tests {
         runner::pins::assert_pinned(
             &measured,
             &[
-                "suffix 4 6 0 12 13 17 0 0 0 1",
-                "suffix 4 21 0 57 42 77 56 0 0 3",
-                "suffix 4 13 0 34 26 46 26 0 0 2",
-                "suffix 4 16 0 42 29 58 38 0 0 2",
-                "suffix 4 12 0 30 21 41 21 0 0 2",
-                "suffix 4 7 0 15 12 21 0 0 0 1",
-                "suffix 4 8 0 17 12 24 6 0 0 2",
+                "suffix 4 6 0 12 13 18 3 0 0 1",
+                "suffix 4 17 0 45 31 63 45 0 0 3",
+                "suffix 4 12 0 26 20 37 20 0 0 2",
+                "suffix 4 10 0 25 19 35 16 0 0 2",
+                "suffix 4 10 0 26 18 38 19 0 0 2",
+                "suffix 4 7 0 16 15 23 0 0 0 1",
+                "suffix 4 11 0 23 16 35 18 0 0 2",
             ],
         );
     }
 
     /// Every application on every node reads the applied state back (I14),
-    /// at least the counter and the height key of the applied height. `any` and `current` record the oldest retained
+    /// at least the counter, the accounts, the pool slots and the height key of
+    /// the applied height. `any` and `current` record the oldest retained
     /// location at every application, so I9 checks each application of a
     /// correct node once: as many read-backs as I9 checks means every
     /// application was read back.
@@ -270,7 +275,7 @@ mod tests {
         let report = measured(input(2, 1, 1, 0));
         let checks = report.counts.fold_checks.expect("any keeps keyed state");
         assert_eq!(checks, report.counts.retention_checks, "{report}");
-        assert!(report.counts.fold_keys >= 2 * checks, "{report}");
+        assert!(report.counts.fold_keys >= 9 * checks, "{report}");
     }
 
     /// Runs `input`, which must fail I14 at a correct engine that applied
@@ -317,8 +322,107 @@ mod tests {
     /// with the check itself unchanged.
     #[test]
     fn a_counter_perturbed_where_it_is_read_fails_the_fold() {
-        let _planted = crate::stateful::app::plant::arm(2);
+        use crate::stateful::backend::plant;
+        let _planted = plant::observe(plant::Observed::ValueAbove(2));
         assert_fold_fails(input(2, 1, 1, 0), "the counter key held 3, expected 2");
+    }
+
+    /// Runs `input`, which passes unplanted, with `planted` in what the
+    /// engines report, and returns the message it fails with. The checks run
+    /// in a fixed order, so a message that names the planted invariant shows
+    /// that no check before it fired.
+    fn reported_failure(
+        input: StatefulRestartsFuzzInput,
+        planted: crate::stateful::backend::plant::Reported,
+    ) -> String {
+        let _planted = crate::stateful::backend::plant::report(planted);
+        runner::failure(|| run_stateful_restarts(input))
+    }
+
+    /// A live control of I1: one engine records the block delivered at
+    /// height 2 with a forked parent.
+    #[test]
+    fn a_block_forked_on_one_engine_fails_the_chain() {
+        use crate::stateful::backend::plant::Reported;
+        let message = reported_failure(input(2, 1, 1, 0), Reported::ForkedBlock(2));
+        assert!(
+            message.starts_with(
+                "I1 violated: engine3 delivered a chain with a broken parent link: height 1 "
+            ),
+            "{message}"
+        );
+    }
+
+    /// A live control of I2: one engine records the root of height 2 with
+    /// one bit flipped, after Stateful validated its sync targets. The chain
+    /// is untouched, so I1 passes.
+    #[test]
+    fn a_root_forked_on_one_engine_fails_state_agreement() {
+        use crate::stateful::backend::plant::Reported;
+        let message = reported_failure(input(2, 1, 1, 0), Reported::ForkedRoot(2));
+        assert!(
+            message.starts_with(
+                "I2 violated: correct nodes committed different database state at height 2: \
+                 engine0 committed "
+            ),
+            "{message}"
+        );
+    }
+
+    /// A live control of I3: one engine records its first acceptance as a
+    /// rejection, of a block the other correct engines accepted.
+    #[test]
+    fn a_verdict_flipped_on_one_engine_fails_verdict_agreement() {
+        use crate::stateful::backend::plant::Reported;
+        let message = reported_failure(input(2, 1, 1, 0), Reported::Rejected);
+        assert!(
+            message.starts_with("I3 violated: correct nodes disagreed on block ")
+                && message.ends_with(": accepted by {1, 2, 3} but rejected by {0}"),
+            "{message}"
+        );
+    }
+
+    /// A live control of I9: one engine reports retaining operations only
+    /// from past the prune floor of height 2, which no prune can reach.
+    #[test]
+    fn a_premature_prune_on_one_engine_fails_retention() {
+        use crate::stateful::backend::plant::Reported;
+        let message = reported_failure(input(2, 1, 1, 0), Reported::PrematurePrune(2));
+        assert_eq!(
+            message,
+            "I9 violated: engine3 retains operations only from location 10 after applying \
+             height 2, but pruning may reach at most location 0 (the floor of height 0, 2 \
+             heights behind, or the floor it synced to)"
+        );
+    }
+
+    /// A live control of the lower bound of I13: an engine restarted after
+    /// processing heights recovers no marshal processed height.
+    #[test]
+    fn a_processed_height_lost_across_a_restart_fails_the_bracket() {
+        use crate::stateful::backend::plant::Reported;
+        let message = reported_failure(input(3, 1, 3, 5), Reported::LostProcessed);
+        assert_eq!(
+            message,
+            "I13 violated: engine1 started at event 8 from sync height Some(0) and marshal \
+             processed height None, below its durable height Some(1)"
+        );
+    }
+
+    /// A live control of the upper bound of I13: an engine restarted after
+    /// processing heights recovers a processed height above any it applied.
+    #[test]
+    fn a_processed_height_inflated_across_a_restart_fails_the_bracket() {
+        use crate::stateful::backend::plant::{self, Reported};
+        let message = reported_failure(input(2, 1, 1, 0), Reported::InflatedProcessed);
+        assert_eq!(
+            message,
+            format!(
+                "I13 violated: engine1 started at event 4 from sync height Some(0) and marshal \
+                 processed height Some({}), above its in-flight height 1",
+                plant::INFLATION
+            )
+        );
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.

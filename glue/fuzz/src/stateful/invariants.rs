@@ -55,6 +55,9 @@ struct Records {
     verdicts: BTreeMap<Digest, Verdicts>,
     /// Restarts this engine completed.
     restarts: usize,
+    /// Those of them that crashed the engine with state from its start
+    /// before ([`EngineObservations::live`]).
+    live_restarts: usize,
     /// The location pruning to each applied height's sync target retains
     /// from, for adapters whose retention is observable.
     floors: BTreeMap<Height, u64>,
@@ -65,7 +68,7 @@ struct Records {
     /// Every height applied so far, in order, so a subscriber that arrives
     /// after the fact still sees what it missed.
     applied: Vec<(Height, View)>,
-    /// Every read-back of the keyed workload's state, in order.
+    /// Every read-back of the workload's state, in order.
     folds: Vec<StateFold>,
     /// Subscribers woken when a height is applied and committed.
     waiters: Vec<mpsc::UnboundedSender<(Height, View)>>,
@@ -218,8 +221,60 @@ impl EngineObservations {
         (records.max_applied, fresh)
     }
 
-    pub(super) fn note_restart(&self) {
-        self.0.lock().restarts += 1;
+    /// Record a completed restart, `live` when the crash met state from the
+    /// start before it ([`Self::live`]).
+    pub(super) fn note_restart(&self, live: bool) {
+        let mut records = self.0.lock();
+        records.restarts += 1;
+        records.live_restarts += usize::from(live);
+    }
+
+    /// Whether this engine holds state from its current start: it was
+    /// delivered a block above genesis (applied or still in flight) or
+    /// applied a height since it last started, or that start chose peer state
+    /// sync, so a sync was in flight or had handed off. A genesis delivery
+    /// alone is no state.
+    pub(super) fn live(&self) -> bool {
+        self.0
+            .lock()
+            .timeline
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Event::Startup(startup) => Some(startup.should_sync),
+                Event::Applied(_) => Some(true),
+                Event::Delivered(height, _) if height.get() > 0 => Some(true),
+                Event::Delivered(..) => None,
+            })
+            .unwrap_or(false)
+    }
+
+    /// The highest height this engine has applied, across restarts; zero
+    /// before its first.
+    pub(super) fn max_applied(&self) -> u64 {
+        self.0.lock().max_applied.map_or(0, |height| height.get())
+    }
+
+    /// How many starts this engine has recorded.
+    pub(super) fn starts(&self) -> usize {
+        self.0
+            .lock()
+            .timeline
+            .iter()
+            .filter(|event| matches!(event, Event::Startup(_)))
+            .count()
+    }
+
+    /// How many heights this engine has applied since it last started.
+    pub(super) fn applied_since_start(&self) -> usize {
+        self.0
+            .lock()
+            .timeline
+            .iter()
+            .rev()
+            .take_while(|event| !matches!(event, Event::Startup(_)))
+            .filter(|event| matches!(event, Event::Applied(_)))
+            .count()
     }
 
     /// Record what the startup plan decided when the engine started.
@@ -241,6 +296,10 @@ impl EngineObservations {
 
     pub(super) fn restarts(&self) -> usize {
         self.0.lock().restarts
+    }
+
+    pub(super) fn live_restarts(&self) -> usize {
+        self.0.lock().live_restarts
     }
 
     fn delivered(&self) -> Vec<(Height, Digest)> {
@@ -284,8 +343,8 @@ pub(super) struct Applied {
     /// The oldest operation location the database still retained, when the
     /// adapter's retention is observable.
     pub(super) oldest_retained: Option<u64>,
-    /// What reading the keyed workload's state back found, when the adapter
-    /// keeps keyed state.
+    /// What reading the workload's state back found, when the adapter's
+    /// state is read back.
     pub(super) fold: Option<StateFold>,
 }
 
@@ -373,7 +432,14 @@ where
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         match &activity {
             Update::Tip(_, height, digest) => self.observations.record_tip(*height, *digest),
-            Update::Block(block, _) => self.observations.record_delivery(block.inner()),
+            Update::Block(block, _) => {
+                #[cfg(test)]
+                if let Some(forked) = super::backend::plant::forked_block(block.inner()) {
+                    self.observations.record_delivery(&forked);
+                    return self.inner.report(activity);
+                }
+                self.observations.record_delivery(block.inner())
+            }
         }
         self.inner.report(activity)
     }
@@ -406,8 +472,12 @@ pub struct Counts {
     pub synced_nodes: usize,
     /// Restarts executed.
     pub restarts: usize,
-    /// Read-backs of the applied state judged under I14, or `None` for an
-    /// adapter whose workload keeps no keyed state to read back.
+    /// Restarts whose victim had state from its current start when it
+    /// crashed: it had been delivered a block above genesis or applied a
+    /// height since that start, or that start chose peer state sync.
+    pub live_restarts: usize,
+    /// Read-backs of the applied state judged under I14, or `None` for a
+    /// compact adapter, which supports no historical reads.
     pub fold_checks: Option<usize>,
     /// Keys those read-backs read.
     pub fold_keys: usize,
@@ -415,7 +485,7 @@ pub struct Counts {
 
 impl Counts {
     /// Whether every check compared something, the read-back of I14
-    /// included for an adapter that keeps keyed state.
+    /// included for an adapter whose state is read back.
     pub const fn measured(&self) -> bool {
         self.correct_nodes > 0
             && self.chain_heights > 0
@@ -842,8 +912,9 @@ pub(super) fn check_retention(
 ///
 /// Walking an engine's starts and applications in order: the plan never
 /// chooses to sync unless the driver requested it or an interrupted sync had
-/// to resume; the durable sync height, once recorded, is present at every
-/// later start and never decreases, and the plan never chooses to sync again;
+/// to resume; a start that carries a durable sync height never chooses to
+/// sync; the durable sync height, once recorded, is present at every later
+/// start and never decreases;
 /// a resumed sync never moves its floor backward; and every height applied
 /// after a start lies above the sync height that start carried, since state
 /// below it is covered by the sync or by marshal reconciliation. An engine
@@ -869,6 +940,14 @@ pub(super) fn check_state_sync(nodes: &[CorrectNode<'_>]) -> (usize, usize) {
                         "I10 violated: engine{engine} chose peer state sync at event {index} \
                          without a request or an interrupted sync to resume: {startup:?}",
                     );
+                    if let Some(now) = startup.sync_height {
+                        assert!(
+                            !startup.should_sync,
+                            "I10 violated: engine{engine} chose peer state sync at event {index} \
+                             with a durable sync height of {}: {startup:?}",
+                            now.get(),
+                        );
+                    }
                     if let Some(previous) = highest {
                         let now = startup.sync_height.unwrap_or_else(|| {
                             panic!(
@@ -882,12 +961,6 @@ pub(super) fn check_state_sync(nodes: &[CorrectNode<'_>]) -> (usize, usize) {
                             "I10 violated: engine{engine} moved its durable sync height backward \
                              at event {index}: {} then {}",
                             previous.get(),
-                            now.get(),
-                        );
-                        assert!(
-                            !startup.should_sync,
-                            "I10 violated: engine{engine} chose peer state sync at event {index} \
-                             with a durable sync height of {}: {startup:?}",
                             now.get(),
                         );
                     }
@@ -1053,7 +1126,7 @@ fn check_restart_bracket(engine: usize, timeline: &[Event], window: usize) {
     }
 }
 
-/// I14: every read-back a correct node took of the keyed workload's state
+/// I14: every read-back a correct node took of the workload's state
 /// matched the closed form at the height it applied.
 ///
 /// The judging happens where the state is read, against the closed form the
@@ -1165,6 +1238,29 @@ mod tests {
 
     fn handed(height: u64) -> Event {
         Event::Delivered(Height::new(height), digest(b"block"))
+    }
+
+    /// A restart is live once its victim holds state from its start: a
+    /// delivery above genesis, applied or still in flight, an applied height,
+    /// or a start that syncs. A genesis delivery alone is no state, and a new
+    /// start without sync clears it.
+    #[test]
+    fn in_flight_deliveries_above_genesis_are_state() {
+        let node = EngineObservations::new();
+        let push = |event| node.0.lock().timeline.push(event);
+        assert!(!node.live());
+        push(start(None, None));
+        assert!(!node.live());
+        push(handed(0));
+        assert!(!node.live());
+        push(handed(1));
+        assert!(node.live());
+        push(start(None, Some(1)));
+        assert!(!node.live());
+        push(applied_at(2));
+        assert!(node.live());
+        push(synced(3));
+        assert!(node.live());
     }
 
     fn applied_at(height: u64) -> Event {
@@ -1534,6 +1630,7 @@ mod tests {
             sync_starts: 1,
             synced_nodes: 0,
             restarts: 0,
+            live_restarts: 0,
             fold_checks: None,
             fold_keys: 0,
         };
@@ -1548,6 +1645,81 @@ mod tests {
         left.record_delivery(&block(2, b"b"));
         right.record_delivery(&block(2, b"other"));
         check_agreement(&[(0, &left), (1, &right)]);
+    }
+
+    /// I10 at the starts after a peer sync: a start that carries the durable
+    /// height of a completed sync never syncs again, whether or not a height
+    /// was applied in between, and keeps that height; a crash after a handoff
+    /// applied a height but before completion was recorded resumes the sync.
+    #[test]
+    fn state_sync_rejects_a_second_sync_after_completion() {
+        let start = |should_sync, resumed, sync_height: Option<u64>| Startup {
+            requested: true,
+            should_sync,
+            resumed,
+            sync_height: sync_height.map(Height::new),
+            floor_round: Some(Round::new(Epoch::zero(), View::new(4))),
+            marshal_processed: None,
+        };
+        let failure = |starts: &[Startup], applied_first: bool| {
+            let node = EngineObservations::new();
+            node.note_startup(starts[0]);
+            if applied_first {
+                node.record_applied(applied(5, b"a", 0, 0));
+            }
+            for startup in &starts[1..] {
+                node.note_startup(*startup);
+            }
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                check_state_sync(&[(0, &node)])
+            }))
+            .err()
+            .map(|payload| {
+                payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .expect("a formatted message")
+            })
+        };
+
+        // The first start after the sync completed.
+        assert_eq!(
+            failure(
+                &[start(true, false, None), start(false, false, Some(4))],
+                true
+            ),
+            None
+        );
+        // A crash in the handoff, after an applied height and before completion.
+        assert_eq!(
+            failure(&[start(true, false, None), start(true, true, None)], true),
+            None
+        );
+        for applied_first in [true, false] {
+            let message = failure(
+                &[start(true, false, None), start(true, false, Some(4))],
+                applied_first,
+            )
+            .expect("a second sync must fail I10");
+            assert!(
+                message.starts_with("I10 violated: engine0 chose peer state sync at event ")
+                    && message.contains(" with a durable sync height of 4: "),
+                "{message}"
+            );
+        }
+        let message = failure(
+            &[
+                start(true, false, None),
+                start(false, false, Some(4)),
+                start(false, false, None),
+            ],
+            true,
+        )
+        .expect("a lost sync height must fail I10");
+        assert!(
+            message.starts_with("I10 violated: engine0 lost its durable sync height 4 at event "),
+            "{message}"
+        );
     }
 
     /// An application of `height` reaching `root`, with the retention the
@@ -1636,8 +1808,8 @@ mod tests {
         assert_eq!(node.fold_scope(), (Some(Height::new(2)), false));
     }
 
-    /// A run over an adapter that keeps keyed state is unmeasured without a
-    /// read-back; a run over one that keeps none is not held to it.
+    /// A run over an adapter whose state is read back is unmeasured without a
+    /// read-back; a run over a compact adapter is not held to it.
     #[test]
     fn a_keyed_run_without_read_backs_is_unmeasured() {
         let counts = |fold_checks| Counts {
@@ -1651,6 +1823,7 @@ mod tests {
             sync_starts: 0,
             synced_nodes: 0,
             restarts: 0,
+            live_restarts: 0,
             fold_checks,
             fold_keys: 0,
         };
