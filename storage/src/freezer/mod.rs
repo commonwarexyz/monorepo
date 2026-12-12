@@ -173,7 +173,7 @@
 //! ```rust
 //! use commonware_runtime::{Spawner, Runner, deterministic, buffer::paged::CacheRef};
 //! use commonware_storage::freezer::{Freezer, Config, Identifier};
-//! use commonware_utils::{sequence::FixedBytes, NZUsize, NZU16};
+//! use commonware_utils::{sequence::FixedBytes, NZUsize, NZU16, NZU32, NZU8};
 //!
 //! let executor = deterministic::Runner::default();
 //! executor.start(|context| async move {
@@ -188,8 +188,8 @@
 //!         value_target_size: 100 * 1024 * 1024, // 100MB
 //!         table_partition: "freezer-table".into(),
 //!         table_initial_size: 65_536, // ~3MB initial table size
-//!         table_resize_frequency: 4, // Force resize once 4 writes to the same entry occur
-//!         table_resize_chunk_size: 16_384, // ~1MB of table entries rewritten per sync
+//!         table_resize_frequency: NZU8!(4), // Force resize once 4 writes to the same entry occur
+//!         table_resize_chunk_size: NZU32!(16_384), // ~1MB of table entries rewritten per sync
 //!         table_replay_buffer: NZUsize!(1024 * 1024), // 1MB
 //!         codec_config: (),
 //!     };
@@ -217,7 +217,7 @@ mod storage;
 
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_utils::Array;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU8, NonZeroU32, NonZeroUsize};
 pub use storage::{Checkpoint, Cursor, Freezer};
 use thiserror::Error;
 
@@ -275,10 +275,10 @@ pub struct Config<C> {
 
     /// The number of items that must be added to 50% of table entries since the last resize before
     /// the table is resized again.
-    pub table_resize_frequency: u8,
+    pub table_resize_frequency: NonZeroU8,
 
     /// The number of items to move during each resize operation (many may be required to complete a resize).
-    pub table_resize_chunk_size: u32,
+    pub table_resize_chunk_size: NonZeroU32,
 
     /// The size of the read buffer to use when scanning the table (e.g., during recovery or resize).
     pub table_replay_buffer: NonZeroUsize,
@@ -296,7 +296,7 @@ mod tests {
         Blob, Metrics as _, ReadOptions, Runner, Storage, Supervisor as _, WriteOptions,
         deterministic,
     };
-    use commonware_utils::{NZU16, NZUsize, sequence::FixedBytes};
+    use commonware_utils::{NZU8, NZU16, NZU32, NZUsize, sequence::FixedBytes};
     use rand::{Rng, RngExt as _};
     use std::num::NonZeroU16;
 
@@ -311,8 +311,8 @@ mod tests {
     const DEFAULT_WRITE_BUFFER: usize = 1024;
     const DEFAULT_VALUE_TARGET_SIZE: u64 = 10 * 1024 * 1024;
     const DEFAULT_TABLE_INITIAL_SIZE: u32 = 256;
-    const DEFAULT_TABLE_RESIZE_FREQUENCY: u8 = 4;
-    const DEFAULT_TABLE_RESIZE_CHUNK_SIZE: u32 = 128; // force multiple chunks
+    const DEFAULT_TABLE_RESIZE_FREQUENCY: NonZeroU8 = NZU8!(4);
+    const DEFAULT_TABLE_RESIZE_CHUNK_SIZE: NonZeroU32 = NZU32!(128); // force multiple chunks
     const DEFAULT_TABLE_REPLAY_BUFFER: usize = 64 * 1024; // 64KB
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
@@ -1045,7 +1045,7 @@ mod tests {
                 value_target_size: DEFAULT_VALUE_TARGET_SIZE,
                 table_partition: "test-table".into(),
                 table_initial_size: 2, // Very small initial size to force multiple resizes
-                table_resize_frequency: 2, // Resize after 2 items per entry
+                table_resize_frequency: NZU8!(2), // Resize after 2 items per entry
                 table_resize_chunk_size: DEFAULT_TABLE_RESIZE_CHUNK_SIZE,
                 table_replay_buffer: NZUsize!(DEFAULT_TABLE_REPLAY_BUFFER),
                 codec_config: (),
@@ -1119,8 +1119,8 @@ mod tests {
                 value_target_size: DEFAULT_VALUE_TARGET_SIZE,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 1, // Process one at a time
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(1), // Process one at a time
                 table_replay_buffer: NZUsize!(DEFAULT_TABLE_REPLAY_BUFFER),
                 codec_config: (),
             };
@@ -1200,8 +1200,8 @@ mod tests {
                 value_target_size: DEFAULT_VALUE_TARGET_SIZE,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 1, // Process one at a time
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(1), // Process one at a time
                 table_replay_buffer: NZUsize!(DEFAULT_TABLE_REPLAY_BUFFER),
                 codec_config: (),
             };
@@ -1265,8 +1265,8 @@ mod tests {
                 value_write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
                 value_target_size: 128, // Force multiple journal sections
                 table_partition: "test-table".into(),
-                table_initial_size: 8,     // Small table to force collisions
-                table_resize_frequency: 2, // Force resize frequently
+                table_initial_size: 8, // Small table to force collisions
+                table_resize_frequency: NZU8!(2), // Force resize frequently
                 table_resize_chunk_size: DEFAULT_TABLE_RESIZE_CHUNK_SIZE,
                 table_replay_buffer: NZUsize!(DEFAULT_TABLE_REPLAY_BUFFER),
                 codec_config: (),

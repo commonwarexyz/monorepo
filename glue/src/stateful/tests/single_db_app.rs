@@ -637,9 +637,9 @@ impl EngineDefinition for SingleDbEngine {
             replay_buffer: IO_BUFFER_SIZE,
             write_buffer: IO_BUFFER_SIZE,
             page_cache,
-            leader_timeout: Duration::from_secs(1),
+            leader_timeout: NZDuration!(Duration::from_secs(1)),
             certification_timeout: Duration::from_secs(2),
-            timeout_retry: Duration::from_millis(500),
+            timeout_retry: NZDuration!(Duration::from_millis(500)),
             view_retention: ViewDelta::new(10),
             skip: SkipPolicy::Enabled {
                 timeout: Duration::from_secs(5),

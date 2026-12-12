@@ -12,7 +12,7 @@ use commonware_runtime::{
     Clock, Handle, Metrics, Network as RNetwork, Quota, Runner, Spawner, deterministic,
 };
 use commonware_utils::{
-    NZUsize, Probability,
+    NZDuration, NZUsize, Probability,
     channel::{mpsc, oneshot},
     futures::try_join_all,
     probability,
@@ -276,7 +276,7 @@ fn run_single_simulation(
     let peers = count_peers(distribution);
     let runtime_cfg = deterministic::Config::default()
         .with_seed(proposer_idx as u64)
-        .with_cycle(Duration::from_micros(1));
+        .with_cycle(NZDuration!(Duration::from_micros(1)));
     let executor = deterministic::Runner::new(runtime_cfg);
 
     // Run the simulation

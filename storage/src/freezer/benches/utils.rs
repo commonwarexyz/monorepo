@@ -6,9 +6,9 @@ use commonware_runtime::{
     tokio::Context,
 };
 use commonware_storage::freezer::{Checkpoint, Config, Freezer};
-use commonware_utils::{NZUsize, TestRng, sequence::FixedBytes};
+use commonware_utils::{NZU8, NZU32, NZUsize, TestRng, sequence::FixedBytes};
 use rand::Rng;
-use std::num::{NonZeroU16, NonZeroUsize};
+use std::num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroUsize};
 
 /// Number of bytes that can be buffered before being written to disk.
 const WRITE_BUFFER: usize = 1024 * 1024; // 1MB
@@ -20,10 +20,10 @@ const VALUE_TARGET_SIZE: u64 = 100 * 1024 * 1024; // 100MB
 const TABLE_INITIAL_SIZE: u32 = 65_536;
 
 /// Number of items added to a table entry before resize.
-const TABLE_RESIZE_FREQUENCY: u8 = 4;
+const TABLE_RESIZE_FREQUENCY: NonZeroU8 = NZU8!(4);
 
 /// Number of items to process per chunk during resize.
-const TABLE_RESIZE_CHUNK_SIZE: u32 = 1024;
+const TABLE_RESIZE_CHUNK_SIZE: NonZeroU32 = NZU32!(1024);
 
 /// Size of the replay buffer when scanning the table.
 const TABLE_REPLAY_BUFFER: usize = 1024 * 1024; // 1MB

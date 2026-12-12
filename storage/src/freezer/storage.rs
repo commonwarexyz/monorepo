@@ -696,7 +696,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
                 let (table_modified, resizable) = Self::recover_table(
                     &table,
                     checkpoint.table_size,
-                    config.table_resize_frequency,
+                    config.table_resize_frequency.get(),
                     checkpoint.epoch,
                     config.table_replay_buffer,
                 )
@@ -741,8 +741,8 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             table_partition: config.table_partition,
             table_size: checkpoint.table_size,
             table_resize_threshold: checkpoint.table_size as u64 * RESIZE_THRESHOLD / 100,
-            table_resize_frequency: config.table_resize_frequency,
-            table_resize_chunk_size: config.table_resize_chunk_size,
+            table_resize_frequency: config.table_resize_frequency.get(),
+            table_resize_chunk_size: config.table_resize_chunk_size.get(),
             table,
             oversized,
             blob_target_size: config.value_target_size,
@@ -1231,7 +1231,7 @@ mod tests {
         deterministic::Context,
     };
     use commonware_utils::{
-        NZU16, NZUsize, Widen,
+        NZU8, NZU16, NZU32, NZUsize, Widen,
         sequence::{FixedBytes, U64},
     };
 
@@ -1291,8 +1291,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 4,
-                table_resize_frequency: 4,
-                table_resize_chunk_size: 4,
+                table_resize_frequency: NZU8!(4),
+                table_resize_chunk_size: NZU32!(4),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1366,8 +1366,8 @@ mod tests {
                 table_partition: "test-table".into(),
                 // Use 4 entries but only insert to 2, leaving 2 empty
                 table_initial_size: 4,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 4,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(4),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1424,8 +1424,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 4,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 4,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(4),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1490,8 +1490,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 1,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(1),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1536,8 +1536,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 1,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(1),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1588,8 +1588,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 1,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(1),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1632,8 +1632,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 2,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(2),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1678,8 +1678,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 2,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(2),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1731,8 +1731,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 1,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(1),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1770,8 +1770,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 2,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 1,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(1),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1824,8 +1824,8 @@ mod tests {
                 value_target_size: 10 * 1024 * 1024,
                 table_partition: "test-table".into(),
                 table_initial_size: 4,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 4,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(4),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };
@@ -1916,8 +1916,8 @@ mod tests {
                 value_target_size: 8,
                 table_partition: "test-table".into(),
                 table_initial_size: 4,
-                table_resize_frequency: 1,
-                table_resize_chunk_size: 4,
+                table_resize_frequency: NZU8!(1),
+                table_resize_chunk_size: NZU32!(4),
                 table_replay_buffer: NZUsize!(64 * 1024),
                 codec_config: (),
             };

@@ -173,7 +173,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZUsize, SystemTimeExt};
+    use commonware_utils::{NZDuration, NZUsize, SystemTimeExt};
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
@@ -200,7 +200,7 @@ mod tests {
             },
             cups::Version::V1,
         );
-        Timeout::new(handshake, Duration::from_secs(10))
+        Timeout::new(handshake, NZDuration!(Duration::from_secs(10)))
     }
 
     fn spawner_config(me: PublicKey) -> Config<PublicKey> {
