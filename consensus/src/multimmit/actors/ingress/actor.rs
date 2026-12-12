@@ -92,6 +92,7 @@ where
     /// Creates the ingress actor and its control mailbox.
     pub(crate) fn new(context: E, config: Config<P, T, C>) -> (Self, Mailbox) {
         let metrics = ActorMetrics::new(&context);
+        metrics.configure(config.limits, config.codec.participants());
         let (sender, receiver) = mailbox::new(context.child("credits"), config.mailbox_size);
         (
             Self {
@@ -199,11 +200,17 @@ where
             },
             Some(first) = ingress.recv() else break => {
                 ingress.drain_ready(first, budget, &self.metrics)?;
+                self.metrics.buffered_items.record_peak(ingress.lanes.items());
+                self.metrics.buffered_bytes.record_peak(ingress.lanes.bytes());
+                self.metrics.peaks(ingress.lanes.lane_peak, ingress.lanes.peer_peak);
             },
             on_end => {
                 // Forward buffered artifacts while the voter has observation credit. Cohorts
                 // collect ready ingress and any backlog retained while credits were in flight.
                 ingress.flush(self.context.as_ref(), observations, &self.metrics)?;
+                self.metrics.buffered_items.observe(ingress.lanes.items());
+                self.metrics.buffered_bytes.observe(ingress.lanes.bytes());
+                self.metrics.inflight_cohorts.observe(ingress.inflight, ingress.capacity);
             },
         }
         Ok(())

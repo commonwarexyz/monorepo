@@ -1,6 +1,9 @@
 //! Metrics exported by the persistence actor.
 
-use crate::multimmit::actors::metrics::{COUNT_POW2_FROM_ONE, STAGE_LATENCY};
+use crate::multimmit::actors::{
+    BudgetMetrics,
+    metrics::{COUNT_POW2_FROM_ONE, STAGE_LATENCY},
+};
 use commonware_runtime::{
     Metrics as RuntimeMetrics,
     telemetry::metrics::{Counter, Gauge, GaugeExt as _, Histogram, MetricsExt as _, histogram},
@@ -18,7 +21,7 @@ pub(super) struct Metrics {
     pub(super) prefix_depth: Histogram,
     pub(super) barrier_latency: Histogram,
     pub(super) urgent_tail_latency: Histogram,
-    pub(super) pending_barriers: Gauge,
+    pub(super) pending_barriers: BudgetMetrics,
     pub(super) pending_bytes: Gauge,
     pub(super) covered_barriers: Gauge,
     pub(super) uncovered_barriers: Gauge,
@@ -69,7 +72,8 @@ impl Metrics {
                 "time from urgent tail append to its prefix sync start",
                 histogram::Buckets::LOCAL,
             ),
-            pending_barriers: context.gauge(
+            pending_barriers: BudgetMetrics::new(
+                context,
                 "pending_barriers",
                 "appended barriers awaiting durable acknowledgement",
             ),
@@ -121,11 +125,13 @@ impl Metrics {
     pub(super) fn update_depths(
         &self,
         pending_barriers: usize,
+        pending_limit: usize,
         pending_bytes: usize,
         covered_barriers: usize,
         covered_bytes: usize,
     ) {
-        let _ = self.pending_barriers.try_set(pending_barriers);
+        self.pending_barriers
+            .observe(pending_barriers, pending_limit);
         let _ = self.pending_bytes.try_set(pending_bytes);
         let _ = self.covered_barriers.try_set(covered_barriers);
         let _ = self

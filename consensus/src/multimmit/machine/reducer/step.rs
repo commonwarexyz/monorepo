@@ -178,6 +178,10 @@ enum PassKind<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> InputPass<S, D> {
+    pub(crate) const fn is_verification(&self) -> bool {
+        matches!(self.0, PassKind::Verified(_))
+    }
+
     pub(crate) fn new(input: Input<S, D>) -> Self {
         Self(match input {
             Input::Observe(artifacts) => PassKind::Observe(artifacts.into_iter()),

@@ -785,6 +785,24 @@ Marshal keeps a separate invariant set:
   keys before anything is stored; peer L-QCs are verified before use.
 - **M-INV-07:** Every queue, window, cache and in-flight budget has a configured finite bound.
 
+## Reading resource metrics
+
+Capacity gauges use the limits the owner enforces. A peer's share of an ingress lane, the
+reserved view-proof verification slot, the timeout choices and room for one complete Marshal
+response protect progress. Extra verification workers, buffering beyond those minima and
+speculative placement fetches provide throughput headroom.
+
+Owners sample current usage and peaks at service boundaries. Ingress also records the largest
+lane and peer occupancy before draining a cohort. The core tracks byte peaks at admission,
+including verification results retained across yields. Local completion byte charges describe
+residency. Their item limit and the jobs issued by the machine bound admission. The resolver
+reports subscriber, codec, local-work and verdict depths separately from its mailbox size.
+
+A `_saturated_total` counter counts observed transitions to a full budget. Check rejection,
+drop and busy counters as well: an atomic group or a large block can exceed the remaining
+space before the last byte is used. Marshal's key and duplicate-reply gauges sum independent
+allowances across request classes. A single class can return Busy while another has room.
+
 ## Steady-state resource proof
 
 With `n`, `f`, `d`, `e`, and `W` as defined in [Terminology](#terminology), the validated profile

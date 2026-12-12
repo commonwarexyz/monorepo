@@ -486,7 +486,11 @@ where
         select_loop! {
             self.context,
             on_start => {
+                self.metrics.subscribers.observe(self.outstanding.len());
+                self.metrics.pending_local.observe(self.pending_local.len());
+                self.metrics.pending_verdicts.observe(self.verdicts.0.len());
                 self.materialize_pending();
+                self.metrics.codec_jobs.observe(self.codecs.len());
             },
             on_stopped => {
                 debug!("context shutdown, stopping resolver");

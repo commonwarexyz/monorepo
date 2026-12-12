@@ -244,13 +244,13 @@ async fn wait_for_starts(pending: &PendingSyncs, expected: usize) {
 
 async fn wait_for_pending(metrics: &Metrics, expected: usize) {
     for _ in 0..128 {
-        if usize::try_from(metrics.pending_barriers.get()).unwrap() == expected {
+        if usize::try_from(metrics.pending_barriers.used.get()).unwrap() == expected {
             return;
         }
         reschedule().await;
     }
     assert_eq!(
-        usize::try_from(metrics.pending_barriers.get()).unwrap(),
+        usize::try_from(metrics.pending_barriers.used.get()).unwrap(),
         expected,
         "persistence actor did not retain the expected barrier count"
     );
@@ -517,7 +517,7 @@ fn performance_gate_prefix_pipeline() {
         assert_eq!(metrics.start_syncs.get(), 1);
         assert_eq!(metrics.appended_barriers.get(), TAIL_BARRIERS as u64 + 1);
         assert_eq!(
-            usize::try_from(metrics.pending_barriers.get()).unwrap(),
+            usize::try_from(metrics.pending_barriers.used.get()).unwrap(),
             TAIL_BARRIERS + 1
         );
         assert_eq!(
@@ -616,7 +616,7 @@ fn performance_gate_prefix_pipeline() {
             );
         }
         assert_eq!(metrics.durable_barriers.get(), TAIL_BARRIERS as u64 + 1);
-        assert_eq!(metrics.pending_barriers.get(), 0);
+        assert_eq!(metrics.pending_barriers.used.get(), 0);
         assert_eq!(metrics.pending_bytes.get(), 0);
         assert_eq!(metrics.covered_barriers.get(), 0);
         // Every barrier becomes durable one actor hop after the release of the sync covering it,
@@ -688,7 +688,7 @@ fn performance_gate_response_retention_ceiling() {
         assert_eq!(running.metrics.appended_barriers.get(), CAPACITY as u64);
         assert_eq!(running.metrics.start_syncs.get(), 1);
         assert_eq!(
-            usize::try_from(running.metrics.pending_barriers.get()).unwrap(),
+            usize::try_from(running.metrics.pending_barriers.used.get()).unwrap(),
             CAPACITY,
             "the actor must stop consuming before retained appends exceed its limit"
         );
