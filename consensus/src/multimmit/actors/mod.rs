@@ -14,3 +14,4 @@ pub(crate) mod verifier;
 pub(crate) mod voter;
 
 pub use metrics::WAN_LATENCY;
+pub(super) use metrics::{BudgetMetrics, Depth};

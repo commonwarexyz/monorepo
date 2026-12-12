@@ -517,6 +517,7 @@ where
             .map_or((0, 0), |sync| (sync.covered, sync.covered_bytes));
         self.metrics.update_depths(
             self.pending.len(),
+            self.pending_limit,
             self.pending_bytes,
             covered_barriers,
             covered_bytes,

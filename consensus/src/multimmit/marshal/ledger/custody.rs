@@ -61,6 +61,7 @@ where
                 if (!self.blocks.known(reference) && !self.can_stage(size))
                     || (!self.blocks.durable(reference) && !self.custody.can_park(&reference))
                 {
+                    self.metrics.stage_busy.inc();
                     let _ = reply.send(Err(Error::Busy));
                     return Ok(());
                 }
@@ -98,14 +99,16 @@ where
                     let _ = reply.send(Ok(body));
                     return Ok(());
                 }
-                self.subscribers.park(block, reply);
+                if !self.subscribers.park(block, reply) {
+                    self.metrics.waiters_busy.inc();
+                }
             }
             Message::Certificate { id, fetch, reply } => {
                 if !fetch && !self.lqcs.contains_key(&id) && self.proofs.index().lqc(&id).is_none()
                 {
                     let _ = reply.send(Ok(None));
-                } else {
-                    self.certificate_waiters.park(id, reply);
+                } else if !self.certificate_waiters.park(id, reply) {
+                    self.metrics.waiters_busy.inc();
                 }
             }
             Message::FloorAt { at, reply } => self.floor_at(at, reply),
@@ -119,6 +122,7 @@ where
                 if progress != since {
                     let _ = reply.send(Ok(progress));
                 } else if self.progress_waiters.len() >= self.limits.mailbox_size.get() {
+                    self.metrics.waiters_busy.inc();
                     let _ = reply.send(Err(Error::Busy));
                 } else {
                     self.progress_waiters.push(ProgressWaiter { since, reply });
@@ -216,7 +220,9 @@ where
             let _ = reply.send(Ok(None));
             return;
         }
-        self.waiting.park(block, reply);
+        if !self.waiting.park(block, reply) {
+            self.metrics.waiters_busy.inc();
+        }
     }
 
     /// Public lookups own their demand until answered. They borrow idle bandwidth after

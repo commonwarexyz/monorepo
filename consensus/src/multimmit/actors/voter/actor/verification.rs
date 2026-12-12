@@ -62,6 +62,10 @@ impl<T> VerificationQueue<T> {
         }
     }
 
+    pub(crate) fn depth(&self) -> (usize, usize) {
+        (self.fast.len() + self.bulk.len(), self.limit)
+    }
+
     /// Returns whether no job is waiting.
     pub(crate) fn is_empty(&self) -> bool {
         self.fast.is_empty() && self.bulk.is_empty()

@@ -133,6 +133,10 @@ pub(crate) struct CoreProgress {
     pub(crate) remote_artifact_capacity: usize,
     pub(crate) local_artifact_capacity: usize,
     pub(crate) verification_jobs: usize,
+    pub(crate) verification_artifacts: usize,
+    pub(crate) dependency_waiters: usize,
+    pub(crate) outbox_occupancy: usize,
+    pub(crate) ready_work: usize,
     pub(crate) verification_job_capacity: usize,
     pub(crate) future_artifacts: usize,
     pub(crate) timeout_cutoff_vote: bool,
@@ -964,6 +968,15 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             remote_artifact_capacity: resources.remote_artifact_capacity(),
             local_artifact_capacity: resources.local_artifact_capacity(),
             verification_jobs: self.completions.verification_jobs.len(),
+            verification_artifacts: self
+                .completions
+                .verification_jobs
+                .values()
+                .map(Vec::len)
+                .sum(),
+            dependency_waiters: self.dependencies.slots,
+            outbox_occupancy: self.outbox_occupancy(),
+            ready_work: self.scheduler.len(),
             verification_job_capacity: resources.max_inflight_verifications(),
             future_artifacts: self.store.future.len(),
             timeout_cutoff_vote: matches!(cutoff, Some(TimeoutCutoff::Vote(_))),

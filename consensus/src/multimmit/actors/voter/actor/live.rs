@@ -32,8 +32,8 @@ use crate::{
         machine::{
             BuildCompletion, Capabilities, CoreError, CoreState, CoreTurn, CryptoCompletion,
             CustodyCancellation, CustodyCompletion, Generation, IdentifiedArtifact, Input,
-            InputTicket, Issued, JobId, PollResult, SigningCompletion, StepStatus, ViewTimer,
-            VoteBuild,
+            InputTicket, Issued, JobId, ObservationStatus, PollResult, SigningCompletion,
+            StepStatus, ViewTimer, VoteBuild,
         },
         types::{Activity, Artifact, ArtifactKind},
     },
@@ -289,7 +289,12 @@ where
                 CoreTurn::Input(serviced) => {
                     self.hooks.serviced(&serviced);
                     if let StepStatus::Observed(results) = serviced.transition.status() {
+                        let mut rejected = 0;
                         for result in results {
+                            if matches!(result.status(), ObservationStatus::Rejected(reason) if reason.is_capacity())
+                            {
+                                rejected += 1;
+                            }
                             if let Some(kind) = ViewProofKind::of(result.kind) {
                                 self.telemetry.metrics.admit_view_proof(
                                     ViewProofSource::Network,
@@ -297,6 +302,9 @@ where
                                     result.status(),
                                 );
                             }
+                        }
+                        if rejected > 0 {
+                            self.telemetry.metrics.resource_rejections.inc_by(rejected);
                         }
                     }
                     let input = self.correlation.context(serviced.ticket).at(&span)?;
@@ -389,6 +397,11 @@ where
     /// Exports retention and progress gauges and moves the round span to the current view.
     pub(crate) fn update_progress(&mut self) {
         let now = self.context.current();
+        let (waiting, limit) = self.verification.depth();
+        self.telemetry
+            .metrics
+            .verification_queue
+            .observe(waiting, limit);
         self.telemetry
             .update_retention(&self.machine, self.persistence.ledger().events());
         let view = self

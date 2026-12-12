@@ -1,5 +1,6 @@
 //! Marshal metrics.
 
+use crate::multimmit::actors::{BudgetMetrics, Depth};
 use commonware_runtime::{
     Metrics as RuntimeMetrics,
     telemetry::metrics::{Counter, Gauge, MetricsExt as _},
@@ -7,6 +8,20 @@ use commonware_runtime::{
 
 /// Marshal's metrics.
 pub(crate) struct Metrics {
+    pub(crate) stage_busy: Counter,
+    pub(crate) waiters_busy: Counter,
+    pub(crate) serve_dropped: Counter,
+    pub(crate) bulk_pending_bytes: Depth,
+    pub(crate) inflight_requests: Depth,
+    pub(crate) waiter_replies: Depth,
+    pub(crate) fetch_bytes: BudgetMetrics,
+    pub(crate) staged_bytes: BudgetMetrics,
+    pub(crate) serving: BudgetMetrics,
+    pub(crate) parked_requests: BudgetMetrics,
+    pub(crate) pending_acks: BudgetMetrics,
+    pub(crate) waiter_keys: BudgetMetrics,
+    pub(crate) duplicate_replies: BudgetMetrics,
+    pub(crate) progress_waiters: BudgetMetrics,
     /// The highest output index durable proofs authenticate that marshal took into its order.
     pub(crate) proven: Gauge,
     /// The highest output index delivered to the application.
@@ -34,7 +49,7 @@ pub(crate) struct Metrics {
     /// Whether peers report pruning the history marshal needs: a floor install is needed.
     pub(crate) beyond_retention: Gauge,
     /// Bytes of block bodies held in memory ahead of delivery.
-    pub(crate) hot_bytes: Gauge,
+    pub(crate) hot_bytes: BudgetMetrics,
     /// Durability cuts of the custody stream.
     pub(crate) custody_cuts: Counter,
     /// Floors installed.
@@ -51,6 +66,69 @@ impl Metrics {
     /// Registers the metrics under `context`.
     pub(crate) fn new(context: &impl RuntimeMetrics) -> Self {
         Self {
+            stage_busy: context.counter(
+                "stage_busy",
+                "staging requests refused while custody capacity is exhausted",
+            ),
+            waiters_busy: context.counter(
+                "waiters_busy",
+                "public requests refused at a key or reply limit",
+            ),
+            serve_dropped: context.counter(
+                "serve_dropped",
+                "peer requests dropped at serving or parking capacity",
+            ),
+            bulk_pending_bytes: Depth::new(
+                context,
+                "bulk_pending_bytes",
+                "bytes in queued and running bulk appends",
+            ),
+            inflight_requests: Depth::new(
+                context,
+                "inflight_requests",
+                "outstanding resolver requests",
+            ),
+            waiter_replies: Depth::new(
+                context,
+                "waiter_replies",
+                "total replies awaiting completion across request classes",
+            ),
+            fetch_bytes: BudgetMetrics::new(
+                context,
+                "fetch_bytes",
+                "bytes reserved by probes, peer ranges and bulk appends",
+            ),
+            staged_bytes: BudgetMetrics::new(
+                context,
+                "staged_bytes",
+                "bytes in queued and running custody appends",
+            ),
+            serving: BudgetMetrics::new(context, "serving", "active peer responses"),
+            parked_requests: BudgetMetrics::new(
+                context,
+                "parked_requests",
+                "peer requests parked on storage",
+            ),
+            pending_acks: BudgetMetrics::new(
+                context,
+                "pending_acks",
+                "outputs awaiting acknowledgement",
+            ),
+            waiter_keys: BudgetMetrics::new(
+                context,
+                "waiter_keys",
+                "distinct targets across public request classes",
+            ),
+            duplicate_replies: BudgetMetrics::new(
+                context,
+                "duplicate_replies",
+                "additional replies parked on existing targets",
+            ),
+            progress_waiters: BudgetMetrics::new(
+                context,
+                "progress_waiters",
+                "parked progress subscriptions",
+            ),
             proven: context.gauge(
                 "proven",
                 "Highest output index taken into the order from durable proofs",
@@ -75,7 +153,11 @@ impl Metrics {
                 "beyond_retention",
                 "Whether peers pruned the history marshal needs",
             ),
-            hot_bytes: context.gauge("hot_bytes", "Bytes of block bodies held ahead of delivery"),
+            hot_bytes: BudgetMetrics::new(
+                context,
+                "hot_bytes",
+                "Bytes of block bodies held ahead of delivery",
+            ),
             custody_cuts: context.counter("custody_cuts", "Durability cuts of the custody stream"),
             floors: context.counter("floors", "Floors installed"),
             prunes: context.counter("prunes", "Prunes applied"),
