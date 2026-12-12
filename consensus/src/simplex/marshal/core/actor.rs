@@ -1,5 +1,5 @@
 use super::{
-    Buffer, ExpectedCommitment, Variant,
+    Buffer, CheckPayload, ExpectedCommitment, Variant,
     acks::{PendingAck, PendingAcks},
     cache,
     certified::Certified,
@@ -30,7 +30,7 @@ use commonware_actor::mailbox;
 use commonware_codec::{Decode, Encode, Read};
 use commonware_cryptography::{
     Digested, Digestible,
-    certificate::{Provider, Roster, Scoped, Verifier},
+    certificate::{Provider, Scoped, Verifier},
 };
 use commonware_macros::{boxed, select_loop};
 use commonware_p2p::Recipients;
@@ -96,7 +96,7 @@ pub struct Actor<E, V, P, FC, FB, ES, T, A = Exact>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    P: Provider<Scope = Epoch, Verifier: CertificateVerifier<V::Commitment> + Roster>,
+    P: Provider<Scope = Epoch, Verifier: CertificateVerifier<V::Commitment>>,
     FC: Certificates<
             BlockDigest = <V::Block as Digestible>::Digest,
             Commitment = V::Commitment,
@@ -112,7 +112,7 @@ where
     // Mailbox
     mailbox: mailbox::Receiver<Message<P::Verifier, V>>,
 
-    // Provider of the verifier and roster of each epoch
+    // Provider of the verifier of each epoch
     provider: P,
     // Epoch configuration
     epocher: ES,
@@ -160,8 +160,8 @@ where
 impl<E, V, P, FC, FB, ES, T, A> Actor<E, V, P, FC, FB, ES, T, A>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
-    V: Variant,
-    P: Provider<Scope = Epoch, Verifier: CertificateVerifier<V::Commitment> + Roster>,
+    V: CheckPayload<P::Verifier>,
+    P: Provider<Scope = Epoch, Verifier: CertificateVerifier<V::Commitment>>,
     FC: Certificates<
             BlockDigest = <V::Block as Digestible>::Digest,
             Commitment = V::Commitment,
@@ -1820,7 +1820,7 @@ where
                 });
             }
             Key::Notarized { round } => {
-                // The payload check below needs the epoch's participant set, so a
+                // The payload check below reads the epoch's own verifier, so a
                 // verify-only scope counts as unavailable and the key is
                 // retired without crediting or blaming its source.
                 let Some(verifier) = self.provider.verifier(round.epoch()) else {

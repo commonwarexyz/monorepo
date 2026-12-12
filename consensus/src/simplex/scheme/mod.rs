@@ -32,7 +32,8 @@
 //! ```text
 //!   part                                   bound
 //!   engine, vote types, activity           Scheme<D>                (signs)
-//!   marshal                                CertificateVerifier<D>   (verifies)
+//!   standard marshal                       CertificateVerifier<D>   (verifies)
+//!   coding marshal                         CertificateVerifier<D>   (verifies)
 //!                                          + Roster                 (names the participants)
 //!   notarization, nullification,           Verifier
 //!   finalization

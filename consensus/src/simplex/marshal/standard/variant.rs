@@ -7,16 +7,13 @@ use crate::{
     Block, Heightable,
     simplex::marshal::{
         ancestry::BlockProvider,
-        core::{Buffer, CommitmentFallback, ExpectedCommitment, Mailbox, Variant},
+        core::{Buffer, CheckPayload, CommitmentFallback, ExpectedCommitment, Mailbox, Variant},
     },
     types::Round,
 };
 use commonware_broadcast::{Broadcaster as _, buffered};
 use commonware_codec::{Codec, Error as CodecError, Input, Read};
-use commonware_cryptography::{
-    Digested, Digestible,
-    certificate::{Roster, Verifier},
-};
+use commonware_cryptography::{Digested, Digestible, certificate::Verifier};
 use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, channel::oneshot};
@@ -54,13 +51,6 @@ where
 
     fn stored_parent_commitment(block: &Self::StoredBlock) -> Self::Commitment {
         block.parent()
-    }
-
-    fn check_payload<S>(_roster: &S, _payload: Self::Commitment) -> bool
-    where
-        S: Roster,
-    {
-        true
     }
 
     fn decode_block(
@@ -114,6 +104,17 @@ where
     fn max_buffer_payload_size(_participants: u32, application: usize) -> usize {
         // The buffered broadcast sends each block whole.
         application
+    }
+}
+
+/// The payload of a standard certificate is the digest of its block, which no verifier can
+/// contradict. The check reads nothing, so it holds for every verifier type.
+impl<B, S> CheckPayload<S> for Standard<B>
+where
+    B: Block + Codec,
+{
+    fn check_payload(_verifier: &S, _payload: Self::Commitment) -> bool {
+        true
     }
 }
 

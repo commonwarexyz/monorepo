@@ -7,7 +7,9 @@ use crate::{
                 shards,
                 types::{CodedBlock, Shard, StoredCodedBlock, coding_config_for_participants},
             },
-            core::{Buffer, CommitmentFallback, ExpectedCommitment, Mailbox, Variant},
+            core::{
+                Buffer, CheckPayload, CommitmentFallback, ExpectedCommitment, Mailbox, Variant,
+            },
         },
         types::Context,
     },
@@ -88,15 +90,6 @@ where
         block.context().parent.1
     }
 
-    fn check_payload<S>(roster: &S, payload: Self::Commitment) -> bool
-    where
-        S: Roster,
-    {
-        let n_participants = u16::try_from(roster.participants().len())
-            .expect("roster must have at most 2^16-1 participants");
-        payload.config() == coding_config_for_participants(n_participants)
-    }
-
     fn decode_block(
         buf: impl Input,
         block_cfg: &<Self::ApplicationBlock as Read>::Cfg,
@@ -164,6 +157,23 @@ where
             .expect("committee must have at least 4 members");
 
         Shard::<B, C, H>::max_encode_size(widest)
+    }
+}
+
+/// The payload of a coding certificate names its coding configuration, which must be the one
+/// of the committee size. The check reads the participants, so the verifier is a [Roster].
+impl<B, C, H, N, S> CheckPayload<S> for Coding<B, C, H, N>
+where
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
+    C: CodingScheme,
+    H: Hasher,
+    N: Array,
+    S: Roster,
+{
+    fn check_payload(roster: &S, payload: Self::Commitment) -> bool {
+        let n_participants = u16::try_from(roster.participants().len())
+            .expect("roster must have at most 2^16-1 participants");
+        payload.config() == coding_config_for_participants(n_participants)
     }
 }
 

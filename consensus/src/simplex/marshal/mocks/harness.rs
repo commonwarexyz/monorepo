@@ -15,8 +15,8 @@ use crate::{
             },
             config::{Config, Start},
             core::{
-                Actor, Buffer, CommitmentFallback, DigestFallback, Floor, Mailbox, Processed,
-                Variant, cache,
+                Actor, Buffer, CheckPayload, CommitmentFallback, DigestFallback, Floor, Mailbox,
+                Processed, Variant, cache,
             },
             mocks::{
                 application::{Application, ApplicationReporter},
@@ -355,10 +355,8 @@ pub trait TestHarness: 'static + Sized {
     type ApplicationBlock: BoundedBlock<Cfg = ()> + Digestible<Digest = D>;
 
     /// The marshal variant type.
-    type Variant: crate::simplex::marshal::core::Variant<
-            ApplicationBlock = Self::ApplicationBlock,
-            Commitment = Self::Commitment,
-        >;
+    type Variant: CheckPayload<S>
+        + Variant<ApplicationBlock = Self::ApplicationBlock, Commitment = Self::Commitment>;
 
     /// The block type used in test operations.
     type TestBlock: Heightable

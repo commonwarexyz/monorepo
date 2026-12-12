@@ -61,7 +61,7 @@ where
     ES: Epocher,
     T: Strategy,
 {
-    /// Provider of the verifier and roster of each epoch.
+    /// Provider of the verifier of each epoch. A coding marshal also reads its roster.
     ///
     /// Must cover every epoch that contains heights the marshal will sync.
     pub provider: P,
