@@ -33,7 +33,7 @@ use crate::{
         machine::{
             Capability, ChainCommand, CoreState, CoreTurn, Cursor, DaVotesOffer, DurableEffect,
             DurableJob, EffectCompletion, EffectId, Generation, Input, Issued, JobId, Lane,
-            Observation, Publication, SendRequest, TimerCommand, VerificationItem,
+            Observation, PersistJob, Publication, SendRequest, TimerCommand, VerificationItem,
             VerificationTicket, VerifyJob,
         },
         mocks::{Bls, Committee, Fixture, MockApplication, RecordingRelay, RecordingReporter},
@@ -53,11 +53,11 @@ use commonware_cryptography::{
 use commonware_macros::test_traced;
 use commonware_p2p::{
     CheckedSender, LimitedSender, Recipients, Sender,
-    utils::mocks::{NoopBlocker, inert_channel},
+    utils::mocks::{InertSender, NoopBlocker, inert_channel},
 };
 use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
 use commonware_runtime::{
-    Clock as _, IoBufs, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
+    Clock as _, Handle, IoBufs, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
     buffer::paged::{self, CacheRef},
     deterministic,
     telemetry::traces::collector::{CollectingLayer, TraceStorage},
@@ -255,37 +255,396 @@ fn observed_batches_keep_parent_proposal_groups_atomic() {
 
 #[test]
 fn ready_persistence_successor_enters_the_ongoing_core_cycle() {
-    ready_runtime_source_between_actions(RuntimeSourceScenario::Persistence);
+    with_ready_journal(false, async |fixture| {
+        let first_ack = fixture.first.ack;
+        let appended = fixture.driver.persistence.ledger().outstanding();
+        let pending = appended - 1;
+        let ReadyFixture { mut driver, .. } = fixture.admit_first();
+        driver.drive_core_cycle().await.unwrap();
+        let services = driver.hooks.services();
+        assert_eq!(
+            services.first().map(|(_, lane)| *lane),
+            Some(Lane::PersistenceCompletion)
+        );
+        assert!(
+            driver.persistence.ledger().outstanding() < pending,
+            "a ready FIFO successor must enter Core during the cycle that frees its admission slot"
+        );
+        while driver.machine.has_runnable_work() {
+            driver.drive_core_cycle().await.unwrap();
+        }
+        let services = driver.hooks.services();
+        assert!(services.windows(2).all(|pair| pair[0].0 == pair[1].0));
+        assert!(
+            services
+                .iter()
+                .filter(|(_, lane)| *lane == Lane::PersistenceCompletion)
+                .count()
+                >= 2
+        );
+        let acknowledgements = driver
+            .hooks
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                TestEvent::Acknowledged { ack } => Some(ack),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(acknowledgements[0], first_ack);
+        assert!(
+            acknowledgements
+                .windows(2)
+                .all(|pair| pair[0].cursor() <= pair[1].cursor())
+        );
+        assert_eq!(acknowledgements.len(), appended);
+        assert_eq!(driver.persistence.ledger().outstanding(), 0);
+    });
 }
 
 #[test]
 fn ready_heartbeat_is_serviced_between_component_quanta() {
-    ready_runtime_source_between_actions(RuntimeSourceScenario::Heartbeat);
+    with_ready_journal(false, async |fixture| {
+        let ReadyFixture {
+            mut driver,
+            context,
+            ..
+        } = fixture.admit_first();
+        driver.timers.set_heartbeat(context.current());
+        let mut cursor = ReadinessCursor::at(Source::Heartbeat);
+        driver.drive_core_cycle().await.unwrap();
+        let first_quanta = *driver.hooks.work_quanta.lock();
+        let work_remained = driver.machine.has_runnable_work();
+        let Some(event @ RuntimeEvent::Heartbeat) = driver.next_event(&mut cursor).await else {
+            panic!("the expired heartbeat is ready at the runtime boundary");
+        };
+        driver.handle_runtime_event(event).unwrap();
+        assert!(driver.timers.heartbeat_at() > context.current());
+        while driver.machine.has_runnable_work() {
+            driver.drive_core_cycle().await.unwrap();
+        }
+        assert!(
+            *driver.hooks.work_quanta.lock() >= 2,
+            "the fixture must exercise multiple semantic quanta"
+        );
+        assert!(
+            work_remained,
+            "the ready heartbeat must be handled before draining the runnable semantic work (ran {first_quanta} quanta)"
+        );
+        assert_eq!(
+            first_quanta, 1,
+            "a ready runtime source must be reconsidered after one component quantum"
+        );
+    });
 }
 
 #[test]
 fn released_signing_is_submitted_before_completion_poll() {
-    ready_runtime_source_between_actions(RuntimeSourceScenario::Signing);
+    with_ready_journal(true, async |fixture| {
+        let ReadyFixture {
+            mut driver,
+            held_signing,
+            context,
+            ..
+        } = fixture.admit_first();
+        let job = held_signing.expect("startup must release a real signing request");
+        driver
+            .execute_capabilities(vec![Capability::Released(job)], &Span::none())
+            .unwrap();
+        assert_eq!(driver.crypto.len(), 1);
+        let released = driver.hooks.durable_effects();
+        let signing = released
+            .iter()
+            .find_map(|(id, attempts)| {
+                attempts.iter().find_map(|attempt| {
+                    matches!(attempt.effect, DurableEffect::Sign(_))
+                        .then_some((*id, attempt.generation))
+                })
+            })
+            .expect("a real durable signing request must reach the executor");
+        assert_eq!(driver.egress.len(), 0);
+        // The critical pool runs a job when it is submitted, so the job's start is recorded
+        // before the completion collection is polled only if release submitted it.
+        let encoded = context.encode();
+        assert!(
+            encoded
+                .lines()
+                .any(|line| line == "metrics_crypto_submit_wait_signing_count 1"),
+            "released crypto must be submitted before polling its completion collection: {encoded}"
+        );
+        let finished = poll_fn(|cx| driver.crypto.poll_completed(cx)).await;
+        let encoded = context.encode();
+        assert!(
+            encoded
+                .lines()
+                .any(|line| line == "metrics_crypto_submit_wait_aggregation_count 0"),
+            "{encoded}"
+        );
+        let (id, generation) = match finished.outcome.unwrap().unwrap() {
+            CryptoOutcome::Signed { id, generation, .. }
+            | CryptoOutcome::SignedBatch { id, generation, .. } => (id, generation),
+            _ => panic!("the released job must return its signed artifacts"),
+        };
+        assert_eq!((id, generation), signing);
+        assert_eq!(driver.egress.len(), 0);
+    });
 }
 
 #[test]
 fn closed_persistence_output_with_outstanding_appends_is_fatal() {
-    ready_runtime_source_between_actions(RuntimeSourceScenario::PersistenceClosed);
+    with_ready_journal(false, async |fixture| {
+        let ReadyFixture {
+            mut driver,
+            persistence_task,
+            ..
+        } = fixture;
+        // The actor stops without reporting a failure while appends are outstanding.
+        persistence_task.abort();
+        for _ in 0..8 {
+            reschedule().await;
+        }
+        while driver.persistence.output().try_recv().is_ok() {}
+        assert!(driver.persistence.ledger().outstanding() > 0);
+        let event = poll_fn(|cx| driver.poll_arm(Arm::Persistence, &mut Probe::Register(cx))).await;
+        let Err((root, fatal)) = driver.handle_runtime_event(event) else {
+            panic!("a closed persistence output is fatal");
+        };
+        assert!(matches!(
+            fatal,
+            Fatal::Persistence(persistence::Error::Closed)
+        ));
+        assert_eq!(root.id(), driver.round_span().id());
+    });
 }
 
 #[test]
 fn chain_updates_from_another_generation_are_stale() {
-    ready_runtime_source_between_actions(RuntimeSourceScenario::ChainUpdates);
+    with_ready_journal(false, async |fixture| {
+        let ReadyFixture {
+            mut driver,
+            first,
+            committee,
+            ..
+        } = fixture;
+        driver.persisted(Output::Durable(first)).unwrap();
+        settle(&mut driver).await;
+        let current = driver.tasks.generation();
+        let other = Generation::new(current.get() + 1);
+        let header = TransactionBlockHeader::new(
+            committee.config.epoch(),
+            ChainId::new(1),
+            Height::new(1),
+            Sha256::hash(&[b"parent"]),
+            Sha256::hash(&[b"body"]),
+        )
+        .unwrap();
+        let votes = (0..committee.codec().da_quorum())
+            .map(|signer| committee.da_vote(Participant::from_usize(signer), header.clone()))
+            .collect::<Vec<_>>();
+        let certificate = committee
+            .verifier
+            .assemble_da_certificate(&mut test_rng(), &votes, &Sequential)
+            .unwrap();
+        let offer = |generation| {
+            ChainUpdate::DaVoteReady(DaVotesOffer {
+                generation,
+                chain: ChainId::new(1),
+                candidates: Vec::new(),
+                ready_through: Height::zero(),
+            })
+        };
+        let recovered = |generation| {
+            ChainUpdate::Recovered(DaUpdate {
+                generation,
+                block: header.block_ref::<Sha256>(),
+                certificate: certificate.clone(),
+            })
+        };
+
+        let stale = driver.telemetry.metrics.stale.get();
+        driver.chain_update(recovered(other)).unwrap();
+        assert_eq!(driver.telemetry.metrics.stale.get(), stale + 1);
+        assert!(
+            !driver.machine.has_runnable_work(),
+            "a certificate from another generation never reaches the machine"
+        );
+        driver.chain_update(offer(other)).unwrap();
+        assert_eq!(driver.telemetry.metrics.stale.get(), stale + 2);
+        assert!(
+            !driver.machine.has_runnable_work(),
+            "the machine rejects an offer from another generation"
+        );
+        driver.chain_update(offer(current)).unwrap();
+        assert!(
+            driver.machine.has_runnable_work(),
+            "a current offer wakes the machine"
+        );
+        settle(&mut driver).await;
+        driver.chain_update(recovered(current)).unwrap();
+        assert!(
+            driver.machine.has_runnable_work(),
+            "a current certificate is staged in the machine"
+        );
+        assert_eq!(driver.telemetry.metrics.stale.get(), stale + 2);
+        driver.shutdown_tasks();
+    });
 }
 
 #[test]
 fn blocking_wait_admits_ready_inputs_in_priority_order() {
-    ready_runtime_source_between_actions(RuntimeSourceScenario::WaitPriority);
+    with_ready_journal(false, async |fixture| {
+        let ReadyFixture {
+            mut driver,
+            first,
+            context,
+            committee,
+            endpoints,
+            ..
+        } = fixture;
+        let Endpoints {
+            observations,
+            completions,
+            ..
+        } = endpoints;
+        // Settle the persistence pipeline and the machine's timers so only the inputs armed
+        // below are ready.
+        driver.persisted(Output::Durable(first)).unwrap();
+        settle(&mut driver).await;
+        driver.timers.clear();
+        let now = context.current();
+
+        let permit = driver
+            .tasks
+            .reserve_units(TaskClass::LocalSigning, 1)
+            .unwrap();
+        let wait = driver.telemetry.metrics.vqc_latency.clone();
+        driver
+            .crypto
+            .submit(permit, wait, Span::none(), &Span::none(), |_| {
+                Err(SchemeError::VerifierOnly)
+            });
+        if driver.egress.next_attempt().is_none_or(|at| at > now) {
+            driver.egress.install(
+                EffectId::from_cursor(Cursor::new(u64::MAX)),
+                driver.machine.machine().generation(),
+                Vec::new(),
+                now,
+                driver.telemetry.round_view(),
+            );
+        }
+        driver.timers.set_heartbeat(now);
+        let artifact = Artifact::Nullification(committee.nullification(View::new(4)));
+        let job_id = JobId::new(4321);
+        let ticket =
+            VerificationTicket::new(job_id, artifact.id::<Sha256>(), Observation::new(4321, 0));
+        let job = VerifyJob::new(
+            Issued::new(job_id, driver.tasks.generation()),
+            vec![VerificationItem::new(
+                ticket,
+                Arc::new(artifact),
+                Vec::new(),
+            )],
+        );
+        let completion =
+            verify::<Sha256, _, _>(&job, &mut test_rng(), &committee.verifier, &Sequential);
+        assert!(
+            completions
+                .completed(Completed {
+                    span: Span::none(),
+                    completion,
+                })
+                .accepted()
+        );
+        let identified = Artifact::Nullification(committee.nullification(View::new(5)))
+            .identify::<Sha256>(&mut Vec::new());
+        let bytes = identified.artifact.encoded_len();
+        assert!(
+            observations
+                .observed(Observed {
+                    artifacts: vec![(committee.identities[1].clone(), identified)],
+                    bytes,
+                    plane: Plane::Certificate,
+                    span: Span::none(),
+                    forwarded_at: now,
+                })
+                .accepted()
+        );
+
+        let mut cursor = ReadinessCursor::default();
+        let event = driver.wait(&mut cursor).await;
+        assert!(matches!(event, RuntimeEvent::Crypto(_)));
+        assert_eq!(cursor, ReadinessCursor::at_rotation(Source::Timer, 3, 0));
+        let event = driver.wait(&mut cursor).await;
+        assert!(matches!(event, RuntimeEvent::Publication));
+        assert_eq!(
+            cursor,
+            ReadinessCursor::at_rotation(Source::Heartbeat, 3, 0)
+        );
+        driver.handle_runtime_event(event).unwrap();
+        assert!(driver.egress.next_attempt().is_none_or(|at| at > now));
+        let event = driver.wait(&mut cursor).await;
+        assert!(matches!(event, RuntimeEvent::Heartbeat));
+        assert_eq!(
+            cursor,
+            ReadinessCursor::at_rotation(Source::Inspection, 3, 0)
+        );
+        driver.handle_runtime_event(event).unwrap();
+        let event = driver.wait(&mut cursor).await;
+        assert!(matches!(event, RuntimeEvent::Verification(_)));
+        assert_eq!(cursor, ReadinessCursor::at_rotation(Source::Timer, 1, 0));
+        let event = driver.wait(&mut cursor).await;
+        assert!(matches!(event, RuntimeEvent::Observation(_)));
+        assert_eq!(
+            cursor,
+            ReadinessCursor::at_rotation(Source::Publication, 1, 0)
+        );
+        driver.shutdown_tasks();
+    });
 }
 
 #[test]
 fn critical_verification_dispatches_under_bulk_permit_saturation() {
-    ready_runtime_source_between_actions(RuntimeSourceScenario::Verification);
+    with_ready_journal(false, async |fixture| {
+        let ReadyFixture {
+            mut driver,
+            committee,
+            mut verifier_rx,
+            ..
+        } = fixture.admit_first();
+        let resources = driver.machine.machine().profile().resources();
+        let bulk_units = resources.max_cached_artifacts() + resources.max_outbox_effects() - 2;
+        let bulk = driver
+            .tasks
+            .reserve_units(TaskClass::BulkCrypto, bulk_units)
+            .unwrap();
+        let artifact = Artifact::Nullification(committee.nullification(View::new(4)));
+        let job_id = JobId::new(1234);
+        let ticket =
+            VerificationTicket::new(job_id, artifact.id::<Sha256>(), Observation::new(1234, 0));
+        let job = VerifyJob::new(
+            Issued::new(job_id, driver.tasks.generation()),
+            vec![VerificationItem::new(
+                ticket,
+                Arc::new(artifact),
+                Vec::new(),
+            )],
+        );
+        let root = info_span!(parent: None, "test.verification_round");
+        debug_span!("test.observation")
+            .in_scope(|| driver.execute_capabilities(vec![Capability::Verify(job)], &root))
+            .unwrap();
+        let message = verifier_rx.try_recv().expect(
+            "critical verification must reach the verifier while producer permits remain held",
+        );
+        let verifier::Message::Verify { span, job, .. } = message;
+        span.in_scope(|| info!("verification dispatched"));
+        assert!(job.view_critical());
+        assert_eq!(job.items().len(), 1);
+        assert!(driver.verification.is_empty());
+        assert_eq!(driver.verification_tasks.len(), 1);
+        assert!(driver.finish_task(bulk).unwrap());
+        driver.shutdown_tasks();
+    });
 }
 
 #[test]
@@ -302,7 +661,7 @@ fn verification_trace_uses_owning_round_at_info_level() {
                 Span::none()
             };
             ambient.in_scope(|| {
-                ready_runtime_source_between_actions(RuntimeSourceScenario::Verification);
+                critical_verification_dispatches_under_bulk_permit_saturation();
             });
         });
         let events = traces.get_by_level(tracing::Level::INFO);
@@ -321,16 +680,6 @@ fn verification_trace_uses_owning_round_at_info_level() {
             "verification must use its supplied root; unrelated ambient: {unrelated_ambient}"
         );
     }
-}
-
-enum RuntimeSourceScenario {
-    PersistenceClosed,
-    ChainUpdates,
-    WaitPriority,
-    Verification,
-    Persistence,
-    Heartbeat,
-    Signing,
 }
 
 /// Waits until the persistence actor under `journal` has reported `expected` durable barriers.
@@ -386,129 +735,183 @@ async fn settle<S: Sender<PublicKey = ed25519::PublicKey>>(driver: &mut Live<Tes
 /// Artifacts in one view-critical observation batch.
 const VIEW_COHORT_ITEMS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
-fn ready_runtime_source_between_actions(scenario: RuntimeSourceScenario) {
-    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(87, 6).build();
-        let profile = Profile::new::<Bls<MinPk>>(
-            committee.config.clone(),
-            Role::Validator(Participant::new(0)),
-            Tuning::default(),
-        )
-        .unwrap();
-        let mut store_context = context.child("stores");
-        let Recovered {
-            core: mut machine,
-            journal,
-            checkpoints,
-            replayed: None,
-        } = Box::pin(recover(
-            &mut store_context,
-            RecoveryConfig {
-                profile,
-                partition_prefix: "ready_successor",
-                scheme: &committee.verifier,
-                strategy: &Sequential,
-                page_cache: CacheRef::new(paged::page_size(4096),
-                    NonZeroUsize::new(8).unwrap(),
-                ),
-                checkpoint_interval: NZU64!(1_000_000),
-                inflight_application: NonZeroUsize::new(4).unwrap(),
-            },
-            &MockApplication::new(),
-        ))
-        .await
-        .unwrap()
-        else {
-            panic!("fresh stores");
-        };
-        let capacity = NonZeroUsize::new(64).unwrap();
-        let (output, mut persisted) = mailbox::new(context.child("persisted"), capacity);
-        let (actor, journal) = persistence::Actor::new(
-            context.child("journal"),
-            persistence::Config {
-                journal,
-                checkpoints,
-                capacity,
-                output,
-                snapshot_tasks: context.child("snapshots"),
-                flushes: persistence::Flushes::default(),
-                hooks: persistence::NoHooks,
-            },
-        );
-        let persistence_task = actor.start();
+type ReadyDriver = Live<TestTypes, InertSender<ed25519::PublicKey>>;
 
-        // Issue real barriers without delivering their responses back to Core.
-        let mut held_signing = None;
-        let mut collect = |machine: &mut CoreState<Sha256, Bls<MinPk>>| {
-            let mut jobs = Vec::new();
-            loop {
-                let capabilities = match machine.next_action(|_| {}).unwrap() {
-                    CoreTurn::Input(input) => input.transition.into_parts().0,
-                    CoreTurn::Work(work) => work.capabilities,
-                    CoreTurn::YieldRequired => {
-                        machine.resume_after_yield().unwrap();
-                        continue;
-                    }
-                    CoreTurn::Idle => break,
-                };
-                let mut released = Vec::new();
-                for capability in capabilities {
-                    match capability {
-                        Capability::Journal(directive) => {
-                            let (job, after_enqueue) = (directive.job, directive.release_after_enqueue);
-                            jobs.push(job);
-                            released.extend(after_enqueue);
-                        }
-                        Capability::Released(job) => {
-                            released.push(job);
-                        }
-                        Capability::Timer(TimerCommand::View(timer)) => {
-                            machine.enqueue(Input::TimerFired(timer)).unwrap();
-                        }
-                        Capability::Verify(job) => {
-                            let completion = verify::<Sha256, _, _>(
-                                &job,
-                                &mut test_rng(),
-                                &committee.verifier,
-                                &Sequential,
-                            );
-                            machine.enqueue(Input::Verified(completion)).unwrap();
-                        }
-                        _ => {}
-                    }
+struct ReadyFixture<F = persistence::Durable<Bls<MinPk>, Sha256Digest>> {
+    driver: ReadyDriver,
+    first: F,
+    context: deterministic::Context,
+    committee: Committee<Bls<MinPk>>,
+    persistence_task: Handle<()>,
+    endpoints: Endpoints<ed25519::PublicKey, Bls<MinPk>, Sha256Digest>,
+    verifier_rx: mailbox::Receiver<verifier::Message<Bls<MinPk>, Sha256Digest>>,
+    held_signing: Option<DurableJob<Bls<MinPk>, Sha256Digest>>,
+}
+
+impl ReadyFixture {
+    /// Fill the single completion slot without draining its ready successor.
+    fn admit_first(mut self) -> ReadyFixture<()> {
+        self.driver.persisted(Output::Durable(self.first)).unwrap();
+        assert!(!self.driver.machine.can_admit(Lane::PersistenceCompletion));
+        ReadyFixture {
+            first: (),
+            driver: self.driver,
+            context: self.context,
+            committee: self.committee,
+            persistence_task: self.persistence_task,
+            endpoints: self.endpoints,
+            verifier_rx: self.verifier_rx,
+            held_signing: self.held_signing,
+        }
+    }
+}
+
+struct Startup<'a> {
+    committee: &'a Committee<Bls<MinPk>>,
+    hold_signing: bool,
+    held_signing: Option<DurableJob<Bls<MinPk>, Sha256Digest>>,
+}
+
+impl Startup<'_> {
+    /// Run private work and return the real barriers for the journal actor.
+    fn collect(
+        &mut self,
+        machine: &mut CoreState<Sha256, Bls<MinPk>>,
+    ) -> Vec<PersistJob<Bls<MinPk>, Sha256Digest>> {
+        let mut jobs = Vec::new();
+        loop {
+            let capabilities = match machine.next_action(|_| {}).unwrap() {
+                CoreTurn::Input(input) => input.transition.into_parts().0,
+                CoreTurn::Work(work) => work.capabilities,
+                CoreTurn::YieldRequired => {
+                    machine.resume_after_yield().unwrap();
+                    continue;
                 }
-                for job in released {
-                    if matches!(scenario, RuntimeSourceScenario::Signing)
-                        && held_signing.is_none()
-                        && matches!(job.request(), DurableEffect::Sign(_))
-                    {
-                        held_signing = Some(job);
-                        continue;
+                CoreTurn::Idle => break,
+            };
+            let mut released = Vec::new();
+            for capability in capabilities {
+                match capability {
+                    Capability::Journal(directive) => {
+                        let (job, after_enqueue) = (directive.job, directive.release_after_enqueue);
+                        jobs.push(job);
+                        released.extend(after_enqueue);
                     }
-                    match job.request().sign_requests() {
-                        Some([request]) => {
-                            let artifact = request.sign(&committee.signers[0]).unwrap();
-                            machine
-                                .enqueue(Input::EffectCompleted(EffectCompletion::signed(job.issued(), vec![Arc::new(artifact)])))
-                                .unwrap();
-                        }
-                        Some(requests) => {
-                            let artifacts = requests
-                                .iter()
-                                .map(|request| Arc::new(request.sign(&committee.signers[0]).unwrap()))
-                                .collect();
-                            machine
-                                .enqueue(Input::EffectCompleted(EffectCompletion::signed(job.issued(), artifacts)))
-                                .unwrap();
-                        }
-                        None => {}
+                    Capability::Released(job) => {
+                        released.push(job);
                     }
+                    Capability::Timer(TimerCommand::View(timer)) => {
+                        machine.enqueue(Input::TimerFired(timer)).unwrap();
+                    }
+                    Capability::Verify(job) => {
+                        let completion = verify::<Sha256, _, _>(
+                            &job,
+                            &mut test_rng(),
+                            &self.committee.verifier,
+                            &Sequential,
+                        );
+                        machine.enqueue(Input::Verified(completion)).unwrap();
+                    }
+                    _ => {}
                 }
             }
-            jobs
+            for job in released {
+                if self.hold_signing
+                    && self.held_signing.is_none()
+                    && matches!(job.request(), DurableEffect::Sign(_))
+                {
+                    self.held_signing = Some(job);
+                    continue;
+                }
+                if let Some(requests) = job.request().sign_requests() {
+                    let artifacts = requests
+                        .iter()
+                        .map(|request| Arc::new(request.sign(&self.committee.signers[0]).unwrap()))
+                        .collect();
+                    machine
+                        .enqueue(Input::EffectCompleted(EffectCompletion::signed(
+                            job.issued(),
+                            artifacts,
+                        )))
+                        .unwrap();
+                }
+            }
+        }
+        jobs
+    }
+}
+
+async fn open_ready_journal(
+    context: &deterministic::Context,
+    committee: &Committee<Bls<MinPk>>,
+) -> (
+    CoreState<Sha256, Bls<MinPk>>,
+    persistence::Mailbox<Sha256, Bls<MinPk>>,
+    mailbox::Receiver<Output<Bls<MinPk>, Sha256Digest>>,
+    Handle<()>,
+) {
+    let profile = Profile::new::<Bls<MinPk>>(
+        committee.config.clone(),
+        Role::Validator(Participant::new(0)),
+        Tuning::default(),
+    )
+    .unwrap();
+    let mut store_context = context.child("stores");
+    let Recovered {
+        core: machine,
+        journal,
+        checkpoints,
+        replayed: None,
+    } = Box::pin(recover(
+        &mut store_context,
+        RecoveryConfig {
+            profile,
+            partition_prefix: "ready_successor",
+            scheme: &committee.verifier,
+            strategy: &Sequential,
+            page_cache: CacheRef::new(paged::page_size(4096), NonZeroUsize::new(8).unwrap()),
+            checkpoint_interval: NZU64!(1_000_000),
+            inflight_application: NonZeroUsize::new(4).unwrap(),
+        },
+        &MockApplication::new(),
+    ))
+    .await
+    .unwrap()
+    else {
+        panic!("fresh stores");
+    };
+    let capacity = NonZeroUsize::new(64).unwrap();
+    let (output, persisted) = mailbox::new(context.child("persisted"), capacity);
+    let (actor, journal) = persistence::Actor::new(
+        context.child("journal"),
+        persistence::Config {
+            journal,
+            checkpoints,
+            capacity,
+            output,
+            snapshot_tasks: context.child("snapshots"),
+            flushes: persistence::Flushes::default(),
+            hooks: persistence::NoHooks,
+        },
+    );
+    let persistence_task = actor.start();
+
+    (machine, journal, persisted, persistence_task)
+}
+
+/// Run each assertion with the first durable response held and all mailboxes alive.
+fn with_ready_journal(hold_signing: bool, check: impl AsyncFnOnce(ReadyFixture)) {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+        let committee = Committee::<Bls<MinPk>>::builder(87, 6).build();
+        let (mut machine, journal, mut persisted, persistence_task) =
+            open_ready_journal(&context, &committee).await;
+        let mut setup = Startup {
+            committee: &committee,
+            hold_signing,
+            held_signing: None,
         };
         machine.enqueue(Input::Start).unwrap();
-        let mut startup = VecDeque::from(collect(&mut machine));
+        let mut startup = VecDeque::from(setup.collect(&mut machine));
         let mut startup_barriers = 0;
         while let Some(job) = startup.pop_front() {
             journal.append(Span::none(), Span::none(), job).unwrap();
@@ -518,7 +921,7 @@ fn ready_runtime_source_between_actions(scenario: RuntimeSourceScenario) {
             };
             startup_barriers += 1;
             machine.enqueue(Input::Persisted(durable.ack)).unwrap();
-            startup.extend(collect(&mut machine));
+            startup.extend(setup.collect(&mut machine));
         }
         let limits = VoterLimits {
             retry_initial: Duration::from_millis(100),
@@ -530,7 +933,7 @@ fn ready_runtime_source_between_actions(scenario: RuntimeSourceScenario) {
         };
         let (ingress, _ingress_rx) =
             mailbox::new(context.child("ingress"), NonZeroUsize::new(64).unwrap());
-        let (verifier, mut verifier_rx) =
+        let (verifier, verifier_rx) =
             mailbox::new(context.child("verifier"), NonZeroUsize::new(64).unwrap());
         let (resolver, _resolver_rx) =
             mailbox::new(context.child("resolver"), NonZeroUsize::new(64).unwrap());
@@ -538,13 +941,7 @@ fn ready_runtime_source_between_actions(scenario: RuntimeSourceScenario) {
             mailbox::new_unreliable(context.child("queries"), NonZeroUsize::new(64).unwrap());
         let inbox_context = context.child("inbox");
         let (voter, inbox) = Mailbox::new(&inbox_context, &context, NonZeroUsize::new(4).unwrap());
-        // Every endpoint stays alive so no queue closes during the test.
-        let Endpoints {
-            observations,
-            completions,
-            resolutions: _resolutions,
-            inspector: _inspector,
-        } = voter.into_endpoints();
+        let endpoints = voter.clone().into_endpoints();
         let (sender, _receiver) = inert_channel(&committee.identities);
         let hooks = TestHooks::default();
         let metrics_context = context.child("metrics");
@@ -555,7 +952,7 @@ fn ready_runtime_source_between_actions(scenario: RuntimeSourceScenario) {
             TaskLimits::derive(machine.machine().profile()),
         )
         .unwrap();
-        let mut driver: Live<TestTypes, _> = Live {
+        let mut driver: ReadyDriver = Live {
             context: context.child("driver"),
             tasks,
             epoch,
@@ -598,7 +995,7 @@ fn ready_runtime_source_between_actions(scenario: RuntimeSourceScenario) {
             telemetry: Telemetry::new(metrics, epoch, machine.machine().view(), None),
             activity: PeerActivity::new(committee.identities.len(), None, None, 0),
             correlation: Correlation::default(),
-            hooks: hooks.clone(),
+            hooks,
             machine,
         };
         for view in 1..=3 {
@@ -606,7 +1003,7 @@ fn ready_runtime_source_between_actions(scenario: RuntimeSourceScenario) {
                 .identify::<Sha256>(&mut Vec::new());
             let bytes = artifact.id.encode_size() + artifact.artifact.encode_size();
             driver.machine.observe(vec![artifact], bytes).unwrap();
-            for job in collect(&mut driver.machine) {
+            for job in setup.collect(&mut driver.machine) {
                 driver
                     .persistence
                     .append(Span::none(), Span::none(), job)
@@ -625,331 +1022,19 @@ fn ready_runtime_source_between_actions(scenario: RuntimeSourceScenario) {
         let Ok(Output::Durable(first)) = driver.persistence.output().try_recv() else {
             panic!("the first append is durable");
         };
-        let first_ack = first.ack;
-        if matches!(scenario, RuntimeSourceScenario::PersistenceClosed) {
-            // The actor stops without reporting a failure while appends are outstanding.
-            persistence_task.abort();
-            for _ in 0..8 {
-                reschedule().await;
-            }
-            while driver.persistence.output().try_recv().is_ok() {}
-            assert!(driver.persistence.ledger().outstanding() > 0);
-            let event =
-                poll_fn(|cx| driver.poll_arm(Arm::Persistence, &mut Probe::Register(cx))).await;
-            let Err((root, fatal)) = driver.handle_runtime_event(event) else {
-                panic!("a closed persistence output is fatal");
-            };
-            assert!(matches!(
-                fatal,
-                Fatal::Persistence(persistence::Error::Closed)
-            ));
-            assert_eq!(root.id(), driver.round_span().id());
-            return;
-        }
-        if matches!(scenario, RuntimeSourceScenario::ChainUpdates) {
-            driver.persisted(Output::Durable(first)).unwrap();
-            settle(&mut driver).await;
-            let current = driver.tasks.generation();
-            let other = Generation::new(current.get() + 1);
-            let header = TransactionBlockHeader::new(
-                epoch,
-                ChainId::new(1),
-                Height::new(1),
-                Sha256::hash(&[b"parent"]),
-                Sha256::hash(&[b"body"]),
-            )
-            .unwrap();
-            let votes = (0..committee.codec().da_quorum())
-                .map(|signer| committee.da_vote(Participant::from_usize(signer), header.clone()))
-                .collect::<Vec<_>>();
-            let certificate = committee
-                .verifier
-                .assemble_da_certificate(&mut test_rng(), &votes, &Sequential)
-                .unwrap();
-            let offer = |generation| {
-                ChainUpdate::DaVoteReady(DaVotesOffer {
-                    generation,
-                    chain: ChainId::new(1),
-                    candidates: Vec::new(),
-                    ready_through: Height::zero(),
-                })
-            };
-            let recovered = |generation| {
-                ChainUpdate::Recovered(DaUpdate {
-                    generation,
-                    block: header.block_ref::<Sha256>(),
-                    certificate: certificate.clone(),
-                })
-            };
 
-            let stale = driver.telemetry.metrics.stale.get();
-            driver.chain_update(recovered(other)).unwrap();
-            assert_eq!(driver.telemetry.metrics.stale.get(), stale + 1);
-            assert!(
-                !driver.machine.has_runnable_work(),
-                "a certificate from another generation never reaches the machine"
-            );
-            driver.chain_update(offer(other)).unwrap();
-            assert_eq!(driver.telemetry.metrics.stale.get(), stale + 2);
-            assert!(
-                !driver.machine.has_runnable_work(),
-                "the machine rejects an offer from another generation"
-            );
-            driver.chain_update(offer(current)).unwrap();
-            assert!(
-                driver.machine.has_runnable_work(),
-                "a current offer wakes the machine"
-            );
-            settle(&mut driver).await;
-            driver.chain_update(recovered(current)).unwrap();
-            assert!(
-                driver.machine.has_runnable_work(),
-                "a current certificate is staged in the machine"
-            );
-            assert_eq!(driver.telemetry.metrics.stale.get(), stale + 2);
-            driver.shutdown_tasks();
-            return;
-        }
-        if matches!(scenario, RuntimeSourceScenario::WaitPriority) {
-            // Settle the persistence pipeline and the machine's timers so only the inputs armed
-            // below are ready.
-            driver.persisted(Output::Durable(first)).unwrap();
-            settle(&mut driver).await;
-            driver.timers.clear();
-            let now = context.current();
-
-            let permit = driver
-                .tasks
-                .reserve_units(TaskClass::LocalSigning, 1)
-                .unwrap();
-            let wait = driver.telemetry.metrics.vqc_latency.clone();
-            driver
-                .crypto
-                .submit(permit, wait, Span::none(), &Span::none(), |_| {
-                    Err(SchemeError::VerifierOnly)
-                });
-            if driver.egress.next_attempt().is_none_or(|at| at > now) {
-                driver.egress.install(
-                    EffectId::from_cursor(Cursor::new(u64::MAX)),
-                    driver.machine.machine().generation(),
-                    Vec::new(),
-                    now,
-                    driver.telemetry.round_view(),
-                );
-            }
-            driver.timers.set_heartbeat(now);
-            let artifact = Artifact::Nullification(committee.nullification(View::new(4)));
-            let job_id = JobId::new(4321);
-            let ticket =
-                VerificationTicket::new(job_id, artifact.id::<Sha256>(), Observation::new(4321, 0));
-            let job = VerifyJob::new(
-                Issued::new(job_id, driver.tasks.generation()),
-                vec![VerificationItem::new(ticket, Arc::new(artifact), Vec::new())],
-            );
-            let completion =
-                verify::<Sha256, _, _>(&job, &mut test_rng(), &committee.verifier, &Sequential);
-            assert!(
-                completions
-                    .completed(Completed {
-                        span: Span::none(),
-                        completion,
-                    })
-                    .accepted()
-            );
-            let identified = Artifact::Nullification(committee.nullification(View::new(5)))
-                .identify::<Sha256>(&mut Vec::new());
-            let bytes = identified.artifact.encoded_len();
-            assert!(
-                observations
-                    .observed(Observed {
-                        artifacts: vec![(committee.identities[1].clone(), identified)],
-                        bytes,
-                        plane: Plane::Certificate,
-                        span: Span::none(),
-                        forwarded_at: now,
-                    })
-                    .accepted()
-            );
-
-            let mut cursor = ReadinessCursor::default();
-            let event = driver.wait(&mut cursor).await;
-            assert!(matches!(event, RuntimeEvent::Crypto(_)));
-            assert_eq!(cursor, ReadinessCursor::at_rotation(Source::Timer, 3, 0));
-            let event = driver.wait(&mut cursor).await;
-            assert!(matches!(event, RuntimeEvent::Publication));
-            assert_eq!(cursor, ReadinessCursor::at_rotation(Source::Heartbeat, 3, 0));
-            driver.handle_runtime_event(event).unwrap();
-            assert!(driver.egress.next_attempt().is_none_or(|at| at > now));
-            let event = driver.wait(&mut cursor).await;
-            assert!(matches!(event, RuntimeEvent::Heartbeat));
-            assert_eq!(cursor, ReadinessCursor::at_rotation(Source::Inspection, 3, 0));
-            driver.handle_runtime_event(event).unwrap();
-            let event = driver.wait(&mut cursor).await;
-            assert!(matches!(event, RuntimeEvent::Verification(_)));
-            assert_eq!(cursor, ReadinessCursor::at_rotation(Source::Timer, 1, 0));
-            let event = driver.wait(&mut cursor).await;
-            assert!(matches!(event, RuntimeEvent::Observation(_)));
-            assert_eq!(cursor, ReadinessCursor::at_rotation(Source::Publication, 1, 0));
-            driver.shutdown_tasks();
-            return;
-        }
-        let pending = driver.persistence.ledger().outstanding() - 1;
-        driver.persisted(Output::Durable(first)).unwrap();
-        assert!(!driver.machine.can_admit(Lane::PersistenceCompletion));
-        if matches!(scenario, RuntimeSourceScenario::Verification) {
-            let resources = driver.machine.machine().profile().resources();
-            let bulk_units = resources.max_cached_artifacts() + resources.max_outbox_effects() - 2;
-            let bulk = driver
-                .tasks
-                .reserve_units(TaskClass::BulkCrypto, bulk_units)
-                .unwrap();
-            let artifact = Artifact::Nullification(committee.nullification(View::new(4)));
-            let job_id = JobId::new(1234);
-            let ticket = VerificationTicket::new(
-                job_id,
-                artifact.id::<Sha256>(),
-                Observation::new(1234, 0),
-            );
-            let job = VerifyJob::new(
-                Issued::new(job_id, driver.tasks.generation()),
-                vec![VerificationItem::new(ticket, Arc::new(artifact), Vec::new())],
-            );
-            let root = info_span!(parent: None, "test.verification_round");
-            debug_span!("test.observation")
-                .in_scope(|| {
-                    driver.execute_capabilities(
-                        vec![Capability::Verify(job)],
-                        &root,
-                    )
-                })
-                .unwrap();
-            let message = verifier_rx.try_recv().expect(
-                "critical verification must reach the verifier while producer permits remain held",
-            );
-            let verifier::Message::Verify { span, job, .. } = message;
-            span.in_scope(|| info!("verification dispatched"));
-            assert!(job.view_critical());
-            assert_eq!(job.items().len(), 1);
-            assert!(driver.verification.is_empty());
-            assert_eq!(driver.verification_tasks.len(), 1);
-            assert!(driver.finish_task(bulk).unwrap());
-            driver.shutdown_tasks();
-            return;
-        }
-        if matches!(scenario, RuntimeSourceScenario::Signing) {
-            let job = held_signing.expect("startup must release a real signing request");
-            driver
-                .execute_capabilities(
-                    vec![Capability::Released(job)],
-                    &Span::none(),
-                )
-                .unwrap();
-            assert_eq!(driver.crypto.len(), 1);
-            let released = hooks.durable_effects();
-            let signing = released
-                .iter()
-                .find_map(|(id, attempts)| {
-                    attempts.iter().find_map(|attempt| {
-                        matches!(attempt.effect, DurableEffect::Sign(_))
-                            .then_some((*id, attempt.generation))
-                    })
-                })
-                .expect("a real durable signing request must reach the executor");
-            assert_eq!(driver.egress.len(), 0);
-            // The critical pool runs a job when it is submitted, so the job's start is recorded
-            // before the completion collection is polled only if release submitted it.
-            let encoded = context.encode();
-            assert!(
-                encoded
-                    .lines()
-                    .any(|line| line == "metrics_crypto_submit_wait_signing_count 1"),
-                "released crypto must be submitted before polling its completion collection: {encoded}"
-            );
-            let finished = poll_fn(|cx| driver.crypto.poll_completed(cx)).await;
-            let encoded = context.encode();
-            assert!(
-                encoded
-                    .lines()
-                    .any(|line| line == "metrics_crypto_submit_wait_aggregation_count 0"),
-                "{encoded}"
-            );
-            let (id, generation) = match finished.outcome.unwrap().unwrap() {
-                CryptoOutcome::Signed { id, generation, .. }
-                | CryptoOutcome::SignedBatch { id, generation, .. } => (id, generation),
-                _ => panic!("the released job must return its signed artifacts"),
-            };
-            assert_eq!((id, generation), signing);
-            assert_eq!(driver.egress.len(), 0);
-            return;
-        }
-        if matches!(scenario, RuntimeSourceScenario::Heartbeat) {
-            driver.timers.set_heartbeat(context.current());
-            let mut cursor = ReadinessCursor::at(Source::Heartbeat);
-            driver.drive_core_cycle().await.unwrap();
-            let first_quanta = *hooks.work_quanta.lock();
-            let work_remained = driver.machine.has_runnable_work();
-            let event = driver.next_event(&mut cursor).await;
-            assert!(
-                matches!(event, Some(RuntimeEvent::Heartbeat)),
-                "the expired heartbeat is ready at the runtime boundary"
-            );
-            driver.handle_runtime_event(event.unwrap()).unwrap();
-            assert!(driver.timers.heartbeat_at() > context.current());
-            while driver.machine.has_runnable_work() {
-                driver.drive_core_cycle().await.unwrap();
-            }
-            assert!(
-                *hooks.work_quanta.lock() >= 2,
-                "the fixture must exercise multiple semantic quanta"
-            );
-            assert!(
-                work_remained,
-                "the ready heartbeat must be handled before draining the runnable semantic work (ran {first_quanta} quanta)"
-            );
-            assert_eq!(
-                first_quanta, 1,
-                "a ready runtime source must be reconsidered after one component quantum"
-            );
-            return;
-        }
-        driver.drive_core_cycle().await.unwrap();
-        let services = hooks.services();
-        assert_eq!(
-            services.first().map(|(_, lane)| *lane),
-            Some(Lane::PersistenceCompletion)
-        );
-        assert!(
-            driver.persistence.ledger().outstanding() < pending,
-            "a ready FIFO successor must enter Core during the cycle that frees its admission slot"
-        );
-        while driver.machine.has_runnable_work() {
-            driver.drive_core_cycle().await.unwrap();
-        }
-        let services = hooks.services();
-        assert!(services.windows(2).all(|pair| pair[0].0 == pair[1].0));
-        assert!(
-            services
-                .iter()
-                .filter(|(_, lane)| *lane == Lane::PersistenceCompletion)
-                .count()
-                >= 2
-        );
-        let acknowledgements = hooks
-            .events()
-            .into_iter()
-            .filter_map(|event| match event {
-                TestEvent::Acknowledged { ack } => Some(ack),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(acknowledgements[0], first_ack);
-        assert!(
-            acknowledgements
-                .windows(2)
-                .all(|pair| pair[0].cursor() <= pair[1].cursor())
-        );
-        assert_eq!(acknowledgements.len(), appended);
-        assert_eq!(driver.persistence.ledger().outstanding(), 0);
+        let held_signing = setup.held_signing;
+        check(ReadyFixture {
+            driver,
+            context,
+            committee,
+            first,
+            persistence_task,
+            endpoints,
+            verifier_rx,
+            held_signing,
+        })
+        .await;
     });
 }
 
