@@ -359,9 +359,10 @@ where
         let index = self.blocks.index();
         self.waiting
             .finish_local_misses(|block| index.admits(block));
-        let proofs = self.proofs.index();
+        // Newly accepted certificates can still be queued for their first append.
+        let proofs = &self.proofs;
         self.certificate_waiters
-            .finish_local_misses(|id| proofs.lqc(&id).is_some());
+            .finish_local_misses(|id| proofs.known(&id.get()));
         self.custody
             .prune(|block| index.admits(block), OUTSIDE_RETENTION);
         self.subscribers
