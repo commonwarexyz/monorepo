@@ -31,7 +31,7 @@ mod serve;
 
 use super::{
     config::Limits,
-    input::{Delivered, Lane, Message, Request},
+    input::{Delivered, Feed, Message, Request},
     metrics::Metrics,
     store::{
         Error as StoreError,
@@ -189,8 +189,7 @@ pub(crate) struct Stores<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
 /// Where the owner's inputs come from.
 pub(crate) struct Inputs<H: Hasher, S: Scheme, B: Body<H>> {
     pub(crate) mailbox: mpsc::Receiver<Message<H, S, B>>,
-    pub(crate) lane: Arc<Lane<S, H::Digest>>,
-    pub(crate) signal: mpsc::Receiver<()>,
+    pub(crate) feed: Feed<S, H::Digest>,
     pub(crate) deliveries: mpsc::Receiver<Delivered<H, S, B>>,
     pub(crate) requests: mpsc::Receiver<Request<H::Digest>>,
 }
@@ -222,8 +221,7 @@ where
     meta: Meta<E, H::Digest>,
 
     mailbox: mpsc::Receiver<Message<H, S, B>>,
-    lane: Arc<Lane<S, H::Digest>>,
-    signal: mpsc::Receiver<()>,
+    feed: Feed<S, H::Digest>,
     deliveries: mpsc::Receiver<Delivered<H, S, B>>,
     requests: mpsc::Receiver<Request<H::Digest>>,
     jobs: Pool<'static, Event<E, H, S, B>>,
@@ -381,8 +379,7 @@ where
             blocks,
             proofs,
             mailbox: inputs.mailbox,
-            lane: inputs.lane,
-            signal: inputs.signal,
+            feed: inputs.feed,
             deliveries: inputs.deliveries,
             requests: inputs.requests,
             jobs: Pool::default(),
@@ -450,7 +447,7 @@ where
                     event = self.jobs.next_completed() => Input::Event(event),
                     (owed, result) = next_ack => Input::Ack(owed, result),
                     message = self.mailbox.recv() => Input::Message(message),
-                    _ = self.signal.recv() => Input::Feed,
+                    _ = self.feed.signal.recv() => Input::Feed,
                     delivered = self.deliveries.recv() => Input::Delivered(delivered),
                     request = self.requests.recv() => Input::Request(request),
                     _ = self.context.sleep(TICK) => Input::Tick,
@@ -502,7 +499,7 @@ where
             taken += 1;
         }
         // The feed coalesces its signals: one look takes every report made so far.
-        if self.signal.try_recv().is_ok() {
+        if self.feed.signal.try_recv().is_ok() {
             self.on_feed()?;
             taken += 1;
         }

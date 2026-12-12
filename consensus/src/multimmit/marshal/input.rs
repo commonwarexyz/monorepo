@@ -107,8 +107,45 @@ pub(crate) struct Fed<S: Scheme, D: Digest> {
     pub(crate) released: Vec<Option<Height>>,
     /// Bytes of the records held.
     record_bytes: usize,
-    /// Whether the record backlog overflowed.
-    pub(crate) overflowed: bool,
+}
+
+impl<S: Scheme, D: Digest> Fed<S, D> {
+    fn empty(chains: usize) -> Self {
+        Self {
+            records: Vec::new(),
+            proofs: VecDeque::new(),
+            placed: VecDeque::new(),
+            released: vec![None; chains],
+            record_bytes: 0,
+        }
+    }
+}
+
+/// The owner's side of the feed. Dropping it releases queued payloads even when
+/// consensus still holds a clone of the mailbox.
+pub(crate) struct Feed<S: Scheme, D: Digest> {
+    pub(crate) lane: Arc<Lane<S, D>>,
+    pub(crate) signal: mpsc::Receiver<()>,
+}
+
+impl<S: Scheme, D: Digest> Feed<S, D> {
+    pub(crate) fn new(chains: usize, max_record_bytes: usize) -> Self {
+        let (signal, receiver) = mpsc::channel(1);
+        Self {
+            lane: Arc::new(Lane {
+                fed: Mutex::new(Some(Fed::empty(chains))),
+                signal,
+                max_record_bytes,
+            }),
+            signal: receiver,
+        }
+    }
+}
+
+impl<S: Scheme, D: Digest> Drop for Feed<S, D> {
+    fn drop(&mut self) {
+        self.lane.fed.lock().take();
+    }
 }
 
 /// The consensus feed: a lane that never blocks consensus.
@@ -117,50 +154,26 @@ pub(crate) struct Fed<S: Scheme, D: Digest> {
 /// and the newest L-QC authenticates every record below it. Records are never dropped; when
 /// their backlog exceeds its bound, marshal stops rather than lose a link of the history.
 pub(crate) struct Lane<S: Scheme, D: Digest> {
-    fed: Mutex<Fed<S, D>>,
+    /// None permanently closes admission on overflow or owner shutdown.
+    fed: Mutex<Option<Fed<S, D>>>,
     signal: mpsc::Sender<()>,
     max_record_bytes: usize,
 }
 
 impl<S: Scheme, D: Digest> Lane<S, D> {
-    /// Creates a lane for `chains` chains and the receiver that signals new reports.
-    pub(crate) fn new(chains: usize, max_record_bytes: usize) -> (Arc<Self>, mpsc::Receiver<()>) {
-        let (signal, receiver) = mpsc::channel(1);
-        let lane = Self {
-            fed: Mutex::new(Fed {
-                records: Vec::new(),
-                proofs: VecDeque::new(),
-                placed: VecDeque::new(),
-                released: vec![None; chains],
-                record_bytes: 0,
-                overflowed: false,
-            }),
-            signal,
-            max_record_bytes,
-        };
-        (Arc::new(lane), receiver)
-    }
-
-    /// Takes everything reported so far.
-    pub(crate) fn take(&self) -> Fed<S, D> {
-        let mut fed = self.fed.lock();
-        let chains = fed.released.len();
-        let overflowed = fed.overflowed;
-        std::mem::replace(
-            &mut *fed,
-            Fed {
-                records: Vec::new(),
-                proofs: VecDeque::new(),
-                placed: VecDeque::new(),
-                released: vec![None; chains],
-                record_bytes: 0,
-                overflowed,
-            },
-        )
+    /// Takes the backlog without reopening a failed lane.
+    pub(crate) fn take(&self) -> Option<Fed<S, D>> {
+        let mut slot = self.fed.lock();
+        let chains = slot.as_ref()?.released.len();
+        slot.replace(Fed::empty(chains))
     }
 
     /// Records one activity.
     pub(crate) fn report(&self, activity: Activity<S, D>) -> Feedback {
+        let mut slot = self.fed.lock();
+        let Some(fed) = slot.as_mut() else {
+            return Feedback::Closed;
+        };
         if !matches!(
             activity,
             Activity::Proven { .. }
@@ -169,29 +182,26 @@ impl<S: Scheme, D: Digest> Lane<S, D> {
         ) {
             return Feedback::Ok;
         }
-        let mut fed = self.fed.lock();
-        if fed.overflowed {
-            return Feedback::Closed;
-        }
         // Signal under the lock. The owner cannot drain until this report is complete.
-        if let Err(mpsc::error::TrySendError::Closed(())) = self.signal.try_send(()) {
-            return Feedback::Closed;
-        }
+        // A full signal queue already guarantees a drain. Feed::drop closes
+        // admission under this same lock before dropping the receiver.
+        let _ = self.signal.try_send(());
         match activity {
             Activity::Proven {
                 proof,
                 fact,
                 records,
             } => {
-                for record in records.iter() {
-                    let bytes = record.encode_size();
-                    if bytes > self.max_record_bytes - fed.record_bytes {
-                        fed.overflowed = true;
-                        return Feedback::Closed;
-                    }
-                    fed.record_bytes += bytes;
-                    fed.records.push(Arc::clone(record));
-                }
+                let total = records.iter().try_fold(fed.record_bytes, |held, record| {
+                    held.checked_add(record.encode_size())
+                        .filter(|&bytes| bytes <= self.max_record_bytes)
+                });
+                let Some(total) = total else {
+                    *slot = None;
+                    return Feedback::Closed;
+                };
+                fed.record_bytes = total;
+                fed.records.extend(records.iter().cloned());
                 if fed.proofs.len() == LANE_PROOFS {
                     fed.proofs.pop_front();
                 }
