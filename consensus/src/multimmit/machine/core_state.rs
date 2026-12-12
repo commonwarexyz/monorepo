@@ -212,6 +212,7 @@ pub(crate) struct CoreState<H: Hasher, S: Scheme> {
     queues: [VecDeque<QueuedInput<S, H::Digest>>; Lane::COUNT],
     usage: [LaneUsage; Lane::COUNT],
     peak_bytes: [usize; Lane::COUNT],
+    observation_saturations: u64,
     verification_bytes: usize,
     peak_verification_bytes: usize,
     cursor: FairCursor,
@@ -247,6 +248,7 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
             queues: std::array::from_fn(|_| VecDeque::new()),
             usage: [LaneUsage::default(); Lane::COUNT],
             peak_bytes: [0; Lane::COUNT],
+            observation_saturations: 0,
             verification_bytes: 0,
             peak_verification_bytes: 0,
             cursor: FairCursor::new(),
@@ -330,6 +332,11 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
             .next_ticket
             .checked_add(1)
             .ok_or(CoreError::TicketExhausted)?;
+        // The voter can drain a full lane between two telemetry samples.
+        if lane == Lane::PeerObservation && usage.bytes < limit.bytes && total_bytes == limit.bytes
+        {
+            self.observation_saturations = self.observation_saturations.saturating_add(1);
+        }
         self.peak_bytes[index] = self.peak_bytes[index].max(total_bytes);
         self.usage[index] = LaneUsage {
             items,
@@ -508,6 +515,10 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
     /// Resident charge of queued verification results, including partially consumed passes.
     pub(crate) const fn verification_bytes(&self) -> (usize, usize) {
         (self.verification_bytes, self.peak_verification_bytes)
+    }
+
+    pub(crate) const fn observation_saturations(&self) -> u64 {
+        self.observation_saturations
     }
 
     pub(crate) const fn observation_capacity_bytes(&self) -> usize {
@@ -967,6 +978,7 @@ mod tests {
             ));
         }
         assert_eq!(core.verification_bytes(), (0, verified));
+        assert_eq!(core.observation_saturations(), 1);
         assert_eq!(core.usage, [LaneUsage::default(); Lane::COUNT]);
         for lane in Lane::ALL {
             assert!(core.can_admit(lane));
