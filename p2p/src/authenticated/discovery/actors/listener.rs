@@ -274,7 +274,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZU32, NZUsize};
+    use commonware_utils::{NZDuration, NZU32, NZUsize};
     use std::{
         net::{IpAddr, Ipv4Addr},
         time::Duration,
@@ -293,6 +293,7 @@ mod tests {
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
                     signer: PrivateKey::from_seed(1),
+                    kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
                     max_handshake_age: Duration::from_secs(1),
                     version: sake::Version::V1,
@@ -305,7 +306,7 @@ mod tests {
                 Config {
                     address,
                     stream: Arc::new(StreamConfig::new(
-                        Timeout::new(handshake, Duration::from_millis(5)),
+                        Timeout::new(handshake, NZDuration!(Duration::from_millis(5))),
                         b"test-rate-limit",
                         1024,
                     )),
@@ -444,6 +445,7 @@ mod tests {
             let handshake = Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
                     signer: PrivateKey::from_seed(1),
+                    kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
                     max_handshake_age: Duration::from_secs(1),
                     version: sake::Version::V1,
@@ -456,7 +458,7 @@ mod tests {
                 Config {
                     address,
                     stream: Arc::new(StreamConfig::new(
-                        Timeout::new(handshake, Duration::from_millis(5)),
+                        Timeout::new(handshake, NZDuration!(Duration::from_millis(5))),
                         b"test-private-ips",
                         1024,
                     )),

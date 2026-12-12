@@ -24,22 +24,28 @@ pub(crate) struct Opens {
 impl Opens {
     /// Registers an exclusive open atomically with opening the underlying blob.
     ///
-    /// The open future must complete in one poll. The returned guard retains the
-    /// namespace lock until [`Opened::finish`] returns the blob.
+    /// When no handle of an earlier open is alive, `settle` runs first, under the namespace lock,
+    /// to settle what that open left behind. The open future must complete in one poll. The
+    /// returned guard retains the namespace lock until [`Opened::finish`] returns the blob.
     pub(crate) fn open<B: crate::Blob>(
         self: &Arc<Self>,
         partition: &str,
         name: &[u8],
+        settle: impl FnOnce(),
         open: impl Future<Output = Result<(B, u64, BlobVersion), Error>> + Send,
     ) -> Result<Opened<'_, B>, Error> {
         let mut opens = self.enter();
-        let (inner, len, version) = self.complete(open)?;
         let key = (partition.to_owned(), name.to_vec());
 
-        // Observing liveness must not acquire an owner whose destructor locks this registry.
+        // Observing liveness once under the registry lock prevents a concurrent drop from
+        // skipping settlement and still admitting the reopen.
         let live = opens
             .get(&key)
             .is_some_and(|identity| identity.strong_count() != 0);
+        if !live {
+            settle();
+        }
+        let (inner, len, version) = self.complete(open)?;
         #[cfg(test)]
         self.test.observe_open(opens.get(&key));
         if live {
@@ -293,6 +299,70 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_open_racing_drop_during_complete_does_not_skip_settle() {
+        Runner::default().start(|_| async move {
+            let inner = crate::storage::memory::Storage::new();
+            let opens = Arc::new(Opens::default());
+            let versions = crate::DEFAULT_BLOB_VERSION..=crate::DEFAULT_BLOB_VERSION;
+            let (blob, _, _) = opens
+                .open(
+                    "partition",
+                    b"blob",
+                    || {},
+                    inner.open_versioned("partition", b"blob", versions.clone()),
+                )
+                .unwrap()
+                .finish();
+            let identity = Arc::downgrade(&blob._live);
+
+            // Drop the last owner while open is paused inside complete(), after the initial
+            // liveness check saw it alive. The racing open must reject rather than admit without
+            // running settle().
+            let (release_drop, dropping) = mpsc::channel();
+            let dropper = thread::spawn(move || {
+                dropping.recv().unwrap();
+                drop(blob);
+            });
+            let (entered, entering) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            opens.pause_namespace(entered, released);
+            let coordinator = thread::spawn(move || {
+                entering.recv().unwrap();
+                release_drop.send(()).unwrap();
+                while identity.strong_count() != 0 {
+                    thread::yield_now();
+                }
+                release.send(()).unwrap();
+            });
+
+            let settled = std::sync::atomic::AtomicBool::new(false);
+            let res = opens.open(
+                "partition",
+                b"blob",
+                || settled.store(true, std::sync::atomic::Ordering::SeqCst),
+                inner.open_versioned("partition", b"blob", versions.clone()),
+            );
+            assert!(matches!(res, Err(Error::BlobAlreadyOpen(..))));
+            assert!(!settled.load(std::sync::atomic::Ordering::SeqCst));
+            coordinator.join().unwrap();
+            dropper.join().unwrap();
+
+            // Once the drop has finished, the next open runs settle() and succeeds.
+            let opened = opens
+                .open(
+                    "partition",
+                    b"blob",
+                    || settled.store(true, std::sync::atomic::Ordering::SeqCst),
+                    inner.open_versioned("partition", b"blob", versions),
+                )
+                .unwrap()
+                .finish();
+            assert!(settled.load(std::sync::atomic::Ordering::SeqCst));
+            drop(opened);
+        });
+    }
+
+    #[test]
     fn test_replace_retires_only_matching_registrations() {
         Runner::default().start(|_| async move {
             let inner = crate::storage::memory::Storage::new();
@@ -303,6 +373,7 @@ pub(crate) mod tests {
                     .open(
                         partition,
                         name,
+                        || {},
                         inner.open_versioned(partition, name, versions),
                     )
                     .map(Opened::finish)

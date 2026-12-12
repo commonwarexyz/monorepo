@@ -32,7 +32,7 @@ use commonware_stream::{
     utils::Timeout,
 };
 use commonware_utils::{
-    TryCollect,
+    NZDuration, TryCollect,
     channel::{mpsc, oneshot},
     ordered::Set,
     union,
@@ -245,13 +245,14 @@ fn main() {
             Cups::<_, ChaCha20Poly1305>::new(
                 Sake {
                     signer,
+                    kem: sake::X25519,
                     synchrony_bound: Duration::from_secs(1),
                     max_handshake_age: Duration::from_secs(60),
                     version: sake::Version::V1,
                 },
                 cups::Version::V1,
             ),
-            Duration::from_secs(5),
+            NZDuration!(Duration::from_secs(5)),
         );
         loop {
             // Listen for connection

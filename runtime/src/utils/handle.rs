@@ -677,7 +677,7 @@ mod tests {
         telemetry::metrics::raw::Gauge,
         utils::{abort::AbortHandle, extract_panic_message, reschedule, supervision::Tree},
     };
-    use commonware_utils::{channel::oneshot, sync::Mutex};
+    use commonware_utils::{NZUsize, channel::oneshot, sync::Mutex};
     use futures::{FutureExt as _, future, poll};
     use rstest::rstest;
     use std::{
@@ -918,12 +918,12 @@ mod tests {
     /// task still observes its abort, drops its future and closes its handle.
     #[rstest]
     #[case::tokio(crate::tokio::Runner::new(
-        crate::tokio::Config::default().with_worker_threads(4)
+        crate::tokio::Config::default().with_worker_threads(NZUsize!(4))
     ))]
     #[cfg_attr(
         target_os = "linux",
         case::iouring(crate::iouring::Runner::new(
-            crate::iouring::Config::default().with_worker_threads(4)
+            crate::iouring::Config::default().with_worker_threads(NZUsize!(4))
         ))
     )]
     fn abort_races_polls<R: Runner>(#[case] runner: R)

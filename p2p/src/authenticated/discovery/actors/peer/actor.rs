@@ -300,7 +300,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZU32, NZUsize, SystemTimeExt, bitmap::BitMap};
+    use commonware_utils::{NZDuration, NZU32, NZUsize, SystemTimeExt, bitmap::BitMap};
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
@@ -338,13 +338,14 @@ mod tests {
         let handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
                 signer,
+                kem: sake::X25519,
                 synchrony_bound: Duration::from_secs(10),
                 max_handshake_age: Duration::from_secs(10),
                 version: sake::Version::V1,
             },
             cups::Version::V1,
         );
-        Timeout::new(handshake, Duration::from_secs(10))
+        Timeout::new(handshake, NZDuration!(Duration::from_secs(10)))
     }
 
     fn create_channels(context: impl Metrics) -> Channels<PublicKey> {
