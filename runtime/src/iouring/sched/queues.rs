@@ -235,7 +235,8 @@ impl Global {
         // rest. Filling at most its oldest half keeps every taken runnable out
         // of the half an overflow exports and bounds the work under the lock.
         // The room read here only grows before the pushes below.
-        let admitted = ready.room().min(HALF.saturating_sub(ready.len()));
+        let (queued, room) = ready.occupancy();
+        let admitted = room.min(HALF.saturating_sub(queued));
         let count = share.min(admitted + 1);
         queue.consume(count);
 
@@ -251,6 +252,27 @@ impl Global {
         // one.
         self.len.store(queue.runnables.len(), Ordering::Release);
         first
+    }
+
+    /// Take only the oldest runnable, for a caller that polls it next and
+    /// queues nothing. It counts against the offered range as a take does, so
+    /// the range still starts and ends where its runnables are. Returns
+    /// `None` if the mirrored length is zero or another take or the close has
+    /// emptied the queue before it is locked.
+    #[must_use]
+    pub fn pop(&self) -> Option<Runnable> {
+        if self.is_empty() {
+            return None;
+        }
+        let mut queue = self.lock();
+        let runnable = queue.runnables.pop_front();
+        if runnable.is_some() {
+            queue.consume(1);
+        }
+
+        // Under the lock, as a take stores it.
+        self.len.store(queue.runnables.len(), Ordering::Release);
+        runnable
     }
 
     /// Refuse later pushes, store a zero length, and return what is queued, all
@@ -342,20 +364,6 @@ pub mod tests {
     use super::*;
 
     impl Global {
-        /// Take the oldest runnable.
-        pub fn pop(&self) -> Option<Runnable> {
-            if self.is_empty() {
-                return None;
-            }
-            let mut queue = self.lock();
-            let runnable = queue.runnables.pop_front();
-            if runnable.is_some() {
-                queue.consume(1);
-            }
-            self.len.store(queue.runnables.len(), Ordering::Release);
-            runnable
-        }
-
         /// Whether the queue has closed.
         pub fn is_closed(&self) -> bool {
             !self.lock().open

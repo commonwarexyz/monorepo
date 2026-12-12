@@ -541,6 +541,16 @@ impl<T> Owner<T> {
         Widen::widen(tail.wrapping_sub(real as u32))
     }
 
+    /// Values available to the owner and slots free for publication, as
+    /// [`Self::len`] and [`Self::room`] report them, from one head snapshot.
+    pub fn occupancy(&self) -> (usize, usize) {
+        let (real, gap) = unpack(self.0.head.load(Ordering::Acquire));
+        let tail = self.0.tail.load(Ordering::Relaxed) as u32;
+        let len = Widen::widen(tail.wrapping_sub(real as u32));
+        let room = CAPACITY - Widen::widen(tail.wrapping_sub(steal(real, gap)));
+        (len, room)
+    }
+
     /// Slots free for publication. A pending claim holds its slots, and those
     /// the owner popped past it, until it is released.
     pub fn room(&self) -> usize {
