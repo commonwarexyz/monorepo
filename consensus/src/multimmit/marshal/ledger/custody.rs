@@ -155,12 +155,7 @@ where
         MarshalProgress {
             floor: durable.floor,
             proven: OutputIndex::new(self.order.cut().index()),
-            delivered: OutputIndex::new(
-                self.delivered
-                    .iter()
-                    .map(|block| block.height().get())
-                    .sum(),
-            ),
+            delivered: OutputIndex::new(self.delivery.index()),
             acknowledged: OutputIndex::new(durable.ack.index()),
         }
     }
