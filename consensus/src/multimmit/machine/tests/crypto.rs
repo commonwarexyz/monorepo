@@ -10,7 +10,7 @@ use crate::{
         machine::{
             accountability::AccountabilityState,
             capability::{Capability, ChainCommand, CryptoJob, TimerCommand},
-            durability::{EffectCompletion, SignRequest},
+            durability::{SignRequest, SigningCompletion},
             finality::LqcAggregateCompletion,
             input::{CryptoCompletion, Input, ObservationStatus, Rejection, Step, StepStatus},
             job::{Generation, Issued},
@@ -341,7 +341,7 @@ fn execute_da_trace<S: Suite>(fixture: &Fixture<S>) {
     let artifact_id = artifact.id::<Sha256>();
     let duplicate = artifact.clone();
     let stale = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             Issued::new(
                 sign.issued().id(),
                 Generation::new(sign.issued().generation().get() + 1),
@@ -352,7 +352,7 @@ fn execute_da_trace<S: Suite>(fixture: &Fixture<S>) {
     assert_eq!(stale.status(), &StepStatus::StaleCompletion);
     assert!(stale.activities().is_empty());
     let signed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(artifact)],
         )))
@@ -365,7 +365,7 @@ fn execute_da_trace<S: Suite>(fixture: &Fixture<S>) {
     );
     assert!(signed.capabilities().is_empty());
     let repeated = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(duplicate.clone())],
         )))
@@ -479,7 +479,7 @@ fn execute_sign_batch_and_nullification_trace<S: Suite>(fixture: &Fixture<S>) {
         .map(|artifact| artifact.id::<Sha256>())
         .collect::<Vec<_>>();
     let completed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             batch.issued(),
             artifacts.iter().cloned().map(Arc::new).collect(),
         )))

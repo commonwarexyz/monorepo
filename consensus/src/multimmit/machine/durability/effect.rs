@@ -693,44 +693,15 @@ impl<S: Scheme, D: Digest> DurableJob<S, D> {
     }
 }
 
-/// Completion of one stable outbox action.
+/// Artifacts produced by a signing reservation, in request order.
 #[derive(Clone, Debug)]
-pub(crate) struct EffectCompletion<S: Scheme, D: Digest> {
-    /// The completed action.
+pub(crate) struct SigningCompletion<S: Scheme, D: Digest> {
     pub(crate) issued: Issued<EffectId>,
-    /// What the action produced.
-    pub(crate) result: EffectResult<S, D>,
+    pub(crate) artifacts: Vec<Arc<Artifact<S, D>>>,
 }
 
-impl<S: Scheme, D: Digest> EffectCompletion<S, D> {
-    /// Returns a completion carrying the artifacts of one signing choice, in request order.
-    pub(crate) const fn signed(
-        issued: Issued<EffectId>,
-        artifacts: Vec<Arc<Artifact<S, D>>>,
-    ) -> Self {
-        Self {
-            issued,
-            result: EffectResult::Signed(artifacts),
-        }
+impl<S: Scheme, D: Digest> SigningCompletion<S, D> {
+    pub(crate) const fn new(issued: Issued<EffectId>, artifacts: Vec<Arc<Artifact<S, D>>>) -> Self {
+        Self { issued, artifacts }
     }
-
-    /// Returns a completion reporting one accepted publication attempt.
-    pub(crate) const fn delivered(issued: Issued<EffectId>) -> Self {
-        Self {
-            issued,
-            result: EffectResult::Delivered,
-        }
-    }
-}
-
-/// What one stable outbox action produced.
-#[derive(Clone, Debug)]
-pub(crate) enum EffectResult<S: Scheme, D: Digest> {
-    /// The artifacts of one signing choice, in request order.
-    Signed(Vec<Arc<Artifact<S, D>>>),
-    /// The attached transport accepted one publication attempt.
-    ///
-    /// This is volatile feedback and does not retire the durable publication. Only an authenticated
-    /// protocol successor can do that.
-    Delivered,
 }
