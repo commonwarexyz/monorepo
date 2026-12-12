@@ -665,7 +665,7 @@ where
         }
     }
 }
-/// One stable outbox action released only after its journal event is durable.
+/// An outbox action released at the journal boundary selected by the reducer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DurableJob<S: Scheme, D: Digest> {
     issued: Issued<EffectId>,
@@ -685,6 +685,14 @@ impl<S: Scheme, D: Digest> DurableJob<S, D> {
     /// Returns the immutable action.
     pub(crate) const fn request(&self) -> &DurableEffect<S, D> {
         &self.request
+    }
+
+    /// Forwarded proofs to put in resolver custody before sending this job.
+    pub(crate) fn forwarded_proofs(&self) -> impl Iterator<Item = &Arc<Artifact<S, D>>> {
+        self.request()
+            .publication()
+            .into_iter()
+            .flat_map(Publication::artifacts)
     }
 
     /// Consumes the job and returns its stable identity and action.
