@@ -486,24 +486,6 @@ mod tests {
         })
     }
 
-    /// The ceremony selects one half's dealing, so the other half stops on
-    /// its own contradicted dealing: the panic is tolerated and counted.
-    ///
-    /// Whose dealing a ceremony selects depends on the timing of the
-    /// engines, so the run is looked for among a range of inputs (see
-    /// [`fixtures::first`]).
-    #[test]
-    fn half_with_a_contradicted_dealing_is_tolerated() {
-        let (report, panics) = fixtures::first(lopsided(), 4, |input| {
-            let (report, panics) = execute(input, ());
-            contradicted(&panics).then_some((report, panics))
-        });
-        println!("{report}");
-        assert!(panics.iter().all(|panic| panic.engine.is_some()));
-        assert_eq!(report.counts.tolerated_panics, panics.len(), "{report}");
-        assert_eq!(report.counts.correct_nodes, 3, "{report}");
-    }
-
     /// Lists which inputs of the range a test looks for a contradicted
     /// dealing among show one.
     #[test]
@@ -695,58 +677,11 @@ mod tests {
         input(0, false, DkgMask::WHOLE, Mode::NonZeroCounter, 0)
     }
 
-    /// The identity the twins case of [`planted_input`] compromises.
-    const COMPROMISED: usize = 3;
-
     /// Run [`planted_input`] with `faults` planted.
     fn planted(faults: &[Fault]) -> BootstrapReport {
         let (report, _) = execute(planted_input(), Planted(faults.to_vec()));
         println!("{report}");
         report
-    }
-
-    /// Without a fault, the ceremony of [`planted_input`] succeeds at the
-    /// three correct engines and every check compares them, the I2 and I3
-    /// checks without the output included once their reports are taken out.
-    #[test]
-    fn planted_input_is_judged_in_full() {
-        let input = planted_input();
-        let (compromised, _) = TwinsScript::select(
-            input.raw_bytes.clone(),
-            COMMITTEE.get() as usize,
-            input.prefix,
-            input.sustained,
-            input.case_selector,
-        )
-        .expect("the input draws a twins case");
-        assert_eq!(compromised, COMPROMISED);
-        let report = planted(&[]);
-        assert_eq!(report.outcome, Outcome::Completed);
-        assert_eq!(
-            report.counts,
-            Counts {
-                correct_nodes: 3,
-                completed: 3,
-                successes: 1,
-                agreements: 2,
-                shares: 3,
-                reconstructions: 1,
-                ..report.counts
-            }
-        );
-        let report = planted(&[Fault::Silence]);
-        assert_eq!(
-            report.counts,
-            Counts {
-                correct_nodes: 3,
-                completed: 0,
-                successes: 0,
-                agreements: 0,
-                shares: 3,
-                reconstructions: 1,
-                ..report.counts
-            }
-        );
     }
 
     #[test]

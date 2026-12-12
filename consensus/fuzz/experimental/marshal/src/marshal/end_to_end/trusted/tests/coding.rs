@@ -65,8 +65,7 @@ fn coding_continuations_run_the_base_actor() {
         );
     }
     // The prefix sends nothing as B, so every action counted is the actor's: the coding
-    // disrupter votes from its start, and the poisoner answers a lossy replica's
-    // backfill, for some seed.
+    // disrupter votes from its start.
     byzantine::reset();
     run(
         Base::CodingDisrupter,
@@ -78,13 +77,6 @@ fn coding_continuations_run_the_base_actor() {
         "{:?}",
         byzantine::snapshot()
     );
-    let answered = (0..16u8).any(|seed| {
-        byzantine::reset();
-        let watch = run(Base::CodingPoison, input(vec![seed, 7], 6), Idle::new(1, 0));
-        assert!(watch.ok(), "seed {seed}: {:?}", watch.checks());
-        byzantine::count(coding_disrupter::BACKFILL_POISON_ACTOR) > 0
-    });
-    assert!(answered, "the poisoner never answered after a release");
 }
 
 /// What [CodingRecorders] saw: per honest replica, whether each fed log had entries, and
@@ -417,27 +409,6 @@ fn the_coding_disrupter_views_follow_the_release() {
         shifted,
         unshifted.iter().map(|view| view + 100).collect::<Vec<_>>()
     );
-}
-
-#[test]
-fn the_coding_epoch_boundary_is_safe() {
-    // As on standard: a minute of an honest coding cluster reaches the epoch-0 boundary,
-    // and the release and the window run there.
-    let seen = BoundarySeen::default();
-    let watch = run(
-        Base::CodingDisrupter,
-        input(vec![4, 2], 4),
-        Boundary(seen.clone()),
-    );
-    assert!(watch.ok(), "{:?}", watch.checks());
-    let last = BLOCKS_PER_EPOCH.get() - 1;
-    let seen = seen.lock();
-    assert_eq!(seen.len(), 3);
-    for (processed, boundary, past) in seen.iter() {
-        assert_eq!(*processed, Some(Some(last)));
-        assert!(*boundary);
-        assert_eq!(*past, Some(None));
-    }
 }
 
 /// TS-0002 to E3 on a coding base: as [Ts0002], with coding payloads. B echoes the

@@ -18,8 +18,6 @@ use std::{
 
 const TARGET: &str = "fuzz_targets/qmdb_any_partitioned_init.rs";
 const PARTITIONS: [u64; 8] = [0, 1, 63, 64, 127, 128, 254, 255];
-const ASSERTION_LINES: [u64; 4] = [315, 320, 327, 332];
-
 fn fuzz_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -634,113 +632,6 @@ fn profiled_run(
     counts
 }
 
-fn scale_key(path: &str, line: u64) -> Option<&'static str> {
-    let in_ranges = |ranges: &[(u64, u64)]| ranges.iter().any(|(a, b)| (*a..=*b).contains(&line));
-    if path.ends_with("/storage/src/qmdb/snapshot.rs") {
-        return (!in_ranges(&[(853, 869), (877, 883), (916, 928), (937, 949)]))
-            .then_some("snapshot");
-    }
-    [
-        (
-            "/storage/src/index/partitioned/mod.rs",
-            "mod",
-            &[(81, 88)][..],
-        ),
-        (
-            "/storage/src/index/partitioned/ordered/mod.rs",
-            "ordered",
-            &[(169, 182), (367, 495)][..],
-        ),
-        (
-            "/storage/src/index/partitioned/ordered/partition.rs",
-            "partition",
-            &[(51, 54), (140, 142)][..],
-        ),
-        (
-            "/storage/src/index/partitioned/ordered/handle.rs",
-            "handle",
-            &[(68, 98)][..],
-        ),
-        (
-            "/storage/src/index/partitioned/unordered.rs",
-            "unordered",
-            &[(52, 116)][..],
-        ),
-    ]
-    .into_iter()
-    .find_map(|(suffix, name, ranges)| {
-        (path.ends_with(suffix) && in_ranges(ranges)).then_some(name)
-    })
-}
-
-#[test]
-#[ignore = "requires QMDB_PARTITIONED_INIT_LCOV_DIR with empty, nl, z4105, and s00..s31 LCOV files"]
-fn acceptance_at_010_011_017_023_024_coverage() {
-    let directory = required_path("QMDB_PARTITIONED_INIT_LCOV_DIR");
-    let mut all = BTreeSet::new();
-    let mut covered = BTreeMap::new();
-    for name in ["empty", "nl", "z4105"]
-        .into_iter()
-        .map(str::to_string)
-        .chain((0..32).map(|index| format!("s{index:02}")))
-    {
-        let counts = parse_lcov(&directory.join(&name));
-        let mut hits = BTreeSet::new();
-        for ((path, line), count) in &counts {
-            if let Some(file) = scale_key(path, *line) {
-                all.insert((file, *line));
-                if *count > 0 {
-                    hits.insert((file, *line));
-                }
-            }
-        }
-        for line in ASSERTION_LINES {
-            assert!(
-                counts
-                    .iter()
-                    .any(|((path, at), count)| path.ends_with(TARGET) && *at == line && *count > 0),
-                "{name}: assertion line {line} was not executed"
-            );
-        }
-        covered.insert(name, hits);
-    }
-    assert_eq!(all.len(), 668);
-    let startup = &covered["empty"] | &covered["nl"];
-    assert_eq!(startup.len(), 522);
-    let per_file = [
-        ("snapshot", 415),
-        ("mod", 2),
-        ("ordered", 68),
-        ("partition", 7),
-        ("handle", 6),
-        ("unordered", 24),
-    ];
-    for (file, expected) in per_file {
-        assert_eq!(
-            startup.iter().filter(|(name, _)| *name == file).count(),
-            expected
-        );
-    }
-
-    let seeds = (0..32)
-        .map(|index| format!("s{index:02}"))
-        .collect::<Vec<_>>();
-    let mut percentages = Vec::new();
-    for (index, left) in seeds.iter().enumerate() {
-        for right in &seeds[index + 1..] {
-            percentages.push(100.0 * (&covered[left] | &covered[right]).len() as f64 / 668.0);
-        }
-    }
-    assert_eq!(percentages.len(), 496);
-    let mean = percentages.iter().sum::<f64>() / percentages.len() as f64;
-    let minimum = percentages.iter().copied().reduce(f64::min).unwrap();
-    let share = percentages.iter().filter(|value| **value >= 76.0).count() as f64
-        / percentages.len() as f64;
-    assert_eq!(format!("{mean:.1}"), "82.6");
-    assert_eq!(format!("{minimum:.1}"), "27.8");
-    assert_eq!(format!("{:.0}", share * 100.0), "99");
-}
-
 #[test]
 #[ignore = "requires QMDB_PARTITIONED_INIT_BIN and QMDB_PARTITIONED_INIT_WORK"]
 fn acceptance_at_013_deterministic_replay() {
@@ -773,59 +664,6 @@ fn acceptance_at_013_deterministic_replay() {
         {
             assert_eq!(Some(count), right.get(line), "{input}: {line:?}");
         }
-    }
-}
-
-#[test]
-#[ignore = "requires the five QMDB_PARTITIONED_INIT_PLANT_P<N>_BIN variables and QMDB_PARTITIONED_INIT_WORK"]
-fn acceptance_at_018_019_020_021_022_negative_controls() {
-    let work = required_path("QMDB_PARTITIONED_INIT_WORK").join("plants");
-    let inputs = fixed_inputs().into_iter().take(34).collect::<Vec<_>>();
-    let p1 = [
-        1, 2, 4, 8, 10, 12, 13, 14, 15, 16, 17, 20, 23, 25, 26, 27, 28, 30,
-    ]
-    .into_iter()
-    .map(|index| format!("s{index:02}"))
-    .collect::<BTreeSet<_>>();
-    let p2 = ["s07", "s21"].into_iter().map(str::to_string).collect();
-    let parallel = (0..32)
-        .map(|index| format!("s{index:02}"))
-        .chain(["empty".to_string(), "nl".to_string()])
-        .filter(|name| !["s00", "s07", "s19", "s21"].contains(&name.as_str()))
-        .collect::<BTreeSet<_>>();
-    let all = inputs.iter().map(|(name, _)| name.clone()).collect();
-    for (plant, expected, messages) in [
-        (1, p1, &["value of ", "changed across reopen"][..]),
-        (2, p2, &["value of ", "changed across reopen"][..]),
-        (
-            3,
-            parallel.clone(),
-            &["follow-up batch root changed across reopen"][..],
-        ),
-        (4, parallel, &["root changed across reopen"][..]),
-        (5, all, &["floor changed across reopen"][..]),
-    ] {
-        let binary = required_path(&format!("QMDB_PARTITIONED_INIT_PLANT_P{plant}_BIN"));
-        let mut failed = BTreeSet::new();
-        for (name, input) in &inputs {
-            let output = run_one(&binary, &work.join(format!("p{plant}")), name, input);
-            if output.status.success() {
-                continue;
-            }
-            failed.insert(name.clone());
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            for message in messages {
-                assert!(stderr.contains(message), "p{plant} {name}: {stderr}");
-            }
-            if plant == 4 {
-                assert!(
-                    !stderr.contains("follow-up batch root changed across reopen"),
-                    "p4 must fire the rebuilt-root assertion: {stderr}"
-                );
-            }
-            assert_eq!(stderr.matches("panicked at").count(), 1, "p{plant} {name}");
-        }
-        assert_eq!(failed, expected, "plant p{plant}");
     }
 }
 

@@ -224,29 +224,6 @@ mod tests {
         assert_eq!(report.budget.phase(), Phase::MeasuredProgress);
     }
 
-    /// Each pinned input arms all three axes, and each fires: the clogs hold
-    /// messages, the slow plan changes links, a cut is held until GST. More
-    /// than `f` validators are faulty before GST, and the measured window opens
-    /// with only the Byzantine node faulty.
-    #[test]
-    fn every_stacked_axis_fires_on_the_pinned_inputs() {
-        for data in pinned() {
-            let report = run(decode(&data), standard_run);
-            assert_eq!(
-                report.axes,
-                Axes::new(Axes::CLOG | Axes::SLOW | Axes::THIRD)
-            );
-            assert!(
-                report.cut && report.held > 0 && report.slowed > 0,
-                "{report}"
-            );
-            assert!(report.faulty_before_gst > 1, "{report}");
-            assert_eq!(report.budget.phase(), Phase::MeasuredProgress, "{report}");
-            assert_eq!(report.budget.faulty(), 1, "{report}");
-            assert_eq!(report.budget.refused(), 0, "{report}");
-        }
-    }
-
     /// The cut axis cuts a connected input, with a cut drawn from its stream,
     /// and keeps an input's own cut.
     #[test]

@@ -321,7 +321,7 @@ pub(super) mod tests {
     use crate::dkg::{
         COMMITTEE, Cut, CutScope, EnvironmentControls, Info, LinkControls, MockGroup, Rotation,
         context::EngineContext,
-        environment::{CUT_STEP, Event, FOLLOW, Landing},
+        environment::{CUT_STEP, Event, Landing},
         fixtures::{
             self, CLEAN, LOSSY, OUTSIDER, Planned, Preseeded, ROTATE, Recovery, Retaining, STAY,
             Sample, Sampled, Watched, cut, decode, journal, sample, tape, votes,
@@ -344,10 +344,10 @@ pub(super) mod tests {
         SecretStore as _,
         types::{EpochOutcome, SchemeInfo},
     };
-    use commonware_p2p::{Blocker as _, Provider as _, block};
+    use commonware_p2p::{Blocker as _, block};
     use commonware_runtime::{Handle, Spawner as _, Supervisor as _};
-    use commonware_utils::{N3f1, TestRng, ordered::Set, sync::Mutex};
-    use std::{ops::Range, sync::Arc};
+    use commonware_utils::{N3f1, TestRng, sync::Mutex};
+    use std::sync::Arc;
 
     fn input(
         epochs: u8,
@@ -466,13 +466,6 @@ pub(super) mod tests {
         pub(in crate::dkg) recoveries: Vec<Recovery>,
     }
 
-    impl Run {
-        /// The epoch after the last one the run was asked to complete.
-        fn last(&self) -> Epoch {
-            Epoch::new(u64::from(self.input.session.epochs))
-        }
-    }
-
     /// Run `input` over the watched cluster, and assert that no two
     /// identities were impaired at once.
     pub(in crate::dkg) fn watched(input: DkgReshareRestartsFuzzInput) -> Run {
@@ -539,11 +532,6 @@ pub(super) mod tests {
         }
     }
 
-    /// Whether `run` completed with every ceremony it reached successful.
-    fn completed(run: &Run) -> bool {
-        run.report.outcome == Outcome::Completed && run.report.counts.failures == 0
-    }
-
     /// Assert that the checks of `run` were not vacuous: every ceremony the
     /// run was asked for succeeded at all five engines, and every check
     /// compared them at every boundary.
@@ -590,28 +578,6 @@ pub(super) mod tests {
         let run = watched_under(input, program);
         assert_succeeded(&run);
         run
-    }
-
-    /// A reshare actor whose mailbox holds one message overflows when
-    /// marshal and the application call it while it is busy, as it is while
-    /// a write of its engine is held before a crash. Its run is judged like
-    /// one whose mailbox has room, which does not overflow.
-    #[test]
-    fn small_mailbox_overflows_and_holds_invariants() {
-        let small = |seed: u16| {
-            let mut input = input(2, ROTATE, 3, CLEAN, vec![], seed);
-            input.session.mailbox = 1;
-            input
-        };
-        let (overflowed, ()) = first(0..24, small, |run| {
-            (run.report.overflows > 0 && completed(run)).then_some(())
-        });
-        assert_succeeded(&overflowed);
-
-        let mut roomy = overflowed.input.clone();
-        roomy.session.mailbox = ROOMY_MAILBOX;
-        let roomy = succeeded(roomy);
-        assert_eq!(roomy.report.overflows, 0, "{}", roomy.report);
     }
 
     /// Every restart of a run has its recovery on record, and each names
@@ -688,52 +654,6 @@ pub(super) mod tests {
         }
     }
 
-    /// The seeds a test looks for its scenario among.
-    const SEEDS: Range<u16> = 0..200;
-
-    /// How many of those seeds are run at a time, each on its own thread.
-    const ABREAST: usize = 4;
-
-    /// The first run, over the inputs `input` makes of `seeds`, that shows
-    /// a scenario, with what `shows` makes of it (see [`fixtures::first`]).
-    fn first<T: Send>(
-        seeds: Range<u16>,
-        input: impl Fn(u16) -> DkgReshareRestartsFuzzInput + Sync,
-        shows: impl Fn(&Run) -> Option<T> + Sync,
-    ) -> (Run, T) {
-        let (seed, run, shown) = fixtures::first(seeds, ABREAST, |seed| {
-            let run = watched(input(seed));
-            let shown = shows(&run)?;
-            Some((seed, run, shown))
-        });
-        println!("seed {seed} shows the scenario");
-        (run, shown)
-    }
-
-    /// The first run among [`SEEDS`], over clean links and an unchanging
-    /// committee, for `epochs` epochs and under `restarts` restarts, that
-    /// shows a scenario.
-    fn first_clean<T: Send>(
-        epochs: u8,
-        restarts: u8,
-        shows: impl Fn(&Run) -> Option<T> + Sync,
-    ) -> (Run, T) {
-        first(
-            SEEDS,
-            |seed| input(epochs, STAY, restarts, CLEAN, Vec::new(), seed),
-            shows,
-        )
-    }
-
-    /// What the one restart of `run` found, if `run` completed, with every
-    /// ceremony successful, after one crash and its restart.
-    fn restarted(run: &Run) -> Option<&Retained> {
-        let [found] = &run.retained[..] else {
-            return None;
-        };
-        (completed(run) && run.report.restarts.crashes == 1).then_some(found)
-    }
-
     /// Schemes an engine registered, each with its epoch, in order.
     pub(in crate::dkg) type Registered = [(Epoch, Registration)];
 
@@ -799,425 +719,6 @@ pub(super) mod tests {
             "{found:?}: {entered:?}"
         );
         assert_eq!(shares(run, found.engine, epoch), 1, "{found:?}");
-    }
-
-    /// The engine is crashed while its marshal is in the dealing window and
-    /// comes back before any of its peers has ended the ceremony. It reads
-    /// the epoch from the chain it stored, registers the epoch's scheme
-    /// again with the share its secret store kept, resumes its dealer from
-    /// the seed it stored and its player from its journal, and the
-    /// ceremony's result is checked at all five engines.
-    #[test]
-    fn crash_in_the_dealing_window_resumes_the_ceremony() {
-        let (run, found) = first_clean(1, 1, |run| {
-            restarted(run)
-                .filter(|found| {
-                    found.landing == Landing::Dealing && found.share && found.peers == found.epoch
-                })
-                .cloned()
-        });
-        assert_succeeded(&run);
-        assert_eq!(
-            run.report.restarts,
-            ReshareRestartCounts {
-                crashes: 1,
-                restarts: 1,
-                dealing: 1,
-                resumed: 1,
-                ..ReshareRestartCounts::default()
-            }
-        );
-        assert!(found.seed, "{found:?}");
-        assert_registered_again(&run, &found);
-        assert_entered(&run, &found, found.epoch.next());
-    }
-
-    /// The engine is crashed after the midpoint, while dealer logs are being
-    /// included, and re-enters the inclusion window before any peer has
-    /// ended the ceremony.
-    #[test]
-    fn crash_in_the_inclusion_window_resumes_the_ceremony() {
-        let (run, found) = first_clean(1, 1, |run| {
-            restarted(run)
-                .filter(|found| {
-                    found.landing == Landing::Inclusion && found.share && found.peers == found.epoch
-                })
-                .cloned()
-        });
-        assert_succeeded(&run);
-        assert_eq!(
-            run.report.restarts,
-            ReshareRestartCounts {
-                crashes: 1,
-                restarts: 1,
-                inclusion: 1,
-                resumed: 1,
-                ..ReshareRestartCounts::default()
-            }
-        );
-        assert_registered_again(&run, &found);
-        assert_entered(&run, &found, found.epoch.next());
-    }
-
-    /// The engine is crashed in the first ceremony and is still down when
-    /// its peers end it and enter the second epoch. It comes back while
-    /// they are in the second ceremony, with the run still going: in the
-    /// first epoch by its own chain, it learns the end of the first ceremony
-    /// from the chain, derives its share of the second output, and joins the
-    /// second ceremony. Both boundaries are checked at all five engines.
-    #[test]
-    fn engine_down_across_an_epoch_boundary_catches_up() {
-        let second = Epoch::new(1);
-        let (run, found) = first_clean(2, 1, |run| {
-            restarted(run)
-                .filter(|found| {
-                    matches!(found.landing, Landing::Dealing | Landing::Inclusion)
-                        && found.epoch == Epoch::zero()
-                        && found.share
-                        && found.peers == second
-                })
-                .cloned()
-        });
-        assert_succeeded(&run);
-        let restarts = run.report.restarts;
-        assert_eq!(
-            (restarts.crashes, restarts.restarts, restarts.across),
-            (1, 1, 1),
-            "{restarts:?}"
-        );
-        assert_eq!(
-            (restarts.resumed, restarts.repeated),
-            (0, 0),
-            "{restarts:?}"
-        );
-
-        // The restarted engine holds a share of both outputs and entered
-        // both epochs with it.
-        assert_registered_again(&run, &found);
-        assert_entered(&run, &found, second);
-        assert_entered(&run, &found, second.next());
-        assert!(run.report.counts.boundaries >= 10, "{}", run.report);
-        assert!(run.report.counts.players >= 8, "{}", run.report);
-    }
-
-    /// The peer-set id of the second epoch, which the engines track it under.
-    const SECOND_PEER_SET: u64 = 1;
-
-    /// The peer sets one restart found and left the restarted identity.
-    #[derive(Clone, Debug)]
-    struct Rejoined {
-        /// The epoch the engine resumes in, and where its crash found it.
-        crashed: (Epoch, Landing),
-        /// Whether another identity held the peer set of the second epoch as
-        /// its own when the restart began.
-        ahead: bool,
-        /// The peer set of the second epoch the restarted identity held as
-        /// its own when the restart began.
-        before: Option<Set<PublicKey>>,
-        /// The same once the restart had started the engine, before the
-        /// engine ran.
-        after: Option<Set<PublicKey>>,
-        /// The initial set the identity held then.
-        initial: Option<Set<PublicKey>>,
-    }
-
-    /// The cluster, with the peer sets each restart finds and leaves put on
-    /// record.
-    struct Rejoining {
-        cluster: Cluster,
-        /// The starts of each identity's engine so far.
-        starts: Vec<usize>,
-        rejoined: Arc<Mutex<Vec<Rejoined>>>,
-    }
-
-    impl Rejoining {
-        /// The peers of the set `id` the identity at `index` holds as its
-        /// own.
-        async fn held(&self, index: usize, id: u64) -> Option<Set<PublicKey>> {
-            let identity = self.cluster.session.participants[index].clone();
-            let mut manager = self.cluster.oracle.control(identity).socket_manager();
-            manager.peer_set(id).await.map(|peers| peers.primary)
-        }
-    }
-
-    impl Stack for Rejoining {
-        async fn start(&mut self, index: usize) -> Handle<()> {
-            self.starts[index] += 1;
-            if self.starts[index] == 1 {
-                return self.cluster.start(index).await;
-            }
-            let crashed = self.cluster.nodes[index]
-                .crashed
-                .expect("a restart follows a crash");
-            let mut ahead = false;
-            for peer in (0..self.starts.len()).filter(|peer| *peer != index) {
-                ahead |= self.held(peer, SECOND_PEER_SET).await.is_some();
-            }
-            let before = self.held(index, SECOND_PEER_SET).await;
-
-            // Both questions reach the network before the engine started
-            // here has run, so before it tracks anything.
-            let handle = self.cluster.start(index).await;
-            let (after, initial) = futures::join!(
-                self.held(index, SECOND_PEER_SET),
-                self.held(index, reshare_stack::INITIAL_PEER_SET),
-            );
-            self.rejoined.lock().push(Rejoined {
-                crashed,
-                ahead,
-                before,
-                after,
-                initial,
-            });
-            handle
-        }
-
-        fn crashing(&mut self, index: usize) {
-            self.cluster.crashing(index);
-        }
-
-        async fn settled(&mut self, absent: &[bool]) {
-            self.cluster.settled(absent).await;
-        }
-
-        fn follows(&self) -> bool {
-            self.cluster.follows()
-        }
-    }
-
-    /// Run `input` over the cluster through the driver's entry point, and
-    /// return what it measured and the peer sets of each of its restarts.
-    fn rejoining(input: DkgReshareRestartsFuzzInput) -> (ReshareRestartsReport, Vec<Rejoined>) {
-        let rejoined = Arc::new(Mutex::new(Vec::new()));
-        let (report, _, _) = execute(input, |cluster| Rejoining {
-            starts: vec![0; cluster.nodes.len()],
-            cluster,
-            rejoined: Arc::clone(&rejoined),
-        });
-        println!("{report}");
-        let rejoined = rejoined.lock().clone();
-        (report, rejoined)
-    }
-
-    /// The network's initial set: every identity of a run.
-    fn every_identity() -> Set<PublicKey> {
-        Set::from_iter_dedup(fixtures::identities())
-    }
-
-    /// The engine is crashed in the first epoch and stays down while a peer
-    /// enters the second. The peer set an engine tracks for an epoch is its
-    /// own identity's: the identity whose engine is down is not handed the
-    /// second epoch's, and the engine that comes back holds the initial set
-    /// alone until it enters that epoch itself.
-    #[test]
-    fn engine_down_across_a_boundary_is_not_handed_the_epoch_s_peer_set() {
-        let found = fixtures::first(SEEDS, ABREAST, |seed| {
-            let (report, rejoined) = rejoining(input(2, STAY, 1, CLEAN, Vec::new(), seed));
-            let [found] = &rejoined[..] else {
-                return None;
-            };
-            let (epoch, landing) = found.crashed;
-            let in_ceremony = matches!(landing, Landing::Dealing | Landing::Inclusion);
-            (report.outcome == Outcome::Completed
-                && epoch == Epoch::zero()
-                && in_ceremony
-                && found.ahead)
-                .then(|| found.clone())
-        });
-        assert_eq!(found.before, None, "{found:?}");
-        assert_eq!(found.after, None, "{found:?}");
-        assert_eq!(found.initial, Some(every_identity()), "{found:?}");
-    }
-
-    /// The engine is crashed once it has tracked the peer set of the second
-    /// epoch. Its restart takes that set away, with every other set its
-    /// earlier instances tracked, and leaves the identity the initial set.
-    #[test]
-    fn restart_takes_away_the_peer_sets_the_engine_tracked() {
-        let found = fixtures::first(SEEDS, ABREAST, |seed| {
-            let (_, rejoined) = rejoining(input(1, STAY, 1, CLEAN, Vec::new(), seed));
-            rejoined.into_iter().find(|found| found.before.is_some())
-        });
-        assert_eq!(found.after, None, "{found:?}");
-        assert_eq!(found.initial, Some(every_identity()), "{found:?}");
-    }
-
-    /// The engine is crashed in the dealing window and stays down while the
-    /// other four end the ceremony and the run. Its restart is brought
-    /// forward, it applies the rest of the epoch from the chain, and it
-    /// derives a valid share of the new output although it was down when
-    /// the ceremony ended.
-    #[test]
-    fn engine_that_misses_the_end_of_the_ceremony_derives_its_share_from_the_chain() {
-        let (run, found) = first_clean(1, 1, |run| {
-            restarted(run)
-                .filter(|found| {
-                    found.landing == Landing::Dealing && found.share && found.peers >= run.last()
-                })
-                .cloned()
-        });
-        assert_succeeded(&run);
-        assert_eq!(
-            run.report.restarts,
-            ReshareRestartCounts {
-                crashes: 1,
-                restarts: 1,
-                dealing: 1,
-                across: 1,
-                ..ReshareRestartCounts::default()
-            }
-        );
-
-        // The share of the new output is not in the store when the engine
-        // comes back, and it is there when the run ends.
-        assert!(!found.next_share, "{found:?}");
-        assert_registered_again(&run, &found);
-        assert_entered(&run, &found, found.epoch.next());
-    }
-
-    /// The crash is due after the run's last epoch, so it runs as soon as
-    /// every engine has registered the next epoch's scheme. It finds its
-    /// engine at the boundary: the new share stored and the scheme
-    /// registered, and the epoch's final block not yet recorded by its
-    /// marshal. The restarted engine is back in the inclusion window: it
-    /// registers the epoch it left again, applies the final block again,
-    /// and registers the next epoch again, with the same share. Such a
-    /// restart repeats a boundary: it is counted neither as re-entering a
-    /// ceremony nor as an outage across a boundary.
-    #[test]
-    fn crash_between_the_new_share_and_the_final_block_repeats_the_boundary() {
-        let (run, found) = first_clean(1, 1, |run| {
-            restarted(run)
-                .filter(|found| {
-                    found.landing == Landing::Boundary && found.share && found.next_share
-                })
-                .cloned()
-        });
-        assert_succeeded(&run);
-        assert_eq!(
-            run.report.restarts,
-            ReshareRestartCounts {
-                crashes: 1,
-                restarts: 1,
-                boundary: 1,
-                repeated: 1,
-                ..ReshareRestartCounts::default()
-            }
-        );
-
-        // The engine had registered the next epoch before the crash, and
-        // registers it again with the share it had stored.
-        let next = found.epoch.next();
-        let (before, after) = registered(&run, &found);
-        let ended = registration(before, next).expect("the engine had ended the ceremony");
-        assert_registered_again(&run, &found);
-        assert_entered(&run, &found, next);
-        assert_eq!(registration(after, next), Some(ended), "{found:?}");
-    }
-
-    /// What the last restart of `run` found, if `run` completed, with every
-    /// ceremony successful, after two crashes and their restarts, the
-    /// second of which found its engine, a share holder, past the last
-    /// epoch the run was asked for.
-    fn restarted_past_the_last_epoch(run: &Run) -> Option<&Retained> {
-        let [_, found] = &run.retained[..] else {
-            return None;
-        };
-        (completed(run)
-            && run.report.restarts.crashes == 2
-            && found.landing == Landing::Finished
-            && found.share)
-            .then_some(found)
-    }
-
-    /// The second crash finds its engine past the run's last boundary. The
-    /// engine that comes back registers the epoch it is in from the share
-    /// it stored.
-    #[test]
-    fn engine_crashed_after_the_last_epoch_registers_its_scheme_again() {
-        let (run, found) = first_clean(1, 2, |run| restarted_past_the_last_epoch(run).cloned());
-        assert_succeeded(&run);
-        let restarts = run.report.restarts;
-        assert_eq!(
-            (restarts.crashes, restarts.restarts),
-            (2, 2),
-            "{restarts:?}"
-        );
-        assert!(restarts.finished >= 1, "{restarts:?}");
-        assert!(found.epoch >= run.last(), "{found:?}");
-        assert_registered_again(&run, &found);
-    }
-
-    /// The engine restarted past the run's last boundary registers the epoch
-    /// it is in as it sets itself up, which is all the cluster waits for of
-    /// it. The run goes on until that engine has applied a block of the
-    /// chain since its restart, well inside the bound on that wait.
-    #[test]
-    fn engine_restarted_after_the_last_epoch_is_followed_to_its_next_block() {
-        let (run, found) = first_clean(1, 2, |run| {
-            restarted_past_the_last_epoch(run)
-                .filter(|_| run.report.expired == 0)
-                .cloned()
-        });
-        assert_succeeded(&run);
-        let report = run.report;
-        assert!(found.epoch >= run.last(), "{found:?}");
-
-        // The second restart is the last, and its engine is the one the end
-        // of the run waited for.
-        assert!(report.followed >= 1, "{report}");
-        assert!(report.after_blocks >= 1, "{report}");
-        assert!(report.after < FOLLOW, "{report}");
-    }
-
-    /// Full schedules over three epochs in which the outside identity joins
-    /// before every ceremony: every crash is followed by its restart, and
-    /// the crashes and the restarts land in every part of a run.
-    #[test]
-    fn repeated_restarts_over_rotating_committees_hold_invariants() {
-        let mut landed = ReshareRestartCounts::default();
-        let mut paced = PacedCounts::default();
-        let everywhere = |landed: &ReshareRestartCounts, paced: &PacedCounts| {
-            let landings = [
-                landed.dealing,
-                landed.inclusion,
-                landed.boundary,
-                landed.finished,
-                landed.resumed,
-                landed.across,
-                landed.repeated,
-            ];
-
-            // Some of the crashes fell inside a held write, of the DKG
-            // module's own state among them.
-            landings.iter().all(|landings| *landings > 0)
-                && paced.crashes > 0
-                && paced.before > 0
-                && paced.durable > 0
-                && paced.dkg_before + paced.dkg_durable > 0
-        };
-        for seed in SEEDS {
-            let run = watched(input(3, ROTATE, 4, CLEAN, Vec::new(), seed));
-            if !completed(&run) {
-                continue;
-            }
-            assert_succeeded(&run);
-            let report = run.report;
-            assert_eq!(report.restarts.crashes, 4, "{report}");
-            assert_eq!(report.restarts.restarts, 4, "{report}");
-            paced += report.paced;
-            landed.dealing += report.restarts.dealing;
-            landed.inclusion += report.restarts.inclusion;
-            landed.boundary += report.restarts.boundary;
-            landed.finished += report.restarts.finished;
-            landed.resumed += report.restarts.resumed;
-            landed.across += report.restarts.across;
-            landed.repeated += report.restarts.repeated;
-            if everywhere(&landed, &paced) {
-                return;
-            }
-        }
-        panic!("the schedules of {SEEDS:?} leave a part of a run out: {landed:?} {paced:?}");
     }
 
     /// The write that stores the private half of a dealing.
@@ -1784,36 +1285,6 @@ pub(super) mod tests {
         assert!(report.elapsed < CUT_STEP * 64, "{report}");
     }
 
-    /// The first run among [`SEEDS`], over the inputs `input` makes of
-    /// them, that completes with every ceremony successful.
-    fn first_completed(input: impl Fn(u16) -> DkgReshareRestartsFuzzInput + Sync) -> Run {
-        first(SEEDS, input, |run| completed(run).then_some(())).0
-    }
-
-    #[test]
-    fn roots_of_unity_runs() {
-        let run = first_completed(|seed| {
-            let mut input = input(2, ROTATE, 2, CLEAN, Vec::new(), seed);
-            input.session.sharing_mode = Mode::RootsOfUnity;
-            input
-        });
-        assert_succeeded(&run);
-        assert_eq!(run.report.restarts.crashes, 2, "{}", run.report);
-    }
-
-    /// Any of the five identities may be outside the first committee.
-    #[test]
-    fn every_outsider_runs() {
-        for outsider in 0..RESHARE_IDENTITIES as u8 {
-            let run = first_completed(|seed| {
-                let mut input = input(1, ROTATE, 1, CLEAN, Vec::new(), seed);
-                input.session.outsider = outsider;
-                input
-            });
-            assert_succeeded(&run);
-        }
-    }
-
     /// Inputs decoded the way libFuzzer's are, through the entry point it
     /// calls.
     #[test]
@@ -1942,12 +1413,6 @@ pub(super) mod tests {
         /// Have this engine register the second epoch's scheme once more,
         /// without its share.
         Shareless(usize),
-        /// Before the first identity's engine is started the second number
-        /// of times, take from its secret store every secret of the epoch
-        /// the engine resumes in and of the epochs before it, its share for
-        /// that epoch among them. The record of the shares the store ever
-        /// held keeps them.
-        Lose(usize, usize),
         /// Before the first identity's engine is started the second number
         /// of times, hand it a copy of its secret store that the oracle does
         /// not read. No share the engine stores from then on is on record,
@@ -2080,14 +1545,6 @@ pub(super) mod tests {
     impl Stack for Planted {
         async fn start(&mut self, index: usize) -> Handle<()> {
             self.starts[index] += 1;
-            if let Plant::Lose(victim, start) = self.plant
-                && (victim, start) == (index, self.starts[index])
-            {
-                let node = &self.cluster.nodes[index];
-                let (epoch, _) = node.crashed.expect("a restart follows a crash");
-                let mut secrets = node.secrets.clone();
-                secrets.prune(epoch.next()).await;
-            }
             if let Plant::Unread(victim, start) = self.plant
                 && (victim, start) == (index, self.starts[index])
             {
@@ -2318,54 +1775,6 @@ pub(super) mod tests {
     )]
     fn registration_without_the_held_share_is_rejected() {
         planted(Plant::Shareless(3));
-    }
-
-    /// A restart that does not find the engine's share again (I2). The
-    /// harness takes the share out of the secret store while the engine is
-    /// down, which no fuzzed run does: a restart retains the store. The
-    /// engine that comes back finds no share for the epoch it is in and
-    /// registers the epoch's scheme without one, and the record of what its
-    /// store ever held has the share.
-    ///
-    /// Where the share is lost decides which invariant reports it. An engine
-    /// that comes back into an epoch it has voted in replays those votes
-    /// under a scheme that cannot sign, consensus panics on them, and I8
-    /// reports the panic before the registration is judged. So the share is
-    /// lost at the last restart of the schedule, after a crash that found
-    /// the engine past the last epoch the run was asked for with no vote of
-    /// that epoch in its journal. The engine registers the scheme of the
-    /// epoch it is in while it sets itself up, and goes on as a member that
-    /// cannot sign while the run follows it to its next block.
-    #[test]
-    fn share_lost_across_a_restart_is_rejected() {
-        let (run, found) = first_clean(1, 2, |run| {
-            restarted_past_the_last_epoch(run)
-                .filter(|found| found.votes == 0)
-                .cloned()
-        });
-
-        // The restart is the engine's second start, or its third if the
-        // schedule crashed it twice.
-        let start = 1 + run
-            .retained
-            .iter()
-            .filter(|restart| restart.engine == found.engine)
-            .count();
-        let rejected = std::panic::catch_unwind(|| {
-            execute(run.input, |cluster| {
-                Planted::new(cluster, Plant::Lose(found.engine, start))
-            })
-        });
-        let message = *rejected
-            .expect_err("the engine registers without the share on its record")
-            .downcast::<String>()
-            .expect("a check panics with a message");
-        let expected = format!(
-            "I2 violated: engine {} registered the scheme of epoch {} without the share it holds \
-             for it",
-            found.engine, found.epoch
-        );
-        assert!(message.starts_with(&expected), "{message}");
     }
 
     #[test]

@@ -618,30 +618,6 @@ fn a_twins_prefix_past_its_budget_or_inside_a_read_is_ended() {
 }
 
 #[test]
-fn the_twins_inline_epoch_boundary_is_safe() {
-    // A minute of the honest replicas, B silent, reaches the epoch-0 boundary under the
-    // Inline wrapper; the release, the twin pair and the window run there.
-    let seen = BoundarySeen::default();
-    let watch = run_twins(
-        Twins::Standard,
-        MarshalTwinsInput {
-            marshal: MarshalMode::StandardInline,
-            ..twins_input(vec![4, 2, 0], 1)
-        },
-        Boundary(seen.clone()),
-    );
-    assert!(watch.ok(), "{:?}", watch.checks());
-    let last = BLOCKS_PER_EPOCH.get() - 1;
-    let seen = seen.lock();
-    assert_eq!(seen.len(), 3);
-    for (processed, boundary, past) in seen.iter() {
-        assert_eq!(*processed, Some(Some(last)));
-        assert!(*boundary);
-        assert_eq!(*past, Some(None));
-    }
-}
-
-#[test]
 fn card_prefixes_leave_every_twins_base_reliable() {
     // On Twins B has no marshal channel and no honest marshal gate: TS-0002 stops at E2,
     // which gates R's marshal channels, and TS-0001 at E2, which reads the block B

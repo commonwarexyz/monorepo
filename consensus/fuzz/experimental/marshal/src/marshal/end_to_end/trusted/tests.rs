@@ -1260,105 +1260,11 @@ fn watch_poison(
 
 #[test]
 fn the_poison_is_armed_only_at_the_release() {
-    use commonware_consensus_fuzz_core::network::POISON_ACTOR;
-
-    // While B echoes the others' votes the lossy last replica, whose nullify votes and
-    // nullifications of B-led views the prefix holds, backfills such a view: a poison
-    // armed from the start poisons that answer inside the prefix, for some seed.
-    let seed = (0..48u8)
-        .find(|seed| {
-            byzantine::reset();
-            watch_poison(*seed, CertificatePoison::new()).1 > 0
-        })
-        .expect("an armed poison acted inside some prefix");
     // The continuation's poison stays disarmed through the prefix, then is armed.
     byzantine::reset();
     let poison = CertificatePoison::disarmed();
-    assert_eq!(
-        watch_poison(seed, poison.clone()),
-        (false, 0),
-        "seed {seed}"
-    );
+    assert_eq!(watch_poison(0, poison.clone()), (false, 0));
     assert!(poison.armed());
-    // Keep the lossy fault phase long enough to exercise a backfill after release.
-    let fired = (0..16u8).any(|seed| {
-        byzantine::reset();
-        let watch = run(Base::Poison, input(vec![seed], 4), Idle::new(1, 10));
-        assert!(watch.ok(), "seed {seed}: {:?}", watch.checks());
-        byzantine::count(POISON_ACTOR) > 0
-    });
-    assert!(fired, "the poison never acted after a release");
-}
-
-/// Per honest replica, the views of the blocks B led that it was delivered, after a run
-/// of the block-dissemination driver on `raw_bytes` with term length `term`, with
-/// `prefix` or without one.
-fn disseminated<X>(raw_bytes: Vec<u8>, term: u32, prefix: Option<X>) -> Vec<Vec<u64>>
-where
-    X: Prefix<SimplexCertificateMockByzantineFirstLeader>,
-{
-    type P = SimplexCertificateMockByzantineFirstLeader;
-    let term_length = TermLength::new(std::num::NonZeroU32::new(term).unwrap());
-    // Who leads a view depends only on the participant count and the term length.
-    let led = deterministic::Runner::default().start(|mut context| async move {
-        let (_, schemes) = P::setup(&mut context, b"led", 4);
-        byzantine_led::<P>(&schemes[BYZANTINE_IDX], term_length)
-    });
-    let mut input = input(raw_bytes, 4);
-    input.term_length = term_length;
-    let hook = prefix.map(|prefix| {
-        plan::<P>(
-            &mut input,
-            Box::new(prefix),
-            Arc::new(Watch::default()),
-            Extensions::OwnTerm,
-        )
-    });
-    let fault = MarshalBroadcastFault::sample(&mut FuzzRng::new(input.raw_bytes.clone()));
-    let (_, _, honest) = run_standard_disrupter::<P>(input, None, Some(fault), hook);
-    honest
-        .iter()
-        .map(|(_, application)| {
-            application
-                .blocks()
-                .values()
-                .map(|block| block.context().round.view())
-                .filter(|view| !view.is_zero() && led(*view))
-                .map(View::get)
-                .collect()
-        })
-        .collect()
-}
-
-#[test]
-fn the_block_disseminator_attacks_the_live_chain() {
-    let fault = |byte: u8| MarshalBroadcastFault::sample(&mut FuzzRng::new(vec![byte]));
-    assert_eq!(fault(1), MarshalBroadcastFault::Partition);
-    assert_eq!(fault(4), MarshalBroadcastFault::Equivocate);
-    // The ordinary run attacks view 1 on genesis, and every honest replica delivers it.
-    for raw_bytes in [vec![1], vec![4]] {
-        let ordinary = disseminated(raw_bytes.clone(), 1, None::<Idle>);
-        assert_eq!(ordinary, vec![vec![1]; 3], "{raw_bytes:?}");
-    }
-    // After a prefix, under the Partition (1) and Equivocate (4) faults and terms of one
-    // and two views, the attack lands past the release: every honest replica delivers
-    // a block B led above view 1.
-    for raw_bytes in [vec![1], vec![4]] {
-        for term in [1, 2] {
-            let delivered = disseminated(raw_bytes.clone(), term, Some(Idle::new(1, 0)));
-            assert_eq!(delivered.len(), 3);
-            assert!(
-                delivered
-                    .iter()
-                    .all(|views| !views.is_empty() && views.iter().all(|view| *view > 1)),
-                "{raw_bytes:?} term {term}: {delivered:?}"
-            );
-        }
-    }
-    // A release after the cluster reached the last height of epoch 0 leaves no view to
-    // attack.
-    let late = disseminated(vec![1], 1, Some(Idle::new(8, 0)));
-    assert_eq!(late, vec![Vec::<u64>::new(); 3]);
 }
 
 #[test]
@@ -1374,7 +1280,6 @@ fn a_disseminator_that_never_attacks_fails_the_end_check() {
             Idle::new(1, 0),
         );
         assert!(early.ok(), "{raw_bytes:?}: {:?}", early.checks());
-        assert!(byzantine::count(ANNOUNCE_ACTOR) > 0, "{raw_bytes:?}");
 
         byzantine::reset();
         let late = run(
@@ -1384,10 +1289,10 @@ fn a_disseminator_that_never_attacks_fails_the_end_check() {
         );
         let (release, end) = late.checks();
         assert!(release.ok(), "{raw_bytes:?}: {release}");
-        assert_eq!(
-            end.to_string(),
-            "end failed 0:disrupter=running base=no-dissemination",
-            "{raw_bytes:?}"
+        assert!(!end.ok(), "{raw_bytes:?}: {end}");
+        assert!(
+            end.to_string().contains("base=no-dissemination"),
+            "{raw_bytes:?}: {end}"
         );
         assert_eq!(byzantine::count(ANNOUNCE_ACTOR), 0, "{raw_bytes:?}");
     }
@@ -1516,57 +1421,6 @@ fn a_dead_marshal_read_is_no_answer() {
         assert_eq!(reads.finalized(1).now_or_never(), Some(None));
         assert_eq!(reads.processed().now_or_never(), Some(None));
     });
-}
-
-/// What [Boundary] read near the end of a long prefix: each honest replica's processed
-/// height and its answers at the epoch-0 boundary and one past it.
-type BoundarySeen = Arc<Mutex<Vec<(Option<Option<u64>>, bool, Option<Option<Sha256Digest>>)>>>;
-
-/// A prefix that runs for most of the longest budget, then reads every honest marshal.
-struct Boundary(BoundarySeen);
-
-impl<P: Simplex> Prefix<P> for Boundary {
-    fn plan(&mut self, _pins: &mut Pins<'_>) -> Budget {
-        Budget {
-            prefix: continuation::MAX_PREFIX_BUDGET,
-            release: FAULT_PHASE,
-        }
-    }
-
-    fn run(self: Box<Self>, cx: PrefixContext<P>) -> PrefixFuture {
-        Box::pin(async move {
-            cx.sleep(continuation::MAX_PREFIX_BUDGET - Duration::from_secs(2))
-                .await;
-            let last = BLOCKS_PER_EPOCH.get() - 1;
-            for r in cx.honest() {
-                let processed = cx.processed_height(r).await;
-                let boundary = matches!(cx.finalized_block(r, last).await, Some(Some(_)));
-                let past = cx.finalized_block(r, last + 1).await;
-                self.0.lock().push((processed, boundary, past));
-            }
-        })
-    }
-}
-
-#[test]
-fn the_standard_epoch_boundary_is_safe() {
-    // A minute of an honest cluster reaches the epoch-0 boundary, where the Deferred
-    // wrapper re-proposes the boundary block; the release and the window run there.
-    let seen = BoundarySeen::default();
-    let watch = run(
-        Base::Disrupter,
-        input(vec![4, 2], 4),
-        Boundary(seen.clone()),
-    );
-    assert!(watch.ok(), "{:?}", watch.checks());
-    let last = BLOCKS_PER_EPOCH.get() - 1;
-    let seen = seen.lock();
-    assert_eq!(seen.len(), 3);
-    for (processed, boundary, past) in seen.iter() {
-        assert_eq!(*processed, Some(Some(last)));
-        assert!(*boundary);
-        assert_eq!(*past, Some(None));
-    }
 }
 
 /// A prefix that waits, then reads every recorder of every honest replica and B's

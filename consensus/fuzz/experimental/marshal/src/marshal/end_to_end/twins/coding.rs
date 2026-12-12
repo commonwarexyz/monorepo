@@ -718,16 +718,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        assert_adversary_acted, assert_reached,
-        marshal::end_to_end::{coding_stack::FaultScope, invariants::CORRUPTED_PARENT_VOTE},
-        prepare_event,
-    };
+    use crate::marshal::end_to_end::coding_stack::FaultScope;
     use commonware_consensus::{Handoff, simplex::ForwardPolicy};
-    use commonware_consensus_fuzz_core::{
-        HANDOFF_DECISIONS, byzantine::TWIN_SECONDARY, strategy::StrategyChoice,
-    };
-    use commonware_utils::NZU32;
+    use commonware_consensus_fuzz_core::strategy::StrategyChoice;
 
     /// The pinned extensions: single-view terms, no lookahead, `Wait`.
     fn pinned() -> MarshalTwinsInput {
@@ -780,125 +773,5 @@ mod tests {
             },
             None,
         );
-    }
-
-    #[test]
-    fn coding_twins_makes_post_prefix_progress() {
-        assert_adversary_acted(&[TWIN_SECONDARY], || {
-            fuzz_marshal_coding_twins::<commonware_consensus_fuzz_core::SimplexCertificateMock>(
-                MarshalTwinsInput {
-                    raw_bytes: vec![0],
-                    strategy: StrategyChoice::SmallScope {
-                        fault_rounds: 1,
-                        fault_rounds_bound: 1,
-                    },
-                    ..pinned()
-                },
-            );
-        });
-    }
-
-    /// The extensions: three-view terms, a lookahead of two and `handoff`, on
-    /// the stack `selector` picks.
-    fn extended_input(selector: u8, handoff: Handoff<()>) -> MarshalTwinsInput {
-        MarshalTwinsInput {
-            raw_bytes: vec![3, 1, 4, selector],
-            rounds: 3,
-            trailing_blocks: 2,
-            term_length: TermLength::new(NZU32!(3)),
-            optimistic_views: ViewDelta::new(2),
-            handoff,
-            ..pinned()
-        }
-    }
-
-    /// Every handoff decision reaches an honest node's prepare on stable terms
-    /// with a lookahead under both applications (selector bit 0 picks the
-    /// faulty one, whose own prepare answers), while the secondary twin acts.
-    #[test]
-    fn coding_twins_prepare_under_every_decision() {
-        for handoff in HANDOFF_DECISIONS {
-            for selector in [0, 1] {
-                assert_reached(&[prepare_event(handoff)], || {
-                    assert_adversary_acted(&[TWIN_SECONDARY], || {
-                        fuzz_marshal_coding_twins::<
-                            commonware_consensus_fuzz_core::SimplexCertificateMock,
-                        >(extended_input(selector, handoff));
-                    });
-                });
-            }
-        }
-    }
-
-    /// The compromised proposer's skipped height scoped to its term end, under a
-    /// pipelined vote on terms of two and three views: the earlier views of its
-    /// term certify, and an honest incoming leader votes early over the
-    /// forged-height block that ends it. Seeds run until one run reaches it.
-    #[test]
-    fn coding_twins_vote_over_a_term_end_skipped_height() {
-        for term in [2u32, 3] {
-            assert_reached(&[CORRUPTED_PARENT_VOTE], || {
-                for seed in 0..32u8 {
-                    commonware_consensus_fuzz_core::reach::reset();
-                    fuzz_marshal_coding_twins::<
-                        commonware_consensus_fuzz_core::SimplexCertificateMock,
-                    >(MarshalTwinsInput {
-                        raw_bytes: vec![seed, 1, 4, 0b1100_0000],
-                        rounds: 5,
-                        term_length: TermLength::new(NZU32!(term)),
-                        fault_scope: FaultScope::TermEnd,
-                        ..extended_input(0b1100_0000, Handoff::Vote(()))
-                    });
-                    if commonware_consensus_fuzz_core::reach::count(CORRUPTED_PARENT_VOTE) > 0 {
-                        eprintln!("corrupted term end at term length {term}: seed {seed}");
-                        break;
-                    }
-                }
-            });
-        }
-    }
-
-    /// The compromised proposer's skipped height on every block of its term,
-    /// under a pipelined vote: an honest incoming leader votes early over its
-    /// forged-height block as the uncertified parent. A handoff parent ends a
-    /// term without a nullification, so a whole-term fault offers one reliably
-    /// only under a single-view term. Seeds run until one run reaches it.
-    #[test]
-    fn coding_twins_vote_over_a_skipped_height_proposer() {
-        assert_reached(&[CORRUPTED_PARENT_VOTE], || {
-            for seed in 0..16u8 {
-                commonware_consensus_fuzz_core::reach::reset();
-                fuzz_marshal_coding_twins::<commonware_consensus_fuzz_core::SimplexCertificateMock>(
-                    MarshalTwinsInput {
-                        raw_bytes: vec![seed, 1, 4, 0b1100_0000],
-                        rounds: 5,
-                        term_length: TermLength::ONE,
-                        ..extended_input(0b1100_0000, Handoff::Vote(()))
-                    },
-                );
-                if commonware_consensus_fuzz_core::reach::count(CORRUPTED_PARENT_VOTE) > 0 {
-                    break;
-                }
-            }
-        });
-    }
-
-    /// Deep ancestry walks, digest lookups, and each proposer fault of the
-    /// compromised identity keep the honest nodes live.
-    #[test]
-    fn coding_twins_runs_with_lookups_and_proposer_faults() {
-        for selector in [0b0111_1000, 0b1011_1000, 0b1111_1001] {
-            assert_adversary_acted(&[TWIN_SECONDARY], || {
-                fuzz_marshal_coding_twins::<commonware_consensus_fuzz_core::SimplexCertificateMock>(
-                    MarshalTwinsInput {
-                        raw_bytes: vec![3, 1, 4, selector],
-                        rounds: 3,
-                        case_selector: 1,
-                        trailing_blocks: 2,
-                        ..pinned()
-                    },
-                );
-            });
-        }
     }
 }

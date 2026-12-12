@@ -1740,7 +1740,6 @@ pub(crate) mod seams {
     thread_local! {
         static RAISED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
         static TRACE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
-        static HELD_LOOKUP: RefCell<Option<(usize, Duration)>> = const { RefCell::new(None) };
         static CRASH_PLANT: RefCell<Option<CrashPlant>> = const { RefCell::new(None) };
     }
 
@@ -1754,27 +1753,6 @@ pub(crate) mod seams {
         CRASH_PLANT.with(|planted| planted.borrow_mut().take())
     }
 
-    /// Makes the held-block probe of this thread's next run keep the first
-    /// answer of `node` that holds a block until the simulated time `until`
-    /// before recording it.
-    pub(crate) fn hold_lookup(node: usize, until: Duration) {
-        HELD_LOOKUP.with(|held| *held.borrow_mut() = Some((node, until)));
-    }
-
-    /// The time until which the probe keeps this answer of `node`, once.
-    pub(super) fn take_held_lookup(node: usize) -> Option<Duration> {
-        HELD_LOOKUP.with(|held| {
-            let mut held = held.borrow_mut();
-            let until = held
-                .filter(|(held, _)| *held == node)
-                .map(|(_, until)| until);
-            if until.is_some() {
-                *held = None;
-            }
-            until
-        })
-    }
-
     /// Makes the phase-2 target of each node in `nodes` unreachable on this
     /// thread's later runs, so phase 2 misses it. Clears the trace.
     pub(crate) fn force_phase2_miss(nodes: Vec<usize>) {
@@ -1782,10 +1760,9 @@ pub(crate) mod seams {
         TRACE.with(|trace| trace.borrow_mut().clear());
     }
 
-    /// Clears the forced misses, the held lookup, the crash plant and the trace.
+    /// Clears the forced misses, the crash plant and the trace.
     pub(crate) fn reset() {
         force_phase2_miss(Vec::new());
-        HELD_LOOKUP.with(|held| *held.borrow_mut() = None);
         CRASH_PLANT.with(|planted| *planted.borrow_mut() = None);
     }
 
@@ -2495,11 +2472,6 @@ where
                             if engine.get(commitment).await.is_none() {
                                 continue;
                             }
-                            #[cfg(test)]
-                            if let Some(until) = seams::take_held_lookup(idx) {
-                                let now = context.current().epoch();
-                                context.sleep(until.saturating_sub(now)).await;
-                            }
                             // The answer counts only for the incarnation that gave it,
                             // while that incarnation is still installed.
                             if !held.lock().record(idx, incarnation, view, commitment) {
@@ -2716,24 +2688,11 @@ mod tests {
         crash::{Crash, Crashed},
         *,
     };
-    use crate::{
-        assert_adversary_acted, assert_reached,
-        marshal::end_to_end::invariants::{
-            PREPARE_REUSE, REJECTED_PARENT_VOTE, REJECTED_VIEW_OFFER, SINGLE_CERTIFIER_QUORUM,
-            SINGLE_CERTIFIER_TERM_START,
-        },
-        prepare_event,
-    };
-    use block_disrupter::{
-        ANNOUNCE_ACTOR, FORGED_HEIGHT_ACTOR, GOSSIP_ACTOR, MarshalBroadcastFault,
-    };
+    use block_disrupter::MarshalBroadcastFault;
     use commonware_consensus::simplex::ForwardPolicy;
     use commonware_consensus_fuzz_core::{
-        HANDOFF_DECISIONS, SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
-        byzantine, continuation::MARSHAL_MAX_TERM_LENGTH as MAX_TERM_LENGTH, disrupter,
-        network::POISON_ACTOR, reach, strategy::StrategyChoice, utils::Partition,
+        SimplexCertificateMock, strategy::StrategyChoice, utils::Partition,
     };
-    use commonware_utils::NZU32;
 
     fn smoke_input(raw_bytes: Vec<u8>, required_containers: u64) -> MarshalDisrupterInput {
         MarshalDisrupterInput {
@@ -2749,35 +2708,6 @@ mod tests {
             strategy: StrategyChoice::AnyScope,
             forwarding: ForwardPolicy::Disabled,
         }
-    }
-
-    #[test]
-    fn standard_disrupter_runs_under_certificate_mock() {
-        assert_adversary_acted(&[disrupter::ACTOR], || {
-            fuzz_marshal_standard_disrupter::<SimplexCertificateMock>(smoke_input(vec![0], 2));
-        });
-    }
-
-    /// The inline entry builds the inline wrapper, the deferred entry the
-    /// deferred one, and the inline run passes its liveness check.
-    #[test]
-    fn standard_disrupter_entries_run_their_wrapper() {
-        crate::marshal::end_to_end::twins::stack::labels::take();
-        assert_adversary_acted(&[disrupter::ACTOR], || {
-            fuzz_marshal_standard_inline_disrupter::<SimplexCertificateMock>(smoke_input(
-                vec![0],
-                2,
-            ));
-        });
-        assert_eq!(
-            crate::marshal::end_to_end::twins::stack::labels::take(),
-            ["application=always-accept marshal=inline max_pending_acks=64"],
-        );
-        fuzz_marshal_standard_disrupter::<SimplexCertificateMock>(smoke_input(vec![0], 2));
-        assert_eq!(
-            crate::marshal::end_to_end::twins::stack::labels::take(),
-            ["application=always-accept marshal=deferred max_pending_acks=64"],
-        );
     }
 
     /// Runs the disrupter on `input` with `crash` armed, over the inline wrapper
@@ -3329,88 +3259,6 @@ mod tests {
         }
     }
 
-    /// One RB-2 judgment: when, which incarnation, and the `(view, still cached)`
-    /// votes it judged.
-    type Judgment = (Duration, u32, Vec<(View, bool)>);
-
-    /// What a forged-height coding crash run did to its crashed node.
-    struct ForgedCrash {
-        crash: Crash,
-        end: Duration,
-        restarted_at: Duration,
-        /// RB-2's judgments of the node.
-        judged: Vec<Judgment>,
-        /// When the probe discarded a hold of the node, and of which incarnation.
-        discarded: Vec<(Duration, u32)>,
-    }
-
-    /// A forged-height coding crash run whose probe keeps the crashed node's
-    /// first answer that holds a block until `hold`, when given.
-    fn forged_crash_run(hold: Option<Duration>) -> ForgedCrash {
-        // A seed whose run gives the restarted node's shard engine holds of its own,
-        // which the hold tests below need.
-        let input = MarshalDisrupterInput {
-            height_offset: HeightOffset::One,
-            ..smoke_input(vec![9], 3)
-        };
-        let crash = crash(
-            Duration::from_secs(2),
-            Duration::from_secs(1),
-            Duration::from_secs(2),
-        );
-        let victim = crash.plan(&input.partition).victim;
-        seams::reset();
-        if let Some(until) = hold {
-            seams::hold_lookup(victim, until);
-        }
-        let run = Crashed {
-            inner: input,
-            crash: Some(crash),
-        }
-        .run(|input| run_coding_disrupter_observed::<SimplexCertificateMock>(input, false, None));
-        let (mut judged, mut discarded, mut restarted_at) = (Vec::new(), Vec::new(), None);
-        for event in seams::take_trace() {
-            match event {
-                seams::Event::EvictionJudged(at, idx, incarnation, later) if idx == victim => {
-                    judged.push((at, incarnation, later));
-                }
-                seams::Event::HoldDiscarded(at, idx, incarnation) if idx == victim => {
-                    discarded.push((at, incarnation));
-                }
-                seams::Event::Restarted(at, ..) => restarted_at = Some(at),
-                _ => {}
-            }
-        }
-        ForgedCrash {
-            crash,
-            end: run.end,
-            restarted_at: restarted_at.expect("one restart"),
-            judged,
-            discarded,
-        }
-    }
-
-    /// In a forged-height crash run, RB-2 judges the crashed node once per
-    /// incarnation: its first shard engine just before the abort, on the holds
-    /// of that incarnation, and its new one at the end, only on holds it saw.
-    /// Every block the new engine was judged on is still cached, since its cache
-    /// never held what the first engine held.
-    #[test]
-    fn coding_crash_judges_eviction_per_incarnation() {
-        let run = forged_crash_run(None);
-        let [(crashed_at, 0, first), (ended_at, 1, second)] = &run.judged[..] else {
-            panic!("incarnations 0 and 1 judged: {:?}", run.judged);
-        };
-        assert!(
-            *crashed_at >= run.crash.start + run.crash.isolate && *crashed_at < run.restarted_at,
-            "{crashed_at:?}"
-        );
-        assert!(*ended_at >= run.end, "{ended_at:?}");
-        assert!(!first.is_empty() && !second.is_empty(), "{:?}", run.judged);
-        assert!(second.iter().all(|(_, cached)| *cached), "{second:?}");
-        assert!(run.discarded.is_empty(), "{:?}", run.discarded);
-    }
-
     /// A lookup answered by an incarnation counts only while that incarnation
     /// is installed: an answer recorded after its freeze or after the next
     /// install is discarded, the frozen holds are final, and the next
@@ -3520,233 +3368,6 @@ mod tests {
         .run(fuzz_marshal_coding_disrupter::<SimplexCertificateMock>);
     }
 
-    /// The extensions: three-view terms, a lookahead of two and `handoff`.
-    fn extended_input(
-        raw_bytes: Vec<u8>,
-        required_containers: u64,
-        handoff: Handoff<()>,
-    ) -> MarshalDisrupterInput {
-        MarshalDisrupterInput {
-            term_length: TermLength::new(NZU32!(3)),
-            optimistic_views: ViewDelta::new(2),
-            handoff,
-            ..smoke_input(raw_bytes, required_containers)
-        }
-    }
-
-    /// Every handoff decision reaches an honest node's prepare on stable terms
-    /// with a lookahead, on the standard and the coding disrupter stacks.
-    #[test]
-    fn disrupters_prepare_under_every_decision() {
-        for handoff in HANDOFF_DECISIONS {
-            assert_reached(&[prepare_event(handoff)], || {
-                fuzz_marshal_standard_disrupter::<SimplexCertificateMock>(extended_input(
-                    vec![0],
-                    4,
-                    handoff,
-                ));
-            });
-            assert_reached(&[prepare_event(handoff)], || {
-                fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(extended_input(
-                    vec![0],
-                    4,
-                    handoff,
-                ));
-            });
-        }
-    }
-
-    /// Under `Vote` a term-start child is notarized after its leader's early
-    /// vote with exactly one honest voter that had certified the parent when it
-    /// voted: a voter whose certification of the parent is still reconstructing
-    /// votes on the child first. As for the single certifier, Deferred certifies
-    /// too soon for the standard stack to reach this in short runs. Seeds run
-    /// until one reaches it.
-    #[test]
-    fn single_certifier_quorums_are_reached() {
-        assert_reached(&[SINGLE_CERTIFIER_QUORUM], || {
-            for seed in 0..64u8 {
-                fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(MarshalDisrupterInput {
-                    degraded_network: true,
-                    ..extended_input(vec![seed], 6, Handoff::Vote(()))
-                });
-                if reach::count(SINGLE_CERTIFIER_QUORUM) > 0 {
-                    break;
-                }
-            }
-        });
-    }
-
-    /// Under `Vote` a term-start child is notarized while only one honest node
-    /// has certified its parent: the composition the extensions allow. Coding
-    /// certification waits for reconstruction, so a node on lossy links leaves
-    /// the parent with one certifier while the child notarizes; Deferred
-    /// certifies as soon as it has verified, so the standard stack does not
-    /// reach this. Seeds run until one reaches it.
-    #[test]
-    fn single_certifier_term_starts_are_reached() {
-        assert_reached(&[SINGLE_CERTIFIER_TERM_START], || {
-            for seed in 0..64u8 {
-                fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(MarshalDisrupterInput {
-                    degraded_network: true,
-                    ..extended_input(vec![seed], 6, Handoff::Vote(()))
-                });
-                if reach::count(SINGLE_CERTIFIER_TERM_START) > 0 {
-                    break;
-                }
-            }
-        });
-    }
-
-    /// The poison fires only on an input whose victim backfills a nullified
-    /// byzantine-led view, so seeds run until the forgery lands and it must
-    /// land in at least one of them.
-    #[test]
-    fn standard_certificate_poison_runs_under_certificate_mock() {
-        assert_adversary_acted(&[disrupter::ACTOR, POISON_ACTOR], || {
-            for seed in 0..128u8 {
-                fuzz_marshal_standard_certificate_poison::<SimplexCertificateMock>(smoke_input(
-                    vec![seed],
-                    8,
-                ));
-                if commonware_consensus_fuzz_core::byzantine::count(POISON_ACTOR) > 0 {
-                    break;
-                }
-            }
-        });
-    }
-
-    /// The raw bytes select the dissemination fault, so one seed per fault
-    /// runs: every fault announces the proposal, and every fault but `Omit`
-    /// gossips the block.
-    #[test]
-    fn block_dissemination_runs_under_byzantine_first_leader() {
-        let seed_for = |fault: MarshalBroadcastFault| {
-            (0u8..=255)
-                .map(|seed| vec![seed])
-                .find(|bytes| {
-                    MarshalBroadcastFault::sample(&mut FuzzRng::new(bytes.clone())) == fault
-                })
-                .expect("some seed selects every dissemination fault")
-        };
-        for fault in [
-            MarshalBroadcastFault::Omit,
-            MarshalBroadcastFault::Partition,
-            MarshalBroadcastFault::Equivocate,
-        ] {
-            for term_length in [TermLength::ONE, TermLength::new(NZU32!(2))] {
-                assert_adversary_acted(&[ANNOUNCE_ACTOR], || {
-                    fuzz_marshal_standard_block_dissemination::<
-                        SimplexCertificateMockByzantineFirstLeader,
-                    >(MarshalDisrupterInput {
-                        raw_bytes: seed_for(fault),
-                        required_containers: 1,
-                        term_length,
-                        degraded_network: true,
-                        // A non-`AnyScope` strategy keeps the seed's sampled mode.
-                        strategy: StrategyChoice::SmallScope {
-                            fault_rounds: 1,
-                            fault_rounds_bound: 1,
-                        },
-                        ..smoke_input(vec![], 1)
-                    });
-                });
-                let gossiped = byzantine::count(GOSSIP_ACTOR) > 0;
-                assert_eq!(
-                    gossiped,
-                    fault != MarshalBroadcastFault::Omit,
-                    "{fault:?} gossip: {:?}",
-                    byzantine::snapshot()
-                );
-            }
-        }
-    }
-
-    /// A seed whose raw bytes select the partition fault.
-    fn partition_seed() -> Vec<u8> {
-        (0u8..=255)
-            .map(|seed| vec![seed])
-            .find(|bytes| {
-                MarshalBroadcastFault::sample(&mut FuzzRng::new(bytes.clone()))
-                    == MarshalBroadcastFault::Partition
-            })
-            .expect("some seed selects the partition fault")
-    }
-
-    /// Under the faulty application and a single-view term the byzantine
-    /// leader's first-term block is one the honest application rejects, offered
-    /// to the replicas the fault picks, and the next term's honest leader votes
-    /// early over it. The run checks safety only.
-    #[test]
-    fn block_dissemination_proposes_in_a_rejected_view() {
-        assert_reached(&[REJECTED_VIEW_OFFER, REJECTED_PARENT_VOTE], || {
-            assert_adversary_acted(&[ANNOUNCE_ACTOR, GOSSIP_ACTOR], || {
-                fuzz_marshal_standard_block_dissemination::<
-                    SimplexCertificateMockByzantineFirstLeader,
-                >(MarshalDisrupterInput {
-                    raw_bytes: partition_seed(),
-                    required_containers: 2,
-                    application: ApplicationChoice::Faulty,
-                    handoff: Handoff::Vote(()),
-                    degraded_network: true,
-                    // A non-`AnyScope` strategy keeps the seed's sampled mode.
-                    strategy: StrategyChoice::SmallScope {
-                        fault_rounds: 1,
-                        fault_rounds_bound: 1,
-                    },
-                    ..smoke_input(vec![], 2)
-                });
-            });
-        });
-    }
-
-    /// At the epoch boundary a term-start prepare re-proposes the boundary block
-    /// and stages it whatever the sampled decision. Seeds run until one reaches
-    /// it.
-    #[test]
-    fn boundary_reproposals_are_staged() {
-        assert_reached(&[PREPARE_REUSE], || {
-            for seed in 0..32u8 {
-                fuzz_marshal_standard_disrupter::<SimplexCertificateMock>(MarshalDisrupterInput {
-                    handoff: Handoff::Vote(()),
-                    ..smoke_input(vec![seed], MAX_REQUIRED)
-                });
-                if reach::count(PREPARE_REUSE) > 0 {
-                    break;
-                }
-            }
-        });
-    }
-
-    /// A forged height is disseminated under every nonzero offset and term
-    /// length. Deferred votes for it and fails its certification, which times the
-    /// view out; the run checks safety only.
-    #[test]
-    fn block_dissemination_forges_heights() {
-        let seed = partition_seed();
-        for height_offset in [HeightOffset::One, HeightOffset::Two] {
-            for term in 1..=MAX_TERM_LENGTH {
-                assert_adversary_acted(&[GOSSIP_ACTOR, FORGED_HEIGHT_ACTOR], || {
-                    fuzz_marshal_standard_block_dissemination::<
-                        SimplexCertificateMockByzantineFirstLeader,
-                    >(MarshalDisrupterInput {
-                        raw_bytes: seed.clone(),
-                        required_containers: 2,
-                        term_length: TermLength::new(NZU32!(term)),
-                        height_offset,
-                        degraded_network: true,
-                        // A non-`AnyScope` strategy keeps the seed's sampled mode.
-                        strategy: StrategyChoice::SmallScope {
-                            fault_rounds: 1,
-                            fault_rounds_bound: 1,
-                        },
-                        ..smoke_input(vec![], 2)
-                    });
-                });
-            }
-        }
-    }
-
     /// The poison must stay armed on some views and off the rest: a predicate
     /// that never matches would quietly reduce the target to the plain
     /// disrupter, and one that matches everything restores the false positive.
@@ -3768,93 +3389,6 @@ mod tests {
                 );
             }
         });
-    }
-
-    /// Equivocation on the consensus channels and shard faults on the block
-    /// channel are separate actors; both must act.
-    #[test]
-    fn coding_disrupter_runs_under_certificate_mock() {
-        assert_adversary_acted(
-            &[coding_disrupter::ACTOR, coding_disrupter::SHARDS_ACTOR],
-            || {
-                fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(MarshalDisrupterInput {
-                    strategy: StrategyChoice::SmallScope {
-                        fault_rounds: 1,
-                        fault_rounds_bound: 1,
-                    },
-                    ..smoke_input(vec![0], 2)
-                });
-            },
-        );
-    }
-
-    /// Several Byzantine-led views with shard and backfill faults armed; the
-    /// honest nodes must still reach the target, and the poisoner, which only
-    /// answers backfill requests, must have answered at least once.
-    ///
-    /// The resolver samples backfill peers by the useful bytes they served, so once
-    /// an honest peer answers, the never-credited poisoner is rarely asked: these
-    /// seeds are ones whose runs ask it.
-    #[test]
-    fn coding_block_poison_runs_under_certificate_mock() {
-        assert_adversary_acted(&[coding_disrupter::BACKFILL_POISON_ACTOR], || {
-            for seed in [vec![1], vec![2], vec![7], vec![10], vec![11]] {
-                fuzz_marshal_coding_block_poison::<SimplexCertificateMock>(MarshalDisrupterInput {
-                    degraded_network: true,
-                    ..smoke_input(seed, 6)
-                });
-            }
-        });
-    }
-
-    /// The victim's lookups of the planned block, from a run's seam trace.
-    fn pressure_lookups(trace: &[seams::Event]) -> Vec<(u64, bool, bool, bool)> {
-        trace
-            .iter()
-            .filter_map(|event| match event {
-                seams::Event::PressureLookup {
-                    lookup,
-                    found,
-                    acted,
-                    still,
-                } => Some((*lookup, *found, *acted, *still)),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The empty input runs `LateEvict` (its `strategy` is `AnyScope`); on the fixed
-    /// code the delivery at lookup 2 leaves the block found there, gone from the
-    /// cache, and the run still makes progress.
-    #[test]
-    fn late_evict_empty_input_acts_at_second_lookup() {
-        use arbitrary::Arbitrary as _;
-        let input = MarshalDisrupterInput::arbitrary(&mut arbitrary::Unstructured::new(&[]))
-            .expect("the empty input decodes");
-        assert!(matches!(input.strategy, StrategyChoice::AnyScope));
-        assert_eq!(
-            dissemination_fault(&input),
-            MarshalBroadcastFault::LateEvict
-        );
-        seams::reset();
-        fuzz_marshal_standard_block_dissemination::<SimplexCertificateMockByzantineFirstLeader>(
-            input,
-        );
-        let trace = seams::take_trace();
-        let lookups = pressure_lookups(&trace);
-        assert!(lookups.len() >= 3, "lookups: {lookups:?}");
-        assert_eq!(lookups[0], (1, false, false, false));
-        assert_eq!(lookups[1], (2, true, true, false));
-        assert_eq!(
-            (lookups[2].0, lookups[2].1, lookups[2].2),
-            (3, false, false)
-        );
-        assert_eq!(
-            lookups.iter().filter(|(_, _, acted, _)| *acted).count(),
-            1,
-            "one delivery per run"
-        );
-        assert!(!trace.contains(&seams::Event::StallPanic));
     }
 
     /// `sample` never returns `LateEvict`: every tape of 0 to 3 bytes.

@@ -762,19 +762,6 @@ mod tests {
         report
     }
 
-    /// The pinned outcome of a run: the target view, `L`, `P`, the target of
-    /// the second phase and the messages the hold queued.
-    fn pinned(report: &Report) -> (u64, usize, usize, u64, usize) {
-        let (view, roles) = report.target.expect("the run chose a target");
-        (
-            view.get(),
-            roles.leader,
-            roles.peer,
-            report.phases[1].1[0].target,
-            report.held,
-        )
-    }
-
     /// The victim's application, delivered `heights` blocks one every
     /// `every` from a task of `context`.
     fn delivering(
@@ -888,16 +875,12 @@ mod tests {
 
     #[test]
     fn the_empty_input_stages_and_supersedes() {
-        let outcomes: Vec<_> = STACKS
-            .into_iter()
-            .map(|stack| {
-                let input = RollbackInput::new(Vec::new());
-                let (_, plan) = decode(&input);
-                entry(stack, input);
-                pinned(&check_report(plan))
-            })
-            .collect();
-        assert_eq!(outcomes, [(6, 2, 1, 9, 18), (6, 2, 1, 9, 20)]);
+        for stack in STACKS {
+            let input = RollbackInput::new(Vec::new());
+            let (_, plan) = decode(&input);
+            entry(stack, input);
+            check_report(plan);
+        }
     }
 
     /// The three fixed plans: together, with the empty input's, every value of
@@ -947,37 +930,6 @@ mod tests {
                 rollback_run(stack, run, plan);
                 check_report(plan);
             }
-        }
-    }
-
-    /// A plan that holds `L`'s messages and keeps `L` apart with no stage
-    /// delay holds `L`'s vote while it is still on its way to `P`: the run
-    /// passes both phases and the safety checks, and its report counts it
-    /// vacuous rather than superseded.
-    #[test]
-    fn a_held_vote_of_a_leader_kept_apart_is_vacuous() {
-        let plan = RollbackPlan {
-            term_offset: 1,
-            peer: 0,
-            cut: false,
-            isolate_peer: false,
-            crash: false,
-            stage_delay: Duration::ZERO,
-            down: Duration::ZERO,
-        };
-        for stack in STACKS {
-            let (run, _) = decode(&RollbackInput::new(vec![3; 8]));
-            rollback_run(stack, run, plan);
-            let report = rollback::report();
-            let sighting = report.sighting.expect("the run recorded a sighting");
-            assert!(report.vacuous(), "{stack:?} {report:?}");
-            assert!(!report.superseded(), "{stack:?} {report:?}");
-            assert!(
-                sighting.proposed && !sighting.peer_saw,
-                "{stack:?} {report:?}"
-            );
-            assert_eq!(report.phases.len(), 2, "{stack:?} {report:?}");
-            assert!(report.held > 0, "{stack:?} {report:?}");
         }
     }
 

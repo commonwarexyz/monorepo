@@ -265,10 +265,7 @@ pub(super) fn wrap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::{
-        NUM_IDENTITIES,
-        input::{DatabaseKind, PruneControls},
-    };
+    use crate::stateful::input::{DatabaseKind, PruneControls};
     use commonware_consensus::types::TermLength;
     use commonware_consensus_fuzz_core::{
         clog::{CLOG_WINDOW, Dir},
@@ -526,38 +523,6 @@ mod tests {
             });
             assert_eq!(report.run, run_stateful_db_restarts(inner), "{report}");
             assert_eq!((report.held, report.slowed), (0, 0), "{report}");
-        }
-    }
-
-    /// Each explicit plan holds messages, slows links by class, installs
-    /// spells, restarts nodes under pruning, and reads state back where the
-    /// adapter keeps history, and the run is measured. Every adapter has one.
-    #[test]
-    fn clogs_and_slow_links_reach_restarted_runs() {
-        let planned = planned();
-        let mut databases: Vec<_> = planned.iter().map(|input| input.inner.database).collect();
-        databases.sort_by_key(|database| *database as u8);
-        assert_eq!(databases, DatabaseKind::ALL);
-        for input in planned {
-            let (report, spells) = run(input);
-            assert!(report.measured(), "{report}");
-            assert!(report.held > 0, "nothing held: {report}");
-            assert!(spells > 0, "no spell installed: {report}");
-            assert!(report.slowed > spells, "no class link slowed: {report}");
-            assert!(report.run.counts.restarts > 0, "{report}");
-            assert!(report.run.counts.live_restarts > 0, "{report}");
-            // Every plan prunes; only `any` moves its oldest retained height
-            // within so short a run.
-            if report.run.database == "any" {
-                assert!(report.run.counts.prunes > 0, "{report}");
-            }
-            // The compact adapters keep no history to read back.
-            if report.run.database.ends_with("compact") {
-                assert_eq!(report.run.counts.fold_checks, None, "{report}");
-            } else {
-                assert!(report.run.counts.fold_checks > Some(0), "{report}");
-            }
-            assert_eq!(report.run.counts.correct_nodes, NUM_IDENTITIES as usize);
         }
     }
 

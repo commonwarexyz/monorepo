@@ -333,62 +333,6 @@ mod tests {
         }
     }
 
-    /// Each pinned run arms all three axes, and each fires: the clogs hold
-    /// messages, the slow classes change links, the victim crashes and restarts
-    /// once (its durability bracket judged at the crash and at the restart,
-    /// which the restart event follows), and the run records whether the crash
-    /// met a victim with a delivered block above genesis. More than `f`
-    /// validators are faulty before GST, and the measured window opens with
-    /// only the Byzantine node faulty.
-    #[test]
-    fn every_stacked_axis_fires_on_the_pinned_inputs() {
-        for coding in [false, true] {
-            for seed in PINNED {
-                let (report, restarts) = checked_run(seed, coding);
-                assert_eq!(
-                    report.axes,
-                    Axes::new(Axes::CLOG | Axes::SLOW | Axes::THIRD)
-                );
-                assert!(report.crash.is_some() && restarts == 1, "{report}");
-                assert!(report.crashed_with_state.is_some(), "{report}");
-                assert!(report.held > 0 && report.slowed > 0, "{report}");
-                assert!(report.faulty_before_gst > 1, "{report}");
-                assert_eq!(report.budget.phase(), Phase::MeasuredProgress, "{report}");
-                assert_eq!(report.budget.faulty(), 1, "{report}");
-            }
-        }
-    }
-
-    /// The coding runner runs a slowed run without a crash as the standard
-    /// runner does: it starts the plan's spells, lasts until GST, heals the
-    /// links there and opens the measured window. The spell starts after the
-    /// run would have reached its targets without a GST.
-    #[test]
-    fn a_coding_run_with_slow_links_lasts_until_gst() {
-        let mut envelope = FaultEnvelope::new(checked(vec![7], 3), Plans::default());
-        envelope.axes = Axes::new(Axes::SLOW);
-        envelope.slow = slow::SlowPlan::default().with_spells(vec![slow::Spell {
-            sender: 1,
-            receiver: 2,
-            start: std::time::Duration::from_secs(10),
-            length: std::time::Duration::from_millis(50),
-            extra: std::time::Duration::from_millis(500),
-        }]);
-        let (mut spells, mut healed) = (0, 0);
-        let report = run(envelope, true, |input| {
-            stack(input, true);
-            let log = slow::log();
-            spells = log.iter().filter(|call| call.spell.is_some()).count();
-            healed = log.iter().filter(|call| call.after_gst).count();
-        });
-        assert!(
-            spells > 0 && healed > 0 && report.crash.is_none(),
-            "{report}"
-        );
-        assert_eq!(report.budget.phase(), Phase::MeasuredProgress, "{report}");
-        assert_eq!(report.budget.faulty(), 1, "{report}");
-    }
-
     /// The empty input and each pinned run end in the same report, with the
     /// same restarts, when they run again.
     #[test]

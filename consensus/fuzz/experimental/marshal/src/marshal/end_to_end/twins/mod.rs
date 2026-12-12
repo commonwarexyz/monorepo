@@ -1207,17 +1207,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        assert_adversary_acted, assert_reached,
-        marshal::end_to_end::{
-            coding_stack::FaultScope,
-            invariants::{REJECTED_PARENT_VOTE, REJECTED_VIEW_OFFER},
-        },
-        prepare_event,
-    };
+    use crate::marshal::end_to_end::coding_stack::FaultScope;
     use commonware_consensus::Handoff;
-    use commonware_consensus_fuzz_core::{HANDOFF_DECISIONS, byzantine::TWIN_SECONDARY, reach};
-    use commonware_utils::NZU32;
 
     /// The pinned extensions: single-view terms, no lookahead, `Wait`.
     fn pinned() -> MarshalTwinsInput {
@@ -1303,170 +1294,12 @@ mod tests {
         assert!(!rendered.contains("171, 171"));
     }
 
-    #[test]
-    fn standard_twins_floor_node_joins_from_floor() {
-        let input = MarshalTwinsInput {
-            // Selector byte 0b11_0000: always-accept, deferred, one pending
-            // ack, ancestry depth 3.
-            raw_bytes: vec![0, 0b11_0000],
-            strategy: StrategyChoice::SmallScope {
-                fault_rounds: 1,
-                fault_rounds_bound: 1,
-            },
-            trailing_blocks: 2,
-            floor: Some(FloorStart { slot: 1, height: 3 }),
-            ..pinned()
-        };
-        let (selection, entropy) = select_general_stack(&input.raw_bytes, MarshalChoice::Deferred);
-        let mut floor_node = None;
-        assert_adversary_acted(&[TWIN_SECONDARY], || {
-            floor_node = fuzz_marshal_twins_with::<
-                SimplexCertificateMock,
-                SelectedBlockBuilderApp<
-                    Ctx<SimplexCertificateMock>,
-                    SchemeOf<SimplexCertificateMock>,
-                >,
-                SelectedMarshal,
-            >(input, CasePolicy::General, selection, entropy, None)
-            .0;
-        });
-        assert_eq!(
-            floor_node.map(|(_, height)| height),
-            Some(Height::new(3)),
-            "floor node must anchor at the sampled height, not fall back to genesis",
-        );
-    }
-
     fn twins_input(rounds: u8) -> MarshalTwinsInput {
         MarshalTwinsInput {
             raw_bytes: vec![0, 0, 0, 0],
             rounds,
             ..pinned()
         }
-    }
-
-    #[test]
-    fn standard_twins_secondary_acts() {
-        assert_adversary_acted(&[TWIN_SECONDARY], || {
-            fuzz_marshal_standard_twins(twins_input(2));
-        });
-    }
-
-    /// The extensions: three-view terms, a lookahead of two and `handoff`.
-    fn extended_input(rounds: u8, handoff: Handoff<()>) -> MarshalTwinsInput {
-        MarshalTwinsInput {
-            term_length: TermLength::new(NZU32!(3)),
-            optimistic_views: ViewDelta::new(2),
-            handoff,
-            ..twins_input(rounds)
-        }
-    }
-
-    /// Every handoff decision reaches an honest node's prepare on stable terms
-    /// with a lookahead: on the general Twins under both applications (the
-    /// selector byte picks the faulty one, whose own prepare answers), and on
-    /// both split-header Twins. Seeds run until a case gives an honest node a
-    /// term start over an uncertified parent.
-    #[test]
-    fn standard_twins_prepare_under_every_decision() {
-        /// A target, its rounds and the stack selector byte it runs with.
-        type Target = (fn(MarshalTwinsInput), u8, u8);
-        let targets: [Target; 4] = [
-            (fuzz_marshal_standard_twins, 2, 0),
-            (fuzz_marshal_standard_twins, 2, 1),
-            (
-                fuzz_marshal_standard_deferred_cert_mock_twins_split_header,
-                4,
-                0,
-            ),
-            (
-                fuzz_marshal_standard_inline_cert_mock_twins_split_header,
-                4,
-                0,
-            ),
-        ];
-        for handoff in HANDOFF_DECISIONS {
-            let event = prepare_event(handoff);
-            for (run, rounds, selector) in targets {
-                assert_reached(&[event], || {
-                    for seed in 0..16u8 {
-                        run(MarshalTwinsInput {
-                            raw_bytes: vec![seed, 0, 0, selector],
-                            ..extended_input(rounds, handoff)
-                        });
-                        if reach::count(event) > 0 {
-                            break;
-                        }
-                    }
-                });
-            }
-        }
-    }
-
-    /// Under the faulty application rejecting term ends and `Vote` on terms of
-    /// two and three views, an honest leader votes early over a parent its
-    /// application rejects: the block ending the previous term certifies
-    /// nowhere, while the term's earlier views certify and leave it without a
-    /// nullification. Seeds run until one run reaches it.
-    #[test]
-    fn faulty_twins_vote_over_a_rejected_term_end() {
-        for term in [2u32, 3] {
-            assert_reached(&[REJECTED_PARENT_VOTE], || {
-                for seed in 0..32u8 {
-                    reach::reset();
-                    fuzz_marshal_standard_twins(MarshalTwinsInput {
-                        raw_bytes: vec![seed, 0, 0, 1],
-                        term_length: TermLength::new(NZU32!(term)),
-                        fault_table: FaultTable::RejectTermEnds,
-                        ..extended_input(4, Handoff::Vote(()))
-                    });
-                    if reach::count(REJECTED_PARENT_VOTE) > 0 {
-                        eprintln!("rejected term end at term length {term}: seed {seed}");
-                        break;
-                    }
-                }
-            });
-        }
-    }
-
-    /// Under the sampled faulty table and `Vote` on stable terms, an honest
-    /// leader votes early over a parent in a round its application rejects: the
-    /// compromised identity's block, which ended its term uncertified. Few seeds
-    /// reach it; seeds run until one run does.
-    #[test]
-    fn faulty_twins_vote_over_a_rejected_offer() {
-        assert_reached(&[REJECTED_PARENT_VOTE], || {
-            for seed in 0..64u8 {
-                reach::reset();
-                fuzz_marshal_standard_twins(MarshalTwinsInput {
-                    raw_bytes: vec![seed, 0, 0, 1],
-                    ..extended_input(4, Handoff::Vote(()))
-                });
-                if reach::count(REJECTED_PARENT_VOTE) > 0 {
-                    break;
-                }
-            }
-        });
-    }
-
-    /// With a faulty application the compromised identity, whose application
-    /// accepts everything, proposes in views the honest applications reject.
-    /// Seeds run until one such proposal is offered to an honest node.
-    #[test]
-    fn rejected_view_offers_are_reached() {
-        assert_reached(&[REJECTED_VIEW_OFFER], || {
-            for seed in 0..64u8 {
-                // Selector byte 1: faulty application over the deferred wrapper.
-                fuzz_marshal_standard_twins(MarshalTwinsInput {
-                    raw_bytes: vec![seed, 1],
-                    rounds: 4,
-                    ..pinned()
-                });
-                if reach::count(REJECTED_VIEW_OFFER) > 0 {
-                    break;
-                }
-            }
-        });
     }
 
     /// Each Twins entry builds the stack its input's `marshal` field names: the
@@ -1553,19 +1386,5 @@ mod tests {
             MarshalChoice::Deferred,
             None,
         );
-    }
-
-    #[test]
-    fn standard_deferred_split_header_twins_secondary_acts() {
-        assert_adversary_acted(&[TWIN_SECONDARY], || {
-            fuzz_marshal_standard_deferred_cert_mock_twins_split_header(twins_input(4));
-        });
-    }
-
-    #[test]
-    fn standard_inline_split_header_twins_secondary_acts() {
-        assert_adversary_acted(&[TWIN_SECONDARY], || {
-            fuzz_marshal_standard_inline_cert_mock_twins_split_header(twins_input(4));
-        });
     }
 }

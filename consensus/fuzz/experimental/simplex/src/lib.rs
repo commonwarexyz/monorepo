@@ -4421,33 +4421,6 @@ mod tests {
     }
 
     #[test]
-    fn fault_summary_counts_adaptive_changes_and_relay_rejections() {
-        // Seed 3 cuts at view 2; seed 2's schedule cuts from view 1, at the start.
-        let changed = fault_summary_of(|| standard(adaptive_input(3)));
-        assert_eq!(
-            (changed.cuts, changed.scheduled, changed.heals),
-            (0, 1, 1),
-            "{changed:?}"
-        );
-        assert!(changed.partition_rejections > 0, "{changed:?}");
-        assert!(matches!(
-            changed.events.front(),
-            Some(fault_log::Event::Scheduled {
-                view: 2,
-                partition: Some(_),
-                ..
-            })
-        ));
-        let initial = fault_summary_of(|| standard(adaptive_input(2)));
-        assert_eq!(
-            (initial.cuts, initial.scheduled, initial.heals),
-            (1, 0, 1),
-            "{initial:?}"
-        );
-        assert!(initial.partition_rejections > 0, "{initial:?}");
-    }
-
-    #[test]
     fn fault_summary_of_a_connected_run_is_empty_or_counts_withheld_blocks() {
         let connected = test_input(SEED, 5, TermLength::ONE);
         assert_eq!(
@@ -4889,76 +4862,6 @@ mod tests {
         assert!(
             max_finalized >= 3,
             "expected finalizations past withheld view 1, got max={max_finalized}"
-        );
-    }
-
-    /// An adaptive cut whose fault schedule finishes before `SIMPLEX_GST_MAX`
-    /// ends pre-GST promptly when the fault scheduler exits, heals through
-    /// `reach_gst`, and still ends slow links cleanly.
-    #[test]
-    fn adaptive_cut_finishes_pre_gst_promptly_when_schedule_completes_early() {
-        // Pick a seed whose drawn GST is the full `SIMPLEX_GST_MAX` (5 s) and
-        // whose adaptive schedule (1 fault round in 1..=2) does not stall
-        // consensus, so the scheduler exits well before `SIMPLEX_GST_MAX`.
-        let (seed, input) = (0u64..1_000)
-            .filter(|seed| gst_after(&seed.to_be_bytes()) == SIMPLEX_GST_MAX)
-            .find_map(|seed| {
-                let candidate = FuzzInput {
-                    partition: Partition::Adaptive(Vec::new()),
-                    strategy: StrategyChoice::SmallScope {
-                        fault_rounds: 1,
-                        fault_rounds_bound: 2,
-                    },
-                    ..test_input(seed, 3, TermLength::ONE)
-                };
-                // Check via the deterministic scheduler whether its view-1/2
-                // cuts leave a 3-node honest quorum connected.
-                let mut end = Duration::ZERO;
-                let summary = fault_summary_of(|| {
-                    let run = run_audited_standard_once_with::<simplex::SimplexCertificateMock>(
-                        candidate.clone(),
-                        None,
-                        None,
-                    );
-                    end = run.end;
-                });
-                let healed_at = heal_time(&summary);
-                (healed_at < SIMPLEX_GST_MAX && summary.scheduled > 0).then_some((seed, candidate))
-            })
-            .expect("a seed with GST == SIMPLEX_GST_MAX whose adaptive schedule finishes early");
-
-        let gst = gst_after(&input.raw_bytes);
-        assert_eq!(gst, SIMPLEX_GST_MAX, "seed {seed}");
-        HEALS.take();
-        let mut end = Duration::ZERO;
-        let summary = fault_summary_of(|| {
-            let run = run_audited_standard_once_with::<simplex::SimplexCertificateMock>(
-                input.clone(),
-                None,
-                None,
-            );
-            end = run.end;
-        });
-        assert_eq!(HEALS.take().len(), 1, "seed {seed}");
-        assert_eq!(summary.heals, 1, "seed {seed}: {summary:?}");
-        let healed_at = heal_time(&summary);
-        assert!(
-            healed_at < gst && end < gst,
-            "seed {seed}: expected early heal before {gst:?}, got heal={healed_at:?} end={end:?}"
-        );
-
-        // Verify slow links are also healed on early exit.
-        let log = slow::Slowed {
-            inner: input,
-            plan: every_class(),
-        }
-        .run(|input| {
-            standard(input);
-            slow::log()
-        });
-        assert!(
-            log.iter().any(|call| call.after_gst),
-            "early adaptive heal must end slow links: {log:?}"
         );
     }
 

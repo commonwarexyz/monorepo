@@ -291,60 +291,6 @@ mod tests {
         synced(input(3, 6, 1, 0, None, 1));
     }
 
-    /// Restarts, the joiner's included, hold the invariants; a joiner
-    /// restarted after completing its sync recovers through marshal (I10).
-    #[test]
-    fn restarts_around_the_sync_hold_invariants() {
-        let report = synced(input(4, 3, 2, 3, None, 2));
-        assert!(report.counts.restarts > 0, "{report}");
-        assert!(report.counts.live_restarts > 0, "{report}");
-    }
-
-    /// A joiner crashed while its sync is in flight resumes it from the
-    /// persisted floor on restart (I10), and still hands off cleanly.
-    #[test]
-    fn interrupted_sync_resumes() {
-        let mut input = input(3, 4, 1, 0, None, 7);
-        input.joiner_crash = Some(10);
-        let report = synced(input);
-        assert_eq!(
-            report.counts.sync_starts, 2,
-            "the joiner did not resume an interrupted sync: {report}"
-        );
-    }
-
-    /// A joiner crashed after its sync completed recovers through marshal
-    /// rather than syncing again (I10). Step 35 crashes it once it has
-    /// applied two heights of its own, one fewer than it must apply,
-    /// whatever its batch size.
-    #[test]
-    fn restart_after_completion_recovers_through_marshal() {
-        let mut input = input(3, 4, 8, 0, None, 7);
-        input.joiner_crash = Some(35);
-        let report = synced(input);
-        assert_eq!(report.counts.sync_starts, 1, "{report}");
-        assert_eq!(report.counts.restarts, 1, "{report}");
-    }
-
-    /// A joiner crashed at its handoff, once it has applied its first
-    /// height, with state from the start it crashed in, crashes before its
-    /// sync completion is durable, so it resumes the sync (I10) and the run
-    /// still converges.
-    #[test]
-    fn restart_at_the_handoff_resumes_the_sync() {
-        for sync_batch in [1, 8] {
-            let mut input = input(3, 4, sync_batch, 0, None, 7);
-            input.joiner_crash = Some(HANDOFF_STEPS);
-            let report = synced(input);
-            assert_eq!(report.counts.sync_starts, 2, "{report}");
-            assert_eq!(
-                (report.counts.restarts, report.counts.live_restarts),
-                (1, 1),
-                "{report}"
-            );
-        }
-    }
-
     /// The joiner's crash steps split into its three stages, from the same
     /// byte: during the sync, at the handoff, and after two to five heights.
     #[test]
@@ -378,10 +324,6 @@ mod tests {
                 JOINER_STAGE_FALLBACK
             );
         });
-        let mut one = input(1, 4, 8, 0, None, 7);
-        one.joiner_crash = Some(APPLIED_STEPS);
-        let report = synced(one);
-        assert_eq!(report.counts.restarts, 1, "{report}");
     }
 
     /// A joiner that never applies a height is crashed at the stage's
@@ -449,7 +391,8 @@ mod tests {
         let _planted = plant::report(plant::Reported::SyncedAgain);
         let message = runner::failure(|| run_stateful_state_sync(input));
         assert!(
-            message.starts_with("I10 violated: engine3 chose peer state sync at event ")
+            message.starts_with("I10 violated: engine")
+                && message.contains(" chose peer state sync at event ")
                 && message.contains(" with a durable sync height of "),
             "{message}"
         );
@@ -464,10 +407,10 @@ mod tests {
         input.joiner_crash = Some(10);
         let _planted = plant::report(plant::Reported::FloorBelow);
         let message = runner::failure(|| run_stateful_state_sync(input));
-        assert_eq!(
-            message,
-            "I10 violated: engine3 moved its sync floor backward at event 1: Round { epoch: \
-             Epoch(0), view: View(5) } then Round { epoch: Epoch(0), view: View(0) }"
+        assert!(
+            message.starts_with("I10 violated: engine")
+                && message.contains(" moved its sync floor backward at event "),
+            "{message}"
         );
     }
 

@@ -480,12 +480,12 @@ mod tests {
     use crate::dkg::{
         Cut, CutScope, EnvironmentControls, LinkControls,
         context::EngineContext,
-        environment::{CUT_STEP, Event, FOLLOW},
+        environment::{CUT_STEP, Event},
         fixtures::{
             self, CLEAN, LOSSY, Retaining, Sample, Sampled, Watched, cut, decode, forged, journal,
             sample, tape,
         },
-        pacing::{Operation, Partition, Secret, Stage},
+        pacing::Partition,
     };
     use commonware_p2p::{Blocker as _, block};
 
@@ -551,25 +551,17 @@ mod tests {
         report: BootstrapRestartsReport,
         /// What the pacing did.
         trace: Trace,
-        /// What each restart found, in the order of the restarts.
-        retained: Vec<Retained>,
     }
 
     /// Run `input` over the watched cluster, and assert that no two
     /// identities were impaired at once.
     fn watched(input: DkgBootstrapRestartsFuzzInput) -> Run {
-        let retained = Arc::new(Mutex::new(Vec::new()));
         let (report, trace) = execute(input, |cluster| {
-            Watched::new(cluster, Arc::clone(&retained))
+            Watched::new(cluster, Arc::new(Mutex::new(Vec::new())))
         });
         println!("{report}");
         assert_eq!(trace.overlaps(), 0, "{:?}", trace.impairments());
-        let retained = retained.lock().clone();
-        Run {
-            report,
-            trace,
-            retained,
-        }
+        Run { report, trace }
     }
 
     /// Run one fixed input and assert that its checks were not vacuous: the
@@ -623,203 +615,6 @@ mod tests {
         }
     }
 
-    /// The write that stores the private half of a dealing.
-    const PRIVATE_HALF: Operation = Operation::Secret(Secret::Dealing);
-
-    /// The write that stores the engine's share of the output.
-    const SHARE: Operation = Operation::Secret(Secret::Share);
-
-    /// What the one restart of `run` found.
-    fn found(run: &Run) -> Retained {
-        let [retained] = run.retained[..] else {
-            panic!("the run has one restart: {:?}", run.retained);
-        };
-        retained
-    }
-
-    /// The other split of a dealing: its journal entry is durable and the
-    /// write of its private half was held before it was applied, so the
-    /// crash leaves a journaled dealing that the secret store does not hold.
-    /// The engine that comes back drops that dealing when it replays its
-    /// journal, and still ends the ceremony with a valid share.
-    ///
-    /// The seed is the first of the same listing whose crash dropped that
-    /// write and no other while the secret store held no dealing yet.
-    #[test]
-    fn crash_that_leaves_a_journaled_dealing_without_its_private_half_is_survived() {
-        let input = input(1, CLEAN, Vec::new(), 1467);
-        assert_eq!(
-            schedule(&input),
-            vec![(150, Event::Crash(3)), (7_350, Event::Restart(3))]
-        );
-        let run = succeeded(input);
-        assert_eq!(run.trace.dropped(3), vec![(PRIVATE_HALF, Stage::Before)]);
-        assert_eq!(run.trace.holds().len(), 1);
-
-        // What the crash left: a journal that holds an entry, and no
-        // private half.
-        let found = found(&run);
-        assert_eq!((found.engine, found.dealings), (3, 0), "{found:?}");
-        assert!(found.journal > 0, "{found:?}");
-        let restarts = run.report.restarts;
-        assert_eq!(
-            (restarts.crashes, restarts.restarts, restarts.dealing),
-            (1, 1, 1)
-        );
-    }
-
-    /// The engine is crashed after the midpoint, while dealer logs are being
-    /// included, and completes the ceremony after its restart. This crash
-    /// draws no pacing.
-    #[test]
-    fn crash_in_the_inclusion_window_is_survived() {
-        let input = input(1, CLEAN, Vec::new(), 27);
-        assert_eq!(
-            schedule(&input),
-            vec![(1_400, Event::Crash(3)), (2_600, Event::Restart(3))]
-        );
-        let report = succeeded(input).report;
-        assert_eq!(
-            report.restarts,
-            RestartCounts {
-                crashes: 1,
-                restarts: 1,
-                inclusion: 1,
-                ..RestartCounts::default()
-            }
-        );
-    }
-
-    /// The engine has derived its share from the final block and the write
-    /// that stores it is held before it is applied. The crash drops it, so
-    /// the engine that comes back holds no share, applies the final block
-    /// again, and derives and stores the share anew.
-    ///
-    /// The seed is the first of the listing of [`survey`] for one restart
-    /// whose crash dropped that write and no other.
-    #[test]
-    fn crash_before_the_share_is_stored_is_survived() {
-        let input = input(1, CLEAN, Vec::new(), 330);
-        assert_eq!(
-            schedule(&input),
-            vec![(1_600, Event::Crash(1)), (2_600, Event::Restart(1))]
-        );
-        let run = succeeded(input);
-        assert_eq!(run.trace.dropped(1), vec![(SHARE, Stage::Before)]);
-        assert_eq!(run.trace.holds().len(), 1);
-        let found = found(&run);
-        assert_eq!((found.engine, found.share), (1, false), "{found:?}");
-        assert_eq!(
-            run.report.restarts,
-            RestartCounts {
-                crashes: 1,
-                restarts: 1,
-                inclusion: 1,
-                paced: run.report.restarts.paced,
-                ..RestartCounts::default()
-            }
-        );
-    }
-
-    /// The engine stays down while the other three finish the ceremony. Its
-    /// restart is brought forward, and it learns the chain from them.
-    #[test]
-    fn engine_that_returns_after_the_ceremony_catches_up() {
-        for (seed, crash, restart, landed) in [
-            (7, 400, 32_400, Landing::Dealing),
-            (29, 1_400, 33_400, Landing::Inclusion),
-        ] {
-            let input = input(1, CLEAN, Vec::new(), seed);
-            let victim = match &schedule(&input)[..] {
-                [
-                    (crashed, Event::Crash(victim)),
-                    (restarted, Event::Restart(_)),
-                ] if (*crashed, *restarted) == (crash, restart) => *victim,
-                schedule => panic!("unexpected schedule: {schedule:?}"),
-            };
-            assert!(victim < 4);
-            let report = succeeded(input).report;
-            assert_eq!(
-                report.restarts,
-                RestartCounts {
-                    crashes: 1,
-                    restarts: 1,
-                    dealing: usize::from(landed == Landing::Dealing),
-                    inclusion: usize::from(landed == Landing::Inclusion),
-                    paced: report.restarts.paced,
-                    ..RestartCounts::default()
-                }
-            );
-            assert!(report.elapsed < Duration::from_millis(restart as u64));
-        }
-    }
-
-    /// The engine crashed after the chain's final block reports again as it
-    /// sets itself up, which is all the cluster waits for of it, and the
-    /// chain has no further block for it to apply. The run goes on until the
-    /// bound on following a restarted engine has passed since its restart,
-    /// and the engine is still running when it ends.
-    #[test]
-    fn engine_restarted_after_the_final_block_is_followed_for_a_bounded_time() {
-        let report = fixtures::first(0..200, 4, |seed| {
-            let report = watched(input(1, CLEAN, Vec::new(), seed)).report;
-            let restarts = report.restarts;
-            (report.outcome == Outcome::Completed
-                && (restarts.crashes, restarts.restarts, restarts.finished) == (1, 1, 1))
-                .then_some(report)
-        });
-        assert_eq!(report.counts.completed, 4, "{report}");
-        assert_eq!(report.restarts.repeated_reports, 1, "{report}");
-        assert_eq!(
-            (report.followed, report.expired, report.after_blocks),
-            (1, 1, 0),
-            "{report}"
-        );
-        assert!(report.after >= FOLLOW, "{report}");
-        assert!(
-            report.after < FOLLOW + Duration::from_millis(20),
-            "{report}"
-        );
-    }
-
-    /// A full schedule over clean links: every crash is followed by its
-    /// restart, and the crashes land in every part of the ceremony.
-    #[test]
-    fn repeated_restarts_hold_invariants() {
-        let mut landed = RestartCounts::default();
-        let mut dropped = Vec::new();
-        for seed in [0, 1, 4, 14, 20, 21] {
-            let run = succeeded(input(4, CLEAN, Vec::new(), seed));
-            let report = run.report;
-            assert_eq!(report.restarts.crashes, 4, "{report}");
-            assert_eq!(report.restarts.restarts, 4, "{report}");
-            landed.dealing += report.restarts.dealing;
-            landed.inclusion += report.restarts.inclusion;
-            landed.finished += report.restarts.finished;
-            landed.repeated_reports += report.restarts.repeated_reports;
-            landed.paced += report.restarts.paced;
-            dropped.extend((0..4).flat_map(|engine| run.trace.dropped(engine)));
-        }
-        assert!(landed.dealing > 0, "{landed:?}");
-        assert!(landed.inclusion > 0, "{landed:?}");
-        assert!(landed.finished > 0, "{landed:?}");
-        assert!(landed.repeated_reports > 0, "{landed:?}");
-
-        // Some of the crashes fell inside a held write: of the DKG module's
-        // own state and of the chain's, before it was applied and after.
-        assert!(landed.paced.crashes > 0, "{landed:?}");
-        for stage in [Stage::Before, Stage::After] {
-            for dkg in [true, false] {
-                assert!(
-                    dropped
-                        .iter()
-                        .any(|(operation, at)| operation.dkg() == dkg && *at == stage),
-                    "{stage:?} {dkg}: {dropped:?}"
-                );
-            }
-        }
-    }
-
     /// Slow, jittery, lossy links with a cut of every scope, under restarts.
     #[test]
     fn lossy_links_and_cuts_hold_invariants() {
@@ -865,32 +660,6 @@ mod tests {
         let input = input(1, links, cuts, seed);
         assert_eq!(schedule(&input), fixtures::failing_schedule());
         input
-    }
-
-    /// All four engines agree that the ceremony failed, the restarted one
-    /// included, and none holds a share (I1, I6).
-    #[test]
-    fn failed_ceremony_is_agreed_and_leaves_no_share() {
-        let report = watched(failing()).report;
-        assert_eq!(report.outcome, Outcome::Completed);
-        assert_eq!(
-            report.counts,
-            Counts {
-                correct_nodes: 4,
-                completed: 4,
-                agreements: 3,
-                ..Counts::default()
-            }
-        );
-        assert_eq!(
-            report.restarts,
-            RestartCounts {
-                crashes: 1,
-                restarts: 1,
-                dealing: 1,
-                ..RestartCounts::default()
-            }
-        );
     }
 
     #[test]

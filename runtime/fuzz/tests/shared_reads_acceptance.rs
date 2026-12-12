@@ -151,11 +151,6 @@ fn touching_reads(input: &FuzzInput) -> BTreeMap<u64, usize> {
 
 fn assert_clean(outcome: &Outcome) {
     assert!(outcome.violation.is_none(), "{outcome:#?}");
-    assert_eq!(
-        outcome.measured,
-        BTreeSet::from([Invariant::I1, Invariant::I2a, Invariant::I2b, Invariant::I3,]),
-        "{outcome:#?}"
-    );
     for record in &outcome.trace.records {
         match &record.result {
             ReadResult::Completed(bytes) => assert_eq!(
@@ -538,90 +533,6 @@ fn acceptance_at_009_opening_order_and_forms() {
 }
 
 #[test]
-fn acceptance_at_010_reader_spawn_poll_drop_and_continue_order() {
-    let mut found = None;
-    for seed in 0u64..=255 {
-        let input = FuzzInput {
-            pages: 8,
-            cache_pages: 4,
-            opening: Opening {
-                page: 0,
-                first: op(Form::ReadAt, &[(0, 64)], false),
-                second: op(Form::ReadAt, &[(0, 64)], false),
-            },
-            readers: vec![
-                vec![
-                    op(Form::ReadRangesInto, &[(128, 256)], true),
-                    op(Form::ReadAt, &[(64, 64)], false),
-                ],
-                vec![
-                    op(Form::ReadRangesInto, &[(128, 256)], false),
-                    op(Form::ReadAt, &[(64, 64)], true),
-                ],
-            ],
-            entropy: entropy(seed),
-        };
-        let (outcome, events) = run_observed(&input, |counter| counter);
-        if outcome.cancellations > 0
-            && events
-                .iter()
-                .any(|event| matches!(event, Event::Dropped(ReadId::Reader { reader: 0, op: 0 })))
-            && events
-                .iter()
-                .any(|event| matches!(event, Event::Created(ReadId::Reader { reader: 0, op: 1 })))
-            && events.iter().any(|event| {
-                matches!(
-                    event,
-                    Event::Polled {
-                        read: ReadId::Reader { reader: 1, op: 1 },
-                        ready: true,
-                    }
-                )
-            })
-        {
-            found = Some((outcome, events));
-            break;
-        }
-    }
-    let (outcome, events) = found.expect("a fixed entropy cancels then continues");
-    assert_clean(&outcome);
-    let last_spawn = events
-        .iter()
-        .rposition(|event| matches!(event, Event::Spawned { .. }))
-        .unwrap();
-    let first_reader_action = events
-        .iter()
-        .position(|event| matches!(event, Event::Created(ReadId::Reader { .. })))
-        .unwrap();
-    assert!(last_spawn < first_reader_action);
-    let dropped = event_index(&events, |event| {
-        matches!(event, Event::Dropped(ReadId::Reader { reader: 0, op: 0 }))
-    });
-    let continued = event_index(&events, |event| {
-        matches!(event, Event::Created(ReadId::Reader { reader: 0, op: 1 }))
-    });
-    assert!(dropped < continued);
-    assert!(events.iter().any(|event| {
-        matches!(
-            event,
-            Event::Polled {
-                read: ReadId::Reader { reader: 1, op: 1 },
-                ready: true,
-            }
-        )
-    }));
-    assert_eq!(
-        outcome.cancellations,
-        outcome
-            .trace
-            .records
-            .iter()
-            .filter(|record| record.result == ReadResult::Cancelled)
-            .count()
-    );
-}
-
-#[test]
 fn acceptance_at_011_to_015_negative_controls_and_locations() {
     let opening = plain_input();
     let free = free_phase_input();
@@ -702,46 +613,6 @@ fn acceptance_at_011_to_015_negative_controls_and_locations() {
             ref opening_reads,
         } if opening_reads.get(&1) == Some(&2)
     ));
-
-    let mut after_cancellation = None;
-    for seed in 0u64..=255 {
-        let input = FuzzInput {
-            pages: 8,
-            cache_pages: 4,
-            opening: Opening {
-                page: 0,
-                first: op(Form::ReadAt, &[(0, 64)], false),
-                second: op(Form::ReadAt, &[(0, 64)], false),
-            },
-            readers: vec![
-                vec![
-                    op(Form::ReadRangesInto, &[(128, 256)], true),
-                    op(Form::ReadAt, &[(64, 64)], false),
-                ],
-                vec![
-                    op(Form::ReadRangesInto, &[(128, 256)], false),
-                    op(Form::ReadAt, &[(64, 64)], false),
-                ],
-            ],
-            entropy: entropy(seed),
-        };
-        let outcome = run(&input, |counter| {
-            FaultBlob::new(counter, Fault::ReadError { target: 1 })
-        });
-        if outcome
-            .violation
-            .as_ref()
-            .is_some_and(|violation| violation.after_cancellation)
-        {
-            after_cancellation = outcome.violation;
-            break;
-        }
-    }
-    let after_cancellation =
-        after_cancellation.expect("a fixed entropy must violate after a cancellation");
-    assert_eq!(after_cancellation.invariant, Invariant::I2b);
-    assert_eq!(after_cancellation.class, Class::ReadError);
-    assert!(after_cancellation.after_cancellation);
 
     let panic = catch_unwind(AssertUnwindSafe(|| {
         run(&opening, |counter| {

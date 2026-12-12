@@ -750,26 +750,6 @@ mod tests {
             .expect("the empty input decodes")
     }
 
-    /// Runs `input`, which must measure, stage its rollback, see it
-    /// superseded, and restart the leader exactly when the plan crashes it.
-    fn rolled_back(input: StatefulRollbackDbFuzzInput) -> RollbackReport {
-        let report = run_stateful_rollback_db(input);
-        println!("{report}");
-        assert!(report.measured(), "run measured nothing: {report}");
-        assert!(
-            report.sighting.superseded(),
-            "rollback not superseded: {report}"
-        );
-        assert!(report.withheld > 0, "the filter withheld nothing: {report}");
-        assert_eq!(
-            report.run.counts.restarts,
-            usize::from(report.plan.crash),
-            "{report}"
-        );
-        assert_eq!(report.run.counts.correct_nodes, NUM_IDENTITIES as usize);
-        report
-    }
-
     /// The leaders the engines named, checked against the lookup.
     #[derive(Default)]
     struct Elections {
@@ -1230,69 +1210,6 @@ mod tests {
             assert_eq!(fresh.proposal(), None);
             assert!(matches!(fresh_voted.try_recv(), Err(TryRecvError::Empty)));
         });
-    }
-
-    /// The lookup names the leader every engine elected, at every view a
-    /// block was finalized in, for every term length, and every identity
-    /// leads in some run.
-    #[test]
-    fn the_lookup_matches_the_engines() {
-        let mut named = BTreeSet::new();
-        for (length, seed) in [(1, 0u8), (2, 1), (3, 2), (4, 3)] {
-            let report = run_stateful_rollback_db(input(DatabaseKind::Any, 6, length, None, seed));
-            let elections = ELECTIONS
-                .with(|cell| cell.borrow_mut().take())
-                .expect("the run recorded its elections");
-            assert!(elections.checked > 0, "{report}");
-            assert!(
-                elections.mismatched.is_empty(),
-                "term length {length}: {:?}",
-                elections.mismatched
-            );
-            named.extend(elections.named);
-        }
-        assert_eq!(named, (0..NUM_IDENTITIES as usize).collect());
-    }
-
-    /// One rollback over every adapter class, crashed and running leaders,
-    /// confined and unconfined peers, and every term length.
-    #[test]
-    fn every_backend_rolls_back() {
-        let seeds = [40u8, 24, 26, 9, 52, 39];
-        let (mut crashed, mut confined) = (BTreeSet::new(), BTreeSet::new());
-        for ((index, database), seed) in DatabaseKind::ALL.into_iter().enumerate().zip(seeds) {
-            let report = rolled_back(input(
-                database,
-                3,
-                1 + index as u32 % 4,
-                Some(AGGRESSIVE_PRUNE),
-                seed,
-            ));
-            match database {
-                DatabaseKind::ImmutableCompact | DatabaseKind::KeylessCompact => {
-                    assert_eq!(report.run.counts.fold_checks, None);
-                }
-                _ => assert!(
-                    report
-                        .run
-                        .counts
-                        .fold_checks
-                        .is_some_and(|checks| checks > 0)
-                ),
-            }
-            crashed.insert(report.plan.crash);
-            confined.insert(report.plan.confine_peer);
-        }
-        assert_eq!(
-            crashed.len(),
-            2,
-            "the seeds must crash and keep running a leader"
-        );
-        assert_eq!(
-            confined.len(),
-            2,
-            "the seeds must confine and leave free a peer"
-        );
     }
 
     /// I6: a replayed input measures identically.

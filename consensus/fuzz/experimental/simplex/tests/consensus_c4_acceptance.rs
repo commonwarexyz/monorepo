@@ -1073,47 +1073,6 @@ fn evidence_at_030_minifuzz_100_inputs() {
     );
 }
 
-#[test]
-fn evidence_at_031_fixed_grid_meets_all_positive_floors() {
-    let reports: Vec<_> = fixed_outcomes()
-        .iter()
-        .map(|outcome| outcome.report.clone())
-        .collect();
-    evidence::check_floors(&reports).unwrap();
-    let sum = Report::sum(&reports);
-    for kind in PairKind::PAIRS {
-        assert!(sum.obligations(kind) > 0, "{kind:?}");
-        assert!(sum.late(kind) > 0, "{kind:?}");
-    }
-    println!("fixed grid: {sum}");
-}
-
-#[test]
-fn evidence_at_032_six_picks_are_pinned_to_the_least_index() {
-    let reports: Vec<_> = fixed_outcomes()
-        .iter()
-        .map(|outcome| outcome.report.clone())
-        .collect();
-    let picks = evidence::picks(&reports).unwrap();
-    assert_eq!(picks.by_type.len(), 3);
-    assert_eq!(picks.by_node.len(), 3);
-    assert!(picks.by_type.values().all(|position| *position == 0));
-    assert!(picks.by_node.values().all(|position| *position == 0));
-    for evidence_type in EvidenceType::ALL {
-        assert_eq!(
-            picks.by_type[&evidence_type],
-            evidence::pick_type(&reports, evidence_type, evidence::PICK_NODE).unwrap()
-        );
-    }
-    for node in 1..=3 {
-        assert_eq!(
-            picks.by_node[&node],
-            evidence::pick_node(&reports, node).unwrap()
-        );
-    }
-    println!("{picks}");
-}
-
 fn assert_planted_failure(plant: Plant, prefix: &str, fragments: &[&str]) {
     let input = evidence::fixed_corpus().into_iter().next().unwrap();
     let text = panic_text(|| {

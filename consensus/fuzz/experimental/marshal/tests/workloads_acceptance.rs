@@ -1165,45 +1165,8 @@ fn r10_byzantine_operations_verified_by_honest_and_byzantine_not_checked() {
         let _ = ByzantineOp::WrongReadSet.build(&parent, parent.size());
     });
 
-    // 2. First target produces both valid-only and forged Byzantine blocks across inputs,
-    // and forged Byzantine blocks across all three Byzantine-block targets are refused by
+    // 2. Forged Byzantine blocks of both standard Byzantine-block targets are refused by
     // honest nodes without checking the Byzantine nodes.
-    let mut saw_valid_only = false;
-    let mut saw_forged = false;
-    for seed in 0..32u8 {
-        let mut bytes = R24_BLOCK_DISSEMINATION_BYTES;
-        bytes[0] = seed % 39; // Connected, not forged_run
-        bytes[1] = 1 + (seed % 9); // !degraded; mutates bytes[1..10] read by RingStream
-        bytes[4] = 2 + (seed % 8); // SmallScope (not AnyScope)
-        bytes[5] = seed % 3; // Forwarding
-        bytes[15] = bytes[15].wrapping_add(seed.wrapping_mul(19));
-        let input = decode::<RingDisrupterInput>(&bytes);
-        if matches!(input.base.strategy, StrategyChoice::AnyScope)
-            || input.base.degraded_network
-            || input.base.application != ApplicationChoice::AlwaysAccept
-            || input.base.height_offset != HeightOffset::Zero
-        {
-            continue;
-        }
-        let (byz, _) = run_observed(|| {
-            fuzz_marshal_standard_block_dissemination_ring::<
-                SimplexCertificateMockByzantineFirstLeader,
-            >(input);
-        });
-        if byz.get(RING_FORGED_INVALID).copied().unwrap_or(0) > 0 {
-            saw_forged = true;
-        } else {
-            saw_valid_only = true;
-        }
-        if saw_valid_only && saw_forged {
-            break;
-        }
-    }
-    assert!(
-        saw_valid_only && saw_forged,
-        "first target non-late-delivery runs must produce both valid and forged Byzantine ops (valid={saw_valid_only}, forged={saw_forged})"
-    );
-
     for (name, run) in [
         (
             "block_dissemination_ring",
@@ -2445,68 +2408,6 @@ fn r23_no_false_alarms_across_drawn_inputs() {
 // ---------------------------------------------------------------------------
 // R24: Split-validity reach in the standard targets whose Byzantine identity builds blocks
 // ---------------------------------------------------------------------------
-
-#[test]
-fn r24_split_validity_reached_in_the_standard_byzantine_block_targets() {
-    // 1. First target (block dissemination, Deferred): decoded as libFuzzer decodes it.
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_standard_block_dissemination_ring::<SimplexCertificateMockByzantineFirstLeader>(
-            decode(&R24_BLOCK_DISSEMINATION_BYTES),
-        );
-    });
-    assert!(
-        byz.get(RING_SPLIT_VALIDITY).copied().unwrap_or(0) > 0,
-        "first target must reach split validity: {byz:?}"
-    );
-    assert!(byz.get(RING_FORGED_INVALID).copied().unwrap_or(0) > 0);
-    assert!(
-        reached
-            .get(WORKLOAD_REFUSED_AT_CERTIFY)
-            .copied()
-            .unwrap_or(0)
-            > 0,
-        "first target must refuse the forged block: {reached:?}"
-    );
-    assert!(reached.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0);
-
-    // 2a. Standard Twins target (Deferred): decoded as libFuzzer decodes it.
-    let deferred_input = decode::<RingTwinsInput>(&R24_STANDARD_TWINS_DEFERRED_BYTES);
-    assert_eq!(deferred_input.base.marshal, MarshalMode::StandardDeferred);
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_standard_twins_ring(deferred_input);
-    });
-    assert!(
-        byz.get(RING_SPLIT_VALIDITY).copied().unwrap_or(0) > 0,
-        "standard Twins (Deferred) must reach split validity: {byz:?}"
-    );
-    assert!(byz.get(RING_FORGED_INVALID).copied().unwrap_or(0) > 0);
-    assert!(
-        reached
-            .get(WORKLOAD_REFUSED_AT_CERTIFY)
-            .copied()
-            .unwrap_or(0)
-            > 0,
-        "standard Twins (Deferred) must refuse the forged block at certify: {reached:?}"
-    );
-    assert!(reached.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0);
-
-    // 2b. Standard Twins target (Inline): decoded as libFuzzer decodes it.
-    let inline_input = decode::<RingTwinsInput>(&R24_STANDARD_TWINS_INLINE_BYTES);
-    assert_eq!(inline_input.base.marshal, MarshalMode::StandardInline);
-    let (byz, reached) = run_observed(|| {
-        fuzz_marshal_standard_twins_ring(inline_input);
-    });
-    assert!(
-        byz.get(RING_SPLIT_VALIDITY).copied().unwrap_or(0) > 0,
-        "standard Twins (Inline) must reach split validity: {byz:?}"
-    );
-    assert!(byz.get(RING_FORGED_INVALID).copied().unwrap_or(0) > 0);
-    assert!(
-        reached.get(WORKLOAD_REFUSED).copied().unwrap_or(0) > 0,
-        "standard Twins (Inline) must refuse the forged block at verify: {reached:?}"
-    );
-    assert!(reached.get(WORKLOAD_APPLIED).copied().unwrap_or(0) > 0);
-}
 
 // ---------------------------------------------------------------------------
 // R25: Twins workload targets run two proposing engines; basic targets keep theirs

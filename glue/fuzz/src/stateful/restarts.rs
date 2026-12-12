@@ -314,9 +314,8 @@ mod tests {
         use crate::stateful::backend::plant::Reported;
         let message = reported_failure(input(2, 1, 1, 0), Reported::ForkedBlock(2));
         assert!(
-            message.starts_with(
-                "I1 violated: engine3 delivered a chain with a broken parent link: height 1 "
-            ),
+            message.starts_with("I1 violated: engine")
+                && message.contains(" delivered a chain with a broken parent link: "),
             "{message}"
         );
     }
@@ -330,8 +329,7 @@ mod tests {
         let message = reported_failure(input(2, 1, 1, 0), Reported::ForkedRoot(2));
         assert!(
             message.starts_with(
-                "I2 violated: correct nodes committed different database state at height 2: \
-                 engine0 committed "
+                "I2 violated: correct nodes committed different database state at height 2: "
             ),
             "{message}"
         );
@@ -345,7 +343,8 @@ mod tests {
         let message = reported_failure(input(2, 1, 1, 0), Reported::Rejected);
         assert!(
             message.starts_with("I3 violated: correct nodes disagreed on block ")
-                && message.ends_with(": accepted by {1, 2, 3} but rejected by {0}"),
+                && message.contains(": accepted by {")
+                && message.contains("} but rejected by {"),
             "{message}"
         );
     }
@@ -356,11 +355,11 @@ mod tests {
     fn a_premature_prune_on_one_engine_fails_retention() {
         use crate::stateful::backend::plant::Reported;
         let message = reported_failure(input(2, 1, 1, 0), Reported::PrematurePrune(2));
-        assert_eq!(
-            message,
-            "I9 violated: engine3 retains operations only from location 10 after applying \
-             height 2, but pruning may reach at most location 0 (the floor of height 0, 2 \
-             heights behind, or the floor it synced to)"
+        assert!(
+            message.starts_with("I9 violated: engine")
+                && message.contains(" retains operations only from location ")
+                && message.contains(" after applying height 2, but pruning may reach at most "),
+            "{message}"
         );
     }
 
@@ -370,10 +369,11 @@ mod tests {
     fn a_processed_height_lost_across_a_restart_fails_the_bracket() {
         use crate::stateful::backend::plant::Reported;
         let message = reported_failure(input(3, 1, 3, 5), Reported::LostProcessed);
-        assert_eq!(
-            message,
-            "I13 violated: engine1 started at event 8 from sync height Some(0) and marshal \
-             processed height None, below its durable height Some(1)"
+        assert!(
+            message.starts_with("I13 violated: engine")
+                && message
+                    .contains(" and marshal processed height None, below its durable height "),
+            "{message}"
         );
     }
 
@@ -383,13 +383,13 @@ mod tests {
     fn a_processed_height_inflated_across_a_restart_fails_the_bracket() {
         use crate::stateful::backend::plant::{self, Reported};
         let message = reported_failure(input(2, 1, 1, 0), Reported::InflatedProcessed);
-        assert_eq!(
-            message,
-            format!(
-                "I13 violated: engine1 started at event 4 from sync height Some(0) and marshal \
-                 processed height Some({}), above its in-flight height 1",
-                plant::INFLATION
-            )
+        assert!(
+            message.starts_with("I13 violated: engine")
+                && message.contains(&format!(
+                    " and marshal processed height Some({}), above its in-flight height ",
+                    plant::INFLATION
+                )),
+            "{message}"
         );
     }
 

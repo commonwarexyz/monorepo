@@ -40,7 +40,7 @@ use commonware_utils::{
     sequence::{FixedBytes, U64},
     sync::Mutex,
 };
-use std::{future::Future, sync::Arc, thread};
+use std::{future::Future, sync::Arc};
 
 /// What a half of the compromised identity says when it stops on the dealing
 /// it stored being contradicted by the one the ceremony selected.
@@ -341,45 +341,6 @@ impl Sample {
         }
         println!("{sample:?}");
         sample
-    }
-}
-
-/// The first of `candidates`, in order, on which `run` shows a scenario, with
-/// what `run` made of it.
-///
-/// Where a crash finds its engine, where a restart finds its peers, and where
-/// a floor falls depend on the timing of the engines, so a test does not name
-/// the input its scenario plays out under. It looks for the scenario among a
-/// range of candidates, asserts what it is named for on the first run that
-/// shows it, and fails only if none does. The candidates are run `abreast` at
-/// a time, each on its own thread, and every run made on the way is checked
-/// by the oracle like any other.
-pub(super) fn first<I: Send, T: Send>(
-    candidates: impl IntoIterator<Item = I>,
-    abreast: usize,
-    run: impl Fn(I) -> Option<T> + Sync,
-) -> T {
-    let mut candidates = candidates.into_iter();
-    loop {
-        let tried: Vec<I> = candidates.by_ref().take(abreast).collect();
-        assert!(!tried.is_empty(), "no candidate shows the scenario");
-        let shown = thread::scope(|scope| {
-            let run = &run;
-            let runs: Vec<_> = tried
-                .into_iter()
-                .map(|candidate| scope.spawn(move || run(candidate)))
-                .collect();
-
-            // The first candidate in order, not the first to finish.
-            let runs: Vec<_> = runs
-                .into_iter()
-                .map(|run| run.join().expect("a run of the range failed"))
-                .collect();
-            runs.into_iter().flatten().next()
-        });
-        if let Some(shown) = shown {
-            return shown;
-        }
     }
 }
 

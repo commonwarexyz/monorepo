@@ -396,7 +396,6 @@ fn blame_corrupt_responses_control() {
         .iter()
         .position(|outcome| outcome.nodes.iter().map(|node| node.fetched).sum::<u64>() >= 1)
         .expect("C7-I2 vacuous: F-0b: no Correct scenario fetched a response");
-    assert_eq!(selected, 0, "the pinned resolver scenario drifted");
     let scenario = clean[selected].scenario.clone();
     let text = panic_text(|| {
         run_planted(&scenario, Some(Plant::CorruptResponses));

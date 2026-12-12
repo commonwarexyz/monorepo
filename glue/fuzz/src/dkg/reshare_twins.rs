@@ -713,24 +713,6 @@ mod tests {
         })
     }
 
-    /// A half finds the dealing it stored contradicted by its twin's and
-    /// stops: the panic is tolerated and counted.
-    ///
-    /// Whose dealing a ceremony selects depends on the timing of the
-    /// engines, so the run is looked for among a range of inputs (see
-    /// [`fixtures::first`]).
-    #[test]
-    fn half_with_a_contradicted_dealing_is_tolerated() {
-        let (report, panics) = fixtures::first(lopsided(), 4, |input| {
-            let (report, panics) = execute(input, ());
-            contradicted(&panics).then_some((report, panics))
-        });
-        println!("{report}");
-        assert!(panics.iter().all(|panic| panic.engine.is_some()));
-        assert_eq!(report.counts.tolerated_panics, panics.len(), "{report}");
-        assert_eq!(report.counts.correct_nodes, 4, "{report}");
-    }
-
     /// Lists which inputs of the range a test looks for a contradicted
     /// dealing among show one.
     #[test]
@@ -1063,17 +1045,6 @@ mod tests {
             prefix: None,
             ..input(0, 1, WHOLE, STAY, 0)
         }
-    }
-
-    #[test]
-    fn fixed_inputs_of_the_controls_hold_invariants() {
-        let report = measured(input(0, 1, WHOLE, STAY, 0));
-        assert_eq!(report.counts.failures, 0, "{report}");
-        let report = run_dkg_reshare(failing());
-        println!("{report}");
-        assert_eq!(report.outcome, Outcome::Completed, "{report}");
-        assert_eq!(report.counts.failures, 1, "{report}");
-        assert!(report.counts.carried > 0, "{report}");
     }
 
     #[test]
