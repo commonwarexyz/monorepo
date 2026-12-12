@@ -739,13 +739,12 @@ macro_rules! impl_certificate_bls12381_threshold {
             pub fn certificate_verifier(
                 namespace: &[u8],
                 identity: V::Public,
-            ) -> CertificateVerifier<N, V> {
+            ) -> CertificateVerifier<V> {
                 CertificateVerifier {
                     generic: $crate::bls12381::certificate::threshold::GenericCertificateVerifier::new(
                         namespace,
                         identity,
                     ),
-                    _name: ::core::marker::PhantomData,
                 }
             }
 
@@ -780,43 +779,26 @@ macro_rules! impl_certificate_bls12381_threshold {
         ///
         /// Build one with [`Scheme::certificate_verifier`].
         #[derive(Clone, Debug)]
-        pub struct CertificateVerifier<
-            N: commonware_utils::Array,
-            V: $crate::bls12381::primitives::variant::Variant,
-        > {
+        pub struct CertificateVerifier<V: $crate::bls12381::primitives::variant::Variant> {
             /// The group key and the namespace certificates are verified under.
             generic: $crate::bls12381::certificate::threshold::GenericCertificateVerifier<V, $namespace>,
-            /// Type of the participant names of the committees whose certificates it verifies.
-            _name: ::core::marker::PhantomData<N>,
         }
 
-        impl<
-            N: commonware_utils::Array,
-            V: $crate::bls12381::primitives::variant::Variant,
-        > CertificateVerifier<N, V> {
+        impl<V: $crate::bls12381::primitives::variant::Variant> CertificateVerifier<V> {
             /// Returns the public identity of the committee (constant across reshares).
             pub const fn identity(&self) -> &V::Public {
                 self.generic.identity()
             }
         }
 
-        impl<
-            N: commonware_utils::Array,
-            V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::UnboundedCodec for CertificateVerifier<N, V> {
+        impl<V: $crate::bls12381::primitives::variant::Variant> $crate::certificate::UnboundedCodec for CertificateVerifier<V> {
             fn certificate_codec_config_unbounded(
-            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
-                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()
-            }
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {}
         }
 
-        impl<
-            N: commonware_utils::Array,
-            V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::Verifier for CertificateVerifier<N, V> {
+        impl<V: $crate::bls12381::primitives::variant::Variant> $crate::certificate::Verifier for CertificateVerifier<V> {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type Name = N;
             type Certificate = $crate::bls12381::certificate::threshold::Certificate<V>;
 
             fn verify_certificate<R, D>(
@@ -850,7 +832,7 @@ macro_rules! impl_certificate_bls12381_threshold {
             }
 
             fn is_batchable() -> bool {
-                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_batchable()
+                true
             }
 
             fn max_certificate_size(_participants: u32) -> usize {
@@ -859,9 +841,7 @@ macro_rules! impl_certificate_bls12381_threshold {
 
             fn certificate_codec_config(
                 &self,
-            ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::certificate_codec_config_unbounded()
-            }
+            ) -> <Self::Certificate as commonware_codec::Read>::Cfg {}
         }
 
         impl<
@@ -880,7 +860,6 @@ macro_rules! impl_certificate_bls12381_threshold {
         > $crate::certificate::Verifier for Scheme<N, V> {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type Name = N;
             type Certificate = $crate::bls12381::certificate::threshold::Certificate<V>;
 
             fn verify_certificate<R, D>(
@@ -932,6 +911,8 @@ macro_rules! impl_certificate_bls12381_threshold {
             N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
         > $crate::certificate::Roster for Scheme<N, V> {
+            type Name = N;
+
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
                     .signer_index()
@@ -1755,7 +1736,7 @@ mod tests {
         ));
 
         // It decodes and bounds certificates as the scheme does.
-        type Verifier<V> = scheme::CertificateVerifier<ed25519::PublicKey, V>;
+        type Verifier<V> = scheme::CertificateVerifier<V>;
         assert_eq!(
             Verifier::<V>::max_certificate_size(4),
             Scheme::<ed25519::PublicKey, V>::max_certificate_size(4)

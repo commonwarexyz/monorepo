@@ -220,7 +220,7 @@ where
     }
 }
 
-impl<S, B, C, H, N> BlockProvider for Mailbox<S, Coding<B, C, H, N>>
+impl<S, B, C, H, N> BlockProvider for Mailbox<S, Coding<B, C, H, N>, N>
 where
     S: Verifier,
     B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,
@@ -255,7 +255,7 @@ where
     }
 }
 
-impl<S, B, C, H, N> Mailbox<S, Coding<B, C, H, N>>
+impl<S, B, C, H, N> Mailbox<S, Coding<B, C, H, N>, N>
 where
     S: Verifier,
     B: CertifiableBlock<Context = Context<Commitment<B, C, H>, N>> + Codec,

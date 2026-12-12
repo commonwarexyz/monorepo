@@ -182,6 +182,7 @@
 use crate::dkg::{
     ReshareBlock,
     network::Directory,
+    state_sync::Key,
     types::{EpochInfo, Participants},
 };
 use commonware_consensus::{
@@ -191,7 +192,7 @@ use commonware_consensus::{
     types::Epoch,
 };
 use commonware_cryptography::{
-    Digest, PublicKey, bls12381::primitives::variant::Variant as BlsVariant,
+    Digest, PublicKey, bls12381::primitives::variant::Variant as BlsVariant, certificate::Roster,
 };
 use commonware_utils::sequence::Unit;
 
@@ -232,16 +233,21 @@ pub(crate) type ActorArtifact<S, V> = Artifact<
     <V as MarshalVariant>::Commitment,
     <<V as MarshalVariant>::ApplicationBlock as ReshareBlock>::Variant,
     <<V as MarshalVariant>::ApplicationBlock as ReshareBlock>::Directory,
+    Key<V>,
 >;
 
 /// Public epoch material discovered during bootstrap.
+///
+/// `P` is the key that names the participants in the epoch info. It is the participant name of
+/// `S` when `S` is a roster, and is stated otherwise.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Artifact<S, D, V, Dir = Unit>
+pub struct Artifact<S, D, V, Dir = Unit, P = <S as Roster>::Name>
 where
-    S: CertificateVerifier<D, Name: PublicKey>,
+    S: CertificateVerifier<D>,
     D: Digest,
     V: BlsVariant,
-    Dir: Directory<S::Name>,
+    Dir: Directory<P>,
+    P: PublicKey,
 {
     /// Finalization of the boundary block that carried the epoch info.
     ///
@@ -249,7 +255,7 @@ where
     pub finalization: Option<Finalization<S, D>>,
     /// Public epoch information for the epoch of [`Artifact::floor`] (the genesis
     /// information for epoch zero).
-    pub info: EpochInfo<V, S::Name, Dir>,
+    pub info: EpochInfo<V, P, Dir>,
     /// Highest finalization from the `f + 1` peer sample.
     ///
     /// This is the sampled state-sync floor, at least as recent as the freshest

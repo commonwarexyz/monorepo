@@ -624,7 +624,6 @@ macro_rules! impl_certificate_mock {
         {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type Name = N;
             type Certificate = commonware_utils::sequence::U64;
 
             fn verify_certificate<R, D>(
@@ -683,6 +682,8 @@ macro_rules! impl_certificate_mock {
             const ALLOW_INVALID: bool,
         > $crate::certificate::Roster for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
         {
+            type Name = N;
+
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic.me()
             }

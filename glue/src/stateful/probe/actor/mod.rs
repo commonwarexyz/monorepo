@@ -53,7 +53,7 @@ where
 pub struct Probe<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: CertificateVerifier<V::Commitment, Name = N> + Roster,
+    S: CertificateVerifier<V::Commitment> + Roster<Name = N>,
     D: Provider<Scope = Epoch, Verifier = S>,
     V: Variant,
     T: Strategy,
@@ -61,7 +61,7 @@ where
     B: Blocker<Name = N>,
 {
     context: ContextCell<E>,
-    mailbox: ActorReceiver<Message<S, V>>,
+    mailbox: ActorReceiver<Message<S, V, N>>,
     provider: D,
     strategy: T,
     blocker: B,
@@ -72,7 +72,7 @@ where
 impl<E, S, D, V, T, N, B> Probe<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: CertificateVerifier<V::Commitment, Name = N> + Roster,
+    S: CertificateVerifier<V::Commitment> + Roster<Name = N>,
     D: Provider<Scope = Epoch, Verifier = S>,
     V: Variant,
     T: Strategy,

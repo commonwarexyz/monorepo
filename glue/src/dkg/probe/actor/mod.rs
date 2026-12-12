@@ -1,6 +1,6 @@
 use super::mailbox::{Mailbox, Message};
 use crate::{
-    dkg::{ReshareBlock, network::Manager, probe::Bootstrap, types::EpochInfo},
+    dkg::{ReshareBlock, network::Manager, probe::Bootstrap, state_sync::Key, types::EpochInfo},
     stateful::probe::sample::Sample,
 };
 use commonware_actor::mailbox::{self as actor_mailbox, Receiver as ActorReceiver};
@@ -10,7 +10,6 @@ use commonware_consensus::{
     simplex::{marshal::core::Variant, scheme::CertificateVerifier, types::Finalization},
     types::FixedEpocher,
 };
-use commonware_cryptography::PublicKey;
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell};
@@ -26,12 +25,12 @@ mod service;
 pub struct Config<E, M, S, V, T, B, C = S>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
-    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
+    M: Manager<Name = Key<V>, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
+    V::ApplicationBlock: ReshareBlock,
     T: Strategy,
-    B: Blocker<Name = S::Name>,
+    B: Blocker<Name = Key<V>>,
     C: CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
 {
     /// Runtime context.
@@ -39,7 +38,7 @@ where
     /// Peer manager that activates the bootstrap snapshot when discovery begins.
     pub manager: M,
     /// The weakly subjective checkpoint to bootstrap from.
-    pub bootstrap: Bootstrap<S::Name, <V::ApplicationBlock as ReshareBlock>::Directory>,
+    pub bootstrap: Bootstrap<Key<V>, <V::ApplicationBlock as ReshareBlock>::Directory>,
     /// State-sync floor persisted by an interrupted sync, if any.
     ///
     /// Pass it on restart so discovery ignores earlier epochs and returns info
@@ -55,7 +54,7 @@ where
     /// Public epoch information carried by genesis.
     pub genesis: EpochInfo<
         <V::ApplicationBlock as ReshareBlock>::Variant,
-        S::Name,
+        Key<V>,
         <V::ApplicationBlock as ReshareBlock>::Directory,
     >,
     /// Strategy for certificate verification and block decoding.
@@ -77,23 +76,23 @@ where
 pub struct Actor<E, M, S, V, T, B, C = S>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
-    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
+    M: Manager<Name = Key<V>, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
+    V::ApplicationBlock: ReshareBlock,
     T: Strategy,
-    B: Blocker<Name = S::Name>,
+    B: Blocker<Name = Key<V>>,
     C: CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
 {
     context: ContextCell<E>,
     mailbox: ActorReceiver<Message<S, V>>,
     manager: M,
-    bootstrap: Bootstrap<S::Name, <V::ApplicationBlock as ReshareBlock>::Directory>,
+    bootstrap: Bootstrap<Key<V>, <V::ApplicationBlock as ReshareBlock>::Directory>,
     floor: Option<Finalization<S, V::Commitment>>,
     verifier: C,
     genesis: EpochInfo<
         <V::ApplicationBlock as ReshareBlock>::Variant,
-        S::Name,
+        Key<V>,
         <V::ApplicationBlock as ReshareBlock>::Directory,
     >,
     strategy: T,
@@ -106,12 +105,12 @@ where
 impl<E, M, S, V, T, B, C> Actor<E, M, S, V, T, B, C>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
-    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
+    M: Manager<Name = Key<V>, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
+    V::ApplicationBlock: ReshareBlock,
     T: Strategy,
-    B: Blocker<Name = S::Name>,
+    B: Blocker<Name = Key<V>>,
     C: CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
 {
     /// Creates a probe actor and its mailbox.
@@ -144,16 +143,16 @@ where
     /// this node's discovery and its service to other joining peers.
     pub fn start<BSE, BRE>(mut self, boundaries: (BSE, BRE)) -> Handle<()>
     where
-        BSE: Sender<Name = S::Name>,
-        BRE: Receiver<Name = S::Name>,
+        BSE: Sender<Name = Key<V>>,
+        BRE: Receiver<Name = Key<V>>,
     {
         spawn_cell!(self.context, self.run(boundaries,))
     }
 
     async fn run<BSE, BRE>(self, (boundary_sender, boundary_receiver): (BSE, BRE))
     where
-        BSE: Sender<Name = S::Name>,
-        BRE: Receiver<Name = S::Name>,
+        BSE: Sender<Name = Key<V>>,
+        BRE: Receiver<Name = Key<V>>,
     {
         // Ignore replies below the bootstrap epoch or the persisted floor's epoch.
         let minimum = self

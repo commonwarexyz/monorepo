@@ -23,10 +23,11 @@ use commonware_consensus::simplex::{
     },
     types::Finalization,
 };
+use commonware_cryptography::certificate::Roster;
 use commonware_parallel::Strategy;
 use commonware_runtime::{ContextCell, Handle, Spawner, spawn_cell, telemetry::metrics::GaugeExt};
 use commonware_storage::Context;
-use commonware_utils::channel::oneshot;
+use commonware_utils::{Array, channel::oneshot};
 use futures::join;
 use rand_core::Rng;
 use std::num::NonZeroUsize;
@@ -80,11 +81,15 @@ impl PruneConfig {
 }
 
 /// Configuration for constructing a [`Stateful`] application.
-pub struct Config<E, A, V, R, T>
+///
+/// `N` is the peer type of the marshal mailbox in [`Config::marshal`]. It is the participant name
+/// of the application's verifier when that is a roster, and is stated otherwise.
+pub struct Config<E, A, V, R, T, N = <<A as Application<E>>::Verifier as Roster>::Name>
 where
     E: Context,
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
     /// The inner application that drives state transitions.
     pub application: A,
@@ -96,7 +101,7 @@ where
     pub provider: A::Provider,
 
     /// Marshal mailbox and the durable floor returned with it during initialization.
-    pub marshal: (MarshalMailbox<A::Verifier, V>, Floor),
+    pub marshal: (MarshalMailbox<A::Verifier, V, N>, Floor),
 
     /// Capacity of the actor's mailbox.
     pub mailbox_size: NonZeroUsize,
@@ -129,11 +134,14 @@ where
 ///
 /// Consensus and marshal reach it through its [`Mailbox`]. See the [module docs](crate::stateful)
 /// for the protocol.
-pub struct Stateful<E, A, V, R, T>
+///
+/// `N` is the peer type of the marshal mailbox it holds (see [`Config`]).
+pub struct Stateful<E, A, V, R, T, N = <<A as Application<E>>::Verifier as Roster>::Name>
 where
     E: Context,
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
     /// Runtime context.
     context: ContextCell<E>,
@@ -144,7 +152,7 @@ where
     /// Provider cloned into each proposal.
     provider: A::Provider,
     /// Marshal mailbox and the durable floor returned during initialization.
-    marshal: (MarshalMailbox<A::Verifier, V>, Floor),
+    marshal: (MarshalMailbox<A::Verifier, V, N>, Floor),
     /// Configuration used to initialize the database set at startup.
     db_config: <A::Databases as DatabaseSet<E>>::Config,
     /// Startup plan carrying the metadata handle and floor decision.
@@ -159,15 +167,16 @@ where
     strategy: T,
 }
 
-impl<E, A, V, R, T> Stateful<E, A, V, R, T>
+impl<E, A, V, R, T, N> Stateful<E, A, V, R, T, N>
 where
     E: Rng + Spawner + Context,
     A: Application<E>,
     A::Databases: StateSyncSet<E, R>,
     V: Variant<ApplicationBlock = A::Block>,
     R: AttachableResolverSet<A::Databases>,
-    MarshalMailbox<A::Verifier, V>: BlockProvider<Block = A::Block>,
+    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
     T: Strategy,
+    N: Array,
 {
     /// Creates a [`Stateful`] actor and its [`Mailbox`].
     ///
@@ -176,7 +185,7 @@ where
     /// # Panics
     ///
     /// Panics if [`Config::prune_config`] fails [`PruneConfig::assert_valid`].
-    pub fn new(mut context: E, config: Config<E, A, V, R, T>) -> (Self, Mailbox<E, A>) {
+    pub fn new(mut context: E, config: Config<E, A, V, R, T, N>) -> (Self, Mailbox<E, A>) {
         let pruning = config.prune_config.map(|prune_config| {
             Pruning::random(
                 prune_config,
@@ -258,7 +267,7 @@ where
     /// Opens the database set from marshal, records completion, then runs processing.
     async fn recover(self) {
         let (marshal, _) = self.marshal;
-        let Artifact { databases, anchor } = syncer::open::<E, A, V>(
+        let Artifact { databases, anchor } = syncer::open::<E, A, V, N>(
             self.context.child("databases"),
             &marshal,
             self.db_config,

@@ -410,7 +410,6 @@ mod test {
         type Subject<'a, D: commonware_cryptography::Digest> =
             commonware_consensus::simplex::types::Subject<'a, D>;
         type Faults = <Scheme as Verifier>::Faults;
-        type Name = ed25519::PublicKey;
         type Certificate = <Scheme as Verifier>::Certificate;
 
         fn verify_certificate<R, D>(
@@ -456,6 +455,8 @@ mod test {
     }
 
     impl certificate::Roster for MaybeEnumerableScheme {
+        type Name = ed25519::PublicKey;
+
         fn me(&self) -> Option<certificate::Membership> {
             self.inner.me()
         }

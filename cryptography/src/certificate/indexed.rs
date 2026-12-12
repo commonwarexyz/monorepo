@@ -421,7 +421,6 @@ macro_rules! impl_certificate_indexed {
         impl $crate::certificate::indexed::__private::Verifier for Verifier {
             type Subject<'a, D: $crate::certificate::indexed::__private::Digest> = <$first_scheme as $crate::certificate::indexed::__private::Verifier>::Subject<'a, D>;
             type Faults = <$first_scheme as $crate::certificate::indexed::__private::Verifier>::Faults;
-            type Name = <$first_scheme as $crate::certificate::indexed::__private::Verifier>::Name;
             type Certificate = Certificate;
 
             fn verify_certificate<R, D>(
@@ -536,6 +535,8 @@ macro_rules! impl_certificate_indexed {
         }
 
         impl $crate::certificate::indexed::__private::Roster for Verifier {
+            type Name = <$first_scheme as $crate::certificate::indexed::__private::Roster>::Name;
+
             fn me(&self) -> ::core::option::Option<$crate::certificate::indexed::__private::Membership> {
                 match &self.0 {
                     $(Era::$variant(scoped) => {
@@ -544,7 +545,7 @@ macro_rules! impl_certificate_indexed {
                 }
             }
 
-            fn participants(&self) -> &$crate::certificate::indexed::__private::Set<<Self as $crate::certificate::indexed::__private::Verifier>::Name> {
+            fn participants(&self) -> &$crate::certificate::indexed::__private::Set<<Self as $crate::certificate::indexed::__private::Roster>::Name> {
                 match &self.0 {
                     $(Era::$variant(scoped) => {
                         <$scheme as $crate::certificate::indexed::__private::Roster>::participants(scoped.as_verifier().expect(FULL))
@@ -1068,7 +1069,6 @@ mod tests {
     impl<S: crate::certificate::Scheme> Verifier for Counted<S> {
         type Subject<'a, D: Digest> = S::Subject<'a, D>;
         type Faults = S::Faults;
-        type Name = S::Name;
         type Certificate = S::Certificate;
 
         fn verify_certificate<R, D>(
@@ -1116,6 +1116,8 @@ mod tests {
     }
 
     impl<S: crate::certificate::Scheme> Roster for Counted<S> {
+        type Name = S::Name;
+
         fn me(&self) -> Option<Membership> {
             self.inner.me()
         }

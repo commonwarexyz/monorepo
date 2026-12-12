@@ -28,8 +28,8 @@ where
     B: Blocker<Name = N>,
 {
     pub(super) context: ContextCell<E>,
-    pub(super) mailbox: ActorReceiver<Message<S, V>>,
-    pub(super) marshal: MarshalMailbox<S, V>,
+    pub(super) mailbox: ActorReceiver<Message<S, V, N>>,
+    pub(super) marshal: MarshalMailbox<S, V, N>,
     pub(super) blocker: B,
     pub(super) floor: Option<Finalization<S, V::Commitment>>,
 }

@@ -5,7 +5,7 @@ use crate::{
 };
 use commonware_cryptography::{
     Digest,
-    certificate::{Provider, Scheme, Verifier},
+    certificate::{Provider, Roster, Scheme},
 };
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
@@ -20,7 +20,7 @@ pub struct Config<
     A: Automaton<Context = Height, Digest = D>,
     Z: Reporter<Activity = Activity<P::Verifier, D>>,
     M: Monitor<Index = Epoch>,
-    B: Blocker<Name = <P::Verifier as Verifier>::Name>,
+    B: Blocker<Name = <P::Verifier as Roster>::Name>,
     T: Strategy,
 > {
     /// Tracks the current state of consensus (to determine which participants should

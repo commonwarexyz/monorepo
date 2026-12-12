@@ -7173,17 +7173,14 @@ mod tests {
         buffer: Option<Buf>,
         start: Start<P::Verifier, D, Digested<B>>,
     ) -> (
-        Mailbox<P::Verifier, Standard<B>>,
+        Mailbox<P::Verifier, Standard<B>, PublicKey>,
         Option<Buf>,
         RecordingResolver,
         commonware_runtime::Handle<()>,
     )
     where
         R: Reporter<Activity = Update<B>>,
-        P: Provider<
-                Scope = Epoch,
-                Verifier: simplex::scheme::CertificateVerifier<D> + Verifier<Name = PublicKey>,
-            >,
+        P: Provider<Scope = Epoch, Verifier: simplex::scheme::CertificateVerifier<D>>,
         Buf: crate::simplex::marshal::core::Buffer<Standard<B>, Name = PublicKey>,
     {
         let config = Config {

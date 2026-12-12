@@ -32,7 +32,7 @@ use tracing::debug;
 pub(super) struct Discovery<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: CertificateVerifier<V::Commitment, Name = N> + Roster,
+    S: CertificateVerifier<V::Commitment> + Roster<Name = N>,
     D: Provider<Scope = Epoch, Verifier = S>,
     V: Variant,
     T: Strategy,
@@ -40,19 +40,19 @@ where
     B: Blocker<Name = N>,
 {
     pub(super) context: ContextCell<E>,
-    pub(super) mailbox: ActorReceiver<Message<S, V>>,
+    pub(super) mailbox: ActorReceiver<Message<S, V, N>>,
     pub(super) provider: D,
     pub(super) strategy: T,
     pub(super) blocker: B,
     pub(super) retry_timeout: NonZeroDuration,
-    pub(super) sample: Sample<S, V::Commitment>,
+    pub(super) sample: Sample<S, V::Commitment, N>,
     pub(super) subscribers: Vec<oneshot::Sender<Finalization<S, V::Commitment>>>,
 }
 
 impl<E, S, D, V, T, N, B> Discovery<E, S, D, V, T, N, B>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    S: CertificateVerifier<V::Commitment, Name = N> + Roster,
+    S: CertificateVerifier<V::Commitment> + Roster<Name = N>,
     D: Provider<Scope = Epoch, Verifier = S>,
     V: Variant,
     T: Strategy,

@@ -149,9 +149,10 @@ where
     }
 }
 
-impl<S, B> BlockProvider for Mailbox<S, Standard<B>>
+impl<S, B, N> BlockProvider for Mailbox<S, Standard<B>, N>
 where
     S: Verifier,
+    N: Array,
     B: Block + Codec,
 {
     type Block = B;

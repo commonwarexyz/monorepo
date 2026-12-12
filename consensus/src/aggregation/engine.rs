@@ -12,7 +12,7 @@ use crate::{
 };
 use commonware_cryptography::{
     Digest,
-    certificate::{Provider, Roster as _, Scheme, Verifier},
+    certificate::{Provider, Roster, Scheme},
 };
 use commonware_macros::select_loop;
 use commonware_p2p::{
@@ -140,7 +140,7 @@ pub struct Engine<
     A: Automaton<Context = Height, Digest = D>,
     Z: Reporter<Activity = Activity<P::Verifier, D>>,
     M: Monitor<Index = Epoch>,
-    B: Blocker<Name = <P::Verifier as Verifier>::Name>,
+    B: Blocker<Name = <P::Verifier as Roster>::Name>,
     T: Strategy,
 > {
     context: ContextCell<E>,
@@ -179,7 +179,7 @@ pub struct Engine<
     tip: Height,
 
     /// Tracks the tips of all validators.
-    safe_tip: SafeTip<<P::Verifier as Verifier>::Name>,
+    safe_tip: SafeTip<<P::Verifier as Roster>::Name>,
 
     /// The keys represent the set of all `Height` values for which we are attempting to form a
     /// certificate, but do not yet have one. Values may be [Pending::Unverified] or [Pending::Verified],
@@ -218,7 +218,7 @@ impl<
     A: Automaton<Context = Height, Digest = D>,
     Z: Reporter<Activity = Activity<P::Verifier, D>>,
     M: Monitor<Index = Epoch>,
-    B: Blocker<Name = <P::Verifier as Verifier>::Name>,
+    B: Blocker<Name = <P::Verifier as Roster>::Name>,
     T: Strategy,
 > Engine<E, P, D, A, Z, M, B, T>
 {
@@ -276,8 +276,8 @@ impl<
     pub fn start(
         mut self,
         network: (
-            impl Sender<Name = <P::Verifier as Verifier>::Name>,
-            impl Receiver<Name = <P::Verifier as Verifier>::Name>,
+            impl Sender<Name = <P::Verifier as Roster>::Name>,
+            impl Receiver<Name = <P::Verifier as Roster>::Name>,
         ),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(network))
@@ -287,8 +287,8 @@ impl<
     async fn run(
         mut self,
         network: (
-            impl Sender<Name = <P::Verifier as Verifier>::Name>,
-            impl Receiver<Name = <P::Verifier as Verifier>::Name>,
+            impl Sender<Name = <P::Verifier as Roster>::Name>,
+            impl Receiver<Name = <P::Verifier as Roster>::Name>,
         ),
     ) {
         let (mut sender, mut receiver) = wrap((), network.0, network.1);
@@ -487,7 +487,7 @@ impl<
         height: Height,
         digest: D,
         sender: &mut WrappedSender<
-            impl Sender<Name = <P::Verifier as Verifier>::Name>,
+            impl Sender<Name = <P::Verifier as Roster>::Name>,
             TipAck<P::Verifier, D>,
         >,
     ) -> Self {
@@ -643,7 +643,7 @@ impl<
         mut self,
         height: Height,
         sender: &mut WrappedSender<
-            impl Sender<Name = <P::Verifier as Verifier>::Name>,
+            impl Sender<Name = <P::Verifier as Roster>::Name>,
             TipAck<P::Verifier, D>,
         >,
     ) -> Self {
@@ -698,7 +698,7 @@ impl<
     fn validate_ack(
         &mut self,
         ack: &Ack<P::Verifier, D>,
-        sender: &<P::Verifier as Verifier>::Name,
+        sender: &<P::Verifier as Roster>::Name,
     ) -> Result<(), Error> {
         // Validate epoch
         {
@@ -820,7 +820,7 @@ impl<
         &self,
         ack: Ack<P::Verifier, D>,
         sender: &mut WrappedSender<
-            impl Sender<Name = <P::Verifier as Verifier>::Name>,
+            impl Sender<Name = <P::Verifier as Roster>::Name>,
             TipAck<P::Verifier, D>,
         >,
     ) {

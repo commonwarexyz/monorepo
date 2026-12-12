@@ -30,7 +30,7 @@ use commonware_actor::mailbox;
 use commonware_codec::{Decode, Encode, Read};
 use commonware_cryptography::{
     Digested, Digestible,
-    certificate::{Provider, Scoped, Verifier},
+    certificate::{Provider, Roster, Scoped, Verifier},
 };
 use commonware_macros::{boxed, select_loop};
 use commonware_p2p::Recipients;
@@ -45,7 +45,7 @@ use commonware_runtime::{
 };
 use commonware_storage::archive::Identifier as ArchiveID;
 use commonware_utils::{
-    Acknowledgement, BoxedError,
+    Acknowledgement, Array, BoxedError,
     acknowledgement::Exact,
     channel::{fallible::OneshotExt, oneshot},
     futures::{AbortablePool, Pool},
@@ -92,7 +92,11 @@ enum PooledSync {
 /// The actor also provides a backfill mechanism for missing blocks. If the actor receives a
 /// finalization for a block that is ahead of its current view, it will request the missing blocks
 /// from its peers. This lets the actor catch up to the rest of the network if it falls behind.
-pub struct Actor<E, V, P, FC, FB, ES, T, A = Exact>
+///
+/// `N` names the peers of the buffer and the resolver the actor starts with. It is the name of
+/// the participants when the provider serves a roster, and is stated otherwise (see
+/// [`Mailbox`]).
+pub struct Actor<E, V, P, FC, FB, ES, T, A = Exact, N = <<P as Provider>::Verifier as Roster>::Name>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: Variant,
@@ -106,11 +110,12 @@ where
     ES: Epocher,
     T: Strategy,
     A: Acknowledgement,
+    N: Array,
 {
     context: ContextCell<E>,
 
     // Mailbox
-    mailbox: mailbox::Receiver<Message<P::Verifier, V>>,
+    mailbox: mailbox::Receiver<Message<P::Verifier, V, N>>,
 
     // Provider of the verifier of each epoch
     provider: P,
@@ -157,7 +162,7 @@ where
     processed_height: Gauge,
 }
 
-impl<E, V, P, FC, FB, ES, T, A> Actor<E, V, P, FC, FB, ES, T, A>
+impl<E, V, P, FC, FB, ES, T, A, N> Actor<E, V, P, FC, FB, ES, T, A, N>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: CheckPayload<P::Verifier>,
@@ -171,6 +176,7 @@ where
     ES: Epocher,
     T: Strategy,
     A: Acknowledgement,
+    N: Array,
 {
     /// Create a new application actor.
     ///
@@ -190,7 +196,7 @@ where
         finalizations_by_height: FC,
         mut finalized_blocks: FB,
         config: Config<P, ES, T, V::ApplicationBlock, V::Block, V::Commitment>,
-    ) -> (Self, Mailbox<P::Verifier, V>, Floor) {
+    ) -> (Self, Mailbox<P::Verifier, V, N>, Floor) {
         // Initialize cache
         let prunable_config = cache::Config {
             partition_prefix: format!("{}-cache", config.partition_prefix),
@@ -439,12 +445,8 @@ where
         resolver: (handler::Receiver<V::Commitment>, R),
     ) -> Handle<()>
     where
-        R: TargetedResolver<
-                Key = ResolverRequestFor<V>,
-                Subscriber = Annotation,
-                Name = <P::Verifier as Verifier>::Name,
-            >,
-        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
+        R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
+        Buf: Buffer<V, Name = N>,
     {
         let mut actor = Box::new(self);
         spawn_cell!(actor.context, actor.run(application, buffer, resolver))
@@ -457,17 +459,9 @@ where
         resolver: (handler::Receiver<V::Commitment>, R),
     ) -> Handle<()>
     where
-        R: TargetedResolver<
-                Key = ResolverRequestFor<V>,
-                Subscriber = Annotation,
-                Name = <P::Verifier as Verifier>::Name,
-            >,
+        R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
     {
-        self.start(
-            application,
-            NoBuffer::<<P::Verifier as Verifier>::Name>::new(),
-            resolver,
-        )
+        self.start(application, NoBuffer::<N>::new(), resolver)
     }
 
     /// Run the application actor.
@@ -477,12 +471,8 @@ where
         mut buffer: Buf,
         (mut resolver_rx, mut resolver): (handler::Receiver<V::Commitment>, R),
     ) where
-        R: TargetedResolver<
-                Key = ResolverRequestFor<V>,
-                Subscriber = Annotation,
-                Name = <P::Verifier as Verifier>::Name,
-            >,
-        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
+        R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
+        Buf: Buffer<V, Name = N>,
     {
         // Create a local pool for waiter futures.
         let mut waiters = AbortablePool::<Result<V::Block, SubscriptionKeyFor<V>>>::default();
@@ -705,7 +695,7 @@ where
     /// Handles a single mailbox message from local consensus/application callers.
     async fn handle_mailbox_message<Buf, R>(
         mut self: Box<Self>,
-        message: Message<P::Verifier, V>,
+        message: Message<P::Verifier, V, N>,
         resolver: &mut R,
         waiters: &mut AbortablePool<'_, Result<V::Block, SubscriptionKeyFor<V>>>,
         syncs: &mut Pool<'_, PooledSync>,
@@ -713,12 +703,8 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
-        R: TargetedResolver<
-                Key = ResolverRequestFor<V>,
-                Subscriber = Annotation,
-                Name = <P::Verifier as Verifier>::Name,
-            >,
+        Buf: Buffer<V, Name = N>,
+        R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
     {
         if message.response_closed() {
             return self;
@@ -1098,7 +1084,7 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
+        Buf: Buffer<V, Name = N>,
         R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     {
         let mut handled = false;
@@ -1343,7 +1329,7 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
+        Buf: Buffer<V, Name = N>,
         R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     {
         let height = anchor.height();
@@ -1424,7 +1410,7 @@ where
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
     ) -> Box<Self>
     where
-        Buf: Buffer<V, Name = <P::Verifier as Verifier>::Name>,
+        Buf: Buffer<V, Name = N>,
         R: Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     {
         let round = finalization.round();

@@ -69,7 +69,7 @@
 //! A participant has a name and a signing key. The name gives the participant its position in
 //! the ordered participant set, and a certificate refers to its signers by that position. The
 //! signing key produces and verifies signatures and certificates. A name is any fixed-size value
-//! ([`Verifier::Name`]). Whether it is also a key, and what that key is used for, is up to the
+//! ([`Roster::Name`]). Whether it is also a key, and what that key is used for, is up to the
 //! network.
 //!
 #![cfg_attr(
@@ -275,9 +275,6 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
     /// Fault model used to compute certificate quorums.
     type Faults: Faults;
 
-    /// Name type for participant identity used to order and index the participant set.
-    type Name: Array;
-
     /// Certificate assembled from a set of attestations.
     type Certificate: Clone + Debug + Eq + Hash + Send + Sync + Codec;
 
@@ -417,6 +414,9 @@ pub trait UnboundedCodec: Verifier {
 ///
 /// The roster is the ordered set of participants and the holder's own place in it.
 pub trait Roster: Verifier {
+    /// Name type for participant identity used to order and index the participant set.
+    type Name: Array;
+
     /// Returns the holder's own [`Membership`] in [`Self::participants`], or `None` if it holds
     /// no participant identity.
     fn me(&self) -> Option<Membership>;
@@ -697,7 +697,6 @@ impl<S: Verifier> Scoped<S> {
 impl<S: Verifier> Verifier for Scoped<S> {
     type Subject<'a, D: Digest> = S::Subject<'a, D>;
     type Faults = S::Faults;
-    type Name = S::Name;
     type Certificate = S::Certificate;
 
     fn verify_certificate<R, D>(
@@ -1902,7 +1901,6 @@ mod tests {
     impl<S: Scheme> Verifier for Recording<S> {
         type Subject<'a, D: Digest> = S::Subject<'a, D>;
         type Faults = S::Faults;
-        type Name = S::Name;
         type Certificate = S::Certificate;
 
         fn verify_certificate<R, D>(
@@ -1936,6 +1934,8 @@ mod tests {
 
     #[cfg(feature = "bls12381")]
     impl<S: Scheme> Roster for Recording<S> {
+        type Name = S::Name;
+
         fn me(&self) -> Option<Membership> {
             self.inner.me()
         }

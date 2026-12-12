@@ -545,7 +545,6 @@ macro_rules! impl_certificate_ed25519 {
         impl $crate::certificate::Verifier for Scheme {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type Name = $crate::ed25519::PublicKey;
             type Certificate = $crate::ed25519::certificate::Certificate;
 
             fn verify_certificate<R, D>(
@@ -594,6 +593,8 @@ macro_rules! impl_certificate_ed25519 {
         }
 
         impl $crate::certificate::Roster for Scheme {
+            type Name = $crate::ed25519::PublicKey;
+
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
                     .signer_index()

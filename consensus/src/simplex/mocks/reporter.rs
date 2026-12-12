@@ -16,7 +16,7 @@ use commonware_actor::Feedback;
 use commonware_codec::{Decode, DecodeExt, Encode};
 use commonware_cryptography::{
     Digest,
-    certificate::{Scheme, Verifier},
+    certificate::{Roster, Scheme},
 };
 use commonware_parallel::Sequential;
 use commonware_utils::{
@@ -33,7 +33,7 @@ use std::{
 
 // Records which validators have participated in a given view/payload pair.
 type Participation<P, D> = HashMap<View, HashMap<D, HashSet<P>>>;
-type Faults<S, D> = HashMap<<S as Verifier>::Name, HashMap<View, HashSet<Activity<S, D>>>>;
+type Faults<S, D> = HashMap<<S as Roster>::Name, HashMap<View, HashSet<Activity<S, D>>>>;
 type Finalizations<S, D> = HashMap<View, (Finalization<S, D>, usize)>;
 
 /// Reporter configuration used in tests.

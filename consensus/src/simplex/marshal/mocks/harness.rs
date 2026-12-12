@@ -319,7 +319,7 @@ impl<C: DigestTrait, Pr> TestProvider<C> for Pr where
 /// Result of setting up a validator.
 pub struct ValidatorSetup<H: TestHarness, Ver: Verifier = S> {
     pub application: Application<H::ApplicationBlock>,
-    pub mailbox: Mailbox<Ver, H::Variant>,
+    pub mailbox: Mailbox<Ver, H::Variant, K>,
     pub extra: H::ValidatorExtra,
     pub height: Option<Height>,
     pub actor_handle: commonware_runtime::Handle<()>,
@@ -336,7 +336,7 @@ impl<H: TestHarness, Ver: Verifier> ValidatorSetup<H, Ver> {
 
 /// Per-validator handle for test operations.
 pub struct ValidatorHandle<H: TestHarness, Ver: Verifier = S> {
-    pub mailbox: Mailbox<Ver, H::Variant>,
+    pub mailbox: Mailbox<Ver, H::Variant, K>,
     pub extra: H::ValidatorExtra,
 }
 

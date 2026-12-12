@@ -79,7 +79,7 @@ use commonware_actor::Feedback;
 use commonware_codec::Codec;
 use commonware_cryptography::{
     Digested, Digestible,
-    certificate::{Scheme, Verifier},
+    certificate::{Roster, Scheme, Verifier},
 };
 use commonware_macros::select;
 use commonware_runtime::{
@@ -92,7 +92,10 @@ use commonware_runtime::{
         traces::TracedExt as _,
     },
 };
-use commonware_utils::channel::{fallible::OneshotExt, oneshot};
+use commonware_utils::{
+    Array,
+    channel::{fallible::OneshotExt, oneshot},
+};
 use std::{
     future::{Future, ready},
     sync::Arc,
@@ -149,16 +152,23 @@ where
 /// This wrapper requires [`crate::Block`] and [`Codec`] for `B`. It does not
 /// require [`crate::CertifiableBlock`]. It is designed for applications that cannot
 /// recover consensus context directly from block payloads.
-pub struct Inline<E, S, A, B, ES>
+///
+/// # Peers
+///
+/// `N` is the peer type of the marshal [`Mailbox`] it holds, which names the leader in the
+/// consensus context and the recipients of a broadcast. It is the participant name of `S` when
+/// `S` is a roster, and is stated otherwise.
+pub struct Inline<E, S, A, B, ES, N = <S as Roster>::Name>
 where
     S: Verifier,
     A: Application<E>,
     B: Block + Codec,
     ES: Epocher,
+    N: Array,
 {
     context: Arc<E>,
     application: A,
-    marshal: Mailbox<S, Standard<B>>,
+    marshal: Mailbox<S, Standard<B>, N>,
     epocher: ES,
     gates: Gates<B::Digest, Digested<B>>,
 
@@ -167,12 +177,13 @@ where
     ancestor_fetch_duration: Timed,
 }
 
-impl<E, S, A, B, ES> Clone for Inline<E, S, A, B, ES>
+impl<E, S, A, B, ES, N> Clone for Inline<E, S, A, B, ES, N>
 where
     S: Verifier,
     A: Application<E>,
     B: Block + Codec,
     ES: Epocher,
+    N: Array,
 {
     fn clone(&self) -> Self {
         Self {
@@ -188,18 +199,24 @@ where
     }
 }
 
-impl<E, S, A, B, ES> Inline<E, S, A, B, ES>
+impl<E, S, A, B, ES, N> Inline<E, S, A, B, ES, N>
 where
     E: Metrics + Clock,
     S: Verifier,
-    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, S::Name>, Input = ()>,
+    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, N>, Input = ()>,
     B: Block + Codec,
     ES: Epocher,
+    N: Array,
 {
     /// Creates a new inline-verification wrapper.
     ///
     /// Registers a `build_duration` histogram for proposal latency.
-    pub fn new(context: E, application: A, marshal: Mailbox<S, Standard<B>>, epocher: ES) -> Self {
+    pub fn new(
+        context: E,
+        application: A,
+        marshal: Mailbox<S, Standard<B>, N>,
+        epocher: ES,
+    ) -> Self {
         let build_histogram = context.histogram(
             "build_duration",
             "Histogram of time taken for the application to build a new block, in seconds",
@@ -239,7 +256,7 @@ where
     /// or propose task.
     fn checks(
         &self,
-        consensus_context: Context<B::Digest, S::Name>,
+        consensus_context: Context<B::Digest, N>,
     ) -> impl Future<Output = Resolved<B::Digest, Digested<B>, impl Ancestry<B>>> + Send + 'static
     {
         let context = self.context.clone();
@@ -294,16 +311,17 @@ where
     }
 }
 
-impl<E, S, A, B, ES> Automaton for Inline<E, S, A, B, ES>
+impl<E, S, A, B, ES, N> Automaton for Inline<E, S, A, B, ES, N>
 where
     E: Spawner + Metrics + Clock,
     S: Verifier,
-    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, S::Name>, Input = ()>,
+    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, N>, Input = ()>,
     B: Block + Codec,
     ES: Epocher,
+    N: Array,
 {
     type Digest = B::Digest;
-    type Context = Context<Self::Digest, S::Name>;
+    type Context = Context<Self::Digest, N>;
 
     /// Proposes a new block or re-proposes an epoch boundary block.
     ///
@@ -317,7 +335,7 @@ where
     #[tracing::instrument(name = "marshal.inline.propose", level = "info", skip_all, fields(round = %consensus_context.round))]
     async fn propose(
         &mut self,
-        consensus_context: Context<Self::Digest, S::Name>,
+        consensus_context: Context<Self::Digest, N>,
     ) -> oneshot::Receiver<Self::Digest> {
         let checks = self.checks(consensus_context.clone());
         let span = info_span!(
@@ -361,7 +379,7 @@ where
     #[tracing::instrument(name = "marshal.inline.verify", level = "info", skip_all, fields(round = %context.round, digest = %digest))]
     async fn verify(
         &mut self,
-        context: Context<Self::Digest, S::Name>,
+        context: Context<Self::Digest, N>,
         digest: Self::Digest,
     ) -> oneshot::Receiver<bool> {
         let round = context.round;
@@ -518,13 +536,14 @@ where
 /// Inline certification consumes a registered certification gate when present, and
 /// falls back to a round-bound fetch/persist path when the gate is missing (after
 /// an unclean restart) or cannot speak for the notarized proposal.
-impl<E, S, A, B, ES> CertifiableAutomaton for Inline<E, S, A, B, ES>
+impl<E, S, A, B, ES, N> CertifiableAutomaton for Inline<E, S, A, B, ES, N>
 where
     E: Spawner + Metrics + Clock,
     S: Verifier,
-    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, S::Name>, Input = ()>,
+    A: Application<E, Block = B, Verifier = S, Context = Context<B::Digest, N>, Input = ()>,
     B: Block + Codec,
     ES: Epocher,
+    N: Array,
 {
     /// Prepares a term-start proposal on an uncertified parent.
     ///
@@ -535,7 +554,7 @@ where
     #[tracing::instrument(name = "marshal.inline.prepare", level = "info", skip_all, fields(round = %consensus_context.round))]
     async fn prepare(
         &mut self,
-        consensus_context: Context<Self::Digest, S::Name>,
+        consensus_context: Context<Self::Digest, N>,
     ) -> oneshot::Receiver<Handoff<Self::Digest>> {
         let checks = self.checks(consensus_context.clone());
         let span = info_span!(
@@ -641,30 +660,32 @@ where
     }
 }
 
-impl<E, S, A, B, ES> Relay for Inline<E, S, A, B, ES>
+impl<E, S, A, B, ES, N> Relay for Inline<E, S, A, B, ES, N>
 where
     E: Send + Sync + 'static,
     S: Verifier,
-    A: Application<E, Block = B, Context = Context<B::Digest, S::Name>>,
+    A: Application<E, Block = B, Context = Context<B::Digest, N>>,
     B: Block + Codec,
     ES: Epocher,
+    N: Array,
 {
     type Digest = B::Digest;
-    type Name = S::Name;
-    type Plan = Plan<S::Name>;
+    type Name = N;
+    type Plan = Plan<N>;
 
-    fn broadcast(&mut self, commitment: Self::Digest, plan: Plan<S::Name>) -> Feedback {
+    fn broadcast(&mut self, commitment: Self::Digest, plan: Plan<N>) -> Feedback {
         relay::broadcast(&self.gates, &self.marshal, commitment, plan)
     }
 }
 
-impl<E, S, A, B, ES> Inline<E, S, A, B, ES>
+impl<E, S, A, B, ES, N> Inline<E, S, A, B, ES, N>
 where
     E: Send + Sync + 'static,
     S: Verifier,
-    A: Application<E, Block = B, Context = Context<B::Digest, S::Name>>,
+    A: Application<E, Block = B, Context = Context<B::Digest, N>>,
     B: Block + Codec,
     ES: Epocher,
+    N: Array,
 {
     /// Reports a certificate of consensus, as [Reporter::report] does for the activity of an
     /// engine whose scheme signs.
@@ -682,13 +703,14 @@ where
 /// through `relay::report`, which releases the state kept per round before it forwards to
 /// marshal. The voter reports from the same task that requests the lock-in broadcast and
 /// certification, so that release is ordered with both.
-impl<E, S, A, B, ES> Reporter for Inline<E, S, A, B, ES>
+impl<E, S, A, B, ES, N> Reporter for Inline<E, S, A, B, ES, N>
 where
     E: Send + Sync + 'static,
     S: Scheme,
-    A: Application<E, Block = B, Context = Context<B::Digest, S::Name>>,
+    A: Application<E, Block = B, Context = Context<B::Digest, N>>,
     B: Block + Codec,
     ES: Epocher,
+    N: Array,
 {
     type Activity = Activity<S, B::Digest>;
 

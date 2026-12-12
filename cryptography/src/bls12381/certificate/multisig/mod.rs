@@ -584,7 +584,6 @@ macro_rules! impl_certificate_bls12381_multisig {
         > $crate::certificate::Verifier for Scheme<N, V> {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type Name = N;
             type Certificate = $crate::bls12381::certificate::multisig::Certificate<V>;
 
             fn verify_certificate<R, D>(
@@ -636,6 +635,8 @@ macro_rules! impl_certificate_bls12381_multisig {
             N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
         > $crate::certificate::Roster for Scheme<N, V> {
+            type Name = N;
+
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
                     .signer_index()

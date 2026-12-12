@@ -121,7 +121,7 @@ use commonware_codec::Codec;
 use commonware_coding::{Config as CodingConfig, Scheme as CodingScheme};
 use commonware_cryptography::{
     Committable, Digested, Digestible, Hasher,
-    certificate::{Provider, Roster, Scheme as CertificateScheme, Verifier},
+    certificate::{Provider, Roster, Scheme as CertificateScheme},
 };
 use commonware_macros::select;
 use commonware_parallel::Strategy;
@@ -149,7 +149,7 @@ type CodingResolved<B, C, H, A> =
 #[allow(clippy::type_complexity)]
 pub struct MarshaledConfig<A, B, C, H, Z, S, ES>
 where
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, <Z::Verifier as Verifier>::Name>>
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>>
         + Codec,
     C: CodingScheme,
     H: Hasher,
@@ -160,7 +160,7 @@ where
     /// The underlying application to wrap.
     pub application: A,
     /// Mailbox for communicating with the marshal engine.
-    pub marshal: core::Mailbox<Z::Verifier, Coding<B, C, H, <Z::Verifier as Verifier>::Name>>,
+    pub marshal: core::Mailbox<Z::Verifier, Coding<B, C, H, <Z::Verifier as Roster>::Name>>,
     /// Mailbox for communicating with the shards engine.
     pub shards: shards::Mailbox<B, C, H>,
     /// Provider of the verifier and roster of each epoch.
@@ -180,7 +180,7 @@ where
 pub struct Marshaled<E, A, B, C, H, Z, S, ES>
 where
     A: Application<E>,
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, <Z::Verifier as Verifier>::Name>>
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>>
         + Codec,
     C: CodingScheme,
     H: Hasher,
@@ -190,7 +190,7 @@ where
 {
     context: Arc<E>,
     application: A,
-    marshal: core::Mailbox<Z::Verifier, Coding<B, C, H, <Z::Verifier as Verifier>::Name>>,
+    marshal: core::Mailbox<Z::Verifier, Coding<B, C, H, <Z::Verifier as Roster>::Name>>,
     shards: shards::Mailbox<B, C, H>,
     verifier_provider: Z,
     epocher: ES,
@@ -207,7 +207,7 @@ where
 impl<E, A, B, C, H, Z, S, ES> Clone for Marshaled<E, A, B, C, H, Z, S, ES>
 where
     A: Application<E>,
-    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, <Z::Verifier as Verifier>::Name>>
+    B: CertifiableBlock<Context = Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>>
         + Codec,
     C: CodingScheme,
     H: Hasher,
@@ -241,7 +241,7 @@ where
             E,
             Block = B,
             Verifier = Z::Verifier,
-            Context = Context<Commitment<B, C, H>, <Z::Verifier as Verifier>::Name>,
+            Context = Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>,
             Input = (),
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
@@ -338,7 +338,7 @@ where
     /// wait for the block is sent to marshal before this method returns.
     fn deferred_verify(
         &self,
-        consensus_context: Context<Commitment<B, C, H>, <Z::Verifier as Verifier>::Name>,
+        consensus_context: Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>,
         commitment: Commitment<B, C, H>,
         prefetched_block: Option<Arc<CodedBlock<B, C, H>>>,
         stage: Stage,
@@ -661,7 +661,7 @@ where
     /// or propose task.
     fn checks(
         &self,
-        consensus_context: Context<Commitment<B, C, H>, <Z::Verifier as Verifier>::Name>,
+        consensus_context: Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>,
         parent_fallback: core::CommitmentFallback,
     ) -> impl Future<Output = CodingResolved<B, C, H, impl Ancestry<B>>> + Send + 'static {
         let verifier_provider = self.verifier_provider.clone();
@@ -749,7 +749,7 @@ where
             E,
             Block = B,
             Verifier = Z::Verifier,
-            Context = Context<Commitment<B, C, H>, <Z::Verifier as Verifier>::Name>,
+            Context = Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>,
             Input = (),
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
@@ -760,7 +760,7 @@ where
     ES: Epocher,
 {
     type Digest = Commitment<B, C, H>;
-    type Context = Context<Self::Digest, <Z::Verifier as Verifier>::Name>;
+    type Context = Context<Self::Digest, <Z::Verifier as Roster>::Name>;
 
     /// Proposes a new block or re-proposes the epoch boundary block.
     ///
@@ -779,7 +779,7 @@ where
     #[tracing::instrument(name = "marshal.coding.propose", level = "info", skip_all, fields(round = %consensus_context.round))]
     async fn propose(
         &mut self,
-        consensus_context: Context<Commitment<B, C, H>, <Z::Verifier as Verifier>::Name>,
+        consensus_context: Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>,
     ) -> oneshot::Receiver<Self::Digest> {
         let strategy = self.strategy.clone();
         let erasure_encode_duration = self.erasure_encode_duration.clone();
@@ -834,7 +834,7 @@ where
     #[tracing::instrument(name = "marshal.coding.verify", level = "info", skip_all, fields(round = %consensus_context.round, commitment = %payload))]
     async fn verify(
         &mut self,
-        consensus_context: Context<Self::Digest, <Z::Verifier as Verifier>::Name>,
+        consensus_context: Context<Self::Digest, <Z::Verifier as Roster>::Name>,
         payload: Self::Digest,
     ) -> oneshot::Receiver<bool> {
         // If there's no verifier for the current epoch, we cannot vote on the proposal.
@@ -1056,7 +1056,7 @@ where
             E,
             Block = B,
             Verifier = Z::Verifier,
-            Context = Context<Commitment<B, C, H>, <Z::Verifier as Verifier>::Name>,
+            Context = Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>,
             Input = (),
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
@@ -1077,7 +1077,7 @@ where
     #[tracing::instrument(name = "marshal.coding.prepare", level = "info", skip_all, fields(round = %consensus_context.round))]
     async fn prepare(
         &mut self,
-        consensus_context: Context<Self::Digest, <Z::Verifier as Verifier>::Name>,
+        consensus_context: Context<Self::Digest, <Z::Verifier as Roster>::Name>,
     ) -> oneshot::Receiver<Handoff<Self::Digest>> {
         let strategy = self.strategy.clone();
         let erasure_encode_duration = self.erasure_encode_duration.clone();
@@ -1140,7 +1140,7 @@ where
     A: Application<
             E,
             Block = B,
-            Context = Context<Commitment<B, C, H>, <Z::Verifier as Verifier>::Name>,
+            Context = Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>,
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     C: CodingScheme,
@@ -1150,7 +1150,7 @@ where
     ES: Epocher,
 {
     type Digest = Commitment<B, C, H>;
-    type Name = <Z::Verifier as Verifier>::Name;
+    type Name = <Z::Verifier as Roster>::Name;
     type Plan = Plan<Self::Name>;
 
     fn broadcast(&mut self, commitment: Self::Digest, plan: Self::Plan) -> Feedback {
@@ -1169,7 +1169,7 @@ where
     A: Application<
             E,
             Block = B,
-            Context = Context<Commitment<B, C, H>, <Z::Verifier as Verifier>::Name>,
+            Context = Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>,
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     C: CodingScheme,
@@ -1203,7 +1203,7 @@ where
     A: Application<
             E,
             Block = B,
-            Context = Context<Commitment<B, C, H>, <Z::Verifier as Verifier>::Name>,
+            Context = Context<Commitment<B, C, H>, <Z::Verifier as Roster>::Name>,
         >,
     B: CertifiableBlock<Context = <A as Application<E>>::Context> + Codec,
     C: CodingScheme,

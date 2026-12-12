@@ -1,20 +1,22 @@
 use super::ActorArtifact;
-use crate::dkg::{ReshareBlock, state_sync::Plan};
+use crate::dkg::{
+    ReshareBlock,
+    state_sync::{Key, Plan},
+};
 use commonware_actor::mailbox::{Policy, Sender};
 use commonware_consensus::simplex::{
     marshal::core::{Mailbox as MarshalMailbox, Variant},
     scheme::CertificateVerifier,
 };
-use commonware_cryptography::PublicKey;
 use commonware_utils::channel::oneshot;
 use std::collections::VecDeque;
 
 /// Messages sent to the DKG probe actor.
 pub(crate) enum Message<S, V>
 where
-    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
+    V::ApplicationBlock: ReshareBlock,
 {
     /// Subscribe to the probe artifact (see [`Mailbox::subscribe`]).
     Subscribe {
@@ -24,7 +26,7 @@ where
     /// Attach marshal and the plan to serve peers' requests (see [`Mailbox::attach`]).
     Attach {
         /// Marshal mailbox that serves latest-finalization requests.
-        marshal: MarshalMailbox<S, V>,
+        marshal: MarshalMailbox<S, V, Key<V>>,
         /// Plan whose checkpoints serve boundary requests.
         plan: Plan<S, V>,
     },
@@ -32,9 +34,9 @@ where
 
 impl<S, V> Policy for Message<S, V>
 where
-    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
+    V::ApplicationBlock: ReshareBlock,
 {
     type Overflow = VecDeque<Self>;
 
@@ -47,18 +49,18 @@ where
 #[derive(Clone)]
 pub struct Mailbox<S, V>
 where
-    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
+    V::ApplicationBlock: ReshareBlock,
 {
     sender: Sender<Message<S, V>>,
 }
 
 impl<S, V> Mailbox<S, V>
 where
-    S: CertificateVerifier<V::Commitment, Name: PublicKey>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
+    V::ApplicationBlock: ReshareBlock,
 {
     pub(crate) const fn new(sender: Sender<Message<S, V>>) -> Self {
         Self { sender }
@@ -88,7 +90,7 @@ where
     /// # Panics
     ///
     /// Panics if the plan was created with [`Plan::disabled`].
-    pub fn attach(&self, marshal: MarshalMailbox<S, V>, plan: Plan<S, V>) {
+    pub fn attach(&self, marshal: MarshalMailbox<S, V, Key<V>>, plan: Plan<S, V>) {
         assert!(
             plan.is_enabled(),
             "probe requires an enabled state sync plan"

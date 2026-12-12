@@ -254,7 +254,10 @@ fn main() {
         let this_network =
             Scheme::signer(&consensus_namespace, validators.clone(), identity, share)
                 .expect("share must be in participants");
-        let other_network = Scheme::certificate_verifier(&consensus_namespace, other_public);
+        let other_network = Scheme::<ed25519::PublicKey, MinSig>::certificate_verifier(
+            &consensus_namespace,
+            other_public,
+        );
         let (application, scheme, mailbox) = application::Application::<_, Sha256, _, _>::new(
             context.child("application"),
             application::Config {

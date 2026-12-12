@@ -22,7 +22,7 @@ use commonware_macros::{boxed, select, select_loop};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Handle, Spawner};
 use commonware_utils::{
-    Acknowledgement as _, acknowledgement::Exact, channel::fallible::OneshotExt,
+    Acknowledgement as _, Array, acknowledgement::Exact, channel::fallible::OneshotExt,
 };
 use futures::{
     FutureExt as _,
@@ -165,10 +165,10 @@ impl Durability {
 ///
 /// Speculative work keeps running while the barrier waits for database access. Returns `false` if
 /// the actor stops before the barrier starts. Panics unless [`Durability::needs_barrier`] holds.
-async fn start_barrier<E, A, V>(
+async fn start_barrier<E, A, V, N>(
     context: &E,
     durability: &mut Durability,
-    verifications: &mut Verifications<E, A, V>,
+    verifications: &mut Verifications<E, A, V, N>,
     actions: &mut VecDeque<Action<E, A>>,
     databases: &A::Databases,
 ) -> bool
@@ -176,7 +176,8 @@ where
     E: Spawner + Clock,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
-    MarshalMailbox<A::Verifier, V>: BlockProvider<Block = A::Block>,
+    N: Array,
+    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
 {
     assert!(
         durability.needs_barrier(),
@@ -193,10 +194,11 @@ where
 }
 
 /// Serves proposals, verifications, and finalizations against the live database set.
-pub(super) struct Processing<E, A, V, T>
+pub(super) struct Processing<E, A, V, T, N>
 where
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
     /// Runtime context.
     pub(super) context: ContextCell<E>,
@@ -205,7 +207,7 @@ where
     /// Provider cloned into each proposal.
     pub(super) provider: A::Provider,
     /// Marshal mailbox used for lazy block lookup.
-    pub(super) marshal: MarshalMailbox<A::Verifier, V>,
+    pub(super) marshal: MarshalMailbox<A::Verifier, V, N>,
     /// The processing state of the actor.
     pub(super) processor: Processor<E, A, T>,
 
@@ -213,12 +215,13 @@ where
     pub(super) deferred_verifications: Vec<VerificationRequest<E, A>>,
 }
 
-impl<E, A, V, T> Processing<E, A, V, T>
+impl<E, A, V, T, N> Processing<E, A, V, T, N>
 where
     E: Spawner + Clock,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
-    MarshalMailbox<A::Verifier, V>: BlockProvider<Block = A::Block>,
+    N: Array,
+    MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
     T: Strategy,
 {
     /// Serves requests until the mailbox closes or the actor stops.

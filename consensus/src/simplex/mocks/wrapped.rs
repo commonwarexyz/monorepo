@@ -122,7 +122,7 @@ where
 
     fn build(
         self,
-        participants: &commonware_utils::ordered::Set<<Scheme<S> as Verifier>::Name>,
+        participants: &commonware_utils::ordered::Set<<Scheme<S> as Roster>::Name>,
     ) -> Self::Elector {
         Elector {
             inner: self.0.build(participants),
@@ -153,7 +153,6 @@ where
 {
     type Subject<'a, D: Digest> = S::Subject<'a, D>;
     type Faults = S::Faults;
-    type Name = S::Name;
     type Certificate = S::Certificate;
 
     fn verify_certificate<R, D>(
@@ -188,6 +187,8 @@ impl<S> Roster for Scheme<S>
 where
     S: Roster,
 {
+    type Name = S::Name;
+
     fn me(&self) -> Option<Membership> {
         self.inner.me()
     }

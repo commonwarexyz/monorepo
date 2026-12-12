@@ -487,7 +487,6 @@ macro_rules! impl_certificate_individual {
         {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type Name = N;
             type Certificate = $crate::certificate::individual::Certificate<
                 <$private_key as $crate::Signer>::Signature,
             >;
@@ -547,6 +546,8 @@ macro_rules! impl_certificate_individual {
         impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Roster
             for Scheme<N $(, $param)?>
         {
+            type Name = N;
+
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
                     .signer_index()

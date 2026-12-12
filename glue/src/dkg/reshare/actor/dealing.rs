@@ -45,7 +45,7 @@ where
     SS: SecretStore,
     T: Strategy,
     C::PublicKey: BatchVerifier,
-    S: CertificateVerifier<MV::Commitment, Name = C::PublicKey>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant<ApplicationBlock = B>,
     R: Registrar<Variant = V, PublicKey = C::PublicKey>,
     A: Acknowledgement,

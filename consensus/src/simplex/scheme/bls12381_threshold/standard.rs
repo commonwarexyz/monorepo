@@ -34,7 +34,7 @@
 //! fn roster<S: certificate::Roster>() {}
 //! fn signs<S: certificate::Scheme>() {}
 //!
-//! verifies::<CertificateVerifier<PublicKey, MinSig>>();
+//! verifies::<CertificateVerifier<MinSig>>();
 //! verifies::<Scheme<PublicKey, MinSig>>();
 //! roster::<Scheme<PublicKey, MinSig>>();
 //! signs::<Scheme<PublicKey, MinSig>>();
@@ -54,7 +54,7 @@
 //! fn roster<S: certificate::Roster>() {}
 //! fn signs<S: certificate::Scheme>() {}
 //!
-//! roster::<CertificateVerifier<PublicKey, MinSig>>();
+//! roster::<CertificateVerifier<MinSig>>();
 //! ```
 //!
 //! It verifies no vote and signs none:
@@ -71,7 +71,7 @@
 //! fn roster<S: certificate::Roster>() {}
 //! fn signs<S: certificate::Scheme>() {}
 //!
-//! signs::<CertificateVerifier<PublicKey, MinSig>>();
+//! signs::<CertificateVerifier<MinSig>>();
 //! ```
 
 use crate::simplex::{scheme::Namespace, types::Subject};

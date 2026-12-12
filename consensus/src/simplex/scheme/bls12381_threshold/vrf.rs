@@ -90,7 +90,6 @@ use rand_core::{CryptoRng, SeedableRng};
 use std::{
     collections::{BTreeSet, HashMap},
     fmt::Debug,
-    marker::PhantomData,
 };
 
 /// The role-specific data for a BLS12-381 threshold scheme participant.
@@ -270,14 +269,10 @@ impl<N: Array, V: Variant> Scheme<N, V> {
     ///
     /// * `namespace`: base namespace for domain separation
     /// * `identity`: public identity of the committee (constant across reshares)
-    pub fn certificate_verifier(
-        namespace: &[u8],
-        identity: V::Public,
-    ) -> CertificateVerifier<N, V> {
+    pub fn certificate_verifier(namespace: &[u8], identity: V::Public) -> CertificateVerifier<V> {
         CertificateVerifier {
             identity,
             namespace: Namespace::new(namespace),
-            _name: PhantomData,
         }
     }
 
@@ -376,7 +371,7 @@ impl<N: Array, V: Variant> Scheme<N, V> {
 /// fn roster<S: certificate::Roster>() {}
 /// fn signs<S: certificate::Scheme>() {}
 ///
-/// verifies::<CertificateVerifier<PublicKey, MinSig>>();
+/// verifies::<CertificateVerifier<MinSig>>();
 /// verifies::<Scheme<PublicKey, MinSig>>();
 /// roster::<Scheme<PublicKey, MinSig>>();
 /// signs::<Scheme<PublicKey, MinSig>>();
@@ -396,7 +391,7 @@ impl<N: Array, V: Variant> Scheme<N, V> {
 /// fn roster<S: certificate::Roster>() {}
 /// fn signs<S: certificate::Scheme>() {}
 ///
-/// roster::<CertificateVerifier<PublicKey, MinSig>>();
+/// roster::<CertificateVerifier<MinSig>>();
 /// ```
 ///
 /// It verifies no vote and signs none:
@@ -413,19 +408,17 @@ impl<N: Array, V: Variant> Scheme<N, V> {
 /// fn roster<S: certificate::Roster>() {}
 /// fn signs<S: certificate::Scheme>() {}
 ///
-/// signs::<CertificateVerifier<PublicKey, MinSig>>();
+/// signs::<CertificateVerifier<MinSig>>();
 /// ```
 #[derive(Clone, Debug)]
-pub struct CertificateVerifier<N: Array, V: Variant> {
+pub struct CertificateVerifier<V: Variant> {
     /// Public identity of the committee (constant across reshares).
     identity: V::Public,
     /// Pre-computed namespaces for domain separation.
     namespace: Namespace,
-    /// Type of the participant names of the committees whose certificates it verifies.
-    _name: PhantomData<N>,
 }
 
-impl<N: Array, V: Variant> CertificateVerifier<N, V> {
+impl<V: Variant> CertificateVerifier<V> {
     /// Returns the public identity of the committee (constant across reshares).
     pub const fn identity(&self) -> &V::Public {
         &self.identity
@@ -838,7 +831,6 @@ impl<N: Array, V: Variant> certificate::UnboundedCodec for Scheme<N, V> {
 impl<N: Array, V: Variant> certificate::Verifier for Scheme<N, V> {
     type Subject<'a, D: Digest> = Subject<'a, D>;
     type Faults = N3f1;
-    type Name = N;
     type Certificate = Certificate<V>;
 
     fn verify_certificate<R, D>(
@@ -893,14 +885,13 @@ impl<N: Array, V: Variant> certificate::Verifier for Scheme<N, V> {
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {}
 }
 
-impl<N: Array, V: Variant> certificate::UnboundedCodec for CertificateVerifier<N, V> {
+impl<V: Variant> certificate::UnboundedCodec for CertificateVerifier<V> {
     fn certificate_codec_config_unbounded() -> <Certificate<V> as Read>::Cfg {}
 }
 
-impl<N: Array, V: Variant> certificate::Verifier for CertificateVerifier<N, V> {
+impl<V: Variant> certificate::Verifier for CertificateVerifier<V> {
     type Subject<'a, D: Digest> = Subject<'a, D>;
     type Faults = N3f1;
-    type Name = N;
     type Certificate = Certificate<V>;
 
     fn verify_certificate<R, D>(
@@ -950,6 +941,8 @@ impl<N: Array, V: Variant> certificate::Verifier for CertificateVerifier<N, V> {
 }
 
 impl<N: Array, V: Variant> certificate::Roster for Scheme<N, V> {
+    type Name = N;
+
     fn me(&self) -> Option<Membership> {
         match &self.role {
             Role::Signer { share, .. } => Some(Membership::Signer(share.index)),
@@ -2133,7 +2126,7 @@ mod tests {
         ));
 
         // It verifies the seed of the certificate, and yields it from a finalization it types.
-        let finalization = Finalization::<super::CertificateVerifier<ed25519::PublicKey, V>, _> {
+        let finalization = Finalization::<super::CertificateVerifier<V>, _> {
             proposal: proposal.clone(),
             certificate: certificate.clone(),
         };
@@ -2143,7 +2136,7 @@ mod tests {
         assert!(!stranger.verify_seed(&seed));
 
         // It decodes and bounds certificates as the scheme does.
-        type Verifier<V> = super::CertificateVerifier<ed25519::PublicKey, V>;
+        type Verifier<V> = super::CertificateVerifier<V>;
         assert_eq!(
             Verifier::<V>::max_certificate_size(4),
             Scheme::<V>::max_certificate_size(4)

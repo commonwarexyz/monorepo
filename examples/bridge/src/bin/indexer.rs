@@ -45,7 +45,7 @@ use std::{
 use tracing::{debug, info};
 
 type Scheme = bls12381_threshold::Scheme<PublicKey, MinSig>;
-type CertificateVerifier = bls12381_threshold::CertificateVerifier<PublicKey, MinSig>;
+type CertificateVerifier = bls12381_threshold::CertificateVerifier<MinSig>;
 
 enum Message<D: Digest> {
     PutBlock {
@@ -149,10 +149,7 @@ fn main() {
             let public =
                 <MinSig as Variant>::Public::decode(network).expect("Network not well-formed");
             let namespace = union(APPLICATION_NAMESPACE, CONSENSUS_SUFFIX);
-            verifiers.insert(
-                public,
-                bls12381_threshold::Scheme::certificate_verifier(&namespace, public),
-            );
+            verifiers.insert(public, Scheme::certificate_verifier(&namespace, public));
             blocks.insert(public, HashMap::new());
             finalizations.insert(public, BTreeMap::new());
         }

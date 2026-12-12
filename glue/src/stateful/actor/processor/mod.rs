@@ -42,7 +42,7 @@ use commonware_runtime::{
     Clock, Supervisor,
     telemetry::metrics::{GaugeExt, histogram::Timer},
 };
-use commonware_utils::{Widen, channel::fallible::OneshotExt, sync::Mutex};
+use commonware_utils::{Array, Widen, channel::fallible::OneshotExt, sync::Mutex};
 use futures::{
     FutureExt as _,
     future::{BoxFuture, Shared, WeakShared},
@@ -272,11 +272,15 @@ impl<T> Prune<T> {
     ///
     /// The caller must ensure a completed database barrier covers `barrier_height` and that no
     /// database barrier is active.
-    pub(super) async fn run<E, DBs, S, V>(self, databases: &DBs, marshal: &MarshalMailbox<S, V>)
-    where
+    pub(super) async fn run<E, DBs, S, V, N>(
+        self,
+        databases: &DBs,
+        marshal: &MarshalMailbox<S, V, N>,
+    ) where
         DBs: DatabaseSet<E, SyncTargets = T>,
         S: CertificateVerifier,
         V: MarshalVariant,
+        N: Array,
     {
         databases.prune(&self.qmdb_target).await;
         marshal.prune(self.marshal_height);

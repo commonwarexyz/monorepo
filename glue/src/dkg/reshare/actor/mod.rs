@@ -110,7 +110,7 @@ pub struct Config<C, M, X, P, SS, T, S, MV, R>
 where
     C: Signer,
     X: Blocker<Name = C::PublicKey>,
-    S: CertificateVerifier<MV::Commitment, Name = C::PublicKey>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant,
     MV::ApplicationBlock: ReshareBlock<PublicKey = C::PublicKey>,
     R: Registrar<PublicKey = C::PublicKey>,
@@ -140,7 +140,7 @@ where
     pub registrar: R,
 
     /// Marshal mailbox used to read finalized blocks.
-    pub marshal: MarshalMailbox<S, MV>,
+    pub marshal: MarshalMailbox<S, MV, C::PublicKey>,
 
     /// State-sync recovery plan shared with the orchestrator and the probe.
     pub state_sync: StateSyncPlan<S, MV>,
@@ -198,7 +198,7 @@ where
     P: ParticipantsProvider<PublicKey = C::PublicKey, Directory = B::Directory>,
     SS: SecretStore,
     T: Strategy,
-    S: CertificateVerifier<MV::Commitment, Name = C::PublicKey>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant<ApplicationBlock = B>,
     R: Registrar<Variant = V, PublicKey = C::PublicKey>,
     A: Acknowledgement,
@@ -212,7 +212,7 @@ where
     secret_store: Option<SS>,
     strategy: T,
     registrar: R,
-    marshal: MarshalMailbox<S, MV>,
+    marshal: MarshalMailbox<S, MV, C::PublicKey>,
     state_sync: StateSyncPlan<S, MV>,
     fence: Fence,
     namespace: &'static [u8],
@@ -241,7 +241,7 @@ where
     SS: SecretStore,
     T: Strategy,
     C::PublicKey: BatchVerifier,
-    S: CertificateVerifier<MV::Commitment, Name = C::PublicKey>,
+    S: CertificateVerifier<MV::Commitment>,
     MV: MarshalVariant<ApplicationBlock = B>,
     R: Registrar<Variant = V, PublicKey = C::PublicKey>,
     A: Acknowledgement,

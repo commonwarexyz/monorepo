@@ -13,20 +13,24 @@ use commonware_consensus::simplex::{
     marshal::core::{Floor, Mailbox as MarshalMailbox, Variant},
     types::Finalization,
 };
+use commonware_cryptography::certificate::Roster;
 use commonware_macros::select_loop;
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
 use commonware_utils::{
-    NZUsize,
+    Array, NZUsize,
     channel::{fallible::OneshotExt, oneshot, ring},
     futures::OptionFuture,
 };
 use tracing::debug;
 
 /// Configuration for [`Syncer`].
-pub struct Config<E, A, R, V>
+///
+/// `N` is the peer type of the marshal mailbox in [`Config::marshal`].
+pub struct Config<E, A, R, V, N = <<A as Application<E>>::Verifier as Roster>::Name>
 where
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
     /// Runtime context.
     pub context: E,
@@ -44,7 +48,7 @@ where
     pub finalization: Finalization<A::Verifier, V::Commitment>,
 
     /// Marshal mailbox and the durable floor returned with it during initialization.
-    pub marshal: (MarshalMailbox<A::Verifier, V>, Floor),
+    pub marshal: (MarshalMailbox<A::Verifier, V, N>, Floor),
 
     /// Delivers the converged [`Artifact`] to [`Stateful`](crate::stateful::Stateful).
     pub completion: oneshot::Sender<Artifact<E, A>>,
@@ -52,10 +56,11 @@ where
 
 /// Runs state sync from the block returned by [`resolve`], accepts target updates, and publishes
 /// the converged [`Artifact`] to [`Stateful`](crate::stateful::Stateful).
-pub struct Syncer<E, A, R, V>
+pub struct Syncer<E, A, R, V, N = <<A as Application<E>>::Verifier as Roster>::Name>
 where
     A: Application<E>,
     V: Variant,
+    N: Array,
 {
     /// Runtime context.
     context: ContextCell<E>,
@@ -72,19 +77,20 @@ where
     /// Requested state sync floor used to select the starting block.
     finalization: Finalization<A::Verifier, V::Commitment>,
     /// Marshal mailbox and the durable floor returned during initialization.
-    marshal: (MarshalMailbox<A::Verifier, V>, Floor),
+    marshal: (MarshalMailbox<A::Verifier, V, N>, Floor),
     completion: Option<oneshot::Sender<Artifact<E, A>>>,
 }
 
-impl<E, A, R, V> Syncer<E, A, R, V>
+impl<E, A, R, V, N> Syncer<E, A, R, V, N>
 where
     E: Spawner + Metrics,
     A: Application<E>,
     A::Databases: StateSyncSet<E, R>,
     R: Send + Sync + 'static,
     V: Variant<ApplicationBlock = A::Block>,
+    N: Array,
 {
-    pub fn new(config: Config<E, A, R, V>) -> (Self, Mailbox<E, A>) {
+    pub fn new(config: Config<E, A, R, V, N>) -> (Self, Mailbox<E, A>) {
         let (sender, receiver) = actor_mailbox::new(config.context.child("mailbox"), NZUsize!(1));
         let mailbox = Mailbox::new(sender);
         (
@@ -717,7 +723,7 @@ mod tests {
                 (),
             )
             .await;
-            let startup = open::<deterministic::Context, WedgeApp, TestVariant>(
+            let startup = open::<deterministic::Context, WedgeApp, TestVariant, _>(
                 context.child("databases"),
                 &marshal,
                 2,

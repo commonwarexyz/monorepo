@@ -201,8 +201,8 @@ pub trait CheckPayload<S>: Variant {
 /// A buffer for block storage and retrieval, abstracting over different
 /// dissemination strategies.
 ///
-/// The trait is generic over a [`Variant`] which provides the block, commitment,
-/// and recipient types.
+/// The trait is generic over a [`Variant`], which provides the block and commitment types. The
+/// buffer names the peers it sends to with [`Buffer::Name`].
 ///
 /// Lookup operations come in two forms:
 /// - By digest: Simple lookup using only the block hash

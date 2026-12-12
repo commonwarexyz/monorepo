@@ -8,6 +8,7 @@ use crate::{
     types::{Epoch, Epocher, Height, Round},
 };
 use commonware_cryptography::certificate::Verifier;
+use commonware_utils::Array;
 
 /// Which marshal cache should hold a structurally valid candidate.
 ///
@@ -27,9 +28,9 @@ pub(crate) enum Stage {
 impl Stage {
     /// Store `block` in the marshal cache for the provided stage, returning once it
     /// is durably persisted (`false` if marshal could not accept it).
-    pub(crate) async fn store<S: Verifier, V: Variant>(
+    pub(crate) async fn store<S: Verifier, V: Variant, N: Array>(
         self,
-        marshal: &Mailbox<S, V>,
+        marshal: &Mailbox<S, V, N>,
         round: Round,
         block: V::Block,
     ) -> bool {

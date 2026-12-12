@@ -475,9 +475,7 @@ mod tests {
     };
     use bytes::BufMut;
     use commonware_codec::{Buf, Decode as _, EncodeSize, Error, RangeCfg, Write};
-    use commonware_cryptography::{
-        Hasher as _, Sha256, ed25519::PublicKey, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
     use commonware_parallel::{Sequential, Strategy};
     use commonware_utils::test_rng;
     use rand_core::CryptoRng;
@@ -515,7 +513,6 @@ mod tests {
     impl Verifier for OpaqueVerifier {
         type Subject<'a, D: Digest> = Subject<'a, D>;
         type Faults = N3f1;
-        type Name = PublicKey;
         type Certificate = Opaque;
 
         fn verify_certificate<R, D>(
