@@ -115,6 +115,9 @@ struct Shared {
     /// until an open succeeds or is rejected.
     #[cfg(target_os = "linux")]
     direct: once_cell::sync::OnceCell<Option<File>>,
+    /// The runtime that opened the blob, whose blocking pool closes the file once the open drops.
+    /// `None` when opened outside a runtime, in which case the drop closes the file itself.
+    runtime: Option<tokio::runtime::Handle>,
     #[cfg(test)]
     test: Hooks,
 }
@@ -177,25 +180,29 @@ impl Drop for Shared {
         }
 
         // The last close of a removed file frees its storage, which can take milliseconds for a
-        // large file, so close the descriptors on the blocking pool. The directory hold moves with
-        // the file and is released once both descriptors close.
+        // large file, so close the descriptors on the blocking pool of the runtime that opened the
+        // blob. Another runtime's pool may be busy with work that waits on this directory hold.
         let file = self.file.take();
         #[cfg(target_os = "linux")]
         let direct = self.direct.take();
         #[cfg(not(target_os = "linux"))]
         let direct = ();
+
+        // A tuple drops its fields in order, so the directory hold in `file` is released last even
+        // when the runtime discards the close without running it.
+        let descriptors = (direct, file);
         #[cfg(test)]
         let closed = self.test.closed.lock().take();
         let close = move || {
-            drop((direct, file));
+            drop(descriptors);
             #[cfg(test)]
             if let Some(closed) = closed {
                 let _ = closed.send(std::thread::current().id());
             }
         };
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(close)),
-            Err(_) => close(),
+        match &self.runtime {
+            Some(runtime) => drop(runtime.spawn_blocking(close)),
+            None => close(),
         }
     }
 }
@@ -327,6 +334,7 @@ impl Blob {
             dont_cache_supported: AtomicBool::new(true),
             #[cfg(target_os = "linux")]
             direct: once_cell::sync::OnceCell::new(),
+            runtime: tokio::runtime::Handle::try_current().ok(),
             #[cfg(test)]
             test: Hooks::default(),
         });
@@ -2376,6 +2384,36 @@ mod tests {
         let closer = closing.await.unwrap();
         assert_ne!(closer, std::thread::current().id());
 
+        drop(storage);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// Dropping the last handle on another runtime's blocking pool closes the file on the pool of
+    /// the runtime that opened the blob, never behind the other pool's work.
+    #[tokio::test]
+    async fn test_last_drop_elsewhere_closes_on_opening_runtime() {
+        let (storage, directory) = storage_for_reopen_test("close_on_opening_runtime", Layout::ALL);
+        let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+        let (closed, closing) = oneshot::channel();
+        *blob.shared.test.closed.lock() = Some(closed);
+
+        // The other runtime has one blocking thread, which drops the blob and then returns.
+        let other = ::tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let dropper = other
+            .spawn_blocking(move || {
+                drop(blob);
+                std::thread::current().id()
+            })
+            .await
+            .unwrap();
+        let closer = closing.await.unwrap();
+        assert_ne!(closer, dropper);
+
+        other.shutdown_background();
         drop(storage);
         std::fs::remove_dir_all(directory).unwrap();
     }
