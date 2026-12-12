@@ -1470,7 +1470,23 @@ fn producer_recovers_the_canonical_da_quorum_and_retains_the_certificate() {
         !recovered.has(broadcasts),
         "staging must not release the certificate before its record is durable"
     );
+    let reports = |activity: &&Activity<Bls<MinPk>, Digest>| {
+        matches!(activity, Activity::ProtocolAccepted { artifact, .. }
+            if matches!(artifact.as_ref(), Artifact::DaCertificate(actual) if actual == &certificate))
+    };
+    assert_eq!(recovered.activities().iter().filter(reports).count(), 0);
+    let receipt = symbolic_da_certificate(certificate.header().clone(), 1);
+    assert!(machine.pipeline.receipt(receipt.clone()).is_none());
     let published = machine.persist(&recovered.persist_job(), Until::CursorAdvance);
+    assert_eq!(published.activities().iter().filter(reports).count(), 1);
+    assert_eq!(
+        published
+            .activities()
+            .iter()
+            .filter(|a| matches!(a, Activity::Receipt { receipt: actual } if *actual == receipt))
+            .count(),
+        1
+    );
     assert!(
         published.has(broadcasts),
         "the durable record must release the recovered certificate"
