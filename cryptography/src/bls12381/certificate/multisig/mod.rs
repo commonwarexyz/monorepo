@@ -14,6 +14,11 @@
 #[cfg(feature = "mocks")]
 pub mod mocks;
 
+#[commonware_macros::stability(ALPHA)]
+use crate::{
+    Digest,
+    certificate::{Aggregator, Item, distinct_terms},
+};
 use crate::{
     PublicKey,
     bls12381::primitives::{
@@ -24,11 +29,18 @@ use crate::{
     certificate::{AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification},
 };
 #[cfg(not(feature = "std"))]
+#[commonware_macros::stability(ALPHA)]
+use alloc::vec;
+#[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, vec::Vec};
 use bytes::BufMut;
+#[commonware_macros::stability(ALPHA)]
+use bytes::Bytes;
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, Read, ReadExt, Write, types::lazy::Lazy,
 };
+#[commonware_macros::stability(ALPHA)]
+use commonware_math::algebra::Additive;
 use commonware_parallel::Strategy;
 use commonware_utils::{
     Participant, Widen,
@@ -344,6 +356,178 @@ impl<P: PublicKey, V: Variant, N: Namespace> Generic<P, V, N> {
 
     pub const fn certificate_codec_config_unbounded() -> <Certificate<V> as Read>::Cfg {
         u32::MAX as usize
+    }
+
+    /// Sums attestations over any subjects into an aggregate.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn aggregate<'a, S, I>(
+        &self,
+        attestations: NonEmpty<I>,
+    ) -> Result<Lazy<aggregate::Signature<V>>, AssemblyError>
+    where
+        S: Scheme<Signature = V::Signature>,
+        I: Iterator<Item = &'a Attestation<S>>,
+    {
+        let mut signers =
+            Signers::try_from((self.participants.keys(), core::iter::empty::<Participant>()))?;
+        let mut signature = aggregate::Signature::zero();
+        for attestation in attestations {
+            signers.insert(attestation.signer)?;
+            signature.add(
+                attestation
+                    .signature
+                    .get()
+                    .ok_or(AssemblyError::MalformedSignature(attestation.signer))?,
+            );
+        }
+        Ok(Lazy::from(signature))
+    }
+
+    /// Verifies attestations and aggregates over any subjects with one randomly weighted batch,
+    /// returning one verdict per item.
+    ///
+    /// Known terms are subtracted from their aggregate before the batch, so they cost no
+    /// pairing.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn verify_aggregates<'a, S, R, D>(
+        &self,
+        rng: &mut R,
+        items: &[Item<'_, 'a, S, D>],
+        strategy: &impl Strategy,
+    ) -> Vec<bool>
+    where
+        S: Aggregator<Signature = V::Signature, Aggregate = Lazy<aggregate::Signature<V>>>,
+        S::Subject<'a, D>: Subject<Namespace = N>,
+        R: CryptoRng,
+        D: Digest,
+    {
+        enum Prepared<'n, V: Variant> {
+            Settled(bool),
+            Claim {
+                signature: V::Signature,
+                terms: Vec<(V::Public, &'n [u8], Bytes)>,
+            },
+        }
+
+        // Decoding signatures and building messages dominate preparation, so items prepare in
+        // parallel.
+        let prepared = strategy.map_collect_vec(items, |item| -> Prepared<'_, V> {
+            match item {
+                Item::Attestation {
+                    subject,
+                    attestation,
+                } => {
+                    let Some(signature) = attestation.signature.get() else {
+                        return Prepared::Settled(false);
+                    };
+                    let Some(&public) = self.participants.value(attestation.signer.into()) else {
+                        return Prepared::Settled(false);
+                    };
+                    Prepared::Claim {
+                        signature: *signature,
+                        terms: vec![(
+                            public,
+                            subject.namespace(&self.namespace),
+                            subject.message(),
+                        )],
+                    }
+                }
+                Item::Aggregate { terms, aggregate } => {
+                    if !distinct_terms(self.participants.keys(), terms) {
+                        return Prepared::Settled(false);
+                    }
+                    let Some(mut remainder) = aggregate.get().map(|signature| *signature.inner())
+                    else {
+                        return Prepared::Settled(false);
+                    };
+                    // Wire decoding rejects the identity signature; reject it here too before any
+                    // subtraction so in-memory and decoded aggregates agree for every known mask.
+                    if remainder == V::Signature::zero() {
+                        return Prepared::Settled(false);
+                    }
+                    let mut remaining = Vec::with_capacity(terms.len());
+                    for term in terms.iter() {
+                        let Some(known) = term.known else {
+                            let Some(&public) = self.participants.value(term.signer.into()) else {
+                                return Prepared::Settled(false);
+                            };
+                            remaining.push((
+                                public,
+                                term.subject.namespace(&self.namespace),
+                                term.subject.message(),
+                            ));
+                            continue;
+                        };
+                        if known.signer != term.signer {
+                            return Prepared::Settled(false);
+                        }
+                        let Some(known) = known.signature.get() else {
+                            return Prepared::Settled(false);
+                        };
+                        remainder -= known;
+                    }
+
+                    // Every term was discharged, so the aggregate must equal the known signatures.
+                    if remaining.is_empty() {
+                        return Prepared::Settled(remainder == V::Signature::zero());
+                    }
+                    Prepared::Claim {
+                        signature: remainder,
+                        terms: remaining,
+                    }
+                }
+            }
+        });
+
+        let mut verdicts = vec![false; items.len()];
+        let mut positions = Vec::with_capacity(items.len());
+        let term_count = prepared
+            .iter()
+            .map(|item| match item {
+                Prepared::Settled(_) => 0,
+                Prepared::Claim { terms, .. } => terms.len(),
+            })
+            .sum();
+        let mut flat_terms = Vec::<batch::Term<'_, V>>::with_capacity(term_count);
+        let mut pending =
+            Vec::<(V::Signature, core::ops::Range<usize>)>::with_capacity(items.len());
+        for (position, prepared) in prepared.iter().enumerate() {
+            match prepared {
+                Prepared::Settled(valid) => verdicts[position] = *valid,
+                Prepared::Claim { signature, terms } => {
+                    verdicts[position] = true;
+                    positions.push(position);
+                    let start = flat_terms.len();
+                    flat_terms.extend(terms.iter().map(|(public, namespace, message)| {
+                        batch::Term {
+                            public: *public,
+                            namespace,
+                            message: message.as_ref(),
+                        }
+                    }));
+                    pending.push((*signature, start..flat_terms.len()));
+                }
+            }
+        }
+        if !pending.is_empty() {
+            let entries: Vec<batch::Claim<'_, V>> = pending
+                .into_iter()
+                .map(|(signature, range)| batch::Claim {
+                    signature,
+                    terms: &flat_terms[range],
+                })
+                .collect();
+            for index in batch::verify_claims(rng, &entries, strategy) {
+                verdicts[positions[index]] = false;
+            }
+        }
+        verdicts
+    }
+
+    /// Returns the encoded size of an aggregate, which does not depend on its terms.
+    #[commonware_macros::stability(ALPHA)]
+    pub const fn max_aggregate_size(_terms: u32) -> usize {
+        aggregate::Signature::<V>::SIZE
     }
 }
 
@@ -712,6 +896,54 @@ macro_rules! impl_certificate_bls12381_multisig {
                 $crate::bls12381::certificate::multisig::Generic::<P, V, $namespace>::is_attributable()
             }
         }
+
+        #[cfg(not(any(
+            commonware_stability_BETA,
+            commonware_stability_GAMMA,
+            commonware_stability_DELTA,
+            commonware_stability_EPSILON,
+            commonware_stability_RESERVED
+        )))] // ALPHA
+        impl<
+            P: $crate::PublicKey,
+            V: $crate::bls12381::primitives::variant::Variant,
+        > $crate::certificate::Aggregator for Scheme<P, V> {
+            type Aggregate = commonware_codec::types::lazy::Lazy<
+                $crate::bls12381::primitives::ops::aggregate::Signature<V>,
+            >;
+
+            fn aggregate<'a, I>(
+                &self,
+                attestations: commonware_utils::iter::NonEmpty<I>,
+            ) -> Result<Self::Aggregate, $crate::certificate::AssemblyError>
+            where
+                I: Iterator<Item = &'a $crate::certificate::Attestation<Self>>,
+            {
+                self.generic.aggregate::<Self, _>(attestations)
+            }
+
+            fn verify_aggregates<R, D>(
+                &self,
+                rng: &mut R,
+                items: &[$crate::certificate::Item<'_, '_, Self, D>],
+                strategy: &impl commonware_parallel::Strategy,
+            ) -> $crate::certificate::Vec<bool>
+            where
+                R: rand_core::CryptoRng,
+                D: $crate::Digest,
+            {
+                self.generic.verify_aggregates(rng, items, strategy)
+            }
+
+            fn max_aggregate_size(terms: u32) -> usize {
+                $crate::bls12381::certificate::multisig::Generic::<P, V, $namespace>::max_aggregate_size(terms)
+            }
+
+            fn aggregate_codec_config(
+                _terms: u32,
+            ) -> <Self::Aggregate as commonware_codec::Read>::Cfg {
+            }
+        }
     };
 }
 
@@ -725,7 +957,10 @@ mod tests {
             ops::compute_public,
             variant::{MinPk, MinSig, Variant},
         },
-        certificate::{Attestation, Membership, Scheme as _, Verifier as _},
+        certificate::{
+            Aggregator as _, Attestation, Membership, Scheme as _, Term, Verifier as _,
+            mocks::Suite,
+        },
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
     };
@@ -1686,6 +1921,241 @@ mod tests {
     fn test_verify_attestations_rejects_malleability_variants() {
         test_verify_attestations_rejects_malleability::<MinPk>();
         test_verify_attestations_rejects_malleability::<MinSig>();
+    }
+
+    fn subject(index: usize) -> TestSubject {
+        TestSubject {
+            message: Bytes::from(format!("subject {index}")),
+        }
+    }
+
+    fn aggregator_suite<V: Variant>() {
+        let (schemes, verifier) = setup_signers::<V>(&mut test_rng(), 5);
+        Suite {
+            schemes: &schemes,
+            verifier: &verifier,
+            subject,
+            unique: true,
+        }
+        .run();
+    }
+
+    #[test]
+    fn test_aggregator_suite() {
+        aggregator_suite::<MinPk>();
+        aggregator_suite::<MinSig>();
+    }
+
+    /// Malformed aggregates fail, and errors that cancel across two aggregates are caught by the
+    /// batch's random weights.
+    fn aggregates_reject_malformed_and_cancelling<V: Variant>() {
+        let mut rng = test_rng();
+        let (schemes, verifier) = setup_signers::<V>(&mut rng, 4);
+        let attestations: Vec<_> = schemes
+            .iter()
+            .enumerate()
+            .map(|(i, scheme)| scheme.sign::<Sha256Digest>(subject(i)).unwrap())
+            .collect();
+        let terms: Vec<Term<'_, _, Sha256Digest>> = attestations
+            .iter()
+            .enumerate()
+            .map(|(i, attestation)| Term {
+                signer: attestation.signer,
+                subject: subject(i),
+                known: None,
+            })
+            .collect();
+        let aggregate = verifier.aggregate(non_empty![@&attestations]).unwrap();
+
+        let malformed = Lazy::deferred(
+            &mut Bytes::from(vec![0xFF; aggregate::Signature::<V>::SIZE]),
+            (),
+        );
+        assert_eq!(
+            verifier.verify_aggregates(
+                &mut rng,
+                &[Item::Aggregate {
+                    terms: &terms,
+                    aggregate: &malformed,
+                }],
+                &Sequential,
+            ),
+            vec![false]
+        );
+
+        let delta = V::Signature::generator() * &Scalar::random(&mut rng);
+        let inner = *aggregate.get().unwrap().inner();
+        let high = Lazy::<aggregate::Signature<V>>::deferred(&mut (inner + &delta).encode(), ());
+        let low = Lazy::<aggregate::Signature<V>>::deferred(&mut (inner - &delta).encode(), ());
+        let items = [
+            Item::Aggregate {
+                terms: &terms,
+                aggregate: &high,
+            },
+            Item::Aggregate {
+                terms: &terms,
+                aggregate: &low,
+            },
+            Item::Aggregate {
+                terms: &terms,
+                aggregate: &aggregate,
+            },
+        ];
+        assert_eq!(
+            verifier.verify_aggregates(&mut rng, &items, &Sequential),
+            vec![false, false, true]
+        );
+    }
+
+    #[test]
+    fn test_aggregates_reject_malformed_and_cancelling() {
+        aggregates_reject_malformed_and_cancelling::<MinPk>();
+        aggregates_reject_malformed_and_cancelling::<MinSig>();
+    }
+
+    /// Cancelling keys (P and -P, both with valid PoPs) must yield identical verdicts across every
+    /// subset of known terms, and an identity aggregate must be rejected for every mask.
+    fn aggregates_known_invariance_with_cancelling_keys<V: Variant>() {
+        use crate::bls12381::primitives::ops;
+        use commonware_math::algebra::Additive;
+
+        let mut rng = test_rng();
+        let identity_keys: Vec<_> = (0..3)
+            .map(|_| Ed25519PrivateKey::random(&mut rng).public_key())
+            .collect();
+        let sk0 = Private::random(&mut rng);
+        let sk1 = Private::random(&mut rng);
+        let sk2 = sk1.expose(|s| Private::new(Scalar::zero() - s));
+        let consensus_keys = [sk0, sk1, sk2];
+        let participants: BiMap<ed25519::PublicKey, V::Public> = identity_keys
+            .into_iter()
+            .zip(consensus_keys.iter().map(compute_public::<V>))
+            .try_collect()
+            .unwrap();
+
+        // Every key has a valid proof of possession.
+        for sk in &consensus_keys {
+            let pk = compute_public::<V>(sk);
+            let pop = ops::sign_proof_of_possession::<V>(sk, NAMESPACE);
+            ops::verify_proof_of_possession::<V>(&pk, NAMESPACE, &pop).unwrap();
+        }
+
+        let schemes: Vec<_> = consensus_keys
+            .into_iter()
+            .map(|sk| {
+                Scheme::<ed25519::PublicKey, V>::signer(NAMESPACE, participants.clone(), sk)
+                    .unwrap()
+            })
+            .collect();
+        let verifier = Scheme::<ed25519::PublicKey, V>::verifier(NAMESPACE, participants);
+        let delta = V::Signature::generator() * &Scalar::random(&mut rng);
+
+        // Check both shapes: (1) cancelling pair on subject(1) + honest on subject(0),
+        // (2) all three on subject(0).
+        for subjects in [[0usize, 1, 1], [0, 0, 0]] {
+            let attestations: Vec<_> = schemes
+                .iter()
+                .zip(subjects)
+                .map(|(scheme, s)| scheme.sign::<Sha256Digest>(subject(s)).unwrap())
+                .collect();
+            for (att, s) in attestations.iter().zip(subjects) {
+                assert!(verifier.verify_attestation::<_, Sha256Digest>(
+                    &mut rng,
+                    subject(s),
+                    att,
+                    &Sequential
+                ));
+            }
+            let assembled = verifier.aggregate(non_empty![@&attestations]).unwrap();
+            let decoded = Lazy::<aggregate::Signature<V>>::decode_cfg(
+                assembled.encode(),
+                &Scheme::<ed25519::PublicKey, V>::aggregate_codec_config(3),
+            )
+            .unwrap();
+            let inner = *decoded.get().unwrap().inner();
+            let corrupted =
+                Lazy::<aggregate::Signature<V>>::deferred(&mut (inner + &delta).encode(), ());
+
+            let base_terms: Vec<Term<'_, _, Sha256Digest>> = attestations
+                .iter()
+                .zip(subjects)
+                .map(|(att, s)| Term {
+                    signer: att.signer,
+                    subject: subject(s),
+                    known: None,
+                })
+                .collect();
+            let verify = |rng: &mut _, terms: &[Term<'_, _, Sha256Digest>], aggregate| {
+                verifier.verify_aggregates(
+                    rng,
+                    &[Item::Aggregate { terms, aggregate }],
+                    &Sequential,
+                )[0]
+            };
+            let expected_valid = verify(&mut rng, &base_terms, &decoded);
+            assert!(expected_valid);
+            assert!(!verify(&mut rng, &base_terms, &corrupted));
+
+            for mask in 0u8..8 {
+                let mut terms = base_terms.clone();
+                for (i, term) in terms.iter_mut().enumerate() {
+                    if (mask >> i) & 1 == 1 {
+                        term.known = Some(&attestations[i]);
+                    }
+                }
+                assert_eq!(
+                    verify(&mut rng, &terms, &decoded),
+                    expected_valid,
+                    "subjects={subjects:?} mask={mask:#05b} valid aggregate verdict must match no-known"
+                );
+                assert!(
+                    !verify(&mut rng, &terms, &corrupted),
+                    "subjects={subjects:?} mask={mask:#05b} corrupted aggregate must fail"
+                );
+            }
+        }
+
+        // An in-memory identity aggregate (sum of cancelling pair on one subject) must be rejected
+        // for every subset of known terms.
+        let pair_atts = [
+            schemes[1].sign::<Sha256Digest>(subject(1)).unwrap(),
+            schemes[2].sign::<Sha256Digest>(subject(1)).unwrap(),
+        ];
+        let identity_agg = verifier.aggregate(non_empty![@&pair_atts]).unwrap();
+        assert_eq!(*identity_agg.get().unwrap().inner(), V::Signature::zero());
+        let pair_terms: Vec<Term<'_, _, Sha256Digest>> = pair_atts
+            .iter()
+            .map(|att| Term {
+                signer: att.signer,
+                subject: subject(1),
+                known: None,
+            })
+            .collect();
+        for mask in 0u8..4 {
+            let mut terms = pair_terms.clone();
+            for (i, term) in terms.iter_mut().enumerate() {
+                if (mask >> i) & 1 == 1 {
+                    term.known = Some(&pair_atts[i]);
+                }
+            }
+            assert!(
+                !verifier.verify_aggregates(
+                    &mut rng,
+                    &[Item::Aggregate {
+                        terms: &terms,
+                        aggregate: &identity_agg,
+                    }],
+                    &Sequential,
+                )[0],
+                "identity aggregate must fail for mask={mask:#04b}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_aggregates_known_invariance_with_cancelling_keys() {
+        aggregates_known_invariance_with_cancelling_keys::<MinPk>();
+        aggregates_known_invariance_with_cancelling_keys::<MinSig>();
     }
 
     #[cfg(feature = "arbitrary")]
