@@ -228,7 +228,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         &mut self,
         requests: &[SignRequest<S, H::Digest>],
     ) -> Result<(), ReplayError> {
-        let mut changed = BTreeSet::new();
+        let mut first = None;
+        let mut others = BTreeSet::new();
         for request in requests {
             let SignRequest::DaVote(block) = request else {
                 continue;
@@ -249,11 +250,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .observe_choice::<H>(header)
                 .map_err(|_| reject(TransitionReason::ChainState))?;
             *safe = header.height();
-            changed.insert(header.chain());
+            // Most reservations touch one chain. Only allocate for additional chains.
+            if *first.get_or_insert(header.chain()) != header.chain() {
+                others.insert(header.chain());
+            }
         }
         // Each plane replaces its entire copy. Publish only the last snapshot for this
         // reservation, after validating every intermediate height in request order.
-        for chain in changed {
+        for chain in first.into_iter().chain(others) {
             self.chain.emit_validator_chosen(chain);
         }
         Ok(())
