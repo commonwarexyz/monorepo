@@ -120,6 +120,7 @@ pub(crate) enum Change<S: Scheme, D: Digest> {
 
 impl<S: Scheme, D: Digest> Change<S, D> {
     /// Returns the outbox effect this change queues, if any.
+    #[cfg(test)]
     pub(crate) const fn queued_effect(&self) -> Option<EffectId> {
         match self {
             Self::OutboxQueued { id, .. } => Some(*id),
@@ -131,15 +132,6 @@ impl<S: Scheme, D: Digest> Change<S, D> {
             | Self::FinalityFloorAdvanced { .. }
             | Self::ViewCertificateCreated { .. } => None,
         }
-    }
-
-    /// Returns whether this change records a fresh local signature.
-    ///
-    /// The publication such a change queues must not leave the process before the record is
-    /// durable: a crash that forgets a released signature could re-sign a conflicting subject
-    /// for the same slot, and that equivocation is exactly what the journal exists to prevent.
-    pub(crate) const fn records_local_signature(&self) -> bool {
-        matches!(self, Self::SignedArtifacts { .. })
     }
 
     pub(crate) const fn kind(&self) -> ChangeKind {
@@ -276,14 +268,12 @@ impl<S: Scheme, D: Digest> PersistJob<S, D> {
 /// One machine-issued journal barrier and the work fenced by its admission.
 ///
 /// Once the journal accepts the barrier, the voter:
-/// 1. installs `staged_retention` in resolver custody, then
+/// 1. installs the forwarded proofs in resolver custody, then
 /// 2. releases `release_after_enqueue`, publications that peers can verify on their own.
 #[derive(Clone, Debug)]
 pub(crate) struct PersistDirective<S: Scheme, D: Digest> {
     /// The events to append and sync.
     pub(crate) job: PersistJob<S, D>,
-    /// Artifacts to install in resolver custody once the journal accepts the barrier.
-    pub(crate) staged_retention: Vec<Arc<Artifact<S, D>>>,
     /// Publications released once the journal accepts the barrier.
     pub(crate) release_after_enqueue: Vec<DurableJob<S, D>>,
 }

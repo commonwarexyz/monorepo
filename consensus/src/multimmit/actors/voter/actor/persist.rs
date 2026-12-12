@@ -219,7 +219,6 @@ where
     ) -> Result<(), Fatal> {
         let PersistDirective {
             job,
-            staged_retention,
             release_after_enqueue,
             ..
         } = directive;
@@ -235,8 +234,10 @@ where
         );
         let barrier = job.id();
         self.persistence.append(root.clone(), span, job)?;
-        for artifact in staged_retention {
-            self.retain_served(&artifact, RetentionBoundary::Staged(barrier))?;
+        for job in &release_after_enqueue {
+            for proof in job.forwarded_proofs() {
+                self.retain_served(proof, RetentionBoundary::Staged(barrier))?;
+            }
         }
         for job in release_after_enqueue {
             self.execute_released(job, root)?;

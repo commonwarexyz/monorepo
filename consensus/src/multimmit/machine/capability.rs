@@ -26,7 +26,7 @@ pub(crate) enum Capability<S: Scheme, D: Digest> {
     Verify(VerifyJob<S, D>),
     /// Quarantine identities named by self-contained authenticated equivocation evidence.
     Quarantine(Vec<Participant>),
-    /// Append domain events after installing pre-publication resolver custody.
+    /// Enqueue the journal append before installing resolver custody and sending forwards.
     Journal(PersistDirective<S, D>),
     /// Install resolver custody and accounting released by a durable acknowledgement.
     Acknowledged {
