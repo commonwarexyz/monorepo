@@ -1283,7 +1283,7 @@ mod tests {
     /// Enum to describe the action to take when linking validators.
     enum Action {
         Link(Link),
-        Update(Link), // Unlink and then link
+        Update(Link), // Change the settings of an existing link
         Unlink,
     }
 
@@ -1312,23 +1312,22 @@ mod tests {
                     continue;
                 }
 
-                // Do any unlinking first
                 match action {
-                    Action::Update(_) | Action::Unlink => {
-                        oracle.remove_link(v1.clone(), v2.clone()).await.unwrap();
-                    }
-                    _ => {}
-                }
-
-                // Do any linking after
-                match action {
-                    Action::Link(ref link) | Action::Update(ref link) => {
+                    Action::Link(ref link) => {
                         oracle
                             .add_link(v1.clone(), v2.clone(), link.clone())
                             .await
                             .unwrap();
                     }
-                    _ => {}
+                    Action::Update(ref link) => {
+                        oracle
+                            .update_link(v1.clone(), v2.clone(), link.clone())
+                            .await
+                            .unwrap();
+                    }
+                    Action::Unlink => {
+                        oracle.remove_link(v1.clone(), v2.clone()).await.unwrap();
+                    }
                 }
             }
         }
@@ -4914,12 +4913,12 @@ mod tests {
                 // once they pass the view.
                 assert!(*reporter.invalid_votes.lock() > 0);
 
-                // Only the byzantine node sees invalid certificates since it constructs them from
-                // its own invalid vote. The honest nodes reject them before reaching the reporter.
+                // Only the byzantine node can see invalid certificates, since it constructs them
+                // from its own invalid vote. It may see none, because the honest nodes disconnect
+                // from it once they block it. The honest nodes reject them before reaching the
+                // reporter.
                 let is_byzantine = i == 0;
-                if is_byzantine {
-                    assert!(*reporter.invalid_certificates.lock() > 0);
-                } else {
+                if !is_byzantine {
                     assert_eq!(*reporter.invalid_certificates.lock(), 0);
                 }
             }

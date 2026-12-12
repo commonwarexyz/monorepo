@@ -816,8 +816,13 @@ impl<D: EngineDefinition> Plan<D> {
                             if v1 == v2 {
                                 continue;
                             }
-                            let _ = oracle.remove_link(v1.clone(), v2.clone()).await;
-                            let _ = oracle.add_link(v1.clone(), v2.clone(), link.clone()).await;
+                            if oracle
+                                .update_link(v1.clone(), v2.clone(), link.clone())
+                                .await
+                                .is_err()
+                            {
+                                let _ = oracle.add_link(v1.clone(), v2.clone(), link.clone()).await;
+                            }
                         }
                     }
                     actions_applied.fetch_add(1, Ordering::Relaxed);
@@ -828,10 +833,15 @@ impl<D: EngineDefinition> Plan<D> {
                     ref to,
                     ref link,
                 } => {
-                    let _ = oracle.remove_link(from.clone(), to.clone()).await;
-                    let _ = oracle
-                        .add_link(from.clone(), to.clone(), link.clone())
-                        .await;
+                    if oracle
+                        .update_link(from.clone(), to.clone(), link.clone())
+                        .await
+                        .is_err()
+                    {
+                        let _ = oracle
+                            .add_link(from.clone(), to.clone(), link.clone())
+                            .await;
+                    }
                     actions_applied.fetch_add(1, Ordering::Relaxed);
                     info!(target: "simulator", ?from, ?to, "link updated");
                 }

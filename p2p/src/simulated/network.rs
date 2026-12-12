@@ -40,7 +40,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, SystemTime},
@@ -582,28 +582,26 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
         }
 
         match message {
-            ingress::Message::Send {
-                channel,
-                origin,
-                recipients,
-                message,
-                ..
-            } => {
-                self.handle_task((channel, origin, recipients, message));
+            ingress::Message::Send { .. } => {
+                unreachable!("a send must be queued before other messages are handled")
             }
             ingress::Message::Track { owner, id, peers } => {
                 // Broadcast updated tracked membership to SubscribePeers subscribers.
+                let connected = self.connectable_links();
                 if self
                     .register_tracked_peer_set(owner.as_ref(), id, peers)
                     .await
                 {
+                    self.disconnect_untracked(connected);
                     self.broadcast_peer_list();
                 }
             }
             ingress::Message::ResetPeerSets { owner } => {
                 // Dropping the peer's tracker ends its subscriptions. Broadcast updated tracked
                 // membership to SubscribePeers subscribers.
+                let connected = self.connectable_links();
                 *self.tracker_mut(Some(&owner)).await = Tracker::new();
+                self.disconnect_untracked(connected);
                 self.broadcast_peer_list();
             }
             ingress::Message::Register {
@@ -682,6 +680,14 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 // Notify the caller that the bandwidth update has been applied
                 let _ = result.send(());
             }
+            ingress::Message::LimitBacklog {
+                public_key,
+                messages,
+                result,
+            } => {
+                self.transmitter.limit_backlog(&public_key, messages);
+                let _ = result.send(());
+            }
             ingress::Message::AddLink {
                 sender,
                 receiver,
@@ -712,19 +718,41 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 self.links.insert(key, link);
                 send_result(result, Ok(()))
             }
+            ingress::Message::UpdateLink {
+                sender,
+                receiver,
+                sampler,
+                success_rate,
+                result,
+            } => {
+                // Messages already accepted keep the latency and outcome drawn for them
+                let Some(link) = self.links.get_mut(&(sender, receiver)) else {
+                    return send_result(result, Err(Error::LinkMissing));
+                };
+                link.sampler = sampler;
+                link.success_rate = success_rate;
+                send_result(result, Ok(()))
+            }
             ingress::Message::RemoveLink {
                 sender,
                 receiver,
                 result,
             } => {
-                match self.links.remove(&(sender, receiver)) {
+                let now = self.context.current();
+                match self.sever(&sender, &receiver, now) {
                     Some(_) => (),
                     None => return send_result(result, Err(Error::LinkMissing)),
                 }
                 send_result(result, Ok(()))
             }
             ingress::Message::Block { from, to } => {
-                if self.blocks.insert((from.clone(), to)) {
+                if self.blocks.insert((from.clone(), to.clone())) {
+                    // A block ends the connection between the two peers
+                    if self.disconnect_on_block {
+                        let now = self.context.current();
+                        self.disconnect(&from, &to, now);
+                        self.disconnect(&to, &from, now);
+                    }
                     self.notify_blocked(&from);
                 }
             }
@@ -741,6 +769,72 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 if sender.send_lossy(self.blocked_by(&from)) {
                     self.blocked_subscribers.push((from, sender));
                 }
+            }
+        }
+    }
+
+    /// Ends the link from `origin` to `recipient` at `now` and returns it. A message due to arrive
+    /// by `now` still arrives, and every other message the link has accepted is discarded.
+    fn sever(&mut self, origin: &P, recipient: &P, now: SystemTime) -> Option<Link> {
+        let key = (origin.clone(), recipient.clone());
+        if !self.links.contains_key(&key) {
+            return None;
+        }
+
+        // Settle the transfers due by now, then discard the pair's unsent messages
+        let completions = self.transmitter.disconnect(now, origin, recipient);
+        self.process_completions(completions);
+
+        // Discard the messages the link has sent that are due to arrive later
+        let link = self.links.remove(&key)?;
+        let _ = link.end.set(now);
+        Some(link)
+    }
+
+    /// Ends the connection that carries the link from `origin` to `recipient` at `now`, as a block
+    /// or a peer-set change does on an authenticated network. The link loses the messages that
+    /// `sever` discards and keeps its settings.
+    fn disconnect(&mut self, origin: &P, recipient: &P, now: SystemTime) {
+        let Some(link) = self.sever(origin, recipient, now) else {
+            return;
+        };
+        let socket = self
+            .peers
+            .get(recipient)
+            .expect("a linked peer must exist")
+            .socket;
+        let link = Link::new(
+            self.context.as_mut(),
+            origin.clone(),
+            recipient.clone(),
+            socket,
+            link.sampler,
+            link.success_rate,
+            self.max_frame_size,
+            self.received_messages.clone(),
+        );
+        self.links.insert((origin.clone(), recipient.clone()), link);
+    }
+
+    /// Returns the links between peers that track each other, in key order so that a run does
+    /// not depend on the iteration order of the link map.
+    fn connectable_links(&self) -> Vec<(P, P)> {
+        let mut links: Vec<_> = self
+            .links
+            .keys()
+            .filter(|(origin, recipient)| self.is_connectable(origin, recipient))
+            .cloned()
+            .collect();
+        links.sort_unstable();
+        links
+    }
+
+    /// Ends the connection of every link in `connected` whose peers no longer track each other.
+    fn disconnect_untracked(&mut self, connected: Vec<(P, P)>) {
+        let now = self.context.current();
+        for (origin, recipient) in connected {
+            if !self.is_connectable(&origin, &recipient) {
+                self.disconnect(&origin, &recipient, now);
             }
         }
     }
@@ -827,6 +921,17 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
     /// Process completions from the transmitter.
     fn process_completions(&mut self, completions: Vec<Completion<P>>) {
         for completion in completions {
+            // Count the message as sent unless a full backlog dropped it first
+            if completion.sent {
+                self.sent_messages
+                    .get_or_create(&metrics::Message::new(
+                        &completion.origin,
+                        &completion.recipient,
+                        completion.channel,
+                    ))
+                    .inc();
+            }
+
             // If there is no message to deliver, then skip
             let Some(deliver_at) = completion.deliver_at else {
                 trace!(
@@ -837,17 +942,12 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 continue;
             };
 
-            // Send message to link
-            let key = (completion.origin.clone(), completion.recipient.clone());
-            let Some(link) = self.links.get_mut(&key) else {
-                // This can happen if the link is removed before the message is delivered
-                trace!(
-                    origin = ?completion.origin,
-                    recipient = ?completion.recipient,
-                    "missing link for completion",
-                );
-                continue;
-            };
+            // Hand the message to its link. A pair without a link has no messages to complete.
+            let key = (completion.origin, completion.recipient);
+            let link = self
+                .links
+                .get_mut(&key)
+                .expect("a sent message's pair must have a link");
             if let Err(err) = link.send(completion.channel, completion.message, deliver_at) {
                 error!(?err, "failed to send");
             }
@@ -858,7 +958,7 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
     ///
     /// This method is called when a task is received from the sender, which can come from
     /// any peer in the network.
-    fn handle_task(&mut self, task: Task<P>) {
+    fn handle_task(&mut self, task: Task<P>, priority: bool) {
         let (channel, origin, recipients, message) = task;
 
         // Collect recipients
@@ -906,12 +1006,6 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
             // Note: Rate limiting is handled by the Sender before messages reach here.
             // The Sender filters recipients via LimitedSender::check() or in Sender::send().
 
-            // Record sent message as soon as we determine there is a link with recipient (approximates
-            // having an open connection)
-            self.sent_messages
-                .get_or_create(&metrics::Message::new(&origin, &recipient, channel))
-                .inc();
-
             // Sample latency
             let latency = Duration::from_millis(link.sampler.sample(self.context.as_mut()) as u64);
 
@@ -927,6 +1021,7 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
                 message.clone(),
                 latency,
                 should_deliver,
+                priority,
             );
             self.process_completions(completions);
         }
@@ -947,10 +1042,10 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, P: PublicKey> Network<E, P> 
 
     fn handle_tasks(&mut self, high: &mut VecDeque<Task<P>>, low: &mut VecDeque<Task<P>>) {
         while let Some(task) = high.pop_front() {
-            self.handle_task(task);
+            self.handle_task(task, true);
         }
         while let Some(task) = low.pop_front() {
-            self.handle_task(task);
+            self.handle_task(task, false);
         }
     }
 
@@ -1469,8 +1564,9 @@ impl<P: PublicKey> Peer<P> {
                 context.child("receiver").spawn({
                     let inbox_sender = inbox_sender.clone();
                     move |_| async move {
-                        // Receive dialer's public key as a handshake
-                        let dialer = match recv_frame(&mut stream, max_frame_size).await {
+                        // Receive dialer's public key as a handshake. The key has a fixed size
+                        // that the message size limit does not cover.
+                        let dialer = match recv_frame(&mut stream, P::SIZE as u32).await {
                             Ok(data) => data,
                             Err(_) => {
                                 error!("failed to receive public key from dialer");
@@ -1536,9 +1632,10 @@ struct Link {
     success_rate: Probability,
     // Messages with their receive time for ordered delivery
     inbox: mpsc::UnboundedSender<(Channel, IoBuf, SystemTime)>,
+    // The time the link ended, once it has. Messages due to arrive later are not delivered.
+    end: Arc<OnceLock<SystemTime>>,
 }
 
-/// Buffered payload waiting for earlier messages on the same link to complete.
 impl Link {
     #[allow(clippy::too_many_arguments)]
     fn new<E: Spawner + RNetwork + Clock + Metrics, P: PublicKey>(
@@ -1554,29 +1651,40 @@ impl Link {
         // Spawn a task that will wait for messages to be sent to the link and then send them
         // over the network.
         let (inbox, mut outbox) = mpsc::unbounded_channel::<(Channel, IoBuf, SystemTime)>();
-        context.child("link").spawn(move |context| async move {
-            // Dial the peer and handshake by sending it the dialer's public key
-            let (mut sink, _) = context.dial(socket).await.unwrap();
-            if let Err(err) = send_frame(&mut sink, dialer.as_ref().to_vec(), max_frame_size).await
-            {
-                error!(?err, "failed to send public key to listener");
-                return;
-            }
+        let end = Arc::new(OnceLock::new());
+        context.child("link").spawn({
+            let end = end.clone();
+            move |context| async move {
+                // Dial the peer and handshake by sending it the dialer's public key. The key has a
+                // fixed size that the message size limit does not cover.
+                let (mut sink, _) = context.dial(socket).await.unwrap();
+                if let Err(err) =
+                    send_frame(&mut sink, dialer.as_ref().to_vec(), P::SIZE as u32).await
+                {
+                    error!(?err, "failed to send public key to listener");
+                    return;
+                }
 
-            // Process messages in order, waiting for their receive time
-            while let Some((channel, message, receive_complete_at)) = outbox.recv().await {
-                // Wait until the message should arrive at receiver
-                context.sleep_until(receive_complete_at).await;
+                // Process messages in order, waiting for their receive time
+                while let Some((channel, message, receive_complete_at)) = outbox.recv().await {
+                    // Wait until the message should arrive at receiver
+                    context.sleep_until(receive_complete_at).await;
 
-                // Send the channel ahead of the message without copying the message
-                let mut data = IoBufs::from(message);
-                data.prepend(IoBuf::copy_from_slice(&channel.to_be_bytes()));
-                let _ = send_frame(&mut sink, data, max_frame_size).await;
+                    // A link that has ended delivers only the messages that were due by then
+                    if end.get().is_some_and(|end| receive_complete_at > *end) {
+                        break;
+                    }
 
-                // Bump received messages metric
-                received_messages
-                    .get_or_create(&metrics::Message::new(&dialer, &receiver, channel))
-                    .inc();
+                    // Send the channel ahead of the message without copying the message
+                    let mut data = IoBufs::from(message);
+                    data.prepend(IoBuf::copy_from_slice(&channel.to_be_bytes()));
+                    let _ = send_frame(&mut sink, data, max_frame_size).await;
+
+                    // Bump received messages metric
+                    received_messages
+                        .get_or_create(&metrics::Message::new(&dialer, &receiver, channel))
+                        .inc();
+                }
             }
         });
 
@@ -1584,6 +1692,7 @@ impl Link {
             sampler,
             success_rate,
             inbox,
+            end,
         }
     }
 
@@ -1706,15 +1815,12 @@ mod tests {
         });
     }
 
-    /// [`Config::max_size`] limits the payload without counting the internal channel identifier.
-    #[test]
-    fn test_max_size_applies_to_payload() {
-        const MAX_SIZE: usize = 64;
-
+    /// Sends a payload of exactly `max_size` bytes over a link and checks that it arrives.
+    fn deliver_max_size_payload(max_size: usize) {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
-                max_size: MAX_SIZE as u32,
+                max_size: max_size as u32,
                 max_peers_per_set: NZUsize!(2),
                 disconnect_on_block: true,
                 tracked_peer_sets: NZUsize!(1),
@@ -1755,7 +1861,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let message = vec![42; MAX_SIZE];
+            let message = vec![42; max_size];
             send_when_ready(
                 &context,
                 &mut sender,
@@ -1778,6 +1884,22 @@ mod tests {
             drop(sender);
             network_handle.abort();
         });
+    }
+
+    /// [`Config::max_size`] limits the payload without counting the internal channel identifier.
+    #[test]
+    fn test_max_size_applies_to_payload() {
+        deliver_max_size_payload(64);
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6074
+    ///
+    /// [`Config::max_size`] limits payloads alone, so a link still delivers when the limit is
+    /// smaller than the public key its connection opens with.
+    #[test]
+    fn issue_6074_regression() {
+        assert!(ed25519::PublicKey::SIZE > 1 + MAX_PAYLOAD_OVERHEAD as usize);
+        deliver_max_size_payload(1);
     }
 
     /// [`Network::new_with_split_peers`] registers id `0` with separate primary and secondary sets,

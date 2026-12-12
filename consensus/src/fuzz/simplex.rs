@@ -115,16 +115,19 @@ async fn setup_degraded_network<E: Clock>(
         if peer_idx == victim_idx {
             continue;
         }
-        oracle.remove_link(victim.clone(), peer.clone()).await.ok();
-        oracle.remove_link(peer.clone(), victim.clone()).await.ok();
-        oracle
-            .add_link(victim.clone(), peer.clone(), degraded.clone())
-            .await
-            .unwrap();
-        oracle
-            .add_link(peer.clone(), victim.clone(), degraded.clone())
-            .await
-            .unwrap();
+        for (from, to) in [(victim, peer), (peer, victim)] {
+            // Degrade the link in place, or add it if the pair has none
+            if oracle
+                .update_link(from.clone(), to.clone(), degraded.clone())
+                .await
+                .is_err()
+            {
+                oracle
+                    .add_link(from.clone(), to.clone(), degraded.clone())
+                    .await
+                    .unwrap();
+            }
+        }
     }
 }
 
