@@ -16,7 +16,10 @@ pub struct Limits {
     pub max_block_bytes: NonZeroUsize,
     /// Most delivered outputs awaiting the application's acknowledgement.
     pub max_pending_acks: NonZeroUsize,
-    /// Most requests queued from the public mailbox.
+    /// Most requests queued from the public mailbox. Each of custody, block subscriptions,
+    /// block lookups and certificate lookups also admits this many distinct outstanding keys
+    /// and this many additional replies for duplicate keys. Progress and floor queries each
+    /// have their own allowance of this size. Pruning and installation each have a separate slot.
     pub mailbox_size: NonZeroUsize,
     /// Pending custody appends, including subscribed broadcasts. Must fit one maximum block.
     /// Staging more fails with [`Error::Busy`](super::Error::Busy) until appends catch up.

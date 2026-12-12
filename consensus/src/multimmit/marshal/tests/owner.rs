@@ -86,6 +86,73 @@ fn a_stalled_append_keeps_its_fetch_credit_until_storage_finishes() {
     });
 }
 
+#[test]
+fn parked_callers_have_separate_key_fanout_and_custody_budgets() {
+    runner(46).start(|context| async move {
+        let mut harness = Harness::new(context, 46, 1).await;
+        harness.limits.mailbox_size = NZUsize!(1);
+        harness.start(0).await;
+        let blocks = harness.script.certify([2, 0]).blocks[0].clone();
+        let mailbox = harness.mailbox(0);
+        let first = blocks[0].reference();
+        let second = blocks[1].reference();
+        let mut primary = Box::pin(mailbox.subscribe_block(first));
+        assert!(futures::poll!(&mut primary).is_pending());
+        // One target plus one extra caller on that target.
+        assert!(matches!(
+            mailbox.subscribe_block(second).await,
+            Err(Error::Busy)
+        ));
+        let mut extra = Box::pin(mailbox.subscribe_block(first));
+        assert!(futures::poll!(&mut extra).is_pending());
+        assert!(matches!(
+            mailbox.subscribe_block(first).await,
+            Err(Error::Busy)
+        ));
+        drop(extra);
+        harness.settle(Duration::from_millis(300)).await;
+        let mut replacement = Box::pin(mailbox.subscribe_block(first));
+        assert!(futures::poll!(&mut replacement).is_pending());
+        mailbox.put_block(Arc::clone(&blocks[0])).await.unwrap();
+        assert_eq!(primary.await.unwrap().reference(), first);
+        assert_eq!(replacement.await.unwrap().reference(), first);
+
+        let mut pending = Box::pin(mailbox.subscribe_block(second));
+        assert!(futures::poll!(&mut pending).is_pending());
+        harness.settle(Duration::from_millis(10)).await;
+        harness.crash(0).await;
+        assert!(matches!(pending.await, Err(Error::Closed)));
+    });
+}
+
+#[test]
+fn canceling_a_missing_fetch_returns_its_last_credit() {
+    runner(47).start(|context| async move {
+        let mut harness = Harness::new(context, 47, 2).await;
+        let one = NZUsize!(harness.limits.max_block_bytes.get() + 9);
+        harness.limits.max_response_bytes = one;
+        harness.limits.max_fetch_bytes = one;
+        harness.start(0).await;
+        harness.start(1).await;
+        let blocks = harness.script.certify([2, 0]).blocks[0].clone();
+        harness
+            .mailbox(0)
+            .put_block(Arc::clone(&blocks[1]))
+            .await
+            .unwrap();
+        let mailbox = harness.mailbox(1);
+        let mut missing = Box::pin(mailbox.fetch_block(blocks[0].reference()));
+        assert!(futures::poll!(&mut missing).is_pending());
+        harness.settle(Duration::from_millis(10)).await;
+        let mut next = Box::pin(mailbox.fetch_block(blocks[1].reference()));
+        assert!(futures::poll!(&mut next).is_pending());
+        harness.settle(Duration::from_millis(100)).await;
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(missing);
+        assert_eq!(next.await.unwrap().reference(), blocks[1].reference());
+    });
+}
+
 /// Sums every series of the counter `name` that `context`'s metrics report.
 fn counter(context: &impl commonware_runtime::Metrics, name: &str) -> u64 {
     context
