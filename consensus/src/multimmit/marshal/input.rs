@@ -277,6 +277,8 @@ pub struct Bridge<H: Hasher, S: Scheme, B: Body<H>> {
     requests: mpsc::Sender<Request<H::Digest>>,
     codec: CodecConfig,
     body: B::Cfg,
+    max_block_bytes: usize,
+    max_response_bytes: usize,
 }
 
 impl<H: Hasher, S: Scheme, B: Body<H>> Clone for Bridge<H, S, B> {
@@ -286,6 +288,8 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Clone for Bridge<H, S, B> {
             requests: self.requests.clone(),
             codec: self.codec,
             body: self.body.clone(),
+            max_block_bytes: self.max_block_bytes,
+            max_response_bytes: self.max_response_bytes,
         }
     }
 }
@@ -296,12 +300,15 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Bridge<H, S, B> {
         requests: mpsc::Sender<Request<H::Digest>>,
         codec: CodecConfig,
         body: B::Cfg,
+        limits: &super::Limits,
     ) -> Self {
         Self {
             deliveries,
             requests,
             codec,
             body,
+            max_block_bytes: limits.max_block_bytes.get(),
+            max_response_bytes: limits.max_response_bytes.get(),
         }
     }
 
@@ -314,14 +321,23 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Bridge<H, S, B> {
     ) -> Result<Delivered<H, S, B>, oneshot::Sender<Outcome>> {
         match key {
             Key::Blocks { head, len } => {
+                if value.len() > self.max_response_bytes {
+                    return Err(verdict);
+                }
                 match wire::decode_blocks::<H, B>(value, head, len, &self.body) {
-                    Some(blocks) => Ok(Delivered::Blocks {
-                        head,
-                        len,
-                        blocks,
-                        verdict,
-                    }),
-                    None => Err(verdict),
+                    Some(blocks)
+                        if blocks
+                            .iter()
+                            .all(|block| block.encode_size() <= self.max_block_bytes) =>
+                    {
+                        Ok(Delivered::Blocks {
+                            head,
+                            len,
+                            blocks,
+                            verdict,
+                        })
+                    }
+                    _ => Err(verdict),
                 }
             }
             Key::Records { before } => match Records::<H::Digest>::decode_cfg(value, &self.codec) {

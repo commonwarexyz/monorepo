@@ -116,7 +116,11 @@ where
                 break;
             };
             let size = held.encoded_len();
-            if !sources.is_empty() && bytes + size > budget {
+            let prefix = (sources.len() + 1).encode_size() as u64;
+            if bytes + size + prefix > budget || size > self.limits.max_block_bytes.get() as u64 {
+                if sources.is_empty() {
+                    return Plan::Drop;
+                }
                 break;
             }
             let parent = held.header.parent_ref();
@@ -161,7 +165,11 @@ where
                 break;
             };
             let size = u64::from(entry.stored.location.1).saturating_sub(CHECKSUM);
-            if !sources.is_empty() && bytes + size > budget {
+            let prefix = 1 + (sources.len() + 1).encode_size() as u64;
+            if bytes + size + prefix > budget {
+                if sources.is_empty() {
+                    return Plan::Drop;
+                }
                 break;
             }
             let source = match self.records.get(&cursor) {

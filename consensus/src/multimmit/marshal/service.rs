@@ -212,6 +212,7 @@ where
         requests_sender,
         codec,
         body_codec.clone(),
+        &limits,
     );
     Ok((
         Service {
