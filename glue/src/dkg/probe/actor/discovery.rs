@@ -687,7 +687,7 @@ mod tests {
 
     fn decode_finalization_response<S, V>(
         message: Bytes,
-        verifier: &S,
+        verifier: &impl CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
     ) -> Finalization<S, V::Commitment>
     where
         S: CertificateVerifier<V::Commitment, Name: PublicKey>,
@@ -704,7 +704,10 @@ mod tests {
         }
     }
 
-    fn split_block_response<S, V>(message: Bytes, verifier: &S) -> (Epoch, Bytes)
+    fn split_block_response<S, V>(
+        message: Bytes,
+        verifier: &impl CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
+    ) -> (Epoch, Bytes)
     where
         S: CertificateVerifier<V::Commitment, Name: PublicKey>,
         V: Variant,

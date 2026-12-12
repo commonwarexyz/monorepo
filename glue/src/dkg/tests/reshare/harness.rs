@@ -59,9 +59,7 @@ use commonware_cryptography::{
         dkg::feldman_desmedt::{Reveal, deal},
         primitives::{group::Share, sharing::Mode, variant::MinPk},
     },
-    certificate::{
-        ConstantProvider, Membership, Provider as CertificateProvider, Roster as _, Scoped,
-    },
+    certificate::{Membership, Provider as CertificateProvider, Roster as _, Scoped},
     ed25519,
     sha256::{self, Digest as Sha256Digest},
 };
@@ -545,6 +543,42 @@ impl CertificateProvider for DynamicProvider {
 
     fn verifier(&self, scope: Self::Scope) -> Option<Arc<Self::Verifier>> {
         self.schemes.lock().get(&scope).cloned()
+    }
+
+    fn certificate_codec_config_unbounded(
+        &self,
+    ) -> <<Self::Verifier as commonware_cryptography::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
+{
+        Scheme::certificate_codec_config_unbounded()
+    }
+}
+
+/// Provider of a node's marshal.
+///
+/// A reshare keeps the group key, so the verifier of the initial epoch verifies the
+/// certificates of every epoch. Marshal gets it as a verify-only scope, which hides its
+/// roster, and gets the scheme of an epoch itself once the epoch is registered:
+///
+/// ```text
+///   scoped(epoch)     verify-only scope around the initial verifier, for every epoch
+///   verifier(epoch)   the scheme registered for the epoch, if any
+/// ```
+#[derive(Clone)]
+struct MarshalProvider {
+    initial: Arc<Scheme>,
+    epochs: DynamicProvider,
+}
+
+impl CertificateProvider for MarshalProvider {
+    type Scope = Epoch;
+    type Verifier = Scheme;
+
+    fn scoped(&self, _: Self::Scope) -> Option<Scoped<Self::Verifier>> {
+        Some(Scoped::verifier(self.initial.clone()))
+    }
+
+    fn verifier(&self, scope: Self::Scope) -> Option<Arc<Self::Verifier>> {
+        self.epochs.verifier(scope)
     }
 
     fn certificate_codec_config_unbounded(
@@ -1203,10 +1237,14 @@ impl EngineDefinition for ReshareEngine {
             finalizations_by_height,
             finalized_blocks,
             marshal::Config {
-                provider: ConstantProvider::<_, Epoch>::new(Scheme::certificate_verifier(
-                    NAMESPACE,
-                    *self.initial.info.output.public().public(),
-                )),
+                provider: MarshalProvider {
+                    initial: Arc::new(Scheme::verifier(
+                        NAMESPACE,
+                        self.initial.info.output.players().clone(),
+                        self.initial.info.output.public().clone(),
+                    )),
+                    epochs: provider.clone(),
+                },
                 epocher: FixedEpocher::new(EPOCH_LENGTH),
                 start: plan.marshal_start(genesis.clone()),
                 partition_prefix: partition_prefix.clone(),
