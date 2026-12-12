@@ -154,6 +154,21 @@ pub(super) fn plane_counter<E: Metrics>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_runtime::{Runner as _, deterministic};
+
+    #[test]
+    fn saturation_counts_transitions_and_drain_preserves_the_peak() {
+        deterministic::Runner::default().start(|context| async move {
+            let budget = BudgetMetrics::new(&context, "slots", "slots in use");
+            for used in [0, 1, 2, 2, 1, 2, 0] {
+                budget.observe(used, 2);
+            }
+            assert_eq!(budget.capacity.get(), 2);
+            assert_eq!(budget.used.get(), 0);
+            assert_eq!(budget.used.peak.get(), 2);
+            assert_eq!(budget.saturated.get(), 2);
+        });
+    }
 
     #[test]
     fn wan_latency_resolution_and_tail() {

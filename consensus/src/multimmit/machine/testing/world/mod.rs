@@ -17,6 +17,7 @@ use crate::{
     multimmit::{
         config::{Profile, Role, Tuning},
         machine::{
+            MAX_STAGED_BARRIERS,
             capability::{
                 AppJob, Capability, CryptoJob, ResolverCommand, TimerCommand, ValidatorCommand,
             },
@@ -981,6 +982,33 @@ impl<'a> World<'a> {
 
         let inspection = runner.inspect();
         let resources = self.fixture.profiles[replica].resources();
+        let progress = runner.machine().progress();
+        assert!(
+            progress.artifact_cache_occupancy <= resources.max_cached_artifacts(),
+            "{}: promised artifact slots exceed capacity",
+            coordinate()
+        );
+        assert!(
+            progress.outbox_occupancy <= resources.max_outbox_effects(),
+            "{}: promised outbox slots exceed capacity",
+            coordinate()
+        );
+        assert!(
+            progress.dependency_waiters <= resources.max_dependency_waiters(),
+            "{}: dependency slots exceed capacity",
+            coordinate()
+        );
+        assert!(
+            progress.verification_artifacts
+                <= progress.verification_jobs * resources.max_verification_batch(),
+            "{}: verification ticket bound exceeded",
+            coordinate()
+        );
+        assert!(
+            runner.machine().staged_barriers() <= MAX_STAGED_BARRIERS,
+            "{}: staged barrier bound exceeded",
+            coordinate()
+        );
         assert!(
             inspection.cached_artifacts() <= resources.max_cached_artifacts(),
             "{}: cached artifact bound exceeded",
