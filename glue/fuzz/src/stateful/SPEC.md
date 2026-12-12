@@ -942,6 +942,26 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    is perturbed, or the root its proofs are checked against has one byte flipped: I14 fails, I1
    and I2 pass, and `invariants.rs` is unchanged.
 
+   Every other runtime invariant has a live control as well: a test-only fault, planted for one
+   test and removed when the test ends, also on unwind, in what one engine reports or records on
+   a fixed input whose unplanted run passes. The run then fails under the planted invariant with
+   its own message, so no check that runs before it fired:
+   - I1: one engine records a delivered block whose parent link is broken; only its recorded
+     copy changes, the block it delivered does not.
+   - I2: one engine reports a root with one bit flipped after applying a height.
+   - I3: one engine records rejecting a block it accepted.
+   - I9: one engine reports retaining operations only from above its prune floor.
+   - I10: a resumed sync is recorded with its floor moved back to the first view of its epoch,
+     and the first start after a completed sync is recorded choosing to sync again.
+   - I11: the synced set's roots read after convergence have one bit flipped, for every set
+     shape.
+   - I13: a restarted engine reports a marshal processed height it lost, or one above every
+     height it applied.
+   - I7, I8, I12: the probe records a finalization floor one view above the one it sampled,
+     leaves the first block it places unrecorded, or records the first message it takes as
+     blocked as well; the probe and the database resolver each measure one payload one byte over
+     its limit.
+
 Passing steps 1-7, plus the negative control in step 8, constitutes acceptance of this
 specification.
 

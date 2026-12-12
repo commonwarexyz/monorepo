@@ -323,6 +323,104 @@ mod tests {
         assert_fold_fails(input(2, 1, 1, 0), "the counter key held 3, expected 2");
     }
 
+    /// Runs `input`, which passes unplanted, with `planted` in what the
+    /// engines report, and returns the message it fails with. The checks run
+    /// in a fixed order, so a message that names the planted invariant shows
+    /// that no check before it fired.
+    fn reported_failure(
+        input: StatefulRestartsFuzzInput,
+        planted: crate::stateful::backend::plant::Reported,
+    ) -> String {
+        let _planted = crate::stateful::backend::plant::report(planted);
+        runner::failure(|| run_stateful_restarts(input))
+    }
+
+    /// A live control of I1: one engine records the block delivered at
+    /// height 2 with a forked parent.
+    #[test]
+    fn a_block_forked_on_one_engine_fails_the_chain() {
+        use crate::stateful::backend::plant::Reported;
+        let message = reported_failure(input(2, 1, 1, 0), Reported::ForkedBlock(2));
+        assert!(
+            message.starts_with(
+                "I1 violated: engine3 delivered a chain with a broken parent link: height 1 "
+            ),
+            "{message}"
+        );
+    }
+
+    /// A live control of I2: one engine records the root of height 2 with
+    /// one bit flipped, after Stateful validated its sync targets. The chain
+    /// is untouched, so I1 passes.
+    #[test]
+    fn a_root_forked_on_one_engine_fails_state_agreement() {
+        use crate::stateful::backend::plant::Reported;
+        let message = reported_failure(input(2, 1, 1, 0), Reported::ForkedRoot(2));
+        assert!(
+            message.starts_with(
+                "I2 violated: correct nodes committed different database state at height 2: \
+                 engine0 committed "
+            ),
+            "{message}"
+        );
+    }
+
+    /// A live control of I3: one engine records its first acceptance as a
+    /// rejection, of a block the other correct engines accepted.
+    #[test]
+    fn a_verdict_flipped_on_one_engine_fails_verdict_agreement() {
+        use crate::stateful::backend::plant::Reported;
+        let message = reported_failure(input(2, 1, 1, 0), Reported::Rejected);
+        assert!(
+            message.starts_with("I3 violated: correct nodes disagreed on block ")
+                && message.ends_with(": accepted by {1, 2, 3} but rejected by {0}"),
+            "{message}"
+        );
+    }
+
+    /// A live control of I9: one engine reports retaining operations only
+    /// from past the prune floor of height 2, which no prune can reach.
+    #[test]
+    fn a_premature_prune_on_one_engine_fails_retention() {
+        use crate::stateful::backend::plant::Reported;
+        let message = reported_failure(input(2, 1, 1, 0), Reported::PrematurePrune(2));
+        assert_eq!(
+            message,
+            "I9 violated: engine3 retains operations only from location 10 after applying \
+             height 2, but pruning may reach at most location 0 (the floor of height 0, 2 \
+             heights behind, or the floor it synced to)"
+        );
+    }
+
+    /// A live control of the lower bound of I13: an engine restarted after
+    /// processing heights recovers no marshal processed height.
+    #[test]
+    fn a_processed_height_lost_across_a_restart_fails_the_bracket() {
+        use crate::stateful::backend::plant::Reported;
+        let message = reported_failure(input(3, 1, 3, 5), Reported::LostProcessed);
+        assert_eq!(
+            message,
+            "I13 violated: engine1 started at event 8 from sync height Some(0) and marshal \
+             processed height None, below its durable height Some(1)"
+        );
+    }
+
+    /// A live control of the upper bound of I13: an engine restarted after
+    /// processing heights recovers a processed height above any it applied.
+    #[test]
+    fn a_processed_height_inflated_across_a_restart_fails_the_bracket() {
+        use crate::stateful::backend::plant::{self, Reported};
+        let message = reported_failure(input(2, 1, 1, 0), Reported::InflatedProcessed);
+        assert_eq!(
+            message,
+            format!(
+                "I13 violated: engine1 started at event 2 from sync height Some(0) and marshal \
+                 processed height Some({}), above its in-flight height 0",
+                plant::INFLATION
+            )
+        );
+    }
+
     /// P5: the byte tape never reaches `Debug` output; its length may.
     #[test]
     fn debug_elides_the_tape() {

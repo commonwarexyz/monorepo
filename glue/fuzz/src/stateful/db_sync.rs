@@ -913,7 +913,7 @@ async fn run<S: Shape>(
     assert!(
         anchor.height >= start_anchor.height
             && anchor.height.get() as usize <= history.heights.len(),
-        "sync converged on height {} outside the served history {}..={}",
+        "I11 violated: sync converged on height {} outside the served history {}..={}",
         anchor.height.get(),
         start_anchor.height.get(),
         history.heights.len(),
@@ -921,23 +921,26 @@ async fn run<S: Shape>(
     let reached = history.at(anchor.height);
     assert_eq!(
         anchor, reached.anchor,
-        "sync converged on an anchor the serving set never produced"
+        "I11 violated: sync converged on an anchor the serving set never produced"
     );
     assert!(
         synced.committed_targets().await == reached.targets,
-        "synced set committed targets differ from the serving set's at height {}",
+        "I11 violated: synced set committed targets differ from the serving set's at height {}",
         anchor.height.get(),
     );
+    let roots = S::roots(&synced).await;
+    #[cfg(test)]
+    let roots = super::backend::plant::synced_roots(roots);
     assert_eq!(
-        S::roots(&synced).await,
+        roots,
         reached.roots,
-        "synced set roots differ from the serving set's at height {}",
+        "I11 violated: synced set roots differ from the serving set's at height {}",
         anchor.height.get(),
     );
     let (answers, rejected_divergent, rejected_honest) = policy.verdicts().await;
     assert!(
         !rejected_honest,
-        "the sync engine rejected an answer served from the serving set"
+        "I11 violated: the sync engine rejected an answer served from the serving set"
     );
     let mut read_backs = S::READS_BACK.then_some(0);
     read_back::<S>(
@@ -955,9 +958,13 @@ async fn run<S: Shape>(
     let reached = history.at(anchor.height);
     assert!(
         synced.committed_targets().await == reached.targets,
-        "pruning to the converged anchor changed the committed targets"
+        "I11 violated: pruning to the converged anchor changed the committed targets"
     );
-    assert_eq!(S::roots(&synced).await, reached.roots);
+    assert_eq!(
+        S::roots(&synced).await,
+        reached.roots,
+        "I11 violated: pruning to the converged anchor changed the roots"
+    );
     read_back::<S>(
         &synced,
         anchor.height,
@@ -1045,13 +1052,13 @@ async fn run<S: Shape>(
     .await;
     assert!(
         synced.committed_targets().await == reached.targets,
-        "reopening at the anchor {} before the crash did not restore its targets",
+        "I11 violated: reopening at the anchor {} before the crash did not restore its targets",
         anchor.height.get(),
     );
     assert_eq!(
         S::roots(&synced).await,
         reached.roots,
-        "reopening at the anchor {} before the crash did not restore its roots",
+        "I11 violated: reopening at the anchor {} before the crash did not restore its roots",
         anchor.height.get(),
     );
     read_back::<S>(
@@ -1076,7 +1083,7 @@ async fn run<S: Shape>(
     let merkleized = S::execute(&served.transition, SERVED_BUMP, batches).await;
     assert!(
         S::targets(&merkleized) == served.targets,
-        "re-executing height {} on the synced set produced targets the serving set did not",
+        "I11 violated: re-executing height {} on the synced set produced targets the serving set did not",
         at.get(),
     );
     // The plan's wait is at most one sync's suspension, so a crash after the
@@ -1129,16 +1136,16 @@ async fn recover<S: Shape>(
     .await;
     assert!(
         synced.committed_targets().await == reached.targets,
-        "reopening at the last durable height {} after the crash at height {} did not restore \
-         its targets",
+        "I11 violated: reopening at the last durable height {} after the crash at height {} \
+         did not restore its targets",
         durable.get(),
         crash.at,
     );
     assert_eq!(
         S::roots(&synced).await,
         reached.roots,
-        "reopening at the last durable height {} after the crash at height {} did not restore \
-         its roots",
+        "I11 violated: reopening at the last durable height {} after the crash at height {} \
+         did not restore its roots",
         durable.get(),
         crash.at,
     );
@@ -1193,12 +1200,12 @@ async fn reopen_at_anchor<S: Shape>(
     .await;
     assert!(
         synced.committed_targets().await == reached.targets,
-        "reopening at the converged anchor did not restore its targets"
+        "I11 violated: reopening at the converged anchor did not restore its targets"
     );
     assert_eq!(
         S::roots(&synced).await,
         reached.roots,
-        "reopening at the converged anchor did not restore its roots"
+        "I11 violated: reopening at the converged anchor did not restore its roots"
     );
     read_back::<S>(
         &synced,
@@ -1228,7 +1235,7 @@ async fn replay<S: Shape>(
         let merkleized = S::execute(&served.transition, SERVED_BUMP, batches).await;
         assert!(
             S::targets(&merkleized) == served.targets,
-            "re-executing height {} on the synced set produced targets the serving set did not",
+            "I11 violated: re-executing height {} on the synced set produced targets the serving set did not",
             served.transition.height.get(),
         );
         set.apply(merkleized).await;
@@ -1236,7 +1243,7 @@ async fn replay<S: Shape>(
         assert_eq!(
             S::roots(set).await,
             served.roots,
-            "re-executing height {} on the synced set produced roots the serving set did not",
+            "I11 violated: re-executing height {} on the synced set produced roots the serving set did not",
             served.transition.height.get(),
         );
         read_back::<S>(
@@ -1805,6 +1812,24 @@ mod tests {
                     assert!(report.measured(), "{report}");
                 }
             }
+        }
+    }
+
+    /// A live control of I11: the roots of the converged synced set are
+    /// read with one bit of the first flipped. The anchor and the committed
+    /// targets match, so the checks before it pass, and I14 comes after.
+    #[test]
+    fn a_synced_root_flipped_after_convergence_fails_fidelity() {
+        use crate::stateful::backend::plant;
+        for shape in SetShape::ALL {
+            let _planted = plant::report(plant::Reported::SyncedRoot);
+            let message = runner::failure(|| run_stateful_db_sync(input(shape, 4, 0, 4, 0, 0, 1)));
+            assert!(
+                message.starts_with(
+                    "I11 violated: synced set roots differ from the serving set's at height 4"
+                ),
+                "{shape:?}: {message}"
+            );
         }
     }
 

@@ -805,6 +805,22 @@ pub(super) const fn downtime() -> Duration {
     RESTART_DOWNTIME
 }
 
+/// The message of the panic `run` must raise, without the preamble of a
+/// failed `assert_eq!`.
+#[cfg(test)]
+pub(super) fn failure<T>(run: impl FnOnce() -> T) -> String {
+    let payload = panic::catch_unwind(panic::AssertUnwindSafe(run))
+        .err()
+        .expect("the run must fail");
+    let message = payload
+        .downcast_ref::<String>()
+        .expect("an invariant fails with a formatted message");
+    message
+        .strip_prefix("assertion `left == right` failed: ")
+        .unwrap_or(message)
+        .to_string()
+}
+
 /// Pinned measurements of fixed inputs, so a change that must leave every run
 /// as it was can show that it did.
 #[cfg(test)]

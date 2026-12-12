@@ -297,8 +297,11 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
         )
         .await;
         let accepted = B::commitment(&merkleized) == tip.inner().commitment;
+        let recorded = accepted;
+        #[cfg(test)]
+        let recorded = super::backend::plant::verdict(recorded);
         self.observations
-            .record_verdict(tip.inner().digest(), accepted);
+            .record_verdict(tip.inner().digest(), recorded);
         accepted.then_some(merkleized)
     }
 
@@ -346,11 +349,15 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
             };
             (B::canonical_root(&db), B::oldest_retained(&db), fold)
         };
+        let prune_floor = B::prune_floor(&block.commitment);
+        #[cfg(test)]
+        let (root, oldest_retained) =
+            super::backend::plant::applied(height, root, oldest_retained, prune_floor);
         self.observations.record_applied(Applied {
             height: block.height(),
             view: block.context.round.view(),
             root,
-            prune_floor: B::prune_floor(&block.commitment),
+            prune_floor,
             oldest_retained,
             fold,
         });

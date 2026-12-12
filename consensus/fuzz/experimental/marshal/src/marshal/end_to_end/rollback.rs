@@ -351,6 +351,12 @@ impl<K: PublicKey, D: Digest> Driver<K, D> {
             tests::record_stall(self.stall(context, apps, stack));
         }
 
+        #[cfg(test)]
+        if let Some((by, of)) = tests::take_planted_block() {
+            let mut control = oracle.control(self.participants[by].clone());
+            #[allow(clippy::disallowed_methods, reason = "a planted fault")]
+            let _ = commonware_p2p::Blocker::block(&mut control, self.participants[of].clone());
+        }
         let blocked = oracle.blocked().await.expect("the network runs");
         assert!(
             blocked.is_empty(),
@@ -607,6 +613,33 @@ mod tests {
         /// The state [`Driver::stall`] gave at the end of the last captured
         /// rejoin phase on this thread.
         static STALL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+        /// The pair `(by, of)` a [`BlockPlanted`] plants: right before the
+        /// check that no validator blocked another, `by` blocks `of`.
+        static PLANTED_BLOCK: std::cell::Cell<Option<(usize, usize)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// The block planted for the next check that no validator blocked
+    /// another on this thread; it is then spent.
+    pub(super) fn take_planted_block() -> Option<(usize, usize)> {
+        PLANTED_BLOCK.take()
+    }
+
+    /// While alive, plants a block of `of` by `by` in the next rejoin check on
+    /// this thread; on drop, also on unwind, restores the previous plant.
+    #[must_use = "the plant is removed when the guard drops"]
+    struct BlockPlanted(Option<(usize, usize)>);
+
+    impl BlockPlanted {
+        fn new(by: usize, of: usize) -> Self {
+            Self(PLANTED_BLOCK.replace(Some((by, of))))
+        }
+    }
+
+    impl Drop for BlockPlanted {
+        fn drop(&mut self) {
+            PLANTED_BLOCK.set(self.0);
+        }
     }
 
     /// Whether the rejoin phase reads [`Driver::stall`] for a test.
@@ -887,6 +920,28 @@ mod tests {
             let captured = rollback_run(stack, run.clone(), plan);
             assert!(capture.take().is_some(), "{stack:?}");
             assert_ne!(first, captured, "{stack:?}");
+        }
+    }
+
+    /// A live control of the check that no validator blocked another: on
+    /// each stack, one validator blocks another after the rejoin phase of the
+    /// empty input, which passes unplanted.
+    #[test]
+    fn a_blocked_peer_fails_the_rollback() {
+        for stack in STACKS {
+            let _planted = BlockPlanted::new(0, 1);
+            let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                entry(stack, RollbackInput::new(Vec::new()))
+            }))
+            .expect_err("the planted run must fail");
+            let message = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .expect("the check fails with a formatted message");
+            assert!(
+                message.starts_with("marshal rollback: a validator blocked another: "),
+                "{stack:?}: {message}"
+            );
         }
     }
 }

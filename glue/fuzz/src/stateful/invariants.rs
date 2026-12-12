@@ -373,7 +373,14 @@ where
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         match &activity {
             Update::Tip(_, height, digest) => self.observations.record_tip(*height, *digest),
-            Update::Block(block, _) => self.observations.record_delivery(block.inner()),
+            Update::Block(block, _) => {
+                #[cfg(test)]
+                if let Some(forked) = super::backend::plant::forked_block(block.inner()) {
+                    self.observations.record_delivery(&forked);
+                    return self.inner.report(activity);
+                }
+                self.observations.record_delivery(block.inner())
+            }
         }
         self.inner.report(activity)
     }
@@ -842,8 +849,9 @@ pub(super) fn check_retention(
 ///
 /// Walking an engine's starts and applications in order: the plan never
 /// chooses to sync unless the driver requested it or an interrupted sync had
-/// to resume; the durable sync height, once recorded, is present at every
-/// later start and never decreases, and the plan never chooses to sync again;
+/// to resume; a start that carries a durable sync height never chooses to
+/// sync; the durable sync height, once recorded, is present at every later
+/// start and never decreases;
 /// a resumed sync never moves its floor backward; and every height applied
 /// after a start lies above the sync height that start carried, since state
 /// below it is covered by the sync or by marshal reconciliation. An engine
@@ -869,6 +877,14 @@ pub(super) fn check_state_sync(nodes: &[CorrectNode<'_>]) -> (usize, usize) {
                         "I10 violated: engine{engine} chose peer state sync at event {index} \
                          without a request or an interrupted sync to resume: {startup:?}",
                     );
+                    if let Some(now) = startup.sync_height {
+                        assert!(
+                            !startup.should_sync,
+                            "I10 violated: engine{engine} chose peer state sync at event {index} \
+                             with a durable sync height of {}: {startup:?}",
+                            now.get(),
+                        );
+                    }
                     if let Some(previous) = highest {
                         let now = startup.sync_height.unwrap_or_else(|| {
                             panic!(
@@ -882,12 +898,6 @@ pub(super) fn check_state_sync(nodes: &[CorrectNode<'_>]) -> (usize, usize) {
                             "I10 violated: engine{engine} moved its durable sync height backward \
                              at event {index}: {} then {}",
                             previous.get(),
-                            now.get(),
-                        );
-                        assert!(
-                            !startup.should_sync,
-                            "I10 violated: engine{engine} chose peer state sync at event {index} \
-                             with a durable sync height of {}: {startup:?}",
                             now.get(),
                         );
                     }
@@ -1548,6 +1558,81 @@ mod tests {
         left.record_delivery(&block(2, b"b"));
         right.record_delivery(&block(2, b"other"));
         check_agreement(&[(0, &left), (1, &right)]);
+    }
+
+    /// I10 at the starts after a peer sync: a start that carries the durable
+    /// height of a completed sync never syncs again, whether or not a height
+    /// was applied in between, and keeps that height; a crash after a handoff
+    /// applied a height but before completion was recorded resumes the sync.
+    #[test]
+    fn state_sync_rejects_a_second_sync_after_completion() {
+        let start = |should_sync, resumed, sync_height: Option<u64>| Startup {
+            requested: true,
+            should_sync,
+            resumed,
+            sync_height: sync_height.map(Height::new),
+            floor_round: Some(Round::new(Epoch::zero(), View::new(4))),
+            marshal_processed: None,
+        };
+        let failure = |starts: &[Startup], applied_first: bool| {
+            let node = EngineObservations::new();
+            node.note_startup(starts[0]);
+            if applied_first {
+                node.record_applied(applied(5, b"a", 0, 0));
+            }
+            for startup in &starts[1..] {
+                node.note_startup(*startup);
+            }
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                check_state_sync(&[(0, &node)])
+            }))
+            .err()
+            .map(|payload| {
+                payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .expect("a formatted message")
+            })
+        };
+
+        // The first start after the sync completed.
+        assert_eq!(
+            failure(
+                &[start(true, false, None), start(false, false, Some(4))],
+                true
+            ),
+            None
+        );
+        // A crash in the handoff, after an applied height and before completion.
+        assert_eq!(
+            failure(&[start(true, false, None), start(true, true, None)], true),
+            None
+        );
+        for applied_first in [true, false] {
+            let message = failure(
+                &[start(true, false, None), start(true, false, Some(4))],
+                applied_first,
+            )
+            .expect("a second sync must fail I10");
+            assert!(
+                message.starts_with("I10 violated: engine0 chose peer state sync at event ")
+                    && message.contains(" with a durable sync height of 4: "),
+                "{message}"
+            );
+        }
+        let message = failure(
+            &[
+                start(true, false, None),
+                start(false, false, Some(4)),
+                start(false, false, None),
+            ],
+            true,
+        )
+        .expect("a lost sync height must fail I10");
+        assert!(
+            message.starts_with("I10 violated: engine0 lost its durable sync height 4 at event "),
+            "{message}"
+        );
     }
 
     /// An application of `height` reaching `root`, with the retention the

@@ -3706,6 +3706,10 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
     }
 
     let raw_bytes = input.raw_bytes.clone();
+    // Test binaries run chaos episodes on parallel threads, and each writes
+    // the process-global chaos log until the drain below.
+    #[cfg(test)]
+    let _episode = matches!(M::MODE, Mode::Chaos | Mode::ChaosTwins).then(chaos::episode_held);
     let run_result = match M::MODE {
         Mode::Standard => panic::catch_unwind(panic::AssertUnwindSafe(|| {
             with_fault_summary(|| run::<P>(input, C::STATE, C::HAPPENS_BEFORE, None))

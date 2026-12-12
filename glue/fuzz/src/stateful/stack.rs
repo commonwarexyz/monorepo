@@ -368,14 +368,17 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             },
         )
         .await;
-    observations.note_startup(Startup {
+    let startup = Startup {
         requested: state_sync,
         should_sync: should_state_sync,
         resumed,
         sync_height: plan.completed(),
         floor_round: plan.floor().map(|floor| floor.round()).or(floor_round),
         marshal_processed: floor.processed().map(|processed| processed.height()),
-    });
+    };
+    #[cfg(test)]
+    let startup = super::backend::plant::started(startup);
+    observations.note_startup(startup);
 
     // Database sync resolver: fetches during state sync and serves peers once
     // the stateful actor attaches the database.
@@ -404,11 +407,13 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     let (database_sender, database_receiver) = channels.database;
     let sender = identity.clone();
     let (database_sender, _) = database_sender.split_with(move |_, intended, payload| {
+        let len = payload.as_ref().len();
+        #[cfg(test)]
+        let len = super::backend::plant::payload_len(len, max_payload);
         assert!(
-            payload.as_ref().len() <= max_payload,
-            "I12 violated: the database resolver of {sender} sent a payload of {} bytes, over \
-             its limit of {max_payload}",
-            payload.as_ref().len()
+            len <= max_payload,
+            "I12 violated: the database resolver of {sender} sent a payload of {len} bytes, \
+             over its limit of {max_payload}",
         );
         Some(intended.clone())
     });

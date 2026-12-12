@@ -41,7 +41,7 @@ use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::{
     Handoff, IndexSubscription, Monitor as _,
     simplex::{
-        ForwardPolicy,
+        ForwardPolicy, elector,
         mocks::{relay, reporter},
     },
     types::{TermLength, View, ViewDelta},
@@ -252,6 +252,29 @@ pub enum Plant {
 /// Views above the highest view a reporter holds a vote for, at which
 /// [`Plant::UndurableVote`] puts its nullify.
 const PLANTED_VIEW_GAP: u64 = 1_000;
+
+/// Gives `summary` an own nullify of `validator` at [`PLANTED_VIEW_GAP`] views
+/// above the highest view it holds a vote for: a vote no journal holds.
+pub(crate) fn plant_undurable_nullify<P: Simplex, L: elector::Config<P::Scheme>>(
+    summary: &reporter::Reporter<deterministic::Context, P::Scheme, L, Sha256Digest>,
+    validator: PublicKeyOf<P>,
+) {
+    let highest = [
+        summary.notarizes.lock().keys().max().copied(),
+        summary.nullifies.lock().keys().max().copied(),
+        summary.finalizes.lock().keys().max().copied(),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+    .map_or(0, |view| view.get());
+    summary
+        .nullifies
+        .lock()
+        .entry(View::new(highest + PLANTED_VIEW_GAP))
+        .or_default()
+        .insert(validator);
+}
 
 /// One step of a run, for tests that check the script's order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -901,23 +924,10 @@ async fn blackout_phase(
                         && let Plant::UndurableVote { validator } = plant
                         && validator == i
                     {
-                        let reporter = mv.reporter();
-                        let reporter = reporter.inner();
-                        let highest = [
-                            reporter.notarizes.lock().keys().max().copied(),
-                            reporter.nullifies.lock().keys().max().copied(),
-                            reporter.finalizes.lock().keys().max().copied(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .max()
-                        .map_or(0, |view| view.get());
-                        reporter
-                            .nullifies
-                            .lock()
-                            .entry(View::new(highest + PLANTED_VIEW_GAP))
-                            .or_default()
-                            .insert(participants_ref[validator].clone());
+                        plant_undurable_nullify::<P, _>(
+                            mv.reporter().inner(),
+                            participants_ref[validator].clone(),
+                        );
                     }
                     restart_durable::<P>(
                         &mut mv,

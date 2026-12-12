@@ -885,10 +885,13 @@ fn read_through<T>(read: T) -> T {
 }
 
 /// Faults planted in the workloads and their read-backs for the negative
-/// controls of I14, reachable from tests only, so no fuzz input changes.
+/// controls of I14, and in what engines and the probe report for those of
+/// I1-I3 and I7-I13, reachable from tests only, so no fuzz input changes.
 #[cfg(test)]
 pub(super) mod plant {
     use super::{Digest, digest_to_u64, u64_to_digest};
+    use crate::stateful::{app::Block, invariants::Startup, marshal::Marshal};
+    use commonware_consensus::types::{Epoch, Height, Round, View};
     use std::{cell::Cell, thread::LocalKey};
 
     /// A fault in a workload at one height, on every database that executes
@@ -932,9 +935,62 @@ pub(super) mod plant {
         RootCorrupted(u64),
     }
 
+    /// A fault where what an engine reported becomes what the checks read:
+    /// the engine and the report it hands on are unchanged, only the record
+    /// departs. The first matching report on this thread spends it, so it
+    /// reaches one engine.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(in super::super) enum Reported {
+        /// The block delivered at this height is recorded with one bit of its
+        /// parent flipped (I1).
+        ForkedBlock(u64),
+        /// The root applied at this height is recorded with one bit flipped
+        /// (I2).
+        ForkedRoot(u64),
+        /// An accepted block is recorded as rejected (I3).
+        Rejected,
+        /// The application of this height is recorded retaining operations
+        /// only from past the height's own prune floor, where no prune can
+        /// reach (I9).
+        PrematurePrune(u64),
+        /// A start that declined a requested peer sync, which only a
+        /// completed sync makes it do, is recorded choosing one, to a floor
+        /// above every other (I10).
+        SyncedAgain,
+        /// A start that resumed an interrupted peer sync is recorded resuming
+        /// it from the first view of its floor's epoch, below the floor the
+        /// interrupted sync started from (I10).
+        FloorBelow,
+        /// A start that recovered a marshal processed height above genesis is
+        /// recorded recovering none (I13).
+        LostProcessed,
+        /// A start that recovered a marshal processed height is recorded
+        /// recovering one [`INFLATION`] above it (I13).
+        InflatedProcessed,
+        /// The roots of a converged synced set are read with one bit of the
+        /// first flipped (I11).
+        SyncedRoot,
+        /// The first floor the discovering probe emits is recorded one view
+        /// above the finalization it carries (I7).
+        FloorAbove,
+        /// The first block the discovering probe places goes unrecorded (I8).
+        BlockUnseen,
+        /// The first message the discovering probe takes is recorded as
+        /// blocked as well (I8).
+        BlockPhantom,
+        /// The first payload checked against its limit is measured one byte
+        /// over it (I12).
+        PayloadOver,
+    }
+
+    /// How far [`Reported::InflatedProcessed`] raises a processed height:
+    /// above any height a run applies.
+    pub(in super::super) const INFLATION: u64 = 1 << 32;
+
     thread_local! {
         static WORKLOAD: Cell<Option<Workload>> = const { Cell::new(None) };
         static OBSERVED: Cell<Option<Observed>> = const { Cell::new(None) };
+        static REPORTED: Cell<Option<Reported>> = const { Cell::new(None) };
         static READS_THROUGH: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -957,7 +1013,17 @@ pub(super) mod plant {
         }
     }
 
-    /// Guard of [`arm`] and [`observe`]: restores the previous plant on drop.
+    /// Plant `reported` in what the engines on this thread report until the
+    /// returned guard drops, as [`arm`] does.
+    pub(in super::super) fn report(reported: Reported) -> Armed<Reported> {
+        Armed {
+            slot: &REPORTED,
+            previous: REPORTED.replace(Some(reported)),
+        }
+    }
+
+    /// Guard of [`arm`], [`observe`] and [`report`]: restores the previous
+    /// plant on drop.
     #[must_use = "the plant is removed when the guard drops"]
     pub(in super::super) struct Armed<T: Copy + 'static> {
         slot: &'static LocalKey<Cell<Option<T>>>,
@@ -990,10 +1056,104 @@ pub(super) mod plant {
     pub(super) fn corrupted_root(height: u64, root: Digest) -> Option<Digest> {
         (OBSERVED.get() == Some(Observed::RootCorrupted(height))).then(|| {
             OBSERVED.set(None);
-            let mut bytes: [u8; 32] = root.as_ref().try_into().expect("digest is 32 bytes");
-            bytes[31] ^= 1;
-            Digest::from(bytes)
+            flipped(root)
         })
+    }
+
+    /// `digest` with its last bit flipped.
+    fn flipped(digest: Digest) -> Digest {
+        let mut bytes: [u8; 32] = digest.as_ref().try_into().expect("digest is 32 bytes");
+        bytes[31] ^= 1;
+        Digest::from(bytes)
+    }
+
+    /// Spend the reported plant if it is `planted`.
+    pub(in super::super) fn spend(planted: Reported) -> bool {
+        let hit = REPORTED.get() == Some(planted);
+        if hit {
+            REPORTED.set(None);
+        }
+        hit
+    }
+
+    /// The block to record for one delivered at its height: a copy with a
+    /// forked parent if planted there, else `None`; the plant is then spent.
+    pub(in super::super) fn forked_block<M: Marshal>(block: &Block<M>) -> Option<Block<M>> {
+        spend(Reported::ForkedBlock(block.height.get())).then(|| {
+            let mut forked = block.clone();
+            forked.parent = flipped(forked.parent);
+            forked
+        })
+    }
+
+    /// The verdict to record for one an application reached.
+    pub(in super::super) fn verdict(accepted: bool) -> bool {
+        accepted && !spend(Reported::Rejected)
+    }
+
+    /// The root and oldest retained location to record for an application
+    /// of `height` with prune floor `floor`.
+    pub(in super::super) fn applied(
+        height: u64,
+        root: Digest,
+        oldest_retained: Option<u64>,
+        floor: Option<u64>,
+    ) -> (Digest, Option<u64>) {
+        if spend(Reported::ForkedRoot(height)) {
+            return (flipped(root), oldest_retained);
+        }
+        if oldest_retained.is_some()
+            && let Some(floor) = floor
+            && spend(Reported::PrematurePrune(height))
+        {
+            return (root, Some(floor + 1));
+        }
+        (root, oldest_retained)
+    }
+
+    /// What to record of a start the plan decided as `startup`.
+    pub(in super::super) fn started(mut startup: Startup) -> Startup {
+        if startup.requested && !startup.should_sync && spend(Reported::SyncedAgain) {
+            startup.should_sync = true;
+            // A later floor than any the engine synced to, so the floor checks
+            // pass and only the check of a second sync can fire.
+            startup.floor_round = Some(Round::new(Epoch::new(u64::MAX), View::new(u64::MAX)));
+        }
+        if startup.resumed
+            && let Some(round) = startup.floor_round
+            && round.view() > View::zero()
+            && spend(Reported::FloorBelow)
+        {
+            startup.floor_round = Some(Round::new(round.epoch(), View::zero()));
+        }
+        if let Some(processed) = startup.marshal_processed {
+            if processed > Height::zero() && spend(Reported::LostProcessed) {
+                startup.marshal_processed = None;
+            } else if spend(Reported::InflatedProcessed) {
+                startup.marshal_processed = Some(Height::new(processed.get() + INFLATION));
+            }
+        }
+        startup
+    }
+
+    /// The length to check of a payload of `len` bytes against `limit`.
+    pub(in super::super) fn payload_len(len: usize, limit: usize) -> usize {
+        if spend(Reported::PayloadOver) {
+            limit + 1
+        } else {
+            len
+        }
+    }
+
+    /// The roots of a converged synced set as read: `roots`, with the first
+    /// one flipped if planted; the plant is then spent.
+    pub(in super::super) fn synced_roots(mut roots: Vec<Digest>) -> Vec<Digest> {
+        if let Some(first) = roots.first_mut()
+            && spend(Reported::SyncedRoot)
+        {
+            *first = flipped(*first);
+        }
+        roots
     }
 
     /// The values the first read-back at `height` observes: what the
@@ -2057,12 +2217,29 @@ mod tests {
         let unwound = std::panic::catch_unwind(|| {
             let _planted = plant::arm(plant::Workload::CounterAbove(1));
             let _observed = plant::observe(plant::Observed::RootCorrupted(1));
+            let _reported = plant::report(plant::Reported::Rejected);
             assert!(plant::workload(1).is_some());
             panic!("a control fails");
         });
         assert!(unwound.is_err());
         assert_eq!(plant::workload(1), None);
         assert_eq!(plant::corrupted_root(1, Digest::EMPTY), None);
+        assert!(plant::verdict(true));
+    }
+
+    /// A reported plant reaches the first matching report alone, so one
+    /// engine, and leaves the reports it does not match as they were.
+    #[test]
+    fn a_reported_fault_is_spent_by_its_first_match() {
+        let _reported = plant::report(plant::Reported::Rejected);
+        assert!(!plant::verdict(false));
+        assert!(!plant::verdict(true));
+        assert!(plant::verdict(true));
+        let _reported = plant::report(plant::Reported::ForkedRoot(2));
+        let root = Digest::EMPTY;
+        assert_eq!(plant::applied(1, root, Some(5), Some(5)), (root, Some(5)));
+        assert_ne!(plant::applied(2, root, Some(5), Some(5)).0, root);
+        assert_eq!(plant::applied(2, root, Some(5), Some(5)), (root, Some(5)));
     }
 
     /// The closed form judges the accounts' total before any key, then every

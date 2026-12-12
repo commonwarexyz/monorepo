@@ -341,6 +341,52 @@ mod tests {
         assert!(report.counts.fold_keys >= 9 * checks, "{report}");
     }
 
+    /// A live control of I10: the joiner, restarted after its sync
+    /// completed, records that it chose peer state sync again.
+    #[test]
+    fn a_second_sync_after_completion_fails_single_sync() {
+        use crate::stateful::backend::plant;
+        let mut input = input(3, 4, 8, 0, None, 7);
+        input.joiner_crash = Some(35);
+        let _planted = plant::report(plant::Reported::SyncedAgain);
+        let message = runner::failure(|| run_stateful_state_sync(input));
+        assert!(
+            message.starts_with("I10 violated: engine3 chose peer state sync at event ")
+                && message.contains(" with a durable sync height of "),
+            "{message}"
+        );
+    }
+
+    /// A live control of I10: the joiner, crashed while its sync is in
+    /// flight, records that it resumed the sync from below its floor.
+    #[test]
+    fn a_resumed_sync_below_its_floor_fails_single_sync() {
+        use crate::stateful::backend::plant;
+        let mut input = input(3, 4, 1, 0, None, 7);
+        input.joiner_crash = Some(10);
+        let _planted = plant::report(plant::Reported::FloorBelow);
+        let message = runner::failure(|| run_stateful_state_sync(input));
+        assert_eq!(
+            message,
+            "I10 violated: engine3 moved its sync floor backward at event 1: Round { epoch: \
+             Epoch(0), view: View(5) } then Round { epoch: Epoch(0), view: View(0) }"
+        );
+    }
+
+    /// A live control of I12 in a cluster: the first payload a database
+    /// resolver hands to the network, while the joiner fetches, is measured
+    /// one byte over its limit.
+    #[test]
+    fn a_resolver_payload_measured_over_its_limit_fails_payload_limits() {
+        use crate::stateful::backend::plant;
+        let _planted = plant::report(plant::Reported::PayloadOver);
+        let message = runner::failure(|| run_stateful_state_sync(input(3, 4, 16, 0, None, 0)));
+        assert!(
+            message.starts_with("I12 violated: the database resolver of "),
+            "{message}"
+        );
+    }
+
     /// P5: the byte tape never reaches `Debug` output; its length may.
     #[test]
     fn debug_elides_the_tape() {
