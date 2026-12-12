@@ -45,7 +45,7 @@ pub(super) use connected::ConnectedPlan;
 use futures::future::join_all;
 use schemes::{
     Simplex, SimplexBls12381MinPk, SimplexBls12381MinSig, SimplexBls12381MultisigMinPk,
-    SimplexBls12381MultisigMinSig, SimplexEd25519, SimplexSecp256r1,
+    SimplexBls12381MultisigMinSig, SimplexEd25519, SimplexFnDsa, SimplexMlDsa, SimplexSecp256r1,
 };
 use std::{
     collections::HashMap,
@@ -788,6 +788,46 @@ fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) {
     });
 }
 
+/// Largest number of finalized containers an FN-DSA fuzz run waits for: FN-DSA signing
+/// dominates a run, so its runs are shorter than the other schemes'.
+pub const FN_DSA_MAX_REQUIRED_CONTAINERS: u64 = 15;
+
+impl FuzzInput {
+    /// Maps the drawn number of required containers into `MIN_REQUIRED_CONTAINERS..=max`, and
+    /// the fault window of the strategy into the new count, as drawing them with `max` would.
+    /// An input drawn with a bound of at most `max` is unchanged.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `max` is below the smallest number of required containers.
+    pub fn with_max_containers(mut self, max: u64) -> Self {
+        assert!(max >= MIN_REQUIRED_CONTAINERS, "too few containers: {max}");
+        if self.required_containers > max {
+            self.required_containers = MIN_REQUIRED_CONTAINERS
+                + (self.required_containers - MIN_REQUIRED_CONTAINERS)
+                    % (max - MIN_REQUIRED_CONTAINERS + 1);
+        }
+        let required_containers = self.required_containers.max(1);
+        match &mut self.strategy {
+            StrategyChoice::Small {
+                fault_rounds,
+                fault_rounds_bound,
+            }
+            | StrategyChoice::Future {
+                fault_rounds,
+                fault_rounds_bound,
+            } if *fault_rounds_bound > required_containers => {
+                *fault_rounds_bound = 1 + (*fault_rounds_bound - 1) % required_containers;
+                let max_faults = *fault_rounds_bound / FAULT_INJECTION_RATIO;
+                let min_faults = MIN_NUMBER_OF_FAULTS.min(*fault_rounds_bound);
+                *fault_rounds = (*fault_rounds % (max_faults + 1)).max(min_faults);
+            }
+            _ => {}
+        }
+        self
+    }
+}
+
 /// The topology used for the simulation's Byzantine participants.
 #[derive(Clone, Copy, Debug)]
 pub enum Mode {
@@ -812,17 +852,23 @@ pub enum Scheme {
     ThresholdMinPk,
     /// BLS12-381 threshold signatures with small signatures.
     ThresholdMinSig,
+    /// ML-DSA-44 signatures.
+    MlDsa,
+    /// FN-DSA-512 signatures.
+    FnDsa,
 }
 
 impl Scheme {
     #[cfg(test)]
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Ed25519,
         Self::Secp256r1,
         Self::MultisigMinPk,
         Self::MultisigMinSig,
         Self::ThresholdMinPk,
         Self::ThresholdMinSig,
+        Self::MlDsa,
+        Self::FnDsa,
     ];
 
     /// Runs a Simplex simulation with this scheme and asserts its invariants.
@@ -834,6 +880,8 @@ impl Scheme {
             Self::MultisigMinSig => run_simulation::<SimplexBls12381MultisigMinSig>(input, mode),
             Self::ThresholdMinPk => run_simulation::<SimplexBls12381MinPk>(input, mode),
             Self::ThresholdMinSig => run_simulation::<SimplexBls12381MinSig>(input, mode),
+            Self::MlDsa => run_simulation::<SimplexMlDsa>(input, mode),
+            Self::FnDsa => run_simulation::<SimplexFnDsa>(input, mode),
         }
     }
 }

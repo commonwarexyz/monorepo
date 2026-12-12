@@ -3,7 +3,7 @@ use crate::{
         elector::{self, RoundRobin},
         scheme::{
             Scheme, bls12381_multisig, bls12381_threshold::vrf as bls12381_threshold_vrf, ed25519,
-            secp256r1,
+            fn_dsa, ml_dsa, secp256r1,
         },
     },
     types::{TermLength, ViewDelta},
@@ -15,8 +15,11 @@ use commonware_cryptography::{
     ed25519::PublicKey as Ed25519PublicKey,
     sha256::Digest as Sha256Digest,
 };
+use commonware_cryptography_fn_dsa::FnDsa512;
+use commonware_cryptography_ml_dsa::MlDsa44;
 use commonware_runtime::deterministic;
-use std::time::Duration;
+use commonware_utils::{TestRng, sync::Mutex};
+use std::{collections::BTreeMap, time::Duration};
 
 /// Returns a round-robin elector config for the fuzzed term length and
 /// optimistic lookahead (ignored for single-view terms, where it is a no-op).
@@ -156,21 +159,82 @@ impl Simplex for SimplexSecp256r1 {
     }
 }
 
+pub struct SimplexMlDsa;
+
+impl Simplex for SimplexMlDsa {
+    type Scheme = ml_dsa::Scheme<Ed25519PublicKey, MlDsa44>;
+    type Elector = RoundRobin;
+
+    fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
+        round_robin(term_length, optimistic_views)
+    }
+
+    fn fixture(
+        context: &mut deterministic::Context,
+        namespace: &[u8],
+        n: u32,
+    ) -> Fixture<Self::Scheme> {
+        ml_dsa::fixture::<MlDsa44, _>(context, namespace, n)
+    }
+}
+
+pub struct SimplexFnDsa;
+
+impl Simplex for SimplexFnDsa {
+    type Scheme = fn_dsa::Scheme<Ed25519PublicKey, FnDsa512>;
+    type Elector = RoundRobin;
+
+    fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
+        round_robin(term_length, optimistic_views)
+    }
+
+    /// FN-DSA key generation dominates a short run, so the keys come from a seed fixed by the
+    /// validator count, not from the input, and each fixture is made once per process. A replay
+    /// of one input in a fresh process runs with the same keys.
+    fn fixture(
+        _context: &mut deterministic::Context,
+        namespace: &[u8],
+        n: u32,
+    ) -> Fixture<Self::Scheme> {
+        type Fixtures = BTreeMap<(Vec<u8>, u32), Fixture<<SimplexFnDsa as Simplex>::Scheme>>;
+        static FIXTURES: Mutex<Fixtures> = Mutex::new(BTreeMap::new());
+        FIXTURES
+            .lock()
+            .entry((namespace.to_vec(), n))
+            .or_insert_with(|| {
+                fn_dsa::fixture::<FnDsa512, _>(&mut TestRng::new(u64::from(n)), namespace, n)
+            })
+            .clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        FuzzInput, HANDOFF_DECISIONS, Mode, Scheme,
-        connected::{ConnectedPlan, TERM_LENGTH_BOUNDARIES, connected_input},
+    use super::{
+        super::{
+            FAULT_INJECTION_RATIO, FN_DSA_MAX_REQUIRED_CONTAINERS, FuzzInput, HANDOFF_DECISIONS,
+            MAX_REQUIRED_CONTAINERS, MIN_NUMBER_OF_FAULTS, MIN_REQUIRED_CONTAINERS, Mode,
+            NAMESPACE, Scheme,
+            connected::{ConnectedPlan, TERM_LENGTH_BOUNDARIES, connected_input},
+            strategy::StrategyChoice,
+        },
+        FnDsa512, Sha256Digest, Simplex, SimplexFnDsa, fn_dsa,
     };
     use crate::{
         Handoff,
         fuzz::Plan,
-        types::{TermLength, ViewDelta},
+        simplex::types::Subject,
+        types::{Epoch, Round, TermLength, View, ViewDelta},
     };
-    use arbitrary::Unstructured;
+    use arbitrary::{Arbitrary as _, Unstructured};
+    use commonware_cryptography::certificate::{Attestation, Scheme as _};
     use commonware_invariants::minifuzz;
     use commonware_macros::{test_group, test_traced};
-    use commonware_utils::NZU32;
+    use commonware_parallel::Sequential;
+    use commonware_runtime::{Runner as _, deterministic};
+    use commonware_utils::{NZU32, TestRng, test_rng};
+    use rand_core::Rng as _;
+    use std::collections::BTreeSet;
 
     const TEST_CONTAINERS: u64 = 1000;
     const SEED: u64 = 0;
@@ -239,6 +303,127 @@ mod tests {
             connected_input(SEED, TEST_CONTAINERS, TermLength::ONE),
             Mode::Standard,
         );
+    }
+
+    /// FN-DSA fixtures come from a seed fixed by the validator count, whatever the input's
+    /// randomness and whether the fixture was cached, and draw nothing from the input's
+    /// randomness, so a replay in a fresh process runs as in a long fuzzing process.
+    #[test]
+    fn test_fn_dsa_fixture_ignores_input() {
+        const N: u32 = 4;
+        let fresh = fn_dsa::fixture::<FnDsa512, _>(&mut TestRng::new(u64::from(N)), NAMESPACE, N);
+        let subject = Subject::<Sha256Digest>::Nullify {
+            round: Round::new(Epoch::new(0), View::new(1)),
+        };
+        let verifies =
+            |verifier: &<SimplexFnDsa as Simplex>::Scheme,
+             attestation: &Attestation<<SimplexFnDsa as Simplex>::Scheme>| {
+                verifier.verify_attestation::<_, Sha256Digest>(
+                    &mut test_rng(),
+                    subject,
+                    attestation,
+                    &Sequential,
+                )
+            };
+
+        // The first seed may make the fixture, the others take it from the cache
+        for seed in [0, 1, 2] {
+            let (fixture, next) =
+                deterministic::Runner::seeded(seed).start(|mut context| async move {
+                    let fixture = SimplexFnDsa::fixture(&mut context, NAMESPACE, N);
+                    (fixture, context.next_u64())
+                });
+            let untouched = deterministic::Runner::seeded(seed)
+                .start(|mut context| async move { context.next_u64() });
+            assert_eq!(
+                next, untouched,
+                "the fixture drew from the input's randomness"
+            );
+            assert_eq!(fixture.participants, fresh.participants);
+            assert_eq!(fixture.schemes.len(), fresh.schemes.len());
+            for (scheme, expected) in fixture.schemes.iter().zip(&fresh.schemes) {
+                let attestation = scheme
+                    .sign::<Sha256Digest>(subject)
+                    .expect("a signer signs");
+                assert_eq!(
+                    Some(&attestation),
+                    expected.sign::<Sha256Digest>(subject).as_ref()
+                );
+                assert!(verifies(&fresh.verifier, &attestation));
+                assert!(verifies(&fixture.verifier, &attestation));
+            }
+        }
+
+        // Another namespace has its own fixture: its signatures do not verify under this one
+        let other = deterministic::Runner::seeded(0)
+            .start(|mut context| async move { SimplexFnDsa::fixture(&mut context, b"other", N) });
+        let attestation = other.schemes[0]
+            .sign::<Sha256Digest>(subject)
+            .expect("a signer signs");
+        assert!(!verifies(&fresh.verifier, &attestation));
+        assert!(verifies(&other.verifier, &attestation));
+    }
+
+    /// The FN-DSA container bound maps drawn inputs into the bound and keeps the fault window
+    /// inside the run, leaves inputs within the bound and the shared bound unchanged, and
+    /// leaves the counts that tests and plans set themselves alone.
+    #[test]
+    fn test_with_max_containers() {
+        const INPUTS: usize = 4096;
+        let mut rng = test_rng();
+        let mut seen = BTreeSet::new();
+        let fault_bounds = |strategy: &StrategyChoice| match *strategy {
+            StrategyChoice::Small {
+                fault_rounds,
+                fault_rounds_bound,
+            }
+            | StrategyChoice::Future {
+                fault_rounds,
+                fault_rounds_bound,
+            } => Some((fault_rounds, fault_rounds_bound)),
+            StrategyChoice::Any => None,
+        };
+        for _ in 0..INPUTS {
+            let mut bytes = vec![0u8; 64];
+            rng.fill_bytes(&mut bytes);
+            let Ok(input) = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)) else {
+                continue;
+            };
+            let same = input.clone().with_max_containers(MAX_REQUIRED_CONTAINERS);
+            assert_eq!(format!("{same:?}"), format!("{input:?}"));
+
+            let bounded = input
+                .clone()
+                .with_max_containers(FN_DSA_MAX_REQUIRED_CONTAINERS);
+            let required = bounded.required_containers;
+            assert!((MIN_REQUIRED_CONTAINERS..=FN_DSA_MAX_REQUIRED_CONTAINERS).contains(&required));
+            seen.insert(required);
+            if input.required_containers <= FN_DSA_MAX_REQUIRED_CONTAINERS {
+                assert_eq!(format!("{bounded:?}"), format!("{input:?}"));
+            }
+            if let Some((faults, bound)) = fault_bounds(&bounded.strategy) {
+                assert!((1..=required).contains(&bound), "{bounded:?}");
+                let min_faults = MIN_NUMBER_OF_FAULTS.min(bound);
+                let max_faults = (bound / FAULT_INJECTION_RATIO).max(min_faults);
+                assert!((min_faults..=max_faults).contains(&faults), "{bounded:?}");
+            }
+        }
+        assert_eq!(
+            seen,
+            (MIN_REQUIRED_CONTAINERS..=FN_DSA_MAX_REQUIRED_CONTAINERS).collect(),
+            "a container count is never drawn"
+        );
+
+        // Explicit counts are kept, also below the smallest drawn count
+        let input = connected_input(SEED, TEST_CONTAINERS, TermLength::ONE);
+        let kept = input.clone().with_max_containers(TEST_CONTAINERS);
+        assert_eq!(kept.required_containers, TEST_CONTAINERS);
+        let small = FuzzInput {
+            required_containers: 1,
+            ..input
+        }
+        .with_max_containers(FN_DSA_MAX_REQUIRED_CONTAINERS);
+        assert_eq!(small.required_containers, 1);
     }
 
     #[test_group("slow")]
