@@ -487,9 +487,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             if self.retired(artifact) {
                 self.store.retirement_pending.push(id);
             }
-            self.store
-                .newly_ready
-                .push((*observation, id, Arc::clone(artifact)));
+            self.store.newly_ready.push((*observation, id));
             self.report_leader_history(artifact, &ready.provisions);
         }
         if let Artifact::Vqc(certificate) = artifact.as_ref() {

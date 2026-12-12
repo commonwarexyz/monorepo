@@ -291,13 +291,7 @@ impl<H: Hasher, S: Scheme> CoreState<H, S> {
         receipt: DaCertificate<S, H::Digest>,
     ) -> Option<Activity<S, H::Digest>> {
         let pipeline = &mut self.machine.pipeline;
-        let report = Activity::Receipt { receipt };
-        if pipeline.own_exposure > pipeline.acked {
-            pipeline.hold_report(pipeline.own_exposure, report);
-            None
-        } else {
-            Some(report)
-        }
+        pipeline.report(pipeline.own_exposure, Activity::Receipt { receipt })
     }
 
     /// Reserves lane capacity for `input` and queues it.
@@ -640,6 +634,30 @@ mod tests {
             .iter()
             .find(|queued| queued.ticket == ticket)
             .map(|queued| &queued.pass)
+    }
+
+    #[test]
+    fn every_lane_uses_the_validated_artifact_multiple() {
+        let core = observer_core(78);
+        let profile = core.machine().profile();
+        let resources = profile.resources();
+        let chains = profile.codec().chains();
+        let budgets = lane_budgets(&resources, chains).unwrap();
+        let maximum = max_lane_artifacts(&resources, chains).unwrap();
+        let ceiling = usize::MAX / maximum;
+        for (lane, budget) in Lane::ALL.into_iter().zip(budgets) {
+            let limit = core.limits.lane(lane);
+            assert_eq!(limit.items, budget.items);
+            assert_eq!(
+                limit.bytes,
+                budget.artifacts * resources.max_artifact_bytes()
+            );
+            assert!(budget.artifacts.checked_mul(ceiling).is_some());
+        }
+        assert!(maximum.checked_mul(ceiling + 1).is_none());
+        let last = usize::MAX - resources.max_dependency_waiters();
+        assert_eq!(max_lane_artifacts(&resources, last), Some(usize::MAX));
+        assert_eq!(max_lane_artifacts(&resources, last + 1), None);
     }
 
     #[test]
