@@ -21,7 +21,7 @@ use crate::{
             },
             input::{CryptoCompletion, Input, ObservationStatus, Step, StepError, StepStatus},
             job::Generation,
-            reducer::machine::Machine,
+            reducer::{InputPass, machine::Machine},
             resolution::ResolutionCompletion,
             testing::{
                 CapabilitiesExt as _, CapabilityExt as _, Drive as _, EffectExt, MachineExt as _,
@@ -268,15 +268,43 @@ fn timeout_atomically_authorizes_novote_and_nullify() {
         .unwrap();
     machine.persist(&queued, Until::CursorAdvance);
     let view = View::new(1);
-    let completed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+    // Let duplicate deliveries race across the last yield. No prefix of
+    // either batch may take a reservation or emit an artifact.
+    let no = Arc::new(Artifact::NoVote(no_vote(&machine, view, 0)));
+    let null = Arc::new(Artifact::Nullify(nullify(&machine, view, 0)));
+    let pass = |last| {
+        InputPass::new(Input::EffectCompleted(EffectCompletion::signed(
             batch.issued(),
-            vec![
-                Arc::new(Artifact::NoVote(no_vote(&machine, view, 0))),
-                Arc::new(Artifact::Nullify(nullify(&machine, view, 0))),
-            ],
+            vec![no.clone(), last],
         )))
-        .unwrap();
+    };
+    let mut first = pass(null.clone());
+    let mut duplicate = pass(null);
+    let mut corrupt = pass(no.clone());
+    for pending in [&mut first, &mut duplicate, &mut corrupt] {
+        for _ in 0..2 {
+            let turn = machine.advance(pending, 1).unwrap();
+            assert_eq!(turn.processed, 1);
+            assert!(!turn.complete);
+            assert!(turn.output.activities().is_empty());
+        }
+    }
+    assert!(matches!(
+        machine.advance(&mut corrupt, 1),
+        Err(StepError::EffectMismatch)
+    ));
+    assert!(
+        machine
+            .live_snapshot_for_test()
+            .local_artifacts()
+            .is_empty()
+    );
+    let finished = machine.advance(&mut first, 1).unwrap();
+    assert!(finished.complete);
+    let stale = machine.advance(&mut duplicate, 1).unwrap();
+    assert!(stale.complete);
+    assert_eq!(stale.output.status(), &StepStatus::StaleCompletion);
+    let completed = finished.output;
     let completed = machine.settle(completed, Until::CursorAdvance);
     // Staging records both artifacts atomically; only their broadcast waits for durability.
     assert_eq!(machine.live_snapshot_for_test().local_artifacts().len(), 2);

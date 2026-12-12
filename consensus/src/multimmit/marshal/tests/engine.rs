@@ -22,8 +22,8 @@ fn body(context: Context<D>) -> TestBody {
     )
 }
 
-fn built(cluster: &Cluster<S>, index: usize) -> Arc<TestBlock> {
-    let (context, commitment) = cluster.app(index).log().lock().builds[0];
+fn built(cluster: &Cluster<S>, index: usize, position: usize) -> Arc<TestBlock> {
+    let (context, commitment) = cluster.app(index).log().lock().builds[position];
     let block = TestBlock::from_context(context, body(context));
     assert_eq!(block.header().body_digest(), commitment);
     Arc::new(block)
@@ -38,6 +38,7 @@ fn payment_pass_survives_delayed_body_and_restart_at_an_open_boundary() {
             ClusterOptions {
                 chain_limits: Some(vec![PathLimits::new(2, 1), PathLimits::new(0, 0)]),
                 payments: true,
+                min_view_duration: Some(Duration::from_millis(250)),
                 ..ClusterOptions::new(395, PARTICIPANTS)
             },
             vec![Participant::new(0), Participant::new(1)],
@@ -64,35 +65,44 @@ fn payment_pass_survives_delayed_body_and_restart_at_an_open_boundary() {
             cluster.app(index).log().lock().body = Some(|ctx| body(ctx).digest());
         }
 
-        // Hold the first payment body outside Marshal. The ordinary chain continues
-        // finalizing while dense delivery waits for index one.
-        cluster.app(1).permit_builds(1);
-        cluster.wait_finalized(&[0], &[1], 1, timeout).await;
-        let payment = built(&cluster, 1);
-        cluster.app(0).permit_builds(1);
-        cluster.wait_finalized(&[0], &[0], 1, timeout).await;
-        let ordinary = built(&cluster, 0);
+        // Give both producers time to certify before the first paced proposal.
+        // In a single sweep the higher-index payment must precede chain zero.
+        cluster.produce_once();
+        cluster.wait_finalized(&[0], &[0, 1], 1, timeout).await;
+        let payment = built(&cluster, 1, 0);
+        let ordinary = built(&cluster, 0, 0);
         mailbox.put_block(Arc::clone(&ordinary)).await.unwrap();
+
+        // Consensus makes progress while the withheld payment body blocks index one.
+        cluster.app(0).permit_builds(1);
+        cluster.wait_finalized(&[0], &[0], 2, timeout).await;
+        let next = built(&cluster, 0, 1);
+        mailbox.put_block(Arc::clone(&next)).await.unwrap();
         assert!(app.delivered().is_empty());
         mailbox.put_block(Arc::clone(&payment)).await.unwrap();
-        let expected = numbered(1, &[payment, ordinary]);
-        assert_eq!(stream(&harness.wait_delivered(0, 2).await), expected);
+        let expected = numbered(1, &[payment, ordinary, next]);
+        assert_eq!(stream(&harness.wait_delivered(0, 3).await), expected);
 
-        // Leave exactly the first boundary after the payment block unacknowledged.
+        // Leave the boundary of the first two-block sweep unacknowledged.
         for _ in 0..400 {
             if app
                 .boundaries()
                 .iter()
-                .any(|boundary| boundary.through.get() == 1)
+                .any(|boundary| boundary.through.get() == 2)
             {
                 break;
             }
             harness.settle(Duration::from_millis(5)).await;
         }
         let boundaries = app.boundaries();
+        assert!(
+            boundaries
+                .iter()
+                .all(|boundary| boundary.through.get() != 1)
+        );
         let mut owed = boundaries
             .iter()
-            .find(|boundary| boundary.through.get() == 1)
+            .find(|boundary| boundary.through.get() == 2)
             .unwrap()
             .clone();
         for _ in boundaries
@@ -102,7 +112,7 @@ fn payment_pass_survives_delayed_body_and_restart_at_an_open_boundary() {
             assert!(app.release_boundary());
         }
         harness
-            .wait_progress(0, |progress| progress.acknowledged.get() == 1)
+            .wait_progress(0, |progress| progress.acknowledged.get() == 2)
             .await;
         cluster.crash(0).await;
         harness.crash(0).await;
@@ -114,11 +124,11 @@ fn payment_pass_survives_delayed_body_and_restart_at_an_open_boundary() {
             .await;
         cluster.await_ready(&[0]).await;
         let replayed = harness.wait_delivered(0, 1).await;
-        assert_eq!(stream(&replayed), expected[1..]);
+        assert_eq!(stream(&replayed), expected[2..]);
         owed.after = 0;
         assert_eq!(app.boundaries().first(), Some(&owed));
         harness
-            .wait_progress(0, |progress| progress.acknowledged.get() == 2)
+            .wait_progress(0, |progress| progress.acknowledged.get() == 3)
             .await;
     });
 }
