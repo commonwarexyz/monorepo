@@ -7,6 +7,7 @@ pub mod clog;
 pub mod disrupter;
 pub mod durability;
 pub mod fault_budget;
+pub mod fault_envelope;
 pub mod fault_log;
 pub mod gray_failure;
 pub mod network;

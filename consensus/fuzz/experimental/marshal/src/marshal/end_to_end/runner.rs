@@ -126,6 +126,7 @@ use commonware_consensus_fuzz_core::{
         tap_reporter,
     },
     durability::{DurabilityTap, ReportedArtifacts, check_reported_durable},
+    fault_budget::{self, Fault},
     gray_failure::GrayController,
     journaled_votes, journaled_votes_with_digest,
     network::{ActivityKind, CertificatePoison, CertificatePoisonReceiver},
@@ -1318,6 +1319,7 @@ where
                 Restart { at, from },
             ));
             restarts.push((idx, vec![Restart { at, from }]));
+            fault_budget::healed(idx, Fault::Crashed);
             schedule
                 .heal(&context, &oracle, &honest_apps, &stack_label)
                 .await;
@@ -2151,6 +2153,11 @@ where
         {
             apply_partition(&oracle, &participants, Some(partition), &LINK).await;
         }
+        // Spells swap links that nothing else changes before GST, as in the
+        // standard runner.
+        if runner.is_none() && crash.is_none() {
+            slow::spells(&context, &oracle, &participants);
+        }
 
         let genesis = coding_genesis::<P>(participants[0].clone());
         let genesis_digest = genesis.inner().digest();
@@ -2495,8 +2502,9 @@ where
         // the same storage and sink behind the cut, before GST. Its new
         // incarnation's first delivery is recorded as a restart. A rollback takes
         // its steps around the crash of its leader instead (see [`Schedule`]).
+        // A run with a crash or with slow links lasts until GST.
         let mut restarts = Vec::new();
-        let gst = crash.map(|_| context.current() + FAULT_PHASE);
+        let gst = (crash.is_some() || slow::slowed_run()).then(|| context.current() + FAULT_PHASE);
         if let (Some(schedule), Some((node, application, header_mismatch, mailbox, reported))) =
             (schedule.as_mut(), crashed)
         {
@@ -2572,6 +2580,7 @@ where
                 Restart { at, from },
             ));
             restarts.push((idx, vec![Restart { at, from }]));
+            fault_budget::healed(idx, Fault::Crashed);
             schedule
                 .heal(&context, &oracle, &honest_apps, &stack_label)
                 .await;

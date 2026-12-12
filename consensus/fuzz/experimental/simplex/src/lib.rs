@@ -4,6 +4,7 @@ pub mod blackout;
 pub mod blame;
 pub mod byzzfuzz;
 pub(crate) mod chaos;
+pub mod compound;
 #[cfg(any(feature = "mocks", test))]
 pub mod evidence;
 #[cfg(any(feature = "mocks", test))]
@@ -38,8 +39,8 @@ use commonware_consensus_fuzz_core::{
     FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER, MAX_SLEEP_DURATION, Mode, N4F0C4, N4F1C3, NetworkChannels,
     PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring, TWINS_MAX_ROUNDS, TwinsBackend,
     TwinsCase, TwinsDisrupter, TwinsElector, TwinsReporter, TwinsSetup, TwinsTopology, block_relay,
-    bounded_fuzz_runtime_config, clog, continuation, default_link, fault_log, fuzz_runtime_timeout,
-    gray_failure,
+    bounded_fuzz_runtime_config, clog, continuation, default_link, fault_budget, fault_log,
+    fuzz_runtime_timeout, gray_failure,
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
     },
@@ -347,11 +348,7 @@ where
             at
         }
     };
-    let mut views = Vec::with_capacity(reporters.len());
-    for (_, reporter) in reporters.iter_mut() {
-        let (latest, _) = reporter.subscribe().await;
-        views.push(latest.get());
-    }
+    let views = finalized_views(reporters).await;
     if let Some(healed) = healed {
         healed.store(true, Ordering::Relaxed);
     }
@@ -376,6 +373,19 @@ where
     #[cfg(test)]
     let target = tests::unreachable_or(target);
     Heal { at, target, views }
+}
+
+/// The view each reporter of `reporters` has finalized, in reporter order.
+async fn finalized_views<K, R>(reporters: &mut [(K, R)]) -> Vec<u64>
+where
+    R: Monitor<Index = View>,
+{
+    let mut views = Vec::with_capacity(reporters.len());
+    for (_, reporter) in reporters.iter_mut() {
+        let (latest, _) = reporter.subscribe().await;
+        views.push(latest.get());
+    }
+    views
 }
 
 /// The start of the failure message of a run that makes no progress after its
@@ -1358,7 +1368,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
         }
 
         // A trusted continuation checks safety only and never waits for progress.
-        let (target, heal) = match gst {
+        let (target, heal, healed_views) = match gst {
             Some(at) => {
                 let heal = reach_gst(
                     &context,
@@ -1374,13 +1384,31 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 (
                     should_bound_standard_liveness(&input).then_some(heal.target),
                     Some(heal),
+                    None,
                 )
             }
             None if runner.is_none() && should_bound_standard_liveness(&input) => {
                 clog::settle().await;
-                (Some(input.required_containers), None)
+                if fault_budget::armed() {
+                    // A run with a fault budget measures from its last heal:
+                    // each reporter must finalize a view above the highest any
+                    // had finalized by then, and at least the required one.
+                    let views = finalized_views(&mut reporters).await;
+                    progress::open_window(participants.len());
+                    let target = TargetPolicy::AdvanceGlobalMax { cap: None }
+                        .targets(&views)
+                        .first()
+                        .copied()
+                        .unwrap_or(1)
+                        .max(input.required_containers);
+                    #[cfg(test)]
+                    tests::HEALS.with_borrow_mut(|heals| heals.push(target));
+                    (Some(target), None, Some(views))
+                } else {
+                    (Some(input.required_containers), None, None)
+                }
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         if let (Some(controller), Some(target)) = (gray.as_mut(), target) {
             gray::phases(
@@ -1401,7 +1429,9 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 &mut reporters,
                 target,
                 None,
-                heal.as_ref().map(|heal| heal.views.as_slice()),
+                heal.as_ref()
+                    .map(|heal| heal.views.as_slice())
+                    .or(healed_views.as_deref()),
             )
             .await;
             join_finalizers(

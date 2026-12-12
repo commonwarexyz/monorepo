@@ -22,7 +22,12 @@
 //! end of its last window, so this failure comes before the runtime's own
 //! `runtime timeout`.
 
-use crate::{clog, gray_failure, rollback, slow, state_bounds, utils::apply_partition};
+use crate::{
+    clog,
+    fault_budget::{self, Fault},
+    gray_failure, rollback, slow, state_bounds,
+    utils::apply_partition,
+};
 use commonware_cryptography::PublicKey;
 use commonware_macros::select;
 use commonware_p2p::simulated::{Link, Oracle};
@@ -58,7 +63,8 @@ pub enum HealMode {
 /// clog and releases what the clogs hold ([`clog::release_all`]).
 ///
 /// Without slow links or clogs those two steps do nothing, so the heal is the
-/// full mesh alone.
+/// full mesh alone. Under [`HealMode::Progress`] the heal then opens the
+/// measured window of an armed fault budget ([`open_window`]).
 pub async fn heal<P: PublicKey>(
     oracle: &Oracle<P, deterministic::Context>,
     participants: &[P],
@@ -71,6 +77,32 @@ pub async fn heal<P: PublicKey>(
     }
     apply_partition(oracle, participants, None, link).await;
     clog::release_all().await;
+    if mode == HealMode::Progress {
+        open_window(participants.len());
+    }
+}
+
+/// Opens the measured progress window of the fault budget armed on this
+/// thread ([`crate::fault_budget`]), once the run has ended its network faults:
+/// enters [`fault_budget::Phase::HealBarrier`], records that each of the `n`
+/// validators is no longer clogged, slowed or cut off, and enters
+/// [`fault_budget::Phase::MeasuredProgress`], which panics if a temporary fault
+/// is still recorded (a crash that did not restart, say). Call it where a
+/// liveness wait starts after the last heal; [`heal`] calls it under
+/// [`HealMode::Progress`].
+///
+/// Without an armed budget it does nothing.
+pub fn open_window(n: usize) {
+    if !fault_budget::armed() {
+        return;
+    }
+    fault_budget::enter(fault_budget::Phase::HealBarrier);
+    for node in 0..n {
+        for fault in [Fault::Clogged, Fault::Slowed, Fault::Partitioned] {
+            fault_budget::healed(node, fault);
+        }
+    }
+    fault_budget::enter(fault_budget::Phase::MeasuredProgress);
 }
 
 /// The progress each watched node must reach in a phase, from the nodes'

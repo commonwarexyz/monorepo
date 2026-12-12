@@ -168,10 +168,29 @@ impl ClogPlan {
         if stream.random_bool(0.5) {
             return Self::default();
         }
+        Self::drawn(&mut stream)
+    }
+
+    /// The plan of [`Self::draw`] without its first draw, the one that gives half
+    /// the inputs the empty plan: a plain plan or a swizzle, drawn from the same
+    /// kind of stream, for every non-empty `data`. The empty `data` has the
+    /// empty plan. Pure: the same bytes give the same plan.
+    pub fn draw_some(data: &[u8]) -> Self {
+        if data.is_empty() {
+            return Self::default();
+        }
+        let tail = &data[data.len().saturating_sub(PLAN_TAIL_BYTES)..];
+        Self::drawn(&mut FuzzRng::new(
+            tail.iter().map(|byte| byte ^ PLAN_TAG).collect(),
+        ))
+    }
+
+    /// A plain plan or a swizzle, with chance 1/2 each, from `stream`.
+    fn drawn(stream: &mut FuzzRng) -> Self {
         if stream.random_bool(0.5) {
-            Self::new(plain(&mut stream))
+            Self::new(plain(stream))
         } else {
-            Self::new(swizzle(&mut stream))
+            Self::new(swizzle(stream))
         }
     }
 
@@ -1096,6 +1115,25 @@ mod tests {
         Fut: Future<Output = ()> + Send + 'static,
     {
         armed_on(plan, LINK, f);
+    }
+
+    /// `draw_some` gives every non-empty input a plan, both kinds among them,
+    /// and the empty input none; `draw` still gives half the inputs none.
+    #[test]
+    fn draw_some_always_clogs_a_non_empty_input() {
+        assert!(ClogPlan::draw_some(&[]).is_empty());
+        let (mut swizzles, mut empty_draws) = (0, 0);
+        for seed in 0u16..1024 {
+            let data = seed.to_le_bytes();
+            let plan = ClogPlan::draw_some(&data);
+            assert!(!plan.is_empty(), "seed {seed}");
+            assert_eq!(plan, ClogPlan::draw_some(&data));
+            let nodes: BTreeSet<u8> = plan.clogs().iter().map(|clog| clog.node).collect();
+            swizzles += usize::from(nodes.len() > 1 && plan.clogs().len() == nodes.len());
+            empty_draws += usize::from(ClogPlan::draw(&data).is_empty());
+        }
+        assert!(swizzles > 0);
+        assert!((400..=624).contains(&empty_draws), "{empty_draws}");
     }
 
     #[test]
