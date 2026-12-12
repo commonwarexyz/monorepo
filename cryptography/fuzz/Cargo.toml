@@ -27,9 +27,11 @@ commonware-formatting = { workspace = true, features = ["std"] }
 commonware-math.workspace = true
 commonware-parallel = { workspace = true, features = ["std", "test-utils"] }
 commonware-runtime.workspace = true
-commonware-utils = { workspace = true, features = ["std"] }
+commonware-utils = { workspace = true, features = ["std", "arbitrary"] }
 crc.workspace = true
 ed25519-consensus.workspace = true
+fn-dsa-comm = "=0.4.0"
+fn-dsa-vrfy = "=0.4.0"
 libfuzzer-sys.workspace = true
 num-rational.workspace = true
 p256 = { workspace = true, features = ["ecdsa"] }
@@ -322,6 +324,13 @@ bench = false
 [[bin]]
 name = "fn_dsa_operations"
 path = "fuzz_targets/fn_dsa_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fn_dsa_differential"
+path = "fuzz_targets/fn_dsa_differential.rs"
 test = false
 doc = false
 bench = false
