@@ -32,7 +32,7 @@ use commonware_stream::{
     utils::Timeout,
 };
 use commonware_utils::{
-    TryCollect,
+    NZDuration, TryCollect,
     channel::{mpsc, oneshot},
     ordered::Set,
     union,
@@ -252,7 +252,7 @@ fn main() {
         let suite = upgrader
             .keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
             .suite(&());
-        let upgrader = Timeout::new(upgrader, Duration::from_secs(5));
+        let upgrader = Timeout::new(upgrader, NZDuration!(Duration::from_secs(5)));
         loop {
             // Listen for connection
             let Ok((_, sink, stream)) = listener.accept().await else {

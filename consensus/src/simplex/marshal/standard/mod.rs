@@ -151,7 +151,7 @@ mod tests {
         translator::EightCap,
     };
     use commonware_utils::{
-        Acknowledgement as _, NZDuration, NZU16, NZU32, NZU64, NZUsize,
+        Acknowledgement as _, NZDuration, NZU8, NZU16, NZU32, NZU64, NZUsize,
         acknowledgement::Exact,
         channel::{fallible::OneshotExt, mpsc, oneshot, oneshot::error::TryRecvError},
         non_empty,
@@ -717,8 +717,8 @@ mod tests {
                     "{partition_prefix}-finalizations-by-height-freezer-table"
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!(
                     "{partition_prefix}-finalizations-by-height-freezer-key"
                 ),
@@ -748,8 +748,8 @@ mod tests {
                     "{partition_prefix}-finalized_blocks-freezer-table"
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!("{partition_prefix}-finalized_blocks-freezer-key"),
                 freezer_key_page_cache: page_cache,
                 freezer_value_partition: format!(
@@ -3751,9 +3751,9 @@ mod tests {
                     replay_buffer: NZUsize!(1024),
                     write_buffer: NZUsize!(1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-                    leader_timeout: Duration::from_secs(2),
+                    leader_timeout: NZDuration!(Duration::from_secs(2)),
                     certification_timeout: Duration::from_secs(4),
-                    timeout_retry: Duration::from_secs(3),
+                    timeout_retry: NZDuration!(Duration::from_secs(3)),
                     view_retention: ViewDelta::new(10),
                     skip: SkipPolicy::Enabled {
                         timeout: Duration::from_secs(6),
@@ -3880,7 +3880,7 @@ mod tests {
             // a lookahead of one view lets a validator verify view 2 on its vote for view 1.
             let terms = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(2)),
-                Duration::from_secs(60),
+                NZDuration!(Duration::from_secs(60)),
                 ViewDelta::new(1),
             );
             let leader = participants[1].clone();
@@ -3997,9 +3997,9 @@ mod tests {
                     replay_buffer: NZUsize!(1024),
                     write_buffer: NZUsize!(1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-                    leader_timeout: Duration::from_secs(2),
+                    leader_timeout: NZDuration!(Duration::from_secs(2)),
                     certification_timeout: Duration::from_secs(4),
-                    timeout_retry: Duration::from_secs(3),
+                    timeout_retry: NZDuration!(Duration::from_secs(3)),
                     view_retention: ViewDelta::new(10),
                     skip: SkipPolicy::Enabled {
                         timeout: Duration::from_secs(6),
@@ -7208,8 +7208,8 @@ mod tests {
                     "{partition_prefix}-finalizations-by-height-freezer-table"
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!(
                     "{partition_prefix}-finalizations-by-height-freezer-key"
                 ),
@@ -7238,8 +7238,8 @@ mod tests {
                     "{partition_prefix}-finalized_blocks-freezer-table"
                 ),
                 freezer_table_initial_size: 64,
-                freezer_table_resize_frequency: 10,
-                freezer_table_resize_chunk_size: 10,
+                freezer_table_resize_frequency: NZU8!(10),
+                freezer_table_resize_chunk_size: NZU32!(10),
                 freezer_key_partition: format!("{partition_prefix}-finalized_blocks-freezer-key"),
                 freezer_key_page_cache: config.page_cache.clone(),
                 freezer_value_partition: format!(
@@ -13381,9 +13381,9 @@ mod tests {
                     replay_buffer: NZUsize!(1024),
                     write_buffer: NZUsize!(1024),
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-                    leader_timeout: Duration::from_secs(10),
+                    leader_timeout: NZDuration!(Duration::from_secs(10)),
                     certification_timeout: Duration::from_secs(15),
-                    timeout_retry: Duration::from_secs(3),
+                    timeout_retry: NZDuration!(Duration::from_secs(3)),
                     view_retention: ViewDelta::new(10),
                     skip: SkipPolicy::Enabled {
                         timeout: Duration::from_secs(20),

@@ -253,7 +253,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZDuration, NZUsize};
     use std::{
         net::{Ipv4Addr, SocketAddr},
         time::Duration,
@@ -287,7 +287,7 @@ mod tests {
                                 )
                                 .with(signer, sake::X25519),
                             ),
-                            Duration::from_secs(5),
+                            NZDuration!(Duration::from_secs(5)),
                         ),
                         b"test",
                         1024,
@@ -364,7 +364,7 @@ mod tests {
                             )
                             .with(signer, sake::X25519),
                         ),
-                        Duration::from_secs(5),
+                        NZDuration!(Duration::from_secs(5)),
                     ),
                     b"test",
                     1024,
@@ -470,7 +470,7 @@ mod tests {
                                 )
                                 .with(signer, sake::X25519),
                             ),
-                            Duration::from_secs(5),
+                            NZDuration!(Duration::from_secs(5)),
                         ),
                         b"test",
                         1024,
@@ -545,7 +545,7 @@ mod tests {
                                 )
                                 .with(signer, sake::X25519),
                             ),
-                            Duration::from_secs(5),
+                            NZDuration!(Duration::from_secs(5)),
                         ),
                         b"test",
                         1024,
@@ -643,7 +643,7 @@ mod tests {
                                 )
                                 .with(signer, sake::X25519),
                             ),
-                            Duration::from_secs(5),
+                            NZDuration!(Duration::from_secs(5)),
                         ),
                         b"test",
                         1024,
@@ -716,7 +716,7 @@ mod tests {
                                 )
                                 .with(signer, sake::X25519),
                             ),
-                            Duration::from_secs(5),
+                            NZDuration!(Duration::from_secs(5)),
                         ),
                         b"test",
                         1024,

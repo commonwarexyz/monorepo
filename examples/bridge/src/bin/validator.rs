@@ -189,7 +189,7 @@ fn main() {
             )
             .with(signer, sake::X25519),
         ),
-        Duration::from_secs(5),
+        NZDuration!(Duration::from_secs(5)),
     );
 
     // Configure the network, sized for consensus messages
@@ -284,9 +284,9 @@ fn main() {
                 floor: Floor::Genesis(application::genesis::<Sha256>()),
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
-                timeout_retry: Duration::from_secs(10),
+                timeout_retry: NZDuration!(Duration::from_secs(10)),
                 fetch_timeout: NZDuration!(Duration::from_secs(1)),
                 fetch_retry_delay: Duration::from_millis(100),
                 view_retention: ViewDelta::new(10),

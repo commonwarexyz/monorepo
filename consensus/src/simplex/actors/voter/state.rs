@@ -1956,7 +1956,7 @@ mod tests {
     use commonware_p2p::Recipients;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
-    use commonware_utils::{NZU32, futures::AbortablePool, non_empty};
+    use commonware_utils::{NZDuration, NZU32, NonZeroDuration, futures::AbortablePool, non_empty};
     use std::{marker::PhantomData, sync::Arc, time::Duration};
 
     fn round_robin<S: certificate::Scheme>(scheme: &S) -> RoundRobinElector<S> {
@@ -1966,7 +1966,7 @@ mod tests {
     fn round_robin_with_term<S: certificate::Scheme>(
         scheme: &S,
         term_length: TermLength,
-        stall_timeout: Duration,
+        stall_timeout: NonZeroDuration,
         optimistic_views: ViewDelta,
     ) -> RoundRobinElector<S> {
         <RoundRobin>::default()
@@ -2117,7 +2117,7 @@ mod tests {
             _ => round_robin_with_term(
                 &fixture.verifier,
                 TermLength::new(NZU32!(term_length)),
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(0),
             ),
         };
@@ -2187,7 +2187,7 @@ mod tests {
             round_robin_with_term(
                 &scheme,
                 term_length,
-                Duration::from_secs(4),
+                NZDuration!(Duration::from_secs(4)),
                 optimistic_views,
             )
         };
@@ -2235,7 +2235,11 @@ mod tests {
         type Mode = Dynamic;
 
         fn terms(&self) -> Terms {
-            Terms::stable(self.term_length, Duration::from_secs(30), ViewDelta::new(1))
+            Terms::stable(
+                self.term_length,
+                NZDuration!(Duration::from_secs(30)),
+                ViewDelta::new(1),
+            )
         }
 
         fn elect(&self, round: Rnd, certificate: Option<&S::Certificate>) -> Participant {
@@ -2566,7 +2570,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(33),
@@ -2664,7 +2668,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(12),
+                    NZDuration!(Duration::from_secs(12)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(34),
@@ -2711,7 +2715,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    same_term_timeout,
+                    NZDuration!(same_term_timeout),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(35),
@@ -2774,7 +2778,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    same_term_timeout,
+                    NZDuration!(same_term_timeout),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(36),
@@ -2832,7 +2836,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    stall_timeout,
+                    NZDuration!(stall_timeout),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(7),
@@ -2915,7 +2919,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(9),
@@ -3000,7 +3004,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[1],
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(20),
+                        NZDuration!(Duration::from_secs(20)),
                         ViewDelta::new(1),
                     ),
                     epoch: Epoch::new(15),
@@ -6048,7 +6052,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &verifier,
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(2),
                     ),
                     epoch,
@@ -6276,7 +6280,7 @@ mod tests {
             let elector = round_robin_with_term(
                 &verifier,
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(4),
+                NZDuration!(Duration::from_secs(4)),
                 ViewDelta::new(2),
             );
             // Use a non-leader so its local vote is the event that opens the
@@ -6561,7 +6565,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &local_scheme,
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(2),
                     ),
                     epoch: Epoch::new(12),
@@ -6594,7 +6598,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &local_scheme,
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(2),
                     ),
                     epoch: Epoch::new(12),
@@ -7255,7 +7259,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[2],
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(0),
                     ),
                     epoch: Epoch::new(1),
@@ -7306,7 +7310,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[3],
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(0),
                     ),
                     epoch: Epoch::new(1),
@@ -9507,7 +9511,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9548,7 +9552,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9640,7 +9644,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9721,7 +9725,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9889,7 +9893,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(5)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -9946,7 +9950,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[0],
                         TermLength::new(NZU32!(5)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(0),
                     ),
                     epoch: Epoch::new(1),
@@ -10005,7 +10009,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(20)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -10075,7 +10079,7 @@ mod tests {
                     elector: round_robin_with_term(
                         &schemes[0],
                         TermLength::new(NZU32!(20)),
-                        Duration::from_secs(4),
+                        NZDuration!(Duration::from_secs(4)),
                         ViewDelta::new(0),
                     ),
                     epoch: Epoch::new(1),
@@ -10113,7 +10117,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),
@@ -10175,7 +10179,7 @@ mod tests {
                 elector: round_robin_with_term(
                     &schemes[0],
                     TermLength::new(NZU32!(3)),
-                    Duration::from_secs(4),
+                    NZDuration!(Duration::from_secs(4)),
                     ViewDelta::new(0),
                 ),
                 epoch: Epoch::new(1),

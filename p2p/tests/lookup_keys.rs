@@ -35,7 +35,9 @@ use commonware_stream::{
     cups::{self, Cups},
     sake::{self, Sake},
 };
-use commonware_utils::{NZU32, NZUsize, ordered::Map, sequence::FixedBytes, sync::Mutex};
+use commonware_utils::{
+    NZDuration, NZU32, NZUsize, ordered::Map, sequence::FixedBytes, sync::Mutex,
+};
 use logged::{Event, Gates, Journal, Link, Logged, Role, Session};
 use std::{
     collections::HashSet,
@@ -276,7 +278,7 @@ impl Net {
             NZUsize!(1_000),
         );
         config.peer_connection_cooldown = COOLDOWN;
-        config.dial_frequency = Duration::from_millis(200);
+        config.dial_frequency = NZDuration!(Duration::from_millis(200));
         config.allowed_handshake_rate_per_ip = Quota::per_second(NZU32!(128));
         config.allowed_handshake_rate_per_subnet = Quota::per_second(NZU32!(256));
         config.tracked_peer_sets = self.tracked;

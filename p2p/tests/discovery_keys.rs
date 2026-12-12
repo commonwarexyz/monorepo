@@ -42,7 +42,7 @@ use commonware_stream::{
     sake::{self, Sake},
 };
 use commonware_utils::{
-    NZU32, NZUsize,
+    NZDuration, NZU32, NZUsize,
     ordered::{Map, Set},
     sync::Mutex,
 };
@@ -245,8 +245,8 @@ impl Net {
         config.peer_connection_cooldown = COOLDOWN;
         config.allowed_handshake_rate_per_ip = Quota::per_second(NZU32!(1_024));
         config.allowed_handshake_rate_per_subnet = Quota::per_second(NZU32!(1_024));
-        config.dial_frequency = Duration::from_millis(100);
-        config.gossip_bit_vec_frequency = Duration::from_secs(1);
+        config.dial_frequency = NZDuration!(Duration::from_millis(100));
+        config.gossip_bit_vec_frequency = NZDuration!(Duration::from_secs(1));
         config.tracked_peer_sets = NZUsize!(tracked);
         let context = self
             .context

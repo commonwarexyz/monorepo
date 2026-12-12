@@ -369,7 +369,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZU32, NZUsize, SystemTimeExt, bitmap::BitMap};
+    use commonware_utils::{NZDuration, NZU32, NZUsize, SystemTimeExt, bitmap::BitMap};
     use rstest::rstest;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -432,7 +432,7 @@ mod tests {
     }
 
     fn handshake<S: Signer>(signer: S) -> Timeout<SakeCups<S::PublicKey, ChaCha20Poly1305>> {
-        Timeout::new(upgrader(signer), Duration::from_secs(10))
+        Timeout::new(upgrader(signer), NZDuration!(Duration::from_secs(10)))
     }
 
     fn create_channels(context: impl Metrics) -> Channels<PublicKey> {
@@ -1263,7 +1263,7 @@ mod tests {
             .with(signer, sake::X25519);
         let remote = Timeout::new(
             Cups::<_, ChaCha20Poly1305>::new(remote),
-            Duration::from_secs(10),
+            NZDuration!(Duration::from_secs(10)),
         );
         let remote = remote
             .dial(

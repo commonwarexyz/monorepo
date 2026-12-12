@@ -200,7 +200,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZDuration, NZUsize};
     use std::{
         num::NonZeroU32,
         sync::{
@@ -252,7 +252,7 @@ mod tests {
             )
             .with(signer, sake::X25519),
         );
-        Timeout::new(handshake, Duration::from_secs(10))
+        Timeout::new(handshake, NZDuration!(Duration::from_secs(10)))
     }
 
     fn create_channels(context: impl Metrics) -> Channels<PublicKey> {

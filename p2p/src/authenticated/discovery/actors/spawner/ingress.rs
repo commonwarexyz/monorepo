@@ -71,7 +71,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::NZUsize;
+    use commonware_utils::{NZDuration, NZUsize};
     use futures::FutureExt as _;
     use std::time::Duration;
 
@@ -93,7 +93,7 @@ mod tests {
             )
             .with(signer, sake::X25519),
         );
-        Timeout::new(handshake, Duration::from_secs(10))
+        Timeout::new(handshake, NZDuration!(Duration::from_secs(10)))
     }
 
     async fn connections(

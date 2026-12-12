@@ -11,9 +11,10 @@ use commonware_upgrade::{
     keys::{Keys, Network},
     validator,
 };
+use commonware_utils::NZUsize;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     path::PathBuf,
 };
 use tracing::{Level, warn};
@@ -25,8 +26,8 @@ struct Cli {
     log_level: Level,
 
     /// Number of Tokio worker threads.
-    #[arg(long, default_value_t = 3)]
-    worker_threads: usize,
+    #[arg(long, default_value_t = NZUsize!(3))]
+    worker_threads: NonZeroUsize,
 
     /// Command to run.
     #[command(subcommand)]

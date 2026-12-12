@@ -1,8 +1,9 @@
 use crate::{Admission, Upgrader};
 use commonware_macros::select;
 use commonware_runtime::{Clock, Sink, Stream};
+use commonware_utils::NonZeroDuration;
 use rand_core::CryptoRng;
-use std::{future::Future, time::Duration};
+use std::future::Future;
 use thiserror::Error;
 
 /// Errors returned by [Timeout].
@@ -29,6 +30,7 @@ pub enum TimeoutError<E> {
 ///     sake::{self, Sake},
 ///     utils::Timeout,
 /// };
+/// use commonware_utils::NZDuration;
 /// use std::time::Duration;
 ///
 /// let signer = PrivateKey::from_seed(0);
@@ -41,18 +43,18 @@ pub enum TimeoutError<E> {
 ///         )
 ///         .with(signer, sake::X25519),
 ///     ),
-///     Duration::from_secs(5),
+///     NZDuration!(Duration::from_secs(5)),
 /// );
 /// ```
 #[derive(Clone)]
 pub struct Timeout<U> {
     upgrader: U,
-    timeout: Duration,
+    timeout: NonZeroDuration,
 }
 
 impl<U> Timeout<U> {
     /// Wraps `upgrader` with a deadline for each connection attempt.
-    pub const fn new(upgrader: U, timeout: Duration) -> Self {
+    pub const fn new(upgrader: U, timeout: NonZeroDuration) -> Self {
         Self { upgrader, timeout }
     }
 }
@@ -93,7 +95,7 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
         O: Sink,
     {
         // Construct the attempt before wrapping it so it can consume a non-Send peer or suite.
-        let timeout = context.sleep(self.timeout);
+        let timeout = context.sleep(self.timeout.get());
         let attempt = self.upgrader.dial(
             context,
             namespace,
@@ -139,7 +141,7 @@ impl<U: Upgrader> Upgrader for Timeout<U> {
         B: FnOnce(Self::Name) -> F + Send,
         F: Future<Output = Admission<Self::Suite>> + Send,
     {
-        let timeout = context.sleep(self.timeout);
+        let timeout = context.sleep(self.timeout.get());
         let attempt =
             self.upgrader
                 .listen(context, namespace, max_message_size, bouncer, stream, sink);

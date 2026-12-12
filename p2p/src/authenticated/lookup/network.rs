@@ -203,7 +203,7 @@ where
             spawner::Config {
                 mailbox_size: self.cfg.mailbox_size,
                 send_batch_size: self.cfg.send_batch_size,
-                ping_frequency: self.cfg.ping_frequency,
+                ping_frequency: self.cfg.ping_frequency.get(),
                 max_message_size: self.cfg.max_message_size,
             },
         );
@@ -238,8 +238,8 @@ where
             self.context.child("dialer"),
             dialer::Config {
                 stream,
-                dial_timeout: self.cfg.dial_timeout,
-                dial_frequency: self.cfg.dial_frequency,
+                dial_timeout: self.cfg.dial_timeout.get(),
+                dial_frequency: self.cfg.dial_frequency.get(),
                 peer_connection_cooldown: self.cfg.peer_connection_cooldown,
                 allow_private_ips: self.cfg.allow_private_ips,
             },

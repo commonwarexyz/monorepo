@@ -202,7 +202,7 @@ mod tests {
         sake::{self, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZUsize, SystemTimeExt, channel::oneshot, ordered::Set};
+    use commonware_utils::{NZDuration, NZUsize, SystemTimeExt, channel::oneshot, ordered::Set};
     use rstest::rstest;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -239,7 +239,7 @@ mod tests {
     }
 
     fn handshake(signer: PrivateKey) -> Timeout<TestUpgrader> {
-        Timeout::new(upgrader(signer), Duration::from_secs(10))
+        Timeout::new(upgrader(signer), NZDuration!(Duration::from_secs(10)))
     }
 
     fn spawner_config(me: PrivateKey) -> Config<TestUpgrader> {

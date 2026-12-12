@@ -9,7 +9,7 @@ use commonware_stream::{
     cups::{self, Cups},
     sake::{self, Sake},
 };
-use commonware_utils::{Array, NZU32, NZUsize, Widen};
+use commonware_utils::{Array, NZDuration, NZU32, NZUsize, NonZeroDuration, Widen};
 use std::{
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
@@ -108,13 +108,13 @@ where
     ///
     /// This starts after dialing or accepting the transport connection and bounds how long an
     /// unauthenticated peer can hold it open.
-    pub handshake_timeout: Duration,
+    pub handshake_timeout: NonZeroDuration,
 
     /// Timeout for an outbound dial attempt.
     ///
     /// This bounds address resolution, connection establishment, and the handshake so a
     /// peer reservation cannot be held indefinitely.
-    pub dial_timeout: Duration,
+    pub dial_timeout: NonZeroDuration,
 
     /// Minimum time between connection reservations for a single peer.
     pub peer_connection_cooldown: Duration,
@@ -132,7 +132,7 @@ where
     pub allowed_handshake_rate_per_subnet: Quota,
 
     /// Average frequency at which we make a single dial attempt across all peers.
-    pub dial_frequency: Duration,
+    pub dial_frequency: NonZeroDuration,
 
     /// Times that dialing a given peer should fail before asking for updated peer information for
     /// that peer.
@@ -155,13 +155,13 @@ where
     ///
     /// This also determines the rate limit for incoming BitVec messages and for incoming Peers
     /// and NamedPeers messages (one per half this frequency to account for jitter).
-    pub gossip_bit_vec_frequency: Duration,
+    pub gossip_bit_vec_frequency: NonZeroDuration,
 
     /// Maximum number of peers we will send or consider valid when receiving in a single message.
     ///
     /// This is used to prevent malicious peers from sending us a large number of peers at one time (each
     /// of which requires a signature verification).
-    pub peer_gossip_max_count: usize,
+    pub peer_gossip_max_count: NonZeroUsize,
 
     /// Duration after which a blocked peer is allowed to reconnect.
     pub block_duration: Duration,
@@ -175,7 +175,7 @@ impl<U: super::Upgrader> Config<U> {
         let max_peers_per_set: u64 = Widen::widen(self.max_peers_per_set.get());
         types::max_gossip_size::<U::Name>(
             max_peers_per_set,
-            self.peer_gossip_max_count,
+            self.peer_gossip_max_count.get(),
             self.handshake.max_signature_size(),
         )
     }
@@ -211,17 +211,17 @@ where
             mailbox_size,
             send_batch_size: NZUsize!(8),
             synchrony_bound: Duration::from_secs(5),
-            handshake_timeout: Duration::from_secs(5),
-            dial_timeout: Duration::from_secs(15),
+            handshake_timeout: NZDuration!(Duration::from_secs(5)),
+            dial_timeout: NZDuration!(Duration::from_secs(15)),
             peer_connection_cooldown: Duration::from_secs(60),
             max_concurrent_handshakes: NZU32!(512),
             allowed_handshake_rate_per_ip: Quota::with_period(Duration::from_secs(5)).unwrap(), // 1 concurrent handshake per IP
             allowed_handshake_rate_per_subnet: Quota::per_second(NZU32!(64)),
-            dial_frequency: Duration::from_secs(1),
+            dial_frequency: NZDuration!(Duration::from_secs(1)),
             dial_fail_limit: 2,
             tracked_peer_sets: NZUsize!(4),
-            gossip_bit_vec_frequency: Duration::from_secs(50),
-            peer_gossip_max_count: 32,
+            gossip_bit_vec_frequency: NZDuration!(Duration::from_secs(50)),
+            peer_gossip_max_count: NZUsize!(32),
             block_duration: Duration::from_hours(4),
         }
     }
@@ -257,17 +257,17 @@ where
             mailbox_size,
             send_batch_size: NZUsize!(8),
             synchrony_bound: Duration::from_secs(5),
-            handshake_timeout: Duration::from_secs(5),
-            dial_timeout: Duration::from_secs(15),
+            handshake_timeout: NZDuration!(Duration::from_secs(5)),
+            dial_timeout: NZDuration!(Duration::from_secs(15)),
             peer_connection_cooldown: Duration::from_secs(1),
             max_concurrent_handshakes: NZU32!(1_024),
             allowed_handshake_rate_per_ip: Quota::per_second(NZU32!(16)), // 80 concurrent handshakes per IP
             allowed_handshake_rate_per_subnet: Quota::per_second(NZU32!(128)),
-            dial_frequency: Duration::from_millis(500),
+            dial_frequency: NZDuration!(Duration::from_millis(500)),
             dial_fail_limit: 1,
             tracked_peer_sets: NZUsize!(4),
-            gossip_bit_vec_frequency: Duration::from_secs(5),
-            peer_gossip_max_count: 32,
+            gossip_bit_vec_frequency: NZDuration!(Duration::from_secs(5)),
+            peer_gossip_max_count: NZUsize!(32),
             block_duration: Duration::from_hours(1),
         }
     }
@@ -311,8 +311,8 @@ impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
         config.peer_connection_cooldown = Duration::from_millis(250);
         config.allowed_handshake_rate_per_ip = Quota::per_second(NZU32!(128));
         config.allowed_handshake_rate_per_subnet = Quota::per_second(NZU32!(256));
-        config.dial_frequency = Duration::from_millis(200);
-        config.gossip_bit_vec_frequency = Duration::from_secs(1);
+        config.dial_frequency = NZDuration!(Duration::from_millis(200));
+        config.gossip_bit_vec_frequency = NZDuration!(Duration::from_secs(1));
         config.block_duration = Duration::from_mins(1);
         config
     }
