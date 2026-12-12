@@ -90,7 +90,7 @@ impl Services {
     pub async fn stop(
         mut self,
         stopped: Option<Result<(), commonware_consensus::multimmit::marshal::Error>>,
-    ) {
+    ) -> Result<(), commonware_consensus::multimmit::marshal::Error> {
         let result = if let Some(result) = stopped {
             result
         } else {
@@ -101,7 +101,7 @@ impl Services {
             handle.abort();
             let _ = handle.await;
         }
-        result.expect("marshal shuts down cleanly");
+        result
     }
 }
 
