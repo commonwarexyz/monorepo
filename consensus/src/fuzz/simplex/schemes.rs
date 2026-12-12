@@ -274,45 +274,76 @@ mod tests {
         }
     }
 
-    fn minifuzz_connected(scheme: Scheme) {
-        minifuzz::Builder::default()
-            .with_search_limit(100)
-            .test(|u| Plan::connected(scheme, u.arbitrary()?).run(u));
+    const MINIFUZZ_CASES: u64 = 100;
+    const MINIFUZZ_PARTITIONS: u32 = 4;
+
+    fn minifuzz_connected(scheme: Scheme, partition: Option<(u32, u32)>) {
+        let mut builder = minifuzz::Builder::default();
+        builder = match partition {
+            Some((part, total)) => builder
+                .with_search_limit(MINIFUZZ_CASES / u64::from(total))
+                .with_partition(part, total),
+            None => builder.with_search_limit(MINIFUZZ_CASES),
+        };
+        builder.test(|u| Plan::connected(scheme, u.arbitrary()?).run(u));
+    }
+
+    macro_rules! minifuzz_connected_partitioned {
+        ($name:ident, $scheme:expr) => {
+            paste::paste! {
+                #[test_group("slow")]
+                #[test]
+                fn [<$name _p0>]() {
+                    minifuzz_connected($scheme, Some((0, MINIFUZZ_PARTITIONS)));
+                }
+
+                #[test_group("slow")]
+                #[test]
+                fn [<$name _p1>]() {
+                    minifuzz_connected($scheme, Some((1, MINIFUZZ_PARTITIONS)));
+                }
+
+                #[test_group("slow")]
+                #[test]
+                fn [<$name _p2>]() {
+                    minifuzz_connected($scheme, Some((2, MINIFUZZ_PARTITIONS)));
+                }
+
+                #[test_group("slow")]
+                #[test]
+                fn [<$name _p3>]() {
+                    minifuzz_connected($scheme, Some((3, MINIFUZZ_PARTITIONS)));
+                }
+            }
+        };
     }
 
     #[test_group("slow")]
     #[test]
     fn minifuzz_ed25519_connected() {
-        minifuzz_connected(Scheme::Ed25519);
+        minifuzz_connected(Scheme::Ed25519, None);
     }
 
     #[test_group("slow")]
     #[test]
     fn minifuzz_secp256r1_connected() {
-        minifuzz_connected(Scheme::Secp256r1);
+        minifuzz_connected(Scheme::Secp256r1, None);
     }
 
-    #[test_group("slow")]
-    #[test]
-    fn minifuzz_bls12381_multisig_minpk_connected() {
-        minifuzz_connected(Scheme::MultisigMinPk);
-    }
-
-    #[test_group("slow")]
-    #[test]
-    fn minifuzz_bls12381_multisig_minsig_connected() {
-        minifuzz_connected(Scheme::MultisigMinSig);
-    }
-
-    #[test_group("slow")]
-    #[test]
-    fn minifuzz_bls12381_threshold_minpk_connected() {
-        minifuzz_connected(Scheme::ThresholdMinPk);
-    }
-
-    #[test_group("slow")]
-    #[test]
-    fn minifuzz_bls12381_threshold_minsig_connected() {
-        minifuzz_connected(Scheme::ThresholdMinSig);
-    }
+    minifuzz_connected_partitioned!(
+        minifuzz_bls12381_multisig_minpk_connected,
+        Scheme::MultisigMinPk
+    );
+    minifuzz_connected_partitioned!(
+        minifuzz_bls12381_multisig_minsig_connected,
+        Scheme::MultisigMinSig
+    );
+    minifuzz_connected_partitioned!(
+        minifuzz_bls12381_threshold_minpk_connected,
+        Scheme::ThresholdMinPk
+    );
+    minifuzz_connected_partitioned!(
+        minifuzz_bls12381_threshold_minsig_connected,
+        Scheme::ThresholdMinSig
+    );
 }
