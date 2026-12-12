@@ -19,7 +19,7 @@ use super::{
 use crate::{
     Epochable as _, Roundable as _, Viewable as _,
     multimmit::{
-        config::{Profile, Role, Tuning},
+        config::{Profile, ProposalPolicy, Role, Tuning},
         machine::{Generation, Inspection},
         testing::metric_total,
         types::{ChainId, Context, PathLimits, TransactionBlockHeader, ViewProof},
@@ -949,6 +949,46 @@ fn stalled_producer_does_not_block_other_chains() {
         assert_eq!(cluster.app(5).log().lock().built, 0);
         cluster.observe_finality(&all).await;
     });
+}
+
+/// One validator misses the producer header but receives its certificate. Both policies
+/// must keep finalizing the unrelated chain under the same loss schedule.
+#[test_traced]
+fn certificate_first_delivery_preserves_other_chain_progress() {
+    assert_eq!(Tuning::default().proposal_policy, ProposalPolicy::Endorsed);
+    for policy in [ProposalPolicy::Endorsed, ProposalPolicy::TipAnchored] {
+        DeterministicRunner::seeded(617).start(|context| async move {
+            let mut cluster = Cluster::<Mock>::new_with_producers(
+                &context,
+                ClusterOptions::new(617, 6),
+                vec![Participant::new(0), Participant::new(1)],
+            )
+            .await;
+            cluster.set_proposal_policy(policy);
+            cluster.start_all().await;
+            cluster.block(Plane::Data, 0, 5);
+            cluster.set_directed_success_rate(2, 5, 0.75).await;
+            cluster.app(0).permit_builds(1);
+            cluster.app(1).permit_builds(4);
+            let start = context.current();
+            let reached = cluster
+                .wait_until(
+                    &[5],
+                    Duration::from_secs(30),
+                    Duration::from_millis(10),
+                    |state| state.chain_progress()[0].certified().get() >= 1,
+                )
+                .await;
+            assert!(reached, "{policy:?} did not deliver the certificate");
+            let laggard = cluster.inspect(5).await.unwrap();
+            assert_eq!(laggard.chain_progress()[0].da_voted(), Height::zero());
+            cluster
+                .wait_finalized(&cluster.all_nodes(), &[1], 4, Duration::from_secs(30))
+                .await;
+            let elapsed = context.current().duration_since(start).unwrap();
+            tracing::info!(?policy, ?elapsed, "unrelated chain finalized four blocks");
+        });
+    }
 }
 
 #[test_group("slow")]

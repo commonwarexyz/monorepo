@@ -358,6 +358,8 @@ pub struct Cluster<S: Fixture> {
     nodes: Vec<Node<S>>,
     block_callback: Option<Arc<Mutex<BlockCallback>>>,
     overrides: Overrides,
+    #[cfg(test)]
+    proposal_policy: crate::multimmit::config::ProposalPolicy,
     production_policy: ProductionPolicy,
     storage_sync_interval: Option<Duration>,
 }
@@ -517,6 +519,8 @@ impl<S: Fixture> Cluster<S> {
             nodes: Vec::new(),
             block_callback: None,
             overrides: Overrides::default(),
+            #[cfg(test)]
+            proposal_policy: Tuning::default().proposal_policy,
             production_policy: ProductionPolicy::Paused,
             storage_sync_interval: None,
         };
@@ -559,6 +563,13 @@ impl<S: Fixture> Cluster<S> {
             "the block observer must be installed before any engine starts"
         );
         self.block_callback = Some(Arc::new(Mutex::new(Box::new(callback))));
+    }
+
+    /// Selects the proposal policy on every replica before startup.
+    #[cfg(test)]
+    pub(crate) fn set_proposal_policy(&mut self, policy: crate::multimmit::config::ProposalPolicy) {
+        assert!(!self.started());
+        self.proposal_policy = policy;
     }
 
     /// Selects real journal capacity demand for deterministic crash-cut tests.
@@ -673,6 +684,8 @@ impl<S: Fixture> Cluster<S> {
             production_interval: self.options.production,
             view_retention: self.options.view_retention,
             min_view_duration: self.options.min_view_duration,
+            #[cfg(test)]
+            proposal_policy: self.proposal_policy,
             ..Tuning::new(Duration::from_millis(500))
         }
     }
