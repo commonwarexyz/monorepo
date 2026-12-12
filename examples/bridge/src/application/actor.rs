@@ -3,7 +3,7 @@ use super::{
     ingress::{Mailbox, Message},
 };
 use crate::{
-    Scheme,
+    CertificateVerifier, Scheme,
     types::{
         block::BlockFormat,
         inbound::{self, Inbound},
@@ -29,7 +29,7 @@ pub struct Application<E: CryptoRng + Spawner + Metrics, H: Hasher, S: Sender, R
     context: E,
     indexer: (S, R),
     this_network: <MinSig as Variant>::Public,
-    other_network: Scheme,
+    other_network: CertificateVerifier,
     mailbox: ActorReceiver<Message<H::Digest>>,
 }
 

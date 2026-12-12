@@ -9,6 +9,70 @@
 //! other player, enabling equivocation attacks. Because peer connections are
 //! authenticated, evidence can be used locally (as it must be sent by said
 //! participant) but can't be used by an external observer.
+//!
+//! # Certificate Verifier
+//!
+//! [`CertificateVerifier`] verifies the certificates of [`Scheme`] from the group key alone. The
+//! group key stays constant across reshares, so one instance verifies the certificates of every
+//! committee that shares it. It knows no committee, so it is neither a roster nor a scheme:
+//!
+//! ```text
+//!   type                  built from                          Verifier  Roster  Scheme
+//!   Scheme                participants, polynomial (, share)  yes       yes     yes
+//!   CertificateVerifier   group key                           yes       no      no
+//! ```
+//!
+//! ```
+//! # use commonware_consensus::simplex::scheme::{
+//! #     CertificateVerifier as Verifies,
+//! #     bls12381_threshold::standard::{CertificateVerifier, Scheme},
+//! # };
+//! # use commonware_cryptography::{
+//! #     bls12381::primitives::variant::MinSig, certificate, ed25519::PublicKey, sha256::Digest,
+//! # };
+//! fn verifies<S: Verifies<Digest>>() {}
+//! fn roster<S: certificate::Roster>() {}
+//! fn signs<S: certificate::Scheme>() {}
+//!
+//! verifies::<CertificateVerifier<PublicKey, MinSig>>();
+//! verifies::<Scheme<PublicKey, MinSig>>();
+//! roster::<Scheme<PublicKey, MinSig>>();
+//! signs::<Scheme<PublicKey, MinSig>>();
+//! ```
+//!
+//! It has no participants to name:
+//!
+//! ```compile_fail,E0277
+//! # use commonware_consensus::simplex::scheme::{
+//! #     CertificateVerifier as Verifies,
+//! #     bls12381_threshold::standard::{CertificateVerifier, Scheme},
+//! # };
+//! # use commonware_cryptography::{
+//! #     bls12381::primitives::variant::MinSig, certificate, ed25519::PublicKey, sha256::Digest,
+//! # };
+//! fn verifies<S: Verifies<Digest>>() {}
+//! fn roster<S: certificate::Roster>() {}
+//! fn signs<S: certificate::Scheme>() {}
+//!
+//! roster::<CertificateVerifier<PublicKey, MinSig>>();
+//! ```
+//!
+//! It verifies no vote and signs none:
+//!
+//! ```compile_fail,E0277
+//! # use commonware_consensus::simplex::scheme::{
+//! #     CertificateVerifier as Verifies,
+//! #     bls12381_threshold::standard::{CertificateVerifier, Scheme},
+//! # };
+//! # use commonware_cryptography::{
+//! #     bls12381::primitives::variant::MinSig, certificate, ed25519::PublicKey, sha256::Digest,
+//! # };
+//! fn verifies<S: Verifies<Digest>>() {}
+//! fn roster<S: certificate::Roster>() {}
+//! fn signs<S: certificate::Scheme>() {}
+//!
+//! signs::<CertificateVerifier<PublicKey, MinSig>>();
+//! ```
 
 use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_cryptography::impl_certificate_bls12381_threshold;

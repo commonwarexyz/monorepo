@@ -90,6 +90,7 @@ use rand_core::{CryptoRng, SeedableRng};
 use std::{
     collections::{BTreeSet, HashMap},
     fmt::Debug,
+    marker::PhantomData,
 };
 
 /// The role-specific data for a BLS12-381 threshold scheme participant.
@@ -115,12 +116,6 @@ enum Role<N: Array, V: Variant> {
         /// Pre-computed namespaces for domain separation.
         namespace: Namespace,
     },
-    CertificateVerifier {
-        /// Public identity of the committee (constant across reshares).
-        identity: V::Public,
-        /// Pre-computed namespaces for domain separation.
-        namespace: Namespace,
-    },
 }
 
 /// BLS12-381 threshold VRF implementation of the [`certificate::Scheme`] trait.
@@ -129,8 +124,9 @@ enum Role<N: Array, V: Variant> {
 /// The seed can be extracted from certificates using the [`Seedable`] trait.
 ///
 /// An instance plays one of the following roles: a signer (with its share), a member (with the
-/// evaluated public polynomial and its own index, but no share), a verifier (with the evaluated
-/// public polynomial), or an external verifier that only checks recovered certificates.
+/// evaluated public polynomial and its own index, but no share), or a verifier (with the
+/// evaluated public polynomial). [`CertificateVerifier`] checks recovered certificates from the
+/// group key alone.
 #[derive(Clone, Debug)]
 pub struct Scheme<N: Array, V: Variant> {
     role: Role<N, V>,
@@ -269,27 +265,27 @@ impl<N: Array, V: Variant> Scheme<N, V> {
     /// Creates a verifier that only checks recovered certificates.
     ///
     /// This lightweight verifier can authenticate recovered threshold certificates but cannot
-    /// verify individual votes or partial signatures.
+    /// verify individual votes or partial signatures. It is built from the group key alone, so
+    /// it is not a scheme and names no participant.
     ///
     /// * `namespace`: base namespace for domain separation
     /// * `identity`: public identity of the committee (constant across reshares)
-    pub fn certificate_verifier(namespace: &[u8], identity: V::Public) -> Self {
-        Self {
-            role: Role::CertificateVerifier {
-                identity,
-                namespace: Namespace::new(namespace),
-            },
+    pub fn certificate_verifier(
+        namespace: &[u8],
+        identity: V::Public,
+    ) -> CertificateVerifier<N, V> {
+        CertificateVerifier {
+            identity,
+            namespace: Namespace::new(namespace),
+            _name: PhantomData,
         }
     }
 
     /// Returns the ordered set of participant names in the committee.
-    pub fn participants(&self) -> &Set<N> {
+    pub const fn participants(&self) -> &Set<N> {
         match &self.role {
             Role::Signer { participants, .. } => participants,
             Role::Verifier { participants, .. } => participants,
-            Role::CertificateVerifier { .. } => {
-                panic!("can only be called for signer and verifier")
-            }
         }
     }
 
@@ -298,7 +294,6 @@ impl<N: Array, V: Variant> Scheme<N, V> {
         match &self.role {
             Role::Signer { polynomial, .. } => polynomial.public(),
             Role::Verifier { polynomial, .. } => polynomial.public(),
-            Role::CertificateVerifier { identity, .. } => identity,
         }
     }
 
@@ -311,13 +306,10 @@ impl<N: Array, V: Variant> Scheme<N, V> {
     }
 
     /// Returns the evaluated public polynomial for validating partial signatures produced by committee members.
-    pub fn polynomial(&self) -> &Sharing<V> {
+    pub const fn polynomial(&self) -> &Sharing<V> {
         match &self.role {
             Role::Signer { polynomial, .. } => polynomial,
             Role::Verifier { polynomial, .. } => polynomial,
-            Role::CertificateVerifier { .. } => {
-                panic!("can only be called for signer and verifier")
-            }
         }
     }
 
@@ -326,7 +318,6 @@ impl<N: Array, V: Variant> Scheme<N, V> {
         match &self.role {
             Role::Signer { namespace, .. } => namespace,
             Role::Verifier { namespace, .. } => namespace,
-            Role::CertificateVerifier { namespace, .. } => namespace,
         }
     }
 
@@ -357,6 +348,93 @@ impl<N: Array, V: Variant> Scheme<N, V> {
     /// Encoding configuration that allows unbounded certificate decoding from trusted local
     /// storage.
     pub const fn certificate_codec_config_unbounded() -> <Certificate<V> as Read>::Cfg {}
+}
+
+/// Verifier of the certificates of [`Scheme`], built from the group key alone.
+///
+/// The group key stays constant across reshares, so one instance verifies the certificates of
+/// every committee that shares it. It knows no committee, so it is neither a roster nor a
+/// scheme:
+///
+/// ```text
+///   type                  built from                          Verifier  Roster  Scheme
+///   Scheme                participants, polynomial (, share)  yes       yes     yes
+///   CertificateVerifier   group key                           yes       no      no
+/// ```
+///
+/// Build one with [`Scheme::certificate_verifier`].
+///
+/// ```
+/// # use commonware_consensus::simplex::scheme::{
+/// #     CertificateVerifier as Verifies,
+/// #     bls12381_threshold::vrf::{CertificateVerifier, Scheme},
+/// # };
+/// # use commonware_cryptography::{
+/// #     bls12381::primitives::variant::MinSig, certificate, ed25519::PublicKey, sha256::Digest,
+/// # };
+/// fn verifies<S: Verifies<Digest>>() {}
+/// fn roster<S: certificate::Roster>() {}
+/// fn signs<S: certificate::Scheme>() {}
+///
+/// verifies::<CertificateVerifier<PublicKey, MinSig>>();
+/// verifies::<Scheme<PublicKey, MinSig>>();
+/// roster::<Scheme<PublicKey, MinSig>>();
+/// signs::<Scheme<PublicKey, MinSig>>();
+/// ```
+///
+/// It has no participants to name:
+///
+/// ```compile_fail,E0277
+/// # use commonware_consensus::simplex::scheme::{
+/// #     CertificateVerifier as Verifies,
+/// #     bls12381_threshold::vrf::{CertificateVerifier, Scheme},
+/// # };
+/// # use commonware_cryptography::{
+/// #     bls12381::primitives::variant::MinSig, certificate, ed25519::PublicKey, sha256::Digest,
+/// # };
+/// fn verifies<S: Verifies<Digest>>() {}
+/// fn roster<S: certificate::Roster>() {}
+/// fn signs<S: certificate::Scheme>() {}
+///
+/// roster::<CertificateVerifier<PublicKey, MinSig>>();
+/// ```
+///
+/// It verifies no vote and signs none:
+///
+/// ```compile_fail,E0277
+/// # use commonware_consensus::simplex::scheme::{
+/// #     CertificateVerifier as Verifies,
+/// #     bls12381_threshold::vrf::{CertificateVerifier, Scheme},
+/// # };
+/// # use commonware_cryptography::{
+/// #     bls12381::primitives::variant::MinSig, certificate, ed25519::PublicKey, sha256::Digest,
+/// # };
+/// fn verifies<S: Verifies<Digest>>() {}
+/// fn roster<S: certificate::Roster>() {}
+/// fn signs<S: certificate::Scheme>() {}
+///
+/// signs::<CertificateVerifier<PublicKey, MinSig>>();
+/// ```
+#[derive(Clone, Debug)]
+pub struct CertificateVerifier<N: Array, V: Variant> {
+    /// Public identity of the committee (constant across reshares).
+    identity: V::Public,
+    /// Pre-computed namespaces for domain separation.
+    namespace: Namespace,
+    /// Type of the participant names of the committees whose certificates it verifies.
+    _name: PhantomData<N>,
+}
+
+impl<N: Array, V: Variant> CertificateVerifier<N, V> {
+    /// Returns the public identity of the committee (constant across reshares).
+    pub const fn identity(&self) -> &V::Public {
+        &self.identity
+    }
+
+    /// Verifies the threshold signature of `seed`, as [`Seed::verify`] does with a scheme.
+    pub fn verify_seed(&self, seed: &Seed<V>) -> bool {
+        verify_seed(&self.identity, &self.namespace, seed)
+    }
 }
 
 /// Encrypts a message for a future round using Timelock Encryption ([TLE](tle)).
@@ -526,15 +604,7 @@ impl<V: Variant> Seed<V> {
 
     /// Verifies the threshold signature on this [Seed].
     pub fn verify<N: Array>(&self, scheme: &Scheme<N, V>) -> bool {
-        let seed_message = self.round.encode();
-
-        ops::verify_message::<V>(
-            scheme.identity(),
-            &scheme.namespace().seed,
-            &seed_message,
-            &self.signature,
-        )
-        .is_ok()
+        verify_seed(scheme.identity(), scheme.namespace(), self)
     }
 
     /// Returns the round associated with this seed.
@@ -616,7 +686,12 @@ pub trait Seedable<V: Variant> {
     fn seed(&self) -> Seed<V>;
 }
 
-impl<N: Array, V: Variant, D: Digest> Seedable<V> for Notarization<Scheme<N, V>, D> {
+impl<S, V, D> Seedable<V> for Notarization<S, D>
+where
+    S: certificate::Verifier<Certificate = Certificate<V>>,
+    V: Variant,
+    D: Digest,
+{
     /// Returns the seed carried by the notarization's certificate.
     ///
     /// # Panics
@@ -631,7 +706,12 @@ impl<N: Array, V: Variant, D: Digest> Seedable<V> for Notarization<Scheme<N, V>,
     }
 }
 
-impl<N: Array, V: Variant, D: Digest> Seedable<V> for Finalization<Scheme<N, V>, D> {
+impl<S, V, D> Seedable<V> for Finalization<S, D>
+where
+    S: certificate::Verifier<Certificate = Certificate<V>>,
+    V: Variant,
+    D: Digest,
+{
     /// Returns the seed carried by the finalization's certificate.
     ///
     /// # Panics
@@ -656,6 +736,101 @@ fn seed_message_from_subject<D: Digest>(subject: &Subject<'_, D>) -> bytes::Byte
     }
 }
 
+/// Verifies the threshold signature of `seed` with the group key `identity`.
+fn verify_seed<V: Variant>(identity: &V::Public, namespace: &Namespace, seed: &Seed<V>) -> bool {
+    let seed_message = seed.round.encode();
+
+    ops::verify_message::<V>(identity, &namespace.seed, &seed_message, &seed.signature).is_ok()
+}
+
+/// Verifies a certificate with the group key `identity`.
+fn verify_certificate<V, R, D>(
+    identity: &V::Public,
+    namespace: &Namespace,
+    rng: &mut R,
+    subject: Subject<'_, D>,
+    certificate: &Certificate<V>,
+    strategy: &impl Strategy,
+) -> bool
+where
+    V: Variant,
+    R: CryptoRng,
+    D: Digest,
+{
+    let Some(cert) = certificate.get() else {
+        return false;
+    };
+
+    let vote_namespace = subject.namespace(namespace);
+    let vote_message = subject.message();
+    let seed_message = seed_message_from_subject(&subject);
+
+    let entries = non_empty![
+        (vote_namespace, vote_message.as_ref(), cert.vote_signature),
+        (
+            namespace.seed.as_ref(),
+            seed_message.as_ref(),
+            cert.seed_signature,
+        ),
+    ];
+    batch::verify_same_signer::<_, V, _>(rng, identity, entries, strategy).is_ok()
+}
+
+/// Verifies multiple certificates with the group key `identity` in a batch.
+fn verify_certificates<'a, V, R, D, I>(
+    identity: &V::Public,
+    namespace: &Namespace,
+    rng: &mut R,
+    certificates: NonEmpty<I>,
+    strategy: &impl Strategy,
+) -> bool
+where
+    V: Variant,
+    R: CryptoRng,
+    D: Digest,
+    I: Iterator<Item = (Subject<'a, D>, &'a Certificate<V>)>,
+{
+    let mut seeds = HashMap::new();
+    let mut entries: Vec<_> = Vec::new();
+
+    for (context, certificate) in certificates {
+        let Some(cert) = certificate.get() else {
+            return false;
+        };
+
+        // Prepare vote message with context-specific namespace
+        let vote_namespace = context.namespace(namespace);
+        let vote_message = context.message();
+        entries.push((vote_namespace, vote_message, cert.vote_signature));
+
+        // Seed signatures are per-round, so multiple certificates for the same round
+        // (e.g., notarization and finalization) share the same seed. We only include
+        // each unique seed once in the aggregate, but verify all certificates for a
+        // round have matching seeds.
+        let seed_message = seed_message_from_subject(&context);
+        if let Some(previous) = seeds.get(&seed_message) {
+            if *previous != cert.seed_signature {
+                return false;
+            }
+        } else {
+            entries.push((&namespace.seed, seed_message.clone(), cert.seed_signature));
+            seeds.insert(seed_message, cert.seed_signature);
+        }
+    }
+
+    // We care about the correctness of each signature, so we use batch verification rather
+    // than computing the aggregate signature and verifying it.
+    batch::verify_same_signer::<_, V, _>(
+        rng,
+        identity,
+        non_empty![@entries
+            .iter()
+            .map(|(ns, msg, sig)| (*ns, msg.as_ref(), *sig))],
+        strategy,
+    )
+    .is_ok()
+}
+
 impl<N: Array, V: Variant> certificate::UnboundedCodec for Scheme<N, V> {
     fn certificate_codec_config_unbounded() -> <Certificate<V> as Read>::Cfg {}
 }
@@ -677,26 +852,14 @@ impl<N: Array, V: Variant> certificate::Verifier for Scheme<N, V> {
         R: CryptoRng,
         D: Digest,
     {
-        let Some(cert) = certificate.get() else {
-            return false;
-        };
-
-        let identity = self.identity();
-        let namespace = self.namespace();
-
-        let vote_namespace = subject.namespace(namespace);
-        let vote_message = subject.message();
-        let seed_message = seed_message_from_subject(&subject);
-
-        let entries = non_empty![
-            (vote_namespace, vote_message.as_ref(), cert.vote_signature),
-            (
-                namespace.seed.as_ref(),
-                seed_message.as_ref(),
-                cert.seed_signature,
-            ),
-        ];
-        batch::verify_same_signer::<_, V, _>(rng, identity, entries, strategy).is_ok()
+        verify_certificate(
+            self.identity(),
+            self.namespace(),
+            rng,
+            subject,
+            certificate,
+            strategy,
+        )
     }
 
     fn verify_certificates<'a, R, D, I>(
@@ -710,48 +873,69 @@ impl<N: Array, V: Variant> certificate::Verifier for Scheme<N, V> {
         D: Digest,
         I: Iterator<Item = (Subject<'a, D>, &'a Self::Certificate)>,
     {
-        let identity = self.identity();
-        let namespace = self.namespace();
-
-        let mut seeds = HashMap::new();
-        let mut entries: Vec<_> = Vec::new();
-
-        for (context, certificate) in certificates {
-            let Some(cert) = certificate.get() else {
-                return false;
-            };
-
-            // Prepare vote message with context-specific namespace
-            let vote_namespace = context.namespace(namespace);
-            let vote_message = context.message();
-            entries.push((vote_namespace, vote_message, cert.vote_signature));
-
-            // Seed signatures are per-round, so multiple certificates for the same round
-            // (e.g., notarization and finalization) share the same seed. We only include
-            // each unique seed once in the aggregate, but verify all certificates for a
-            // round have matching seeds.
-            let seed_message = seed_message_from_subject(&context);
-            if let Some(previous) = seeds.get(&seed_message) {
-                if *previous != cert.seed_signature {
-                    return false;
-                }
-            } else {
-                entries.push((&namespace.seed, seed_message.clone(), cert.seed_signature));
-                seeds.insert(seed_message, cert.seed_signature);
-            }
-        }
-
-        // We care about the correctness of each signature, so we use batch verification rather
-        // than computing the aggregate signature and verifying it.
-        batch::verify_same_signer::<_, V, _>(
+        verify_certificates(
+            self.identity(),
+            self.namespace(),
             rng,
-            identity,
-            non_empty![@entries
-                .iter()
-                .map(|(ns, msg, sig)| (*ns, msg.as_ref(), *sig))],
+            certificates,
             strategy,
         )
-        .is_ok()
+    }
+
+    fn is_batchable() -> bool {
+        true
+    }
+
+    fn max_certificate_size(_participants: u32) -> usize {
+        Certificate::<V>::SIZE
+    }
+
+    fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {}
+}
+
+impl<N: Array, V: Variant> certificate::UnboundedCodec for CertificateVerifier<N, V> {
+    fn certificate_codec_config_unbounded() -> <Certificate<V> as Read>::Cfg {}
+}
+
+impl<N: Array, V: Variant> certificate::Verifier for CertificateVerifier<N, V> {
+    type Subject<'a, D: Digest> = Subject<'a, D>;
+    type Faults = N3f1;
+    type Name = N;
+    type Certificate = Certificate<V>;
+
+    fn verify_certificate<R, D>(
+        &self,
+        rng: &mut R,
+        subject: Subject<'_, D>,
+        certificate: &Self::Certificate,
+        strategy: &impl Strategy,
+    ) -> bool
+    where
+        R: CryptoRng,
+        D: Digest,
+    {
+        verify_certificate(
+            &self.identity,
+            &self.namespace,
+            rng,
+            subject,
+            certificate,
+            strategy,
+        )
+    }
+
+    fn verify_certificates<'a, R, D, I>(
+        &self,
+        rng: &mut R,
+        certificates: NonEmpty<I>,
+        strategy: &impl Strategy,
+    ) -> bool
+    where
+        R: CryptoRng,
+        D: Digest,
+        I: Iterator<Item = (Subject<'a, D>, &'a Self::Certificate)>,
+    {
+        verify_certificates(&self.identity, &self.namespace, rng, certificates, strategy)
     }
 
     fn is_batchable() -> bool {
@@ -770,7 +954,6 @@ impl<N: Array, V: Variant> certificate::Roster for Scheme<N, V> {
         match &self.role {
             Role::Signer { share, .. } => Some(Membership::Signer(share.index)),
             Role::Verifier { index, .. } => index.map(Membership::Member),
-            Role::CertificateVerifier { .. } => None,
         }
     }
 
@@ -1320,9 +1503,6 @@ mod tests {
                 .is_none()
         );
         assert_eq!(verifier.me(), None);
-        let certificate_verifier =
-            Scheme::<V>::certificate_verifier(NAMESPACE, *verifier.identity());
-        assert_eq!(certificate_verifier.me(), None);
         for scheme in &schemes {
             let Some(Membership::Signer(signer)) = scheme.me() else {
                 panic!("signer must report signing membership");
@@ -1906,61 +2086,82 @@ mod tests {
 
         let certificate_verifier =
             Scheme::<V>::certificate_verifier(NAMESPACE, *schemes[0].identity());
-        assert!(
-            certificate_verifier
-                .sign(Subject::Finalize {
-                    proposal: &proposal,
-                })
-                .is_none(),
-            "certificate verifier should not produce votes"
-        );
+        assert_eq!(certificate_verifier.identity(), schemes[0].identity());
+
+        // It verifies a certificate, alone and in a batch, as the scheme does.
+        let subject = Subject::Finalize {
+            proposal: &proposal,
+        };
         assert!(certificate_verifier.verify_certificate::<_, Sha256Digest>(
             &mut test_rng(),
-            Subject::Finalize {
-                proposal: &proposal,
-            },
+            subject,
             &certificate,
             &Sequential,
         ));
+        assert!(
+            certificate_verifier.verify_certificates::<_, Sha256Digest, _>(
+                &mut test_rng(),
+                non_empty![(subject, &certificate)],
+                &Sequential,
+            )
+        );
+
+        // It rejects a certificate for another subject, and one under another group key.
+        let other = Subject::Notarize {
+            proposal: &proposal,
+        };
+        assert!(!certificate_verifier.verify_certificate::<_, Sha256Digest>(
+            &mut test_rng(),
+            other,
+            &certificate,
+            &Sequential,
+        ));
+        assert!(
+            !certificate_verifier.verify_certificates::<_, Sha256Digest, _>(
+                &mut test_rng(),
+                non_empty![(subject, &certificate), (other, &certificate)],
+                &Sequential,
+            )
+        );
+        let (unrelated, _) = setup_signers::<V>(4, 38);
+        let stranger = Scheme::<V>::certificate_verifier(NAMESPACE, *unrelated[0].identity());
+        assert!(!stranger.verify_certificate::<_, Sha256Digest>(
+            &mut test_rng(),
+            subject,
+            &certificate,
+            &Sequential,
+        ));
+
+        // It verifies the seed of the certificate, and yields it from a finalization it types.
+        let finalization = Finalization::<super::CertificateVerifier<ed25519::PublicKey, V>, _> {
+            proposal: proposal.clone(),
+            certificate: certificate.clone(),
+        };
+        let seed = finalization.seed();
+        assert!(certificate_verifier.verify_seed(&seed));
+        assert!(seed.verify(&schemes[0]));
+        assert!(!stranger.verify_seed(&seed));
+
+        // It decodes and bounds certificates as the scheme does.
+        type Verifier<V> = super::CertificateVerifier<ed25519::PublicKey, V>;
+        assert_eq!(
+            Verifier::<V>::max_certificate_size(4),
+            Scheme::<V>::max_certificate_size(4)
+        );
+        assert_eq!(Verifier::<V>::is_batchable(), Scheme::<V>::is_batchable());
+        for cfg in [
+            certificate_verifier.certificate_codec_config(),
+            <Verifier<V> as certificate::UnboundedCodec>::certificate_codec_config_unbounded(),
+        ] {
+            let decoded = Certificate::<V>::decode_cfg(certificate.encode(), &cfg);
+            assert_eq!(decoded.unwrap(), certificate);
+        }
     }
 
     #[test]
     fn test_certificate_verifier_accepts_certificates() {
         certificate_verifier_accepts_certificates::<MinPk>();
         certificate_verifier_accepts_certificates::<MinSig>();
-    }
-
-    fn certificate_verifier_panics_on_vote<V: Variant>() {
-        let (schemes, _) = setup_signers::<V>(4, 37);
-        let certificate_verifier =
-            Scheme::<V>::certificate_verifier(NAMESPACE, *schemes[0].identity());
-        let proposal = sample_proposal(Epoch::new(0), View::new(15), 8);
-        let vote = schemes[1]
-            .sign(Subject::Finalize {
-                proposal: &proposal,
-            })
-            .unwrap();
-
-        certificate_verifier.verify_attestation::<_, Sha256Digest>(
-            &mut test_rng(),
-            Subject::Finalize {
-                proposal: &proposal,
-            },
-            &vote,
-            &Sequential,
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "can only be called for signer and verifier")]
-    fn test_certificate_verifier_panics_on_vote_min_pk() {
-        certificate_verifier_panics_on_vote::<MinPk>();
-    }
-
-    #[test]
-    #[should_panic(expected = "can only be called for signer and verifier")]
-    fn test_certificate_verifier_panics_on_vote_min_sig() {
-        certificate_verifier_panics_on_vote::<MinSig>();
     }
 
     fn verify_certificate_returns_seed_randomness<V: Variant>() {
@@ -2169,11 +2370,10 @@ mod tests {
 
     fn encrypt_with_identity_returns_error<V: Variant>() {
         let mut rng = test_rng();
-        let verifier = Scheme::<V>::certificate_verifier(NAMESPACE, V::Public::zero());
         let target = Round::new(Epoch::new(333), View::new(10));
 
         assert!(matches!(
-            verifier.encrypt(&mut rng, target, [0u8; 32]),
+            encrypt::<_, V>(&mut rng, V::Public::zero(), NAMESPACE, target, [0u8; 32]),
             Err(tle::Error::InvalidPublicKey)
         ));
     }

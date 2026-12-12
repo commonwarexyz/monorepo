@@ -6,10 +6,10 @@ use crate::{
     config::{NetworkConfig, NodeConfig, Oracle},
     types::{
         self, BACKFILL_CHANNEL, BLOCKS_PER_EPOCH, BROADCAST_CHANNEL, Block, CERTIFICATE_CHANNEL,
-        DKG_CHANNEL, DKG_PROBE_CHANNEL, DynamicProvider, IO_BUFFER_SIZE, ITEMS_PER_SECTION,
-        LogReporter, MAILBOX_SIZE, MAX_PARTICIPANTS, MAX_SUPPORTED_MODE, MESSAGE_RATE, NAMESPACE,
-        PAGE_CACHE_SIZE, PAGE_SIZE, Participants, Partition, QMDB_CHANNEL, RESOLVER_CHANNEL,
-        REVEAL, Registrar, SHARING_MODE, Scheme, Secrets, VOTE_CHANNEL,
+        CertificateVerifier, DKG_CHANNEL, DKG_PROBE_CHANNEL, DynamicProvider, IO_BUFFER_SIZE,
+        ITEMS_PER_SECTION, LogReporter, MAILBOX_SIZE, MAX_PARTICIPANTS, MAX_SUPPORTED_MODE,
+        MESSAGE_RATE, NAMESPACE, PAGE_CACHE_SIZE, PAGE_SIZE, Participants, Partition, QMDB_CHANNEL,
+        RESOLVER_CHANNEL, REVEAL, Registrar, SHARING_MODE, Scheme, Secrets, VOTE_CHANNEL,
     },
 };
 use clap::Args;
@@ -421,7 +421,7 @@ fn probe_config<E>(
     oracle: Oracle,
     genesis: &EpochInfo<MinSig, ed25519::PublicKey>,
     plan: &SyncPlan<E, Scheme, Standard<Block>>,
-) -> probe::Config<E, Oracle, Scheme, Standard<Block>, Sequential, Oracle>
+) -> probe::Config<E, Oracle, Scheme, Standard<Block>, Sequential, Oracle, CertificateVerifier>
 where
     E: Spawner + CryptoRng + commonware_storage::Context,
 {

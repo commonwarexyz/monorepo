@@ -158,6 +158,7 @@ use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::Pu
 use commonware_utils::NZUsize;
 use std::num::NonZeroUsize;
 pub type Scheme = bls12381_threshold::Scheme<PublicKey, MinSig>;
+pub type CertificateVerifier = bls12381_threshold::CertificateVerifier<PublicKey, MinSig>;
 
 #[doc(hidden)]
 pub mod application;

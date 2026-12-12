@@ -7171,16 +7171,19 @@ mod tests {
         provider: P,
         application: R,
         buffer: Option<Buf>,
-        start: Start<S, D, Digested<B>>,
+        start: Start<P::Verifier, D, Digested<B>>,
     ) -> (
-        Mailbox<S, Standard<B>>,
+        Mailbox<P::Verifier, Standard<B>>,
         Option<Buf>,
         RecordingResolver,
         commonware_runtime::Handle<()>,
     )
     where
         R: Reporter<Activity = Update<B>>,
-        P: Provider<Scope = Epoch, Verifier = S>,
+        P: Provider<
+                Scope = Epoch,
+                Verifier: simplex::scheme::CertificateVerifier<D> + Verifier<Name = PublicKey>,
+            >,
         Buf: crate::simplex::marshal::core::Buffer<Standard<B>, Name = PublicKey>,
     {
         let config = Config {
@@ -7221,7 +7224,7 @@ mod tests {
                 freezer_value_compression: None,
                 ordinal_partition: format!("{partition_prefix}-finalizations-by-height-ordinal"),
                 items_per_section: NZU64!(10),
-                codec_config: S::certificate_codec_config_unbounded(),
+                codec_config: config.provider.certificate_codec_config_unbounded(),
                 replay_buffer: config.replay_buffer,
                 freezer_key_write_buffer: config.key_write_buffer,
                 freezer_value_write_buffer: config.value_write_buffer,
@@ -7272,6 +7275,94 @@ mod tests {
             actor.start_unbuffered(application, (resolver_rx, resolver.clone()))
         };
         (mailbox, buffer, resolver, actor_handle)
+    }
+
+    /// The standard marshal runs on a provider of the group-key verifier, which names no
+    /// participant. It checks a delivered finalization against the group key alone.
+    ///
+    /// ```text
+    ///   another group   --finalization, block-->  marshal on the group key  --> invalid
+    ///   the group       --finalization, block-->  marshal on the group key  --> application
+    /// ```
+    #[test_traced("WARN")]
+    fn test_standard_runs_on_group_key_verifier() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|mut context| async move {
+            // Two groups finalize the same block.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let Fixture { schemes: other, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            assert_ne!(schemes[0].identity(), other[0].identity());
+            let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
+            let height = Height::new(1);
+            let block = make_raw_block(genesis.digest(), height, 100);
+            let proposal = Proposal::new(
+                Round::new(Epoch::zero(), View::new(1)),
+                View::zero(),
+                block.digest(),
+            );
+            let finalization =
+                StandardHarness::make_finalization(proposal.clone(), &schemes, QUORUM);
+            let forged = StandardHarness::make_finalization(proposal, &other, QUORUM);
+
+            // Start marshal on the group key of the first group.
+            let application = Application::<B>::default();
+            let (mailbox, _buffer, resolver, _handle) = start_standard_actor(
+                context.child("validator"),
+                "group-key-verifier",
+                ConstantProvider::new(S::certificate_verifier(NAMESPACE, *schemes[0].identity())),
+                application.clone(),
+                Some(RecordingBuffer::default()),
+                Start::Genesis(genesis),
+            )
+            .await;
+            let deliver = |finalization: &Finalization<S, D>| {
+                let (response, response_rx) = oneshot::channel();
+                assert!(
+                    resolver
+                        .enqueue(handler::Message::Deliver {
+                            delivery: Delivery {
+                                key: handler::Key::Finalized { height },
+                                subscribers: NonEmptyVec::new((
+                                    handler::Annotation::Finalized(handler::Finalized::ByHeight {
+                                        height
+                                    }),
+                                    tracing::Span::none(),
+                                )),
+                            },
+                            value: (finalization.clone(), block.clone()).encode(),
+                            response,
+                        })
+                        .accepted()
+                );
+                response_rx
+            };
+
+            // The other group's certificate does not verify against the group key.
+            assert_eq!(
+                deliver(&forged).await.expect("delivery response missing"),
+                Outcome::Invalid
+            );
+            assert!(mailbox.get_finalization(height).await.is_none());
+            assert!(application.tip().is_none());
+
+            // The group's own certificate verifies, and the application receives the block.
+            assert_eq!(
+                deliver(&finalization)
+                    .await
+                    .expect("delivery response missing"),
+                Outcome::Resolved(Resolution::Complete)
+            );
+            while application.tip() != Some((height, block.digest())) {
+                reschedule().await;
+            }
+            let kept = mailbox
+                .get_finalization(height)
+                .await
+                .expect("the finalization must be stored");
+            assert_eq!(kept.proposal, finalization.proposal);
+        });
     }
 
     #[test_traced("WARN")]

@@ -66,6 +66,9 @@ use tracing::info;
 
 /// Threshold certificate scheme used for consensus votes and certificates.
 pub type Scheme = simplex::scheme::bls12381_threshold::vrf::Scheme<ed25519::PublicKey, MinSig>;
+/// Verifier of the certificates of every epoch, built from the group key the reshares keep.
+pub type CertificateVerifier =
+    simplex::scheme::bls12381_threshold::vrf::CertificateVerifier<ed25519::PublicKey, MinSig>;
 /// QMDB holding the application state.
 pub type Qmdb<E> = fixed::Db<mmr::Family, E, U64, U64, Sha256, TwoCap, Sequential>;
 /// Shared handle to the application QMDB.
