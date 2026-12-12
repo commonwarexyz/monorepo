@@ -115,7 +115,7 @@ where
 
 /// Discovery phase of the probe actor (see the
 /// [module docs](crate::dkg::probe#protocol)).
-pub(super) struct Discovery<E, M, S, V, T, B>
+pub(super) struct Discovery<E, M, S, V, T, B, C>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
@@ -124,12 +124,13 @@ where
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
     B: Blocker<Name = S::Name>,
+    C: CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
 {
     pub(super) context: ContextCell<E>,
     pub(super) mailbox: ActorReceiver<Message<S, V>>,
     pub(super) manager: M,
     pub(super) bootstrap: Bootstrap<S::Name, <V::ApplicationBlock as ReshareBlock>::Directory>,
-    pub(super) verifier: S,
+    pub(super) verifier: C,
     pub(super) genesis: EpochInfo<
         <V::ApplicationBlock as ReshareBlock>::Variant,
         S::Name,
@@ -147,7 +148,7 @@ where
     pub(super) fallback: Option<Pending<S, V>>,
 }
 
-impl<E, M, S, V, T, B> Discovery<E, M, S, V, T, B>
+impl<E, M, S, V, T, B, C> Discovery<E, M, S, V, T, B, C>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
@@ -156,6 +157,7 @@ where
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
     B: Blocker<Name = S::Name>,
+    C: CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
 {
     /// Runs discovery until shutdown or until it can hand off to [`Service`].
     pub(super) async fn run<BSE, BRE>(

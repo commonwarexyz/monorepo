@@ -23,7 +23,7 @@ mod discovery;
 mod service;
 
 /// Configuration for the DKG probe actor.
-pub struct Config<E, M, S, V, T, B>
+pub struct Config<E, M, S, V, T, B, C = S>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
@@ -32,6 +32,7 @@ where
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
     B: Blocker<Name = S::Name>,
+    C: CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
 {
     /// Runtime context.
     pub context: E,
@@ -47,7 +48,10 @@ where
     /// on a floor paired with info from an older epoch.
     pub floor: Option<Finalization<S, V::Commitment>>,
     /// All-epoch certificate verifier built from the constant BLS identity.
-    pub verifier: S,
+    ///
+    /// It verifies the certificates of `S` and need not be `S`: the scheme of an epoch has a
+    /// roster and may sign, and this verifier holds the group key alone.
+    pub verifier: C,
     /// Public epoch information carried by genesis.
     pub genesis: EpochInfo<
         <V::ApplicationBlock as ReshareBlock>::Variant,
@@ -70,7 +74,7 @@ where
 
 /// Discovers and serves DKG bootstrap material (see the
 /// [module docs](crate::dkg::probe)).
-pub struct Actor<E, M, S, V, T, B>
+pub struct Actor<E, M, S, V, T, B, C = S>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
@@ -79,13 +83,14 @@ where
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
     B: Blocker<Name = S::Name>,
+    C: CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
 {
     context: ContextCell<E>,
     mailbox: ActorReceiver<Message<S, V>>,
     manager: M,
     bootstrap: Bootstrap<S::Name, <V::ApplicationBlock as ReshareBlock>::Directory>,
     floor: Option<Finalization<S, V::Commitment>>,
-    verifier: S,
+    verifier: C,
     genesis: EpochInfo<
         <V::ApplicationBlock as ReshareBlock>::Variant,
         S::Name,
@@ -98,7 +103,7 @@ where
     block_codec_config: <V::ApplicationBlock as Read>::Cfg,
 }
 
-impl<E, M, S, V, T, B> Actor<E, M, S, V, T, B>
+impl<E, M, S, V, T, B, C> Actor<E, M, S, V, T, B, C>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
     M: Manager<Name = S::Name, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
@@ -107,9 +112,10 @@ where
     V::ApplicationBlock: ReshareBlock<PublicKey = S::Name>,
     T: Strategy,
     B: Blocker<Name = S::Name>,
+    C: CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
 {
     /// Creates a probe actor and its mailbox.
-    pub fn new(config: Config<E, M, S, V, T, B>) -> (Self, Mailbox<S, V>) {
+    pub fn new(config: Config<E, M, S, V, T, B, C>) -> (Self, Mailbox<S, V>) {
         let (sender, mailbox) =
             actor_mailbox::new(config.context.child("mailbox"), config.mailbox_size);
         let mailbox_handle = Mailbox::new(sender);
