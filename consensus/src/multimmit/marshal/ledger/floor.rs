@@ -449,6 +449,15 @@ where
                 self.ends.reset(ordinal);
                 self.target = None;
                 self.delivery = super::DeliveryWindow::new(durable.ack.clone());
+                self.finals.reset(
+                    &durable
+                        .ack
+                        .emitted
+                        .iter()
+                        .map(BlockRef::height)
+                        .collect::<Vec<_>>(),
+                );
+                self.finals_dirty = true;
                 self.walk = None;
                 self.hints.iter_mut().for_each(|hint| *hint = None);
                 self.metrics.floors.inc();
