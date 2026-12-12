@@ -715,7 +715,9 @@ impl<'a> World<'a> {
         };
         if let Some(step) = step {
             self.replicas[replica].driver.poll_ready = true;
-            self.queue_effects(replica, step.into_capabilities());
+            let (capabilities, activities) = step.into_parts();
+            self.queue_effects(replica, capabilities);
+            self.replicas[replica].check_reports(&activities);
         }
         self.finish_action(replica, action);
     }
@@ -733,6 +735,12 @@ impl<'a> World<'a> {
         } = directive;
         self.append(replica, &job);
         Self::assert_staged_custody(&release_after_enqueue);
+        for proof in release_after_enqueue
+            .iter()
+            .flat_map(DurableJob::forwarded_proofs)
+        {
+            self.replicas[replica].expose(proof);
+        }
         self.queue_effects(
             replica,
             release_after_enqueue.into_iter().map(Capability::Released),
@@ -928,7 +936,9 @@ impl<'a> World<'a> {
             .machine()
             .work_remaining();
         self.replicas[replica].counters.polls += 1;
-        self.queue_effects(replica, result.into_capabilities());
+        let (capabilities, activities) = result.into_parts();
+        self.queue_effects(replica, capabilities);
+        self.replicas[replica].check_reports(&activities);
     }
 
     fn finish_action(&mut self, replica: usize, action: Action) {
@@ -1408,6 +1418,9 @@ impl<'a> World<'a> {
             .publications
             .retain(|id, _| id.get() <= durable.get());
         let step = state.driver.runner.crash_and_restore().unwrap();
+        // Restoring the journal confirms the entire surviving prefix, including
+        // an append that crashed before its acknowledgement reached the machine.
+        state.driver.acknowledged_cursor = durable;
         assert!(
             step.capabilities()
                 .iter()
@@ -1713,15 +1726,23 @@ impl<'a> World<'a> {
                     runner.offer_da_votes(plane.offer(runner.generation()));
                     continue;
                 }
-                Capability::Acknowledged { .. }
-                | Capability::Retain(_)
-                | Capability::Retire(_)
-                | Capability::Forward(_) => {
-                    // These capabilities mutate only actor-owned resolver/egress state or send
-                    // without a completion. The pure Core world has neither collaborator, so
-                    // execution completes inline here.
+                Capability::Acknowledged { retention, .. } => {
+                    for artifact in retention {
+                        self.replicas[replica].expose(&artifact);
+                    }
                     continue;
                 }
+                Capability::Retain(artifact) => {
+                    self.replicas[replica].expose(&artifact);
+                    continue;
+                }
+                Capability::Forward(requests) => {
+                    for request in requests {
+                        self.replicas[replica].check_forward(request.artifact());
+                    }
+                    continue;
+                }
+                Capability::Retire(_) => continue,
                 Capability::Timer(TimerCommand::View(timer)) => {
                     self.replicas[replica].driver.view_timer = Some(timer);
                     continue;
@@ -1773,7 +1794,6 @@ impl<'a> World<'a> {
                 .insert((job.issued().id(), job.issued().generation()))
         );
 
-        let local = Participant::from_usize(REPLICA_PARTICIPANTS[replica]);
         // A proposal's block and parent are not successor candidates.
         let mut published = Vec::new();
         job.request().visit_retained(|retained| {
@@ -1810,40 +1830,9 @@ impl<'a> World<'a> {
                 }
             }
         }
-        for (slot, artifact) in exposed_local_signatures(effect, local) {
-            let Some(origin) = self.replicas[replica]
-                .signature_oracle
-                .signing_events
-                .get(&artifact)
-            else {
-                assert!(
-                    self.replicas[replica]
-                        .signature_oracle
-                        .externally_injected
-                        .contains(&artifact),
-                    "same-key artifact {artifact:?} was neither locally signed nor fixture-injected"
-                );
-                continue;
-            };
-            assert_eq!(
-                sign(&origin.subject, REPLICA_PARTICIPANTS[replica]).id::<Sha256>(),
-                artifact
-            );
-            assert!(origin.sign.get() <= origin.event_cursor.get());
-            assert!(origin.event_cursor <= origin.covering_cursor);
-            assert!(
-                self.replicas[replica].driver.acknowledged_cursor >= origin.covering_cursor,
-                "artifact {artifact:?} from signing effect {:?} escaped before covering cursor {:?} was acknowledged at {:?}",
-                origin.sign,
-                origin.covering_cursor,
-                self.replicas[replica].driver.acknowledged_cursor,
-            );
-            let prior = self.replicas[replica]
-                .signature_oracle
-                .exposed_signatures
-                .insert(slot, artifact);
-            assert!(prior.is_none_or(|prior| prior == artifact));
-        }
+        publication.visit_retained(|retained| {
+            self.replicas[replica].expose(&retained.to_artifact());
+        });
     }
 
     fn take(
@@ -2157,51 +2146,6 @@ fn publication_rule(artifact: &Artifact<Bls<MinPk>, Digest>) -> PublicationRule 
         Artifact::Nullify(vote) => PublicationRule::OwnMessage(vote.view()),
         Artifact::Lqc(certificate) => PublicationRule::OwnMessage(certificate.view()),
     }
-}
-
-fn exposed_local_signatures(
-    effect: &Capability<Bls<MinPk>, Digest>,
-    local: Participant,
-) -> Vec<(SignatureSlot, ArtifactId<Digest>)> {
-    let Capability::Released(job) = effect else {
-        return Vec::new();
-    };
-    let Some(publication) = job.request().publication() else {
-        return Vec::new();
-    };
-
-    let mut exposed = Vec::new();
-    publication.visit_retained(|retained| {
-        record_local_signature(&mut exposed, &retained.to_artifact(), local);
-    });
-    exposed
-}
-
-fn record_local_signature(
-    exposed: &mut Vec<(SignatureSlot, ArtifactId<Digest>)>,
-    artifact: &Artifact<Bls<MinPk>, Digest>,
-    local: Participant,
-) {
-    if artifact.signer() != Some(local) {
-        return;
-    }
-    let slot = match artifact {
-        Artifact::TransactionBlock(block) => {
-            SignatureSlot::TransactionBlock(block.header().chain(), block.header().height())
-        }
-        Artifact::DaVote(vote) => {
-            SignatureSlot::DaVote(vote.header().chain(), vote.header().height())
-        }
-        Artifact::LeaderBlock(block) => SignatureSlot::Leader(block.view()),
-        Artifact::Vote(vote) => SignatureSlot::Stance(vote.view()),
-        Artifact::NoVote(vote) => SignatureSlot::Stance(vote.view()),
-        Artifact::Nullify(vote) => SignatureSlot::Nullify(vote.view()),
-        Artifact::DaCertificate(_)
-        | Artifact::Vqc(_)
-        | Artifact::Nullification(_)
-        | Artifact::Lqc(_) => return,
-    };
-    exposed.push((slot, artifact.id::<Sha256>()));
 }
 
 /// Derive the exact wire audience and order from the authorized requests. The
@@ -2613,6 +2557,7 @@ fn transaction_order(blocks: usize, reverse: bool) -> Vec<usize> {
     }
 }
 
+mod exposure;
 pub(crate) mod fuzz;
 #[cfg(test)]
 mod tests;

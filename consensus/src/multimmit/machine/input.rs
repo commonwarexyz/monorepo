@@ -252,7 +252,7 @@ impl<S: Scheme, D: Digest> PollResult<S, D> {
     }
 
     /// Consumes the result and separates authoritative capabilities from telemetry.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "mocks"))]
     pub(crate) fn into_parts(self) -> StepParts<S, D> {
         (self.capabilities, self.activities)
     }

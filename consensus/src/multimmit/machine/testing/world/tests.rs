@@ -5,7 +5,11 @@ use super::{
     fuzz::{crash_cut, exercise, exercise_prefix_crash, malformed_completion},
     *,
 };
-use crate::multimmit::machine::testing::{VerifyJobExt as _, fixtures::unsigned_da_certificate};
+use crate::multimmit::{
+    algebra::FinalTips,
+    machine::testing::{VerifyJobExt as _, fixtures::unsigned_da_certificate},
+    types::{Activity, DigestedLeader, FinalityId, LqcProof},
+};
 use commonware_invariants::minifuzz;
 
 #[test]
@@ -47,6 +51,82 @@ fn signing_oracle_detects_missing_or_swapped_directed_votes() {
         Publication::Send(Arc::from([sends[1].clone(), sends[0].clone()]))
     );
     assert_ne!(expected, Publication::Send(Arc::from([sends[0].clone()])));
+}
+
+#[test]
+#[should_panic(expected = "signature escaped before its covering barrier")]
+fn proven_cannot_expose_a_vote_before_its_barrier() {
+    let fixture = Fixture::new(2);
+    let mut world = World::new(&fixture);
+    let codec = fixture.profiles[0].codec();
+    let Artifact::LeaderBlock(block) = &fixture.artifacts[VIEW_ONE_LEADER] else {
+        unreachable!()
+    };
+    let votes = fixture.artifacts[VIEW_ONE_HONEST_VOTES..VIEW_ONE_BYZANTINE_FULL]
+        .iter()
+        .map(|artifact| match artifact {
+            Artifact::Vote(vote) => vote,
+            _ => unreachable!(),
+        });
+    let lqc = symbolic_lqc(block.block().clone(), votes, codec);
+    let id = lqc.id::<Sha256>();
+    let fact = FinalTips::from_lqc::<Sha256, _>(&lqc, codec)
+        .unwrap()
+        .fact(
+            FinalityId::Lqc(id),
+            DigestedLeader::new::<Sha256>(lqc.leader()),
+            codec.view_quorum(),
+            codec,
+        )
+        .unwrap();
+    let report = Activity::Proven {
+        proof: LqcProof::new(id, Arc::new(Artifact::Lqc(lqc))).unwrap(),
+        fact,
+        records: Arc::from([]),
+    };
+
+    let state = &mut world.replicas[0];
+    let first = &fixture.artifacts[VIEW_ONE_HONEST_VOTES];
+    let Artifact::Vote(vote) = first else {
+        unreachable!()
+    };
+    state.signature_oracle.signing_events.insert(
+        first.id::<Sha256>(),
+        SigningOrigin {
+            sign: EffectId::from_cursor(Cursor::new(1)),
+            subject: SignRequest::Vote(vote.body().clone()),
+            event_cursor: Cursor::new(2),
+            covering_cursor: Cursor::new(3),
+        },
+    );
+    state.driver.acknowledged_cursor = Cursor::new(2);
+    state.check_reports(&[report]);
+}
+
+#[test]
+#[should_panic(expected = "producer certificate escaped before its record was durable")]
+fn receipts_need_a_durable_producer_advance() {
+    let fixture = Fixture::new(2);
+    let mut world = World::new(&fixture);
+    let Artifact::TransactionBlock(block) = &fixture.artifacts[FIRST_TRANSACTION_BLOCK] else {
+        unreachable!()
+    };
+    world.replicas[0].check_reports(&[Activity::Receipt {
+        receipt: unsigned_da_certificate(block.header().clone()),
+    }]);
+}
+
+#[test]
+#[should_panic(expected = "producer bypassed durable publication")]
+fn producer_cannot_forward_its_own_certificate() {
+    let fixture = Fixture::new(2);
+    let mut world = World::new(&fixture);
+    let Artifact::TransactionBlock(block) = &fixture.artifacts[FIRST_TRANSACTION_BLOCK] else {
+        unreachable!()
+    };
+    let artifact = Artifact::DaCertificate(unsigned_da_certificate(block.header().clone()));
+    let request = SendRequest::new(Participant::new(1), Arc::new(artifact));
+    world.queue_effects(0, [Capability::Forward(vec![request])]);
 }
 
 fn prefix_crash_plan() -> ReplayPlan {
