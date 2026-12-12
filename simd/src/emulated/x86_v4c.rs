@@ -188,6 +188,11 @@ impl X86V4C for EmulatedX86V4C {
         })
     }
 
+    #[inline]
+    fn u32_broadcast_u32x4(self, value: Self::U32x4) -> Self::U32 {
+        core::array::from_fn(|i| value[i % 4])
+    }
+
     fn u8_gf_mul(self, a: Self::U8, b: Self::U8) -> Self::U8 {
         core::array::from_fn(|i| {
             let mut a = a[i];
@@ -802,6 +807,12 @@ mod tests {
         assert_eq!((kat_out[0], kat_out[1]), (1, 1u64 << 62));
         simd.u64_store(simd.u64_clmul::<0x11>(ka, kb), &mut kat_out);
         assert_eq!((kat_out[0], kat_out[1]), (0x09, 0));
+
+        // 128-bit quad broadcast repeats the four u32 lanes into all four 128-bit groups.
+        let quad = [0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
+        let mut bcast_out = [0u32; 16];
+        simd.u32_store(simd.u32_broadcast_u32x4(simd.u32x4_load(&quad)), &mut bcast_out);
+        assert_eq!(bcast_out, core::array::from_fn(|i| quad[i % 4]));
     }
 
     #[test]

@@ -58,6 +58,26 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
     n.u32x4_store_be(na, &mut native[1..]);
     e.u32x4_store_be(ea, &mut emulated[1..]);
     assert_eq!(native, emulated);
+    assert_eq!(
+        fixed(n, n.u32x4_load_le(&input[1..])),
+        fixed(e, e.u32x4_load_le(&input[1..]))
+    );
+    let mut native_le = input;
+    let mut emulated_le = input;
+    n.u32x4_store_le(na, &mut native_le[1..]);
+    e.u32x4_store_le(ea, &mut emulated_le[1..]);
+    assert_eq!(native_le, emulated_le);
+    assert_eq!(fixed(n, n.u32x4_xor(na, nb)), fixed(e, e.u32x4_xor(ea, eb)));
+    assert_eq!(fixed(n, n.u32x4_unpacklo32(na, nb)), fixed(e, e.u32x4_unpacklo32(ea, eb)));
+    assert_eq!(fixed(n, n.u32x4_unpackhi32(na, nb)), fixed(e, e.u32x4_unpackhi32(ea, eb)));
+    assert_eq!(fixed(n, n.u32x4_unpacklo64(na, nb)), fixed(e, e.u32x4_unpacklo64(ea, eb)));
+    assert_eq!(fixed(n, n.u32x4_unpackhi64(na, nb)), fixed(e, e.u32x4_unpackhi64(ea, eb)));
+    macro_rules! rot4 {
+        ($($k:literal),*) => { $(
+            assert_eq!(fixed(n, n.u32x4_rotate_right::<$k>(na)), fixed(e, e.u32x4_rotate_right::<$k>(ea)));
+        )* };
+    }
+    rot4!(0, 1, 7, 8, 12, 16, 24, 31);
     macro_rules! align {
         ($($offset:literal),*) => { $(
             assert_eq!(fixed(n, n.u32x4_align::<$offset>(na, nb)), fixed(e, e.u32x4_align::<$offset>(ea, eb)));
@@ -73,9 +93,10 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
     macro_rules! shuffle {
         ($($mask:literal),*) => { $(
             assert_eq!(fixed(n, n.u32x4_shuffle::<$mask>(na)), fixed(e, e.u32x4_shuffle::<$mask>(ea)));
+            assert_eq!(fixed(n, n.u32x4_shuffle2::<$mask>(na, nb)), fixed(e, e.u32x4_shuffle2::<$mask>(ea, eb)));
         )* };
     }
-    shuffle!(0, 14, 27, 177, 255);
+    shuffle!(0, 14, 27, 0x88, 0xD6, 0xDD, 0xFA, 177, 255);
     let a: [u8; 65] = u.arbitrary()?;
     let b: [u8; 65] = u.arbitrary()?;
     let na = n.u8_load(&a[1..]);
@@ -511,6 +532,11 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
     assert_eq!(
         words(n, n.u32_unpackhi64(na, nb)),
         words(e, e.u32_unpackhi64(ea, eb))
+    );
+    let q: [u32; 4] = u.arbitrary()?;
+    assert_eq!(
+        words(n, n.u32_broadcast_u32x4(n.u32x4_load(&q))),
+        words(e, e.u32_broadcast_u32x4(e.u32x4_load(&q)))
     );
     let c: [u32; 16] = u.arbitrary()?;
     let nc = n.u32_load(&c);

@@ -2067,6 +2067,7 @@ dependencies = [
  "commonware-bench",
  "commonware-codec",
  "commonware-conformance",
+ "commonware-cryptography-blake3",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2105,6 +2106,20 @@ version = "2026.11.0"
 dependencies = [
  "commonware-macros",
  "commonware-simd",
+ "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-blake3"
+version = "2026.11.0"
+dependencies = [
+ "blake3",
+ "commonware-allocator",
+ "commonware-macros",
+ "commonware-simd",
+ "commonware-utils",
+ "criterion",
+ "rand 0.10.2",
  "zeroize",
 ]
 
