@@ -3,7 +3,7 @@ use super::{
     round::{Round, VerifyRequest},
 };
 use crate::{
-    Viewable,
+    LATENCY, Viewable,
     simplex::{
         Floor, Lookahead, Viewport,
         actors::span::MISSING_SPAN,
@@ -20,7 +20,7 @@ use crate::{
 use commonware_cryptography::{Digest, PublicKey, certificate};
 use commonware_runtime::{
     Clock, Metrics,
-    telemetry::metrics::{Counter, CounterFamily, Gauge, GaugeExt, MetricsExt as _},
+    telemetry::metrics::{Counter, CounterFamily, Gauge, GaugeExt, Histogram, MetricsExt as _},
 };
 use commonware_utils::futures::Aborter;
 use rand_core::CryptoRng;
@@ -201,7 +201,11 @@ pub struct State<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D:
     certification_candidates: BTreeSet<View>,
     outstanding_certifications: BTreeSet<View>,
 
+    /// Whether journal replay has finished. Only later view exits are timed.
+    replayed: bool,
+
     current_view: Gauge,
+    view_latency: Histogram,
     tracked_views: Gauge,
     issuance_window_probes: Counter,
     timeouts: CounterFamily<Timeout>,
@@ -256,6 +260,11 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
 
     pub fn new(context: E, cfg: Config<S, L>) -> Self {
         let current_view = context.gauge("current_view", "current view");
+        let view_latency = context.histogram(
+            "view_latency",
+            "seconds from local view entry to local view exit",
+            LATENCY,
+        );
         let tracked_views = context.gauge("tracked_views", "tracked views");
         let issuance_window_probes = context.counter(
             "issuance_window_probes",
@@ -286,7 +295,9 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             failed_certifications: BTreeSet::new(),
             certification_candidates: BTreeSet::new(),
             outstanding_certifications: BTreeSet::new(),
+            replayed: false,
             current_view,
+            view_latency,
             tracked_views,
             issuance_window_probes,
             timeouts,
@@ -316,6 +327,11 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
                 self.broadcast_finalization(view)
             }
         }
+    }
+
+    /// Marks journal replay complete, so later view exits are timed.
+    pub const fn replayed(&mut self) {
+        self.replayed = true;
     }
 
     /// Returns the epoch managed by this state machine.
@@ -379,6 +395,18 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     fn enter_view(&mut self, view: View) -> bool {
         if view <= self.view {
             return false;
+        }
+
+        let elapsed = self.elapsed_since_entry(self.view);
+        debug_assert!(
+            self.view == GENESIS_VIEW || elapsed.is_some(),
+            "exited view {} must have an entry time",
+            self.view
+        );
+        if self.replayed
+            && let Some(elapsed) = elapsed
+        {
+            self.view_latency.observe(elapsed.as_secs_f64());
         }
 
         let now = self.context.current();

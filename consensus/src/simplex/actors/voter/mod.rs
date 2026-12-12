@@ -97,7 +97,10 @@ mod tests {
         Supervisor as _, deterministic,
         mocks::{DelayedSyncContext, PendingSyncs, next_pending_sync},
         reschedule,
-        telemetry::traces::collector::{RecordedEvents, TraceStorage},
+        telemetry::{
+            metrics::metric_sum,
+            traces::collector::{RecordedEvents, TraceStorage},
+        },
     };
     use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
     use commonware_utils::{
@@ -3433,6 +3436,107 @@ mod tests {
                     },
                 }
             }
+        });
+    }
+
+    /// View exits during journal replay take no latency sample, and a live exit does.
+    #[test_traced("WARN")]
+    fn test_view_latency_skips_replayed_views() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(20));
+        runner.start(|mut context| async move {
+            let n = 5;
+            let quorum = quorum(n);
+            let epoch = Epoch::new(333);
+            let namespace = b"voter_view_latency".to_vec();
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519::fixture(&mut context, &namespace, n);
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let partition = "voter_view_latency".to_string();
+            let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+
+            // Replaying nullifications of views 1 through 3 exits three views.
+            for view in (1..=3).map(View::new) {
+                let (_, nullification) =
+                    build_nullification(&schemes, Round::new(epoch, view), quorum);
+                seed_voter_journal_artifacts(
+                    context.child("seed_journal"),
+                    partition.clone(),
+                    page_cache.clone(),
+                    &schemes[0],
+                    view,
+                    vec![Artifact::Nullification(nullification)],
+                )
+                .await;
+            }
+
+            let (mut mailbox, mut batcher_receiver, _resolver_receiver, _relay, _reporter, _handle) =
+                start_voter_with_floor(
+                    &mut context,
+                    &oracle,
+                    &participants,
+                    &schemes,
+                    RoundRobin::<Sha256>::default(),
+                    VoterFloorStart {
+                        partition,
+                        epoch,
+                        floor: Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
+                        skip_budget: u64::MAX,
+                        page_cache,
+                        certifier: mocks::application::Certifier::Always,
+                    },
+                )
+                .await;
+
+            // The voter updates the batcher only after replay.
+            loop {
+                if let batcher::Message::Update { current, .. } =
+                    batcher_receiver.recv().await.unwrap()
+                {
+                    assert_eq!(current, View::new(4));
+                    break;
+                }
+            }
+            assert_eq!(metric_sum(&context.encode(), "view_latency_count", &[]), 0.0);
+
+            context.sleep(Duration::from_secs(1)).await;
+            let entering = context.current();
+            advance_to_view(
+                &mut mailbox,
+                &mut batcher_receiver,
+                &schemes,
+                quorum,
+                View::new(5),
+            )
+            .await;
+            let metrics = context.encode();
+            assert_eq!(metric_sum(&metrics, "view_latency_count", &[]), 1.0);
+            let replayed = metric_sum(&metrics, "view_latency_sum", &[]);
+            assert!(replayed >= 1.0, "view 4 latency {replayed} must cover the live wait");
+
+            // View 5 is timed from its own entry, which follows `entering`.
+            context.sleep(Duration::from_secs(2)).await;
+            advance_to_view(
+                &mut mailbox,
+                &mut batcher_receiver,
+                &schemes,
+                quorum,
+                View::new(6),
+            )
+            .await;
+            let metrics = context.encode();
+            assert_eq!(metric_sum(&metrics, "view_latency_count", &[]), 2.0);
+            let live_ms =
+                ((metric_sum(&metrics, "view_latency_sum", &[]) - replayed) * 1000.0).round() as u128;
+            let bound_ms = context.current().duration_since(entering).unwrap().as_millis();
+            assert!(
+                (2000..=bound_ms).contains(&live_ms),
+                "view 5 latency {live_ms}ms must lie within [2000, {bound_ms}]ms"
+            );
         });
     }
 
