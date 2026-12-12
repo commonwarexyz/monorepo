@@ -126,6 +126,8 @@ pub(crate) struct Pipeline<S: Scheme, D: Digest> {
     /// only once `acked` reaches this floor, so no fresh signature leaves the process before
     /// its record is durable. Capabilities free of such references release at staging.
     pub(in crate::multimmit::machine) own_exposure: Cursor,
+    /// Later proofs must not overtake a withheld prefix of history records.
+    proven_floor: Cursor,
     /// Publications awaiting their exposure floor, in cursor order.
     pub(in crate::multimmit::machine) deferred_releases: VecDeque<(Cursor, DeferredRelease<S, D>)>,
     /// The identifier of the next batch.
@@ -141,32 +143,44 @@ pub(crate) struct Pipeline<S: Scheme, D: Digest> {
 
 impl<S: Scheme, D: Digest> Pipeline<S, D> {
     pub(super) fn defer(&mut self, release: DeferredRelease<S, D>) {
-        self.deferred_releases
-            .push_back((self.own_exposure, release));
+        self.defer_at(self.own_exposure, release);
+    }
+
+    fn defer_at(&mut self, floor: Cursor, release: DeferredRelease<S, D>) {
+        // A certificate can require its own later record, while the next
+        // aggregate may only depend on a signature in an earlier batch.
+        let queue = &mut self.deferred_releases;
+        if queue.back().is_some_and(|(last, _)| *last > floor) {
+            let index = queue.partition_point(|(cursor, _)| *cursor <= floor);
+            queue.insert(index, (floor, release));
+        } else {
+            queue.push_back((floor, release));
+        }
     }
 
     /// A promotion may wait on a dependency long after its signing turn. Find the
     /// covering batch even if a later signature has since advanced the exposure floor.
-    pub(super) fn report(
+    pub(in crate::multimmit::machine) fn report(
         &mut self,
         floor: Cursor,
         report: Activity<S, D>,
-        ready: &mut Vec<Activity<S, D>>,
-    ) {
-        if floor <= self.acked {
-            ready.push(report);
+    ) -> Option<Activity<S, D>> {
+        let floor = if matches!(report, Activity::Proven { .. }) {
+            self.proven_floor = self.proven_floor.max(floor);
+            self.proven_floor
         } else {
-            self.hold_report(floor, report);
+            floor
+        };
+        if floor <= self.acked {
+            return Some(report);
         }
-    }
-
-    pub(crate) fn hold_report(&mut self, floor: Cursor, report: Activity<S, D>) {
         let batch = self
             .staged
             .iter_mut()
             .find(|batch| batch.job.last_cursor() >= floor)
             .expect("a pending signature has a covering batch");
         batch.reports.push(report);
+        None
     }
 
     pub(super) const fn new() -> Self {
@@ -175,6 +189,7 @@ impl<S: Scheme, D: Digest> Pipeline<S, D> {
             acked: Cursor::zero(),
             last_barrier: None,
             own_exposure: Cursor::zero(),
+            proven_floor: Cursor::zero(),
             deferred_releases: VecDeque::new(),
             next_barrier: 0,
             da_vote_reserved_through: Cursor::zero(),
@@ -294,13 +309,16 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             // Peers retire their DA-vote publications once they hold the certificate, and only the
             // producer can rebuild it from those votes. Releasing it before its record is durable
             // could leave the network certified above a producer that crashed without the record.
-            self.pipeline
-                .deferred_releases
-                .push_back((cursor, DeferredRelease::Outbox(id)));
+            self.pipeline.defer_at(cursor, DeferredRelease::Outbox(id));
             return StagedRelease {
                 urgent: true,
                 release_after_enqueue: None,
             };
+        }
+        if matches!(event.change(), Change::ArtifactForwarded { .. }) {
+            // Enqueue is mandatory even when an older signature has not synced.
+            // Check the second condition when issuing this batch.
+            return release(self.release_outbox_job(id));
         }
         let me = match self.profile.role() {
             Role::Validator(participant) => Some(participant),
@@ -313,15 +331,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .get(&id)
             .is_some_and(|entry| entry.publication().references_own_signature(me));
         if referenced && self.pipeline.own_exposure > self.pipeline.acked {
-            // Resolver custody exposes the same bytes as the publication.
-            if let Change::ArtifactForwarded { artifact, .. } = event.change() {
-                self.pipeline
-                    .defer(DeferredRelease::Retain(Arc::clone(artifact)));
-            }
             self.pipeline.defer(DeferredRelease::Outbox(id));
             release(None)
-        } else if matches!(event.change(), Change::ArtifactForwarded { .. }) {
-            release(self.release_outbox_job(id))
         } else {
             self.release_outbox([id], capabilities);
             release(None)
@@ -553,6 +564,29 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         retention.extend(publication.artifacts().cloned());
     }
 
+    /// An independent peer proof travels with its append. A local proof that
+    /// still needs a sync transfers both custody and send to the covering ack.
+    fn forward_on_enqueue(&mut self, release: &DurableJob<S, H::Digest>) -> bool {
+        let id = release.issued().id();
+        let Some(ids) = self.durable.effect_ids.get(&id) else {
+            // A later staged transition already retired this forward.
+            return false;
+        };
+        let floor = self.exposure_floor(ids[0]);
+        if floor <= self.pipeline.acked {
+            return true;
+        }
+        let DurableEffect::Publish(publication) = release.request() else {
+            unreachable!("only forwards travel with an append")
+        };
+        for artifact in publication.artifacts() {
+            self.pipeline
+                .defer_at(floor, DeferredRelease::Retain(Arc::clone(artifact)));
+        }
+        self.pipeline.defer_at(floor, DeferredRelease::Outbox(id));
+        false
+    }
+
     pub(crate) fn emit_staged(&mut self) -> Capabilities<S, H::Digest> {
         let Some(index) = self.next_staged_index() else {
             return Capabilities::new();
@@ -565,8 +599,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         else {
             unreachable!("the selected batch is staged");
         };
-        let releases = std::mem::take(release_after_enqueue);
+        let mut releases = std::mem::take(release_after_enqueue);
         let job = batch.job.clone();
+        if self.pipeline.own_exposure > self.pipeline.acked {
+            releases.retain(|release| self.forward_on_enqueue(release));
+        }
         let (persist, acknowledgement) = self.freeze_persistence(job, releases);
         self.pipeline.staged[index].phase = BatchPhase::Issued(acknowledgement);
         vec![Capability::Journal(persist)]
@@ -738,7 +775,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
         let mut activities = Vec::with_capacity(ready.len());
         for (_, artifact_id, artifact) in ready {
-            self.push_acceptance(artifact_id, artifact, &mut activities);
+            // Recovered artifacts all belong to the durable prefix.
+            activities.push(Activity::ProtocolAccepted {
+                artifact_id,
+                artifact,
+            });
         }
         // Recovery never reports, so a restarted engine reports the history of the leaders its
         // retained state still proves once more.

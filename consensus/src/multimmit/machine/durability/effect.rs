@@ -678,7 +678,6 @@ impl<S: Scheme, D: Digest> DurableJob<S, D> {
     }
 
     /// Returns the stable idempotency identifier and the generation issuing this attempt.
-    #[cfg(any(test, feature = "mocks"))]
     pub(crate) const fn issued(&self) -> Issued<EffectId> {
         self.issued
     }

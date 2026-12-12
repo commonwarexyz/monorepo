@@ -998,7 +998,12 @@ fn with_ready_journal(hold_signing: bool, check: impl AsyncFnOnce(ReadyFixture))
             hooks,
             machine,
         };
+        // Stop as soon as the witness is present. Another view can fill the
+        // staging window and strand a synthetic input outside Live's correlation map.
         for view in 1..=3 {
+            if driver.persistence.ledger().outstanding() >= 3 {
+                break;
+            }
             let artifact = Artifact::Nullification(committee.nullification(View::new(view)))
                 .identify::<Sha256>(&mut Vec::new());
             let bytes = artifact.id.encode_size() + artifact.artifact.encode_size();
@@ -1010,6 +1015,7 @@ fn with_ready_journal(hold_signing: bool, check: impl AsyncFnOnce(ReadyFixture))
                     .unwrap();
             }
         }
+        assert!(!driver.machine.has_pending_inputs());
         let appended = driver.persistence.ledger().outstanding();
         assert!(
             appended >= 3,

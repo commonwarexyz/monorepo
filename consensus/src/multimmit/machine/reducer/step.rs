@@ -618,13 +618,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             return (Vec::new(), self.placement.take_halts());
         }
         let mut accepted = take(&mut self.store.newly_ready);
-        accepted.retain(|(_, id, _)| {
-            self.store
-                .artifacts
-                .get(id)
-                .is_some_and(|entry| matches!(entry.state, ArtifactState::Ready))
-        });
-        accepted.sort_unstable_by_key(|(observation, id, _)| (*observation, *id));
+        accepted.sort_unstable();
         let mut activities = Vec::with_capacity(accepted.len() + updates.len() + histories.len());
         let placed = self.place_facts(&histories, &updates);
         let mut certified = Vec::new();
@@ -639,23 +633,30 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 FinalityUpdate::Certified(fact, proof) => certified.push((fact, proof)),
             }
         }
-        for (_, artifact_id, artifact) in accepted {
-            self.push_acceptance(artifact_id, artifact, &mut activities);
+        for (_, artifact_id) in accepted {
+            let Some(entry) = self.store.artifacts.get(&artifact_id) else {
+                continue;
+            };
+            if matches!(entry.state, ArtifactState::Ready) {
+                let floor = entry.local_exposure.unwrap_or(self.pipeline.acked);
+                let activity = Activity::ProtocolAccepted {
+                    artifact_id,
+                    artifact: Arc::clone(&entry.artifact),
+                };
+                activities.extend(self.pipeline.report(floor, activity));
+            }
         }
         activities.extend(histories.into_iter().map(history_accepted));
         activities.extend(placed);
         for (fact, proof) in certified {
             let records = self.placement.proven(proof.lqc().leader().history());
-            let floor = self.report_floor(ArtifactId::new(proof.id().get()));
-            self.pipeline.report(
-                floor,
-                Activity::Proven {
-                    proof,
-                    fact,
-                    records,
-                },
-                &mut activities,
-            );
+            let floor = self.exposure_floor(ArtifactId::new(proof.id().get()));
+            let activity = Activity::Proven {
+                proof,
+                fact,
+                records,
+            };
+            activities.extend(self.pipeline.report(floor, activity));
         }
         (activities, self.placement.take_halts())
     }
@@ -748,7 +749,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         placed
     }
 
-    fn report_floor(&self, id: ArtifactId<H::Digest>) -> Cursor {
+    pub(super) fn exposure_floor(&self, id: ArtifactId<H::Digest>) -> Cursor {
         // A proof can outlive its cache entry in the same drain. In that case
         // conservatively cover all local signatures staged before this report.
         self.store
@@ -757,23 +758,6 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .map_or(self.pipeline.own_exposure, |entry| {
                 entry.local_exposure.unwrap_or(self.pipeline.acked)
             })
-    }
-
-    pub(super) fn push_acceptance(
-        &mut self,
-        artifact_id: ArtifactId<H::Digest>,
-        artifact: Arc<Artifact<S, H::Digest>>,
-        activities: &mut Vec<Activity<S, H::Digest>>,
-    ) {
-        let floor = self.report_floor(artifact_id);
-        self.pipeline.report(
-            floor,
-            Activity::ProtocolAccepted {
-                artifact_id,
-                artifact,
-            },
-            activities,
-        );
     }
 
     fn discard_activities(&mut self) {

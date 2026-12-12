@@ -778,6 +778,93 @@ fn receipt_reports_follow_the_covering_signature_barrier() {
 }
 
 #[test]
+fn forwarding_requires_both_enqueue_and_local_signature_coverage() {
+    for local in [false, true] {
+        let (mut machine, signed) = unacknowledged_proposal();
+        let signature = signed.persist_job();
+        let proposed = leader(&machine, 1);
+        let messages = [ViewMessage::Vote(view_vote(&machine, &proposed, 0))];
+        let proof = Artifact::Vqc(vqc(&machine, proposed, &messages));
+        let id = proof.id::<Sha256>();
+        let observed = observe(&mut machine, proof.clone());
+        if local {
+            // Model a local promotion at the same observation as this peer copy.
+            machine.store.artifacts.get_mut(&id).unwrap().local_exposure =
+                Some(signature.last_cursor());
+        }
+        let forwarded = machine.verify(&observed, true, Until::CursorAdvance);
+        let directive = forwarded.persist_directive();
+        assert!(directive.job.previous() >= signature.last_cursor());
+        let contains_proof = |job: &DurableJob<Bls<MinPk>, Digest>| {
+            job.request()
+                .broadcast_one()
+                .is_some_and(|artifact| artifact.as_ref() == &proof)
+        };
+        assert_eq!(
+            directive.release_after_enqueue.iter().any(contains_proof),
+            !local
+        );
+        assert_eq!(
+            directive
+                .staged_retention
+                .iter()
+                .any(|a| a.as_ref() == &proof),
+            !local
+        );
+        let ack = machine.persist(&signature, Until::Step);
+        let custody = ack.capabilities().iter().position(
+            |cap| matches!(cap, Capability::Retain(artifact) if artifact.as_ref() == &proof),
+        );
+        let sent = ack
+            .capabilities()
+            .iter()
+            .position(|cap| matches!(cap, Capability::Released(job) if contains_proof(job)));
+        assert_eq!(sent.is_some(), local);
+        if let Some(sent) = sent {
+            assert!(custody.is_some_and(|index| index < sent));
+        }
+    }
+}
+
+#[test]
+fn a_peer_proof_cannot_overtake_an_earlier_withheld_history() {
+    let (mut machine, signed) = unacknowledged_proposal();
+    let signature = signed.persist_job();
+    let mut ids = Vec::new();
+    for view in [3, 4] {
+        let proposed = leader(&machine, view);
+        let votes = (0..machine.profile().codec().participants() as u32)
+            .map(|signer| view_vote(&machine, &proposed, signer))
+            .collect::<Vec<_>>();
+        let proof = Artifact::Lqc(lqc(&machine, proposed, &votes));
+        let id = proof.id::<Sha256>();
+        ids.push(id.get());
+        let observed = observe(&mut machine, proof);
+        if view == 3 {
+            machine.store.artifacts.get_mut(&id).unwrap().local_exposure =
+                Some(signature.last_cursor());
+        }
+        let verified = machine.verify(&observed, true, Until::CursorAdvance);
+        assert!(
+            !verified
+                .activities()
+                .iter()
+                .any(|activity| matches!(activity, Activity::Proven { .. }))
+        );
+    }
+    let ack = machine.persist(&signature, Until::Step);
+    let reported = ack
+        .activities()
+        .iter()
+        .filter_map(|activity| match activity {
+            Activity::Proven { proof, .. } => Some(proof.id().get()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reported, ids);
+}
+
+#[test]
 fn resolver_retention_defers_to_the_signature_exposure_floor() {
     let (mut machine, completed) = unacknowledged_proposal();
     let signature_barrier = completed.persist_job();
@@ -813,6 +900,69 @@ fn resolver_retention_defers_to_the_signature_exposure_floor() {
             if artifact == &proof)
         }),
         "the exact signature floor releases custody before the proof metadata is synced"
+    );
+}
+
+#[test]
+fn generation_ack_reissues_only_recovered_publications() {
+    let (mut machine, signed) = unacknowledged_proposal();
+    let prior = signed.persist_job();
+    machine.persist(&prior, Until::Step);
+    let mut restored =
+        TestMachine::restore(machine.profile().clone(), machine.live_snapshot_for_test()).unwrap();
+    let start = restored.step(Input::RecoveryComplete).unwrap();
+    let generation = start.persist_job();
+
+    // A live signing may complete before the generation barrier. Its
+    // reservation and signed event can share a later batch.
+    let proposed = leader(&restored, 3);
+    let reservation = restored
+        .reserve_test_effect(DurableEffect::sign(SignRequest::LeaderBlock(
+            proposal_request(proposed.clone()),
+        )))
+        .unwrap();
+    let signing = sign_job(&reservation);
+    let completed = restored
+        .step(Input::EffectCompleted(EffectCompletion::signed(
+            signing.issued(),
+            vec![Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
+                proposed,
+                attestation(0),
+            )))],
+        )))
+        .unwrap();
+    let staged = restored.settle(completed, Until::Persist);
+    let current = staged.persist_job();
+    assert!(current.last_cursor() > generation.last_cursor());
+    let replayed = restored.persist(&generation, Until::Step);
+    let proposals = |step: &crate::multimmit::machine::input::Step<Bls<MinPk>, Digest>| {
+        step.capabilities()
+            .iter()
+            .filter_map(durable_job)
+            .filter(|job| job.request().proposal().is_some())
+            .map(|job| job.issued().id())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        proposals(&replayed),
+        vec![EffectId::from_cursor(prior.last_cursor())]
+    );
+    assert!(
+        !replayed
+            .activities()
+            .iter()
+            .any(|a| matches!(a, Activity::ProtocolAccepted { .. }))
+    );
+    let published = restored.persist(&current, Until::Step);
+    assert_eq!(
+        proposals(&published),
+        vec![EffectId::from_cursor(current.last_cursor())]
+    );
+    assert!(
+        published
+            .activities()
+            .iter()
+            .any(|a| matches!(a, Activity::ProtocolAccepted { .. }))
     );
 }
 
