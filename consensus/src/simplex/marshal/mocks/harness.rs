@@ -59,6 +59,7 @@ use commonware_runtime::{
     telemetry::metrics::{
         MetricsExt as _,
         histogram::{Buckets, Timed},
+        metric_sum,
     },
 };
 use commonware_storage::{
@@ -3350,6 +3351,22 @@ pub fn ack_pipeline_backlog<H: TestHarness>() {
         assert!(!application.blocks().contains_key(&Height::new(4)));
         assert!(!application.blocks().contains_key(&Height::new(5)));
 
+        // Each acknowledged block adds its encoded size, and a pending or held block adds nothing.
+        let assert_processed_bytes = || {
+            let pending = application.pending_ack_heights();
+            let processed: usize = application
+                .blocks()
+                .iter()
+                .filter(|(height, _)| !pending.contains(height))
+                .map(|(_, block)| block.encode_size())
+                .sum();
+            assert_eq!(
+                metric_sum(&context.encode(), "finalized_block_bytes_total", &[]),
+                processed as f64
+            );
+        };
+        assert_processed_bytes();
+
         // Releasing acks should preserve FIFO order and allow further dispatch.
         for expected in 1..=5 {
             let expected = Height::new(expected);
@@ -3366,6 +3383,10 @@ pub fn ack_pipeline_backlog<H: TestHarness>() {
         while application.blocks().len() < 5 || !application.pending_ack_heights().is_empty() {
             context.sleep(Duration::from_millis(10)).await;
         }
+        while parse_processed_height(&context.encode()) != Some(5) {
+            context.sleep(Duration::from_millis(10)).await;
+        }
+        assert_processed_bytes();
     });
 }
 
