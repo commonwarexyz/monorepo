@@ -362,8 +362,9 @@ claims do not enter it.
 6. Each eligible header stages one durable producer-header signing reservation. The signature may be
    computed in parallel with journal I/O, but neither signature nor header may leave private process
    memory until the covering durable prefix is acknowledged.
-7. After acknowledgement, signing completion self-admits the header and installs stable block-relay
-   and header-publication obligations. Relay acceptance may order the first attempts, but volatile
+7. Signing completion immediately self-admits the header and stages stable block-relay and
+   header-publication obligations. Acknowledgement of the signed event releases the full report
+   and the publication. Relay acceptance may order the first attempts, but volatile
    transport feedback never retires either obligation. Only a later durable semantic successor,
    such as a covering DA certificate, retires an obligation.
 
@@ -494,7 +495,7 @@ record, and a lost send is repeated at a later view entry.
    durable signing/publication choice. The parent is included with the proposal exactly when the
    receiver cannot rely on an earlier transmission of that same V-QC; selecting an updated V-QC
    requires transmitting it.
-5. A proposal becomes externally visible only after its signing reservation is durable.
+5. A proposal becomes externally visible only after the journal acknowledges its signed event.
 6. With `Tuning::min_view_duration` set, a leader begins its proposal only after its pace timer
    for the view fires (`Input::PaceFired`). The timer is armed at view entry and is volatile:
    recovery re-arms it for the view it re-enters. It is local policy that voters neither enforce nor
