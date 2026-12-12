@@ -6,6 +6,9 @@ mod executors;
 #[cfg(test)]
 mod extensions;
 pub(crate) mod fixtures;
+pub(crate) mod inline;
+#[cfg(test)]
+pub(crate) mod signing;
 pub(crate) mod world;
 
 #[cfg(test)]

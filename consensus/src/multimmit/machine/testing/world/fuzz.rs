@@ -12,8 +12,8 @@
 //! | 8 onward | when present, up to 40 four-byte opcodes for [`World::apply_encoded`], applied to a separate world before the scenario runs |
 
 use super::{
-    Action, CompletionOrder, Fixture, MalformedCompletion, REPLICAS, ReplayPlan, ReplicaKnobs,
-    Scenario, World, order,
+    Action, ActionKind, CompletionOrder, Fixture, MalformedCompletion, REPLICAS, ReplayPlan,
+    ReplicaKnobs, Scenario, World, order,
 };
 use crate::{
     multimmit::{
@@ -71,80 +71,59 @@ impl World<'_> {
         self.fuzz_coordinate = Some((step, encoded));
 
         let action = match encoded[0] {
-            b'p' if self.replicas[replica].driver.poll_ready => Some(Action::Poll { replica }),
+            b'p' if self.replicas[replica].driver.poll_ready => Some(Action::new(replica, ActionKind::Poll)),
             b'd' if self.replicas[replica].driver.runner.inspect().is_live() => {
-                Some(Action::Deliver { replica, artifact })
+                Some(Action::new(replica, ActionKind::Deliver { artifact }))
             }
-            b'D' if self.replicas[replica].driver.runner.inspect().is_live() => Some(Action::DeliverPair {
-                replica,
-                artifacts: [artifact, (artifact + 1) % self.fixture.artifacts.len()],
-            }),
-            b'q' if self.replicas[replica].driver.runner.inspect().is_live() => Some(Action::DeliverPair {
-                replica,
-                artifacts: [artifact, artifact],
-            }),
-            b'v' if self.has(replica, Capability::is_verify) => Some(Action::Verify {
-                replica,
-                order,
-                valid: true,
-            }),
-            b'x' if self.has(replica, Capability::is_verify) => Some(Action::Verify {
-                replica,
-                order,
-                valid: false,
-            }),
+            b'D' if self.replicas[replica].driver.runner.inspect().is_live() => Some(Action::new(replica, ActionKind::DeliverPair { artifacts: [artifact, (artifact + 1) % self.fixture.artifacts.len()] })),
+            b'q' if self.replicas[replica].driver.runner.inspect().is_live() => Some(Action::new(replica, ActionKind::DeliverPair { artifacts: [artifact, artifact] })),
+            b'v' if self.has(replica, Capability::is_verify) => Some(Action::new(replica, ActionKind::Verify { order,
+                valid: true })),
+            b'x' if self.has(replica, Capability::is_verify) => Some(Action::new(replica, ActionKind::Verify { order,
+                valid: false })),
             b'm' if self.can_malformed(replica, malformed) => {
-                Some(Action::MalformedVerify {
-                    replica,
-                    kind: malformed,
-                })
+                Some(Action::new(replica, ActionKind::MalformedVerify { kind: malformed }))
             }
-            b's' if self.has(replica, Capability::is_journal) => Some(Action::Persist { replica }),
-            b'a' if self.has(replica, Capability::is_journal) => Some(Action::CrashAfterAppend { replica }),
-            b'c' => Some(Action::CrashAndRestore { replica }),
+            b's' if self.has(replica, Capability::is_journal) => Some(Action::new(replica, ActionKind::Persist)),
+            b'a' if self.has(replica, Capability::is_journal) => Some(Action::new(replica, ActionKind::CrashAfterAppend)),
+            b'c' => Some(Action::new(replica, ActionKind::CrashAndRestore)),
             b'k' if self.has(replica, Capability::is_journal) => {
-                self.apply(Action::Persist { replica });
-                Some(Action::CrashAndRestore { replica })
+                self.apply(Action::new(replica, ActionKind::Persist));
+                Some(Action::new(replica, ActionKind::CrashAndRestore))
             }
             b't' if self.replicas[replica].driver.view_timer.is_some() => {
-                Some(Action::FireTimer { replica })
+                Some(Action::new(replica, ActionKind::FireTimer))
             }
             b'T' if self.replicas[replica].driver.production_timer.is_some() => {
-                Some(Action::FireProductionTimer { replica })
+                Some(Action::new(replica, ActionKind::FireProductionTimer))
             }
             b'w' if self.replicas[replica].driver.runner.inspect().is_live() => {
-                Some(Action::ProducerWake { replica })
+                Some(Action::new(replica, ActionKind::ProducerWake))
             }
-            b'b' if self.has(replica, Capability::is_build) => Some(Action::Build {
-                replica,
-                empty: false,
-            }),
-            b'B' if self.has(replica, Capability::is_build) => Some(Action::Build {
-                replica,
-                empty: true,
-            }),
-            b'u' if self.has(replica, Capability::is_custody) => Some(Action::Custody { replica, order }),
+            b'b' if self.has(replica, Capability::is_build) => Some(Action::new(replica, ActionKind::Build { empty: false })),
+            b'B' if self.has(replica, Capability::is_build) => Some(Action::new(replica, ActionKind::Build { empty: true })),
+            b'u' if self.has(replica, Capability::is_custody) => Some(Action::new(replica, ActionKind::Custody { order })),
             b'r'
                 if self.replicas[replica].driver.pending.iter().any(|effect| {
                     matches!(effect, Capability::Resolver(ResolverCommand::Resolve(job)) if self.fixture.resolution(job.view()).is_some())
                 }) =>
             {
-                Some(Action::Resolve { replica })
+                Some(Action::new(replica, ActionKind::Resolve))
             }
             b'C' if self.has(replica, Capability::is_resolver_control) => {
-                Some(Action::HandleResolutionEffect { replica })
+                Some(Action::new(replica, ActionKind::HandleResolutionEffect))
             }
-            b'g' if self.has(replica, Capability::is_aggregate_vqc) => Some(Action::AggregateVqc { replica, order }),
-            b'G' if self.has(replica, Capability::is_aggregate_lqc) => Some(Action::AggregateLqc { replica, order }),
-            b'i' if self.has(replica, Capability::is_sign) => Some(Action::Sign { replica, order }),
+            b'g' if self.has(replica, Capability::is_aggregate_vqc) => Some(Action::new(replica, ActionKind::AggregateVqc { order })),
+            b'G' if self.has(replica, Capability::is_aggregate_lqc) => Some(Action::new(replica, ActionKind::AggregateLqc { order })),
+            b'i' if self.has(replica, Capability::is_sign) => Some(Action::new(replica, ActionKind::Sign { order })),
             b'I' if self.has(replica, Capability::is_sign_batch) => {
-                Some(Action::SignBatch { replica, order })
+                Some(Action::new(replica, ActionKind::SignBatch { order }))
             }
             b'l' if self.has(replica, Capability::is_publish) => {
-                Some(Action::AcknowledgeDelivery { replica })
+                Some(Action::new(replica, ActionKind::AcknowledgeDelivery))
             }
             b'o' if self.has(replica, Capability::is_publish) => {
-                Some(Action::AcknowledgeDelivery { replica })
+                Some(Action::new(replica, ActionKind::AcknowledgeDelivery))
             }
             _ => None,
         };
@@ -190,13 +169,16 @@ pub(super) fn exercise_prefix_crash(fixture: &Fixture, plan: &ReplayPlan, select
         .iter()
         .enumerate()
         .filter(|(_, action)| match selector[0] % 5 {
-            0 => matches!(action, Action::Custody { .. }),
-            1 => matches!(action, Action::Sign { .. } | Action::SignBatch { .. }),
-            2 => matches!(action, Action::Persist { .. }),
-            3 => matches!(action, Action::AcknowledgeDelivery { .. }),
+            0 => matches!(action.kind, ActionKind::Custody { .. }),
+            1 => matches!(
+                action.kind,
+                ActionKind::Sign { .. } | ActionKind::SignBatch { .. }
+            ),
+            2 => matches!(action.kind, ActionKind::Persist),
+            3 => matches!(action.kind, ActionKind::AcknowledgeDelivery),
             _ => matches!(
-                action,
-                Action::AggregateVqc { .. } | Action::AggregateLqc { .. }
+                action.kind,
+                ActionKind::AggregateVqc { .. } | ActionKind::AggregateLqc { .. }
             ),
         })
         .collect::<Vec<_>>();
@@ -205,24 +187,27 @@ pub(super) fn exercise_prefix_crash(fixture: &Fixture, plan: &ReplayPlan, select
         "scenario must reach each boundary family"
     );
     let (index, action) = boundaries[usize::from(selector[1]) % boundaries.len()];
-    let replica = action.replica().unwrap();
+    let replica = action.replica;
     let cut = index + usize::from(selector[2] & 1 != 0);
     let mut world = World::replay(fixture, &plan.actions[..cut]);
     let order = order(selector[2] & 2 != 0);
     let crash = if selector[2] & 4 != 0 && world.has(replica, Capability::is_journal) {
-        Action::CrashAfterAppend { replica }
+        Action::new(replica, ActionKind::CrashAfterAppend)
     } else {
-        Action::CrashAndRestore { replica }
+        Action::new(replica, ActionKind::CrashAndRestore)
     };
     world.apply(crash);
     world.drive(replica, Until::Quiesce, order, order, true);
 
     // Network retries carry artifacts, while completions belong to their original generation.
     for action in &plan.actions {
-        if action.replica() == Some(replica)
-            && matches!(action, Action::Deliver { .. } | Action::DeliverPair { .. })
+        if action.replica == replica
+            && matches!(
+                action.kind,
+                ActionKind::Deliver { .. } | ActionKind::DeliverPair { .. }
+            )
         {
-            world.apply(action.clone());
+            world.apply(*action);
             world.drive(replica, Until::Quiesce, order, order, true);
         }
     }
@@ -237,7 +222,7 @@ pub(super) fn exercise_prefix_crash(fixture: &Fixture, plan: &ReplayPlan, select
             .len()
             >= 2
     );
-    world.apply(Action::CrashAndRestore { replica });
+    world.apply(Action::new(replica, ActionKind::CrashAndRestore));
     world.drive(replica, Until::Quiesce, order, order, true);
     world.assert_locally_drained(replica);
 
@@ -259,7 +244,7 @@ pub(crate) fn exercise(input: &[u8]) {
         let structured_fixture = Fixture::new(blocks);
         let mut structured = World::new(&structured_fixture);
         for replica in 0..REPLICAS {
-            structured.apply(Action::Start { replica });
+            structured.apply(Action::new(replica, ActionKind::Start));
             structured.drive(
                 replica,
                 Until::Quiesce,
