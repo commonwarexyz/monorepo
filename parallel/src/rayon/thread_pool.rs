@@ -1,7 +1,7 @@
 //! Contains support for user-managed thread pools, represented by the
 //! the [`ThreadPool`] type (see that struct for details).
 
-#[cfg(any(test, all(target_os = "linux", not(miri))))]
+#[cfg(any(test, target_os = "linux"))]
 use super::registry::WorkerThread;
 use super::{
     ThreadPoolBuildError, ThreadPoolBuilder,
@@ -421,7 +421,7 @@ pub(crate) struct Worker {
 /// See also: [the `ThreadPool::current_thread_index()` method][m].
 ///
 /// [m]: ThreadPool::current_thread_index()
-#[cfg(any(test, all(target_os = "linux", not(miri))))]
+#[cfg(any(test, target_os = "linux"))]
 #[inline]
 pub(crate) fn current_thread_index() -> Option<usize> {
     // SAFETY: a non-null pointer is this thread's worker state, which outlives the call.
