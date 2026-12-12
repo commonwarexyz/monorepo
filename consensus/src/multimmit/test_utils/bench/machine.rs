@@ -8,9 +8,9 @@ use crate::{
         config::{Profile, Protocol, Role, Tuning},
         machine::{
             BarrierAck, Capabilities, Capability, CryptoCompletion, CryptoJob, DaVotesOffer,
-            DischargeKind, DurableEffect, EffectCompletion, EffectId, Input, Machine,
-            ObservationStatus, ObservedBlock, PersistDirective, PersistJob, ResolverCommand,
-            SignRequest, Snapshot, StepStatus, TimerCommand, ValidatorCommand,
+            DischargeKind, DurableEffect, EffectId, Input, Machine, ObservationStatus,
+            ObservedBlock, PersistDirective, PersistJob, ResolverCommand, SignRequest,
+            SigningCompletion, Snapshot, StepStatus, TimerCommand, ValidatorCommand,
             VqcAggregateCompletion, VqcAggregateJob,
             testing::{
                 VerifyJobExt as _,
@@ -56,8 +56,8 @@ fn drain_validator(
     machine: &mut fabric::BenchMachine,
     effects: fabric::BenchCapabilities,
     mut signed: impl FnMut(
-        EffectCompletion<Bls<MinPk>, Digest>,
-    ) -> Option<EffectCompletion<Bls<MinPk>, Digest>>,
+        SigningCompletion<Bls<MinPk>, Digest>,
+    ) -> Option<SigningCompletion<Bls<MinPk>, Digest>>,
 ) {
     let mut effects: VecDeque<_> = effects.into_iter().collect();
     loop {
@@ -86,7 +86,7 @@ fn drain_validator(
                 }
                 Capability::Released(job) => match job.request().sign_requests() {
                     Some([SignRequest::DaVote(request)]) => {
-                        let completion = EffectCompletion::signed(
+                        let completion = SigningCompletion::new(
                             job.issued(),
                             vec![Arc::new(Artifact::DaVote(DaVote::new(
                                 request.header().clone(),
@@ -96,14 +96,10 @@ fn drain_validator(
                         let Some(completion) = signed(completion) else {
                             continue;
                         };
-                        machine.step(Input::EffectCompleted(completion)).unwrap()
+                        machine.step(Input::SigningCompleted(completion)).unwrap()
                     }
                     Some(_) => panic!("unexpected signing request in discharge setup"),
-                    None => machine
-                        .step(Input::EffectCompleted(EffectCompletion::delivered(
-                            job.issued(),
-                        )))
-                        .unwrap(),
+                    None => continue,
                 },
                 Capability::Resolver(ResolverCommand::Resolve(_)) => continue,
                 effect if fabric::inert(&effect) => continue,
@@ -129,7 +125,8 @@ fn add_vote_obligation(machine: &mut fabric::BenchMachine, header: TransactionBl
     drain_validator(machine, effects, Some);
 }
 
-fn local_sign_completion_fixture() -> (fabric::BenchMachine, EffectCompletion<Bls<MinPk>, Digest>) {
+fn local_sign_completion_fixture() -> (fabric::BenchMachine, SigningCompletion<Bls<MinPk>, Digest>)
+{
     let protocol = fabric::protocol(DISCHARGE_PARTICIPANTS, PIPELINE_DEPTH);
     let profile = Profile::new::<Bls<MinPk>>(
         protocol.clone(),
@@ -416,7 +413,7 @@ pub struct HotPathOperations {
     duplicate_machine: fabric::BenchMachine,
     duplicate_input: Option<Input<Bls<MinPk>, Digest>>,
     sign_machine: fabric::BenchMachine,
-    sign_completion: Option<EffectCompletion<Bls<MinPk>, Digest>>,
+    sign_completion: Option<SigningCompletion<Bls<MinPk>, Digest>>,
     release_machine: fabric::BenchMachine,
     release_acknowledgement: Option<BarrierAck>,
     reference_effect: DurableEffect<Bls<MinPk>, Digest>,
@@ -438,7 +435,7 @@ impl HotPathOperations {
         let (sign_machine, sign_completion) = local_sign_completion_fixture();
         let (mut release_machine, release_completion) = local_sign_completion_fixture();
         let signed = release_machine
-            .step(Input::EffectCompleted(release_completion))
+            .step(Input::SigningCompleted(release_completion))
             .unwrap();
         let persist = next_persist(&mut release_machine, signed.into_capabilities());
         let release_acknowledgement = persist.ack();
@@ -470,7 +467,7 @@ impl HotPathOperations {
             .take()
             .expect("sign completion is counted once");
         self.sign_machine
-            .step(Input::EffectCompleted(completion))
+            .step(Input::SigningCompleted(completion))
             .unwrap();
     }
 
@@ -845,14 +842,7 @@ fn drain_to_aggregation(
                 Capability::Crypto(CryptoJob::AggregateVqc(job)) => {
                     assert!(aggregation.replace(job).is_none());
                 }
-                Capability::Released(job) => {
-                    let step = machine
-                        .step(Input::EffectCompleted(EffectCompletion::delivered(
-                            job.issued(),
-                        )))
-                        .unwrap();
-                    effects.extend(step.into_capabilities());
-                }
+                Capability::Released(job) if job.request().publication().is_some() => {}
                 Capability::Resolver(ResolverCommand::Resolve(_)) => {}
                 effect if fabric::inert(&effect) => {}
                 other => panic!("unexpected V-QC completion setup effect: {other:?}"),

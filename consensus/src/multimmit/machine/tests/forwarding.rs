@@ -9,7 +9,7 @@ use crate::{
         config::{LeaderSchedule, Role},
         machine::{
             capability::{Capability, CryptoJob},
-            durability::{Change, DischargeKind, EffectCompletion, PersistDirective, SignRequest},
+            durability::{Change, DischargeKind, PersistDirective, SignRequest, SigningCompletion},
             input::{CryptoCompletion, Input, StepError, StepStatus},
             reducer::machine::Machine,
             testing::{
@@ -522,7 +522,7 @@ fn proposal_parent_suppresses_identical_local_assembly() {
     assert_eq!(request.parent().exact().map(Arc::as_ref), Some(&parent));
     assert!(request.attach_parent());
     let signed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
                 request.block().clone(),

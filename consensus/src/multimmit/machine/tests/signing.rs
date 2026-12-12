@@ -10,7 +10,7 @@ use crate::{
         machine::{
             ProposalParent,
             capability::Capability,
-            durability::{Change, DurableEffect, EffectCompletion, SignRequest},
+            durability::{Change, DurableEffect, SignRequest, SigningCompletion},
             input::{Input, ObservationStatus, StepStatus},
             testing::{
                 CapabilitiesExt as _, CapabilityExt as _, Drive as _, EffectExt, MachineExt as _,
@@ -50,7 +50,7 @@ fn sign_self_admits_before_publication_attempt() {
     };
     let id = artifact.id::<Sha256>();
     let completed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(artifact.clone())],
         )))
@@ -88,7 +88,7 @@ fn sign_self_admits_before_publication_attempt() {
     assert_eq!(machine.inspect().outbox(), &[baseline, publication]);
 
     let duplicate = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(artifact.clone())],
         )))
@@ -164,17 +164,6 @@ fn sign_self_admits_before_publication_attempt() {
         machine.inspect().outbox(),
         &[baseline, broadcast.issued().id()]
     );
-
-    let delivered = machine
-        .step(Input::EffectCompleted(EffectCompletion::delivered(
-            broadcast.issued(),
-        )))
-        .unwrap();
-    assert!(delivered.capabilities().is_empty());
-    assert_eq!(
-        machine.inspect().outbox(),
-        &[baseline, broadcast.issued().id()]
-    );
 }
 
 #[test]
@@ -201,7 +190,7 @@ fn signed_completion_reaches_the_journal_behind_an_inflight_barrier() {
     let artifact = Artifact::LeaderBlock(SignedLeaderBlock::new(proposed, attestation(0)));
     let artifact_id = artifact.id::<Sha256>();
     let buffered = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(artifact.clone())],
         )))
@@ -211,7 +200,7 @@ fn signed_completion_reaches_the_journal_behind_an_inflight_barrier() {
     assert!(machine.inspect().ready_artifacts().is_empty());
 
     let duplicate = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(artifact.clone())],
         )))
@@ -341,7 +330,7 @@ fn one_poll_emits_at_most_one_persistence_range() {
             .unwrap();
         let sign = sign_job(&reserved);
         let buffered = machine
-            .step(Input::EffectCompleted(EffectCompletion::signed(
+            .step(Input::SigningCompleted(SigningCompletion::new(
                 sign.issued(),
                 vec![Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
                     proposed,
@@ -401,7 +390,7 @@ fn one_poll_emits_at_most_one_persistence_range() {
     let artifact =
         Artifact::LeaderBlock(SignedLeaderBlock::new(proposed, attestation(signer.get())));
     let buffered = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(artifact)],
         )))

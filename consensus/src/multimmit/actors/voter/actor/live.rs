@@ -31,9 +31,9 @@ use crate::{
         config::LeaderSchedule,
         machine::{
             BuildCompletion, Capabilities, CoreError, CoreState, CoreTurn, CryptoCompletion,
-            CustodyCancellation, CustodyCompletion, EffectCompletion, Generation,
-            IdentifiedArtifact, Input, InputTicket, Issued, JobId, PollResult, StepStatus,
-            ViewTimer, VoteBuild,
+            CustodyCancellation, CustodyCompletion, Generation, IdentifiedArtifact, Input,
+            InputTicket, Issued, JobId, PollResult, SigningCompletion, StepStatus, ViewTimer,
+            VoteBuild,
         },
         types::{Activity, Artifact, ArtifactKind},
     },
@@ -221,7 +221,7 @@ where
                 let root = armed.trace.root.clone();
                 self.submit_production_timeout(armed).at(&root)?;
             }
-            RuntimeEvent::Publication => self.publish_due().at(self.telemetry.round_span())?,
+            RuntimeEvent::Publication => self.publish_due(),
             RuntimeEvent::Heartbeat => {
                 let now = self.context.current();
                 self.timers
@@ -679,7 +679,7 @@ where
             } => {
                 self.track_transition(
                     |core| {
-                        core.enqueue(Input::EffectCompleted(EffectCompletion::signed(
+                        core.enqueue(Input::SigningCompleted(SigningCompletion::new(
                             Issued::new(id, generation),
                             vec![artifact],
                         )))
@@ -695,7 +695,7 @@ where
             } => {
                 self.track_transition(
                     |core| {
-                        core.enqueue(Input::EffectCompleted(EffectCompletion::signed(
+                        core.enqueue(Input::SigningCompleted(SigningCompletion::new(
                             Issued::new(id, generation),
                             artifacts.into_iter().map(Arc::new).collect(),
                         )))

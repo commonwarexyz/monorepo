@@ -11,7 +11,7 @@ use crate::{
         config::Role,
         machine::{
             capability::{AppJob, Capability, ObservedBlock, TimerCommand, ValidatorCommand},
-            durability::{Change, DurableEffect, EffectCompletion, SignRequest},
+            durability::{Change, DurableEffect, SignRequest, SigningCompletion},
             input::{Input, StepError, StepStatus},
             job::{Generation, Issued},
             producer::{BuildCompletion, CustodyCompletion},
@@ -705,7 +705,7 @@ fn validator_da_safety_state_plateaus_across_restarts() {
             .expect("the staged DA choice must be signed");
         machine.persist(&vote_reserved.persist_job(), Until::CursorAdvance);
         let signed = machine
-            .step(Input::EffectCompleted(EffectCompletion::signed(
+            .step(Input::SigningCompleted(SigningCompletion::new(
                 sign.issued(),
                 vec![Arc::new(Artifact::DaVote(DaVote::new(
                     header.clone(),

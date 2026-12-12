@@ -8,7 +8,7 @@ use crate::{
             artifact::IdentifiedArtifact,
             capability::Capabilities,
             chain::ChainError,
-            durability::{BarrierAck, ChangeKind, EffectCompletion, ReplayError},
+            durability::{BarrierAck, ChangeKind, ReplayError, SigningCompletion},
             finality::{FinalityError, LqcAggregateCompletion},
             job::Generation,
             placement::PlacementHalts,
@@ -45,8 +45,8 @@ pub(crate) enum Input<S: Scheme, D: Digest> {
     Verified(VerificationCompletion<S, D>),
     /// Complete one safety-journal barrier.
     Persisted(BarrierAck),
-    /// Complete one stable durable outbox action.
-    EffectCompleted(EffectCompletion<S, D>),
+    /// Complete one signing reservation.
+    SigningCompleted(SigningCompletion<S, D>),
     /// Fire one logical view timer.
     TimerFired(ViewTimer),
     /// Wake the local producer.

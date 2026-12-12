@@ -19,7 +19,7 @@ use crate::{
             capability::{Capability, ResolverCommand, TimerCommand},
             core_state::{CoreState, CoreTurn},
             durability::{
-                Change, DurableEffect, EffectCompletion, PersistDirective, SignEffect, SignRequest,
+                Change, DurableEffect, PersistDirective, SignEffect, SignRequest, SigningCompletion,
             },
             input::Input,
             reducer::machine::Machine,
@@ -836,7 +836,7 @@ fn maximum_signed_batch_preempts_without_partial_exposure() {
 
     let mut composer = CoreState::new(machine).unwrap();
     let batch = composer
-        .enqueue(Input::EffectCompleted(EffectCompletion::signed(
+        .enqueue(Input::SigningCompleted(SigningCompletion::new(
             signing.issued(),
             artifacts.iter().cloned().map(Arc::new).collect(),
         )))
@@ -971,7 +971,7 @@ fn signed_valid_proposal_durably_selects_direct_vote() {
     let proposed = request.block().clone();
 
     let completed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             proposal_sign.issued(),
             vec![Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
                 proposed.clone(),

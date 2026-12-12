@@ -16,7 +16,7 @@ use crate::{
         machine::{
             artifact::Dependency,
             capability::{Capability, CryptoJob},
-            durability::{Change, EffectCompletion, SignRequest, Snapshot},
+            durability::{Change, SignRequest, SigningCompletion, Snapshot},
             input::{Input, ObservationStatus, Rejection, StepError, StepStatus},
             job::{Generation, Issued},
             reducer::{InputPass, machine::Machine},
@@ -737,7 +737,7 @@ fn recovered_vote_completion_survives_remote_dependency_capacity() {
     let vote = Artifact::Vote(view_vote(&machine, &proposed, signer.get()));
     let vote_id = vote.id::<Sha256>();
     let parked = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(vote)],
         )))
@@ -774,7 +774,7 @@ fn recovered_vote_survives_remote_dependency_rejection_saturation() {
     let vote = Artifact::Vote(view_vote(&machine, &proposed, signer.get()));
     let vote_id = vote.id::<Sha256>();
     let parked = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(vote)],
         )))

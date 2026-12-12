@@ -15,9 +15,8 @@ use crate::{
         machine::{
             capability::{Capability, CryptoJob, ResolverCommand, TimerCommand},
             durability::{
-                Change, ChangeKind, DischargeKind, DurableEffect, EffectCompletion,
-                PersistDirective, Publication, SignRequest, Snapshot, SnapshotCodecConfig,
-                SnapshotReason,
+                Change, ChangeKind, DischargeKind, DurableEffect, PersistDirective, Publication,
+                SignRequest, SigningCompletion, Snapshot, SnapshotCodecConfig, SnapshotReason,
             },
             input::{CryptoCompletion, Input, ObservationStatus, Step, StepError, StepStatus},
             job::Generation,
@@ -273,7 +272,7 @@ fn timeout_atomically_authorizes_novote_and_nullify() {
     let no = Arc::new(Artifact::NoVote(no_vote(&machine, view, 0)));
     let null = Arc::new(Artifact::Nullify(nullify(&machine, view, 0)));
     let pass = |last| {
-        InputPass::new(Input::EffectCompleted(EffectCompletion::signed(
+        InputPass::new(Input::SigningCompleted(SigningCompletion::new(
             batch.issued(),
             vec![no.clone(), last],
         )))
@@ -338,7 +337,7 @@ fn post_vote_nullification_counts_existential_non_support() {
     machine.persist(&selected.persist_job(), Until::CursorAdvance);
     let vote = view_vote(&machine, &proposed, 0);
     let completed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(Artifact::Vote(vote))],
         )))
@@ -1154,7 +1153,7 @@ fn last_voter_signature_still_publishes_its_vote() {
     let sign = sign_job(&reserved);
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
     let signed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(Artifact::Vote(own))],
         )))
@@ -1321,7 +1320,7 @@ fn inbound_vqc_requires_rescue_vote_before_view_advance() {
     machine.persist(&advance, Until::CursorAdvance);
     assert_eq!(machine.inspect().view(), View::new(2));
     let completed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(Artifact::Vote(view_vote(&machine, &proposed, 0)))],
         )))
@@ -1508,7 +1507,7 @@ fn pending_proposal_parent_survives_recovery() {
     };
     assert!(request.attach_parent());
     restored
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             recovered_sign.issued(),
             vec![Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
                 request.block().clone(),
@@ -1550,7 +1549,7 @@ fn outstanding_proposal_parent_survives_recovery() {
     let sign = sign_job(&reserved);
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
     let signed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
                 request.block().clone(),
@@ -1570,12 +1569,6 @@ fn outstanding_proposal_parent_survives_recovery() {
         unreachable!("the publication was selected as a proposal");
     };
     assert!(proposal.attach_parent());
-    let delivered = machine
-        .step(Input::EffectCompleted(EffectCompletion::delivered(
-            publication.issued(),
-        )))
-        .unwrap();
-    assert!(delivered.capabilities().is_empty());
     assert!(machine.durable.state.vqc_forwarded(View::new(1)));
 
     let mut restored =
@@ -1717,12 +1710,12 @@ fn outstanding_future_exit_certificate_survives_recovery() {
         .find(|job| job.request().broadcast_one().is_some())
         .unwrap();
     machine.persist(&forwarding.persist_job(), Until::CursorAdvance);
-    let delivered = machine
-        .step(Input::EffectCompleted(EffectCompletion::delivered(
-            broadcast.issued(),
-        )))
-        .unwrap();
-    assert!(delivered.capabilities().is_empty());
+    assert!(
+        machine
+            .inspect()
+            .outbox()
+            .contains(&broadcast.issued().id())
+    );
 
     let mut restored = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();

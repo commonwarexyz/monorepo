@@ -9,8 +9,8 @@ use crate::{
     multimmit::{
         config::{Profile, Protocol, Role, Tuning},
         machine::{
-            Capabilities, Capability, DurableEffect, EffectCompletion, EffectId, Input, Issued,
-            Machine, PersistJob, ResolutionCompletion, ResolutionJob, ResolverCommand, VerifyJob,
+            Capabilities, Capability, DurableEffect, Input, Machine, PersistJob,
+            ResolutionCompletion, ResolutionJob, ResolverCommand, VerifyJob,
             testing::{
                 VerifyJobExt as _,
                 fixtures::{self, TestConfig, attestation, genesis_tip_history, marked_digest},
@@ -276,8 +276,8 @@ pub(super) const fn inert(capability: &BenchCapability) -> bool {
 /// Drains queued machine work to idle with the given poll budget.
 ///
 /// Persistence barriers are acknowledged inline, resolved verification jobs receive
-/// all-true verdicts, resolutions are answered by `resolve`, publications receive volatile
-/// delivery feedback, and timers are dropped. Signing, building, validation, recovery, and
+/// all-true verdicts, resolutions are answered by `resolve`, and publications and timers are
+/// dropped. Signing, building, validation, recovery, and
 /// aggregation must not appear for the observer machines these benches drive.
 pub(super) fn drain<H: Hasher<Digest = Digest>, F>(
     machine: &mut Machine<H, Bls<MinPk>>,
@@ -325,7 +325,7 @@ pub(crate) fn drain_with<H: Hasher<Digest = Digest>, F, P>(
                     queue.extend(step.into_capabilities());
                 }
                 Capability::Released(job) => match job.request() {
-                    DurableEffect::Publish(_) => delivered(machine, &mut queue, job.issued()),
+                    DurableEffect::Publish(_) => {}
                     DurableEffect::Sign(_) => unreachable!("observers never sign"),
                 },
                 capability if inert(&capability) => {}
@@ -622,7 +622,7 @@ fn schedule_capabilities(
             Capability::Verify(_) => profile.cpu_ticks,
             Capability::Resolver(ResolverCommand::Resolve(_)) => profile.network_ticks,
             Capability::Released(job) => match job.request() {
-                DurableEffect::Publish(_) => profile.network_ticks,
+                DurableEffect::Publish(_) => continue,
                 DurableEffect::Sign(_) => {
                     unreachable!("machine-scale observer workload never signs")
                 }
@@ -657,9 +657,6 @@ where
                 resolve(&job),
             )))
         }
-        Capability::Released(job) => machine.step(Input::EffectCompleted(
-            EffectCompletion::delivered(job.issued()),
-        )),
         other => unreachable!("unscheduled capability reached completion: {other:?}"),
     }
     .unwrap();
@@ -680,17 +677,6 @@ fn percentile(samples: &mut [u64], percent: usize) -> u64 {
     samples.sort_unstable();
     let rank = (samples.len() * percent).div_ceil(100);
     samples[rank - 1]
-}
-
-fn delivered<H: Hasher<Digest = Digest>>(
-    machine: &mut Machine<H, Bls<MinPk>>,
-    queue: &mut VecDeque<BenchCapability>,
-    issued: Issued<EffectId>,
-) {
-    let step = machine
-        .step(Input::EffectCompleted(EffectCompletion::delivered(issued)))
-        .unwrap();
-    queue.extend(step.into_capabilities());
 }
 
 #[cfg(test)]

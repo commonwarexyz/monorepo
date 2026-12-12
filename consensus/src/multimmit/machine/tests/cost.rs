@@ -12,8 +12,8 @@ use crate::{
         machine::{
             capability::{Capability, CryptoJob},
             durability::{
-                DomainEventCodecConfig, DurableEffect, EffectCompletion, PersistDirective,
-                SignEffect, SignRequest,
+                DomainEventCodecConfig, DurableEffect, PersistDirective, SignEffect, SignRequest,
+                SigningCompletion,
             },
             finality::FinalityState,
             input::{CryptoCompletion, Input},
@@ -253,7 +253,7 @@ fn signed_batch_hash_calls(batch_items: usize) -> usize {
 
     CountingHasher::reset();
     machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             signing.issued(),
             artifacts.iter().cloned().map(Arc::new).collect(),
         )))

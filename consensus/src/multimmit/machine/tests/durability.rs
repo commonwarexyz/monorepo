@@ -17,12 +17,13 @@ use crate::{
             core_state::{CoreState, CoreTurn},
             durability::{
                 BarrierAck, BatchId, Change, ChangeKind, Cursor, Discharge, DischargeKind,
-                DomainEvent, DurableEffect, DurableJob, DurableState, EffectCompletion, EffectId,
-                OutboxEntry, PersistDirective, PersistJob, ProposalPublication, Publication,
-                SendRequest, SignEffect, SignRequest, Snapshot, SnapshotReason, TransitionReason,
+                DomainEvent, DurableEffect, DurableJob, DurableState, EffectId, OutboxEntry,
+                PersistDirective, PersistJob, ProposalPublication, Publication, SendRequest,
+                SignEffect, SignRequest, SigningCompletion, Snapshot, SnapshotReason,
+                TransitionReason,
             },
             input::{Input, StepError, StepStatus},
-            job::{Generation, Issued},
+            job::Generation,
             reducer::{DeferredRelease, machine::Machine},
             scheduler::CORE_BUDGET,
             testing::{
@@ -230,7 +231,7 @@ fn batched_barriers_preserve_the_durable_event_sequence() {
         }
         for (signing, artifact) in signings.iter().zip(&artifacts) {
             machine
-                .step(Input::EffectCompleted(EffectCompletion::signed(
+                .step(Input::SigningCompleted(SigningCompletion::new(
                     signing.issued(),
                     vec![Arc::new(artifact.clone())],
                 )))
@@ -328,14 +329,7 @@ fn durable_broadcast_replays_with_stable_id() {
     assert_eq!(broadcast.issued().id(), id);
     assert_eq!(actual.as_ref(), &artifact);
 
-    let completion = restored
-        .step(Input::EffectCompleted(EffectCompletion::delivered(
-            Issued::new(id, broadcast.issued().generation()),
-        )))
-        .unwrap();
-    assert!(matches!(completion.status(), StepStatus::Accepted));
     assert!(restored.live_snapshot_for_test().outbox().contains_key(&id));
-    assert!(completion.capabilities().is_empty());
 
     let mut restarted = Machine::<Sha256, Bls<MinPk>>::restore(
         Harness::observer().profile(),
@@ -666,7 +660,7 @@ fn signature_publication_waits_for_its_exact_barrier_acknowledgement() {
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
 
     let completed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
                 proposed,
@@ -923,7 +917,7 @@ fn generation_ack_reissues_only_recovered_publications() {
         .unwrap();
     let signing = sign_job(&reservation);
     let completed = restored
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             signing.issued(),
             vec![Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
                 proposed,
@@ -2258,7 +2252,7 @@ fn sign_timeout(
         Arc::new(Artifact::Nullify(nullify(machine, view, signer))),
     ];
     let signed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             job.issued(),
             artifacts,
         )))
@@ -2618,7 +2612,7 @@ fn mismatched_effect_completion_preserves_outbox() {
     let wrong = leader(&machine, 3);
 
     assert!(matches!(
-        machine.step(Input::EffectCompleted(EffectCompletion::signed(
+        machine.step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
                 wrong,
@@ -2632,7 +2626,7 @@ fn mismatched_effect_completion_preserves_outbox() {
     assert!(machine.inspect().ready_artifacts().is_empty());
 
     assert!(matches!(
-        machine.step(Input::EffectCompleted(EffectCompletion::signed(
+        machine.step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
                 proposed,
@@ -2667,25 +2661,17 @@ fn publication_attempt_ignores_an_unrelated_barrier() {
             .and_then(EffectExt::broadcast_one)
             .is_some()
     }));
-    let delivered = machine
-        .step(Input::EffectCompleted(EffectCompletion::delivered(
-            broadcast.issued(),
-        )))
-        .unwrap();
-    assert!(delivered.capabilities().is_empty());
-
     machine
         .reserve_test_effect(DurableEffect::broadcast(Arc::new(leader_artifact(
             &machine, 2,
         ))))
         .unwrap();
-    let stale = machine
-        .step(Input::EffectCompleted(EffectCompletion::delivered(
-            broadcast.issued(),
-        )))
-        .unwrap();
-    assert!(matches!(stale.status(), StepStatus::Accepted));
-    assert!(stale.capabilities().is_empty());
+    assert!(
+        machine
+            .inspect()
+            .outbox()
+            .contains(&broadcast.issued().id())
+    );
 }
 
 #[test]
@@ -2716,7 +2702,7 @@ fn signed_completion_survives_crash_before_barrier_acknowledgement() {
     let artifact = Artifact::LeaderBlock(SignedLeaderBlock::new(proposed, attestation(0)));
     let artifact_id = artifact.id::<Sha256>();
     let completed = runner
-        .submit(Input::EffectCompleted(EffectCompletion::signed(
+        .submit(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(artifact.clone())],
         )))
@@ -2760,12 +2746,6 @@ fn signed_completion_survives_crash_before_barrier_acknowledgement() {
     assert_eq!(publication.block().as_ref(), expected);
     assert!(matches!(publication.parent(), ProposalParent::Genesis));
 
-    let delivered = runner
-        .submit(Input::EffectCompleted(EffectCompletion::delivered(
-            broadcast.issued(),
-        )))
-        .unwrap();
-    assert!(delivered.capabilities().is_empty());
     assert_eq!(runner.inspect().outbox(), &[baseline, broadcast_id]);
     assert_eq!(runner.inspect().local_artifacts(), 1);
 
@@ -2805,7 +2785,7 @@ fn oversized_signing_completion_never_reaches_the_journal() {
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
 
     assert!(matches!(
-        machine.step(Input::EffectCompleted(EffectCompletion::signed(
+        machine.step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
                 proposed,
@@ -3193,7 +3173,7 @@ fn multi_quantum_poll_stops_at_persistence_capacity_with_oversized_events() {
     }
     for (issued, artifact) in completions {
         machine
-            .step(Input::EffectCompleted(EffectCompletion::signed(
+            .step(Input::SigningCompleted(SigningCompletion::new(
                 issued,
                 vec![artifact],
             )))

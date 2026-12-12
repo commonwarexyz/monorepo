@@ -17,8 +17,8 @@ use crate::{
             chain::ChainState,
             durability::{
                 Change, Cursor, DischargeKind, DomainEvent, DomainEventCodecConfig, DurableEffect,
-                EffectCompletion, EffectId, OutboxEntry, PersistDirective, Publication,
-                SendRequest, SignEffect, SignRequest, Snapshot, SnapshotCodecConfig,
+                EffectId, OutboxEntry, PersistDirective, Publication, SendRequest, SignEffect,
+                SignRequest, SigningCompletion, Snapshot, SnapshotCodecConfig,
             },
             input::{
                 CryptoCompletion, DaVotesOffer, Input, ObservationStatus, Rejection, StepError,
@@ -439,7 +439,7 @@ fn delayed_da_vote_signing_completion_retires_after_certification() {
     let vote = Artifact::DaVote(DaVote::new(header, threshold_share(0)));
     let vote_id = vote.id::<Sha256>();
     let completed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(vote)],
         )))
@@ -532,7 +532,7 @@ fn certified_items_in_mixed_da_batches_do_not_exhaust_live_obligations() {
             .expect("the batch signing reservation is issued");
         machine.persist(&reserved.persist_job(), Until::CursorAdvance);
         let completed = machine
-            .step(Input::EffectCompleted(EffectCompletion::signed(
+            .step(Input::SigningCompleted(SigningCompletion::new(
                 signing.issued(),
                 batch
                     .into_iter()
@@ -792,7 +792,7 @@ fn da_vote_choice_is_durable_and_sent_only_to_the_producer() {
     let vote = Artifact::DaVote(DaVote::new(header.clone(), threshold_share(3)));
     let vote_id = vote.id::<Sha256>();
     let completed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(vote)],
         )))
@@ -1089,7 +1089,7 @@ fn wide_da_vote_publication_survives_the_snapshot_codec() {
         .expect("a coalesced run releases one batch signing job");
     machine.persist(&staged, Until::CursorAdvance);
     let completed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             batch.issued(),
             headers[1..]
                 .iter()
@@ -2080,7 +2080,7 @@ fn forged_fake_header_votes_cannot_squat_honest_da_votes() {
     };
     machine.persist(&chosen.persist_job(), Until::CursorAdvance);
     let signed = machine
-        .step(Input::EffectCompleted(EffectCompletion::signed(
+        .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
             vec![Arc::new(Artifact::TransactionBlock(
                 SignedTransactionBlock::new(header.clone(), attestation(0)),
