@@ -33,8 +33,9 @@ fn built(cluster: &Cluster<S>, index: usize, position: usize) -> Arc<TestBlock> 
 fn payment_pass_survives_delayed_body_and_restart_at_an_open_boundary() {
     runner(395).start(|context| async move {
         let timeout = Duration::from_secs(15);
+        let consensus_context = context.child("consensus");
         let mut cluster = Cluster::<S>::new_with_producers(
-            &context.child("consensus"),
+            &consensus_context,
             ClusterOptions {
                 chain_limits: Some(vec![PathLimits::new(2, 1), PathLimits::new(0, 0)]),
                 payments: true,
