@@ -230,8 +230,16 @@ An L-QC whose history does not connect starts a record walk: records are fetched
 history, each authenticated by the record after it, until they meet the stored chain. When
 consensus stays quiet, marshal asks peers for a proof after its delivered history. Missing bodies
 are looked up in the broadcast buffer and then fetched as exact parent-linked ranges. Requests are
-deduplicated by key and by range head; those over the fetch budget wait in a FIFO, and a request
-still unanswered after five seconds is asserted to the resolver again (demand is level triggered).
+deduplicated by key and by range head. Each buffer probe reserves one maximum block. A miss
+can extend that reservation into a range using free credit. New bodies transfer their charge
+to bulk storage until the append finishes. The order, floor and waiting callers retain demand
+across turns. Marshal reasserts requests still unanswered after five seconds.
+
+Custody, subscriptions, block lookups and certificate lookups each have a separate allowance for
+distinct targets and duplicate replies. A full allowance returns Busy. An explicit block lookup
+can borrow the last fetch credit while delivery is idle. The order and floor can reclaim it while
+the caller remains parked. Placement hints leave room for one maximum block. Proof and history
+requests use independent keys and need no block credit.
 
 The owner's select is biased toward local inputs, so each iteration also gives peer responses and
 peer requests a turn of at most eight each before driving the machines once. A peer request for

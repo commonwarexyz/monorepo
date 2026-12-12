@@ -284,6 +284,9 @@ where
 
     /// Keeps a request whose data cannot be read yet, while there is room.
     fn park(&mut self, request: Request<H::Digest>) {
+        if self.parked.len() >= self.limits.max_serving.get() {
+            self.parked.retain(|request| !request.reply.is_closed());
+        }
         if self.parked.len() < self.limits.max_serving.get() {
             self.parked.push(request);
         }
