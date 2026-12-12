@@ -28,6 +28,7 @@ use commonware_storage::Context;
 use commonware_utils::channel::oneshot;
 use std::sync::Arc;
 
+const OVERSIZED: &str = "the encoded block exceeds the configured maximum";
 const OUTSIDE_RETENTION: &str = "the block is outside the retained chain range";
 
 /// A certificate request waiting for its L-QC.
@@ -59,12 +60,12 @@ where
         match message {
             Message::Stage { block, reply } => {
                 let reference = block.reference();
-                let pending = self.blocks.pending_bytes(Stream::Custody);
-                if pending > 0
-                    && !self.blocks.known(reference)
-                    && pending + block.encode_size() as u64
-                        > self.limits.max_staged_bytes.get() as u64
-                {
+                let size = block.encode_size();
+                if size > self.limits.max_block_bytes.get() {
+                    let _ = reply.send(Err(Error::Rejected(OVERSIZED)));
+                    return Ok(());
+                }
+                if !self.blocks.known(reference) && !self.can_stage(size) {
                     let _ = reply.send(Err(Error::Busy));
                     return Ok(());
                 }
@@ -103,29 +104,6 @@ where
                     return Ok(());
                 }
                 self.subscribers.entry(block).or_default().push(reply);
-                // The broadcast buffer may hold the block; a subscription never fetches it
-                // from peers.
-                if !self.blocks.known(block) && !self.subscribing.contains_key(&block) {
-                    let receiver = self.buffer.subscribe(block.digest());
-                    let (cancel, canceled) = oneshot::channel::<()>();
-                    self.subscribing.insert(block, cancel);
-                    self.spawn(
-                        "subscribe",
-                        async move {
-                            select! {
-                                found = receiver => found.ok(),
-                                _ = canceled => None,
-                            }
-                        },
-                        move |found| {
-                            Event::Buffered(
-                                block,
-                                None,
-                                found.map(|digested| digested.inner_shared()),
-                            )
-                        },
-                    );
-                }
             }
             Message::Certificate { id, fetch, reply } => {
                 self.certificate_waiters
@@ -147,6 +125,42 @@ where
             }
         }
         Ok(())
+    }
+
+    const fn can_stage(&self, bytes: usize) -> bool {
+        self.blocks.pending_bytes(Stream::Custody)
+            <= (self.limits.max_staged_bytes.get() - bytes) as u64
+    }
+
+    /// A full custody stream leaves subscriptions parked until an append frees space.
+    /// Re-subscribing also checks the broadcast cache, without retaining another body here.
+    fn subscribe_missing(&mut self) {
+        if self.subscribers.is_empty() || !self.can_stage(self.limits.max_block_bytes.get()) {
+            return;
+        }
+        let missing = self
+            .subscribers
+            .keys()
+            .copied()
+            .filter(|block| !self.blocks.known(*block) && !self.subscribing.contains_key(block))
+            .collect::<Vec<_>>();
+        for block in missing {
+            let receiver = self.buffer.subscribe(block.digest());
+            let (cancel, canceled) = oneshot::channel::<()>();
+            self.subscribing.insert(block, cancel);
+            self.spawn(
+                "subscribe",
+                async move {
+                    select! {
+                        found = receiver => found.ok(),
+                        _ = canceled => None,
+                    }
+                },
+                move |found| {
+                    Event::Buffered(block, None, found.map(|digested| digested.inner_shared()))
+                },
+            );
+        }
     }
 
     /// Returns marshal's progress.
@@ -279,6 +293,7 @@ where
         self.fetching
             .retain(|block| self.waiting.contains_key(block));
 
+        self.subscribe_missing();
         let waiters = std::mem::take(&mut self.certificate_waiters);
         for waiter in waiters {
             if waiter.reply.is_closed() {
@@ -311,23 +326,39 @@ where
         low: Option<crate::types::Height>,
         found: Option<Arc<TransactionBlock<H, B>>>,
     ) {
-        match low {
-            Some(_) => self.buffering.remove(&block),
-            None => self.subscribing.remove(&block).is_some(),
-        };
-        if !self.blocks.index().admits(block) {
-            return;
-        }
-        match found {
-            Some(body) if body.reference() == block => {
-                self.metrics.buffered_blocks.inc();
-                self.insert_block(Stream::Custody, body);
-            }
-            _ => {
-                if let Some(low) = low {
+        let found = found.filter(|body| body.reference() == block);
+        if let Some(low) = low {
+            self.buffering.remove(&block);
+            if self.blocks.index().admits(block) && !self.blocks.known(block) {
+                if let Some(body) =
+                    found.filter(|body| body.encode_size() <= self.limits.max_block_bytes.get())
+                {
+                    self.metrics.buffered_blocks.inc();
+                    self.insert_block(Stream::Bulk, body);
+                } else {
                     self.fetch_range(block, low);
                 }
             }
+            self.issue_deferred();
+            return;
+        }
+        if self.subscribing.remove(&block).is_none() || self.blocks.known(block) {
+            return;
+        }
+        let Some(body) = found else {
+            for reply in self.subscribers.remove(&block).into_iter().flatten() {
+                let _ = reply.send(Err(Error::Closed));
+            }
+            return;
+        };
+        let size = body.encode_size();
+        if size > self.limits.max_block_bytes.get() {
+            for reply in self.subscribers.remove(&block).into_iter().flatten() {
+                let _ = reply.send(Err(Error::Rejected(OVERSIZED)));
+            }
+        } else if self.can_stage(size) {
+            self.metrics.buffered_blocks.inc();
+            self.insert_block(Stream::Custody, body);
         }
     }
 }
