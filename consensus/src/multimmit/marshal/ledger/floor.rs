@@ -35,7 +35,6 @@ use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_resolver::Resolver;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use futures::stream::FuturesOrdered;
 use std::sync::Arc;
 
 /// A floor or prune request waiting for its parts or its progress record.
@@ -449,10 +448,7 @@ where
                 self.order = Order::new(cut, ordinal, capacity, self.order.lanes().clone());
                 self.ends.reset(ordinal);
                 self.target = None;
-                self.delivered = durable.ack.emitted.clone();
-                self.acked = durable.ack.clone();
-                self.acks = FuturesOrdered::new();
-                self.outstanding = 0;
+                self.delivery = super::DeliveryWindow::new(durable.ack.clone());
                 self.walk = None;
                 self.hints.iter_mut().for_each(|hint| *hint = None);
                 self.metrics.floors.inc();
