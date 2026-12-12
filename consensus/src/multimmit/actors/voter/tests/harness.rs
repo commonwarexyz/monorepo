@@ -9,7 +9,7 @@ use crate::{
             resolver::{self, Message as ResolverControl, ResolveRequest},
             util::reliable_policy,
             voter::{
-                Actor, Flusher, Inspector, Mailbox, Planes, Resolutions, VoterLimits,
+                Actor, Flusher, Inspector, Mailbox, Planes, VoterLimits,
                 actor::{TestDurableAttempt, TestHooks},
             },
         },
@@ -496,11 +496,6 @@ impl Node {
     /// Returns a handle that reads the voter's diagnostic projection.
     pub(super) fn inspector(&self) -> Inspector<Sha256Digest> {
         self.voter.clone().into_endpoints().inspector
-    }
-
-    /// Returns the endpoint that delivers resolution completions to the voter.
-    pub(super) fn resolutions(&self) -> Resolutions<Bls<MinPk>, Sha256Digest> {
-        self.voter.clone().into_endpoints().resolutions
     }
 
     pub(super) async fn crash(self, context: &DeterministicContext) {

@@ -291,8 +291,13 @@ fn machine_reports_proposal_and_extension_placement_halts() {
             } else {
                 Vec::new()
             };
-            ChainProposal::new(tip.chain(), Anchor::Tip(*tip), payloads, codec.pipeline_depth())
-                .unwrap()
+            ChainProposal::new(
+                tip.chain(),
+                Anchor::Tip(*tip),
+                payloads,
+                codec.pipeline_depth(),
+            )
+            .unwrap()
         })
         .collect();
     let proposed = LeaderBlock::new(

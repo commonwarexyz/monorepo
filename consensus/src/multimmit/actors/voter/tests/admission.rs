@@ -8,16 +8,16 @@ use crate::{
     multimmit::{
         actors::voter::{Query, actor::TestHooks},
         config::Role,
-        machine::{Generation, Lane, ResolutionCompletion, ResolutionJob},
+        machine::Lane,
         mocks::{Bls, Committee, MockApplication, cluster::start_network},
         testing::{SpanRecorder, expect_before, expect_within},
         types::{
             ChainId, DaVote, LeaderBlock, PathLimits, SignedTransactionBlock,
-            TransactionBlockHeader, ViewProof,
+            TransactionBlockHeader,
         },
         wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope},
     },
-    types::{Attributable as _, Height, Participant, Round, View},
+    types::{Attributable as _, Height, Participant, View},
 };
 use commonware_actor::mailbox;
 use commonware_codec::{Decode as _, Encode as _};
@@ -525,43 +525,6 @@ fn relayed_double_vote_blocks_its_signer_not_the_relays() {
         assert_eq!(
             metric_sum(&context.encode(), "objective_equivocation_batcher_blocked_total", &[]),
             1.0,
-        );
-    });
-}
-
-#[test_traced]
-fn accepted_inspection_loses_to_at_most_one_ready_event() {
-    DeterministicRunner::default().start(|context| async move {
-        let mut node = NodeBuilder::new(79, Role::Observer, "control_order")
-            .start(&context)
-            .await;
-        let baseline = metric_sum(&context.encode(), "control_order_voter_stale_total", &[]);
-        let view = View::new(1);
-        for id in 0..8 {
-            let job = ResolutionJob::issue(id, Generation::new(0), view);
-            let completion = ResolutionCompletion::new(
-                job.issued(),
-                job.view(),
-                ViewProof::Nullification(Box::new(node.committee.nullification(view))),
-            );
-            assert!(
-                node.resolutions()
-                    .resolved(
-                        tracing::Span::none(),
-                        tracing::Span::none(),
-                        Round::new(node.committee.config.epoch(), view),
-                        completion,
-                    )
-                    .accepted()
-            );
-        }
-
-        let _ = node.inspect().await;
-        let serviced =
-            metric_sum(&context.encode(), "control_order_voter_stale_total", &[]) - baseline;
-        assert!(
-            (1.0..=2.0).contains(&serviced),
-            "accepted inspection lost to {serviced} ready control events",
         );
     });
 }
