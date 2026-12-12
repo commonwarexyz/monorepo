@@ -110,12 +110,13 @@ use commonware_codec::{EncodeSize, Write};
 use commonware_cryptography::{Digest as _, ed25519::Signature};
 use commonware_macros::test_group;
 use commonware_runtime::Runner as _;
-use commonware_utils::sync::Mutex;
+use commonware_utils::sync::RwLock;
 use stateright::{Checker, HasDiscoveries, Model, Property, report::WriteReporter};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fmt,
     hash::{Hash, Hasher},
+    ops::Range,
     sync::{Arc, LazyLock},
 };
 
@@ -148,11 +149,32 @@ struct Budget {
     halts: usize,
 }
 
+/// Optional per-action user restrictions for partitioning single-budget workloads across tests.
+///
+/// When a workload's budget for an action is 1, every reachable path invokes that action for at
+/// most one user, so the union over all user assignments explores the exact same reachable state
+/// space as the unrestricted workload.
+#[derive(Clone, Copy, Debug, Default)]
+struct Users {
+    forced: Option<usize>,
+    soft: Option<usize>,
+}
+
+/// Returns the user indices enabled by an optional single-user partition filter.
+fn user_range(selected: Option<usize>, users: usize) -> Range<usize> {
+    selected.map_or(0..users, |user| {
+        assert!(user < users, "selected user {user} out of range 0..{users}");
+        user..user + 1
+    })
+}
+
 /// A bounded workload over a deployment, and the faults the network and the operator may inject.
 #[derive(Clone, Debug)]
 struct Workload {
     /// The users' accounts, each a sender and a receiver.
     accounts: Vec<PublicKey>,
+    /// Cached digest of `accounts.encode()`, used to key committee replays.
+    accounts_digest: Digest,
     /// Signing schemes of the validators.
     schemes: Vec<scheme::Scheme>,
     /// Verifier of the validators' certificates.
@@ -167,17 +189,36 @@ struct Workload {
     epochs: Epoch,
     /// What the workload may do.
     budget: Budget,
+    /// Optional per-action user restrictions for partitioned single-budget workloads.
+    users: Users,
     /// Flows the explored paths reached.
-    witnessed: Arc<Mutex<BTreeSet<&'static str>>>,
+    witnessed: Arc<RwLock<BTreeSet<&'static str>>>,
 }
 
 /// A value hashed through its encoding, for protocol types without `Hash`.
-#[derive(Clone, PartialEq, Eq)]
-struct Encoded<T>(T);
+///
+/// The digest of the encoding is computed once on construction so Stateright state hashing and
+/// replay cache lookups avoid repeatedly re-encoding protocol messages.
+#[derive(Clone, Eq)]
+struct Encoded<T>(T, Digest);
 
-impl<T: Encode> Hash for Encoded<T> {
+impl<T: Encode> Encoded<T> {
+    fn new(value: T) -> Self {
+        let encoded = value.encode();
+        let digest = Sha256::hash(&[encoded.as_ref()]);
+        Self(value, digest)
+    }
+}
+
+impl<T: PartialEq> PartialEq for Encoded<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1 && self.0 == other.0
+    }
+}
+
+impl<T> Hash for Encoded<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.encode().hash(state);
+        self.1.hash(state);
     }
 }
 
@@ -419,35 +460,37 @@ struct Replayed {
     candidate: Option<Result<Evaluated, String>>,
 }
 
-/// Replays already computed, by the digest of the accounts, the last post, and the candidate.
-static REPLAYS: LazyLock<Mutex<HashMap<Digest, Arc<Replayed>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Cache key for committee replays: accounts digest, last posted summary digest, and optional
+/// candidate digest.
+type ReplayKey = (Digest, Digest, Option<Digest>);
+
+/// Replays already computed, keyed by the digests of the accounts, the last post, and the
+/// candidate.
+static REPLAYS: LazyLock<RwLock<HashMap<ReplayKey, Arc<Replayed>>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Replays `posted` on fresh databases for `accounts`, and evaluates `candidate`, a close with the
 /// requests it processes, on top of them.
 fn replay(
     accounts: &[PublicKey],
+    accounts_digest: Digest,
     posted: &[Posted],
-    candidate: Option<&Processed>,
+    candidate: Option<&Encoded<Processed>>,
 ) -> Arc<Replayed> {
-    let mut key = accounts.encode().to_vec();
-    key.extend(
+    let key = (
+        accounts_digest,
         posted
             .last()
-            .map_or(Digest::EMPTY, |post| post.summary.digest())
-            .encode(),
+            .map_or(Digest::EMPTY, |post| post.summary.digest()),
+        candidate.map(|candidate| candidate.1),
     );
-    if let Some(candidate) = candidate {
-        key.extend(candidate.encode());
-    }
-    let digest = Sha256::hash(&[key.as_slice()]);
-    if let Some(replayed) = REPLAYS.lock().get(&digest) {
+    if let Some(replayed) = REPLAYS.read().get(&key) {
         return replayed.clone();
     }
 
     let accounts = accounts.to_vec();
     let posted = posted.to_vec();
-    let candidate = candidate.cloned();
+    let candidate = candidate.map(|candidate| candidate.0.clone());
     let replayed = deterministic::Runner::default().start(|context| async move {
         // The validator applies every posted close from genesis.
         let mut validator = TestValidator::init(
@@ -528,7 +571,7 @@ fn replay(
         }
     });
     let replayed = Arc::new(replayed);
-    REPLAYS.lock().insert(digest, replayed.clone());
+    REPLAYS.write().insert(key, replayed.clone());
     replayed
 }
 
@@ -575,7 +618,10 @@ enum Resolution {
 impl Workload {
     /// Records that the explored paths reached `flow`.
     fn witness(&self, flow: &'static str) {
-        self.witnessed.lock().insert(flow);
+        if self.witnessed.read().contains(flow) {
+            return;
+        }
+        self.witnessed.write().insert(flow);
     }
 
     /// Returns the user index of `account`.
@@ -588,7 +634,7 @@ impl Workload {
 
     /// Returns the committee's view of the posted closes.
     fn snapshot(&self, world: &World) -> Arc<Replayed> {
-        replay(&self.accounts, &world.posted, None)
+        replay(&self.accounts, self.accounts_digest, &world.posted, None)
     }
 
     /// Returns the closes the operator released, posted or not, with the requests they process.
@@ -989,14 +1035,16 @@ impl Model for Workload {
                 actions.extend((0..users).map(|user| Action::Deposit { user }));
             }
             if budget.forced > 0 {
-                actions.extend((0..users).map(|user| Action::ForceWithdraw { user }));
+                actions.extend(
+                    user_range(self.users.forced, users).map(|user| Action::ForceWithdraw { user }),
+                );
             }
             let mut epochs = vec![world.ledger.epoch()];
             if world.operator.epoch() != world.ledger.epoch() {
                 epochs.push(world.operator.epoch());
             }
             if budget.soft > 0 {
-                for user in 0..users {
+                for user in user_range(self.users.soft, users) {
                     for epoch in &epochs {
                         actions.push(Action::SoftWithdraw {
                             user,
@@ -1173,7 +1221,7 @@ impl Model for Workload {
                 world.requests.push(world.sent.len());
                 world.sent.push(Sent {
                     user,
-                    request: Encoded(request),
+                    request: Encoded::new(request),
                     copies: 1,
                 });
             }
@@ -1372,20 +1420,25 @@ impl Model for Workload {
                 // The committee checks the close against the requests it processes. Requests
                 // queued after them cannot change the outcome, because the queues grow only at
                 // their tails.
-                let processed = Processed {
+                let processed = Encoded::new(Processed {
                     close,
                     deposits: processed_deposits.to_vec(),
                     forced: processed_forced.to_vec(),
-                };
-                match replay(&self.accounts, &world.posted, Some(&processed))
-                    .candidate
-                    .as_ref()
-                    .unwrap()
+                });
+                match replay(
+                    &self.accounts,
+                    self.accounts_digest,
+                    &world.posted,
+                    Some(&processed),
+                )
+                .candidate
+                .as_ref()
+                .unwrap()
                 {
                     Ok((summary, balances)) => {
                         world.candidate = Some(Candidate {
-                            processed: Encoded(processed),
-                            summary: Encoded(*summary),
+                            processed,
+                            summary: Encoded::new(*summary),
                             certificate: certify(&self.schemes, summary),
                             balances: balances.clone(),
                             forced_queued: queue.forced_withdrawals.len(),
@@ -1461,7 +1514,7 @@ impl Model for Workload {
                                     && challenge.receipt.state.account == *sender_account
                                     && challenge.receipt.state.epoch == epoch =>
                             {
-                                world.challenges.push(Encoded(challenge));
+                                world.challenges.push(Encoded::new(challenge));
                             }
                             outcome => world.fail(format!(
                                 "audit of user {receiver} against user {sender} in epoch {epoch}: \
@@ -1746,7 +1799,7 @@ fn check(workload: Workload, flows: &[&'static str]) {
         .spawn_dfs()
         .join_and_report(&mut WriteReporter::new(&mut std::io::stdout()));
     checker.assert_properties();
-    let witnessed = witnessed.lock();
+    let witnessed = witnessed.read();
     for flow in flows {
         assert!(
             witnessed.contains(flow),
@@ -1758,9 +1811,13 @@ fn check(workload: Workload, flows: &[&'static str]) {
 /// Returns a workload of two users funded with 3 and 2, paying 1 at a time, depositing and
 /// withdrawing 2 at a time, over `epochs` epochs, with `budget`.
 fn workload(epochs: Epoch, budget: Budget) -> Workload {
+    let accounts: Vec<_> = (0..2).map(account).collect();
+    let encoded_accounts = accounts.encode();
+    let accounts_digest = Sha256::hash(&[encoded_accounts.as_ref()]);
     let (schemes, verifier) = committee(4);
     Workload {
-        accounts: (0..2).map(account).collect(),
+        accounts,
+        accounts_digest,
         schemes,
         verifier,
         funding: vec![3, 2],
@@ -1768,6 +1825,7 @@ fn workload(epochs: Epoch, budget: Budget) -> Workload {
         amount: 2,
         epochs,
         budget,
+        users: Users::default(),
         witnessed: Arc::default(),
     }
 }
@@ -1917,15 +1975,43 @@ fn test_model_replays_a_dropped_request() {
     );
 }
 
-/// A payment attempt, a deposit, a soft withdrawal, and a forced withdrawal over two epochs while
-/// the deployment may halt at any point. Without a halt, the requests race the cuts and settle as
-/// the queues and the balances dictate. Whatever the queues and the operator hold at a halt,
-/// claims and payout withdrawals recover every unit the ledger holds.
-#[test_group("slow")]
-#[test]
-fn test_model_recovers_funds_after_a_halt() {
-    check(
-        workload(
+/// Flows expected to be witnessed across the halt-recovery workload.
+const HALT_RECOVERY_COMMON_FLOWS: &[&str] = &[
+    "every epoch posts",
+    "a payment is admitted while the last close awaits its post",
+    "a soft withdrawal is collected while a close awaits its post",
+    "a soft withdrawal for a closed epoch is refused",
+    "a forced withdrawal is queued while the last close awaits its post",
+    "a forced withdrawal queued after the cut is required of the next close",
+    "a close defers a queued request",
+    "a close must process a forced withdrawal queued before the last post",
+    "a payout is capped by the balance",
+    "the ledger halts while a close awaits its post",
+    "the ledger halts with deposits queued",
+    "the ledger halts with a forced withdrawal queued",
+    "the ledger halts with a soft withdrawal collected",
+    "the ledger halts with a request pending",
+    "a withdrawal the halt dropped is claimed as balance",
+    "a user claims its balance after withdrawing a payout",
+    "claims and withdrawals drain the custody after a halt",
+    "a claim with nothing left to claim is refused",
+    "a payout proven again is refused",
+];
+
+/// Additional flow witnessed only when the forced and soft withdrawals target the same account.
+const HALT_RECOVERY_SAME_ACCOUNT_FLOW: &str =
+    "a soft and a forced withdrawal of one account settle in one close";
+
+/// Returns the halt-recovery workload restricted to `users`.
+///
+/// Because `sends`, `deposits`, `soft`, and `forced` each have a budget of 1, every reachable path
+/// invokes each of those actions for at most one user. Partitioning across all assignments of
+/// `(forced, soft)` in `0..2 x 0..2` therefore covers the exact reachable state space of the
+/// unrestricted workload while allowing test runners to shard the search in parallel.
+fn halt_recovery_workload(users: Users) -> Workload {
+    Workload {
+        users,
+        ..workload(
             2,
             Budget {
                 sends: 1,
@@ -1935,28 +2021,45 @@ fn test_model_recovers_funds_after_a_halt() {
                 halts: 1,
                 ..NOTHING
             },
-        ),
-        &[
-            "every epoch posts",
-            "a payment is admitted while the last close awaits its post",
-            "a soft withdrawal is collected while a close awaits its post",
-            "a soft withdrawal for a closed epoch is refused",
-            "a forced withdrawal is queued while the last close awaits its post",
-            "a forced withdrawal queued after the cut is required of the next close",
-            "a close defers a queued request",
-            "a close must process a forced withdrawal queued before the last post",
-            "a soft and a forced withdrawal of one account settle in one close",
-            "a payout is capped by the balance",
-            "the ledger halts while a close awaits its post",
-            "the ledger halts with deposits queued",
-            "the ledger halts with a forced withdrawal queued",
-            "the ledger halts with a soft withdrawal collected",
-            "the ledger halts with a request pending",
-            "a withdrawal the halt dropped is claimed as balance",
-            "a user claims its balance after withdrawing a payout",
-            "claims and withdrawals drain the custody after a halt",
-            "a claim with nothing left to claim is refused",
-            "a payout proven again is refused",
-        ],
+        )
+    }
+}
+
+/// Checks one `(forced, soft)` user partition of the halt-recovery workload.
+fn check_halt_recovery(forced: usize, soft: usize) {
+    let mut flows = HALT_RECOVERY_COMMON_FLOWS.to_vec();
+    if forced == soft {
+        flows.push(HALT_RECOVERY_SAME_ACCOUNT_FLOW);
+    }
+    check(
+        halt_recovery_workload(Users {
+            forced: Some(forced),
+            soft: Some(soft),
+        }),
+        &flows,
     );
+}
+
+#[test_group("slow")]
+#[test]
+fn test_model_recovers_funds_after_a_halt_forced_0_soft_0() {
+    check_halt_recovery(0, 0);
+}
+
+#[test_group("slow")]
+#[test]
+fn test_model_recovers_funds_after_a_halt_forced_0_soft_1() {
+    check_halt_recovery(0, 1);
+}
+
+#[test_group("slow")]
+#[test]
+fn test_model_recovers_funds_after_a_halt_forced_1_soft_0() {
+    check_halt_recovery(1, 0);
+}
+
+#[test_group("slow")]
+#[test]
+fn test_model_recovers_funds_after_a_halt_forced_1_soft_1() {
+    check_halt_recovery(1, 1);
 }
