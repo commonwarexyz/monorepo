@@ -28,6 +28,7 @@ mod hot;
 pub(super) mod order;
 mod requests;
 mod serve;
+mod window;
 
 use super::{
     config::Limits,
@@ -37,7 +38,7 @@ use super::{
         Error as StoreError,
         blocks::{self, Block, Blocks, Stream},
         log::{self, Access, Opened},
-        meta::{self, Ack, Meta},
+        meta::{self, Meta},
         proofs::{self, CutEntry, Part, Proofs, Stored},
     },
     types::{Cause, Error, Failure, LqcVerifier, Update},
@@ -55,27 +56,23 @@ use crate::{
     types::Height,
 };
 use commonware_broadcast::buffered;
-use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography::{Hasher, PublicKey};
 use commonware_macros::select;
 use commonware_resolver::{Outcome, Resolver};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use commonware_utils::{
-    acknowledgement::Canceled,
     channel::{mpsc, oneshot},
     futures::Pool,
 };
-use futures::{
-    FutureExt as _, StreamExt as _,
-    future::{BoxFuture, pending},
-    stream::FuturesOrdered,
-};
-use order::{Boundary, Order, Slot, Target};
+use futures::FutureExt as _;
+use order::{Boundary, Order, Target};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
     time::{Duration, SystemTime},
 };
+use window::DeliveryWindow;
 
 /// Most inputs of each kind the owner takes in one turn before driving its machines.
 const TURN: usize = 256;
@@ -159,24 +156,13 @@ pub(super) enum Event<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
 /// One input the owner handles.
 enum Input<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
     Event(Event<E, H, S, B>),
-    Ack(Owed<H::Digest>, Result<(), Canceled>),
+    Ack(Result<(), Error>),
     Message(Option<Message<H, S, B>>),
     Feed,
     Delivered(Option<Delivered<H, S, B>>),
     Request(Option<Request<H::Digest>>),
     Tick,
 }
-
-/// A delivered item whose acknowledgement the application owes.
-pub(super) enum Owed<D: Digest> {
-    /// A position.
-    Slot(Box<Slot<D>>),
-    /// A record's boundary.
-    Boundary(Box<Boundary<D>>),
-}
-
-/// An acknowledgement the application owes, with the item it acknowledges.
-type AckFuture<D> = BoxFuture<'static, (Owed<D>, Result<(), Canceled>)>;
 
 /// The stores marshal opened.
 pub(crate) struct Stores<E: Context, H: Hasher, S: Scheme, B: Body<H>> {
@@ -224,7 +210,6 @@ where
     deliveries: mpsc::Receiver<Delivered<H, S, B>>,
     requests: mpsc::Receiver<Request<H::Digest>>,
     jobs: Pool<'static, Event<E, H, S, B>>,
-    acks: FuturesOrdered<AckFuture<H::Digest>>,
 
     resolver: R,
     verifier: V,
@@ -259,12 +244,7 @@ where
     /// Where the order each L-QC proves ends, and the floors delivery closes there.
     ends: ends::Ends<H::Digest>,
 
-    /// The exact last delivered block of every chain.
-    delivered: Vec<BlockRef<H::Digest>>,
-    /// The acknowledged cut, ahead of [`Meta`] until written.
-    acked: Ack<H::Digest>,
-    /// Outputs delivered and not yet acknowledged.
-    outstanding: usize,
+    delivery: DeliveryWindow<H::Digest>,
 
     /// Custody tokens waiting for their blocks to become durable.
     custody: Waiters<H::Digest, ()>,
@@ -382,7 +362,6 @@ where
             deliveries: inputs.deliveries,
             requests: inputs.requests,
             jobs: Pool::default(),
-            acks: FuturesOrdered::new(),
             resolver: services.resolver,
             verifier: services.verifier,
             application: services.application,
@@ -401,9 +380,7 @@ where
             order,
             target: None,
             ends: ends::Ends::new(ordinal),
-            delivered: state.ack.emitted.clone(),
-            acked: state.ack,
-            outstanding: 0,
+            delivery: DeliveryWindow::new(state.ack),
             custody: HashMap::new(),
             subscribers: HashMap::new(),
             waiting: HashMap::new(),
@@ -434,28 +411,19 @@ where
         loop {
             let peers = self.take_peers(PEER_TURN)?;
             self.drive()?;
-            let input = {
-                let acks = &mut self.acks;
-                let next_ack = async move {
-                    if acks.is_empty() {
-                        pending::<()>().await;
-                    }
-                    acks.next().await.expect("acknowledgements are pending")
-                };
-                select! {
-                    event = self.jobs.next_completed() => Input::Event(event),
-                    (owed, result) = next_ack => Input::Ack(owed, result),
-                    message = self.mailbox.recv() => Input::Message(message),
-                    _ = self.feed.signal.recv() => Input::Feed,
-                    delivered = self.deliveries.recv() => Input::Delivered(delivered),
-                    request = self.requests.recv() => Input::Request(request),
-                    _ = self.context.sleep(TICK) => Input::Tick,
-                }
+            let input = select! {
+                event = self.jobs.next_completed() => Input::Event(event),
+                result = self.delivery.acknowledge() => Input::Ack(result),
+                message = self.mailbox.recv() => Input::Message(message),
+                _ = self.feed.signal.recv() => Input::Feed,
+                delivered = self.deliveries.recv() => Input::Delivered(delivered),
+                request = self.requests.recv() => Input::Request(request),
+                _ = self.context.sleep(TICK) => Input::Tick,
             };
             let mut taken = 1;
             match input {
                 Input::Event(event) => self.on_event(event)?,
-                Input::Ack(owed, result) => self.on_ack(owed, result)?,
+                Input::Ack(result) => result?,
                 Input::Message(Some(message)) => self.on_message(message)?,
                 Input::Message(None) => return Ok(()),
                 Input::Feed => self.on_feed()?,
@@ -483,10 +451,10 @@ where
             taken += 1;
         }
         for _ in 0..TURN {
-            let Some(Some((owed, result))) = self.acks.next().now_or_never() else {
+            let Some(result) = self.delivery.acknowledge().now_or_never() else {
                 break;
             };
-            self.on_ack(owed, result)?;
+            result?;
             taken += 1;
         }
         for _ in 0..TURN {

@@ -4,10 +4,7 @@
 //! its body are durable, and the acknowledgement window has room. Acknowledgements drain in
 //! order; each drained group is written to the progress record, one write at a time.
 
-use super::{
-    Error, Event, Ledger, Owed, failed,
-    order::{Boundary, Slot},
-};
+use super::{Error, Event, Ledger, failed, order::Slot};
 use crate::{
     Reporter,
     multimmit::{
@@ -27,8 +24,6 @@ use commonware_cryptography::{Hasher, PublicKey};
 use commonware_resolver::{Outcome, Resolution, Resolver};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
-use commonware_utils::acknowledgement::{Acknowledgement as _, Canceled, Exact};
-use futures::FutureExt as _;
 use std::{num::NonZeroU16, sync::Arc};
 
 /// Most positions whose bodies are read ahead of dispatch (fewer when the hot cache cannot pin
@@ -97,7 +92,7 @@ where
             return Ok(());
         }
         self.durability_wanted = false;
-        while self.outstanding < self.limits.max_pending_acks.get() {
+        while self.delivery.outstanding() < self.limits.max_pending_acks.get() {
             if self.dispatch_boundary()? {
                 continue;
             }
@@ -153,14 +148,10 @@ where
     /// A record's boundary is queued with its opening, before any position past it, so a boundary
     /// behind the delivered position means the authenticated proofs do not form an order.
     fn dispatch_boundary(&mut self) -> Result<bool, Error> {
-        let index = self
-            .delivered
-            .iter()
-            .map(|block| block.height().get())
-            .sum::<u64>();
         let Some(boundary) = self.order.boundary() else {
             return Ok(false);
         };
+        let index = self.delivery.index();
         if boundary.through > index {
             return Ok(false);
         }
@@ -169,19 +160,12 @@ where
                 "a record closed behind the delivered stream",
             )));
         }
-        let boundary = Box::new(self.order.pop_boundary().expect("a boundary is first"));
-        let (acknowledgement, waiter) = Exact::handle();
+        let boundary = self.order.pop_boundary().expect("a boundary is first");
         let update = Update::Boundary {
             through: OutputIndex::new(boundary.through),
             record: boundary.record,
-            acknowledgement,
+            acknowledgement: self.delivery.boundary(boundary),
         };
-        self.acks.push_back(
-            waiter
-                .map(move |result| (Owed::Boundary(boundary), result))
-                .boxed(),
-        );
-        self.outstanding += 1;
         self.metrics.boundaries.inc();
         if self.application.report(update) == Feedback::Closed {
             return Err(failed(Cause::Application));
@@ -195,15 +179,8 @@ where
         slot: Slot<H::Digest>,
         body: Arc<TransactionBlock<H, B>>,
     ) -> Result<(), Error> {
-        let block = slot.block.expect("dispatched positions are resolved");
-        let chain = slot.chain();
-        self.delivered[chain] = block;
         let index = slot.position.index;
-        let (acknowledgement, waiter) = Exact::handle();
-        let slot = Box::new(slot);
-        self.acks
-            .push_back(waiter.map(move |result| (Owed::Slot(slot), result)).boxed());
-        self.outstanding += 1;
+        let acknowledgement = self.delivery.block(slot);
         self.metrics.delivered.set(index as i64);
         self.write_cut_entries(index);
         let update = Update::Block {
@@ -213,41 +190,6 @@ where
         };
         if self.application.report(update) == Feedback::Closed {
             return Err(failed(Cause::Application));
-        }
-        Ok(())
-    }
-
-    /// Takes the next acknowledgement, in delivery order.
-    pub(super) fn on_ack(
-        &mut self,
-        owed: Owed<H::Digest>,
-        result: Result<(), Canceled>,
-    ) -> Result<(), Error> {
-        result.map_err(|_| failed(Cause::Acknowledgement))?;
-        self.outstanding -= 1;
-        match owed {
-            Owed::Slot(slot) => {
-                let block = slot.block.expect("acknowledged positions are resolved");
-                self.acked.emitted[slot.chain()] = block;
-                // A position whose history differs completes that record's opening, so the
-                // record's boundary is owed next.
-                if self.acked.history != slot.history {
-                    self.acked.history = slot.history;
-                    self.acked.closed = false;
-                }
-                if self.acked.ordered.as_slice() != &*slot.ordered {
-                    self.acked.ordered = slot.ordered.to_vec();
-                }
-                self.metrics.acknowledged.set(slot.position.index as i64);
-            }
-            Owed::Boundary(boundary) => {
-                let Boundary { record, tips, .. } = *boundary;
-                self.acked.history = record;
-                if self.acked.ordered.as_slice() != &*tips {
-                    self.acked.ordered = tips.to_vec();
-                }
-                self.acked.closed = true;
-            }
         }
         Ok(())
     }
@@ -265,11 +207,11 @@ where
             return;
         }
         let durable = self.meta.durable();
-        if durable.ack == self.acked {
+        if &durable.ack == self.delivery.acknowledged() {
             return;
         }
         let state = State {
-            ack: self.acked.clone(),
+            ack: self.delivery.acknowledged().clone(),
             ..durable.clone()
         };
         self.write_meta(state, super::floor::Writer::Ack);
@@ -399,7 +341,7 @@ where
             let Some((tip, low)) = self.hints[chain] else {
                 continue;
             };
-            let delivered = self.delivered[chain].height();
+            let delivered = self.delivery.tips()[chain].height();
             // Hints far beyond delivery would only grow memory; the order wants them in time.
             if low <= delivered || tip.height().get() > delivered.get() + window {
                 if low <= delivered {
@@ -506,7 +448,7 @@ where
         let proofs = &self.proofs;
         let index = proofs.index();
         // Opened cuts above the acknowledged history may still project late L-QCs' ends.
-        let Some(floor) = index.ordinal(&self.acked.history) else {
+        let Some(floor) = index.ordinal(&self.delivery.acknowledged().history) else {
             return;
         };
         let floor = floor.min(self.order.queued());
@@ -530,11 +472,7 @@ where
         self.lqcs.retain(|id, _| keep(id));
         self.cuts.retain(|id, _| index.cut_of(id).is_some());
         // Ends at or below the delivered output are written or will never be reached.
-        let delivered = self
-            .delivered
-            .iter()
-            .map(|block| block.height().get())
-            .sum::<u64>();
+        let delivered = self.delivery.index();
         self.ends.trim(keep, delivered);
     }
 }
