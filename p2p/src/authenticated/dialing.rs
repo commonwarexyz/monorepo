@@ -616,6 +616,16 @@ impl<S: Clone + PartialEq> Sessions<S> {
         }
     }
 
+    /// Returns the peer suite of the connection reservation `id` holds, or `None` if the peer
+    /// does not hold it.
+    pub fn suite(&self, id: u64) -> Option<&S> {
+        self.session
+            .iter()
+            .chain(&self.replacement)
+            .find(|session| session.id == id)
+            .map(|session| &session.pair.peer)
+    }
+
     /// Marks stale every connected connection whose peer suite fails `valid`.
     ///
     /// A connection that has not connected yet is checked against the suites it connects under
@@ -897,6 +907,11 @@ impl<S: Clone + PartialEq> Dialing<S> {
     /// Returns which connection reservation `id` holds, or `None` if the peer does not hold it.
     pub fn slot(&self, id: u64) -> Option<Slot> {
         self.sessions.slot(id)
+    }
+
+    /// Returns the peer suite of the connection reservation `id` holds ([Sessions::suite]).
+    pub fn suite(&self, id: u64) -> Option<&S> {
+        self.sessions.suite(id)
     }
 
     /// Marks stale every connected connection whose peer suite fails `valid`

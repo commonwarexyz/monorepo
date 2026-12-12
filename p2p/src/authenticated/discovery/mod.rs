@@ -253,6 +253,25 @@
 //! record without that condition, signed with the key the set gives it. It shares none for a set
 //! that gives it a key it does not hold, and still shares it for the other sets.
 //!
+//! A peer that restarts at a new address greets with it under the suite of each new connection.
+//! A record held for it under another suite still names the old address, and only that peer can
+//! sign a new one. So in the `BitVec` a node sends to a peer P itself, the bit of P is clear for
+//! a set when the record held under the suite that set registers for P names another address
+//! than the record held under the suite of that connection. P answers with its own record for
+//! that set if it holds the key, and with nothing otherwise:
+//!
+//! ```text
+//!   node holds for P       suite 1: X      suite 2: Y, from the greeting of the link
+//!
+//!   node -> P    BitVec of a set of suite 1, bit of P clear
+//!   P -> node    its record for that set: Y, signed with the key of suite 1
+//!   node holds   suite 1: Y      suite 2: Y      the bit of P is set again
+//! ```
+//!
+//! Only addresses are compared, never timestamps, and nobody but P is asked: the `BitVec` any
+//! other peer receives and the records the node shares are unchanged. A node that tracks only
+//! the set of suite 1 then learns Y from this node.
+//!
 //! Each legacy `Info` contains:
 //! - `ingress`: The [`Ingress`](crate::Ingress) of the peer, a socket address or a DNS name.
 //! - `timestamp`: A `u64` timestamp indicating when the address was attested.

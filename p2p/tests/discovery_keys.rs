@@ -248,7 +248,11 @@ impl Net {
         config.dial_frequency = Duration::from_millis(100);
         config.gossip_bit_vec_frequency = Duration::from_secs(1);
         config.tracked_peer_sets = NZUsize!(tracked);
-        let context = self.context.child("node").with_attribute("index", node);
+        let context = self
+            .context
+            .child("node")
+            .with_attribute("index", node)
+            .with_attribute("port", peer.address.port());
         let (mut network, oracle) = Network::new(context.child("network"), config);
         let (mut sender, mut receiver) = network.register(0, Quota::per_second(NZU32!(100)));
         let network = network.start();
@@ -271,6 +275,22 @@ impl Net {
             }
         });
         self.peers[node].running = Some((oracle, vec![network, broadcaster, recorder]));
+    }
+
+    /// Stops node `node` and starts it again at a new address, as [Self::start] does. The node
+    /// keeps its keys and tracks no peer set. The deterministic network never frees a bound
+    /// port, so the node listens on another one.
+    fn restart(&mut self, node: usize, bootstrappers: &[(usize, Suite)], tracked: usize) {
+        let (_, tasks) = self.peers[node]
+            .running
+            .take()
+            .expect("node must be running");
+        for task in tasks {
+            task.abort();
+        }
+        let address = &mut self.peers[node].address;
+        address.set_port(address.port() + 100);
+        self.start(node, bootstrappers, tracked);
     }
 
     /// Holds the next dial of node `local` to node `peer`, reserved, before its handshake starts,
@@ -1741,6 +1761,74 @@ fn peer_is_dialed_at_its_own_address_once_its_old_key_is_evicted() {
         context.sleep(Duration::from_secs(2)).await;
         net.flowing(a, p, start);
         assert_eq!(net.links(a, p), [(x(20), x(11))]);
+        net.all_records_verify();
+    });
+}
+
+/// A node that tracks only an older set finds a peer that restarted at a new address, through a
+/// relay that holds the peer's old record under the old key. P restarts at Y with both of its
+/// keys. The relay links with P under k1 and learns Y from its greeting, under k1 alone. It
+/// then asks P for its record under k0, which only P can sign, and shares it with R. R tracks
+/// only set 0 and is secondary in every set, so no node dials it.
+///
+/// ```text
+///   set 0: P k0, R secondary             set 1: relay, P k1, R secondary
+///
+///   relay holds for P    k0: X    k1: Y  after the restart
+///   relay to P           bit vector of set 0 with the bit of P clear
+///   P to relay           its record for set 0: Y, signed with k0
+///   R asks the relay     for set 0 and gets Y, dials P there and links under k0
+/// ```
+#[test_traced]
+fn lagging_node_finds_a_restarted_peer_through_a_relay() {
+    run(37, |context| async move {
+        let (relay, p, r) = (0, 1, 2);
+        let mut net = Net::new(
+            context.child("net"),
+            vec![
+                labeled(140, &[30]),
+                labeled(141, &[10, 11]),
+                labeled(142, &[20]),
+            ],
+        );
+        let older = |net: &mut Net, nodes: &[usize]| {
+            net.track_all(nodes, 0, Entry::X(1), &[(p, 10)], &[(r, 20)]);
+        };
+        let newer = |net: &mut Net, nodes: &[usize]| {
+            net.track_all(nodes, 1, Entry::X(1), &[(relay, 30), (p, 11)], &[(r, 20)]);
+        };
+
+        // Every node tracks set 0 and links with the others. Set 0 does not name the relay,
+        // which P and R reach as their bootstrapper.
+        net.start(relay, &[], 2);
+        net.start(p, &[(relay, x(30))], 2);
+        net.start(r, &[(relay, x(30))], 2);
+        older(&mut net, &[relay, p, r]);
+        net.linked(p, relay, &x(10), &x(30)).await;
+        net.linked(r, relay, &x(20), &x(30)).await;
+        net.linked(r, p, &x(20), &x(10)).await;
+
+        // The relay tracks set 1. P restarts at a new address and tracks both sets. It links
+        // with the relay under k1, the only pair the two share.
+        let since = net.mark();
+        newer(&mut net, &[relay]);
+        net.restart(p, &[(relay, x(30))], 2);
+        older(&mut net, &[p]);
+        newer(&mut net, &[p]);
+        net.linked(p, relay, &x(11), &x(30)).await;
+        assert!(
+            net.ups(since, relay, p)
+                .iter()
+                .all(|(own, suite, _)| (own, suite) == (&x(30), &x(11)))
+        );
+
+        // R, which tracks set 0 alone, links with P at its new address under k0. P never
+        // dialed R.
+        net.linked(r, p, &x(20), &x(10)).await;
+        let start = context.current();
+        context.sleep(Duration::from_secs(2)).await;
+        net.flowing(r, p, start);
+        assert_eq!(net.dials(since, p, r), 0, "P must not dial R");
         net.all_records_verify();
     });
 }

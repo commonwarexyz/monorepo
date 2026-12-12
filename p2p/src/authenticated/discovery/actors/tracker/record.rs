@@ -513,6 +513,32 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
             .map(|(_, info)| info.clone())
     }
 
+    /// Returns `true` if the record held under `suite` names another address than the record
+    /// held under the peer suite of the connection reservation `id` holds. Returns `false` if
+    /// either record is missing.
+    ///
+    /// The peer greets with its current address on every connection, so the record under the
+    /// suite of a connection is as recent as that connection. A record under another suite at
+    /// another address was signed before the peer moved, and only the peer can sign a new one:
+    ///
+    /// ```text
+    ///   suite of the connection     Y, from the greeting
+    ///   `suite`                     X     another address: the peer is asked for its record
+    ///   `suite`                     Y     the same address, whatever the timestamps: nothing
+    /// ```
+    pub fn moved(&self, id: u64, suite: &S) -> bool {
+        let held = |suite: &S| {
+            self.records
+                .iter()
+                .find(|(held, _)| held == suite)
+                .map(|(_, info)| info.ingress())
+        };
+        let Some(link) = self.dialing.suite(id) else {
+            return false;
+        };
+        matches!((held(suite), held(link)), (Some(set), Some(link)) if set != link)
+    }
+
     /// Returns `true` if we want to ask for updated peer information for this peer, for a peer set
     /// that registers `suite` for it.
     ///

@@ -225,7 +225,7 @@ where
                 let Some(slot) = self.mailbox_slot(&name, id) else {
                     return;
                 };
-                if let Some(bit_vec) = self.directory.get_random_bit_vec() {
+                if let Some(bit_vec) = self.directory.get_random_bit_vec(&name, id) {
                     let peer = self.mailbox(&name, slot);
                     peer.bit_vec(bit_vec);
                 } else {
