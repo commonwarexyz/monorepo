@@ -34,7 +34,10 @@ use commonware_p2p::simulated;
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p::{self, Producer};
 use commonware_runtime::{
-    Clock as _, Handle, Spawner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock as _, Handle, Spawner as _, Supervisor as _,
+    buffer::paged::CacheRef,
+    deterministic,
+    mocks::{DelayedOpenContext, Gates},
 };
 use commonware_utils::{
     Acknowledgement as _, NZDuration, NZU16, NZU64, NZUsize, acknowledgement::Exact,
@@ -270,6 +273,7 @@ pub(super) struct Node {
     pub(super) mailbox: TestMailbox,
     pub(super) buffer: buffered::Mailbox<ed25519::PublicKey, TestBlock>,
     pub(super) marshal: ServiceHandle,
+    pub(super) opens: Gates,
     resolver: Handle<()>,
     broadcast: Handle<()>,
 }
@@ -718,8 +722,12 @@ impl Harness {
             (),
         )
         .with_limits(self.limits);
+        let opens = Gates::default();
         let (service, bridge) = open::<_, Sha256, S, TestBody, ed25519::PublicKey>(
-            context.child("marshal"),
+            DelayedOpenContext {
+                inner: context.child("marshal"),
+                pending: opens.clone(),
+            },
             config,
             buffer.clone(),
         )
@@ -750,6 +758,7 @@ impl Harness {
             self.applications[index].clone(),
         );
         self.nodes[index] = Some(Node {
+            opens,
             mailbox,
             buffer,
             marshal,
