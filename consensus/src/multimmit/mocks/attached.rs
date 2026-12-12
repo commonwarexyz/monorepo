@@ -62,6 +62,9 @@ pub struct MockApplicationLog {
     pub proposed: u64,
     /// Number of bodies built.
     pub built: u64,
+    /// Supply concrete bodies when the application also drives Marshal.
+    #[cfg(test)]
+    pub(crate) body: Option<fn(Context<Sha256Digest>) -> Sha256Digest>,
     /// Context and commitment returned for each built body.
     pub builds: Vec<(Context<Sha256Digest>, Sha256Digest)>,
     /// Context and commitment supplied to payload verification.
@@ -400,6 +403,8 @@ impl Automaton for MockApplication {
                 log.built += 1;
                 let payload = format!("mock payload {salt}{}", log.built);
                 let commitment = Self::block_digest(context, payload.as_bytes());
+                #[cfg(test)]
+                let commitment = log.body.map_or(commitment, |body| body(context));
                 log.builds.push((context, commitment));
                 commitment
             };
