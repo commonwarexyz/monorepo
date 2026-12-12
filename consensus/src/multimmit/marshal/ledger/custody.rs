@@ -31,6 +31,14 @@ use std::{num::NonZeroU16, sync::Arc};
 const OVERSIZED: &str = "the encoded block exceeds the configured maximum";
 const OUTSIDE_RETENTION: &str = "the block is outside the retained chain range";
 
+/// A listener owns no staging credit. If its body arrives during a stall, remember
+/// only its size and retry the cache once an append has made enough room.
+pub(super) enum Subscription {
+    Listening { _cancel: oneshot::Sender<()> },
+    Waiting(usize),
+    Reading(usize),
+}
+
 /// A progress subscription waiting for progress to differ from `since`.
 pub(super) struct ProgressWaiter<D: commonware_cryptography::Digest> {
     since: MarshalProgress<D>,
@@ -107,7 +115,7 @@ where
                 if !fetch && !self.lqcs.contains_key(&id) && self.proofs.index().lqc(&id).is_none()
                 {
                     let _ = reply.send(Ok(None));
-                } else if !self.certificate_waiters.park(id, reply) {
+                } else if !self.certificate_waiters.lookup(id, reply, fetch) {
                     self.metrics.waiters_busy.inc();
                 }
             }
@@ -119,6 +127,10 @@ where
             }
             Message::SubscribeProgress { since, reply } => {
                 let progress = self.progress();
+                if self.progress_waiters.len() >= self.limits.mailbox_size.get() {
+                    self.progress_waiters
+                        .retain(|waiter| !waiter.reply.is_closed());
+                }
                 if progress != since {
                     let _ = reply.send(Ok(progress));
                 } else if self.progress_waiters.len() >= self.limits.mailbox_size.get() {
@@ -132,34 +144,66 @@ where
         Ok(())
     }
 
-    const fn can_stage(&self, bytes: usize) -> bool {
-        self.blocks.pending_bytes(Stream::Custody)
-            <= (self.limits.max_staged_bytes.get() - bytes) as u64
+    const fn staging_room(&self) -> u64 {
+        (self.limits.max_staged_bytes.get() as u64)
+            .saturating_sub(self.blocks.pending_bytes(Stream::Custody))
     }
 
-    /// A full custody stream leaves subscriptions parked until an append frees space.
-    /// Re-subscribing also checks the broadcast cache, without retaining another body here.
+    const fn can_stage(&self, bytes: usize) -> bool {
+        bytes as u64 <= self.staging_room()
+    }
+
     fn subscribe_missing(&mut self) {
-        if self.subscribers.keys().next().is_none()
-            || !self.can_stage(self.limits.max_block_bytes.get())
-        {
+        if self.buffer_closed || self.subscribers.keys().next().is_none() {
             return;
         }
-        let missing = self
-            .subscribers
-            .keys()
-            .copied()
-            .filter(|block| !self.blocks.known(*block) && !self.subscribing.contains_key(block))
-            .collect::<Vec<_>>();
-        for block in missing {
+        // Keep listening for every distinct target. A missing block must not prevent
+        // a different subscriber from finding its body. Pace cache retries by byte size.
+        let mut room = self.staging_room();
+        for entry in self.subscribing.values() {
+            if let Subscription::Reading(size) = entry {
+                room = room.saturating_sub(*size as u64);
+            }
+        }
+        let mut reads = Vec::new();
+        for block in self.subscribers.keys().copied() {
+            if self.blocks.known(block) {
+                continue;
+            }
+            match self.subscribing.get(&block) {
+                None => reads.push((block, None)),
+                Some(Subscription::Waiting(size)) if *size as u64 <= room => {
+                    room -= *size as u64;
+                    reads.push((block, Some(*size)));
+                }
+                _ => {}
+            }
+        }
+        for (block, retry) in reads {
+            if let Some(size) = retry {
+                self.subscribing.insert(block, Subscription::Reading(size));
+                let buffer = self.buffer.clone();
+                self.spawn(
+                    "resubscribe",
+                    async move { buffer.get(block.digest()).await },
+                    move |found| {
+                        Event::Buffered(block, None, found.map(|body| body.inner_shared()))
+                    },
+                );
+                continue;
+            }
             let receiver = self.buffer.subscribe(block.digest());
             let (cancel, canceled) = oneshot::channel::<()>();
-            self.subscribing.insert(block, cancel);
+            self.subscribing
+                .insert(block, Subscription::Listening { _cancel: cancel });
             self.spawn(
                 "subscribe",
                 async move {
                     select! {
-                        found = receiver => Event::Buffered(block, None, found.ok().map(|digested| digested.inner_shared())),
+                        found = receiver => found.map_or_else(
+                            |_| Event::BufferClosed,
+                            |body| Event::Buffered(block, None, Some(body.inner_shared())),
+                        ),
                         _ = canceled => Event::Canceled,
                     }
                 },
@@ -220,7 +264,7 @@ where
             let _ = reply.send(Ok(None));
             return;
         }
-        if !self.waiting.park(block, reply) {
+        if !self.waiting.lookup(block, reply, fetch) {
             self.metrics.waiters_busy.inc();
         }
     }
@@ -246,24 +290,46 @@ where
         for key in canceled {
             self.cancel_public(key);
         }
-        for block in self.waiting.keys().copied().collect::<Vec<_>>() {
+        let reserve = self.limits.max_block_bytes.get() as u64;
+        let available = self.admits(reserve);
+        let ready = self
+            .waiting
+            .keys()
+            .copied()
+            .filter(|block| {
+                if self.blocks.index().get(*block).is_some() {
+                    !self.reading_bodies.contains(&block.digest())
+                } else {
+                    available && !self.asked.requests_head(block) && !self.buffering.contains(block)
+                }
+            })
+            .collect::<Vec<_>>();
+        for block in ready {
             if self.blocks.index().get(block).is_some() {
                 if self.reading_bodies.len() < self.limits.mailbox_size.get() {
                     self.read_body(block);
                 }
-            } else if !self.asked.requests_head(&block) && !self.buffering.contains(&block) {
-                let reserve = self.limits.max_block_bytes.get() as u64;
-                if self.admits(reserve) {
-                    let key = Key::Blocks {
-                        head: block,
-                        len: NonZeroU16::MIN,
-                    };
-                    self.public_fetches.insert(key);
-                    self.issue(key, reserve);
-                }
+            } else if self.admits(reserve) {
+                let key = Key::Blocks {
+                    head: block,
+                    len: NonZeroU16::MIN,
+                };
+                self.public_fetches.insert(key);
+                self.issue(key, reserve);
             }
         }
-        for id in self.certificate_waiters.keys().copied().collect::<Vec<_>>() {
+        let ready = self
+            .certificate_waiters
+            .keys()
+            .copied()
+            .filter(|id| {
+                self.lqcs.contains_key(id)
+                    || (!self.asked.in_flight(&Key::Lqc { id: *id })
+                        && !self.verifying_lqcs.contains(id)
+                        && !self.reading.contains(&PartKey::Lqc(*id)))
+            })
+            .collect::<Vec<_>>();
+        for id in ready {
             if let Some(proof) = self.lqcs.get(&id) {
                 self.answer_certificate(id, Arc::new(proof.lqc().clone()));
             } else if let Some(entry) = self.proofs.index().lqc(&id).copied() {
@@ -272,10 +338,8 @@ where
                 }
             } else {
                 let key = Key::Lqc { id };
-                if !self.asked.in_flight(&key) {
-                    self.public_fetches.insert(key);
-                    self.issue(key, 0);
-                }
+                self.public_fetches.insert(key);
+                self.issue(key, 0);
             }
         }
     }
@@ -293,6 +357,11 @@ where
     /// A durable floor permanently excludes these blocks, even if a read is still in flight.
     pub(super) fn prune_waiters(&mut self) {
         let index = self.blocks.index();
+        self.waiting
+            .finish_local_misses(|block| index.admits(block));
+        let proofs = self.proofs.index();
+        self.certificate_waiters
+            .finish_local_misses(|id| proofs.lqc(&id).is_some());
         self.custody
             .prune(|block| index.admits(block), OUTSIDE_RETENTION);
         self.subscribers
@@ -354,8 +423,8 @@ where
         probe: Option<Probe>,
         found: Option<Arc<TransactionBlock<H, B>>>,
     ) {
-        let found = found.filter(|body| body.reference() == block);
         if let Some(probe) = probe {
+            let found = found.filter(|body| body.reference() == block);
             self.buffering.remove(&block);
             if self.blocks.index().admits(block) && !self.blocks.known(block) {
                 if let Some(body) =
@@ -373,11 +442,17 @@ where
             return;
         }
         let Some(body) = found else {
-            for reply in self.subscribers.remove(&block) {
-                let _ = reply.send(Err(Error::Closed));
-            }
+            // Evicted while staging was full. The next drive re-arms the listener.
             return;
         };
+        if body.reference() != block {
+            for reply in self.subscribers.remove(&block) {
+                let _ = reply.send(Err(Error::Rejected(
+                    "the broadcast block does not match the requested reference",
+                )));
+            }
+            return;
+        }
         let size = body.encode_size();
         if size > self.limits.max_block_bytes.get() {
             for reply in self.subscribers.remove(&block) {
@@ -386,6 +461,8 @@ where
         } else if self.can_stage(size) {
             self.metrics.buffered_blocks.inc();
             self.insert_block(Stream::Custody, body);
+        } else {
+            self.subscribing.insert(block, Subscription::Waiting(size));
         }
     }
 }

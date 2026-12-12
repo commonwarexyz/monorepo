@@ -140,13 +140,26 @@ where
     V: LqcVerifier<H, S> + Clone,
     A: Reporter<Activity = Update<TransactionBlock<H, B>>>,
 {
+    pub(super) fn floor_queries(&self) -> usize {
+        self.floor_waiters
+            .iter()
+            .filter(|waiter| matches!(waiter, Waiter::FloorAt { .. }))
+            .count()
+    }
+
     /// Serves the newest floor at or below `at`.
     pub(super) fn floor_at(
         &mut self,
         at: OutputIndex,
         reply: crate::multimmit::marshal::input::FloorReply<S, H::Digest>,
     ) {
-        if self.floor_waiters.len() >= self.limits.mailbox_size.get() {
+        let limit = self.limits.mailbox_size.get();
+        if self.floor_waiters.len() >= limit {
+            self.floor_waiters.retain(
+                |waiter| !matches!(waiter, Waiter::FloorAt {reply, ..} if reply.is_closed()),
+            );
+        }
+        if self.floor_queries() >= limit {
             self.metrics.waiters_busy.inc();
             let _ = reply.send(Err(Error::Busy));
             return;
@@ -243,6 +256,11 @@ where
         let Some(install) = &mut self.install else {
             return;
         };
+        // Keep the slot charged until the worker returns, even if the caller leaves.
+        if install.reply.is_closed() {
+            self.install = None;
+            return;
+        }
         if proof.id() != install.id {
             return;
         }
@@ -511,6 +529,7 @@ where
     /// Starts pruning to the newest floor at or below `below`.
     pub(super) fn prune(&mut self, below: OutputIndex, reply: Reply<()>) {
         // One prune can make progress even with every floor lookup parked.
+        self.floor_waiters.retain(|waiter| !matches!(waiter, Waiter::Prune { reply, writing: None, .. } if reply.is_closed()));
         if self
             .floor_waiters
             .iter()

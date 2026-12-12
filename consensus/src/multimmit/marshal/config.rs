@@ -31,7 +31,8 @@ pub struct Limits {
     /// Bytes reserved for peer and broadcast lookups plus queued and running bulk appends.
     /// Must fit a maximum response so an empty budget always permits progress.
     pub max_fetch_bytes: NonZeroUsize,
-    /// Most peer requests served at once.
+    /// Most peer requests served at once. An independent allowance of the same size
+    /// limits concurrent verification of certificates fetched through the mailbox.
     pub max_serving: NonZeroUsize,
     /// Bytes of history records waiting in the consensus feed before marshal fails rather than
     /// lose them.
