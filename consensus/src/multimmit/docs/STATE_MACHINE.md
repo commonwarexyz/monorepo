@@ -797,11 +797,16 @@ lane and peer occupancy before draining a cohort. The core tracks byte peaks at 
 including verification results retained across yields. Local completion byte charges describe
 residency. Their item limit and the jobs issued by the machine bound admission. The resolver
 reports subscriber, codec, local-work and verdict depths separately from its mailbox size.
+Uncached peer responses have a separate encoding allowance equal to the resolver mailbox
+size. A full allowance leaves cached responses and local proof resolution available.
 
 A `_saturated_total` counter counts observed transitions to a full budget. Check rejection,
 drop and busy counters as well: an atomic group or a large block can exceed the remaining
 space before the last byte is used. Marshal's key and duplicate-reply gauges sum independent
 allowances across request classes. A single class can return Busy while another has room.
+A parked local read remains local across pruning. Exact certificate fetches share the
+mailbox's target bound, and verification holds a separate slot through completion even
+when the last caller leaves. Missing certificates cannot occupy verification slots.
 
 ## Steady-state resource proof
 

@@ -71,11 +71,31 @@ impl BudgetMetrics {
         }
     }
 
-    pub(in crate::multimmit) fn observe(&self, used: usize, limit: usize) {
+    fn capacity(&self, limit: usize) -> i64 {
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         if self.capacity.get() != limit {
             self.capacity.set(limit);
         }
+        limit
+    }
+
+    /// Use the owner's count when a full queue can drain between samples.
+    pub(in crate::multimmit) fn observe_counted(
+        &self,
+        used: usize,
+        limit: usize,
+        transitions: u64,
+    ) {
+        self.capacity(limit);
+        let delta = transitions.saturating_sub(self.saturated.get());
+        if delta != 0 {
+            self.saturated.inc_by(delta);
+        }
+        self.used.observe(used);
+    }
+
+    pub(in crate::multimmit) fn observe(&self, used: usize, limit: usize) {
+        let limit = self.capacity(limit);
         if used >= limit as usize && self.used.get() < limit {
             self.saturated.inc();
         }
@@ -167,6 +187,10 @@ mod tests {
             assert_eq!(budget.used.get(), 0);
             assert_eq!(budget.used.peak.get(), 2);
             assert_eq!(budget.saturated.get(), 2);
+            budget.observe_counted(0, 2, 4);
+            budget.observe_counted(2, 2, 5);
+            budget.observe_counted(2, 2, 5);
+            assert_eq!(budget.saturated.get(), 5);
         });
     }
 
