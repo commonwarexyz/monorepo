@@ -1609,6 +1609,35 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
             Ok(Self::with_groups(Arc::new(groups)))
         }
 
+        /// Builds the pool from `builder` with the groups of `plan`, in worker order, as
+        /// [`placement`] describes. Each group is as wide as its home asks, and its workers
+        /// request the home's CPUs within the building thread's mask before running any job.
+        /// Homes are fixed: no group takes one on demand. Local work and jobs submitted from
+        /// outside the pool prefer the least loaded group homed in the caller's domain, among
+        /// groups of at least two workers. A call never moves its caller unless the plan allows
+        /// it.
+        ///
+        /// The pool is one unhomed group that writes no mask when the plan's widths do not sum to
+        /// the builder's worker count and on platforms without affinity control. So is it when
+        /// the topology is unknown or the building thread may use two or more cores in fewer than
+        /// two last-level cache domains, unless the plan
+        /// [forces its masks](placement::Plan::with_forced_masks). Workers the builder does not
+        /// name are named `group<g>-<w>`, and the builder's start handler runs before the
+        /// strategy's own, which writes the mask.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error when the pool cannot start its threads, or when a home lists CPUs
+        /// and the builder takes over the calling thread, whose mask the pool does not own.
+        #[commonware_macros::stability(ALPHA)]
+        pub fn with_plan(
+            builder: ThreadPoolBuilder,
+            plan: placement::Plan,
+        ) -> Result<Self, ThreadPoolBuildError> {
+            let groups = topology::Groups::build_planned(builder, &plan)?;
+            Ok(Self::with_groups(Arc::new(groups)))
+        }
+
         /// Creates a [`Rayon`] strategy that treats the given [`ThreadPool`] as one group.
         /// The strategy does not change the pool's worker affinity.
         pub fn with_pool(thread_pool: ThreadPool) -> Self {
@@ -2434,6 +2463,10 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
 });
 commonware_macros::stability_scope!(ALPHA, cfg(any(feature = "test-utils", test)) {
     pub mod mocks;
+});
+
+commonware_macros::stability_scope!(ALPHA, cfg(any(feature = "std", test)) {
+    pub mod placement;
 });
 
 commonware_macros::stability_scope!(ALPHA {

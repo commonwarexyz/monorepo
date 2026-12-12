@@ -103,6 +103,95 @@
 //! tasks may still run and find a pool worker closed. Native thread-local
 //! destructors may run after the runner returns.
 //!
+//! # CPU Placement
+//!
+//! [`Config::with_placement`] chooses where pool workers and the strategies
+//! [`crate::Strategizer::strategy`] builds run. With the default,
+//! [`Placement::Inherit`], the runner writes no CPU affinity mask: every
+//! runtime thread keeps the mask of the thread that creates it, and each
+//! strategy places its workers as [`commonware_parallel::Rayon::new`] does,
+//! from the mask of the thread that builds it.
+//!
+//! [`Placement::Auto`] plans the runner's cores when it starts, from the
+//! physical cores the calling thread may use, one pool or strategy worker per
+//! core. Unless [`Config::with_worker_threads`] sets the worker count, the
+//! pool takes the runtime share of the cores, where the share is the part of
+//! CPU time the application spends on pool workers. Without a share, it takes
+//! half of the cores, rounded up and at least four, or every core when there
+//! are fewer. The default strategy parallelism,
+//! [`Context::strategy_parallelism`], is the cores the pool leaves, at least
+//! one. A cgroup CPU quota below the cores, as
+//! [`std::thread::available_parallelism`] reports it, takes their place, and
+//! then the plan has no homes. Nor does it when fewer than two last-level
+//! cache domains each hold two or more cores the calling thread may use, or
+//! when the host topology is unknown. Such a plan homes no worker, and its
+//! strategies are one group without a home. The runner still keeps the
+//! starting mask: a strategy built on a narrowed thread, and a dedicated or
+//! blocking thread spawned from one, take it back.
+//!
+//! Otherwise each pool worker and strategy group is homed to the allowed CPUs
+//! of one domain, and no generated strategy group with a home has fewer than
+//! two workers: strategy workers left over beyond the cores, or alone in a
+//! domain, form one group without a home. [`Shape::Packed`] puts the workers
+//! in the fewest domains that can hold them, preferring among equally few the
+//! domains with fewer workers of other runners and then the calling thread's
+//! domain, and homes strategy groups on the cores they leave. It suits work
+//! that runs mostly on the pool. [`Shape::Cells`] gives every domain workers
+//! in proportion to its cores, when each gets at least four, and a strategy
+//! group on the cores they leave, so a strategy job can run in the domain of
+//! the task that submits it. It suits work that offloads much of its CPU time.
+//! A pool wake, though, claims the lowest parked worker, which may sit in
+//! another domain than the task that pushed the work. [`Shape::Auto`] packs
+//! while some domain can hold every worker and otherwise uses cells.
+//!
+//! [`Placement::Manual`] takes worker homes and strategy groups as given, at
+//! their widths, one worker included, in one domain or without a known
+//! topology too. [`crate::Runner::start`] panics when the calling thread's
+//! mask cannot be read, a home lies outside it, or the kernel refuses a
+//! worker's home, also when worker zero returns to it after starting the
+//! others.
+//!
+//! Every strategy a planned runner builds uses the planned groups under the
+//! calling thread's starting mask, whichever thread builds it, and then
+//! requests the thread's own mask back, also when the build panics. A pool
+//! worker of the runner that the kernel does not let back into its home is
+//! handled as a refused home. Another thread logs a warning, and its mask may
+//! stay changed. A strategy of the default parallelism gets the planned groups
+//! at their widths. Another parallelism scales them, and a scaled group too
+//! narrow for two workers is dropped or, last, loses its home. Building a
+//! manual strategy panics when the CPUs of a group it builds lie outside the
+//! mask the building thread holds, which is the starting mask unless the
+//! kernel refuses or narrows it.
+//! [`Strategy::spawn`](commonware_parallel::Strategy::spawn) can still run a
+//! job inline on the calling worker. The other pool workers and the dedicated
+//! and blocking threads start with the starting mask too. A worker whose
+//! automatic home the kernel refuses logs a warning, with the mask it runs on
+//! instead. Worker zero runs on the calling thread, which gets its mask back
+//! when the runner returns.
+//!
+//! Everything else created inside a pool task inherits its worker's home:
+//! threads from [`std::thread::spawn`], lazily initialized global pools such
+//! as Rayon's, and other async runtimes, while
+//! [`std::thread::available_parallelism`] there reports only the home's CPUs.
+//! Create such pools before [`crate::Runner::start`] or from a dedicated task,
+//! or use [`crate::Strategizer::strategy`].
+//!
+//! Every planned runner plans all the cores of its starting mask. Runners in
+//! one process only order domains by the workers the others planned there,
+//! preferring domains with fewer pool workers and then fewer workers in all,
+//! counting strategies whether or not they are built. They never shrink each
+//! other's plans, so runners that share CPUs should be given disjoint masks
+//! or explicit worker counts. Runners in other processes, and runners that
+//! inherit their masks, are not seen, so separate processes should be given
+//! disjoint cpusets. The host topology is read once per process, and each
+//! runner plans from the calling thread's mask when it starts. A written mask
+//! stays a thread's requested affinity, and threads it creates inherit the
+//! request. When the cgroup cpuset grows, such a thread does not gain the
+//! added CPUs. When it shrinks, the kernel runs the thread on the CPUs in both
+//! the request and the cpuset, and on the whole cpuset only when none are in
+//! both. CPUs brought online later go unused as well, so a runner whose cpuset
+//! changes while it runs should use [`Placement::Inherit`].
+//!
 //! # Examples
 //!
 //! ```no_run
@@ -117,11 +206,13 @@
 pub(crate) mod engine;
 pub(crate) mod operation;
 mod panics;
+mod placement;
 mod runtime;
 mod sched;
 mod slab;
 mod spinner;
 mod wheel;
 
+pub use placement::{Placement, Shape};
 pub use runtime::{Config, Context, Runner};
 pub use spinner::Config as SpinnerConfig;

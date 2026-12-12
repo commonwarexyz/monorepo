@@ -242,6 +242,13 @@ impl Local {
         }
     }
 
+    /// This worker's index in `pool`, or `None` on a dedicated worker or a
+    /// worker of another pool.
+    pub fn index_in(&self, pool: &Pool) -> Option<u32> {
+        let seat = self.seat.as_ref()?;
+        ptr::eq(Arc::as_ptr(&seat.pool), pool).then_some(seat.index)
+    }
+
     /// Which work this worker runs.
     pub const fn role(&self) -> Role {
         match &self.seat {

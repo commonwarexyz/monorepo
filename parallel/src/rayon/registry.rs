@@ -15,7 +15,7 @@ use injector::Injector;
 use std::{
     cell::Cell,
     hash::{DefaultHasher, Hasher},
-    io, mem,
+    io, iter, mem,
     ops::Range,
     ptr,
     sync::{
@@ -126,14 +126,17 @@ impl ThreadBuilder {
 pub(super) struct Registry {
     thread_infos: Vec<ThreadInfo>,
 
-    /// The groups of workers, each `group_width` consecutive workers, the last possibly narrower.
+    /// The groups of workers, each a run of consecutive workers.
     groups: Vec<Group>,
 
-    /// The width of each full group. Only the last group may be narrower.
-    group_width: usize,
+    /// The index of each group's first worker, in group order, followed by the thread count.
+    group_starts: Box<[usize]>,
 
     /// The width of each group, in group order.
     group_widths: Box<[usize]>,
+
+    /// Each worker's group and its offset in that group, indexed by worker.
+    positions: Box<[(u32, u32)]>,
 
     /// Jobs placed by threads that are not workers of their placement.
     injector: Injector,
@@ -174,11 +177,26 @@ impl Registry {
     pub(super) fn new(mut builder: ThreadPoolBuilder) -> Result<Arc<Self>, ThreadPoolBuildError> {
         // Soft-limit the number of threads that we can actually support.
         let n_threads = Ord::min(builder.get_num_threads(), THREADS_MAX);
-        let group_width = builder.get_group_width(n_threads);
-        let group_widths: Box<[usize]> = (0..n_threads)
-            .step_by(group_width)
-            .map(|start| Ord::min(group_width, n_threads - start))
+        let group_widths = builder.get_group_widths(n_threads);
+        let group_starts: Box<[usize]> = iter::once(0)
+            .chain(group_widths.iter().scan(0, |start, &width| {
+                *start += width;
+                Some(*start)
+            }))
             .collect();
+        let positions: Box<[(u32, u32)]> = group_widths
+            .iter()
+            .enumerate()
+            .flat_map(|(group, &width)| (0..width).map(move |offset| (group, offset)))
+            .map(|(group, offset)| {
+                // THREADS_MAX bounds every group and offset, so both fit in a u32.
+                (
+                    u32::try_from(group).expect("THREADS_MAX bounds the group count"),
+                    u32::try_from(offset).expect("THREADS_MAX bounds a group's width"),
+                )
+            })
+            .collect();
+        debug_assert_eq!(positions.len(), n_threads);
 
         let (locals, local_stealers): (Vec<_>, Vec<_>) = (0..n_threads)
             .map(|_| {
@@ -217,8 +235,9 @@ impl Registry {
                 })
                 .collect(),
             injector: Injector::new(group_widths.len()),
-            group_width,
+            group_starts,
             group_widths,
+            positions,
             broadcasts: Mutex::new(broadcasts),
             terminate_count: AtomicUsize::new(1),
             start_handler: builder.take_start_handler(),
@@ -229,11 +248,12 @@ impl Registry {
 
         let deques = locals.into_iter().zip(wides).zip(broadcast_stealers);
         for (index, ((local, wide), stealer)) in deques.enumerate() {
+            let (group, offset) = registry.position(index);
             let thread = ThreadBuilder {
                 name: builder.get_thread_name(WorkerPosition {
                     index,
-                    group: index / group_width,
-                    offset: index % group_width,
+                    group,
+                    offset,
                 }),
                 stack_size: builder.get_stack_size(),
                 registry: Arc::clone(&registry),
@@ -305,8 +325,14 @@ impl Registry {
 
     /// The indices of the workers of `group`.
     pub(super) fn group_range(&self, group: usize) -> Range<usize> {
-        let start = group * self.group_width;
-        start..start + self.group_widths[group]
+        self.group_starts[group]..self.group_starts[group + 1]
+    }
+
+    /// The group of the worker at `index` and its offset in that group.
+    #[inline]
+    pub(super) fn position(&self, index: usize) -> (usize, usize) {
+        let (group, offset) = self.positions[index];
+        (group as usize, offset as usize)
     }
 
     /// Asserts that `placement` names one of the registry's groups.
@@ -541,10 +567,8 @@ impl Registry {
     /// Wakes the worker waiting on a latch that has been set. The worker's offset in its group
     /// identifies its sleep state.
     pub(super) fn notify_worker_latch_is_set(&self, target_worker_index: usize) {
-        let group = target_worker_index / self.group_width;
-        self.groups[group]
-            .sleep
-            .notify_worker_latch_is_set(target_worker_index % self.group_width);
+        let (group, offset) = self.position(target_worker_index);
+        self.groups[group].sleep.notify_worker_latch_is_set(offset);
     }
 
     /// The number of workers of `group` registered as asleep, for tests that wait for a quiet
@@ -563,9 +587,8 @@ impl Registry {
     /// The number of times the worker at `index` was woken from sleep, for tests of who wakes.
     #[cfg(test)]
     pub(super) fn wakeups(&self, index: usize) -> usize {
-        self.groups[index / self.group_width]
-            .sleep
-            .wakeups(index % self.group_width)
+        let (group, offset) = self.position(index);
+        self.groups[group].sleep.wakeups(offset)
     }
 }
 
@@ -641,14 +664,14 @@ thread_local! {
 
 impl From<ThreadBuilder> for WorkerThread {
     fn from(thread: ThreadBuilder) -> Self {
-        let group_width = thread.registry.group_width;
+        let (group, offset) = thread.registry.position(thread.index);
         Self {
             local: thread.local,
             wide: thread.wide,
             stealer: thread.stealer,
             index: thread.index,
-            group: thread.index / group_width,
-            offset: thread.index % group_width,
+            group,
+            offset,
             // Code that runs on a worker outside any job, such as a thread taken over with
             // `use_current_thread`, places its jobs on the whole pool.
             tag: Cell::new(Tag::Wide),

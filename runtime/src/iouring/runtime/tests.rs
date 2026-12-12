@@ -17,6 +17,7 @@ use super::{
             waiter::{Observer, WaiterId},
         },
         operation::{Operation, start_sync},
+        placement::{Shape, tests as placement_tests},
         sched::{
             idle::tests::{WakePoint, on_wake_point},
             pool::{MIN_SPAN, tests::on_next_overflow},
@@ -34,10 +35,12 @@ use super::{
 };
 use crate::{
     Blob as _, IoBufMut, IoBufsMut, Listener as _, Metrics as _, Network as _, ReadOptions,
-    Resolver as _, Runner as _, Sink as _, Storage as _, Stream as _, WriteOptions,
+    Resolver as _, Runner as _, Sink as _, Storage as _, Strategizer as _, Stream as _,
+    WriteOptions,
     utils::{extract_panic_message, reschedule},
 };
-use commonware_utils::{channel::oneshot, sync::OwnedAsyncMutexGuard};
+use commonware_parallel::{Strategy as _, placement::Home};
+use commonware_utils::{NZUsize, channel::oneshot, sync::OwnedAsyncMutexGuard};
 use futures::{
     FutureExt,
     executor::block_on,
@@ -1284,7 +1287,17 @@ fn test_config_validation_before_startup() {
     assert_eq!(defaults.worker_threads(), 2);
     assert_eq!(defaults.global_queue_interval(), 31);
     assert_eq!(defaults.storage_queue_depth(), 1024);
+    assert_eq!(defaults.placement(), &Placement::Inherit);
     defaults.validate();
+
+    // Runtime shares at either end of the range are valid.
+    for share in [0.0, 1.0] {
+        let mut valid = config().with_placement(Placement::Auto {
+            runtime_share: Some(share),
+            shape: Shape::Auto,
+        });
+        valid.validate();
+    }
 
     let mut rounded = config().with_ring_size(3);
     rounded.validate();
@@ -1318,10 +1331,36 @@ fn test_config_validation_before_startup() {
     let invalid_interval = config().with_global_queue_interval(0);
     let invalid_depth = config().with_storage_queue_depth(0);
 
+    // Shares outside 0 to 1, manual homes without workers, with a home that
+    // lists no CPU or one a mask cannot hold, or with too many workers, and
+    // manual homes that disagree with the configured single worker.
+    let share = |share| Placement::Auto {
+        runtime_share: Some(share),
+        shape: Shape::Auto,
+    };
+    let manual = |worker_homes, strategy_groups| Placement::Manual {
+        worker_homes,
+        strategy_groups,
+    };
+    let home = |width, cpus: &[usize]| Home::new(NZUsize!(width), cpus.iter().copied());
+    let invalid_placements = [
+        share(-0.1),
+        share(1.5),
+        share(f32::NAN),
+        manual(Vec::new(), Vec::new()),
+        manual(vec![home(1, &[])], Vec::new()),
+        manual(vec![home(1, &[usize::MAX])], Vec::new()),
+        manual(vec![home(1, &[0])], vec![home(1, &[])]),
+        manual(vec![home(MAX_WORKERS + 1, &[0])], Vec::new()),
+        manual(vec![home(2, &[0])], Vec::new()),
+    ]
+    .map(|placement| config().with_placement(placement));
+
     for invalid in invalid_timeouts
         .into_iter()
         .chain([invalid_spinner, invalid_interval, invalid_depth])
         .chain(invalid_workers)
+        .chain(invalid_placements)
     {
         let directory = invalid.storage_directory().clone();
         let called = AtomicBool::new(false);
@@ -8336,4 +8375,766 @@ fn test_callback_after_a_batch_waiting_for_a_task_its_worker_stole_runs_it_elsew
             task.await.unwrap();
         }
     });
+}
+
+/// Injects a topology of two-CPU domains over this thread's allowed CPUs and
+/// returns the guard with the domains and the starting mask. Returns `None`,
+/// after reporting the skip, when the mask is unreadable or allows fewer than
+/// four CPUs, since homing then needs two usable domains of two cores the host
+/// cannot provide.
+fn inject_pairs(test: &str) -> Option<(impl Drop, Vec<Vec<usize>>, CpuSet)> {
+    let Some(start) = CpuSet::current() else {
+        placement_tests::skip(test, "the affinity mask is unreadable");
+        return None;
+    };
+    let cpus = placement_tests::cpus(&start);
+    if cpus.len() < 4 {
+        placement_tests::skip(test, "fewer than four CPUs are allowed");
+        return None;
+    }
+    let mut domains: Vec<Vec<usize>> = cpus.chunks(2).map(<[usize]>::to_vec).collect();
+    if let Some(odd) = domains.pop_if(|last| last.len() == 1) {
+        domains.last_mut().unwrap().extend(odd);
+    }
+    let injected = placement_tests::inject(placement_tests::topology(&domains, &[]));
+    Some((injected, domains, start))
+}
+
+/// A test configuration that plans `workers` packed pool workers and the
+/// strategies' groups from the cores.
+fn planned(workers: usize) -> Config {
+    config()
+        .with_worker_threads(workers)
+        .with_placement(Placement::Auto {
+            runtime_share: None,
+            shape: Shape::Packed,
+        })
+}
+
+/// A test configuration that homes two pool workers in each of the first two
+/// `domains` and leaves strategies one unhomed group.
+fn manual(domains: &[Vec<usize>]) -> Config {
+    config()
+        .with_worker_threads(4)
+        .with_placement(Placement::Manual {
+            worker_homes: vec![
+                Home::new(NZUsize!(2), domains[0].iter().copied()),
+                Home::new(NZUsize!(2), domains[1].iter().copied()),
+            ],
+            strategy_groups: Vec::new(),
+        })
+}
+
+#[test]
+fn test_placement_without_topology_writes_no_mask() {
+    let start = CpuSet::current();
+    Runner::new(planned(4)).start(|context| async move {
+        assert!(context.shared.placement.is_none());
+        assert!(Charge::table().is_empty());
+        drop(context.strategy_auto());
+        assert_eq!(CpuSet::current(), start);
+    });
+    assert_eq!(CpuSet::current(), start);
+}
+
+#[test]
+fn test_placement_default_writes_no_mask() {
+    let Some((_injected, _, start)) = inject_pairs("test_placement_default_writes_no_mask") else {
+        return;
+    };
+    assert_eq!(Config::default().placement(), &Placement::Inherit);
+    Runner::new(config().with_worker_threads(4)).start(|context| async move {
+        assert!(context.shared.placement.is_none());
+        assert!(context.shared.rayon.is_none());
+        assert!(Charge::table().is_empty());
+        assert_eq!(CpuSet::current(), Some(start));
+        let pool = context
+            .child("pool")
+            .spawn(|_| async { CpuSet::current() })
+            .await
+            .unwrap();
+        assert_eq!(pool, Some(start));
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+}
+
+#[test]
+fn test_placement_homes_workers_and_restores_worker_zero() {
+    let Some((_injected, _, start)) =
+        inject_pairs("test_placement_homes_workers_and_restores_worker_zero")
+    else {
+        return;
+    };
+    Runner::new(planned(4)).start(|context| async move {
+        let placement = context.shared.placement.as_ref().unwrap();
+        assert_eq!(placement.inherited(), start);
+
+        // Two workers share each of two domains, and worker zero is homed.
+        assert_eq!(placement.home(0), placement.home(1));
+        assert_eq!(placement.home(2), placement.home(3));
+        assert_ne!(placement.home(1), placement.home(2));
+        assert_eq!(CpuSet::current(), Some(placement.home(0)));
+
+        // Every worker entered its home before the root was built.
+        let mut entered = placement.entered.lock().clone();
+        entered.sort_by_key(|(index, _)| *index);
+        let expected: Vec<_> = (0..4)
+            .map(|index| (index, Some(placement.home(index))))
+            .collect();
+        assert_eq!(entered, expected);
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+}
+
+#[test]
+fn test_placement_refused_home_keeps_the_starting_mask() {
+    let Some((_injected, _, start)) =
+        inject_pairs("test_placement_refused_home_keeps_the_starting_mask")
+    else {
+        return;
+    };
+
+    // A refused home, of a pool worker or of worker zero, leaves that worker
+    // on the starting mask, and every other worker on its home.
+    for refused in [2, 0] {
+        let _refused = placement_tests::refuse(refused);
+        Runner::new(planned(4)).start(move |context| async move {
+            let placement = context.shared.placement.as_ref().unwrap();
+            let mut entered = placement.entered.lock().clone();
+            entered.sort_by_key(|(index, _)| *index);
+            let expected: Vec<_> = (0..4)
+                .map(|index| {
+                    let mask = if index == refused {
+                        start
+                    } else {
+                        placement.home(index)
+                    };
+                    (index, Some(mask))
+                })
+                .collect();
+            assert_eq!(entered, expected);
+            assert_eq!(CpuSet::current(), expected[0].1);
+        });
+        assert_eq!(CpuSet::current(), Some(start));
+    }
+}
+
+#[test]
+fn test_placement_restores_worker_zero_on_unwind() {
+    let Some((_injected, _, start)) = inject_pairs("test_placement_restores_worker_zero_on_unwind")
+    else {
+        return;
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        Runner::new(planned(2)).start(|context| async move {
+            let placement = context.shared.placement.as_ref().unwrap();
+            assert_eq!(CpuSet::current(), Some(placement.home(0)));
+            assert_ne!(CpuSet::current(), Some(start));
+            panic!("the root fails");
+        })
+    }));
+    assert!(result.is_err());
+    assert_eq!(CpuSet::current(), Some(start));
+}
+
+/// The masks a strategy build sees through `context`: the calling thread's
+/// mask just before and just after the build, read on the same thread with
+/// no await between, and the mask each of the strategy's two threads started
+/// with.
+struct StrategyMasks {
+    before: Option<CpuSet>,
+    after: Option<CpuSet>,
+    threads: Vec<Option<CpuSet>>,
+}
+
+/// Builds a strategy of two threads through `context` and returns its masks.
+async fn strategy_masks(context: &Context) -> StrategyMasks {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let builder = ThreadPoolBuilder::new(NZUsize!(2)).start_handler({
+        let seen = seen.clone();
+        move |_| seen.lock().push(CpuSet::current())
+    });
+    let before = CpuSet::current();
+    let strategy = context.strategy_with(NZUsize!(2), builder);
+    let after = CpuSet::current();
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while seen.lock().len() < 2 {
+        assert!(Instant::now() < deadline, "the strategy threads must start");
+        context.sleep(Duration::from_millis(1)).await;
+    }
+    drop(strategy);
+    let threads = seen.lock().clone();
+    StrategyMasks {
+        before,
+        after,
+        threads,
+    }
+}
+
+#[test]
+fn test_placement_gives_strategies_and_dedicated_threads_the_starting_mask() {
+    let Some((_injected, domains, start)) =
+        inject_pairs("test_placement_gives_strategies_and_dedicated_threads_the_starting_mask")
+    else {
+        return;
+    };
+    Runner::new(manual(&domains)).start(|context| async move {
+        let home = context.shared.placement.as_ref().unwrap().home(0);
+        assert_eq!(home, placement_tests::set(domains[0].iter().copied()));
+
+        // An unhomed strategy group built on worker zero sees every allowed
+        // CPU, and the worker keeps its home.
+        let masks = strategy_masks(&context).await;
+        assert_eq!(masks.threads, [Some(start), Some(start)]);
+        assert_eq!(masks.before, Some(home));
+        assert_eq!(masks.after, Some(home));
+        drop(context.strategy(NZUsize!(2)));
+        assert_eq!(CpuSet::current(), Some(home));
+
+        // So does one built by a task on any pool worker.
+        let masks = context
+            .child("pool")
+            .spawn(|context| async move { strategy_masks(&context).await })
+            .await
+            .unwrap();
+        assert_eq!(masks.threads, [Some(start), Some(start)]);
+        assert_ne!(masks.before, Some(start));
+        assert_eq!(masks.after, masks.before);
+
+        // Dedicated and blocking threads start with the starting mask.
+        let dedicated = context
+            .child("dedicated")
+            .dedicated()
+            .spawn(|_| async { CpuSet::current() })
+            .await
+            .unwrap();
+        assert_eq!(dedicated, Some(start));
+        let blocking = context
+            .child("blocking")
+            .shared(true)
+            .spawn(|_| async { CpuSet::current() })
+            .await
+            .unwrap();
+        assert_eq!(blocking, Some(start));
+
+        // A native thread a task spawns itself inherits its worker's home.
+        let native = thread::spawn(CpuSet::current).join().unwrap();
+        assert_eq!(native, Some(home));
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+}
+
+#[test]
+fn test_placement_widens_from_any_thread() {
+    let Some((_injected, domains, start)) = inject_pairs("test_placement_widens_from_any_thread")
+    else {
+        return;
+    };
+    let narrow = placement_tests::set([domains[0][0]]);
+    Runner::new(manual(&domains)).start(|context| async move {
+        // A dedicated task whose thread was narrowed builds a strategy and
+        // spawns a dedicated task that both get the starting mask, and keeps
+        // its own mask.
+        let (masks, child, after) = context
+            .child("dedicated")
+            .dedicated()
+            .spawn(move |context| async move {
+                assert!(narrow.apply());
+                let masks = strategy_masks(&context).await;
+                let child = context
+                    .child("child")
+                    .dedicated()
+                    .spawn(|_| async { CpuSet::current() })
+                    .await
+                    .unwrap();
+                (masks, child, CpuSet::current())
+            })
+            .await
+            .unwrap();
+        assert_eq!(masks.threads, [Some(start), Some(start)]);
+        assert_eq!(masks.before, Some(narrow));
+        assert_eq!(masks.after, Some(narrow));
+        assert_eq!(child, Some(start));
+        assert_eq!(after, Some(narrow));
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+}
+
+#[test]
+fn test_planned_runner_homes_workers_and_plans_strategies() {
+    let Some((_injected, _, start)) =
+        inject_pairs("test_planned_runner_homes_workers_and_plans_strategies")
+    else {
+        return;
+    };
+    let cores = placement_tests::cpus(&start).len();
+    Runner::new(planned(4)).start(move |context| async move {
+        // Four workers fill two of the injected two-core domains, and the
+        // runner charges every allowed core to the occupancy table.
+        assert_eq!(context.worker_threads(), 4);
+        let homes = context.shared.placement.as_ref().unwrap();
+        assert_eq!(homes.inherited(), start);
+        let homes = homes.homes();
+        assert_eq!(homes.len(), 4);
+        assert_eq!(homes[0], homes[1]);
+        assert_eq!(homes[2], homes[3]);
+        assert_ne!(homes[1], homes[2]);
+        let charged: u128 = Charge::table().iter().map(|&(_, count)| count).sum();
+        assert_eq!(charged, cores as u128);
+
+        // The default strategy parallelism is the cores the workers leave, and
+        // strategies of that or another parallelism build and run.
+        assert_eq!(
+            context.strategy_parallelism().get(),
+            cores.saturating_sub(4).max(1)
+        );
+        for strategy in [context.strategy_auto(), context.strategy(NZUsize!(3))] {
+            let doubled = strategy.map_collect_vec(0..64usize, |value| value * 2);
+            assert_eq!(doubled, (0..64).map(|value| value * 2).collect::<Vec<_>>());
+        }
+        assert_eq!(CpuSet::current(), Some(homes[0]));
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+    assert!(Charge::table().is_empty());
+}
+
+#[test]
+fn test_planned_runner_releases_occupancy_on_unwind() {
+    let Some((_injected, _, start)) =
+        inject_pairs("test_planned_runner_releases_occupancy_on_unwind")
+    else {
+        return;
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        Runner::new(planned(4)).start(|_| async move {
+            assert!(!Charge::table().is_empty());
+            panic!("the root fails");
+        })
+    }));
+    assert!(result.is_err());
+    assert!(Charge::table().is_empty());
+    assert_eq!(CpuSet::current(), Some(start));
+}
+
+#[test]
+fn test_planned_runner_in_one_domain_writes_no_mask() {
+    let Some(start) = CpuSet::current() else {
+        return placement_tests::skip(
+            "test_planned_runner_in_one_domain_writes_no_mask",
+            "the affinity mask is unreadable",
+        );
+    };
+    let cpus = placement_tests::cpus(&start);
+    let _injected =
+        placement_tests::inject(placement_tests::topology(std::slice::from_ref(&cpus), &[]));
+    let mut cfg = config().with_placement(Placement::Auto {
+        runtime_share: None,
+        shape: Shape::Cells,
+    });
+    cfg.worker_threads_set = false;
+    Runner::new(cfg).start(|context| async move {
+        // Half of the cores, at least four of them, and the rest for the
+        // strategies, without a mask, though the domain is charged.
+        let cores = cpus.len();
+        let workers = cores.div_ceil(2).max(cores.min(4)).min(MAX_WORKERS);
+        assert_eq!(context.worker_threads(), workers);
+        let parallelism = context.strategy_parallelism().get();
+        assert_eq!(parallelism, cores.saturating_sub(workers).max(1));
+        assert!(context.shared.placement.is_none());
+        assert_eq!(context.shared.start, Some(start));
+        assert_eq!(
+            Charge::table(),
+            [(cpus[0], (workers + parallelism) as u128)]
+        );
+        let masks = context
+            .child("pool")
+            .spawn(|_| async { CpuSet::current() })
+            .await
+            .unwrap();
+        assert_eq!(masks, Some(start));
+        drop(context.strategy_auto());
+        assert_eq!(CpuSet::current(), Some(start));
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+    assert!(Charge::table().is_empty());
+}
+
+#[test]
+#[should_panic(expected = "must match the manual worker homes")]
+fn test_manual_placement_rejects_a_conflicting_worker_count() {
+    let cfg = config()
+        .with_worker_threads(3)
+        .with_placement(Placement::Manual {
+            worker_homes: vec![Home::new(NZUsize!(2), [0])],
+            strategy_groups: Vec::new(),
+        });
+    Runner::new(cfg).start(|_| async {});
+}
+
+#[test]
+fn test_planned_runner_without_homes_keeps_the_starting_mask() {
+    let Some(start) = CpuSet::current() else {
+        return placement_tests::skip(
+            "test_planned_runner_without_homes_keeps_the_starting_mask",
+            "the affinity mask is unreadable",
+        );
+    };
+    let cpus = placement_tests::cpus(&start);
+    if cpus.len() < 2 {
+        return placement_tests::skip(
+            "test_planned_runner_without_homes_keeps_the_starting_mask",
+            "one CPU is allowed, so no thread can be narrowed",
+        );
+    }
+    let _injected =
+        placement_tests::inject(placement_tests::topology(std::slice::from_ref(&cpus), &[]));
+    let narrow = placement_tests::set([cpus[0]]);
+    Runner::new(planned(2)).start(move |context| async move {
+        // One domain writes no worker mask, but a narrowed thread still builds
+        // strategies and dedicated threads on the starting mask.
+        assert!(context.shared.placement.is_none());
+        let (masks, child, after) = context
+            .child("dedicated")
+            .dedicated()
+            .spawn(move |context| async move {
+                assert!(narrow.apply());
+                let masks = strategy_masks(&context).await;
+                let child = context
+                    .child("child")
+                    .dedicated()
+                    .spawn(|_| async { CpuSet::current() })
+                    .await
+                    .unwrap();
+                (masks, child, CpuSet::current())
+            })
+            .await
+            .unwrap();
+        assert_eq!(masks.threads, [Some(start), Some(start)]);
+        assert_eq!(masks.after, Some(narrow));
+        assert_eq!(child, Some(start));
+        assert_eq!(after, Some(narrow));
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+}
+
+#[test]
+fn test_planned_runner_under_a_cpu_quota_writes_no_mask() {
+    let Some((_injected, _, start)) =
+        inject_pairs("test_planned_runner_under_a_cpu_quota_writes_no_mask")
+    else {
+        return;
+    };
+    let _quota = placement_tests::quota(2);
+    let mut cfg = config().with_placement(Placement::Auto {
+        runtime_share: None,
+        shape: Shape::Auto,
+    });
+    cfg.worker_threads_set = false;
+    Runner::new(cfg).start(move |context| async move {
+        assert_eq!(context.worker_threads(), 2);
+        assert_eq!(context.strategy_parallelism().get(), 1);
+        assert!(context.shared.placement.is_none());
+        assert!(Charge::table().is_empty());
+        let pool = context
+            .child("pool")
+            .spawn(|_| async { CpuSet::current() })
+            .await
+            .unwrap();
+        assert_eq!(pool, Some(start));
+    });
+
+    // An explicit worker count still wins.
+    Runner::new(planned(4)).start(|context| async move {
+        assert_eq!(context.worker_threads(), 4);
+        assert!(context.shared.placement.is_none());
+    });
+}
+
+#[test]
+fn test_worker_zero_refused_return_home_is_a_refused_home() {
+    let Some((_injected, domains, start)) =
+        inject_pairs("test_worker_zero_refused_return_home_is_a_refused_home")
+    else {
+        return;
+    };
+
+    // Worker zero enters its home and widens to start the others, and then
+    // the kernel refuses its return home. An automatic runner goes on with
+    // worker zero on the starting mask.
+    let denied = placement_tests::deny_after(2);
+    Runner::new(planned(4)).start(move |_| async move {
+        assert_eq!(CpuSet::current(), Some(start));
+    });
+    drop(denied);
+    assert_eq!(CpuSet::current(), Some(start));
+
+    // A manual runner fails before its root runs.
+    let denied = placement_tests::deny_after(2);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        Runner::new(manual(&domains)).start(|_| async { panic!("the root must not run") });
+    }));
+    drop(denied);
+    let message = extract_panic_message(&*result.unwrap_err());
+    assert!(
+        message.contains("refused manual home of pool worker 0"),
+        "{message}"
+    );
+    assert_eq!(CpuSet::current(), Some(start));
+    assert!(Charge::table().is_empty());
+}
+
+#[test]
+fn test_manual_placement_fails_on_a_refused_home() {
+    let Some((_injected, domains, start)) =
+        inject_pairs("test_manual_placement_fails_on_a_refused_home")
+    else {
+        return;
+    };
+    for refused in [2, 0] {
+        let _refused = placement_tests::refuse(refused);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            Runner::new(manual(&domains)).start(|_| async {});
+        }));
+        let message = extract_panic_message(&*result.unwrap_err());
+        assert!(
+            message.contains(&format!("refused manual home of pool worker {refused}")),
+            "{message}"
+        );
+        assert_eq!(CpuSet::current(), Some(start));
+        assert!(Charge::table().is_empty());
+    }
+}
+
+#[test]
+fn test_manual_strategy_groups_apply_within_one_domain() {
+    let Some(start) = CpuSet::current() else {
+        return placement_tests::skip(
+            "test_manual_strategy_groups_apply_within_one_domain",
+            "the affinity mask is unreadable",
+        );
+    };
+    let cpus = placement_tests::cpus(&start);
+    if cpus.len() < 4 {
+        return placement_tests::skip(
+            "test_manual_strategy_groups_apply_within_one_domain",
+            "fewer than four CPUs are allowed",
+        );
+    }
+    let _injected =
+        placement_tests::inject(placement_tests::topology(std::slice::from_ref(&cpus), &[]));
+    let reserved = placement_tests::set(cpus[2..4].iter().copied());
+    let cfg = config().with_placement(Placement::Manual {
+        worker_homes: vec![Home::new(NZUsize!(1), cpus[..2].iter().copied())],
+        strategy_groups: vec![Home::new(NZUsize!(2), cpus[2..4].iter().copied())],
+    });
+    Runner::new(cfg).start(move |context| async move {
+        // The worker and the strategy keep the CPUs reserved for them inside
+        // the one domain. A strategy thread applies its mask after the start
+        // handler, so its mask is read from outside until it settles.
+        assert_eq!(
+            CpuSet::current(),
+            Some(placement_tests::set(cpus[..2].iter().copied()))
+        );
+        let threads = Arc::new(Mutex::new(Vec::new()));
+        let builder = ThreadPoolBuilder::new(NZUsize!(2)).start_handler({
+            let threads = threads.clone();
+            move |_| threads.lock().push(placement_tests::thread_id())
+        });
+        let strategy = context.strategy_with(NZUsize!(2), builder);
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        loop {
+            let masks: Vec<_> = threads
+                .lock()
+                .iter()
+                .map(|&thread| placement_tests::mask_of(thread))
+                .collect();
+            if masks.len() == 2 && masks.iter().all(|&mask| mask == Some(reserved)) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the strategy threads must take the reserved CPUs: {masks:?}"
+            );
+            context.sleep(Duration::from_millis(1)).await;
+        }
+        drop(strategy);
+
+        // A thread that cannot take the starting mask, or whose write to take
+        // it the kernel narrows short of the reserved CPUs, cannot build
+        // groups on CPUs outside its own. The narrowed thread gets its own
+        // mask back.
+        let home = placement_tests::set(cpus[..2].iter().copied());
+        let narrowed = placement_tests::set(cpus[..3].iter().copied());
+        for clipped in [false, true] {
+            let denied = (!clipped).then(|| placement_tests::deny_after(0));
+            let clip = clipped.then(|| placement_tests::clip_to(narrowed));
+            let result = catch_unwind(AssertUnwindSafe(|| context.strategy(NZUsize!(2))));
+            drop((denied, clip));
+            let message = extract_panic_message(&*result.unwrap_err());
+            assert!(
+                message.contains("manual strategy groups need the runner's starting mask"),
+                "{message}"
+            );
+            assert_eq!(CpuSet::current(), Some(home));
+        }
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+}
+
+#[test]
+fn test_manual_strategy_needs_only_the_cpus_of_its_scaled_groups() {
+    let Some(start) = CpuSet::current() else {
+        return placement_tests::skip(
+            "test_manual_strategy_needs_only_the_cpus_of_its_scaled_groups",
+            "the affinity mask is unreadable",
+        );
+    };
+    let cpus = placement_tests::cpus(&start);
+    if cpus.len() < 4 {
+        return placement_tests::skip(
+            "test_manual_strategy_needs_only_the_cpus_of_its_scaled_groups",
+            "fewer than four CPUs are allowed",
+        );
+    }
+    let _injected =
+        placement_tests::inject(placement_tests::topology(std::slice::from_ref(&cpus), &[]));
+    let home = placement_tests::set(cpus[..2].iter().copied());
+    let cfg = config().with_placement(Placement::Manual {
+        worker_homes: vec![Home::new(NZUsize!(1), cpus[..2].iter().copied())],
+        strategy_groups: vec![
+            Home::new(NZUsize!(2), cpus[..2].iter().copied()),
+            Home::new(NZUsize!(1), cpus[2..4].iter().copied()),
+        ],
+    });
+    Runner::new(cfg).start(move |context| async move {
+        // Scaled to two workers, the plan keeps only the group on worker
+        // zero's CPUs, which worker zero can build without the starting mask.
+        let rayon = context.shared.rayon.as_ref().unwrap();
+        assert_eq!(
+            rayon.plan(NZUsize!(2)).homes(),
+            [Home::new(NZUsize!(2), cpus[..2].iter().copied())]
+        );
+        let denied = placement_tests::deny_after(0);
+        drop(context.strategy(NZUsize!(2)));
+        drop(denied);
+        assert_eq!(CpuSet::current(), Some(home));
+
+        // At the default parallelism, the group on the other CPUs needs the
+        // starting mask.
+        let denied = placement_tests::deny_after(0);
+        let result = catch_unwind(AssertUnwindSafe(|| context.strategy(NZUsize!(3))));
+        drop(denied);
+        let message = extract_panic_message(&*result.unwrap_err());
+        assert!(
+            message.contains("manual strategy groups need the runner's starting mask"),
+            "{message}"
+        );
+        assert_eq!(CpuSet::current(), Some(home));
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+}
+
+#[test]
+fn test_refused_return_after_a_strategy_build_is_a_refused_home() {
+    let Some((_injected, domains, start)) =
+        inject_pairs("test_refused_return_after_a_strategy_build_is_a_refused_home")
+    else {
+        return;
+    };
+
+    // The kernel lets worker zero take the starting mask to build a strategy
+    // but refuses its return home. An automatic runner goes on with worker
+    // zero on the starting mask.
+    Runner::new(planned(4)).start(move |context| async move {
+        assert_ne!(CpuSet::current(), Some(start));
+        let denied = placement_tests::deny_after(1);
+        let strategy = context.strategy(NZUsize!(2));
+        drop(denied);
+        assert_eq!(CpuSet::current(), Some(start));
+        drop(strategy);
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+
+    // A manual runner panics instead of returning the strategy.
+    Runner::new(manual(&domains)).start(move |context| async move {
+        assert_ne!(CpuSet::current(), Some(start));
+        let denied = placement_tests::deny_after(1);
+        let result = catch_unwind(AssertUnwindSafe(|| context.strategy(NZUsize!(2))));
+        drop(denied);
+        let message = extract_panic_message(&*result.unwrap_err());
+        assert!(
+            message.contains("refused manual home of pool worker 0"),
+            "{message}"
+        );
+        assert_eq!(CpuSet::current(), Some(start));
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+}
+
+#[test]
+fn test_refused_return_after_a_panicking_strategy_build_is_a_refused_home() {
+    const TEST: &str = "test_refused_return_after_a_panicking_strategy_build_is_a_refused_home";
+    let Some((_injected, domains, start)) = inject_pairs(TEST) else {
+        return;
+    };
+
+    // Worker zero, homed on the first domain, takes a mask that the kernel
+    // narrows to that domain and one CPU of the second, short of the strategy
+    // group there, so the build panics, and the kernel then refuses its return
+    // home. The refused home's panic replaces the build's.
+    let home = placement_tests::set(domains[0].iter().copied());
+    let narrowed = placement_tests::set(domains[0].iter().chain(&domains[1][..1]).copied());
+    let cfg = config()
+        .with_worker_threads(4)
+        .with_placement(Placement::Manual {
+            worker_homes: vec![
+                Home::new(NZUsize!(2), domains[0].iter().copied()),
+                Home::new(NZUsize!(2), domains[1].iter().copied()),
+            ],
+            strategy_groups: vec![Home::new(NZUsize!(2), domains[1].iter().copied())],
+        });
+    Runner::new(cfg).start(move |context| async move {
+        assert_eq!(CpuSet::current(), Some(home));
+        let clip = placement_tests::clip_to(narrowed);
+        let denied = placement_tests::deny_after(1);
+        let result = catch_unwind(AssertUnwindSafe(|| context.strategy(NZUsize!(2))));
+        drop((denied, clip));
+        let message = extract_panic_message(&*result.unwrap_err());
+        assert!(
+            message.contains("refused manual home of pool worker 0"),
+            "{message}"
+        );
+        assert_eq!(CpuSet::current(), Some(narrowed));
+    });
+    assert_eq!(CpuSet::current(), Some(start));
+
+    // An automatic runner handles the refused return home and then resumes
+    // the panic of a build that fails, as one that takes over the calling
+    // thread does when a group has a home.
+    Runner::new(planned(4)).start(move |context| async move {
+        let parallelism = context.strategy_parallelism();
+        let rayon = context.shared.rayon.as_ref().unwrap();
+        if rayon
+            .plan(parallelism)
+            .homes()
+            .iter()
+            .all(|home| home.cpus().is_empty())
+        {
+            return placement_tests::skip(TEST, "no strategy group has a home");
+        }
+        assert_ne!(CpuSet::current(), Some(start));
+        let builder = ThreadPoolBuilder::new(parallelism).use_current_thread();
+        let denied = placement_tests::deny_after(1);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            context.strategy_with(parallelism, builder)
+        }));
+        drop(denied);
+        let message = extract_panic_message(&*result.unwrap_err());
+        assert!(
+            message.contains("the io_uring Rayon thread pool must build"),
+            "{message}"
+        );
+        assert_eq!(CpuSet::current(), Some(start));
+    });
+    assert_eq!(CpuSet::current(), Some(start));
 }
