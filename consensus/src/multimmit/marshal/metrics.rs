@@ -22,6 +22,8 @@ pub(crate) struct Metrics {
     pub(crate) waiter_keys: BudgetMetrics,
     pub(crate) duplicate_replies: BudgetMetrics,
     pub(crate) progress_waiters: BudgetMetrics,
+    pub(crate) floor_waiters: BudgetMetrics,
+    pub(crate) certificate_verifications: BudgetMetrics,
     /// The highest output index durable proofs authenticate that marshal took into its order.
     pub(crate) proven: Gauge,
     /// The highest output index delivered to the application.
@@ -123,6 +125,12 @@ impl Metrics {
                 context,
                 "duplicate_replies",
                 "additional replies parked on existing targets",
+            ),
+            floor_waiters: BudgetMetrics::new(context, "floor_waiters", "parked floor queries"),
+            certificate_verifications: BudgetMetrics::new(
+                context,
+                "certificate_verifications",
+                "fetched certificates being verified",
             ),
             progress_waiters: BudgetMetrics::new(
                 context,

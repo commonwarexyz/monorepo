@@ -380,9 +380,12 @@ where
         verified: Option<super::Proven<S, H::Digest>>,
     ) {
         if let Verify::Fetched(id, _) = &verify {
-            let key = Key::Lqc { id: *id };
-            self.public_fetches.remove(&key);
-            self.asked.settle(&key);
+            self.verifying_lqcs.remove(id);
+            if verified.is_none() && !self.certificate_waiters.contains_key(id) {
+                // An invalid response would otherwise keep the resolver retrying forever.
+                let key = Key::Lqc { id: *id };
+                let _ = self.resolver.retain(move |other, _| *other != key);
+            }
         }
         let Some((proof, fact)) = verified else {
             // The verdict blames the peer that served the certificate; a floor is the caller's.

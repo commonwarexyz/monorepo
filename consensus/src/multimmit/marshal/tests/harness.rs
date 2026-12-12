@@ -69,7 +69,25 @@ pub(super) fn runner(seed: u64) -> deterministic::Runner {
 
 /// Verifies L-QCs against the test committee.
 #[derive(Clone)]
-pub(super) struct Verifier(pub(super) Generic<S>);
+pub(super) struct Verifier(Generic<S>, VerificationGate);
+
+#[derive(Clone, Default)]
+pub(super) struct VerificationGate {
+    next: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    started: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl VerificationGate {
+    pub(super) fn pause(&self) -> oneshot::Sender<()> {
+        let (sender, receiver) = oneshot::channel();
+        *self.next.lock() = Some(receiver);
+        sender
+    }
+
+    pub(super) fn started(&self) -> usize {
+        self.started.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("committee rejected the L-QC")]
@@ -86,7 +104,16 @@ impl LqcVerifier<Sha256, S> for Verifier {
             .0
             .verify_lqc::<_, Sha256, _>(&mut test_rng(), proof, &Sequential)
             .is_some();
-        async move { valid.then_some(()).ok_or(Rejected) }
+        let pause = self.1.next.lock().take();
+        self.1
+            .started
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        async move {
+            if let Some(release) = pause {
+                release.await.unwrap();
+            }
+            valid.then_some(()).ok_or(Rejected)
+        }
     }
 }
 
@@ -275,7 +302,8 @@ pub(super) struct Node {
     pub(super) marshal: ServiceHandle,
     pub(super) opens: Gates,
     resolver: Handle<()>,
-    broadcast: Handle<()>,
+    pub(super) broadcast: Handle<()>,
+    pub(super) verifier: VerificationGate,
 }
 
 /// One view's certified proposal: its L-QC, the history record its leader commits to, the
@@ -460,7 +488,7 @@ impl Script {
         use commonware_codec::{Decode as _, Encode as _};
         let certified = &self.views[view];
         let encoded = certified.lqc.encode().to_vec();
-        let verifier = Verifier(self.committee.verifier.clone());
+        let verifier = &self.committee.verifier;
         for offset in (0..encoded.len()).rev() {
             let mut bytes = encoded.clone();
             bytes[offset] ^= 1;
@@ -469,7 +497,6 @@ impl Script {
             };
             if lqc.leader() != certified.lqc.leader()
                 || verifier
-                    .0
                     .verify_lqc::<_, Sha256, _>(&mut test_rng(), &lqc, &Sequential)
                     .is_some()
             {
@@ -752,12 +779,14 @@ impl Harness {
             },
         );
         let resolver_handle = resolver_engine.start(resolver_network);
+        let verifier = VerificationGate::default();
         let (mailbox, marshal) = service.start(
             resolver,
-            Verifier(self.script.committee.verifier.clone()),
+            Verifier(self.script.committee.verifier.clone(), verifier.clone()),
             self.applications[index].clone(),
         );
         self.nodes[index] = Some(Node {
+            verifier,
             opens,
             mailbox,
             buffer,
