@@ -436,6 +436,8 @@ where
             pending_local: PendingLocal::new(),
             verdicts: Verdicts::default(),
             codecs: CodecResults::default(),
+            serving: 0,
+            max_serving: mailbox_size.get(),
             metrics,
             _hasher: PhantomData::<H>,
         }
@@ -470,6 +472,8 @@ where
     pending_local: PendingLocal<S, H::Digest>,
     verdicts: Verdicts,
     codecs: CodecResults<S, H::Digest>,
+    serving: usize,
+    max_serving: usize,
     metrics: ActorMetrics,
     _hasher: PhantomData<H>,
 }
@@ -491,6 +495,7 @@ where
                 self.metrics.pending_verdicts.observe(self.verdicts.0.len());
                 self.materialize_pending();
                 self.metrics.codec_jobs.observe(self.codecs.len());
+                self.metrics.serving.observe(self.serving, self.max_serving);
             },
             on_stopped => {
                 debug!("context shutdown, stopping resolver");
@@ -589,6 +594,7 @@ where
                 value,
                 response,
             } => {
+                self.serving -= 1;
                 let chain = certificate.header().chain();
                 if let Some(stored) = self.certificates.get_mut(&chain)
                     && Arc::ptr_eq(&stored.certificate, &certificate)
@@ -603,6 +609,7 @@ where
                 value,
                 response,
             } => {
+                self.serving -= 1;
                 self.state.cache(&proof, value.clone());
                 self.metrics.served.inc();
                 response.send_lossy(value);
@@ -758,8 +765,7 @@ where
             certificate,
             response,
         };
-        self.codecs
-            .push(encode_local(self.strategy.clone(), span, operation));
+        self.encode_response(span, operation);
     }
 
     /// Serves one peer request for `view` from retained proofs.
@@ -783,6 +789,21 @@ where
             value: encoded.encode(),
             response,
         };
+        self.encode_response(span, operation);
+    }
+
+    /// Bound peer work independently of local materialization and delivery verdicts.
+    /// Dropping an excess request lets the peer retry with another replica.
+    fn encode_response(
+        &mut self,
+        span: Span,
+        operation: impl FnOnce() -> CodecCompletion<S, H::Digest> + Send + 'static,
+    ) {
+        if self.serving >= self.max_serving {
+            self.metrics.serve_busy.inc();
+            return;
+        }
+        self.serving += 1;
         self.codecs
             .push(encode_local(self.strategy.clone(), span, operation));
     }
