@@ -181,9 +181,11 @@ impl<D: Digest> Telemetry<D> {
             .observe(progress.outbox_occupancy, resources.max_outbox_effects());
         metrics.ready_work.observe(progress.ready_work);
         let (used, peak) = machine.lane_bytes(Lane::PeerObservation);
-        metrics
-            .peer_input_bytes
-            .observe(used, machine.observation_capacity_bytes());
+        metrics.peer_input_bytes.observe_counted(
+            used,
+            machine.observation_capacity_bytes(),
+            machine.observation_saturations(),
+        );
         metrics.peer_input_bytes.used.record_peak(peak);
         let (used, peak) = machine.lane_bytes(Lane::LocalCompletion);
         metrics.completion_bytes.observe(used);
