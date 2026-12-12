@@ -909,6 +909,37 @@ fn maximum_signed_batch_preempts_without_partial_exposure() {
         persisted_batch,
         "the exact id and ordered batch must be staged once"
     );
+    assert!(accepted.is_empty(), "the staged batch must stay private");
+    let acknowledgements = composer
+        .machine()
+        .pipeline
+        .staged
+        .iter()
+        .take_while(|batch| batch.issued())
+        .map(|batch| batch.job.ack())
+        .collect::<Vec<_>>();
+    // Only the covering acknowledgement can make this batch visible.
+    for ack in acknowledgements {
+        let ticket = composer.enqueue(Input::Persisted(ack)).unwrap();
+        loop {
+            match composer.next_action(|_| {}).unwrap() {
+                CoreTurn::Input(serviced) => {
+                    record_protocol_acceptances(&mut accepted, serviced.transition.activities());
+                    if serviced.ticket == ticket {
+                        break;
+                    }
+                }
+                CoreTurn::Work(work) => {
+                    record_protocol_acceptances(&mut accepted, work.activities())
+                }
+                CoreTurn::YieldRequired => composer.resume_after_yield().unwrap(),
+                CoreTurn::Idle => panic!("the acknowledgement must be serviced"),
+            }
+        }
+        if !accepted.is_empty() {
+            break;
+        }
+    }
     assert_eq!(
         accepted, expected,
         "self-admission order changed across resume"
@@ -983,14 +1014,16 @@ fn vote_body_pass_ignores_later_da_choices() {
     // validation live in the per-chain plane; this exercises the machine's own vote-body snapshot.
     machine
         .chain
-        .observe_da_choice::<Sha256>(&headers[0])
+        .da
+        .observe_choice::<Sha256>(&headers[0])
         .unwrap();
     let mut pass = machine.chain.begin_vote_body_pass(leader(&machine, 1));
 
     // Chain 1's choice is self-admitted mid-pass; the frozen pass must ignore it.
     machine
         .chain
-        .observe_da_choice::<Sha256>(&headers[1])
+        .da
+        .observe_choice::<Sha256>(&headers[1])
         .unwrap();
 
     let (body, stats) = loop {
