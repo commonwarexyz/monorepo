@@ -640,8 +640,9 @@ sweep, dense output, and durable delivery.
 5. The acknowledgement (`Input::Persisted`) returns deferred reports, publication installations,
    proof retentions, and publication retirements newly authorized by that prefix. The actor never
    scans durable events to infer them.
-6. Egress retries immutable bytes under a stable effect identity. Send success and feedback are
-   volatile; only a durable typed semantic successor retires the obligation.
+6. Egress owns retry timing and transport feedback. It retries immutable bytes under a stable
+   effect identity. Only a durable typed semantic successor retires the obligation. The only
+   outbox results Core consumes are signed artifacts.
 7. Exit-proof obligations from different views may coexist in any completion order and may outlive
    compacted forwarding history until a higher exit replaces them. They remain bounded by the
    durable outbox and have no second per-view family ceiling.

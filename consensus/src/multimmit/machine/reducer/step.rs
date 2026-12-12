@@ -15,8 +15,8 @@ use crate::{
             artifact::{Dependency, IdentifiedArtifact},
             capability::{Capabilities, Capability, ResolverCommand},
             durability::{
-                Change, Cursor, DomainEvent, DurableEffect, EffectCompletion, EffectId,
-                EffectResult, ReplayError, SignRequest,
+                Change, Cursor, DomainEvent, DurableEffect, EffectId, ReplayError, SignRequest,
+                SigningCompletion,
             },
             finality::FinalityUpdate,
             input::{Input, PollResult, Step, StepError, StepStatus},
@@ -183,10 +183,9 @@ impl<S: Scheme, D: Digest> InputPass<S, D> {
             Input::Observe(artifacts) => PassKind::Observe(artifacts.into_iter()),
             Input::Verified(completion) => PassKind::Verified(VerificationPass::new(completion)),
             // A signing choice of several requests prepares its artifacts in one resumable pass.
-            Input::EffectCompleted(EffectCompletion {
-                issued,
-                result: EffectResult::Signed(artifacts),
-            }) if artifacts.len() > 1 => {
+            Input::SigningCompleted(SigningCompletion { issued, artifacts })
+                if artifacts.len() > 1 =>
+            {
                 PassKind::SignedBatch(SigningBatchPass::new(issued, artifacts))
             }
             input => PassKind::Atomic(Some(input)),
@@ -277,16 +276,15 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 Ok(advanced.output)
             }
             // A signing choice of several requests prepares its artifacts in one resumable pass.
-            Input::EffectCompleted(EffectCompletion {
-                issued,
-                result: EffectResult::Signed(artifacts),
-            }) if artifacts.len() > 1 => {
+            Input::SigningCompleted(SigningCompletion { issued, artifacts })
+                if artifacts.len() > 1 =>
+            {
                 let mut pass = SigningBatchPass::new(issued, artifacts);
                 let advanced = self.advance_signing_batch_pass(&mut pass, usize::MAX)?;
                 debug_assert!(advanced.complete);
                 Ok(advanced.output)
             }
-            Input::EffectCompleted(completion) => self.complete_effect(completion),
+            Input::SigningCompleted(completion) => self.complete_signing(completion),
             Input::TimerFired(timer) => self.fire_timer(timer),
             Input::ProducerWake => self.wake_producer(),
             Input::BlockBuilt(completion) => self.complete_block_build(completion),

@@ -1,6 +1,6 @@
 //! Transmission of the machine's durable publications and their retries.
 
-use super::{DigestOf, Fatal, Hooks as _, VoterTypes, live::Live};
+use super::{DigestOf, Hooks as _, VoterTypes, live::Live};
 use crate::{
     Relay as _,
     multimmit::{
@@ -8,7 +8,7 @@ use crate::{
             metrics::Traffic,
             voter::egress::{Due, Submission, Transmission},
         },
-        machine::{EffectCompletion, EffectId, Generation, Input, Issued},
+        machine::{EffectId, Generation},
         wire::Plane,
     },
 };
@@ -38,7 +38,7 @@ where
         id: EffectId,
         generation: Generation,
         transmissions: Vec<Transmission<T::PublicKey, DigestOf<T>>>,
-    ) -> Result<(), Fatal> {
+    ) {
         let now = self.context.current();
         let view = self.telemetry.round_view();
         debug!(
@@ -64,16 +64,15 @@ where
     }
 
     /// Attempts every publication whose retry is due, up to the per-turn budget.
-    pub(crate) fn publish_due(&mut self) -> Result<(), Fatal> {
+    pub(crate) fn publish_due(&mut self) {
         let now = self.context.current();
         for due in self.egress.due(now, PUBLICATION_BUDGET) {
-            self.attempt_publication(due)?;
+            self.attempt_publication(due);
         }
-        Ok(())
     }
 
-    /// Attempts one claimed publication and reports first local acceptance to the machine.
-    fn attempt_publication(&mut self, due: Due<T::PublicKey, DigestOf<T>>) -> Result<(), Fatal> {
+    /// Keeps transmission feedback and retry timing local to egress.
+    fn attempt_publication(&mut self, due: Due<T::PublicKey, DigestOf<T>>) {
         let Due {
             id,
             generation,
@@ -151,17 +150,6 @@ where
                 .egress
                 .submitted(id, self.context.current(), submission);
         attempt.record("first_accepted", first);
-        if first {
-            self.track_transition(
-                |core| {
-                    core.enqueue(Input::EffectCompleted(EffectCompletion::delivered(
-                        Issued::new(id, generation),
-                    )))
-                },
-                &attempt,
-            )?;
-        }
-        Ok(())
     }
 
     /// Sends one pre-encoded transmission and reports local recipient admission.
