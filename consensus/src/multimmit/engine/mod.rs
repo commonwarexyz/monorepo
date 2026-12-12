@@ -92,6 +92,9 @@ pub struct Config<H: Hasher, S: Scheme, A, R, F, T, C, B> {
     /// Transaction-header dissemination notification by canonical header digest.
     pub relay: R,
     /// Authenticated activity reporting.
+    ///
+    /// Reporting is best effort. The application must supervise its consumer
+    /// separately and handle delivery failures while the engine runs.
     pub reporter: F,
     /// Execution strategy for bulk CPU-heavy cryptography, the work a view does not wait on.
     pub strategy: T,
