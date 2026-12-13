@@ -298,7 +298,7 @@ impl Storage {
     /// # Panics
     ///
     /// Panics if the directory cannot be created, its hold cannot be acquired, or the thread
-    /// that closes removed blobs cannot start.
+    /// that closes dropped blobs cannot start.
     pub fn new(cfg: Config) -> Self {
         let hold = Hold::acquire(&cfg.storage_directory).unwrap_or_else(|e| {
             panic!(
