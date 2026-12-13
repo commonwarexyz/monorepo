@@ -347,8 +347,9 @@ impl CodingBlock {
     /// Returns a deterministic local anchor block for `marshal::coding` at `height`, committing
     /// to the finalized boundary `parent` digest and preserving `timestamp`.
     ///
-    /// The boundary block is the last block of the standard marshal, so `parent` is a SHA-256
-    /// digest. The anchor carries its bytes as the parent of the first BLAKE3 block.
+    /// The boundary block is a block of the standard marshal: the genesis block for the anchor
+    /// at height zero, and the last block before `A` at the handoff. So `parent` is a SHA-256
+    /// digest, and the anchor carries its bytes as its parent.
     pub async fn encode_anchor(
         parent: Digest,
         height: Height,

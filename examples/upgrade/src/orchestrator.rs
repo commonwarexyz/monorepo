@@ -660,7 +660,7 @@ where
         // variant. The plan runs the classical committee on the standard marshal and every later
         // committee on the coding marshal.
         //
-        // The hash that shuffles the leader order of the epoch is that of the marshal's blocks:
+        // The hash that orders the leaders of the epoch is that of the marshal's blocks:
         // SHA-256 under the standard marshal and BLAKE3 under the coding marshal.
         let started = match (era.committee(), coding_floor) {
             (Committee::Classical, None) => {
@@ -728,8 +728,8 @@ where
 
     /// Starts the engine of `epoch` on `scheme` and payload `D`, from `floor`.
     ///
-    /// The leader order of the epoch is a shuffle of the committee by the hash `H` of the epoch
-    /// number, which every node derives alike.
+    /// The leader order of the epoch sorts the committee by the hash `H` of the epoch number
+    /// together with each validator's index, which every node derives alike.
     async fn engine<H, C, D, A, S>(
         &self,
         epoch: Epoch,

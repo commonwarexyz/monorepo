@@ -58,8 +58,9 @@ A marshal has one block type, and the block type fixes the hash of its blocks. S
 changes its block hash where one marshal hands off to another with a different block type, as
 here at `A`. The epochs of one marshal share a hash.
 
-The leader order changes hash at the same boundary. Each epoch shuffles its committee by a hash
-of the epoch number, which every node derives alike: SHA-256 before `A` and BLAKE3 from `A` on.
+The leader order changes hash at the same boundary. Each epoch orders its committee by the hash
+of the epoch number together with each validator's index, which every node derives alike. The
+hash is SHA-256 before `A` and BLAKE3 from `A` on.
 
 The epoch of a certificate selects the committee that verifies it, and its bytes never do:
 
