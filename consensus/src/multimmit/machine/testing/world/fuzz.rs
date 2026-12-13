@@ -1,6 +1,6 @@
 //! Byte-driven exercise of the world model, the body of the `fuzz_machine` target.
 //!
-//! [`exercise`] reads its input by position, treating missing bytes as zero:
+//! [`exercise`] reads flags by position with zero padding. Short inputs cycle for the crash selector.
 //!
 //! | Bytes | Meaning |
 //! |---|---|
@@ -8,7 +8,7 @@
 //! | 1 to 5 | per-replica flags, bit `r` for replica `r`: proposal first, newest verification first, reversed votes, full Byzantine vote, reversed blocks |
 //! | 6 | two bits of crash cut per replica |
 //! | 7 | malformed completion offset |
-//! | 8 to 10 | the prefix-crash selector |
+//! | 8 to 10 | the prefix-crash selector (cycles the input if no selector bytes) |
 //! | 8 onward | when present, up to 40 four-byte opcodes for [`World::apply_encoded`], applied to a separate world before the scenario runs |
 
 use super::{
@@ -36,7 +36,7 @@ impl World<'_> {
     /// Byte 1 selects the replica (modulo the replica count), byte 2 the fixture artifact (modulo
     /// the artifact count) and the malformed completion, and the low bit of byte 3 the completion
     /// order (0 oldest, 1 newest). Byte 0 selects the action; an opcode whose precondition does not
-    /// hold, or any other byte, applies nothing:
+    /// hold, applies nothing. A high bit selects an enabled transition:
     ///
     /// | Byte 0 | Action | Enabled when |
     /// |---|---|---|
@@ -124,6 +124,22 @@ impl World<'_> {
             }
             b'o' if self.has(replica, Capability::is_publish) => {
                 Some(Action::new(replica, ActionKind::AcknowledgeDelivery))
+            }
+            // Preserve explicit opcodes, including their disabled cases. Give raw
+            // mutations a way to advance from the current state without guessing
+            // both the next job type and the replica holding it.
+            128..=255 => {
+                (0..REPLICAS).find_map(|offset| {
+                    let node = (replica + offset) % REPLICAS;
+                    if self.has(node, Capability::is_journal) {
+                        return Some(Action::new(node, ActionKind::Persist));
+                    }
+                    if let Some(action) = self.schedulable_action(node,order,order,true) {
+                        return Some(action);
+                    }
+                    self.replicas[node].driver.runner.inspect().is_live()
+                        .then_some(Action::new(node, ActionKind::Deliver { artifact }))
+                })
             }
             _ => None,
         };
@@ -257,6 +273,8 @@ pub(crate) fn exercise(input: &[u8]) {
         for step in 0..(input.len() - 8).div_ceil(4).min(40) {
             structured.apply_encoded(step, opcodes.take());
         }
+        let replay = World::replay(&structured_fixture, &structured.actions);
+        assert_eq!(replay.durable_outcome(), structured.durable_outcome());
     }
     let (plan, durable) = Scenario::new(
         blocks,
@@ -277,5 +295,12 @@ pub(crate) fn exercise(input: &[u8]) {
         replayed.assert_locally_drained(replica);
     }
     assert_eq!(replayed.durable_outcome(), durable);
-    exercise_prefix_crash(&replay_fixture, &plan, [header[8], header[9], header[10]]);
+    // Slow campaigns spend many generations below libFuzzer's initial four-byte
+    // length limit. Let those inputs explore the entire crash matrix too.
+    let selector = if input.len() <= 8 {
+        ByteSchedule::cycling(input).take()
+    } else {
+        [header[8], header[9], header[10]]
+    };
+    exercise_prefix_crash(&replay_fixture, &plan, selector);
 }

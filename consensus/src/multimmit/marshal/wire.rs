@@ -325,9 +325,16 @@ pub(crate) mod fuzz {
     use super::{
         Key, MAX_BLOCKS, Proof, Records, authenticate_records, decode_blocks, encode_blocks,
     };
-    use crate::multimmit::{
-        mocks::Bls,
-        types::{CodecConfig, PathLimits, TransactionBlock},
+    use crate::{
+        multimmit::{
+            fuzz::ByteSchedule,
+            mocks::Bls,
+            types::{
+                BlockRef, ChainId, CodecConfig, PathLimits, TipRecord, TransactionBlock,
+                TransactionBlockHeader,
+            },
+        },
+        types::{Epoch, Height},
     };
     use bytes::{BufMut, Bytes};
     use commonware_codec::{
@@ -337,6 +344,7 @@ pub(crate) mod fuzz {
         Digestible, Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as D,
     };
     use core::{fmt::Debug, num::NonZeroU16};
+    use std::sync::Arc;
 
     /// A small opaque body.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -388,6 +396,62 @@ pub(crate) mod fuzz {
             }
         }
         blocks(input);
+        linked_ranges(input, &config);
+    }
+
+    // Preserve a trusted head across mutations. Re-deriving it from the response
+    // would silently accept a different, internally consistent fork.
+    fn linked_ranges(input: &[u8], config: &CodecConfig) {
+        let mut schedule = ByteSchedule::cycling(input);
+        let count = 2 + schedule.index() % 6;
+        let mut parent = Sha256::hash(&[b"genesis"]);
+        let mut history = parent;
+        let mut blocks = Vec::with_capacity(count);
+        let mut records = Vec::with_capacity(count);
+        for i in 1..=count {
+            let body = Body(schedule.take::<8>().to_vec());
+            let height = Height::new(i as u64);
+            let header = TransactionBlockHeader::new(
+                Epoch::new(7),
+                ChainId::new(0),
+                height,
+                parent,
+                body.digest(),
+            )
+            .unwrap();
+            let block = Arc::new(TransactionBlock::<Sha256, Body>::new(header, body).unwrap());
+            let tips = vec![
+                block.reference(),
+                BlockRef::new(ChainId::new(1), height, history),
+            ];
+            let record = Arc::new(TipRecord::at_tips(history, tips).unwrap());
+            history = record.commitment::<Sha256>();
+            parent = block.reference().digest();
+            blocks.push(block);
+            records.push(record);
+        }
+        blocks.reverse();
+        records.reverse();
+        let head = blocks[0].reference();
+        let len = NonZeroU16::new(count as u16).unwrap();
+        let prefix = 1 + schedule.index() % count;
+        let bytes = encode_blocks(&blocks[..prefix]);
+        assert_eq!(
+            decode_blocks::<Sha256, Body>(bytes, head, len, &()).unwrap(),
+            blocks[..prefix]
+        );
+        let valid = authenticate_records::<Sha256>(records[..prefix].to_vec(), history).unwrap();
+        assert_eq!(valid.len(), prefix);
+        let index = schedule.index() % count;
+        let other = (index + 1 + schedule.index() % (count - 1)) % count;
+        blocks[index] = blocks[other].clone();
+        records[index] = records[other].clone();
+        assert!(decode_blocks::<Sha256, Body>(encode_blocks(&blocks), head, len, &()).is_none());
+        let wire = super::encode(&Records::Records(records));
+        let Records::Records(decoded) = Records::<D>::decode_cfg(wire, config).unwrap() else {
+            unreachable!()
+        };
+        assert!(authenticate_records::<Sha256>(decoded, history).is_none());
     }
 
     /// Decodes `input` as a block response for the head its first block names.
