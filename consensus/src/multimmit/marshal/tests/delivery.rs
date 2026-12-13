@@ -36,8 +36,9 @@ pub(crate) fn exercise(input: &[u8]) {
         let restarting = 2 + schedule.index() % 3;
         let cut = schedule.index() % 2;
         let depth = 1 + u32::from(schedule.byte() % 4);
+        let consensus_context = context.child("consensus");
         let mut cluster = Cluster::<S>::new_with_producers(
-            &context.child("consensus"),
+            &consensus_context,
             ClusterOptions {
                 chain_limits: Some(vec![PathLimits::new(depth, 1), PathLimits::new(0, 0)]),
                 payments: true,
