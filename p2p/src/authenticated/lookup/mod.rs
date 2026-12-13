@@ -330,9 +330,12 @@
 //! requires a different handshake suite, for example a new V2 scheme byte. Upgrade node software
 //! so every peer configures the new suite locally before registering a shared set that introduces
 //! it, using the overlap procedure above. A mismatch fails the handshake, often with the error a
-//! wrong key gives. Two ends that differ only in CUPS version complete the handshake and then
-//! fail to open each other's records. The listener logs a failed handshake with the claimed name
-//! and the suites it offered, and the dialer with the suite it ran, both at debug level.
+//! wrong key gives. The one exception is the mismatch [Authentication](#authentication) names:
+//! two legacy entries over one key whose signatures convert into each other, across a party on
+//! the path that converts them. Two ends that differ only in CUPS version complete the handshake
+//! and then fail to open each other's records. The listener logs a failed handshake with the
+//! claimed name and the suites it offered, and the dialer with the suite it ran, both at debug
+//! level.
 //!
 //! ## Known Limits
 //!
