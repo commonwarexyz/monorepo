@@ -26,7 +26,7 @@ use crate::{
         Planes,
         config::LeaderSchedule,
         mocks::{
-            Bls,
+            Bls, Fixture,
             cluster::{Cluster, ClusterOptions, LaunchSpec},
         },
         scheme::Generic,
@@ -182,15 +182,15 @@ where
     }
 }
 
-fn identify_consensus(
+fn identify_consensus<F: Fixture>(
     source: ed25519::PublicKey,
     bytes: &[u8],
     epoch: Epoch,
     codec: CodecConfig,
-    verifier: &Generic<Bls<MinPk>>,
+    verifier: &Generic<F>,
 ) -> Option<DeliveryArtifact> {
-    let bounds = codec.encoded_bounds::<Bls<MinPk>, Sha256Digest>()?;
-    let payload = Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+    let bounds = codec.encoded_bounds::<F, Sha256Digest>()?;
+    let payload = Envelope::<ConsensusMessage<F, Sha256Digest>>::decode_cfg(
         Copying(bytes),
         &EnvelopeConfig {
             max_frame_bytes: bounds.max_consensus_frame_bytes(),
@@ -235,14 +235,14 @@ fn identify_consensus(
     })
 }
 
-fn identify_producer(
+fn identify_producer<F: Fixture>(
     bytes: &[u8],
     epoch: Epoch,
     codec: CodecConfig,
-    verifier: &Generic<Bls<MinPk>>,
+    verifier: &Generic<F>,
 ) -> Option<ProducerArtifact> {
-    let bounds = codec.encoded_bounds::<Bls<MinPk>, Sha256Digest>()?;
-    let payload = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+    let bounds = codec.encoded_bounds::<F, Sha256Digest>()?;
+    let payload = Envelope::<DataMessage<F, Sha256Digest>>::decode_cfg(
         Copying(bytes),
         &EnvelopeConfig {
             max_frame_bytes: bounds.max_data_frame_bytes(),
@@ -272,14 +272,14 @@ fn identify_producer(
     })
 }
 
-fn identify_producer_consequence(
+fn identify_producer_consequence<F: Fixture>(
     bytes: &[u8],
     epoch: Epoch,
     codec: CodecConfig,
-    verifier: &Generic<Bls<MinPk>>,
+    verifier: &Generic<F>,
 ) -> Option<TransactionBlockHeader<Sha256Digest>> {
-    let bounds = codec.encoded_bounds::<Bls<MinPk>, Sha256Digest>()?;
-    let payload = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+    let bounds = codec.encoded_bounds::<F, Sha256Digest>()?;
+    let payload = Envelope::<DataMessage<F, Sha256Digest>>::decode_cfg(
         Copying(bytes),
         &EnvelopeConfig {
             max_frame_bytes: bounds.max_data_frame_bytes(),
@@ -366,6 +366,7 @@ fn producer_consequences_follow_the_exact_twin_header() {
 }
 
 struct TwinSlots {
+    data: commonware_p2p::simulated::Sender<ed25519::PublicKey, deterministic::Context>,
     primary: usize,
     secondary: usize,
     traffic: Arc<Mutex<Vec<ConsensusTransmission>>>,
@@ -471,11 +472,16 @@ impl TwinSlots {
 /// Returns the view a plane message belongs to, if the plane is view-scoped.
 ///
 /// Data-plane traffic is chain-scoped, so it carries no view and is never split by round.
-fn message_view(plane: u64, bytes: &[u8], epoch: Epoch, codec: CodecConfig) -> Option<View> {
-    let bounds = codec.encoded_bounds::<Bls<MinPk>, Sha256Digest>()?;
+fn message_view<F: Fixture>(
+    plane: u64,
+    bytes: &[u8],
+    epoch: Epoch,
+    codec: CodecConfig,
+) -> Option<View> {
+    let bounds = codec.encoded_bounds::<F, Sha256Digest>()?;
     match plane {
         1 => {
-            let envelope = Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let envelope = Envelope::<ConsensusMessage<F, Sha256Digest>>::decode_cfg(
                 Copying(bytes),
                 &EnvelopeConfig {
                     max_frame_bytes: bounds.max_consensus_frame_bytes(),
@@ -492,7 +498,7 @@ fn message_view(plane: u64, bytes: &[u8], epoch: Epoch, codec: CodecConfig) -> O
             })
         }
         2 => {
-            let envelope = Envelope::<CertificateMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let envelope = Envelope::<CertificateMessage<F, Sha256Digest>>::decode_cfg(
                 Copying(bytes),
                 &EnvelopeConfig {
                     max_frame_bytes: bounds.max_certificate_frame_bytes(),
@@ -510,7 +516,7 @@ fn message_view(plane: u64, bytes: &[u8], epoch: Epoch, codec: CodecConfig) -> O
         _ => {
             // Reject malformed data-plane bytes the same way the ingress actor would, without
             // attributing them to a view.
-            let _ = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let _ = Envelope::<DataMessage<F, Sha256Digest>>::decode_cfg(
                 Copying(bytes),
                 &EnvelopeConfig {
                     max_frame_bytes: bounds.max_data_frame_bytes(),
@@ -548,8 +554,8 @@ fn restrict_recipients(
     }
 }
 
-async fn launch_halves<S, R>(
-    cluster: &mut Cluster<Bls<MinPk>>,
+async fn launch_halves<S, R, F: Fixture>(
+    cluster: &mut Cluster<F>,
     byzantine: usize,
     primary: Vec<(S, R)>,
     secondary: Vec<(S, R)>,
@@ -583,9 +589,9 @@ where
     (primary_slot, secondary_slot)
 }
 
-async fn launch_scenario_twins(
+async fn launch_scenario_twins<F: Fixture>(
     context: &deterministic::Context,
-    cluster: &mut Cluster<Bls<MinPk>>,
+    cluster: &mut Cluster<F>,
     byzantine: usize,
     scenario: &Scenario,
     labels: [&'static str; 2],
@@ -601,8 +607,12 @@ async fn launch_scenario_twins(
     let mut primary = Vec::new();
     let mut secondary = Vec::new();
 
+    let mut data = None;
     for plane in 0..4u64 {
         let (sender, receiver) = cluster.tap(byzantine, plane).await;
+        if plane == 0 {
+            data = Some(sender.clone());
+        }
         let forward_scenario = scenario.clone();
         let forward_identities = identities.clone();
         let forward_verifier = verifier.clone();
@@ -629,7 +639,7 @@ async fn launch_scenario_twins(
                     )
                 })
                 .flatten();
-            let Some(view) = message_view(plane, message.as_ref(), epoch, codec) else {
+            let Some(view) = message_view::<F>(plane, message.as_ref(), epoch, codec) else {
                 return Some(recipients.clone());
             };
             let (primary, secondary) =
@@ -674,7 +684,7 @@ async fn launch_scenario_twins(
             {
                 return target;
             }
-            let Some(view) = message_view(plane, message.as_ref(), epoch, codec) else {
+            let Some(view) = message_view::<F>(plane, message.as_ref(), epoch, codec) else {
                 return SplitTarget::Both;
             };
             route_scenario.route(view, TERM, sender, route_identities.as_ref())
@@ -694,11 +704,37 @@ async fn launch_scenario_twins(
     ))
     .await;
     TwinSlots {
+        data: data.expect("data plane registered"),
         primary,
         secondary,
         traffic,
         producer_blocks,
     }
+}
+
+/// Splits a non-producing validator for a bounded prefix of the delivery campaign.
+#[cfg(any(test, feature = "fuzz"))]
+pub(crate) async fn launch_delivery_twins<F: Fixture>(
+    context: &deterministic::Context,
+    cluster: &mut Cluster<F>,
+    byzantine: usize,
+    masks: &[(u8, u8)],
+) {
+    let rounds = masks
+        .iter()
+        .enumerate()
+        .map(|(i, &(a, b))| {
+            RoundScenario::new((i + 1) % PARTICIPANTS as usize, u64::from(a), u64::from(b))
+        })
+        .collect();
+    launch_scenario_twins(
+        context,
+        cluster,
+        byzantine,
+        &Scenario::new(rounds),
+        twin_labels(0),
+    )
+    .await;
 }
 
 fn twin_labels(index: usize) -> [&'static str; 2] {
