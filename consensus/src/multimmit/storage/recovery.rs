@@ -505,7 +505,7 @@ mod tests {
                 MAX_BATCH_EVENTS, PersistDirective,
             },
             mocks::{Bls, Committee, MockApplication},
-            types::ChainId,
+            types::{ArtifactId, ChainId},
         },
         types::{Epoch, Height, View},
     };
@@ -526,6 +526,21 @@ mod tests {
     fn observer(committee: &Committee<Bls<MinPk>>) -> Profile<Sha256Digest> {
         Profile::new::<Bls<MinPk>>(committee.config.clone(), Role::Observer, Tuning::default())
             .unwrap()
+    }
+
+    fn observer_config<'a>(
+        committee: &'a Committee<Bls<MinPk>>,
+        partition_prefix: &'a str,
+    ) -> RecoveryConfig<'a, Sha256, Bls<MinPk>, Sequential> {
+        RecoveryConfig {
+            profile: observer(committee),
+            partition_prefix,
+            scheme: &committee.verifier,
+            strategy: &Sequential,
+            page_cache: CacheRef::new(paged::page_size(4_096), NZUsize!(8)),
+            checkpoint_interval: NZU64!(1),
+            inflight_application: NZUsize!(2),
+        }
     }
 
     /// Drives `core` until it is idle, acknowledging every barrier and verifying every job, after
@@ -580,19 +595,26 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recovery_verifies_a_forwarded_exit_certificate_once() {
-        let committee = Committee::<Bls<MinPk>>::builder(83, 6).build();
-        let mut core = CoreState::fresh(observer(&committee)).unwrap();
+    fn snapshot_with_exit(
+        committee: &Committee<Bls<MinPk>>,
+    ) -> (Snapshot<Bls<MinPk>, Sha256Digest>, ArtifactId<Sha256Digest>) {
+        let mut core = CoreState::fresh(observer(committee)).unwrap();
         core.enqueue(Input::Start).unwrap();
         let nullification = Artifact::Nullification(committee.nullification(View::new(1)));
         let id = nullification.id::<Sha256>();
-        drive(&mut core, &committee, vec![nullification]);
+        drive(&mut core, committee, vec![nullification]);
 
         let snapshot = core
             .machine()
             .checkpoint_cut()
             .expect("the driven core is quiescent");
+        (snapshot, id)
+    }
+
+    #[test]
+    fn recovery_verifies_a_forwarded_exit_certificate_once() {
+        let committee = Committee::<Bls<MinPk>>::builder(83, 6).build();
+        let (snapshot, id) = snapshot_with_exit(&committee);
         let held = snapshot
             .retained_artifacts()
             .filter(|artifact| artifact.id::<Sha256>() == id)
@@ -617,23 +639,54 @@ mod tests {
         assert_eq!(verified_ids.len(), retained_ids.len());
     }
 
+    #[test]
+    fn recovery_rejects_a_retained_certificate_from_another_signature_domain() {
+        DeterministicRunner::default().start(|context| async move {
+            let committee = Committee::<Bls<MinPk>>::builder(83, 6).build();
+            let (snapshot, _) = snapshot_with_exit(&committee);
+            let config = observer_config(&committee, "exit");
+            let (store, _) = SnapshotStore::open(
+                context.child("write"),
+                partitions(config.partition_prefix).checkpoints,
+                SnapshotCodecConfig::from_profile(&config.profile),
+                config.profile.protocol().epoch(),
+            )
+            .await
+            .unwrap();
+            drop(store.store(snapshot).await.unwrap());
+
+            let application = MockApplication::new();
+            let mut stores = context.child("control");
+            let recovered = Box::pin(recover(&mut stores, config, &application))
+                .await
+                .unwrap();
+            assert_eq!(recovered.replayed, Some(0));
+            drop(recovered);
+
+            // Keep the epoch, keys and stored bytes identical. Only the signature domain changes.
+            let other = Committee::<Bls<MinPk>>::builder(83, 6)
+                .namespace(b"_COMMONWARE_CONSENSUS_MULTIMMIT_RECOVERY_TEST")
+                .build();
+            let mut stores = context.child("mismatch");
+            let result = Box::pin(recover(
+                &mut stores,
+                observer_config(&other, "exit"),
+                &application,
+            ))
+            .await;
+            assert!(matches!(result, Err(OpenError::InvalidArtifact)));
+        });
+    }
+
     #[test_traced]
     fn empty_stores_start_fresh_without_custody_checks() {
         DeterministicRunner::default().start(|context| async move {
             let committee = Committee::<Bls<MinPk>>::builder(79, 6).build();
             let application = MockApplication::new();
             let mut store_context: DeterministicContext = context.child("stores");
-            let recovered = Box::pin(recover::<_, Sha256, _, _, _>(
+            let recovered = Box::pin(recover(
                 &mut store_context,
-                RecoveryConfig {
-                    profile: observer(&committee),
-                    partition_prefix: "fresh",
-                    scheme: &committee.verifier,
-                    strategy: &Sequential,
-                    page_cache: CacheRef::new(paged::page_size(4_096), NZUsize!(8)),
-                    checkpoint_interval: NZU64!(1),
-                    inflight_application: NZUsize!(2),
-                },
+                observer_config(&committee, "fresh"),
                 &application,
             ))
             .await

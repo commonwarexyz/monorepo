@@ -431,6 +431,33 @@ fn execute_da_trace<S: Suite>(fixture: &Fixture<S>) {
     assert!(machine.store.artifacts.contains_key(&artifact_id));
     machine.persist(&recovered.persist_job(), Until::Persist);
     assert_duplicate(&mut machine, artifact);
+    check_late_da_equivocation(fixture, &mut machine, header);
+}
+
+/// After certification, late shares can arrive together without competing for a live vote slot.
+fn check_late_da_equivocation<S: Suite>(
+    fixture: &Fixture<S>,
+    machine: &mut Machine<Sha256, S>,
+    header: TransactionBlockHeader<Digest>,
+) {
+    // Use a participant outside the quorum that certified the block.
+    let voter = Participant::from_usize(fixture.codec.da_quorum());
+    let signer = &fixture.signers[voter.get() as usize];
+    let vote = signer.sign_da_vote(header).unwrap();
+    let fork = fixture.first_header(b"conflicting payload");
+    let forged = DaVote::new(fork.clone(), vote.attestation().clone());
+    let conflicting = signer.sign_da_vote(fork).unwrap();
+
+    let unproven = fixture.verify(
+        machine,
+        vec![Artifact::DaVote(vote.clone()), Artifact::DaVote(forged)],
+    );
+    assert!(blocked(&unproven).is_empty());
+    let proven = fixture.verify(
+        machine,
+        vec![Artifact::DaVote(vote), Artifact::DaVote(conflicting)],
+    );
+    assert_eq!(blocked(&proven), vec![voter]);
 }
 
 fn execute_sign_batch_and_nullification_trace<S: Suite>(fixture: &Fixture<S>) {
