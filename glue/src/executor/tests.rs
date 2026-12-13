@@ -176,7 +176,7 @@ struct Adder {
     synced: Arc<Mutex<Vec<u64>>>,
     /// The height of each block reported as certified.
     certified: Arc<Mutex<Vec<u64>>>,
-    /// The height of each input prepared, in order.
+    /// The height of each input whose preparation started.
     prepared: Arc<Mutex<Vec<u64>>>,
     /// The height of each input whose preparation was aborted.
     aborted: Arc<Mutex<Vec<u64>>>,
@@ -190,6 +190,13 @@ struct Adder {
     clones_at_execution: Arc<Mutex<Vec<usize>>>,
     /// Which block a state sync reaches.
     reach: Reach,
+}
+
+/// Preparation tasks can start and stop in any order. Keep duplicate heights visible.
+fn sorted(heights: &Mutex<Vec<u64>>) -> Vec<u64> {
+    let mut heights = heights.lock().clone();
+    heights.sort_unstable();
+    heights
 }
 
 /// When an input reached an [`Adder`] hook.
@@ -1595,14 +1602,14 @@ fn final_inputs_are_prepared_before_they_execute() {
         let parts = Parts::default();
         let (_executor, mut inbox, _) = parts.start(&context).await;
         report_final(&mut inbox, &[(1, 5), (2, 7)]);
-        until(&context, || *parts.adder.prepared.lock() == vec![1, 2]).await;
+        until(&context, || sorted(&parts.adder.prepared) == vec![1, 2]).await;
         assert!(parts.consumer.heights().is_empty());
 
         // Once ordered, they execute without being prepared again.
         report(&mut inbox, &[(1, 5), (2, 7)]);
         until(&context, || parts.consumer.heights() == vec![1, 2]).await;
         assert_eq!(parts.consumer.totals(), vec![5, 12]);
-        assert_eq!(*parts.adder.prepared.lock(), vec![1, 2]);
+        assert_eq!(sorted(&parts.adder.prepared), vec![1, 2]);
     });
 }
 
@@ -1612,7 +1619,7 @@ fn repeated_and_late_final_reports_are_not_prepared_again() {
         let parts = Parts::default();
         let (_executor, mut inbox, _) = parts.start(&context).await;
         report_final(&mut inbox, &[(1, 5), (1, 5)]);
-        until(&context, || *parts.adder.prepared.lock() == vec![1]).await;
+        until(&context, || sorted(&parts.adder.prepared) == vec![1]).await;
 
         // A report that repeats a prepared input, or follows its execution, prepares nothing.
         report(&mut inbox, &[(1, 5)]);
@@ -1622,7 +1629,7 @@ fn repeated_and_late_final_reports_are_not_prepared_again() {
         parts.consumer.apply(1);
         report_final(&mut inbox, &[(1, 5)]);
         context.sleep(Duration::from_millis(10)).await;
-        assert_eq!(*parts.adder.prepared.lock(), vec![1]);
+        assert_eq!(sorted(&parts.adder.prepared), vec![1]);
     });
 }
 
@@ -1635,12 +1642,12 @@ fn queued_inputs_are_prepared_but_one_that_executes_at_once_is_not() {
         // The first input executes as it arrives, and the others wait behind it.
         report(&mut inbox, &[(1, 5), (2, 7), (3, 3)]);
         until(&context, || parts.consumer.heights() == vec![1, 2, 3]).await;
-        assert_eq!(*parts.adder.prepared.lock(), vec![2, 3]);
+        assert_eq!(sorted(&parts.adder.prepared), vec![2, 3]);
 
         // An input that arrives once every earlier one executed has nothing to wait for.
         report(&mut inbox, &[(4, 1)]);
         until(&context, || parts.consumer.heights() == vec![1, 2, 3, 4]).await;
-        assert_eq!(*parts.adder.prepared.lock(), vec![2, 3]);
+        assert_eq!(sorted(&parts.adder.prepared), vec![2, 3]);
     });
 }
 
@@ -1657,7 +1664,7 @@ fn redelivered_inputs_at_or_below_applied_are_not_prepared_after_restart() {
         until_acknowledged(&context, &mut waiters[2]).await;
         executor.abort();
         let _ = executor.await;
-        assert_eq!(*parts.adder.prepared.lock(), vec![2, 3]);
+        assert_eq!(sorted(&parts.adder.prepared), vec![2, 3]);
 
         // Marshal redelivers the applied inputs, which are acknowledged without executing. The
         // next input executes at once, and only the one queued behind it is prepared, even as
@@ -1669,7 +1676,7 @@ fn redelivered_inputs_at_or_below_applied_are_not_prepared_after_restart() {
         until_acknowledged(&context, &mut waiters[2]).await;
         until(&context, || parts.consumer.heights() == vec![1, 2, 3, 4, 5]).await;
         context.sleep(Duration::from_millis(10)).await;
-        assert_eq!(*parts.adder.prepared.lock(), vec![2, 3, 5]);
+        assert_eq!(sorted(&parts.adder.prepared), vec![2, 3, 5]);
     });
 }
 
@@ -1694,7 +1701,7 @@ fn nothing_is_prepared_without_a_base() {
 
         // Once it has a base, final inputs are prepared.
         report_final(&mut inbox, &[(13, 4)]);
-        until(&context, || *parts.adder.prepared.lock() == vec![13]).await;
+        until(&context, || sorted(&parts.adder.prepared) == vec![13]).await;
     });
 }
 
@@ -1710,7 +1717,7 @@ fn execution_does_not_wait_for_preparation_and_aborts_it() {
         };
         let (_executor, mut inbox, _) = parts.start(&context).await;
         report_final(&mut inbox, &[(1, 5), (2, 7), (3, 3)]);
-        until(&context, || *parts.adder.prepared.lock() == vec![1, 2, 3]).await;
+        until(&context, || sorted(&parts.adder.prepared) == vec![1, 2, 3]).await;
 
         // Preparations never finish, yet each input executes and is acknowledged, and the
         // preparation of each executed input is aborted.
@@ -1719,12 +1726,7 @@ fn execution_does_not_wait_for_preparation_and_aborts_it() {
         parts.consumer.apply(1);
         parts.consumer.apply(2);
         until_acknowledged(&context, &mut waiters[1]).await;
-        until(&context, || {
-            let mut aborted = parts.adder.aborted.lock().clone();
-            aborted.sort_unstable();
-            aborted == vec![1, 2]
-        })
-        .await;
+        until(&context, || sorted(&parts.adder.aborted) == vec![1, 2]).await;
     });
 }
 
@@ -1785,18 +1787,18 @@ fn final_reports_of_redeliverable_inputs_are_not_prepared_after_restart() {
         until_acknowledged(&context, &mut waiters[2]).await;
         executor.abort();
         let _ = executor.await;
-        assert_eq!(*parts.adder.prepared.lock(), vec![2, 3]);
+        assert_eq!(sorted(&parts.adder.prepared), vec![2, 3]);
 
         // Marshal reports the applied inputs final before redelivering them, and they are not
         // prepared. A new input is.
         let restarted_context = context.child("restarted");
         let (_executor, mut inbox, _) = parts.start(&restarted_context).await;
         report_final(&mut inbox, &[(1, 5), (2, 7), (3, 3), (4, 1)]);
-        until(&context, || *parts.adder.prepared.lock() == vec![2, 3, 4]).await;
+        until(&context, || sorted(&parts.adder.prepared) == vec![2, 3, 4]).await;
         report(&mut inbox, &[(1, 5), (2, 7), (3, 3), (4, 1)]);
         until(&context, || parts.consumer.heights() == vec![1, 2, 3, 4]).await;
         context.sleep(Duration::from_millis(10)).await;
-        assert_eq!(*parts.adder.prepared.lock(), vec![2, 3, 4]);
+        assert_eq!(sorted(&parts.adder.prepared), vec![2, 3, 4]);
     });
 }
 
@@ -1818,18 +1820,13 @@ fn preparations_of_inputs_a_state_sync_skipped_are_released() {
         // Marshal resumed from a floor below the base, so it reports inputs the base covers
         // final. The base's own input is known and not prepared.
         report_final(&mut inbox, &[(9, 5), (10, 1), (11, 2)]);
-        until(&context, || *parts.adder.prepared.lock() == vec![9, 11]).await;
+        until(&context, || sorted(&parts.adder.prepared) == vec![9, 11]).await;
 
         // Delivering them acknowledges those at or below the base, executes the rest, and
         // releases every preparation.
         let mut waiters = report(&mut inbox, &[(9, 5), (10, 1), (11, 2)]);
         until_acknowledged(&context, &mut waiters[0]).await;
         until(&context, || parts.consumer.heights() == vec![11]).await;
-        until(&context, || {
-            let mut aborted = parts.adder.aborted.lock().clone();
-            aborted.sort_unstable();
-            aborted == vec![9, 11]
-        })
-        .await;
+        until(&context, || sorted(&parts.adder.aborted) == vec![9, 11]).await;
     });
 }
