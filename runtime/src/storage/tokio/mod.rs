@@ -87,8 +87,9 @@ impl Config {
 /// # Shutdown
 ///
 /// Directory work submitted before the runtime shuts down finishes before shutdown completes,
-/// including the closes that follow removals. Closes left to the storage instance's thread can
-/// finish after shutdown, and a successor [Storage::new] still waits for them.
+/// including the closes of the blobs a removal batch holds open. Closes of dropped blobs, left to
+/// the storage instance's thread, can finish after shutdown, and a successor [Storage::new] still
+/// waits for them.
 #[derive(Clone)]
 pub struct Storage {
     /// Orders each partition's namespace operations and records partition durability.

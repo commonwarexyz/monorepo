@@ -2447,12 +2447,15 @@ mod tests {
         let (done, finished) = mpsc::channel();
         thread::spawn(move || {
             drop(handle.spawn_blocking(move || drop(blob)));
-            done.send(futures::executor::block_on(closing)).unwrap();
+            let closer = futures::executor::block_on(closing);
+            done.send((closer, thread::current().id())).unwrap();
         });
-        finished
+        let (closer, submitter) = finished
             .recv_timeout(Duration::from_secs(5))
-            .expect("rejecting a job must release its blob")
-            .unwrap();
+            .expect("rejecting a job must release its blob");
+
+        // The blob's own handle to the closing thread outlives the storage instance.
+        assert_ne!(closer.unwrap(), submitter);
         assert!(hold.upgrade().is_none());
         std::fs::remove_dir_all(directory).unwrap();
     }
