@@ -1,4 +1,4 @@
-use self::epochs::{Boundary, EPOCH_SIZE, Node};
+use self::epochs::{Boundary, EPOCH_SIZE, Inspect, Node, Observations, Traffic};
 use super::{common::*, mocks::digested};
 use crate::{
     simulate::{
@@ -9,8 +9,8 @@ use crate::{
         Application, Config as StatefulConfig, Finality, Input, Proposed, PruneConfig,
         Stateful as StatefulActor, SyncPlan,
         db::{
-            DatabaseSet, Merkleized as _, Shared, SyncEngineConfig, Unmerkleized as _,
-            p2p as qmdb_resolver,
+            DatabaseSet, ManagedDb as _, Merkleized as _, Shared, SyncEngineConfig,
+            Unmerkleized as _, p2p as qmdb_resolver,
         },
         probe::{self, Config as ProbeConfig, Probe},
     },
@@ -50,13 +50,13 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     Context as StorageContext,
-    archive::prunable,
+    archive::{Archive as _, Identifier as ArchiveIdentifier, prunable},
     journal::{authenticated::Config as MerkleConfig, contiguous::fixed::Config as FixedLogConfig},
     mmr::{self, Location},
     qmdb::{any::unordered::fixed, sync::Target},
     translator::TwoCap,
 };
-use commonware_utils::{NZDuration, NZU64, NZUsize, range::NonEmptyRange, test_rng};
+use commonware_utils::{NZDuration, NZU64, NZUsize, range::NonEmptyRange, sync::Mutex, test_rng};
 use futures::StreamExt;
 use std::{marker::PhantomData, sync::Arc, time::Duration};
 
@@ -193,6 +193,7 @@ impl Block {
 #[derive(Clone)]
 pub(super) struct App<S = MockScheme<ed25519::PublicKey>> {
     scheme: PhantomData<S>,
+    observations: Option<Arc<Mutex<Observations>>>,
     genesis: Block,
 }
 
@@ -201,6 +202,7 @@ impl<S> App<S> {
         Self {
             genesis,
             scheme: PhantomData,
+            observations: None,
         }
     }
 }
@@ -285,10 +287,15 @@ impl<E: Spawner + StorageContext, S: simplex::scheme::CertificateVerifier<sha256
     async fn finalized(
         &mut self,
         _context: (E, Self::Context),
-        _block: &Self::Block,
+        block: &Self::Block,
         _captured: Self::Captured,
-        _readers: <Self::Databases as DatabaseSet<E>>::Readers,
+        readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) {
+        if let Some(observations) = &self.observations {
+            let applied = readers.read().await.sync_target();
+            assert_eq!(applied, <Self as Application<E>>::sync_targets(block));
+            observations.lock().applied.insert(block.height);
+        }
     }
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
@@ -469,7 +476,7 @@ where
         let resolver = marshal_resolver::init(
             context.child("marshal_resolver"),
             resolver_cfg,
-            backfill_network,
+            Inspect::wrap(backfill_network, node.as_ref(), Traffic::Backfill),
         );
 
         // Buffered broadcast engine
@@ -540,16 +547,37 @@ where
             minimum_epoch,
             retry_timeout: NZDuration!(Duration::from_millis(100)),
         });
-        probe.start(probe_network);
+        probe.start(Inspect::wrap(probe_network, node.as_ref(), Traffic::Probe));
         let mut state_sync_height = if should_state_sync {
             let finalization = probe_mailbox.subscribe().await.expect("probe stopped");
+            if let Some(node) = &node {
+                node.wait_for_crossing(&context).await;
+            }
             plan = plan.set_floor(finalization).await;
+            if let Some(node) = &node {
+                node.observations
+                    .lock()
+                    .syncs
+                    .push(plan.floor().unwrap().proposal.payload);
+            }
             None
         } else if requested {
             plan.completed().map(|height| height.get())
         } else {
             None
         };
+
+        // Inspect the reopened archive before marshal or any peer can repair it.
+        if let Some(node) = &node {
+            let heights: Vec<_> = node.observations.lock().archive.keys().copied().collect();
+            for height in heights {
+                let present = finalized_blocks
+                    .has(ArchiveIdentifier::Index(height))
+                    .await
+                    .unwrap();
+                node.observations.lock().archive.insert(height, present);
+            }
+        }
 
         // Marshal actor
         let max_pending_acks = NZUsize!(1);
@@ -598,10 +626,24 @@ where
                     priority_responses: false,
                 },
             );
-        let _qmdb_resolver_handle = qmdb_resolver_actor.start(qmdb_resolver_network);
+        let _qmdb_resolver_handle = qmdb_resolver_actor.start(Inspect::wrap(
+            qmdb_resolver_network,
+            node.as_ref(),
+            Traffic::Sync,
+        ));
 
         // Stateful actor
-        let application = App::<S>::new(genesis_block.clone());
+        let mut application = App::<S>::new(genesis_block.clone());
+        let mut retention = self.retained_marshal_blocks;
+        if let Some(node) = &node {
+            application.observations = Some(node.observations.clone());
+            let mut seen = node.observations.lock();
+            seen.boots
+                .push((floor.processed().map(|p| p.height()), plan.completed()));
+            if seen.prune {
+                retention = 0;
+            }
+        }
         let (stateful_actor, stateful_mailbox) = StatefulActor::new(
             context.child("stateful"),
             StatefulConfig {
@@ -615,7 +657,7 @@ where
                 sync_config: self.sync_config,
                 prune_config: Some(PruneConfig {
                     maintenance_interval: NZUsize!(5),
-                    retained_marshal_blocks: self.retained_marshal_blocks,
+                    retained_marshal_blocks: retention,
                     retained_qmdb_blocks: 0,
                 }),
                 strategy: Sequential,
