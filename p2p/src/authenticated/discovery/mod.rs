@@ -43,8 +43,8 @@
 //!   still reaches it under a pair the peer tracks.
 //! - A pair that several sets register is tried once. New sets that change the candidates
 //!   return the next dial to the preferred pair, and sets that leave them unchanged keep its
-//!   place. Each try is an ordinary dial, paced by `dial_frequency`,
-//!   `peer_connection_cooldown` and, for a peer with several pairs, the handshake quotas.
+//!   place. Each try is an ordinary dial, paced by `dial_frequency` and
+//!   `peer_connection_cooldown`.
 //! - A listener admits, before the handshake, exactly the pairs ahead of its link, or any suite
 //!   it accepts the peer under, with any key it holds, when it has no link. It refuses any other
 //!   dial before the handshake, so a refused dial never costs the link.
@@ -92,29 +92,6 @@
 //! after the dial of (a2, b2) failed, the next dial runs under (a1, b1), the pair after it. A
 //! registration that changes the pairs returns the next dial to the first, also when a dial that
 //! was running then fails.
-//!
-//! A listener drops a handshake over `allowed_handshake_rate_per_ip` or
-//! `allowed_handshake_rate_per_subnet` without an answer, and the dialer moves to the next pair
-//! as after any failed dial. Dials that come faster than the peer admits them could alternate
-//! so that the peer only ever admits the pair it refuses:
-//!
-//! ```text
-//!   the peer admits one handshake a second, the dials come every 700ms
-//!   0 ms       (a1, b1)   admitted, refused: the peer has not learned a1 and b1
-//!   700 ms     (a0, b0)   dropped by the quota
-//!   1400 ms    (a1, b1)   admitted, refused
-//!   2100 ms    (a0, b0)   dropped by the quota
-//! ```
-//!
-//! So a node waits longer to dial a peer again when it may dial the peer under more than one
-//! pair: until a listener with the node's own two quotas would admit another handshake from one
-//! address, where that is longer than `peer_connection_cooldown`.
-//!
-//! ```text
-//!   pairs the peer may be dialed under     time between two dials of the peer
-//!   one                                    cooldown + jitter
-//!   several                                max(cooldown, time to admit a handshake) + jitter
-//! ```
 //!
 //! ### A Claim Writes No Tracker State
 //!
@@ -385,8 +362,7 @@
 //! ## Known Limits
 //!
 //! - The limits of [lookup](crate::authenticated::lookup#known-limits) on legacy entries a
-//!   listener cannot tell apart, on the size of the first frame, and on the spacing of the
-//!   dials of a peer with several pairs apply here too.
+//!   listener cannot tell apart, and on the size of the first frame, apply here too.
 //! - A legacy entry whose key type is not the type of the names is a wrong registration that
 //!   is not detected. Handshakes complete and every connection is then dropped, because the
 //!   node cannot sign its legacy record.

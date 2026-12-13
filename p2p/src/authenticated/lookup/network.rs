@@ -85,10 +85,6 @@ where
                 max_peers_per_set: cfg.max_peers_per_set.get(),
                 tracked_peer_sets: cfg.tracked_peer_sets,
                 peer_connection_cooldown: cfg.peer_connection_cooldown,
-                handshake_interval: cfg
-                    .allowed_handshake_rate_per_ip
-                    .replenish_interval()
-                    .max(cfg.allowed_handshake_rate_per_subnet.replenish_interval()),
                 allow_private_ips: cfg.allow_private_ips,
                 allow_dns: cfg.allow_dns,
                 bypass_ip_check: cfg.bypass_ip_check,

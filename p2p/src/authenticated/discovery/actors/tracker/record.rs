@@ -479,12 +479,10 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
     ///
     /// Returns [DialStatus::Now] if the peer can be dialed immediately,
     /// [DialStatus::After] if it will become dialable at a future time,
-    /// or [DialStatus::Unavailable] if it is not dialable at all. A peer with several pairs to
-    /// dial waits `extra` beyond its cooldown ([Dialing::dialable]).
+    /// or [DialStatus::Unavailable] if it is not dialable at all.
     pub fn dialable(
         &self,
         now: SystemTime,
-        extra: Duration,
         allow_private_ips: bool,
         allow_dns: bool,
         local: &Local<'_, S>,
@@ -492,8 +490,7 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
         if self.outbound(allow_private_ips, allow_dns, local).is_none() {
             return DialStatus::Unavailable;
         }
-        self.dialing
-            .dialable(now, extra, &self.suites, self.suite(), local)
+        self.dialing.dialable(now)
     }
 
     /// Return the address to dial the peer at, if known.
@@ -1521,7 +1518,7 @@ mod tests {
                 );
             }
             assert!(matches!(
-                record.dialable(now, Duration::ZERO, true, true, &local()),
+                record.dialable(now, true, true, &local()),
                 DialStatus::After(_)
             ));
 
@@ -1863,7 +1860,7 @@ mod tests {
             assert_eq!(record.target(&local), None);
             let now = context.current();
             assert_eq!(
-                record.dialable(now, Duration::ZERO, true, true, &local),
+                record.dialable(now, true, true, &local),
                 DialStatus::Unavailable
             );
         });
@@ -1966,7 +1963,7 @@ mod tests {
             assert_eq!(record.target(&local), None);
             let later = context.current() + interval;
             assert_eq!(
-                record.dialable(later, Duration::ZERO, true, true, &local),
+                record.dialable(later, true, true, &local),
                 DialStatus::Unavailable
             );
             assert!(record.admitted(later, &local).is_empty());

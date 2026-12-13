@@ -75,7 +75,6 @@ where
             max_sets: cfg.tracked_peer_sets,
             dial_fail_limit: cfg.dial_fail_limit,
             peer_connection_cooldown: cfg.peer_connection_cooldown,
-            handshake_interval: cfg.handshake_interval,
             block_duration: cfg.block_duration,
         };
 
@@ -434,7 +433,6 @@ mod tests {
             max_peers_per_set: 1024,
             tracked_peer_sets: NZUsize!(2),
             peer_connection_cooldown: Duration::from_millis(200),
-            handshake_interval: Duration::ZERO,
             peer_gossip_max_count: 5,
             dial_fail_limit: 1,
             block_duration: Duration::from_secs(100),

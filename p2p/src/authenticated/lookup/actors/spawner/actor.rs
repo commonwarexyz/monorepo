@@ -225,7 +225,6 @@ mod tests {
                     max_peers_per_set: 16,
                     tracked_peer_sets: NZUsize!(2),
                     peer_connection_cooldown: COOLDOWN,
-                    handshake_interval: Duration::ZERO,
                     allow_private_ips: true,
                     allow_dns: true,
                     bypass_ip_check: false,

@@ -26,7 +26,6 @@ pub struct Config<N: Array> {
     pub max_peers_per_set: usize,
     pub tracked_peer_sets: NonZeroUsize,
     pub peer_connection_cooldown: Duration,
-    pub handshake_interval: Duration,
     pub allow_private_ips: bool,
     pub allow_dns: bool,
     pub bypass_ip_check: bool,

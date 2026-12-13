@@ -36,10 +36,9 @@ use commonware_stream::{
     sake::{self, Sake},
 };
 use commonware_utils::{
-    NZDuration, NZU32, NZUsize, NonZeroDuration, ordered::Map, sequence::FixedBytes, sync::Mutex,
+    NZDuration, NZU32, NZUsize, ordered::Map, sequence::FixedBytes, sync::Mutex,
 };
 use logged::{Event, Gates, Journal, Link, Logged, Role, Session};
-use rstest::rstest;
 use std::{
     collections::HashSet,
     future::Future,
@@ -215,29 +214,6 @@ struct Node {
     _tasks: Vec<Handle<()>>,
 }
 
-/// How fast a node dials and how many handshakes it admits from one address.
-#[derive(Clone, Copy)]
-struct Pace {
-    /// Time between two dials of a node, to any peer.
-    dial_frequency: NonZeroDuration,
-    /// Time before a node reserves a connection with the same peer again.
-    cooldown: Duration,
-    /// Handshakes a node admits from one IP address.
-    per_ip: Quota,
-}
-
-impl Pace {
-    /// Returns the pace of a node that admits one handshake a second from an address, dials
-    /// on a 700ms tick, and may reserve a peer again after 100ms.
-    fn tight() -> Self {
-        Self {
-            dial_frequency: NZDuration!(Duration::from_millis(700)),
-            cooldown: Duration::from_millis(100),
-            per_ip: Quota::with_period(Duration::from_secs(1)).unwrap(),
-        }
-    }
-}
-
 /// Nodes of one test with the log their upgraders share.
 struct Net {
     context: deterministic::Context,
@@ -251,8 +227,6 @@ struct Net {
     stage: Arc<AtomicU8>,
     /// Deliveries as (stage, sender, recipient).
     delivered: Arc<Mutex<HashSet<(u8, Name, Name)>>>,
-    /// Pace of each node started from now on.
-    pace: Pace,
     /// Number of peer sets each node tracks.
     tracked: NonZeroUsize,
     /// Indices of the keys each node holds.
@@ -271,11 +245,6 @@ impl Net {
             session: Session::default(),
             stage: Arc::default(),
             delivered: Arc::default(),
-            pace: Pace {
-                dial_frequency: NZDuration!(Duration::from_millis(200)),
-                cooldown: COOLDOWN,
-                per_ip: Quota::per_second(NZU32!(128)),
-            },
             tracked: NonZeroUsize::new(tracked).unwrap(),
             held: vec![(0..KEYS).collect(); count],
             nodes: (0..count).map(|_| None).collect(),
@@ -308,9 +277,9 @@ impl Net {
             MAX_MESSAGE_SIZE,
             NZUsize!(1_000),
         );
-        config.peer_connection_cooldown = self.pace.cooldown;
-        config.dial_frequency = self.pace.dial_frequency;
-        config.allowed_handshake_rate_per_ip = self.pace.per_ip;
+        config.peer_connection_cooldown = COOLDOWN;
+        config.dial_frequency = NZDuration!(Duration::from_millis(200));
+        config.allowed_handshake_rate_per_ip = Quota::per_second(NZU32!(128));
         config.allowed_handshake_rate_per_subnet = Quota::per_second(NZU32!(256));
         config.tracked_peer_sets = self.tracked;
         let (mut network, oracle) = Network::new(context.child("network"), config);
@@ -1277,64 +1246,6 @@ fn behind_dials_ahead_across_a_key_change() {
 #[test_traced]
 fn behind_dials_ahead_across_an_entry_change() {
     run(|context| behind_dials_ahead(context, Change::Entry));
-}
-
-/// Checks that a node reaches a peer that admits fewer handshakes from its address than the
-/// cooldown lets the node dial. Every node admits one handshake a second from an address, dials
-/// on a 700ms tick and may reserve a peer again after 100ms ([Pace::tight]). Node 1 tracks set 0
-/// alone and names node 0 as secondary, so it never dials node 0. Node 0 dials node 1 and links
-/// under the pair of set 0, and messages flow.
-///
-/// A node with several pairs to dial a peer under does not dial that peer again before a
-/// listener with its own settings would admit another handshake. The figure names node 0 A and
-/// node 1 B, and the pairs of sets 1 and 0 new and old:
-///
-/// ```text
-///   dials spaced by the second A admits a handshake in: each dial of A is admitted
-///   0 ms       (new, new)   admitted, refused: B does not know the new keys
-///   1400 ms    (old, old)   admitted, connects
-///
-///   dials spaced by the cooldown alone: A dials on every tick, B admits every second dial
-///   0 ms       (new, new)   admitted, refused
-///   700 ms     (old, old)   dropped, less than a second after an admitted dial
-///   1400 ms    (new, new)   admitted, refused
-///   2100 ms    (old, old)   dropped, and so on: the pair B admits is never tried in time
-/// ```
-#[rstest]
-// Node 0 tracks sets 0 and 1 and falls back to the pair of set 0.
-#[case::ahead(true)]
-// Node 0 tracks set 0 alone. Its one pair connects at the first dial, as without a quota.
-#[case::one_pair(false)]
-#[test_traced]
-fn node_reaches_a_peer_that_admits_few_handshakes(#[case] ahead: bool) {
-    run(move |context| async move {
-        let mut net = Net::new(&context, 2, 4);
-        net.pace = Pace::tight();
-        net.start_all();
-        let ([older, newer], [old, new]) = Change::Key.sets();
-
-        // Node 1 tracks set 0 with node 0 as secondary. Node 0 dials.
-        net.register(1, &older, &[0]);
-        net.register(0, &older, &[]);
-        if ahead {
-            net.register(0, &newer, &[]);
-        }
-        net.link(&old).await;
-        net.exchange(0, &[0, 1]).await;
-
-        // Node 0 dialed its newest pair first and linked at its next dial. Later dials of node 0
-        // are for the new pair, to replace the link. Node 1 never dialed.
-        let dials = net.dials(0, 0, 1);
-        let linked = if ahead {
-            assert!(new.dialed(0, 1, &dials[0].0, &dials[0].1), "{dials:?}");
-            &dials[1]
-        } else {
-            assert_eq!(dials.len(), 1, "{dials:?}");
-            &dials[0]
-        };
-        assert!(old.dialed(0, 1, &linked.0, &linked.1), "{dials:?}");
-        assert_eq!(net.dials(0, 1, 0), [], "node 1 never dials");
-    });
 }
 
 /// Checks that a node ahead reaches a node behind by falling back to an older pair. Node 1 is

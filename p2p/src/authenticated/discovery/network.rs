@@ -134,10 +134,6 @@ where
                 max_peers_per_set: cfg.max_peers_per_set.get(),
                 tracked_peer_sets: cfg.tracked_peer_sets,
                 peer_connection_cooldown: cfg.peer_connection_cooldown,
-                handshake_interval: cfg
-                    .allowed_handshake_rate_per_ip
-                    .replenish_interval()
-                    .max(cfg.allowed_handshake_rate_per_subnet.replenish_interval()),
                 peer_gossip_max_count: cfg.peer_gossip_max_count.get(),
                 dial_fail_limit: cfg.dial_fail_limit,
                 block_duration: cfg.block_duration,

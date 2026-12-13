@@ -286,12 +286,10 @@ impl<S: Clone + PartialEq> Record<S> {
     ///
     /// Returns [DialStatus::Now] if the peer can be dialed immediately,
     /// [DialStatus::After] if it will become dialable at a future time,
-    /// or [DialStatus::Unavailable] if it is not dialable at all. A peer with several pairs to
-    /// dial waits `extra` beyond its cooldown ([Dialing::dialable]).
+    /// or [DialStatus::Unavailable] if it is not dialable at all.
     pub fn dialable(
         &self,
         now: SystemTime,
-        extra: Duration,
         allow_private_ips: bool,
         allow_dns: bool,
         local: &Local<'_, S>,
@@ -299,8 +297,7 @@ impl<S: Clone + PartialEq> Record<S> {
         if self.outbound(allow_private_ips, allow_dns, local).is_none() {
             return DialStatus::Unavailable;
         }
-        self.dialing
-            .dialable(now, extra, &self.suites, self.suite(), local)
+        self.dialing.dialable(now)
     }
 
     /// Returns `true` if the peer is eligible and `source_ip` matches its egress IP (unless
@@ -702,10 +699,7 @@ mod tests {
             record.register(0, ());
             record.increment_primary();
             let now = context.current();
-            assert_eq!(
-                record.dialable(now, Duration::ZERO, true, true, &local()),
-                DialStatus::Now
-            );
+            assert_eq!(record.dialable(now, true, true, &local()), DialStatus::Now);
 
             let interval = Duration::from_secs(1);
             assert_eq!(
@@ -715,7 +709,7 @@ mod tests {
             record.release(0);
 
             // Immediately after release, dialable returns After with jittered time.
-            let status = record.dialable(now, Duration::ZERO, true, true, &local());
+            let status = record.dialable(now, true, true, &local());
             match status {
                 DialStatus::After(t) => {
                     assert!(t >= now + interval);
@@ -780,7 +774,7 @@ mod tests {
                 );
             }
             assert!(matches!(
-                record.dialable(now, Duration::ZERO, true, true, &local()),
+                record.dialable(now, true, true, &local()),
                 DialStatus::After(_)
             ));
 
@@ -875,7 +869,7 @@ mod tests {
         record_public.increment_primary();
         record_public.register(0, ());
         assert_eq!(
-            record_public.dialable(now, Duration::ZERO, false, true, &local()),
+            record_public.dialable(now, false, true, &local()),
             DialStatus::Now
         );
 
@@ -891,11 +885,11 @@ mod tests {
         record_private_ingress.increment_primary();
         record_private_ingress.register(0, ());
         assert_eq!(
-            record_private_ingress.dialable(now, Duration::ZERO, false, true, &local()),
+            record_private_ingress.dialable(now, false, true, &local()),
             DialStatus::Unavailable
         );
         assert_eq!(
-            record_private_ingress.dialable(now, Duration::ZERO, true, true, &local()),
+            record_private_ingress.dialable(now, true, true, &local()),
             DialStatus::Now
         );
 
@@ -911,7 +905,7 @@ mod tests {
         record_private_egress.increment_primary();
         record_private_egress.register(0, ());
         assert_eq!(
-            record_private_egress.dialable(now, Duration::ZERO, false, true, &local()),
+            record_private_egress.dialable(now, false, true, &local()),
             DialStatus::Now
         );
 
@@ -927,11 +921,11 @@ mod tests {
         record_dns.increment_primary();
         record_dns.register(0, ());
         assert_eq!(
-            record_dns.dialable(now, Duration::ZERO, false, true, &local()),
+            record_dns.dialable(now, false, true, &local()),
             DialStatus::Now
         );
         assert_eq!(
-            record_dns.dialable(now, Duration::ZERO, false, false, &local()),
+            record_dns.dialable(now, false, false, &local()),
             DialStatus::Unavailable
         );
     }
@@ -1123,7 +1117,7 @@ mod tests {
             assert!(record.release(4));
             assert_eq!(record.target(&local), None);
             assert_eq!(
-                record.dialable(context.current(), Duration::ZERO, true, true, &local),
+                record.dialable(context.current(), true, true, &local),
                 DialStatus::Unavailable
             );
         });
