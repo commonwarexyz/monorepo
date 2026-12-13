@@ -402,12 +402,7 @@ impl Storage {
                 tokio::task::spawn_blocking(move || {
                     let mut unlinked = Unlinked::default();
                     let outcome = catch_unwind(AssertUnwindSafe(|| f(&records, &mut unlinked)));
-
-                    // A result nobody waits for any more closes the blob it opened here, so its
-                    // descriptor and directory hold return before this worker takes other work.
-                    if let Err(outcome) = sender.send(outcome) {
-                        blob::close_in_place(outcome);
-                    }
+                    let _ = sender.send(outcome);
                     drop(turns);
 
                     // Closing the unlinked blobs can free their blocks. The closes run with

@@ -16,7 +16,6 @@ use commonware_utils::{
 };
 use futures::{StreamExt as _, stream};
 use std::{
-    cell::Cell,
     fs::File,
     io::{self, IoSlice},
     ops::Deref,
@@ -113,23 +112,16 @@ impl Deref for Files {
     }
 }
 
-/// Dropped after the fields declared before it, optionally pausing the dropping thread until a
-/// release, then reporting that thread.
+/// Reports the thread that dropped it, after the fields declared before it.
 #[cfg(test)]
 #[derive(Default)]
-struct Closed {
-    pause: Mutex<Option<mpsc::Receiver<()>>>,
-    report: Mutex<Option<oneshot::Sender<thread::ThreadId>>>,
-}
+struct Closed(Mutex<Option<oneshot::Sender<thread::ThreadId>>>);
 
 #[cfg(test)]
 impl Drop for Closed {
     fn drop(&mut self) {
-        if let Some(release) = self.pause.get_mut().take() {
-            let _ = release.recv();
-        }
-        if let Some(report) = self.report.get_mut().take() {
-            let _ = report.send(thread::current().id());
+        if let Some(closed) = self.0.get_mut().take() {
+            let _ = closed.send(thread::current().id());
         }
     }
 }
@@ -155,30 +147,6 @@ impl Closer {
         // then close here.
         let _ = self.0.send(files);
     }
-}
-
-thread_local! {
-    /// Whether blobs dropped on this thread close in place rather than on the closing thread.
-    static IN_PLACE: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Clears [IN_PLACE] once `close_in_place` finishes, even if a drop panics.
-struct InPlace;
-
-impl Drop for InPlace {
-    fn drop(&mut self) {
-        IN_PLACE.set(false);
-    }
-}
-
-/// Drop `value`, closing on this thread every blob whose last handle it holds.
-///
-/// The caller must hold the turn of each partition such a blob belongs to, so no removal can have
-/// unlinked the blob's file and closing it frees nothing.
-pub(super) fn close_in_place<T>(value: T) {
-    IN_PLACE.set(true);
-    let _reset = InPlace;
-    drop(value);
 }
 
 /// A blob's file with the writes no completed sync covers.
@@ -261,14 +229,9 @@ impl Drop for Shared {
         }
 
         // A removal can unlink the file until it closes, and the last close of an unlinked file
-        // frees its storage, so a close runs on the closing thread unless the dropping thread
-        // holds the file's partition turn.
+        // frees its storage, so every close runs on the closing thread.
         if let Some(files) = self.files.take() {
-            if IN_PLACE.get() {
-                drop(files);
-            } else {
-                self.closer.close(files);
-            }
+            self.closer.close(files);
         }
     }
 }
@@ -2463,40 +2426,8 @@ mod tests {
     /// Report the thread that closes `blob`'s files, once they and their hold have closed.
     fn closing(blob: &Blob) -> oneshot::Receiver<thread::ThreadId> {
         let (closed, closing) = oneshot::channel();
-        *blob.shared.closed.report.lock() = Some(closed);
+        *blob.shared.closed.0.lock() = Some(closed);
         closing
-    }
-
-    /// An abandoned fresh open returns its descriptor before the worker takes the next job, even
-    /// while the closing thread is busy.
-    #[test]
-    fn test_close_cancelled_open() {
-        let runtime = close_runtime();
-        runtime.block_on(async {
-            let (storage, directory) = storage_for_reopen_test("cancelled_close", Layout::ALL);
-
-            // Pause the closing thread on a removed blob.
-            let paused = removed_blob(&storage).await;
-            let (resume, pause) = mpsc::channel();
-            *paused.shared.closed.pause.lock() = Some(pause);
-            drop(paused);
-
-            // Cancel the open behind a busy worker and queue an observer immediately after it.
-            let (release, released) = mpsc::channel();
-            task::spawn_blocking(move || released.recv().unwrap());
-            assert!(storage.open("partition", b"blob").now_or_never().is_none());
-            let hold = Arc::downgrade(&storage.hold);
-            let next = task::spawn_blocking(move || hold.strong_count());
-            release.send(()).unwrap();
-
-            // Only storage itself should still hold the directory.
-            let owners = next.await.unwrap();
-            resume.send(()).unwrap();
-            assert!(directory.join("partition").join(hex(b"blob")).exists());
-            drop(storage);
-            std::fs::remove_dir_all(directory).unwrap();
-            assert_eq!(owners, 1);
-        });
     }
 
     /// A job the blocking pool rejects at shutdown can drop the last handle of a removed blob
