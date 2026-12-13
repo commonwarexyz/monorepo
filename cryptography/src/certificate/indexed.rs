@@ -75,7 +75,7 @@ pub mod __private {
     pub use bytes::BufMut;
     pub use commonware_codec::{Buf, EncodeSize, Error, Read, Write};
     pub use commonware_parallel::Strategy;
-    pub use commonware_utils::{iter::NonEmpty, ordered::Set};
+    pub use commonware_utils::ordered::Set;
     pub use rand_core::CryptoRng;
     pub use std::{sync::Arc, vec::Vec};
 
