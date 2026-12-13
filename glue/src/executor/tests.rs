@@ -1081,6 +1081,9 @@ fn checkpoint_start_executes_after_the_synced_block() {
         mailbox.sync_to(base.clone()).await;
         until_acknowledged(&context, &mut waiters[1]).await;
         assert!(acknowledged(&mut waiters[0]));
+
+        // Recording the sync target can acknowledge inputs before the base is installed.
+        until(&context, || parts.consumer.heights() == vec![4, 5]).await;
         assert_eq!(*parts.adder.synced.lock(), vec![3]);
         assert_eq!(*parts.adder.resumed.lock(), vec![3]);
         assert_eq!(*parts.adder.certified.lock(), vec![3]);
@@ -1091,7 +1094,6 @@ fn checkpoint_start_executes_after_the_synced_block() {
                 .map(|block| block.inner().clone()),
             Some(base.inner().clone())
         );
-        until(&context, || parts.consumer.heights() == vec![4, 5]).await;
         assert_eq!(parts.consumer.totals(), vec![103, 107]);
 
         // A checkpoint below the base can no longer be answered, and the base answers its own.
