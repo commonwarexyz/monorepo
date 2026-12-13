@@ -105,22 +105,38 @@ one schedule to grow without limit.
 - `multimmit_twins` runs independent engines with shared Byzantine identities. Randomized
   partitions and delivery schedules exercise equivocation and selective disclosure. Agreement
   checks compare honest finalization evidence; a fair suffix requires progress on honest producer
-  chains. Twin processes count as one committee identity, not additional voting weight.
+  chains. The first byte selects eleven validators at 192 or above and six otherwise. Bits
+  4, 5 and 6 select journal pressure, a signed producer fork and a restart of an honest node.
+  Both halves share one committee identity. Delivery records survive restart.
 - `multimmit_artifacts` builds signed certificate transcripts across linked views, then changes
   their attribution, context, and support. An independent oracle checks acceptance, and real
   cryptographic verification must agree with and without cached constituent messages.
 - `multimmit_algebra` grows attributed vote pools across multiple leader proposals. Materialized
   ancestry and support counts independently check safe tips, incremental finality, and settledness.
+  Every settled tip must survive the remaining insertions in that pool.
 - `multimmit_marshal` compares multi-chain sweeps with an explicitly enumerated sequence. Partial
   iteration, replay, and successive history openings must preserve the dense output sequence and
   reject conflicting reconciliation references. This is an ordering-state campaign, not a test of
   physical storage failures or the delivery actor's durable acknowledgement implementation.
-- `multimmit_wire` decodes each network plane under protocol bounds and requires accepted frames
-  to re-encode canonically. This malformed-byte coverage complements structured signed inputs.
+- `multimmit_marshal_live` runs the storage owner, application, resolver and network. The first
+  byte selects payments (bit 0), a crash during append (bit 1), floor installation (bit 2)
+  or a gated certificate lookup with an optional invalid verdict (bit 3). Further bytes vary
+  view lengths, response and acknowledgement limits, proof order, delays and the durable cut.
+  Each incarnation must match its exact slice of the independently enumerated stream. Restart
+  after pruning must preserve the boundary and discard older blocks.
+- `multimmit_delivery` runs five honest engines with separate Marshal stores and one split
+  validator. Input bytes select the restarting validator, acknowledgement cut, pipeline depth,
+  jitter, budgets, twin partitions, body sources and release order. A paced two-chain sweep
+  puts the payment chain first. Later builds require fresh finality after restart.
+- `multimmit_wire` exercises raw frames and mutations of real signed messages from every
+  plane. Accepted frames must encode canonically and fail under a one-byte-short cap.
+- `multimmit_marshal_wire` checks raw keys, proofs and responses. It also generates linked
+  block and record ranges, keeps the original head and substitutes another valid element.
 - `multimmit_engine_minpk` and `multimmit_engine_minsig` share one byte-driven harness over six
   production engines. At most sixteen actions schedule bounded reloads and persistent,
   independently healable simulated-network faults around a committee-wide same-storage reopen.
-  Recovery can also be interrupted while application custody verification is pending. A
+  Recovery can also be interrupted while application custody verification is pending. The
+  high bit of the first byte selects an extra recovery attempt after healthy progress. A
   final lossless suffix requires every engine and producer chain to advance while an independent
   reporter oracle checks exact finality compatibility, stable signing subjects, observed
   certificate-share quorums, and configured state ceilings. Each campaign has a deterministic
