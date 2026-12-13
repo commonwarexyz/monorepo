@@ -1,6 +1,6 @@
 # commonware-upgrade
 
-Upgrade a running network to post-quantum cryptography and new keys at epoch boundaries.
+Upgrade a running network to new cryptography.
 
 Validators are named by an Ed25519 public key that never changes. The network moves from
 classical cryptography to ML-DSA at epoch `A` and from ML-DSA to FN-DSA at epoch `B`. At epoch `C`
