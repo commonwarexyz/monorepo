@@ -304,26 +304,6 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
         .is_ok()
     }
 
-    /// Verifies multiple certificates (no batch optimization for BLS multisig).
-    pub fn verify_certificates<'a, S, R, T, I>(
-        &self,
-        rng: &mut R,
-        certificates: NonEmpty<I>,
-    ) -> bool
-    where
-        S: Scheme,
-        T: Subject<Namespace = N>,
-        R: CryptoRng,
-        I: Iterator<Item = (T, &'a Certificate<V>)>,
-    {
-        for (subject, certificate) in certificates {
-            if !self.verify_certificate::<S, _>(rng, subject, certificate) {
-                return false;
-            }
-        }
-        true
-    }
-
     pub const fn is_attributable() -> bool {
         true
     }
