@@ -1,13 +1,14 @@
 //! Native implementation of the x86v4c instruction profile.
 
 use super::x86_u32x4;
-use crate::{Operation, Simd, X86V4C};
+use crate::{ClMul, Operation, Simd, X86V4C};
 use core::arch::x86_64::*;
 
 /// Native x86v4c execution token with 64 byte, 32 u16, 16 u32, and eight u64 lanes.
 ///
-/// Construction checks AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, and SHA. AVX-512BW
-/// supplies byte-masked memory operations, byte shuffles, and the arithmetic,
+/// Construction checks SSE4.2, AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, SHA,
+/// PCLMULQDQ, and VPCLMULQDQ. AVX-512BW supplies byte-masked memory
+/// operations, byte shuffles, and the arithmetic,
 /// minimum, and shifts of 16-bit lanes. The shifts also implement independent
 /// byte shifts. Copies preserve the feature guarantee. No CPU vendor or model is
 /// required.
@@ -21,22 +22,27 @@ impl NativeX86V4C {
     /// Without `std`, requires all features to be enabled at compile time.
     pub fn new() -> Option<Self> {
         #[cfg(feature = "std")]
-        let supported = std::arch::is_x86_feature_detected!("avx512f")
+        let supported = std::arch::is_x86_feature_detected!("sse4.2")
+            && std::arch::is_x86_feature_detected!("avx512f")
             && std::arch::is_x86_feature_detected!("avx512bw")
             && std::arch::is_x86_feature_detected!("gfni")
             && std::arch::is_x86_feature_detected!("avx512ifma")
-            && std::arch::is_x86_feature_detected!("sha");
+            && std::arch::is_x86_feature_detected!("sha")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+            && std::arch::is_x86_feature_detected!("vpclmulqdq");
         #[cfg(not(feature = "std"))]
         let supported = cfg!(target_feature = "avx512f")
             && cfg!(target_feature = "avx512bw")
             && cfg!(target_feature = "gfni")
             && cfg!(target_feature = "avx512ifma")
-            && cfg!(target_feature = "sha");
+            && cfg!(target_feature = "sha")
+            && cfg!(target_feature = "pclmulqdq")
+            && cfg!(target_feature = "vpclmulqdq");
         supported.then_some(Self(()))
     }
 
     #[inline]
-    #[target_feature(enable = "avx512f,avx512bw,gfni,avx512ifma,sha")]
+    #[target_feature(enable = "avx512f,avx512bw,gfni,avx512ifma,sha,pclmulqdq,vpclmulqdq")]
     unsafe fn execute_x86_v4c<O: Operation<Self>>(self, operation: O) -> O::Output {
         operation.x86_v4c(self)
     }
@@ -45,6 +51,8 @@ impl NativeX86V4C {
 const _: () = crate::core::assert_lane_relation::<NativeX86V4C>();
 
 impl Simd for NativeX86V4C {
+    impl_polynomial!();
+
     type U32x4 = __m128i;
 
     #[inline]
@@ -728,6 +736,14 @@ impl Simd for NativeX86V4C {
     fn execute<O: Operation<Self>>(self, operation: O) -> O::Output {
         // SAFETY: Token construction established every feature enabled by this entry.
         unsafe { self.execute_x86_v4c(operation) }
+    }
+}
+
+impl ClMul for NativeX86V4C {
+    #[inline]
+    fn u64_clmul<const IMM: i32>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        // SAFETY: Construction established AVX-512F and VPCLMULQDQ.
+        unsafe { _mm512_clmulepi64_epi128::<IMM>(a, b) }
     }
 }
 

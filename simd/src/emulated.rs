@@ -1277,3 +1277,59 @@ mod fixed4_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[commonware_macros::test_group("miri")]
+mod polynomial_tests {
+    use super::*;
+    use crate::{ClMul, Simd};
+
+    fn check<S: ClMul>(simd: S) {
+        // The high bit of each input contributes to bit 126 of the product.
+        let value = simd.u64_splat(1 << 63);
+        let product = simd.u64_clmul::<0x11>(value, value);
+        assert_eq!(simd.u64_extract::<0>(product), 0);
+        assert_eq!(simd.u64_extract::<1>(product), 1 << 62);
+    }
+
+    #[test]
+    fn polynomial_products() {
+        check(EmulatedX86V4C);
+        check(EmulatedNeon);
+        check(EmulatedArmV9);
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if let Some(simd) = crate::native::NativeX86V4C::new() {
+            check(simd);
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        if let Some(simd) = crate::native::NativeNeon::new() {
+            check(simd);
+        }
+    }
+
+    #[test]
+    fn crc32c_instructions() {
+        fn check<S: Simd>(s: S) {
+            // The leading bit of each input contributes to bit 126 of the product.
+            assert_eq!(s.clmul_u64(1 << 63, 1 << 63), 1 << 126);
+            assert_eq!(s.clmul_u32(3, 3), 5);
+
+            // The check value is independent of word boundaries.
+            let crc = s.crc32c_u64(u32::MAX, u64::from_le_bytes(*b"12345678"));
+            assert_eq!(!s.crc32c_u8(crc, b'9'), 0xe306_9283);
+
+            let prefix = s.crc32c_u32(u32::MAX, u32::from_le_bytes(*b"1234"));
+            let prefix = s.crc32c_u16(prefix, u16::from_le_bytes(*b"56"));
+            assert_eq!(s.crc32c_u16(prefix, u16::from_le_bytes(*b"78")), crc);
+        }
+        check(EmulatedScalar);
+        struct Check;
+        impl<S: Simd> crate::Operation<S> for Check {
+            type Output = ();
+            fn portable(self, simd: S) {
+                check(simd);
+            }
+        }
+        crate::dispatch(Check);
+    }
+}

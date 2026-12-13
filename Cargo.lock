@@ -2066,6 +2066,7 @@ dependencies = [
  "commonware-bench",
  "commonware-codec",
  "commonware-conformance",
+ "commonware-cryptography-crc",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2073,8 +2074,6 @@ dependencies = [
  "commonware-parallel",
  "commonware-utils",
  "cpufeatures 0.3.1",
- "crc",
- "crc-fast",
  "criterion",
  "ctutils",
  "curve25519-dalek",
@@ -2096,6 +2095,18 @@ dependencies = [
  "thiserror 2.0.18",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-crc"
+version = "2026.11.0"
+dependencies = [
+ "commonware-allocator",
+ "commonware-bench",
+ "commonware-invariants",
+ "commonware-macros",
+ "commonware-simd",
+ "criterion",
 ]
 
 [[package]]
@@ -2166,7 +2177,6 @@ dependencies = [
  "commonware-math",
  "commonware-parallel",
  "commonware-utils",
- "crc",
  "ed25519-consensus",
  "libfuzzer-sys",
  "num-rational",
@@ -2966,21 +2976,6 @@ checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
 ]
-
-[[package]]
-name = "crc"
-version = "3.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
-dependencies = [
- "crc-catalog",
-]
-
-[[package]]
-name = "crc-catalog"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
 
 [[package]]
 name = "crc-fast"

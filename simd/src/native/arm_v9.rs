@@ -1,7 +1,7 @@
 //! Native implementation of the Armv9-A SVE2 instruction profile.
 
 use super::neon::NativeNeon;
-use crate::{ArmV9, Neon, Operation, Simd};
+use crate::{ArmV9, ClMul, Neon, Operation, Simd};
 use core::arch::{
     aarch64::{vreinterpretq_u32_u64, vreinterpretq_u64_u32},
     asm,
@@ -9,17 +9,17 @@ use core::arch::{
 
 /// Native Armv9 execution token with 16 byte, eight u16, four u32, and two u64 lanes.
 ///
-/// This profile includes NEON and SHA2 with fixed 128-bit logical vectors.
+/// This profile extends the NEON profile with SVE2 and retains 128-bit logical vectors.
 /// It does not expose scalable SVE vectors.
 ///
-/// Construction checks NEON, SHA2, SVE, and SVE2. Only the low 128 bits are
+/// Construction checks NEON, SHA2, CRC, AES, PMULL, SVE, and SVE2. Only the low 128 bits are
 /// modeled, independently of the full SVE width. Every SVE vector length is at
 /// least 128 bits, so the fixed lane counts hold on any thread.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeArmV9(NativeNeon);
 
 impl NativeArmV9 {
-    /// Returns a token if NEON, SHA2, SVE, and SVE2 are available.
+    /// Returns a token if NEON, SHA2, CRC, AES, PMULL, SVE, and SVE2 are available.
     ///
     /// With `std`, detects features at runtime. Without `std`, requires them
     /// to be enabled at compile time.
@@ -35,7 +35,7 @@ impl NativeArmV9 {
     }
 
     #[inline]
-    #[target_feature(enable = "neon,sha2,sve,sve2")]
+    #[target_feature(enable = "neon,sha2,crc,aes,sve,sve2")]
     unsafe fn execute_arm_v9<O: Operation<Self>>(self, operation: O) -> O::Output {
         operation.arm_v9(self)
     }
@@ -123,6 +123,31 @@ impl NativeArmV9 {
 const _: () = crate::core::assert_lane_relation::<NativeArmV9>();
 
 impl Simd for NativeArmV9 {
+    #[inline]
+    fn clmul_u64(self, a: u64, b: u64) -> u128 {
+        self.0.clmul_u64(a, b)
+    }
+
+    #[inline]
+    fn crc32c_u8(self, crc: u32, word: u8) -> u32 {
+        self.0.crc32c_u8(crc, word)
+    }
+
+    #[inline]
+    fn crc32c_u16(self, crc: u32, word: u16) -> u32 {
+        self.0.crc32c_u16(crc, word)
+    }
+
+    #[inline]
+    fn crc32c_u32(self, crc: u32, word: u32) -> u32 {
+        self.0.crc32c_u32(crc, word)
+    }
+
+    #[inline]
+    fn crc32c_u64(self, crc: u32, word: u64) -> u32 {
+        self.0.crc32c_u64(crc, word)
+    }
+
     type U32x4 = <NativeNeon as Simd>::U32x4;
 
     #[inline]
@@ -618,9 +643,16 @@ impl Simd for NativeArmV9 {
 
     #[inline]
     fn execute<O: Operation<Self>>(self, operation: O) -> O::Output {
-        // SAFETY: Construction checked NEON, SHA2, SVE, and SVE2. Passing
+        // SAFETY: Construction checked NEON, SHA2, CRC, AES, PMULL, SVE, and SVE2. Passing
         // this token preserves the Armv9 path for nested child operations.
         unsafe { self.execute_arm_v9(operation) }
+    }
+}
+
+impl ClMul for NativeArmV9 {
+    #[inline]
+    fn u64_clmul<const IMM: i32>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        self.0.u64_clmul::<IMM>(a, b)
     }
 }
 

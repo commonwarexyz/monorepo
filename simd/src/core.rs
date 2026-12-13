@@ -54,6 +54,28 @@
 /// }
 /// ```
 pub trait Simd: Copy + Send + Sync + 'static {
+    /// The full carry-less product of two 64-bit polynomials.
+    fn clmul_u64(self, a: u64, b: u64) -> u128;
+
+    /// The full carry-less product of two 32-bit polynomials.
+    #[inline]
+    fn clmul_u32(self, a: u32, b: u32) -> u64 {
+        self.clmul_u64(u64::from(a), u64::from(b)) as u64
+    }
+
+    /// Advance a raw CRC-32C register, consuming the low bit first.
+    /// The caller supplies the initial and final XOR masks.
+    fn crc32c_u8(self, crc: u32, byte: u8) -> u32;
+
+    /// Feed the two little-endian bytes of `word` to [`Self::crc32c_u8`].
+    fn crc32c_u16(self, crc: u32, word: u16) -> u32;
+
+    /// Feed the four little-endian bytes of `word` to [`Self::crc32c_u8`].
+    fn crc32c_u32(self, crc: u32, word: u32) -> u32;
+
+    /// Feed the eight little-endian bytes of `word` to [`Self::crc32c_u8`].
+    fn crc32c_u64(self, crc: u32, word: u64) -> u32;
+
     /// Four unsigned 32-bit lanes, independent of [`Self::U32_LANES`].
     type U32x4: Copy + Send + Sync;
 
@@ -607,17 +629,34 @@ pub trait Simd: Copy + Send + Sync + 'static {
     fn execute<O: Operation<Self>>(self, operation: O) -> O::Output;
 }
 
+/// Carry-less multiplication over GF(2) on pairs of 64-bit lanes.
+/// The number of lanes must be even. Bit i is the coefficient of X^i.
+pub trait ClMul: Simd {
+    /// Multiply one word from each 128-bit pair, returning the low word first.
+    ///
+    /// ```text
+    /// pair i    a[2*i + (IMM & 1)]  x  b[2*i + ((IMM >> 4) & 1)]
+    /// result    [low 64 bits, high 64 bits]
+    /// ```
+    ///
+    /// Only bits 0 and 4 select words. Other bits are ignored.
+    ///
+    /// # Panics
+    ///
+    /// Values outside `0..256` may be rejected at compile time or panic.
+    fn u64_clmul<const IMM: i32>(self, a: Self::U64, b: Self::U64) -> Self::U64;
+}
+
 /// x86v4c instruction profile implemented by native and emulated backend tokens.
 ///
 /// x86v4c is x86-64-v4 (AVX-512) plus crypto instructions (AVX-512IFMA, GFNI, and
 /// SHA-NI). It targets Intel Ice Lake and AMD Zen 4 and later CPUs with AVX-512.
 /// This profile models 512-bit vectors with 64 unsigned byte lanes, 32 unsigned 16-bit lanes,
 /// 16 unsigned 32-bit lanes, and eight unsigned 64-bit lanes. Native implementations currently
-/// require only AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, and SHA-NI, but may require
-/// other instructions available on the targeted generations in the future.
+/// require SSE4.2, AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, SHA-NI, PCLMULQDQ, and VPCLMULQDQ.
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
-pub trait X86V4C: Simd {
+pub trait X86V4C: ClMul {
     /// `r[i] = sum_{j=0..3} input[4*i+j] * 2^(8*(3-j))` for `0 <= i < 16`.
     ///
     /// - **Alignment:** `align_of::<u8>()`.
@@ -726,7 +765,7 @@ pub trait X86V4C: Simd {
 
 /// Armv9-A with SVE2 instruction profile implemented by native and emulated backend tokens.
 ///
-/// Requires NEON, SHA2, SVE, and SVE2 explicitly; an Armv9 architecture label
+/// Requires the NEON profile plus SVE and SVE2. An Armv9 architecture label
 /// alone does not establish their availability. Logical vectors retain NEON's 128-bit
 /// shape. Native providers use the low 128 bits of SVE registers, independently of
 /// the thread's full SVE vector length. Optional SVE2 extensions require separate checks.
@@ -751,15 +790,15 @@ pub trait ArmV9: Neon {
     fn u64_bcax(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64;
 }
 
-/// AArch64 NEON with SHA2 instruction profile implemented by native and emulated backend tokens.
+/// AArch64 NEON instruction profile implemented by native and emulated backend tokens.
 ///
-/// Requires NEON and SHA2. This profile models 128-bit vectors with 16 unsigned byte lanes, eight
-/// unsigned 16-bit lanes, four unsigned 32-bit lanes, and two unsigned 64-bit lanes. SHA states use
+/// Requires NEON, SHA2, CRC, and AES with PMULL. This profile models 128-bit vectors
+/// with 16 byte lanes, eight u16 lanes, four u32 lanes, and two u64 lanes. SHA states use
 /// `[A, B, C, D]` and `[E, F, G, H]` lane order. Its narrowing and widening primitives use a
 /// separate half-width vector with two unsigned 32-bit lanes.
 ///
 /// Instruction contracts use the [notation defined by `Simd`](Simd#instruction-notation).
-pub trait Neon: Simd {
+pub trait Neon: ClMul {
     /// Four SHA-256 rounds, returning `[A, B, C, D]` (SHA256H).
     ///
     /// For each `wk[t]`, compute `T1 = H + Sigma1(E) + Ch(E,F,G) + wk[t]` and

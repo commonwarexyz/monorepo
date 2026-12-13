@@ -30,6 +30,7 @@ use crate::{Operation, Simd, emulated::EmulatedScalar};
 ///
 /// assert_eq!(test_dispatch(Add(u64::MAX, 1)), 0);
 /// ```
+#[commonware_macros::stability(ALPHA)]
 #[inline]
 pub fn test_dispatch<O, R>(operation: O) -> R
 where
@@ -46,9 +47,9 @@ macro_rules! dispatch {
         /// Normalize backend-specific registers inside the operation before dispatching.
         ///
         /// On x86-64, selects native x86v4c on supported CPUs and otherwise native x86-64-v3
-        /// when AVX2 is available. The x86-64-v3 backend executes [`Operation::portable`]
-        /// with 256-bit vectors. On AArch64, selects Armv9 or NEON on supported CPUs. Every
-        /// other case uses the portable scalar backend.
+        /// with AVX2, SSE4.2, and PCLMULQDQ. The x86-64-v3 backend executes
+        /// [`Operation::portable`] with 256-bit vectors. On AArch64, selects Armv9 or NEON
+        /// on supported CPUs. Every other case uses the portable scalar backend.
         ///
         /// With `std`, feature detection happens at this boundary. Without it, only
         /// compile-time CPU features permit native construction. Child operations executed
@@ -81,7 +82,17 @@ macro_rules! dispatch {
                 $(+ Operation<$native, Output = R>)*,
         {
             $(
-                if let Some(simd) = $native::new() {
+                // A profile requires several feature bits. Cache the checked token so
+                // short operations pay for one lookup per profile.
+                #[cfg(feature = "std")]
+                let token = {
+                    static TOKEN: std::sync::OnceLock<Option<$native>> = std::sync::OnceLock::new();
+                    *TOKEN.get_or_init($native::new)
+                };
+                #[cfg(not(feature = "std"))]
+                let token = $native::new();
+
+                if let Some(simd) = token {
                     return simd.execute(operation);
                 }
             )*

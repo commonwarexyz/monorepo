@@ -37,11 +37,10 @@ These platforms are:
 
 - **x86v4c**: x86-64-v4 (AVX-512) plus crypto instructions (AVX-512IFMA, GFNI,
   and SHA-NI). We target Intel Ice Lake and AMD Zen 4 and later CPUs with
-  AVX-512. Today we check only AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, and
-  SHA-NI, but we may come to require other instructions those generations
-  provide.
-- **NEON**: AArch64 with NEON and SHA2.
-- **Armv9**: AArch64 with NEON, SHA2, SVE, and SVE2.
+  AVX-512. We check SSE4.2, AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, SHA-NI,
+  PCLMULQDQ, and VPCLMULQDQ.
+- **NEON**: AArch64 with NEON, SHA2, CRC, and AES with PMULL.
+- **Armv9**: The NEON profile plus SVE and SVE2.
 
 Being on this list means that we expose instructions beyond those which are
 supported on every platform.
@@ -59,11 +58,11 @@ selects the backends defined in this crate, and algorithms may not be aware of
 particular instructions they could be using on your platform.
 
 The crate ships one such common-subset backend, and `dispatch` selects it on
-x86-64 CPUs that have AVX2 but lack x86v4c:
+x86-64 CPUs that meet the following requirements and lack x86v4c:
 
-- **x86-64-v3**: x86-64 with AVX2, using 256-bit vectors. This covers Intel
-  Haswell and later client CPUs without AVX-512, Intel Skylake-SP and Cascade
-  Lake, and AMD Zen 1 through Zen 3. Unlike the frontier targets, it exposes
+- **x86-64-v3**: x86-64 with AVX2, SSE4.2, and PCLMULQDQ, using 256-bit vectors.
+  This covers Intel Haswell and later client CPUs without AVX-512, Intel
+  Skylake-SP and Cascade Lake, and AMD Zen 1 through Zen 3. Unlike the frontier targets, it exposes
   only the common subset and runs the `portable` path of every operation.
 
 ## Usage
@@ -218,6 +217,14 @@ half of the unsigned product with `u16_mul_high`, `u16_min`, the bitwise
 `u16_mul_add_pairs` multiplies lanes as signed integers and adds adjacent
 products into `u32` lanes, wrapping. The NEON profile, and with it Armv9, adds
 `u16_doubling_mul_high` (SQDMULH).
+
+### Polynomial operations
+
+Every backend can multiply two 32-bit or two 64-bit polynomials without carries and
+advance a CRC-32C register by 1, 2, 4, or 8 bytes.
+The scalar instructions take the raw register and consume each word low byte first.
+The x86v4c, NEON, and Armv9 profiles also implement `ClMul` for carry-less
+multiplication. Each pair of 64-bit lanes holds one 128-bit product.
 
 ### Operations
 
