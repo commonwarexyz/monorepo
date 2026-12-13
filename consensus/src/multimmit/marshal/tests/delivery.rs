@@ -2,18 +2,22 @@
 
 use super::harness::*;
 use crate::{
-    Heightable as _,
+    Heightable as _, Reporter,
     multimmit::{
         fuzz::ByteSchedule,
         mocks::cluster::{Cluster, ClusterOptions, LaunchSpec},
         twins::launch_delivery_twins,
-        types::{Context, PathLimits},
+        types::{Activity, Context, PathLimits},
     },
     types::Participant,
 };
+use commonware_actor::Feedback;
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::{Runner as _, Supervisor as _};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 pub(super) fn body(context: Context<D>) -> TestBody {
     TestBody((context.height().get() << 1) | u64::from(context.chain().get()))
@@ -29,7 +33,36 @@ pub(super) fn built(cluster: &Cluster<S>, index: usize, position: usize) -> Arc<
 const HONEST: [usize; 5] = [0, 1, 2, 3, 4];
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-pub(crate) fn exercise(input: &[u8]) {
+/// Observe a continuously running engine's first nonempty history record before Marshal
+/// expands it. Each producer has one build credit, so the record fixes the first pass.
+#[derive(Clone)]
+struct ObserveOpening {
+    mailbox: TestMailbox,
+    opening: Arc<OnceLock<[u64; CHAINS]>>,
+}
+
+impl Reporter for ObserveOpening {
+    type Activity = Activity<S, D>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        if self.opening.get().is_none()
+            && let Activity::Proven { records, .. } = &activity
+            && let Some(record) = records
+                .iter()
+                .find(|record| record.tips().iter().any(|tip| tip.height().get() != 0))
+        {
+            self.opening
+                .get_or_init(|| std::array::from_fn(|i| record.tips()[i].height().get()));
+        }
+        self.mailbox.report(activity)
+    }
+}
+
+pub(crate) fn exercise(input: &[u8]) -> [u64; CHAINS] {
+    run(input, None)
+}
+
+fn run(input: &[u8], first_producer: Option<usize>) -> [u64; CHAINS] {
     let seed = u64::from_le_bytes(ByteSchedule::padded(input).take());
     let mut schedule = ByteSchedule::cycling(input);
     runner(seed).start(move |context| async move {
@@ -62,11 +95,20 @@ pub(crate) fn exercise(input: &[u8]) {
         for _ in 0..PARTICIPANTS {
             cluster.reserve_slot("");
         }
+        let opening = Arc::new(OnceLock::new());
         for i in HONEST {
             harness.start(i).await;
-            cluster
-                .launch(LaunchSpec::new(i).reporter(harness.mailbox(i)))
-                .await;
+            let spec = LaunchSpec::new(i);
+            let mailbox = harness.mailbox(i);
+            let spec = if i == 0 {
+                spec.reporter(ObserveOpening {
+                    mailbox,
+                    opening: Arc::clone(&opening),
+                })
+            } else {
+                spec.reporter(mailbox)
+            };
+            cluster.launch(spec).await;
         }
         let masks = (0..1 + schedule.index() % 6)
             .map(|_| (schedule.byte(), schedule.byte()))
@@ -76,11 +118,18 @@ pub(crate) fn exercise(input: &[u8]) {
         for producer in 0..CHAINS {
             cluster.app(producer).log().lock().body = Some(|ctx| body(ctx).digest());
         }
-        // Both chains certify before the first paced proposal. The next build is
-        // withheld until this sweep finalizes, so the expected order is external.
         let app = harness.applications[restarting].clone();
         app.set_auto(false);
-        cluster.produce_once();
+        // Stagger production to force a single-chain opening, or let both producers race.
+        if let Some(first) = first_producer {
+            cluster.app(first).permit_builds(1);
+            cluster
+                .wait_finalized(&HONEST, &[first as u32], 1, TIMEOUT)
+                .await;
+            cluster.app(1 - first).permit_builds(1);
+        } else {
+            cluster.produce_once();
+        }
         cluster.wait_finalized(&HONEST, &[0, 1], 1, TIMEOUT).await;
         let mut blocks = vec![built(&cluster, 1, 0), built(&cluster, 0, 0)];
         let first = schedule.index() % 2;
@@ -106,7 +155,7 @@ pub(crate) fn exercise(input: &[u8]) {
         cluster.crash_observing(restarting, Some(&HONEST)).await;
         harness.crash(restarting).await;
         let before = stream(&app.delivered());
-        assert_eq!(before, numbered(1, &blocks[..before.len()]));
+        assert!((1..=2).contains(&before.len()));
         app.clear();
         app.set_auto(true);
         harness.start(restarting).await;
@@ -133,6 +182,17 @@ pub(crate) fn exercise(input: &[u8]) {
                 .unwrap();
             blocks.push(block);
         }
+        // Only a first record advancing the ordinary chain alone puts its block first.
+        // When both advance together, payment wins despite its higher chain index.
+        let opening = *opening
+            .get()
+            .expect("a proof opened the first nonempty record");
+        match opening {
+            [1, 0] => blocks.swap(0, 1),
+            [0, 1] | [1, 1] => {}
+            _ => panic!("unexpected first record: {opening:?}"),
+        }
+        assert_eq!(before, numbered(1, &blocks[..before.len()]));
         let expected = numbered(1, &blocks);
         for i in HONEST {
             harness
@@ -145,17 +205,22 @@ pub(crate) fn exercise(input: &[u8]) {
                 "honest replica {i}"
             );
         }
-        // Splitting the initial sweep at the ordinary block would make the
-        // payment comparison ambiguous even if its indices happened to agree.
+        // A single-block opening must close at index one even if payment came first.
         let boundaries = harness.applications[0].boundaries();
         assert!(boundaries.iter().any(|b| b.through.get() == 2));
-        assert!(boundaries.iter().all(|b| b.through.get() != 1));
+        assert_eq!(
+            boundaries.iter().any(|b| b.through.get() == 1),
+            opening != [1, 1]
+        );
         super::live::check_limits(&harness);
-    });
+        opening
+    })
 }
 
 #[test]
 fn split_validator_delivery_replays_only_unacknowledged_indices() {
-    exercise(&[2, 1, 3, 1, 2, 1, 5, 19, 12]);
-    exercise(&[]);
+    assert_eq!(run(&[0xe9], Some(0)), [1, 0]);
+    assert_eq!(run(&[0xe9], Some(1)), [0, 1]);
+    assert_eq!(exercise(&[2, 1, 3, 1, 2, 1, 5, 19, 12]), [1, 1]);
+    assert_eq!(exercise(&[]), [1, 1]);
 }
