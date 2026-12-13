@@ -19,8 +19,8 @@ Reproducible benchmark harness, raw JSON measurements (both default portable rel
 All three crates dispatch into their full native SIMD kernels at runtime under default portable release builds. Compiling with `-C target-cpu=native` + `CFLAGS="-O3 -march=native"`:
 - Leaves `blake3-servil` unchanged (its hot kernels are hand-written `.S` assembly).
 - Leaves `blake3` 1.8.9 flat on large streams and slightly slower on short inputs (x86 32 B: `98.1 -> 115.4 ns`; Graviton4 32 B–1 KB: `+5–8%` slower).
-- On Zen 5 (`c8a`), `-C target-cpu=native` trims short single-block hashes (`32 B: 93.5 -> 88.3 ns`, `64 B: 94.2 -> 88.8 ns`, `XOF 16 KB: 1.17 -> 1.12 us`), while default portable builds retain faster sustained streaming (`14.96 vs. 14.06 GB/s` on 16 MB; `101.0 vs. 89.2 GB/s` on 8-core 16 MB).
-- On Zen 3 (`c6a`), `-C target-cpu=native` trims `XOF 16 KB` (`3.80 -> 3.67 us`, `4.47 GB/s`) while default portable builds retain slightly faster sustained 8-way streaming (`4.28 vs. 4.20 GB/s` on 16 MB; `32.1 vs. 31.4 GB/s` on 8-core 16 MB).
+- On Zen 5 (`c8a`), `-C target-cpu=native` trims short single-block hashes (`32 B: 93.9 -> 89.5 ns`, `64 B: 95.3 -> 89.6 ns`, `XOF 16 KB: 1.16 -> 1.15 us`), while default portable builds retain faster sustained streaming (`14.87 vs. 13.78 GB/s` on 16 MB; `100.0 vs. 87.1 GB/s` on 8-core 16 MB).
+- On Zen 3 (`c6a`), `-C target-cpu=native` matches short hashes (`32 B: 95.1 -> 94.3 ns`, `64 B: 94.6 -> 94.3 ns`) while default portable builds retain slightly faster sustained 8-way streaming (`4.39 vs. 4.33 GB/s` on 16 MB; `32.5 vs. 32.2 GB/s` on 8-core 16 MB).
 - On Graviton4 (`rustc 1.100.1`), `-C target-cpu=native` (`neoverse-v2` scheduling) regresses high-register-pressure codegen in our 6-way hybrid kernel (`2.31 -> 1.53 GB/s`), whereas default portable builds (and `-C target-feature=+sve2` with generic scheduling) preserve the full `2.31 GB/s`.
 
 Both raw result sets are included in `results/`.
@@ -55,27 +55,31 @@ python3 benchmarks/blake3/plot_card.py \
 
 | Workload | Commonware | `blake3` 1.8.9 | `blake3-servil` 0.19.0 | vs. `blake3` | vs. `servil` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Single 32 B / 64 B | 93.5 ns / 94.2 ns | 98.1 ns / 98.2 ns | 96.9 ns / 94.6 ns | **-4.7% / -4.1%** | **-3.5% / -0.4%** |
-| QMDB BMT Leaf (36 B) / MMR Leaf (40 B) | 107.7 ns / 107.7 ns | 123.6 ns / 123.5 ns | 116.9 ns / 116.6 ns | **-13% / -13%** | **-7.9% / -7.6%** |
-| QMDB BMT Node (64 B) / MMR Node (72 B) | 95.2 ns / 184.5 ns | 110.9 ns / 204.3 ns | 103.4 ns / 193.8 ns | **-14% / -9.7%** | **-7.9% / -4.8%** |
-| Single 32 KB / 256 KB | 13.8 / 15.3 GB/s | 10.2 / 10.9 GB/s | 13.6 / 14.8 GB/s | **-26% / -29%** | **-1.4% / -3.1%** |
-| Single 16 MB | 15.0 GB/s (1.12 ms) | 10.7 GB/s (1.57 ms) | 14.4 GB/s (1.17 ms) | **-28%** | **-4.0%** |
-| XOF 16 KB | 14.0 GB/s (1.17 us) | 11.1 GB/s (1.48 us) | 10.5 GB/s (1.57 us) | **-21%** | **-25%** |
-| Batch 64x32 B / 64x64 B / Pairs 64 | 247.9 / 312.7 / 296.7 ns | 4.01 / 4.02 / 4.02 us | 261.4 / 345.5* / 314.6 ns | **-94% / -92% / -93%** | **-5.2% / -9.5% / -5.7%** |
-| 8-Core 256 KB / 1 MB / 16 MB | 29.4 / 64.7 / 101.0 GB/s | 22.6 / 44.4 / 75.6 GB/s | 15.2 / 44.1 / 98.0 GB/s | **-23% / -31% / -25%** | **-48% / -32% / -2.9%** |
+| Single 32 B / 64 B | 93.9 ns / 95.3 ns | 99.1 ns / 99.8 ns | 97.8 ns / 96.1 ns | **-5.2% / -4.6%** | **-4.0% / -0.8%** |
+| QMDB BMT Leaf (36 B) / MMR Leaf (40 B) | 109.5 ns / 109.8 ns | 125.4 ns / 126.8 ns | 117.8 ns / 116.7 ns | **-13% / -13%** | **-7.0% / -5.9%** |
+| QMDB BMT Node (64 B) / MMR Node (72 B) | 96.4 ns / 186.8 ns | 112.0 ns / 208.9 ns | 104.6 ns / 199.1 ns | **-14% / -11%** | **-7.9% / -6.1%** |
+| Single 4 KB | 2.91 GB/s (1.41 us) | 2.89 GB/s (1.42 us) | 2.86 GB/s (1.43 us) | **-0.6%** | **-1.8%** |
+| Single 32 KB / 256 KB | 13.72 / 15.17 GB/s | 10.00 / 10.79 GB/s | 13.56 / 14.60 GB/s | **-27% / -29%** | **-1.1% / -3.7%** |
+| Single 16 MB | 14.87 GB/s (1.13 ms) | 10.53 GB/s (1.59 ms) | 14.11 GB/s (1.19 ms) | **-29%** | **-5.1%** |
+| XOF 16 KB | 14.13 GB/s (1.16 us) | 10.97 GB/s (1.49 us) | 10.32 GB/s (1.59 us) | **-22%** | **-27%** |
+| Batch 64x32 B / 64x64 B / Pairs 64 | 285.9 / 315.6 / 302.8 ns | 4.06 / 4.07 / 4.06 us | 266.4 / 283.5* / 282.7 ns | **-93% / -92% / -93%** | +7.3% / +11% / +7.1% |
+| 8-Core 256 KB / 1 MB / 16 MB | 28.5 / 46.2 / 100.0 GB/s | 22.7 / 43.9 / 73.7 GB/s | 15.1 / 44.4 / 95.2 GB/s | **-20% / -4.9% / -26%** | **-47% / -3.8% / -4.8%** |
+| 8-Core Batch 128x4 KB | 11.34 us | 31.61 us | 30.47 us | **-64%** | **-63%** |
 
 ### AWS `c6a.4xlarge` (x86_64 Zen 3, AVX2)
 
 | Workload | Commonware | `blake3` 1.8.9 | `blake3-servil` 0.19.0 | vs. `blake3` | vs. `servil` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Single 32 B / 64 B | 95.0 ns / 94.4 ns | 113.0 ns / 112.8 ns | 100.1 ns / 97.9 ns | **-16% / -16%** | **-5.1% / -3.6%** |
-| QMDB BMT Leaf (36 B) / MMR Leaf (40 B) | 113.4 ns / 113.5 ns | 133.2 ns / 133.7 ns | 123.9 ns / 124.3 ns | **-15% / -15%** | **-8.5% / -8.7%** |
-| QMDB BMT Node (64 B) / MMR Node (72 B) | 94.3 ns / 172.3 ns | 132.2 ns / 207.7 ns | 117.5 ns / 193.9 ns | **-29% / -17%** | **-20% / -11%** |
-| Single 32 KB / 256 KB | 4.32 / 4.36 GB/s | 4.41 / 4.73 GB/s | 4.36 / 4.69 GB/s | +2.0% / +8.6% | +0.9% / +7.7% |
-| Single 16 MB | 4.28 GB/s (3.92 ms) | 4.59 GB/s (3.65 ms) | 4.56 GB/s (3.68 ms) | +7.2% | +6.5% |
-| XOF 16 KB | 4.31 GB/s (3.80 us) | 1.07 GB/s (15.3 us) | 3.78 GB/s (4.34 us) | **-75%** | **-12%** |
-| Batch 64x32 B / 64x64 B / Pairs 64 | 0.91 / 0.98 / 0.94 us | 4.87 / 4.87 / 4.88 us | 0.97 / 0.91* / 0.91 us | **-81% / -80% / -81%** | **-6.0%** / +7.4% / +3.6% |
-| 8-Core 1 MB / 16 MB | 22.0 / 32.1 GB/s | 21.6 / 33.6 GB/s | 19.0 / 34.2 GB/s | **-2.0%** / +4.5% | **-14%** / +6.5% |
+| Single 32 B / 64 B | 95.1 ns / 94.6 ns | 113.0 ns / 113.0 ns | 100.1 ns / 97.8 ns | **-16% / -16%** | **-5.0% / -3.2%** |
+| QMDB BMT Leaf (36 B) / MMR Leaf (40 B) | 113.3 ns / 113.4 ns | 133.3 ns / 133.8 ns | 125.2 ns / 125.5 ns | **-15% / -15%** | **-9.5% / -9.6%** |
+| QMDB BMT Node (64 B) / MMR Node (72 B) | 94.2 ns / 173.3 ns | 132.1 ns / 207.7 ns | 122.5 ns / 194.9 ns | **-29% / -17%** | **-23% / -11%** |
+| Single 4 KB | 3.02 GB/s (1.36 us) | 2.95 GB/s (1.39 us) | 2.94 GB/s (1.39 us) | **-2.5%** | **-2.6%** |
+| Single 32 KB / 256 KB | 4.41 / 4.47 GB/s | 4.62 / 4.71 GB/s | 4.61 / 4.64 GB/s | +4.9% / +5.4% | +4.5% / +3.7% |
+| Single 16 MB | 4.39 GB/s (3.82 ms) | 4.57 GB/s (3.67 ms) | 4.56 GB/s (3.68 ms) | +4.3% | +3.9% |
+| XOF 16 KB | 4.39 GB/s (3.73 us) | 1.07 GB/s (15.35 us) | 3.78 GB/s (4.34 us) | **-76%** | **-14%** |
+| Batch 64x32 B / 64x64 B / Pairs 64 | 0.88 / 0.94 / 0.93 us | 4.87 / 4.88 / 4.88 us | 0.97 / 0.90* / 0.90 us | **-82% / -81% / -81%** | **-9.3%** / +4.7% / +3.1% |
+| 8-Core 256 KB / 1 MB / 16 MB | 11.1 / 22.0 / 32.5 GB/s | 11.0 / 21.8 / 33.4 GB/s | 4.7 / 19.0 / 33.6 GB/s | **-1.0% / -1.0%** / +2.7% | **-58% / -14%** / +3.3% |
+| 8-Core Batch 128x4 KB | 32.63 us | 40.06 us | 34.50 us | **-19%** | **-5.4%** |
 
 ### AWS `c8g.4xlarge` (AArch64 Graviton4, SVE2)
 

@@ -177,9 +177,9 @@ def main():
     rdir = Path(args.results_dir)
     data = {h: load_host(rdir, h, args.profile) for h in ("c8a", "c6a", "c8g")}
     subtitle = (
-        "Hash time on AWS"
+        "commonware-simd vs. C/ASM baselines"
         if args.profile == "portable"
-        else "Hash time on AWS (target-cpu=native)"
+        else "commonware-simd vs. C/ASM (target-cpu=native)"
     )
     svg = render_svg(data, subtitle)
     Path(args.svg).write_text(svg, encoding="utf-8")
