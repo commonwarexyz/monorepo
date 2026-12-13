@@ -150,7 +150,7 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, S: Sender, R: Receiver, N: Array,
 mod tests {
     use super::*;
     use crate::{
-        Address,
+        Address, AddressableManager as _,
         authenticated::{
             channels::Channels, data::EncodedData, lookup::actors::listener, relay::Relay,
             router::Messenger,
@@ -261,7 +261,6 @@ mod tests {
 
         /// Registers the peer under `suite` in peer set `index`.
         fn register(&mut self, index: u64, suite: u8) {
-            use crate::AddressableManager as _;
             let peers: Map<PublicKey, (Address, u8)> =
                 Map::try_from([(self.peer.clone(), (self.address.into(), suite))]).unwrap();
             let _ = self

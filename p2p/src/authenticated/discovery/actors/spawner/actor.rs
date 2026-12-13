@@ -186,8 +186,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::{
-        channels::Channels, data::EncodedData, discovery::types, relay::Relay, router::Messenger,
+    use crate::{
+        Manager as _,
+        authenticated::{
+            channels::Channels, data::EncodedData, discovery::types, relay::Relay,
+            router::Messenger,
+        },
     };
     use commonware_actor::{Feedback, Unreliable, mailbox};
     use commonware_cryptography::{
@@ -671,7 +675,6 @@ mod tests {
 
         /// Registers the local node and the peer under `suite` in peer set `index`.
         fn register(&mut self, index: u64, suite: u8) {
-            use crate::Manager as _;
             let (sake_version, cups_version) = versions(suite);
             let entry = upgrader(self.local.clone()).keyed::<PublicKey, _>(
                 sake::X25519,

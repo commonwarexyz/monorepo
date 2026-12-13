@@ -15,6 +15,7 @@ use commonware_cryptography::{
     ChaCha20Poly1305, ed25519,
     handshake::sake::Error as HandshakeError,
     secp256r1::{recoverable, standard as secp256r1},
+    transcript::Version as Framing,
 };
 use commonware_cryptography_ml_dsa as ml_dsa;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -907,7 +908,6 @@ fn test_listener_returns_its_own_suite_as_listed(
 /// their key.
 #[test]
 fn test_key_hash() {
-    use commonware_cryptography::transcript::Version as Framing;
     let signer = ml_dsa::PrivateKey::<ml_dsa::MlDsa65>::from_seed(0);
     let encoded = signer.public_key().encode();
     let hash = |framing| {
@@ -1265,7 +1265,6 @@ fn test_upgrade_dial_with_another_record_version_panics() {
 /// [Timeout](crate::utils::Timeout) answers as the upgrader it wraps.
 #[test]
 fn test_pairs() {
-    use Legacy::{V0, V1};
     let secp = |version| Suite::keyed::<secp256r1::PublicKey, _>(X25519, version);
     let secp_named = |peer| {
         Suite::named(
@@ -1276,17 +1275,17 @@ fn test_pairs() {
     };
     let cases = [
         // One configuration and one version pair.
-        (keyed(V0), keyed(V0), true),
-        (keyed(V1), keyed(V1), true),
+        (keyed(Legacy::V0), keyed(Legacy::V0), true),
+        (keyed(Legacy::V1), keyed(Legacy::V1), true),
         (labeled(0, 7), labeled(1, 7), true),
         (labeled(0, 7), labeled(0, 7), true),
         (secp_named(0), secp_named(1), true),
         // Another version or scheme byte does not.
-        (keyed(V0), keyed(V1), false),
+        (keyed(Legacy::V0), keyed(Legacy::V1), false),
         (labeled(0, 3), labeled(0, 7), false),
-        (labeled(0, 7), keyed(V1), false),
+        (labeled(0, 7), keyed(Legacy::V1), false),
         // Another configuration does not.
-        (secp(V1), keyed(V1), false),
+        (secp(Legacy::V1), keyed(Legacy::V1), false),
         (secp_named(0), labeled(0, 7), false),
     ];
     type Upgrade = Cups<Sake<Name>, ChaCha20Poly1305>;
