@@ -1,8 +1,8 @@
 //! Batch verification for BLS12-381 signatures.
 //!
-//! This module provides batch verification functions that ensure each individual
-//! signature is valid (not just the aggregate). Use [`aggregate`](super::aggregate) instead
-//! if you only need to verify aggregate validity (more efficient).
+//! This module provides batch verification functions that ensure each independently supplied
+//! signature claim is valid. Multi-term aggregate claims are verified atomically.
+//! Use [`aggregate`](super::aggregate) when only the combined aggregate must be valid.
 //!
 //! # How It Works
 //!
@@ -16,12 +16,23 @@ use super::{
     super::{Error, group::SmallScalar, variant::Variant},
     hash_with_namespace,
 };
+#[stability(ALPHA)]
+use ahash::RandomState;
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
+#[stability(ALPHA)]
+use commonware_codec::FixedSize;
+use commonware_macros::stability;
+#[stability(ALPHA)]
+use commonware_math::algebra::Additive;
 use commonware_math::algebra::Space;
 use commonware_parallel::Strategy;
 use commonware_utils::iter::NonEmpty;
-use core::num::NonZeroUsize;
+#[stability(ALPHA)]
+use core::cmp::Ordering;
+use core::{num::NonZeroUsize, ops::Range};
+#[stability(ALPHA)]
+use hashbrown::HashMap;
 use rand_core::CryptoRng;
 
 /// Segment tree for batch verification bisection.
@@ -86,47 +97,53 @@ impl<V: Variant> SegmentTree<V> {
     /// If `root_invalid` is true, skips verifying the root node (useful when
     /// caller has already verified the aggregate is invalid).
     fn verify(&self, hm: &V::Signature, root_invalid: bool) -> Vec<usize> {
-        if self.len == 0 {
-            return Vec::new();
-        }
-
-        // Initialize stack based on whether root is known invalid. Each node's right child is
-        // pushed before its left, so invalid leaves are found in ascending order.
-        let mut invalid = Vec::new();
-        let mut stack = if root_invalid && self.len > 1 {
-            // Skip root, start with its children.
-            let mid = self.len / 2;
-            vec![(3usize, mid, self.len), (2usize, 0, mid)]
-        } else if root_invalid {
-            // Single leaf and root is invalid means this leaf is invalid.
-            invalid.push(0);
-            return invalid;
-        } else {
-            vec![(1usize, 0usize, self.len)]
-        };
-
-        while let Some((node, start, end)) = stack.pop() {
+        bisect_ranges(self.len, root_invalid, |node, _| {
             let (pk, sig) = self.tree[node].expect("node exists");
+            V::verify(&pk, hm, &sig).is_ok()
+        })
+    }
+}
 
-            // A valid subtree has only valid leaves.
-            if V::verify(&pk, hm, &sig).is_ok() {
-                continue;
-            }
-
-            // Invalid leaf found.
-            if end - start == 1 {
-                invalid.push(start);
-                continue;
-            }
-
-            // Recurse into children to find invalid leaves.
-            let mid = start + (end - start) / 2;
-            stack.push((2 * node + 1, mid, end));
-            stack.push((2 * node, start, mid));
+/// Returns the leaves in `0..len` that fail `holds`, in ascending order, descending only into
+/// failing ranges.
+///
+/// Ranges follow the [`SegmentTree`] layout: `holds` receives a node index and the range of
+/// leaves under it. If `root_invalid` is true, the root is treated as failing without a check.
+fn bisect_ranges(
+    len: usize,
+    root_invalid: bool,
+    mut holds: impl FnMut(usize, Range<usize>) -> bool,
+) -> Vec<usize> {
+    let mut invalid = Vec::new();
+    if len == 0 {
+        return invalid;
+    }
+    let mut stack = vec![(1usize, 0usize, len)];
+    while let Some((node, start, end)) = stack.pop() {
+        // A valid range has only valid leaves.
+        let known_invalid = root_invalid && node == 1;
+        if !known_invalid && holds(node, start..end) {
+            continue;
         }
 
-        invalid
+        // Invalid leaf found.
+        if end - start == 1 {
+            invalid.push(start);
+            continue;
+        }
+
+        // Descend into both halves, pushing the right before the left so invalid leaves are
+        // found in ascending order.
+        let mid = start + (end - start) / 2;
+        stack.push((2 * node + 1, mid, end));
+        stack.push((2 * node, start, mid));
     }
+    invalid
+}
+
+/// Draws one random 128-bit scalar per entry (sufficient for batch verification security).
+fn random_scalars(rng: &mut impl CryptoRng, len: usize) -> Vec<SmallScalar> {
+    (0..len).map(|_| SmallScalar::random(&mut *rng)).collect()
 }
 
 /// Find the indices of invalid entries, in ascending order, by bisecting each batch the strategy
@@ -202,10 +219,7 @@ where
     // Extract pks and sigs for MSM.
     let (pks, sigs) = entries.into_iter().collect::<(Vec<_>, Vec<_>)>();
 
-    // Generate 128-bit random scalars (sufficient for batch verification security)
-    let scalars: Vec<SmallScalar> = (0..pks.len())
-        .map(|_| SmallScalar::random(&mut *rng))
-        .collect();
+    let scalars = random_scalars(rng, pks.len());
 
     // Compute MSMs for pk and sig in parallel using 128-bit scalars.
     let (sum_pk, sum_sig) = par.join(
@@ -225,6 +239,678 @@ where
         |(s, (&pk, &sig))| (pk * s, sig * s),
     );
     bisect::<V>(&weighted_entries, &hm, par)
+}
+
+/// A public key and the namespaced message it signed.
+#[stability(ALPHA)]
+#[derive(Clone, Debug)]
+pub struct Term<'a, V: Variant> {
+    /// Public key of the signer.
+    pub public: V::Public,
+    /// Namespace the message was signed under.
+    pub namespace: &'a [u8],
+    /// Signed message.
+    pub message: &'a [u8],
+}
+
+/// A signature over one or more [`Term`]s.
+///
+/// A claim with one term is an ordinary signature. A claim with multiple terms is an aggregate
+/// signature, such as a quorum certificate over distinct votes, and is accepted or rejected as a
+/// unit.
+#[stability(ALPHA)]
+#[derive(Clone, Copy, Debug)]
+pub struct Claim<'a, V: Variant> {
+    /// Signature, or aggregate signature, over every term.
+    pub signature: V::Signature,
+    /// Terms the signature covers.
+    pub terms: &'a [Term<'a, V>],
+}
+
+/// Verifies independently supplied claims and returns the indices of invalid claims, in
+/// ascending order.
+///
+/// Claims are randomly scaled so invalid signatures cannot cancel across claims. A claim is
+/// structurally invalid, and reported without entering the batch, if it has no terms or one of its
+/// public keys is zero or repeated. Message groups whose public keys sum to zero contribute
+/// nothing to the pairing equation and are dropped; a claim whose groups all cancel is settled
+/// without a pairing and is valid iff its signature is zero, while a claim with remaining groups
+/// and a zero signature is invalid.
+///
+/// # Performance
+///
+/// Pairing terms are grouped by common messages or common public keys, whichever requires fewer
+/// pairings. If the batch fails, bisection isolates the invalid claims and reuses the batch's
+/// scalars at every step, grouping each checked range the cheaper way.
+///
+/// # Warning
+///
+/// This function assumes every public key and signature was group-checked while decoding, and
+/// that public keys signing the same message are bound to their owners, such as by verified
+/// proofs of possession or a trusted threshold sharing.
+#[stability(ALPHA)]
+pub fn verify_claims<R, V>(
+    rng: &mut R,
+    claims: &[Claim<'_, V>],
+    strategy: &impl Strategy,
+) -> Vec<usize>
+where
+    R: CryptoRng,
+    V: Variant,
+{
+    let (indexed, mut invalid) = IndexedClaims::build(claims, strategy);
+    if indexed.signatures.is_empty() {
+        return invalid;
+    }
+
+    // Draw scalars before parallel work so RNG consumption is independent of the strategy.
+    let scalars = if indexed.signatures.len() == 1 {
+        Vec::new()
+    } else {
+        random_scalars(rng, indexed.signatures.len())
+    };
+    let failed = indexed.verify(&scalars, strategy);
+    invalid.extend(failed.into_iter().map(|position| indexed.indices[position]));
+    invalid.sort_unstable();
+    invalid
+}
+
+/// Pending claims with public keys and messages replaced by dense indices into shared tables.
+///
+/// A pairing product over a range of claims can group its terms two ways: by public key, with
+/// one pairing `e(pk, sum of r_i * H(m_i))` per distinct key, or by message, with one pairing
+/// `e(sum of r_i * pk_i, H(m))` per distinct message. Claim `i` owns
+/// `groups[group_offsets[i]..group_offsets[i + 1]]`, and message group `g` owns the signer key
+/// indices `group_publics[group_public_offsets[g]..group_public_offsets[g + 1]]`. Both groupings
+/// therefore scale at most one point per `(claim, message group)`.
+///
+/// `publics` is append-only during indexing so each key is hashed at most once; keys from rejected
+/// or cancelled claims may remain in `publics` without appearing in `group_publics`, and every
+/// grouping decision and pairing considers only keys present in `group_publics`.
+#[stability(ALPHA)]
+struct IndexedClaims<V: Variant> {
+    /// Input index of each pending claim.
+    indices: Vec<usize>,
+    /// Interned public keys (may include keys whose claims or groups were dropped).
+    publics: Vec<V::Public>,
+    /// Hashes of the distinct active messages.
+    hms: Vec<V::Signature>,
+    /// Signature of each pending claim.
+    signatures: Vec<V::Signature>,
+    /// Non-zero `(message_index, summed_public_key)` groups.
+    groups: Vec<(usize, V::Public)>,
+    group_offsets: Vec<usize>,
+    /// Public key indices contributing to each message group.
+    group_publics: Vec<usize>,
+    group_public_offsets: Vec<usize>,
+}
+
+/// Grouping chosen on a tie between distinct public keys and distinct messages: prefer the side
+/// whose scaled points live in the smaller, cheaper group (G1).
+#[stability(ALPHA)]
+const fn tie_grouping<V: Variant>() -> Grouping {
+    if V::Public::SIZE <= V::Signature::SIZE {
+        Grouping::ByMessage
+    } else {
+        Grouping::ByPublic
+    }
+}
+
+/// Groups `(bucket, point, scalar)` entries by `bucket`, skips empty buckets, and reduces each
+/// non-empty bucket with a single multiplication (len 1) or MSM (len > 1) concurrently with
+/// `signatures`'s MSM.
+#[stability(ALPHA)]
+fn reduce_buckets<K, G, S>(
+    keys: &[K],
+    entries: impl IntoIterator<Item = (usize, G, SmallScalar)>,
+    signatures: &[S],
+    scalars: &[SmallScalar],
+    strategy: &impl Strategy,
+) -> (S, Vec<K>, Vec<G>)
+where
+    K: Copy + Send + Sync,
+    G: Space<SmallScalar> + Copy,
+    S: Space<SmallScalar> + Copy,
+{
+    let mut buckets: Vec<(Vec<G>, Vec<SmallScalar>)> =
+        (0..keys.len()).map(|_| (Vec::new(), Vec::new())).collect();
+    for (bucket, point, scalar) in entries {
+        buckets[bucket].0.push(point);
+        buckets[bucket].1.push(scalar);
+    }
+    let active: Vec<(K, Vec<G>, Vec<SmallScalar>)> = keys
+        .iter()
+        .copied()
+        .zip(buckets)
+        .filter(|(_, (points, _))| !points.is_empty())
+        .map(|(key, (points, bucket_scalars))| (key, points, bucket_scalars))
+        .collect();
+    let (combined, reduced) = strategy.join(
+        || S::msm(signatures, scalars, strategy),
+        || {
+            strategy.map_collect_vec(active, |(key, points, bucket_scalars)| {
+                let point = if points.len() == 1 {
+                    points[0] * &bucket_scalars[0]
+                } else {
+                    G::msm(&points, &bucket_scalars, strategy)
+                };
+                (key, point)
+            })
+        },
+    );
+    let (active_keys, reduced_points) = reduced.into_iter().unzip();
+    (combined, active_keys, reduced_points)
+}
+
+/// Reusable mutable caches and dense index scratch shared across verification checks.
+#[stability(ALPHA)]
+struct VerifyState<V: Variant> {
+    weights: Weights<V>,
+    scratch: DenseMap,
+}
+
+#[stability(ALPHA)]
+impl<V: Variant> VerifyState<V> {
+    fn new(key_bound: usize) -> Self {
+        Self {
+            weights: Weights {
+                by_public: Scaled::default(),
+                by_message: Scaled::default(),
+            },
+            scratch: DenseMap::new(key_bound),
+        }
+    }
+}
+
+#[stability(ALPHA)]
+impl<V: Variant> IndexedClaims<V> {
+    /// Validates and indexes `claims` in one pass, hashing each public key once and hashing each
+    /// distinct active message once.
+    ///
+    /// Returns the indexed pending claims together with the indices of structurally invalid claims
+    /// (and cancelled claims with non-zero signatures).
+    fn build(claims: &[Claim<'_, V>], strategy: &impl Strategy) -> (Self, Vec<usize>) {
+        let term_count: usize = claims.iter().map(|claim| claim.terms.len()).sum();
+        // Keys repeat across claims (committee members sign many claims), so distinct keys are
+        // usually bounded by the larger of the claim count and the widest claim.
+        let widest = claims.iter().map(|claim| claim.terms.len()).max();
+        let public_bound = widest.map_or(0, |widest| widest.max(claims.len()).min(term_count));
+
+        let mut invalid = Vec::new();
+        let mut indices = Vec::with_capacity(claims.len());
+        let mut signatures = Vec::with_capacity(claims.len());
+        let mut message_indices: HashMap<(&[u8], &[u8]), usize, RandomState> =
+            HashMap::with_capacity_and_hasher(claims.len().min(term_count), RandomState::default());
+        let mut messages: Vec<(&[u8], &[u8])> = Vec::with_capacity(claims.len().min(term_count));
+        let mut public_indices: HashMap<V::Public, usize, RandomState> =
+            HashMap::with_capacity_and_hasher(public_bound, RandomState::default());
+        let mut publics = Vec::with_capacity(public_bound);
+        let mut public_seen = Vec::with_capacity(public_bound);
+        let mut groups = Vec::with_capacity(claims.len());
+        let mut group_offsets = Vec::with_capacity(claims.len() + 1);
+        let mut group_publics = Vec::with_capacity(term_count);
+        let mut group_public_offsets = Vec::with_capacity(claims.len() + 1);
+        group_offsets.push(0);
+        group_public_offsets.push(0);
+
+        // Reusable scratch for multi-term claims.
+        let mut scratch_pks: Vec<(usize, usize)> = Vec::new();
+        let mut scratch_groups = Vec::new();
+
+        for (index, claim) in claims.iter().enumerate() {
+            match claim.terms {
+                [] => invalid.push(index),
+                // Fast path for single-term claims: no duplicate set, clone, or sort.
+                [term] => {
+                    if claim.signature == V::Signature::zero() || term.public == V::Public::zero() {
+                        invalid.push(index);
+                        continue;
+                    }
+                    let public = *public_indices.entry(term.public).or_insert_with(|| {
+                        let id = publics.len();
+                        publics.push(term.public);
+                        public_seen.push(0);
+                        id
+                    });
+                    let key = (term.namespace, term.message);
+                    let message = *message_indices.entry(key).or_insert_with(|| {
+                        messages.push(key);
+                        messages.len() - 1
+                    });
+                    groups.push((message, term.public));
+                    group_publics.push(public);
+                    group_public_offsets.push(group_publics.len());
+                    group_offsets.push(groups.len());
+                    signatures.push(claim.signature);
+                    indices.push(index);
+                }
+                terms => {
+                    let stamp = index + 1;
+                    scratch_pks.clear();
+                    scratch_pks.reserve(terms.len());
+                    let mut structurally_valid = true;
+                    for (term_idx, term) in terms.iter().enumerate() {
+                        if term.public == V::Public::zero() {
+                            structurally_valid = false;
+                            break;
+                        }
+                        let pk_idx = *public_indices.entry(term.public).or_insert_with(|| {
+                            let id = publics.len();
+                            publics.push(term.public);
+                            public_seen.push(0);
+                            id
+                        });
+                        if public_seen[pk_idx] == stamp {
+                            structurally_valid = false;
+                            break;
+                        }
+                        public_seen[pk_idx] = stamp;
+                        scratch_pks.push((term_idx, pk_idx));
+                    }
+                    if !structurally_valid {
+                        invalid.push(index);
+                        continue;
+                    }
+
+                    scratch_pks.sort_unstable_by(|&(left, _), &(right, _)| {
+                        (terms[left].namespace, terms[left].message)
+                            .cmp(&(terms[right].namespace, terms[right].message))
+                    });
+
+                    scratch_groups.clear();
+                    let mut run_start = 0;
+                    while run_start < scratch_pks.len() {
+                        let first = &terms[scratch_pks[run_start].0];
+                        let key = (first.namespace, first.message);
+                        let mut sum = publics[scratch_pks[run_start].1];
+                        let mut run_end = run_start + 1;
+                        while run_end < scratch_pks.len() {
+                            let next = &terms[scratch_pks[run_end].0];
+                            if (next.namespace, next.message) != key {
+                                break;
+                            }
+                            sum += &publics[scratch_pks[run_end].1];
+                            run_end += 1;
+                        }
+                        if sum != V::Public::zero() {
+                            scratch_groups.push((key.0, key.1, sum, run_start..run_end));
+                        }
+                        run_start = run_end;
+                    }
+
+                    if scratch_groups.is_empty() {
+                        if claim.signature != V::Signature::zero() {
+                            invalid.push(index);
+                        }
+                        continue;
+                    }
+                    if claim.signature == V::Signature::zero() {
+                        invalid.push(index);
+                        continue;
+                    }
+
+                    for &(namespace, message, sum, ref run) in &scratch_groups {
+                        let key = (namespace, message);
+                        let msg_idx = *message_indices.entry(key).or_insert_with(|| {
+                            messages.push(key);
+                            messages.len() - 1
+                        });
+                        groups.push((msg_idx, sum));
+                        group_publics.extend(scratch_pks[run.clone()].iter().map(|&(_, pk)| pk));
+                        group_public_offsets.push(group_publics.len());
+                    }
+                    group_offsets.push(groups.len());
+                    signatures.push(claim.signature);
+                    indices.push(index);
+                }
+            }
+        }
+
+        let hms = strategy.map_collect_vec(&messages, |(namespace, message)| {
+            hash_with_namespace::<V>(V::MESSAGE, namespace, message)
+        });
+        (
+            Self {
+                indices,
+                publics,
+                hms,
+                signatures,
+                groups,
+                group_offsets,
+                group_publics,
+                group_public_offsets,
+            },
+            invalid,
+        )
+    }
+
+    /// Verifies the claims and returns the positions of invalid claims.
+    ///
+    /// Fast path computes pairing inputs with one MSM per distinct key of the chosen grouping and
+    /// avoids filling per-entry caches unless bisection is needed. Bisection reuses the batch's
+    /// scalars and regroups each checked range using dense index scratch.
+    fn verify(&self, scalars: &[SmallScalar], strategy: &impl Strategy) -> Vec<usize> {
+        let claims = self.signatures.len();
+        if claims == 1 {
+            let publics: Vec<_> = self.groups.iter().map(|&(_, public)| public).collect();
+            let hms: Vec<_> = self.groups.iter().map(|&(msg, _)| self.hms[msg]).collect();
+            return if V::verify_pairing_product(&publics, &hms, &self.signatures[0], strategy)
+                .is_ok()
+            {
+                Vec::new()
+            } else {
+                vec![0]
+            };
+        }
+
+        let mut state = VerifyState::new(self.publics.len().max(self.hms.len()));
+        let active_publics = state
+            .scratch
+            .count_distinct(self.group_publics.iter().copied());
+        let batch = match active_publics.cmp(&self.hms.len()) {
+            Ordering::Less => Grouping::ByPublic,
+            Ordering::Greater => Grouping::ByMessage,
+            Ordering::Equal => tie_grouping::<V>(),
+        };
+
+        // Fast path: check the whole batch before materializing per-claim scaled signatures.
+        if self.fast_holds(batch, &mut state, scalars, strategy) {
+            return Vec::new();
+        }
+
+        // Slow path: bisect over claims with the same scalars.
+        let signatures = strategy.map_collect_vec(
+            self.signatures.iter().zip(scalars),
+            |(signature, scalar)| *signature * scalar,
+        );
+        bisect_ranges(claims, true, |_, range| {
+            let signature = signatures[range.clone()]
+                .iter()
+                .fold(V::Signature::zero(), |sum, signature| sum + signature);
+            let group_range = self.group_offsets[range.start]..self.group_offsets[range.end];
+            let pk_range = self.group_public_offsets[group_range.start]
+                ..self.group_public_offsets[group_range.end];
+            let publics = state
+                .scratch
+                .count_distinct(self.group_publics[pk_range].iter().copied());
+            let messages = state
+                .scratch
+                .count_distinct(self.groups[group_range].iter().map(|&(message, _)| message));
+            let grouping = match publics.cmp(&messages) {
+                Ordering::Less => Grouping::ByPublic,
+                Ordering::Greater => Grouping::ByMessage,
+                Ordering::Equal => batch,
+            };
+            self.holds(grouping, range, &signature, &mut state, scalars, strategy)
+        })
+    }
+
+    /// Evaluates the full batch on the fast path.
+    fn fast_holds(
+        &self,
+        grouping: Grouping,
+        state: &mut VerifyState<V>,
+        scalars: &[SmallScalar],
+        strategy: &impl Strategy,
+    ) -> bool {
+        let claims = self.signatures.len();
+        match grouping {
+            Grouping::ByMessage => {
+                let entries = (0..claims).flat_map(|claim| {
+                    let scalar = &scalars[claim];
+                    self.groups[self.group_offsets[claim]..self.group_offsets[claim + 1]]
+                        .iter()
+                        .map(move |&(message, public)| (message, public, scalar.clone()))
+                });
+                let (combined, hms, publics) =
+                    reduce_buckets(&self.hms, entries, &self.signatures, scalars, strategy);
+                V::verify_pairing_product(&publics, &hms, &combined, strategy).is_ok()
+            }
+            Grouping::ByPublic if self.group_publics.len() == self.groups.len() => {
+                let entries = (0..claims).flat_map(|claim| {
+                    let scalar = &scalars[claim];
+                    (self.group_offsets[claim]..self.group_offsets[claim + 1]).map(move |group| {
+                        let public = self.group_publics[self.group_public_offsets[group]];
+                        let hm = self.hms[self.groups[group].0];
+                        (public, hm, scalar.clone())
+                    })
+                });
+                let (combined, publics, hms) =
+                    reduce_buckets(&self.publics, entries, &self.signatures, scalars, strategy);
+                V::verify_pairing_product(&publics, &hms, &combined, strategy).is_ok()
+            }
+            Grouping::ByPublic => {
+                // Some groups share one message across multiple signers: scale once per
+                // (claim, message group) and cache for bisection if the batch fails.
+                let (combined, ()) = strategy.join(
+                    || V::Signature::msm(&self.signatures, scalars, strategy),
+                    || {
+                        state.weights.by_public.fill(
+                            0..claims,
+                            &self.group_offsets,
+                            scalars,
+                            |group| self.hms[self.groups[group].0],
+                            strategy,
+                        );
+                    },
+                );
+                let (publics, hms) = self.group_by_public(0..self.groups.len(), state);
+                V::verify_pairing_product(&publics, &hms, &combined, strategy).is_ok()
+            }
+        }
+    }
+
+    /// Sums pre-scaled message hashes per active public key across `group_range`.
+    fn group_by_public(
+        &self,
+        group_range: Range<usize>,
+        state: &mut VerifyState<V>,
+    ) -> (Vec<V::Public>, Vec<V::Signature>) {
+        let epoch = state.scratch.next_gen();
+        let mut publics = Vec::with_capacity(self.publics.len());
+        let mut hms = Vec::with_capacity(self.publics.len());
+        for group in group_range {
+            let point = state.weights.by_public.points[group];
+            let pk_range = self.group_public_offsets[group]..self.group_public_offsets[group + 1];
+            for &public in &self.group_publics[pk_range] {
+                if state.scratch.stamp[public] != epoch {
+                    state.scratch.stamp[public] = epoch;
+                    state.scratch.slot[public] = publics.len();
+                    publics.push(self.publics[public]);
+                    hms.push(point);
+                } else {
+                    hms[state.scratch.slot[public]] += &point;
+                }
+            }
+        }
+        (publics, hms)
+    }
+
+    /// Returns whether `signature` matches the product of pairings over the claims in `claims`,
+    /// grouped as `grouping`.
+    fn holds(
+        &self,
+        grouping: Grouping,
+        claims: Range<usize>,
+        signature: &V::Signature,
+        state: &mut VerifyState<V>,
+        scalars: &[SmallScalar],
+        strategy: &impl Strategy,
+    ) -> bool {
+        let group_range = self.group_offsets[claims.start]..self.group_offsets[claims.end];
+        let (publics, hms) = match grouping {
+            Grouping::ByPublic => {
+                state.weights.by_public.fill(
+                    claims,
+                    &self.group_offsets,
+                    scalars,
+                    |group| self.hms[self.groups[group].0],
+                    strategy,
+                );
+                self.group_by_public(group_range, state)
+            }
+            Grouping::ByMessage => {
+                state.weights.by_message.fill(
+                    claims,
+                    &self.group_offsets,
+                    scalars,
+                    |group| self.groups[group].1,
+                    strategy,
+                );
+                let epoch = state.scratch.next_gen();
+                let cap = self.hms.len().min(group_range.len());
+                let mut publics = Vec::with_capacity(cap);
+                let mut hms = Vec::with_capacity(cap);
+                for group in group_range {
+                    let message = self.groups[group].0;
+                    let point = state.weights.by_message.points[group];
+                    if state.scratch.stamp[message] != epoch {
+                        state.scratch.stamp[message] = epoch;
+                        state.scratch.slot[message] = publics.len();
+                        publics.push(point);
+                        hms.push(self.hms[message]);
+                    } else {
+                        publics[state.scratch.slot[message]] += &point;
+                    }
+                }
+                (publics, hms)
+            }
+        };
+        V::verify_pairing_product(&publics, &hms, signature, strategy).is_ok()
+    }
+}
+
+/// Reusable generation-stamped index map over dense keys `0..len`.
+#[stability(ALPHA)]
+struct DenseMap {
+    stamp: Vec<u32>,
+    slot: Vec<usize>,
+    generation: u32,
+}
+
+#[stability(ALPHA)]
+impl DenseMap {
+    fn new(len: usize) -> Self {
+        Self {
+            stamp: vec![0; len],
+            slot: vec![0; len],
+            generation: 0,
+        }
+    }
+
+    fn next_gen(&mut self) -> u32 {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.stamp.fill(0);
+            self.generation = 1;
+        }
+        self.generation
+    }
+
+    fn count_distinct(&mut self, keys: impl Iterator<Item = usize>) -> usize {
+        let epoch = self.next_gen();
+        let mut count = 0;
+        for key in keys {
+            if self.stamp[key] != epoch {
+                self.stamp[key] = epoch;
+                count += 1;
+            }
+        }
+        count
+    }
+}
+
+/// How a pairing product groups its terms.
+#[stability(ALPHA)]
+#[derive(Clone, Copy)]
+enum Grouping {
+    /// One pairing `e(pk, sum of r_i * H(m_i))` per distinct public key.
+    ByPublic,
+    /// One pairing `e(sum of r_i * pk_i, H(m))` per distinct message.
+    ByMessage,
+}
+
+/// Scaled pairing inputs of both groupings, both indexed per `(claim, message group)`.
+#[stability(ALPHA)]
+struct Weights<V: Variant> {
+    /// Each message group's message hash times its claim's scalar.
+    by_public: Scaled<V::Signature>,
+    /// Each message group's summed public key times its claim's scalar.
+    by_message: Scaled<V::Public>,
+}
+
+/// Points scaled by their claim's scalar, filled in claim by claim on first use.
+///
+/// Both buffers stay empty until the first fill, so a grouping the batch never uses costs no
+/// allocation.
+#[stability(ALPHA)]
+struct Scaled<P> {
+    /// Scaled point of every entry; meaningful only for claims marked in `ready`.
+    points: Vec<P>,
+    /// Whether each claim's entries are scaled.
+    ready: Vec<bool>,
+}
+
+#[stability(ALPHA)]
+impl<P> Default for Scaled<P> {
+    fn default() -> Self {
+        Self {
+            points: Vec::new(),
+            ready: Vec::new(),
+        }
+    }
+}
+
+#[stability(ALPHA)]
+impl<P: Space<SmallScalar> + Copy> Scaled<P> {
+    /// Scales the entries of every claim in `claims` that is not scaled yet, where claim `i` owns
+    /// entries `offsets[i]..offsets[i + 1]` and `point` returns an entry's unscaled point.
+    fn fill(
+        &mut self,
+        claims: Range<usize>,
+        offsets: &[usize],
+        scalars: &[SmallScalar],
+        point: impl Fn(usize) -> P + Send + Sync,
+        strategy: &impl Strategy,
+    ) {
+        let total = offsets.len() - 1;
+        let scale = |(entry, claim): (usize, usize)| point(entry) * &scalars[claim];
+
+        // A first fill of every claim produces the whole buffer in order.
+        if self.ready.is_empty() && claims == (0..total) {
+            self.points = strategy.map_collect_vec(unready(claims, offsets, &[]), scale);
+            self.ready = vec![true; total];
+            return;
+        }
+        if self.ready.is_empty() {
+            self.points = vec![P::zero(); offsets[total]];
+            self.ready = vec![false; total];
+        }
+        if self.ready[claims.clone()].iter().all(|&ready| ready) {
+            return;
+        }
+        let scaled = strategy.map_collect_vec(unready(claims.clone(), offsets, &self.ready), scale);
+        for ((entry, _), point) in unready(claims.clone(), offsets, &self.ready).zip(scaled) {
+            self.points[entry] = point;
+        }
+        self.ready[claims].fill(true);
+    }
+}
+
+/// Returns `(entry, claim)` for every entry of the claims in `claims` not marked in `ready`, where
+/// claim `i` owns entries `offsets[i]..offsets[i + 1]` and claims past the end of `ready` are
+/// unmarked.
+#[stability(ALPHA)]
+fn unready<'a>(
+    claims: Range<usize>,
+    offsets: &'a [usize],
+    ready: &'a [bool],
+) -> impl Iterator<Item = (usize, usize)> + Send + 'a {
+    claims
+        .filter(move |&claim| !ready.get(claim).copied().unwrap_or(false))
+        .flat_map(move |claim| {
+            (offsets[claim]..offsets[claim + 1]).map(move |entry| (entry, claim))
+        })
 }
 
 /// Verifies multiple signatures over multiple messages from a single public key,
@@ -249,11 +935,7 @@ where
     I: Iterator<Item = (&'a [u8], &'a [u8], V::Signature)>,
 {
     let entries: Vec<_> = entries.into_iter().collect();
-
-    // Generate 128-bit random scalars (sufficient for batch verification security)
-    let scalars: Vec<SmallScalar> = (0..entries.len())
-        .map(|_| SmallScalar::random(&mut *rng))
-        .collect();
+    let scalars = random_scalars(rng, entries.len());
 
     // Hash all messages and collect signatures
     let hms: Vec<V::Signature> = strategy.map_collect_vec(entries.iter(), |(namespace, msg, _)| {
@@ -282,8 +964,8 @@ mod tests {
     };
     use crate::bls12381::primitives::variant::{MinPk, MinSig};
     use commonware_math::algebra::{Additive, CryptoGroup, Random};
-    use commonware_parallel::{Sequential, mocks::explore};
-    use commonware_utils::{non_empty, test_rng};
+    use commonware_parallel::{Rayon, Sequential, mocks::explore, rayon::ThreadPoolBuilder};
+    use commonware_utils::{NZUsize, non_empty, test_rng};
 
     fn verify_same_signer_correct<V: Variant>() {
         let mut rng = test_rng();
@@ -534,5 +1216,623 @@ mod tests {
     fn test_rejects_malleability() {
         rejects_malleability::<MinPk>();
         rejects_malleability::<MinSig>();
+    }
+
+    const CLAIM_NAMESPACE: &[u8] = b"batch-claims";
+
+    fn term<V: Variant>(public: V::Public, message: &'static [u8]) -> Term<'static, V> {
+        Term {
+            public,
+            namespace: CLAIM_NAMESPACE,
+            message,
+        }
+    }
+
+    #[derive(Clone)]
+    struct OwnedClaim<'a, V: Variant> {
+        signature: V::Signature,
+        terms: Vec<Term<'a, V>>,
+    }
+
+    fn verify_owned<R: CryptoRng, V: Variant>(
+        rng: &mut R,
+        claims: &[OwnedClaim<'_, V>],
+        strategy: &impl Strategy,
+    ) -> Vec<usize> {
+        let borrowed: Vec<Claim<'_, V>> = claims
+            .iter()
+            .map(|claim| Claim {
+                signature: claim.signature,
+                terms: &claim.terms,
+            })
+            .collect();
+        verify_claims(rng, &borrowed, strategy)
+    }
+
+    fn claim_fixture<V: Variant>(
+        rng: &mut impl rand_core::CryptoRng,
+        count: usize,
+    ) -> (Vec<V::Public>, Vec<OwnedClaim<'static, V>>) {
+        let messages: &'static [&'static [u8]] = &[
+            b"message 0",
+            b"message 1",
+            b"message 2",
+            b"message 3",
+            b"message 4",
+            b"message 5",
+            b"message 6",
+            b"message 7",
+        ];
+        let mut publics = Vec::with_capacity(count);
+        let mut claims = Vec::with_capacity(count);
+        for index in 0..count {
+            let (private, public) = keypair::<_, V>(&mut *rng);
+            let message = messages[index % messages.len()];
+            let signature = sign_message::<V>(&private, CLAIM_NAMESPACE, message);
+            publics.push(public);
+            claims.push(OwnedClaim::<V> {
+                signature,
+                terms: vec![term(public, message)],
+            });
+        }
+        (publics, claims)
+    }
+
+    fn verify_claims_correct<V: Variant>() {
+        let mut rng = test_rng();
+        assert!(verify_claims::<_, V>(&mut rng, &[], &Sequential).is_empty());
+
+        let (_, claims) = claim_fixture::<V>(&mut rng, 6);
+        assert!(
+            verify_owned(&mut rng, &claims, &Sequential).is_empty(),
+            "valid claims should be accepted"
+        );
+        let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+        assert!(
+            verify_owned(&mut rng, &claims, &strategy).is_empty(),
+            "valid claims should be accepted with parallel strategy"
+        );
+    }
+
+    #[test]
+    fn test_verify_claims_correct() {
+        verify_claims_correct::<MinPk>();
+        verify_claims_correct::<MinSig>();
+    }
+
+    fn verify_claims_isolates_invalid<V: Variant>() {
+        let mut rng = test_rng();
+        let (_, mut claims) = claim_fixture::<V>(&mut rng, 7);
+        let tweak = Scalar::random(&mut rng);
+        claims[2].signature += &(V::Signature::generator() * &tweak);
+        claims[5].signature += &(V::Signature::generator() * &tweak);
+        assert_eq!(
+            verify_owned(&mut rng, &claims, &Sequential),
+            vec![2, 5],
+            "exactly the corrupted claims must be isolated"
+        );
+        let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+        assert_eq!(verify_owned(&mut rng, &claims, &strategy), vec![2, 5]);
+    }
+
+    #[test]
+    fn test_verify_claims_isolates_invalid() {
+        verify_claims_isolates_invalid::<MinPk>();
+        verify_claims_isolates_invalid::<MinSig>();
+    }
+
+    fn verify_claims_prepares_distinct_messages_once<V: Variant>() {
+        let mut rng = test_rng();
+        let namespaces: [&[u8]; 2] = [b"namespace 0", b"namespace 1"];
+        let messages: [&[u8]; 4] = [b"message 0", b"message 1", b"message 2", b"message 3"];
+        let distinct = namespaces.len() * messages.len();
+        let claim_count = 2 * distinct;
+        let mut claims = Vec::with_capacity(claim_count);
+        for index in 0..claim_count {
+            let pair = index % distinct;
+            let namespace = namespaces[pair / messages.len()];
+            let message = messages[pair % messages.len()];
+            let (private, public) = keypair::<_, V>(&mut rng);
+            let mut signature = sign_message::<V>(&private, namespace, message);
+            signature += &V::Signature::generator();
+            claims.push(OwnedClaim::<V> {
+                signature,
+                terms: vec![Term {
+                    public,
+                    namespace,
+                    message,
+                }],
+            });
+        }
+
+        let borrowed: Vec<Claim<'_, V>> = claims
+            .iter()
+            .map(|claim| Claim {
+                signature: claim.signature,
+                terms: &claim.terms,
+            })
+            .collect();
+        let (indexed, invalid) = IndexedClaims::build(&borrowed, &Sequential);
+        assert!(invalid.is_empty());
+        assert_eq!(indexed.hms.len(), distinct);
+
+        // Every claim is invalid, so bisection descends to every leaf
+        assert_eq!(
+            verify_claims(&mut rng, &borrowed, &Sequential),
+            (0..claim_count).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn test_verify_claims_prepares_distinct_messages_once() {
+        verify_claims_prepares_distinct_messages_once::<MinPk>();
+        verify_claims_prepares_distinct_messages_once::<MinSig>();
+    }
+
+    fn verify_claims_rejects_cross_cancellation<V: Variant>() {
+        let mut rng = test_rng();
+        let (_, mut claims) = claim_fixture::<V>(&mut rng, 4);
+        let delta = V::Signature::generator() * &Scalar::random(&mut rng);
+        claims[1].signature += &delta;
+        claims[3].signature -= &delta;
+        assert_eq!(
+            verify_owned(&mut rng, &claims, &Sequential),
+            vec![1, 3],
+            "cancelling forgeries must both be rejected"
+        );
+    }
+
+    #[test]
+    fn test_verify_claims_rejects_cross_cancellation() {
+        verify_claims_rejects_cross_cancellation::<MinPk>();
+        verify_claims_rejects_cross_cancellation::<MinSig>();
+    }
+
+    fn verify_claims_multi_term_atomic<V: Variant>() {
+        let mut rng = test_rng();
+        let (private_a, public_a) = keypair::<_, V>(&mut rng);
+        let (private_b, public_b) = keypair::<_, V>(&mut rng);
+        let sig_a = sign_message::<V>(&private_a, CLAIM_NAMESPACE, b"vote a");
+        let sig_b = sign_message::<V>(&private_b, CLAIM_NAMESPACE, b"vote b");
+        let valid = OwnedClaim::<V> {
+            signature: sig_a + &sig_b,
+            terms: vec![term(public_a, b"vote a"), term(public_b, b"vote b")],
+        };
+        let (_, mut claims) = claim_fixture::<V>(&mut rng, 2);
+        claims.push(valid);
+        assert!(
+            verify_owned(&mut rng, &claims, &Sequential).is_empty(),
+            "a valid aggregate claim should be accepted alongside ordinary signatures"
+        );
+
+        claims[2].terms[1] = term(public_b, b"vote c");
+        assert_eq!(
+            verify_owned(&mut rng, &claims, &Sequential),
+            vec![2],
+            "a broken aggregate claim must not poison ordinary signatures"
+        );
+    }
+
+    #[test]
+    fn test_verify_claims_multi_term_atomic() {
+        verify_claims_multi_term_atomic::<MinPk>();
+        verify_claims_multi_term_atomic::<MinSig>();
+    }
+
+    fn verify_claims_group_both_sides<V: Variant>() {
+        let mut rng = test_rng();
+        let tweak = V::Signature::generator() * &Scalar::random(&mut rng);
+
+        // One public key over many messages groups by public key
+        let messages: [&'static [u8]; 4] = [b"one", b"two", b"three", b"four"];
+        let (private, public) = keypair::<_, V>(&mut rng);
+        let mut same_public: Vec<_> = messages
+            .iter()
+            .map(|&message| OwnedClaim::<V> {
+                signature: sign_message::<V>(&private, CLAIM_NAMESPACE, message),
+                terms: vec![term(public, message)],
+            })
+            .collect();
+        assert!(verify_owned(&mut rng, &same_public, &Sequential).is_empty());
+        same_public[2].signature += &tweak;
+        assert_eq!(verify_owned(&mut rng, &same_public, &Sequential), vec![2]);
+
+        // Many public keys over one message groups by message
+        let mut same_message: Vec<_> = (0..4)
+            .map(|_| {
+                let (private, public) = keypair::<_, V>(&mut rng);
+                OwnedClaim::<V> {
+                    signature: sign_message::<V>(&private, CLAIM_NAMESPACE, b"same"),
+                    terms: vec![term(public, b"same")],
+                }
+            })
+            .collect();
+        assert!(verify_owned(&mut rng, &same_message, &Sequential).is_empty());
+        same_message[1].signature += &tweak;
+        same_message[3].signature += &tweak;
+        assert_eq!(
+            verify_owned(&mut rng, &same_message, &Sequential),
+            vec![1, 3]
+        );
+    }
+
+    #[test]
+    fn test_verify_claims_group_both_sides() {
+        verify_claims_group_both_sides::<MinPk>();
+        verify_claims_group_both_sides::<MinSig>();
+    }
+
+    fn verify_claims_structural_guards<V: Variant>() {
+        let mut rng = test_rng();
+        let (publics, mut claims) = claim_fixture::<V>(&mut rng, 3);
+        claims.push(OwnedClaim::<V> {
+            signature: claims[0].signature,
+            terms: Vec::new(),
+        });
+        claims.push(OwnedClaim::<V> {
+            signature: V::Signature::zero(),
+            terms: vec![term(publics[0], b"message 0")],
+        });
+        claims.push(OwnedClaim::<V> {
+            signature: claims[1].signature,
+            terms: vec![term(V::Public::zero(), b"message 1")],
+        });
+        assert_eq!(
+            verify_owned(&mut rng, &claims, &Sequential),
+            vec![3, 4, 5],
+            "empty, zero-signature, and zero-public claims are invalid"
+        );
+    }
+
+    #[test]
+    fn test_verify_claims_structural_guards() {
+        verify_claims_structural_guards::<MinPk>();
+        verify_claims_structural_guards::<MinSig>();
+    }
+
+    fn verify_claims_rejects_duplicate_publics<V: Variant>() {
+        let mut rng = test_rng();
+        let (private, public) = keypair::<_, V>(&mut rng);
+        let signature = sign_message::<V>(&private, CLAIM_NAMESPACE, b"duplicate");
+        let duplicated = OwnedClaim::<V> {
+            signature: signature + &signature,
+            terms: vec![term(public, b"duplicate"), term(public, b"duplicate")],
+        };
+        assert_eq!(verify_owned(&mut rng, &[duplicated], &Sequential), vec![0]);
+    }
+
+    #[test]
+    fn test_verify_claims_rejects_duplicate_publics() {
+        verify_claims_rejects_duplicate_publics::<MinPk>();
+        verify_claims_rejects_duplicate_publics::<MinSig>();
+    }
+
+    fn verify_claims_drops_zero_sum_groups<V: Variant>() {
+        let mut rng = test_rng();
+        let (base_private, base_public) = keypair::<_, V>(&mut rng);
+        let base_signature = sign_message::<V>(&base_private, CLAIM_NAMESPACE, b"base");
+        let (_, cancelling_public) = keypair::<_, V>(&mut rng);
+
+        // A zero-sum group contributes nothing to the pairing equation and is dropped.
+        let with_base = OwnedClaim::<V> {
+            signature: base_signature,
+            terms: vec![
+                term(base_public, b"base"),
+                term(cancelling_public, b"extra"),
+                term(-cancelling_public, b"extra"),
+            ],
+        };
+        let mut bad_with_base = with_base.clone();
+        bad_with_base.signature += &V::Signature::generator();
+
+        // When every group cancels, the claim is valid iff its signature is the identity.
+        let all_cancelled_valid = OwnedClaim::<V> {
+            signature: V::Signature::zero(),
+            terms: vec![
+                term(cancelling_public, b"extra"),
+                term(-cancelling_public, b"extra"),
+            ],
+        };
+        let all_cancelled_invalid = OwnedClaim::<V> {
+            signature: base_signature,
+            terms: vec![
+                term(cancelling_public, b"extra"),
+                term(-cancelling_public, b"extra"),
+            ],
+        };
+
+        // Include extra claims over the same base key to force ByPublic grouping as well.
+        let extra1 = OwnedClaim::<V> {
+            signature: sign_message::<V>(&base_private, CLAIM_NAMESPACE, b"m1"),
+            terms: vec![term(base_public, b"m1")],
+        };
+        let extra2 = OwnedClaim::<V> {
+            signature: sign_message::<V>(&base_private, CLAIM_NAMESPACE, b"m2"),
+            terms: vec![term(base_public, b"m2")],
+        };
+
+        assert!(verify_owned(&mut rng, core::slice::from_ref(&with_base), &Sequential).is_empty());
+        assert!(
+            verify_owned(
+                &mut rng,
+                core::slice::from_ref(&all_cancelled_valid),
+                &Sequential,
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            verify_owned(
+                &mut rng,
+                &[
+                    with_base,
+                    bad_with_base,
+                    all_cancelled_valid,
+                    all_cancelled_invalid,
+                    extra1,
+                    extra2,
+                ],
+                &Sequential,
+            ),
+            vec![1, 3],
+        );
+    }
+
+    #[test]
+    fn test_verify_claims_drops_zero_sum_groups() {
+        verify_claims_drops_zero_sum_groups::<MinPk>();
+        verify_claims_drops_zero_sum_groups::<MinSig>();
+    }
+
+    fn verify_claims_single_claim<V: Variant>() {
+        let mut rng = test_rng();
+        let (_, mut claims) = claim_fixture::<V>(&mut rng, 1);
+        assert!(verify_owned(&mut rng, &claims, &Sequential).is_empty());
+        claims[0].signature += &V::Signature::generator();
+        assert_eq!(verify_owned(&mut rng, &claims, &Sequential), vec![0]);
+    }
+
+    #[test]
+    fn test_verify_claims_single_claim() {
+        verify_claims_single_claim::<MinPk>();
+        verify_claims_single_claim::<MinSig>();
+    }
+
+    /// Aggregate claims from a few signers, each over its own message, pair by public key.
+    fn verify_claims_bisects_aggregates_by_public<V: Variant>() {
+        const SIGNERS: usize = 4;
+        const CLAIMS: usize = 8;
+        let mut rng = test_rng();
+        let keys: Vec<_> = (0..SIGNERS).map(|_| keypair::<_, V>(&mut rng)).collect();
+        let messages: Vec<Vec<u8>> = (0..CLAIMS * SIGNERS)
+            .map(|index| format!("vote {index}").into_bytes())
+            .collect();
+        let mut claims: Vec<_> = (0..CLAIMS)
+            .map(|claim| {
+                let mut signature = V::Signature::zero();
+                let mut terms = Vec::with_capacity(SIGNERS);
+                for (signer, (private, public)) in keys.iter().enumerate() {
+                    let message = messages[claim * SIGNERS + signer].as_slice();
+                    signature += &sign_message::<V>(private, CLAIM_NAMESPACE, message);
+                    terms.push(Term {
+                        public: *public,
+                        namespace: CLAIM_NAMESPACE,
+                        message,
+                    });
+                }
+                OwnedClaim::<V> { signature, terms }
+            })
+            .collect();
+        assert!(verify_owned(&mut rng, &claims, &Sequential).is_empty());
+
+        let tweak = V::Signature::generator() * &Scalar::random(&mut rng);
+        claims[3].signature += &tweak;
+        claims[5].signature += &tweak;
+        assert_eq!(verify_owned(&mut rng, &claims, &Sequential), vec![3, 5]);
+        let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+        assert_eq!(verify_owned(&mut rng, &claims, &strategy), vec![3, 5]);
+    }
+
+    #[test]
+    fn test_verify_claims_bisects_aggregates_by_public() {
+        verify_claims_bisects_aggregates_by_public::<MinPk>();
+        verify_claims_bisects_aggregates_by_public::<MinSig>();
+    }
+
+    /// Certificates from one key over distinct messages followed by votes from distinct keys over
+    /// one message. Bisection must pair each half its own cheaper way, scaling the other grouping
+    /// on first use.
+    fn verify_claims_mixed_shapes<V: Variant>(certificates: usize, votes: usize) {
+        const MESSAGES: [&[u8]; 8] = [b"c0", b"c1", b"c2", b"c3", b"c4", b"c5", b"c6", b"c7"];
+        let mut rng = test_rng();
+        let (private, public) = keypair::<_, V>(&mut rng);
+        let mut claims: Vec<_> = MESSAGES[..certificates]
+            .iter()
+            .map(|&message| OwnedClaim::<V> {
+                signature: sign_message::<V>(&private, CLAIM_NAMESPACE, message),
+                terms: vec![term(public, message)],
+            })
+            .collect();
+        for _ in 0..votes {
+            let (private, public) = keypair::<_, V>(&mut rng);
+            claims.push(OwnedClaim::<V> {
+                signature: sign_message::<V>(&private, CLAIM_NAMESPACE, b"vote"),
+                terms: vec![term(public, b"vote")],
+            });
+        }
+        assert!(verify_owned(&mut rng, &claims, &Sequential).is_empty());
+
+        let tweak = V::Signature::generator() * &Scalar::random(&mut rng);
+        let expected = vec![2, certificates + 1, certificates + 4];
+        for &index in &expected {
+            claims[index].signature += &tweak;
+        }
+        assert_eq!(verify_owned(&mut rng, &claims, &Sequential), expected);
+        let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+        assert_eq!(verify_owned(&mut rng, &claims, &strategy), expected);
+    }
+
+    #[test]
+    fn test_verify_claims_mixed_shapes() {
+        // 7 keys and 7 messages tie, so each variant pairs by its cheaper group (ByMessage for
+        // MinPk, ByPublic for MinSig) and scales the other half on first use.
+        verify_claims_mixed_shapes::<MinPk>(6, 6);
+        verify_claims_mixed_shapes::<MinSig>(6, 6);
+        // 7 keys and 8 messages pair the batch by public key, so the vote half scales by message
+        // on first use.
+        verify_claims_mixed_shapes::<MinPk>(7, 6);
+        verify_claims_mixed_shapes::<MinSig>(7, 6);
+    }
+
+    /// Aggregates where several keys sign the same message (the V-QC shape) sum those keys into
+    /// one message group, mixed with ordinary votes.
+    fn verify_claims_shared_message_aggregates<V: Variant>() {
+        const AGGREGATES: usize = 6;
+        const SIGNERS: usize = 3;
+        let mut rng = test_rng();
+        let keys: Vec<_> = (0..5).map(|_| keypair::<_, V>(&mut rng)).collect();
+        let messages: Vec<Vec<u8>> = (0..2 * AGGREGATES)
+            .map(|index| format!("round {index}").into_bytes())
+            .collect();
+        let mut claims = Vec::with_capacity(2 * AGGREGATES);
+        for (index, message) in messages[..AGGREGATES].iter().enumerate() {
+            let mut signature = V::Signature::zero();
+            let mut terms = Vec::with_capacity(SIGNERS);
+            for (private, public) in keys.iter().cycle().skip(index).take(SIGNERS) {
+                signature += &sign_message::<V>(private, CLAIM_NAMESPACE, message);
+                terms.push(Term {
+                    public: *public,
+                    namespace: CLAIM_NAMESPACE,
+                    message: message.as_slice(),
+                });
+            }
+            claims.push(OwnedClaim::<V> { signature, terms });
+        }
+        for (index, message) in messages[AGGREGATES..].iter().enumerate() {
+            let (private, public) = &keys[index % keys.len()];
+            claims.push(OwnedClaim::<V> {
+                signature: sign_message::<V>(private, CLAIM_NAMESPACE, message),
+                terms: vec![Term {
+                    public: *public,
+                    namespace: CLAIM_NAMESPACE,
+                    message: message.as_slice(),
+                }],
+            });
+        }
+        assert!(verify_owned(&mut rng, &claims, &Sequential).is_empty());
+        let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+        assert!(verify_owned(&mut rng, &claims, &strategy).is_empty());
+
+        let tweak = V::Signature::generator() * &Scalar::random(&mut rng);
+        let expected = vec![1, 4, AGGREGATES + 2];
+        for &index in &expected {
+            claims[index].signature += &tweak;
+        }
+        assert_eq!(verify_owned(&mut rng, &claims, &Sequential), expected);
+        assert_eq!(verify_owned(&mut rng, &claims, &strategy), expected);
+    }
+
+    #[test]
+    fn test_verify_claims_shared_message_aggregates() {
+        verify_claims_shared_message_aggregates::<MinPk>();
+        verify_claims_shared_message_aggregates::<MinSig>();
+    }
+
+    fn verify_claims_ignores_inactive_publics<V: Variant>() {
+        let mut rng = test_rng();
+        let (sk_a, pk_a) = keypair::<_, V>(&mut rng);
+        let (sk_b, pk_b) = keypair::<_, V>(&mut rng);
+        let inactive: Vec<_> = (0..4).map(|_| keypair::<_, V>(&mut rng)).collect();
+        let neg_pk = -inactive[0].1;
+        let term = |public, message: &'static [u8]| Term {
+            public,
+            namespace: CLAIM_NAMESPACE,
+            message,
+        };
+
+        // Two active keys over four distinct messages (2 < 4 -> ByPublic), plus dropped claims
+        // that leave inactive keys in the append-only public table (total publics > 4).
+        let mut claims = vec![
+            // Duplicate key -> structurally invalid; leaves inactive[1] in publics.
+            OwnedClaim::<V> {
+                signature: sign_message::<V>(&inactive[1].0, CLAIM_NAMESPACE, b"dup"),
+                terms: vec![term(inactive[1].1, b"dup"), term(inactive[1].1, b"dup2")],
+            },
+            // Zero signature -> invalid; leaves inactive[2], inactive[3] in publics.
+            OwnedClaim::<V> {
+                signature: V::Signature::zero(),
+                terms: vec![term(inactive[2].1, b"z1"), term(inactive[3].1, b"z2")],
+            },
+            // All-cancelled valid claim; leaves inactive[0], neg_pk in publics.
+            OwnedClaim::<V> {
+                signature: V::Signature::zero(),
+                terms: vec![term(inactive[0].1, b"cancel"), term(neg_pk, b"cancel")],
+            },
+            // Active claims using only pk_a and pk_b over four distinct messages.
+            OwnedClaim::<V> {
+                signature: sign_message::<V>(&sk_a, CLAIM_NAMESPACE, b"m0"),
+                terms: vec![term(pk_a, b"m0")],
+            },
+            OwnedClaim::<V> {
+                signature: sign_message::<V>(&sk_a, CLAIM_NAMESPACE, b"m1"),
+                terms: vec![term(pk_a, b"m1")],
+            },
+            OwnedClaim::<V> {
+                signature: sign_message::<V>(&sk_b, CLAIM_NAMESPACE, b"m2"),
+                terms: vec![term(pk_b, b"m2")],
+            },
+            OwnedClaim::<V> {
+                signature: sign_message::<V>(&sk_b, CLAIM_NAMESPACE, b"m3"),
+                terms: vec![term(pk_b, b"m3")],
+            },
+        ];
+
+        assert_eq!(verify_owned(&mut rng, &claims, &Sequential), vec![0, 1]);
+
+        let tweak = V::Signature::generator() * &Scalar::random(&mut rng);
+        claims[5].signature += &tweak;
+        assert_eq!(verify_owned(&mut rng, &claims, &Sequential), vec![0, 1, 5]);
+    }
+
+    #[test]
+    fn test_verify_claims_ignores_inactive_publics() {
+        verify_claims_ignores_inactive_publics::<MinPk>();
+        verify_claims_ignores_inactive_publics::<MinSig>();
+    }
+
+    fn verify_same_message_isolates_invalid<V: Variant>() {
+        let mut rng = test_rng();
+        let namespace = b"test";
+        let message = b"message";
+        let mut entries: Vec<_> = (0..7)
+            .map(|_| {
+                let (private, public) = keypair::<_, V>(&mut rng);
+                (public, sign_message::<V>(&private, namespace, message))
+            })
+            .collect();
+        let tweak = V::Signature::generator() * &Scalar::random(&mut rng);
+        entries[0].1 += &tweak;
+        entries[4].1 += &tweak;
+        entries[6].1 += &tweak;
+        for strategy in [
+            Rayon::new(ThreadPoolBuilder::new(NZUsize!(1))).unwrap(),
+            Rayon::new(ThreadPoolBuilder::new(NZUsize!(3))).unwrap(),
+        ] {
+            assert_eq!(
+                verify_same_message::<_, V, _>(
+                    &mut rng,
+                    namespace,
+                    message,
+                    non_empty![@entries.iter().copied()],
+                    &strategy,
+                ),
+                vec![0, 4, 6]
+            );
+        }
+    }
+
+    #[test]
+    fn test_verify_same_message_isolates_invalid() {
+        verify_same_message_isolates_invalid::<MinPk>();
+        verify_same_message_isolates_invalid::<MinSig>();
     }
 }
