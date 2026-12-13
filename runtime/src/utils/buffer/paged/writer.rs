@@ -1250,13 +1250,14 @@ impl<B: Blob, Phase> Writer<B, Phase> {
     ) -> (Checksum, ActiveChecksum) {
         // Appends only add bytes. A shrink installs the CRC of the retained prefix.
         let new_len = u16::try_from(page.len()).expect("page length must fit in the CRC record");
-        let new_crc = if let Some(prefix) = flushed {
-            let mut hasher = Crc32::resume(prefix.crc);
-            hasher.update(&page[usize::from(prefix.len)..]);
-            hasher.finalize().1.as_u32()
-        } else {
-            Crc32::checksum(page)
-        };
+        let new_crc = flushed.map_or_else(
+            || Crc32::checksum(page),
+            |prefix| {
+                let mut hasher = Crc32::resume(prefix.crc);
+                hasher.update(&page[usize::from(prefix.len)..]);
+                hasher.finalize().1.as_u32()
+            },
+        );
 
         // An unsynced flush may have advanced past the durable prefix.
         let Some(old_checksum) = durable else {
