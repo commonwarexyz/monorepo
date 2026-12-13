@@ -2470,10 +2470,12 @@ mod tests {
             let closes = [closing(&outside), closing(&inside), closing(&named)];
 
             // Occupy the only blocking worker. It gives up after a bound, so a close queued
-            // behind it fails the assertions below rather than hanging the test.
+            // behind it fails the test rather than hanging it.
             let (release, released) = mpsc::channel::<()>();
             let worker = task::spawn_blocking(move || {
-                let _ = released.recv_timeout(Duration::from_secs(5));
+                released
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("closes must finish while the blocking worker is occupied");
                 thread::current().id()
             });
 

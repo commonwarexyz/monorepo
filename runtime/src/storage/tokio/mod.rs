@@ -80,9 +80,9 @@ impl Config {
 /// successor [Storage::new] on the same directory waits for their closes. A panic in a removal
 /// batch is reported through its [Removal] as [Error::Closed].
 ///
-/// A handle left open on a removed blob keeps the blob's space until its last drop. Dropping a
-/// blob's last handle leaves its close to a thread of this storage instance rather than the
-/// dropping thread, and a successor [Storage::new] waits for those closes as well.
+/// A removed blob keeps its space until its last descriptor closes. Dropping a blob's last handle
+/// leaves its close to a thread of this storage instance rather than the dropping thread, and a
+/// successor [Storage::new] waits for those closes as well.
 ///
 /// # Shutdown
 ///
