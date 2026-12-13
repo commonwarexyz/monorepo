@@ -129,7 +129,7 @@ mod tests {
         types::{Epoch, Round, View},
     };
     use commonware_cryptography::{
-        Hasher as _, Sha256,
+        Blake3, Hasher as _,
         certificate::{Provider as _, indexed},
     };
     use commonware_parallel::Sequential;
@@ -169,7 +169,7 @@ mod tests {
         let proposal = Proposal::new(
             Round::new(Epoch::new(epoch), View::new(1)),
             View::zero(),
-            Sha256::hash(&[b"block"]),
+            Blake3::hash(&[b"block"]),
         );
         let finalizes: Vec<_> = schemes
             .iter()

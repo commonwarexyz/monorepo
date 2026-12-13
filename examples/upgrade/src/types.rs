@@ -23,15 +23,15 @@ use commonware_consensus::{
     types::{Epoch, Height, Round, View, coding::Commitment},
 };
 use commonware_cryptography::{
-    Digest as _, Digested, Digestible, Hasher as _, Sha256, bls12381::primitives::variant::MinSig,
-    certificate::ConstantProvider, ed25519, sha256,
+    Blake3, Digest as _, Digested, Digestible, Hasher as _, blake3,
+    bls12381::primitives::variant::MinSig, certificate::ConstantProvider, ed25519,
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::BufMut;
 use std::sync::Arc;
 
 /// Digest of a block.
-pub type Digest = sha256::Digest;
+pub type Digest = blake3::Digest;
 
 /// Name of a node. It stays the same across every era, whatever key the node authenticates with.
 pub type PublicKey = ed25519::PublicKey;
@@ -194,19 +194,19 @@ pub type Provider = committees::Provider<
 >;
 
 /// Erasure coding scheme used by `marshal::coding` epochs.
-pub type CodingScheme = ReedSolomon<Sha256>;
+pub type CodingScheme = ReedSolomon<Blake3>;
 
 /// Consensus commitment of an erasure-coded block.
-pub type CodingCommitment = Commitment<CodingBlock, CodingScheme, Sha256>;
+pub type CodingCommitment = Commitment<CodingBlock, CodingScheme, Blake3>;
 
 /// Consensus context embedded in a [CodingBlock].
 pub type CodingContext = Context<CodingCommitment, PublicKey>;
 
 /// Marshal variant for erasure-coded epochs.
-pub type CodingVariant = Coding<CodingBlock, CodingScheme, Sha256, PublicKey>;
+pub type CodingVariant = Coding<CodingBlock, CodingScheme, Blake3, PublicKey>;
 
 /// Erasure-coded block handled by `marshal::coding`.
-pub type EncodedCodingBlock = CodedBlock<CodingBlock, CodingScheme, Sha256>;
+pub type EncodedCodingBlock = CodedBlock<CodingBlock, CodingScheme, Blake3>;
 
 /// Mailbox of the standard marshal.
 pub type StandardMarshal = Mailbox<Verifier, Standard<Block>>;
@@ -279,7 +279,7 @@ impl Digestible for Block {
     type Digest = Digest;
 
     fn digest(&self) -> Digest {
-        Sha256::hash(&[
+        Blake3::hash(&[
             self.parent.as_ref(),
             &self.height.get().to_be_bytes(),
             &self.timestamp.to_be_bytes(),
@@ -403,7 +403,7 @@ impl Digestible for CodingBlock {
 
     fn digest(&self) -> Digest {
         let context = self.context.encode();
-        Sha256::hash(&[
+        Blake3::hash(&[
             context.as_ref(),
             self.parent.as_ref(),
             &self.height.get().to_be_bytes(),

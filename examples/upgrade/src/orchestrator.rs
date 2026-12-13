@@ -67,7 +67,7 @@ use commonware_consensus::{
     },
     types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
 };
-use commonware_cryptography::{Committable as _, Digest as DigestTrait, Digestible as _, Sha256};
+use commonware_cryptography::{Blake3, Committable as _, Digest as DigestTrait, Digestible as _};
 use commonware_macros::select_loop;
 use commonware_p2p::{
     AddressableManager as _, Channel, Message, Receiver, Sender,
@@ -95,7 +95,7 @@ pub type CodingAutomaton<E> = Marshaled<
     CodingApplication,
     CodingBlock,
     CodingScheme,
-    Sha256,
+    Blake3,
     Provider,
     Sequential,
     FixedEpocher,
@@ -739,7 +739,7 @@ where
             self.context.child("engine").with_attribute("epoch", epoch),
             simplex::Config {
                 scheme,
-                elector: RoundRobin::<Sha256>::default(),
+                elector: RoundRobin::<Blake3>::default(),
                 blocker: self.oracle.clone(),
                 automaton: application.clone(),
                 relay: application.clone(),
