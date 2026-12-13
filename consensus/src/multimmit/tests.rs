@@ -9,8 +9,8 @@
 
 use super::{
     mocks::{
-        Bls, Ed25519, Fixture, Mock, MockApplication,
-        cluster::{Cluster, ClusterOptions, Plane},
+        Bls, Ed25519, Fixture, Mock, MockApplication, RecordingReporter,
+        cluster::{Cluster, ClusterOptions, LaunchSpec, Plane},
     },
     test_utils::benchmarks::{
         ENGINE_BLOCKS_PER_CHAIN, ENGINE_NODES, ENGINE_VIEW_ADVANCE, run_engine_profile,
@@ -22,10 +22,12 @@ use crate::{
         config::{Profile, ProposalPolicy, Role, Tuning},
         machine::{Generation, Inspection},
         testing::metric_total,
-        types::{ChainId, Context, PathLimits, TransactionBlockHeader, ViewProof},
+        types::{
+            Activity, Artifact, ChainId, Context, PathLimits, TransactionBlockHeader, ViewProof,
+        },
         wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig},
     },
-    types::{Height, Participant, View, ViewDelta},
+    types::{Attributable as _, Height, Participant, View, ViewDelta},
 };
 use commonware_codec::{Decode as _, Encode as _};
 use commonware_cryptography::{
@@ -644,72 +646,81 @@ fn n11_f2_finalizes_under_partition_and_heal() {
     });
 }
 
-/// Runs a cluster whose chain 5 is a payment chain, when `payments` is set, while producer five
-/// receives no data-plane traffic, so it never sees a DA vote for its own blocks, and returns the
-/// height chain 5 finalizes at every other node, once it passes `target` or `timeout` elapses.
-async fn finality_without_votes_at_the_producer(
-    context: &deterministic::Context,
-    payments: bool,
-    target: u64,
-    timeout: Duration,
-) -> u64 {
-    if payments {
-        let mut chain_limits = vec![PathLimits::new(2, 1); 6];
-        chain_limits[PAYMENT_PRODUCER] = PathLimits::new(0, 0);
-        let options = ClusterOptions {
-            chain_limits: Some(chain_limits),
-            payments: true,
-            ..ClusterOptions::new(94, 6)
-        };
-        finality_without_votes_at_producer::<Mock>(context, options, target, timeout).await
-    } else {
-        finality_without_votes_at_producer::<Suite>(
-            context,
-            ClusterOptions::new(94, 6),
-            target,
-            timeout,
-        )
-        .await
+const PAYMENT_PRODUCER: usize = 5;
+
+fn check_isolated_heights(heights: impl IntoIterator<Item = (usize, u64)>, ceiling: u64) {
+    for (node, height) in heights {
+        assert!(
+            height <= ceiling,
+            "observer {node} finalized chain 5 at {height} above {ceiling}"
+        );
     }
 }
 
-/// The producer of chain 5 in [`finality_without_votes_at_the_producer`].
-const PAYMENT_PRODUCER: usize = 5;
+#[test]
+#[should_panic(expected = "observer 1 finalized chain 5 at 3 above 2")]
+fn a_lagging_observer_cannot_hide_an_isolation_violation() {
+    check_isolated_heights([(0, 0), (1, 3), (2, 2)], UNCERTIFIED_WINDOW);
+}
 
-/// Runs [`finality_without_votes_at_the_producer`] over suite `S` with `options`.
-async fn finality_without_votes_at_producer<S: Fixture>(
+/// Cut all incoming data-plane links to chain 5's producer while the other chains advance.
+async fn finality_without_votes_at_the_producer(
     context: &deterministic::Context,
-    options: ClusterOptions,
-    target: u64,
+    payments: bool,
+    ceiling: u64,
     timeout: Duration,
-) -> u64 {
+) {
     const PRODUCER: usize = PAYMENT_PRODUCER;
-    let mut cluster = Cluster::<S>::new(context, options).await;
+    let mut options = ClusterOptions::new(94, 6);
+    if payments {
+        let mut limits = vec![PathLimits::new(2, 1); 6];
+        limits[PRODUCER] = PathLimits::new(0, 0);
+        options.chain_limits = Some(limits);
+        options.payments = true;
+    }
+    let mut cluster = Cluster::<Suite>::new(context, options).await;
+    let reporter = RecordingReporter::default();
     let others = (0..6).filter(|node| *node != PRODUCER).collect::<Vec<_>>();
-    cluster.start_all().await;
     for &node in &others {
+        cluster.start_one(node).await;
         cluster.block(Plane::Data, node, PRODUCER);
     }
+    cluster
+        .launch(LaunchSpec::new(PRODUCER).reporter(reporter.clone()))
+        .await;
+    cluster.await_ready(&cluster.all_nodes()).await;
     cluster.produce();
 
     let deadline = context.current() + timeout;
-    let mut finalized = 0;
-    while finalized <= target && context.current() < deadline {
+    let mut control = [0; PRODUCER];
+    while context.current() < deadline {
         context.sleep(Duration::from_secs(2)).await;
-        let mut lowest = u64::MAX;
+        let mut heights = [0; PRODUCER];
         for &node in &others {
             let inspection = cluster.inspect(node).await.expect("engine remains live");
-            let chain = inspection
-                .chain_progress()
-                .iter()
-                .find(|progress| progress.chain().get() == PRODUCER as u32)
-                .expect("chain 5 is tracked");
-            lowest = lowest.min(chain.finalized().get());
+            let chains = inspection.chain_progress();
+            heights[node] = chains[PRODUCER].finalized().get();
+            control[node] = chains[0].finalized().get();
         }
-        finalized = lowest;
+        check_isolated_heights(heights.into_iter().enumerate(), ceiling);
+    }
+    assert!(
+        control.iter().all(|h| *h > 0),
+        "chain 0 stalled: {control:?}"
+    );
+    assert!(!reporter.is_empty());
+    for activity in reporter.activities() {
+        if let Activity::ProtocolAccepted { artifact, .. } = activity
+            && let Artifact::DaVote(vote) = artifact.as_ref()
+        {
+            assert_eq!(
+                vote.signer().get() as usize,
+                PRODUCER,
+                "remote DA vote reached producer"
+            );
+        }
     }
     cluster.observe_finality(&others).await;
-    finalized
 }
 
 /// A node that lost a certificate before GST, and that peers no longer send, recovers it: a
@@ -808,10 +819,7 @@ const UNCERTIFIED_WINDOW: u64 = 2;
 fn payment_chain_stalls_when_its_producer_receives_no_vote() {
     let executor = DeterministicRunner::timed(Duration::from_secs(300));
     executor.start(|context| async move {
-        let finalized =
-            finality_without_votes_at_the_producer(&context, true, 0, Duration::from_secs(30))
-                .await;
-        assert_eq!(finalized, 0, "payment chain 5 finalized {finalized}");
+        finality_without_votes_at_the_producer(&context, true, 0, Duration::from_secs(30)).await;
     });
 }
 
@@ -822,17 +830,13 @@ fn payment_chain_stalls_when_its_producer_receives_no_vote() {
 fn chain_without_payments_stalls_when_its_producer_receives_no_vote() {
     let executor = DeterministicRunner::timed(Duration::from_secs(300));
     executor.start(|context| async move {
-        let finalized = finality_without_votes_at_the_producer(
+        finality_without_votes_at_the_producer(
             &context,
             false,
             UNCERTIFIED_WINDOW,
             Duration::from_secs(15),
         )
         .await;
-        assert!(
-            finalized <= UNCERTIFIED_WINDOW,
-            "chain 5 finalized {finalized} without certificates"
-        );
     });
 }
 
