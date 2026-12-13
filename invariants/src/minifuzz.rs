@@ -18,7 +18,7 @@
 //!
 //! ```ignore
 //! Builder::default()
-//!     .with_reproduce("0x000000000000002a0000002a")
+//!     .with_reproduce("0x000000000000002a0000002a00000040")
 //!     .test(|u| {
 //!         // same test body
 //!         Ok(())
@@ -49,6 +49,27 @@
 //! consider the *invariants* you want your code to satisfy. This both helps in
 //! understanding and implementing your code, but also in more effectively testing
 //! it.
+//!
+//! # How samples are drawn
+//!
+//! A test reads its input from a sample of bytes, and what a search finds follows from how those
+//! bytes are chosen:
+//!
+//! - The first case gets a long sample. After that, a sample is as long as the most that a case
+//!   has read. A case reads zeros past the end of its sample, so one that reads to the end is run
+//!   again on the same sample, extended. A test that always reads to the end, taking the length
+//!   of its input as its size, gets lengths spread over orders of magnitude instead.
+//! - Every sample is drawn afresh, and half are left random. The others are edited to hold what
+//!   random bytes seldom do: runs of zero bits and of one bits, which put values at the ends of
+//!   their range, runs of odd bytes, which make collections long, and copies of one stretch onto
+//!   another, which make values equal.
+//! - The first 8 bytes of a sample are not random. They step through their range from one
+//!   sample to the next, so that the first choices a test makes, such as which operation to run,
+//!   have each been made within a few times as many cases as there are choices.
+//!
+//! A sample is made without knowing the ranges that its bytes will be read into. A value drawn
+//! with `int_in_range` therefore takes the lowest value of its range often, but the highest
+//! often only if the range spans a power of two.
 
 use arbitrary::Unstructured;
 use commonware_formatting::from_hex;
@@ -86,50 +107,71 @@ fn try_catch<T>(f: impl FnOnce() -> T + UnwindSafe) -> Result<T, Error> {
     })
 }
 
+/// One independent run of samples: branch `index` of a seed draws `index + 1` samples, of `len`
+/// bytes each if that is known to be as much as a case reads.
 #[derive(Copy, Clone)]
 struct Branch {
-    seed: u32,
-    thread: u32,
-    size: u32,
+    seed: u64,
+    index: u32,
+    len: u32,
 }
 
 impl Branch {
     const fn new(seed: u64) -> Self {
         Self {
-            seed: (seed >> 32) as u32,
-            thread: seed as u32,
-            size: 0,
+            seed,
+            index: 0,
+            len: 0,
         }
     }
 
     fn try_from_hex(s: &str) -> Option<Self> {
-        let bytes: [u8; 12] = from_hex(s)?.try_into().ok()?;
-        let seed = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-        let thread = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        let size = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        Some(Self { seed, thread, size })
+        let bytes: [u8; 16] = from_hex(s)?.try_into().ok()?;
+        let (seed, rest) = bytes.split_first_chunk()?;
+        let (index, len) = rest.split_first_chunk()?;
+        Some(Self {
+            seed: u64::from_be_bytes(*seed),
+            index: u32::from_be_bytes(*index),
+            len: u32::from_be_bytes(len.try_into().ok()?),
+        })
     }
 
     fn from_hex(s: &str) -> Self {
-        Self::try_from_hex(s).expect("invalid MINIFUZZ_BRANCH hex format (expected 24 hex chars)")
+        Self::try_from_hex(s).expect("invalid MINIFUZZ_BRANCH hex format (expected 32 hex chars)")
     }
 
-    const fn next(self) -> Self {
+    fn next(self, len: usize) -> Self {
         Self {
             seed: self.seed,
-            thread: self.thread.wrapping_add(1),
-            size: self.size.saturating_add(1),
+            index: self.index.saturating_add(1),
+            len: len.try_into().unwrap_or(u32::MAX),
         }
     }
 
-    const fn rng_seed(self) -> u64 {
-        (self.seed as u64) << 32 | self.thread as u64
+    /// Every branch of every seed draws from its own stream.
+    fn rng(self) -> ChaCha8Rng {
+        let mut rng = ChaCha8Rng::seed_from_u64(self.seed);
+        rng.set_stream(self.index.into());
+        rng
+    }
+
+    /// A stream that all the branches of a seed share.
+    fn shared_rng(self) -> ChaCha8Rng {
+        let mut rng = ChaCha8Rng::seed_from_u64(self.seed);
+        rng.set_stream(u64::MAX);
+        rng
+    }
+
+    /// The number of samples that the branches before this one draw.
+    const fn start(self) -> u64 {
+        let index = self.index as u64;
+        index * (index + 1) / 2
     }
 }
 
 impl std::fmt::Display for Branch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "0x{:08x}{:08x}{:08x}", self.seed, self.thread, self.size)
+        write!(f, "0x{:016x}{:08x}{:08x}", self.seed, self.index, self.len)
     }
 }
 
@@ -146,33 +188,103 @@ use std::num::Saturating;
 const DIVISOR: usize = 1000;
 const ADD_BYTES_COEFFS: [Saturating<usize>; 3] =
     [Saturating(100), Saturating(1000), Saturating(8000)];
-const MODIFY_PREFIX_NUMERATOR: usize = 100;
-const MODIFY_PREFIX_MIN_BYTES: usize = 8;
-const COPY_PORTION_NUMERATOR: usize = 50;
 
-const STRATEGY_WEIGHTS: [u32; 6] = [200, 20, 10, 50, 10, 200];
+/// The words that open a sample, where a test makes its first choices, such as which operation
+/// to run. Each steps by its own irrational fraction of its range from one sample to the next,
+/// the golden ratio and the square root of three, which covers the choices evenly where random
+/// words would leave some out for a long time.
+const HEAD_STEPS: [u32; 2] = [0x9E37_79B9, 0xBB67_AE85];
+const HEAD_BYTES: usize = 4 * HEAD_STEPS.len();
+
+/// Samples grow past this size only when a case reports that it ran out of data.
+const MAX_BUF_SIZE: usize = 1 << 13;
+
+/// One sample in this many is saturated from end to end, its head included.
+const SATURATED: u64 = 8;
 
 struct Sampler {
     rng: ChaCha8Rng,
     buf: Vec<u8>,
     count: i64,
-    last_bytes_used: usize,
+    /// Whether this is the first sample of a search, when nothing is known of how much a case
+    /// reads.
+    first: bool,
+    /// The length to extend the last sample to, if its case ran out of data. The case is run
+    /// again on the same sample, with more to read.
+    retry: Option<usize>,
+    /// One more than the most that a case has read of a sample it did not finish, or 0 if every
+    /// case has finished its sample. A case reads zeros past the end of its sample, so finishing
+    /// one reveals nothing about how much it wanted.
+    enough: usize,
+    /// What the last case read.
+    last: Vec<u8>,
+    /// The words that open the next sample.
+    head: [u32; 2],
+    /// The number of samples drawn before the next one, in this branch and the ones before it.
+    drawn: u64,
+    /// Whether the last sample was saturated from end to end.
+    saturated: bool,
 }
 
 impl Sampler {
     fn new_with_buf(branch: Branch, mut buf: Vec<u8>) -> Self {
         buf.clear();
-        let rng = ChaCha8Rng::seed_from_u64(branch.rng_seed());
+        // The head carries on from where the branch before this one left it. It does not step
+        // for a sample that is saturated over it.
+        let drawn = branch.start();
+        let steps = (drawn - drawn / SATURATED) as u32;
+        let mut shared = branch.shared_rng();
+        let head = HEAD_STEPS.map(|step| shared.next_u32().wrapping_add(step.wrapping_mul(steps)));
         Self {
-            rng,
+            rng: branch.rng(),
             buf,
-            count: branch.size.into(),
-            last_bytes_used: 0,
+            count: branch.index.into(),
+            first: branch.index == 0,
+            retry: None,
+            enough: branch.len as usize,
+            last: Vec::new(),
+            head,
+            drawn,
+            saturated: false,
         }
     }
 
-    const fn set_bytes_used(&mut self, used: usize) {
-        self.last_bytes_used = used;
+    /// Opens the sample with the head.
+    fn write_head(&mut self) {
+        for (bytes, word) in self.buf.chunks_mut(4).zip(self.head) {
+            bytes.copy_from_slice(&word.to_le_bytes()[..bytes.len()]);
+        }
+    }
+
+    fn step_head(&mut self) {
+        for (word, step) in self.head.iter_mut().zip(HEAD_STEPS) {
+            *word = word.wrapping_add(step);
+        }
+    }
+
+    /// Records how much of the last sample its case left unread.
+    fn set_remaining(&mut self, remaining: usize) {
+        let used = self.buf.len() - remaining;
+        self.last.clear();
+        self.last.extend_from_slice(&self.buf[..used]);
+        if remaining > 0 {
+            self.enough = self.enough.max(used + 1);
+        } else if self.enough > 0 && self.buf.len() < MAX_BUF_SIZE {
+            self.retry = Some(MAX_BUF_SIZE);
+        }
+    }
+
+    /// Records that the last case failed for want of data.
+    fn set_starved(&mut self) {
+        self.retry = Some(if self.buf.len() < MAX_BUF_SIZE {
+            MAX_BUF_SIZE
+        } else {
+            let size = Saturating(self.buf.len());
+            let more = ADD_BYTES_COEFFS[0] * size * size
+                + ADD_BYTES_COEFFS[1] * size
+                + ADD_BYTES_COEFFS[2];
+            self.buf.len() + more.0 / DIVISOR
+        });
     }
 
     fn new(branch: Branch) -> Self {
@@ -184,122 +296,135 @@ impl Sampler {
         *self = Self::new_with_buf(branch, buf)
     }
 
-    fn strategy_add_bytes(&mut self, force: bool) {
-        const MAX_BUF_SIZE: usize = 1 << 13; // 8KB cap
-        if !force && self.buf.len() >= MAX_BUF_SIZE {
-            return;
-        }
-        let size = self.buf.len();
-        let size = Saturating(size);
-        let num_bytes =
-            (ADD_BYTES_COEFFS[0] * size * size + ADD_BYTES_COEFFS[1] * size + ADD_BYTES_COEFFS[2])
-                .0
-                / DIVISOR;
-        let new_size = if force {
-            self.buf.len() + num_bytes
-        } else {
-            (self.buf.len() + num_bytes).min(MAX_BUF_SIZE)
+    /// Picks a stretch of the sample past its head, of a length spread evenly over orders of
+    /// magnitude. It is empty if the sample has nothing past its head.
+    fn stretch(&mut self) -> std::ops::Range<usize> {
+        let Some(body) = self.buf.len().checked_sub(HEAD_BYTES + 1) else {
+            return 0..0;
         };
-        let start = self.buf.len();
-        self.buf.resize(new_size, 0);
-        self.rng.fill_bytes(&mut self.buf[start..]);
+        let max = (body + 1) >> (self.rng.next_u32() % ((body + 1).ilog2() + 1));
+        let len = 1 + self.rng.next_u32() as usize % max;
+        let start = HEAD_BYTES + self.rng.next_u32() as usize % (body + 2 - len);
+        start..start + len
     }
 
-    fn strategy_modify_prefix(&mut self) {
-        if self.buf.is_empty() {
+    /// Copies onto a stretch from elsewhere in the sample, so that values that the two cover are
+    /// equal. They are only if they line up, which they do if the copy moves them by a multiple
+    /// of their size: it moves them by a multiple of a power of two.
+    fn copy(&mut self, stretch: std::ops::Range<usize>) {
+        let unit = 1 << (self.rng.next_u32() % 6);
+        let first = stretch.start % unit;
+        let Some(room) = self.buf.len().checked_sub(first + stretch.len()) else {
+            return;
+        };
+        // Every place a multiple of the unit away, but for the stretch itself.
+        let places = room / unit;
+        if places == 0 {
             return;
         }
-        let max_by_proportion = self.buf.len() * MODIFY_PREFIX_NUMERATOR / DIVISOR;
-        let prefix_len = max_by_proportion
-            .max(MODIFY_PREFIX_MIN_BYTES)
-            .min(self.buf.len());
-        self.rng.fill_bytes(&mut self.buf[..prefix_len]);
-    }
-
-    fn strategy_copy_portion(&mut self) {
-        if self.buf.len() < 2 {
-            return;
+        let mut place = self.rng.next_u32() as usize % places;
+        if first + place * unit >= stretch.start {
+            place += 1;
         }
-        let portion_size = (self.buf.len() * COPY_PORTION_NUMERATOR / DIVISOR).max(1);
-        let portion_size = portion_size.min(self.buf.len() / 2);
-        let src_start = (self.rng.next_u32() as usize) % (self.buf.len() - portion_size + 1);
-        let dst_start = (self.rng.next_u32() as usize) % (self.buf.len() - portion_size + 1);
+        let start = first + place * unit;
         self.buf
-            .copy_within(src_start..src_start + portion_size, dst_start);
+            .copy_within(start..start + stretch.len(), stretch.start);
     }
 
-    fn strategy_clear_non_prefix(&mut self) {
-        let prefix_len = MODIFY_PREFIX_MIN_BYTES.min(self.buf.len());
-        if prefix_len >= self.buf.len() {
+    /// Breaks a stretch into runs, and sets the bits of each run all to zero, all to one, or
+    /// leaves them. A value that a run covers is the least or the most of its range, and a value
+    /// that a run ends in is close to one of them.
+    ///
+    /// Half as often, a run has only the lowest bit of each of its bytes set, which is the bit
+    /// that a yes or no is read from. Whatever asks whether to go on is told to, as in a run of
+    /// ones, but the values in between still differ.
+    fn saturate(&mut self, mut stretch: std::ops::Range<usize>) {
+        if stretch.is_empty() {
             return;
         }
-        let start = prefix_len + (self.rng.next_u32() as usize) % (self.buf.len() - prefix_len);
-        let len = ((self.rng.next_u32() as usize) % (self.buf.len() - start)).max(1);
-        self.buf[start..start + len].fill(0);
-    }
-
-    fn strategy_arithmetic_non_prefix(&mut self) {
-        let prefix_len = MODIFY_PREFIX_MIN_BYTES.min(self.buf.len());
-        if prefix_len >= self.buf.len() {
-            return;
-        }
-        let start = prefix_len + (self.rng.next_u32() as usize) % (self.buf.len() - prefix_len);
-        let len = ((self.rng.next_u32() as usize) % (self.buf.len() - start)).max(1);
-        let delta = self.rng.next_u32() as u8;
-        for b in &mut self.buf[start..start + len] {
-            *b = b.wrapping_add(delta);
-        }
-    }
-
-    fn pick_strategy(&mut self) -> u32 {
-        let mut weights = STRATEGY_WEIGHTS;
-
-        // If we have lots of unused bytes, reduce add_bytes weight (indices 4 and 5)
-        let unused = self.buf.len().saturating_sub(self.last_bytes_used);
-        if unused > 64 {
-            weights[4] = 0; // Don't grow if we have plenty of unused bytes
-            weights[5] = 0;
-        } else if unused > 16 {
-            weights[4] /= 4; // Reduce growth rate
-            weights[5] /= 4;
-        }
-
-        // If buffer is small, favor modify_prefix more
-        if self.buf.len() <= 16 {
-            weights[0] = weights[0].saturating_mul(2);
-        }
-
-        let total: u32 = weights.iter().sum();
-        if total == 0 {
-            return 0; // Fallback to modify_prefix
-        }
-        let mut choice = self.rng.next_u32() % total;
-        for (i, &w) in weights.iter().enumerate() {
-            if choice < w {
-                return i as u32;
+        // Runs are of any length up to twice that of the stretch, so that some cover all of it.
+        let longest = 1 << (self.rng.next_u32() % (stretch.len().ilog2() + 2));
+        // A run that the bytes before the stretch end in goes on into it.
+        let mut kind = match stretch.start.checked_sub(1).map(|before| self.buf[before]) {
+            Some(0x00) => 0,
+            Some(0xFF) => 2,
+            _ => self.rng.next_u32() % 6,
+        };
+        while !stretch.is_empty() {
+            let run = 1 + self.rng.next_u32() as usize % longest;
+            let run = stretch.start..stretch.end.min(stretch.start + run);
+            stretch.start = run.end;
+            match kind {
+                0 | 1 => self.buf[run].fill(0x00),
+                2 | 3 => self.buf[run].fill(0xFF),
+                4 => self.buf[run].iter_mut().for_each(|byte| *byte |= 1),
+                _ => {}
             }
-            choice -= w;
+            kind = self.rng.next_u32() % 6;
         }
-        0
     }
 
     /// The reason this isn't in an impl Iterator is because of lifetimes.
     fn next(&mut self) -> Option<&[u8]> {
+        // A retry belongs to the sample it extends, so it does not count as one of the branch's.
+        if let Some(len) = self.retry.take() {
+            let kept = self.buf.len();
+            self.buf.resize(len, 0);
+            self.rng.fill_bytes(&mut self.buf[kept..]);
+            // More of a saturated sample is saturated too. That is how a collection that goes on
+            // for as long as its bytes say gets long.
+            if self.saturated {
+                self.saturate(kept..len);
+            }
+            return Some(self.buf.as_slice());
+        }
+
         if self.count < 0 {
             return None;
         }
         self.count -= 1;
 
-        if self.buf.is_empty() {
-            self.strategy_add_bytes(false);
+        let len = if self.enough > 0 {
+            self.enough
+        } else if std::mem::take(&mut self.first) {
+            MAX_BUF_SIZE
         } else {
-            match self.pick_strategy() {
-                0 => self.strategy_modify_prefix(),
-                1 => self.strategy_copy_portion(),
-                2 => self.strategy_clear_non_prefix(),
-                3 => self.strategy_arithmetic_non_prefix(),
-                _ => self.strategy_add_bytes(false),
+            // A test that reads whatever it is given takes the length as its size. Nothing says
+            // which sizes matter, so spread them evenly over orders of magnitude, from 8 bytes up.
+            let max = MAX_BUF_SIZE >> (self.rng.next_u32() % (MAX_BUF_SIZE.ilog2() - 2));
+            self.rng.next_u32() as usize % (max + 1)
+        };
+        self.buf.resize(len, 0);
+        self.rng.fill_bytes(&mut self.buf);
+        self.write_head();
+        // Half of the samples stay random. The others are edited, four times on average, to hold
+        // what random bytes seldom do.
+        if self.rng.next_u32() % 2 == 1 {
+            loop {
+                let stretch = self.stretch();
+                if self.rng.next_u32() % 2 == 1 {
+                    self.copy(stretch);
+                } else {
+                    self.saturate(stretch);
+                }
+                if self.rng.next_u32().is_multiple_of(4) {
+                    break;
+                }
             }
+        }
+        // The edits leave the head alone, so that it covers the first choices of a test. For
+        // those to take the values at the ends of their range too, some samples are saturated
+        // from end to end. They come at fixed places, so that the head can step past them.
+        self.saturated = self.drawn % SATURATED == SATURATED - 1;
+        if self.saturated {
+            self.saturate(0..self.buf.len());
+        } else {
+            self.step_head();
+        }
+        self.drawn += 1;
+        // A sample that starts with all that the last case read would repeat that case.
+        while !self.last.is_empty() && self.buf.starts_with(&self.last) {
+            self.rng.fill_bytes(&mut self.buf);
         }
 
         Some(self.buf.as_slice())
@@ -414,7 +539,6 @@ impl Builder {
                 if past_min && past_limit {
                     break 'search;
                 }
-                let sample_len = sample.len();
                 let started = Instant::now();
                 let result = try_catch(AssertUnwindSafe(|| {
                     let mut u = Unstructured::new(sample);
@@ -427,21 +551,21 @@ impl Builder {
                         panic!("failure ({ENV_VAR} = {branch}):\n{e}")
                     }
                     Ok((Err(arbitrary::Error::NotEnoughData), _)) => {
-                        sampler.strategy_add_bytes(true);
+                        sampler.set_starved();
                     }
                     Ok((Err(arbitrary::Error::IncorrectFormat), remaining)) => {
-                        sampler.set_bytes_used(sample_len - remaining);
+                        sampler.set_remaining(remaining);
                     }
                     Ok((Err(e), _)) => {
                         panic!("failure ({ENV_VAR} = {branch}) (while sampling):\n{e}")
                     }
                     Ok((Ok(()), remaining)) => {
-                        sampler.set_bytes_used(sample_len - remaining);
+                        sampler.set_remaining(remaining);
                         tries += 1;
                     }
                 }
             }
-            branch = branch.next();
+            branch = branch.next(sampler.enough);
             sampler.switch(branch);
         }
         eprintln!("failed to find, final: {}", branch);
@@ -455,8 +579,30 @@ pub fn test(s: impl FnMut(&mut arbitrary::Unstructured<'_>) -> Result<(), arbitr
 
 #[cfg(test)]
 mod tests {
-    use arbitrary::Unstructured;
+    use arbitrary::{Arbitrary, Unstructured};
     use rstest::rstest;
+    use std::{
+        collections::{HashSet, VecDeque},
+        hash::Hash,
+        panic::{AssertUnwindSafe, catch_unwind},
+    };
+
+    const SEEDS: u64 = 32;
+
+    /// Counts the seeds, out of [SEEDS], whose search makes `property` fail within `limit` cases.
+    fn found(limit: u64, property: impl Fn(&mut Unstructured<'_>) -> arbitrary::Result<()>) -> u64 {
+        (0..SEEDS)
+            .filter(|&seed| {
+                catch_unwind(AssertUnwindSafe(|| {
+                    super::Builder::default()
+                        .with_search_limit(limit)
+                        .with_seed(seed)
+                        .test(&property)
+                }))
+                .is_err()
+            })
+            .count() as u64
+    }
 
     #[derive(Debug)]
     enum Plan {
@@ -505,16 +651,265 @@ mod tests {
             });
     }
 
+    /// A ring buffer whose head wraps one step late, checked against a model.
+    ///
+    /// Almost any long and varied run of pushes and pops fails, so random data finds this in a
+    /// case or two: what is measured is how soon a test that draws a lot is given real data.
+    #[rstest]
+    fn search_ring(#[values(4, 16, 64)] capacity: usize) {
+        let found = found(16, |u| {
+            let (mut ring, mut head, mut len) = (vec![0u8; capacity], 0, 0);
+            let mut model = VecDeque::new();
+            for _ in 0..u.int_in_range(0..=8 * capacity)? {
+                if u.arbitrary()? {
+                    let value = u.arbitrary()?;
+                    if len < capacity {
+                        ring[(head + len) % capacity] = value;
+                        len += 1;
+                        model.push_back(value);
+                    }
+                } else {
+                    let popped = (len > 0).then(|| {
+                        let value = ring[head % capacity];
+                        head = if head == capacity { 0 } else { head + 1 };
+                        len -= 1;
+                        value
+                    });
+                    assert_eq!(popped, model.pop_front());
+                }
+            }
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A vector that must not be too long, drawn as vectors usually are, an item at a time for as
+    /// long as another byte says to go on.
+    ///
+    /// Random data makes it `len` long once in `2^len` cases: what is measured is whether a case
+    /// that reads past the end of its sample is run again with more to read.
+    #[rstest]
+    fn search_vector(#[values(3, 6)] len: usize) {
+        let found = found(1024, |u| {
+            assert!(u.arbitrary::<Vec<u64>>()?.len() < len);
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A set of keys with room for only so many, which leaves out whichever come after.
+    ///
+    /// The keys are drawn as a vector usually is, so random data draws 17 of them about once in
+    /// 2^17 cases: what is measured is whether the items of a long collection differ from one
+    /// another.
+    #[rstest]
+    fn search_set(#[values(4, 16)] room: usize) {
+        let found = found(1024, |u| {
+            let keys: Vec<u64> = u.arbitrary()?;
+            let mut set = Vec::new();
+            for key in &keys {
+                if !set.contains(key) && set.len() < room {
+                    set.push(*key);
+                }
+            }
+            assert_eq!(set.len(), keys.iter().collect::<HashSet<_>>().len());
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A sum over a vector, taken a few items at a time, that drops a last item left on its own
+    /// after two full steps or more.
+    ///
+    /// The vector is drawn as vectors usually are, so random data makes it long enough for a step
+    /// of 8 about once in 2^17 cases: what is measured is how long the collections that a test
+    /// draws get.
+    #[rstest]
+    fn search_sum(#[values(2, 4, 8)] step: usize) {
+        let found = found(1024, |u| {
+            let items: Vec<u32> = u.arbitrary()?;
+            let steps = items.chunks_exact(step);
+            let rest = steps.remainder();
+            let mut sum: u64 = steps.flatten().map(|&item| u64::from(item)).sum();
+            if items.len() < 2 * step || rest.len() != 1 {
+                sum += rest.iter().map(|&item| u64::from(item)).sum::<u64>();
+            }
+            assert_eq!(sum, items.iter().map(|&item| u64::from(item)).sum());
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// A set of intervals that merges those that overlap, but not those that only touch.
+    ///
+    /// It fails only when one interval ends where another starts, and random ends of 16 bits or
+    /// more all but never agree: what is measured is how often two of the values that a test
+    /// draws are equal.
     #[test]
-    #[should_panic(expected = "MINIFUZZ_BRANCH = 0x")]
+    fn search_intervals() {
+        fn intervals<T: for<'a> Arbitrary<'a> + Ord + Copy>(
+            u: &mut Unstructured<'_>,
+        ) -> arbitrary::Result<()> {
+            let mut set: Vec<(T, T)> = Vec::new();
+            for _ in 0..u.int_in_range(1..=8)? {
+                let (a, b): (T, T) = u.arbitrary()?;
+                let (mut start, mut end) = (a.min(b), a.max(b));
+                if start == end {
+                    continue;
+                }
+                set.retain(|&(s, e)| {
+                    let apart = s >= end || start >= e;
+                    if !apart {
+                        start = start.min(s);
+                        end = end.max(e);
+                    }
+                    apart
+                });
+                set.push((start, end));
+                set.sort();
+            }
+            assert!(set.windows(2).all(|pair| pair[0].1 < pair[1].0));
+            Ok(())
+        }
+        let found = [
+            found(1024, intervals::<u8>),
+            found(1024, intervals::<u16>),
+            found(1024, intervals::<u32>),
+            found(1024, intervals::<u64>),
+        ];
+        assert!(
+            found.iter().all(|&found| found >= SEEDS * 3 / 4),
+            "found with {found:?} of {SEEDS} seeds"
+        );
+    }
+
+    /// An addition of four limbs that drops the carry out of adding the carry in.
+    ///
+    /// It fails only when two limbs sum to the most a limb holds while a carry comes in, which
+    /// random limbs of 16 bits or more all but never do: what is measured is how often the values
+    /// that a test draws sit at the ends of their range.
+    #[test]
+    fn search_carry() {
+        fn carry<T: for<'a> Arbitrary<'a> + Into<u128> + Copy>(
+            u: &mut Unstructured<'_>,
+        ) -> arbitrary::Result<()> {
+            let bits = 8 * size_of::<T>();
+            let (a, b): ([T; 4], [T; 4]) = u.arbitrary()?;
+            let sum = |lossy| {
+                let mut carry = 0;
+                std::array::from_fn::<u128, 4, _>(|i| {
+                    let sum = a[i].into() + b[i].into();
+                    let limb = sum + carry;
+                    carry = if lossy { sum } else { limb } >> bits;
+                    limb & ((1 << bits) - 1)
+                })
+            };
+            assert_eq!(sum(true), sum(false));
+            Ok(())
+        }
+        let found = [
+            found(1024, carry::<u8>),
+            found(1024, carry::<u16>),
+            found(1024, carry::<u32>),
+            found(1024, carry::<u64>),
+        ];
+        assert!(
+            found.iter().all(|&found| found >= SEEDS * 3 / 4),
+            "found with {found:?} of {SEEDS} seeds"
+        );
+    }
+
+    /// One byte of those a test draws has to take one value: the first of a kilobyte, one in the
+    /// middle, or the last.
+    ///
+    /// Random data finds this within 1024 cases 49 times in 50: what is measured is whether what a
+    /// case reads varies from case to case all the way to its end.
+    #[rstest]
+    fn search_needle(#[values(0, 512, 1023)] offset: usize) {
+        let found = found(1024, |u| {
+            assert_ne!(u.bytes(1024)?[offset], 42);
+            Ok(())
+        });
+        assert!(
+            found >= SEEDS * 3 / 4,
+            "found with {found} of {SEEDS} seeds"
+        );
+    }
+
+    /// The operations of a plan, chosen alone or behind another choice, all have to be run.
+    ///
+    /// Random data takes about `n ln n` cases to have made each of `n` choices, and many more
+    /// with one seed or another: what is measured is how evenly the first choices that a test
+    /// makes are covered.
+    #[test]
+    fn covers_choices() {
+        #[derive(Arbitrary, PartialEq, Eq, Hash)]
+        enum Operation {
+            A,
+            B,
+            C,
+            D,
+            E,
+            F,
+            G,
+        }
+        #[derive(Arbitrary, PartialEq, Eq, Hash)]
+        enum Plan {
+            A(Operation),
+            B(Operation),
+            C(Operation),
+            D(Operation),
+            E(Operation),
+        }
+        fn seen<T: for<'a> Arbitrary<'a> + Eq + Hash>(seed: u64, limit: u64) -> usize {
+            let mut seen = HashSet::new();
+            super::Builder::default()
+                .with_search_limit(limit)
+                .with_seed(seed)
+                .test(|u| {
+                    seen.insert(u.arbitrary::<T>()?);
+                    Ok(())
+                });
+            seen.len()
+        }
+        for seed in 0..SEEDS {
+            assert_eq!(seen::<Operation>(seed, 3 * 7), 7);
+            assert_eq!(seen::<Plan>(seed, 4 * 35), 35);
+        }
+    }
+
+    #[test]
     fn reproduce_failure() {
-        super::Builder::default()
-            .with_reproduce("0x0000000000000000000000a0")
-            .test(|u| {
-                let v: u8 = u.arbitrary()?;
-                assert_ne!(v, 42);
-                Ok(())
-            });
+        let failure = |builder: super::Builder| {
+            let panic = catch_unwind(|| {
+                builder.with_search_limit(10_000).test(|u| {
+                    let v: u8 = u.arbitrary()?;
+                    assert_ne!(v, 42);
+                    Ok(())
+                })
+            })
+            .unwrap_err();
+            *panic.downcast::<String>().unwrap()
+        };
+        let found = failure(super::Builder::default().with_seed(0));
+        let (_, token) = found.split_once("MINIFUZZ_BRANCH = ").unwrap();
+        let (token, _) = token.split_once(')').unwrap();
+        assert_eq!(
+            failure(super::Builder::default().with_reproduce(token)),
+            found
+        );
     }
 
     #[test]
