@@ -141,7 +141,7 @@ pub mod db;
 pub mod probe;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The output of a successful [`Application::prepare`] or [`Application::propose`] call.
 pub struct Proposed<A: Application<E>, E> {
