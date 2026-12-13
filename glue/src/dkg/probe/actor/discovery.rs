@@ -588,7 +588,9 @@ mod tests {
                 Coding,
                 types::{CodedBlock, coding_config_for_participants},
             },
-            scheme::bls12381_threshold::vrf::Scheme as ThresholdScheme,
+            scheme::bls12381_threshold::vrf::{
+                CertificateVerifier as ThresholdVerifier, Scheme as ThresholdScheme,
+            },
             types::{Finalization, Finalize, Proposal},
         },
         types::{Epoch, Height, Round, View, coding::Commitment},
@@ -770,7 +772,7 @@ mod tests {
         let runner = deterministic::Runner::timed(Duration::from_secs(5));
         runner.start(|mut context| async move {
             let fixture = threshold_fixture(&mut context);
-            let verifier = TestThresholdScheme::certificate_verifier(
+            let verifier = ThresholdVerifier::<MinPk>::new(
                 THRESHOLD_NAMESPACE,
                 *fixture.verifier.identity(),
             );
@@ -927,7 +929,7 @@ mod tests {
         let runner = deterministic::Runner::timed(Duration::from_secs(5));
         runner.start(|mut context| async move {
             let fixture = threshold_fixture(&mut context);
-            let verifier = TestThresholdScheme::certificate_verifier(
+            let verifier = ThresholdVerifier::<MinPk>::new(
                 THRESHOLD_NAMESPACE,
                 *fixture.verifier.identity(),
             );

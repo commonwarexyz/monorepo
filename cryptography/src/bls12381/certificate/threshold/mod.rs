@@ -732,22 +732,6 @@ macro_rules! impl_certificate_bls12381_threshold {
                 })
             }
 
-            /// Creates a lightweight verifier that only checks recovered certificates.
-            ///
-            /// It is built from the group key alone, so it is not a scheme: it names no
-            /// participant and verifies no partial signature.
-            pub fn certificate_verifier(
-                namespace: &[u8],
-                identity: V::Public,
-            ) -> CertificateVerifier<V> {
-                CertificateVerifier {
-                    generic: $crate::bls12381::certificate::threshold::GenericCertificateVerifier::new(
-                        namespace,
-                        identity,
-                    ),
-                }
-            }
-
             /// Returns the public identity of the committee (constant across reshares).
             pub fn identity(&self) -> &V::Public {
                 self.generic.identity()
@@ -777,7 +761,8 @@ macro_rules! impl_certificate_bls12381_threshold {
         ///   CertificateVerifier   yes       no      no
         /// ```
         ///
-        /// Build one with [`Scheme::certificate_verifier`].
+        /// It is a lightweight verifier that only checks recovered certificates. It names no
+        /// participant and verifies no partial signature.
         #[derive(Clone, Debug)]
         pub struct CertificateVerifier<V: $crate::bls12381::primitives::variant::Variant> {
             /// The group key and the namespace certificates are verified under.
@@ -785,6 +770,19 @@ macro_rules! impl_certificate_bls12381_threshold {
         }
 
         impl<V: $crate::bls12381::primitives::variant::Variant> CertificateVerifier<V> {
+            /// Creates a verifier of the certificates recovered under `identity`.
+            ///
+            /// * `namespace`: base namespace for domain separation
+            /// * `identity`: public identity of the committee (constant across reshares)
+            pub fn new(namespace: &[u8], identity: V::Public) -> Self {
+                Self {
+                    generic: $crate::bls12381::certificate::threshold::GenericCertificateVerifier::new(
+                        namespace,
+                        identity,
+                    ),
+                }
+            }
+
             /// Returns the public identity of the committee (constant across reshares).
             pub const fn identity(&self) -> &V::Public {
                 self.generic.identity()
@@ -1687,8 +1685,7 @@ mod tests {
 
         // Create a certificate-only verifier using the identity from the polynomial
         let identity = polynomial.public();
-        let cert_verifier =
-            Scheme::<ed25519::PublicKey, V>::certificate_verifier(NAMESPACE, *identity);
+        let cert_verifier = scheme::CertificateVerifier::<V>::new(NAMESPACE, *identity);
 
         assert_eq!(cert_verifier.identity(), identity);
 
@@ -1724,10 +1721,7 @@ mod tests {
             &Sequential,
         ));
         let (unrelated, _, _) = setup_signers::<V>(&mut rng, 4);
-        let stranger = Scheme::<ed25519::PublicKey, V>::certificate_verifier(
-            NAMESPACE,
-            *unrelated[0].identity(),
-        );
+        let stranger = scheme::CertificateVerifier::<V>::new(NAMESPACE, *unrelated[0].identity());
         assert!(!stranger.verify_certificate::<_, Sha256Digest>(
             &mut rng,
             subject,

@@ -149,7 +149,7 @@ fn main() {
             let public =
                 <MinSig as Variant>::Public::decode(network).expect("Network not well-formed");
             let namespace = union(APPLICATION_NAMESPACE, CONSENSUS_SUFFIX);
-            verifiers.insert(public, Scheme::certificate_verifier(&namespace, public));
+            verifiers.insert(public, CertificateVerifier::new(&namespace, public));
             blocks.insert(public, HashMap::new());
             finalizations.insert(public, BTreeMap::new());
         }

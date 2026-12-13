@@ -434,7 +434,7 @@ where
             directory: Unit,
         },
         floor: plan.floor().cloned(),
-        verifier: Scheme::certificate_verifier(NAMESPACE, *genesis.output.public().public()),
+        verifier: CertificateVerifier::new(NAMESPACE, *genesis.output.public().public()),
         genesis: genesis.clone(),
         strategy: Sequential,
         blocker: oracle,

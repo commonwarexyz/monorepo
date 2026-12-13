@@ -7308,7 +7308,10 @@ mod tests {
             let (mailbox, _buffer, resolver, _handle) = start_standard_actor(
                 context.child("validator"),
                 "group-key-verifier",
-                ConstantProvider::new(S::certificate_verifier(NAMESPACE, *schemes[0].identity())),
+                ConstantProvider::new(bls12381_threshold_vrf::CertificateVerifier::<V>::new(
+                    NAMESPACE,
+                    *schemes[0].identity(),
+                )),
                 application.clone(),
                 Some(RecordingBuffer::default()),
                 Start::Genesis(genesis),

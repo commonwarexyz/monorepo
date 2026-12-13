@@ -102,6 +102,7 @@ type Qmdb<E> =
     fixed::Db<mmr::Family, E, sha256::Digest, sha256::Digest, Sha256, TwoCap, Sequential>;
 type Database<E> = Shared<Qmdb<E>>;
 type Scheme = simplex::scheme::bls12381_threshold::vrf::Scheme<ed25519::PublicKey, MinPk>;
+type CertificateVerifier = simplex::scheme::bls12381_threshold::vrf::CertificateVerifier<MinPk>;
 type MarshalVariant = Standard<Block>;
 type Marshal = MarshalMailbox<Scheme, MarshalVariant>;
 type PublicKey = ed25519::PublicKey;
@@ -1133,7 +1134,7 @@ impl EngineDefinition for ReshareEngine {
                 directory: self.initial.info.directory.clone(),
             },
             floor: plan.floor().cloned(),
-            verifier: Scheme::certificate_verifier(
+            verifier: CertificateVerifier::new(
                 NAMESPACE,
                 *self.initial.info.output.public().public(),
             ),

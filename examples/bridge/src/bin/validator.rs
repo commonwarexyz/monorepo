@@ -1,7 +1,7 @@
 use clap::{Arg, Command, value_parser};
 use commonware_bridge::{
-    APPLICATION_NAMESPACE, CONSENSUS_SUFFIX, INDEXER_NAMESPACE, MAILBOX_SIZE, MAX_MESSAGE_SIZE,
-    P2P_SUFFIX, application,
+    APPLICATION_NAMESPACE, CONSENSUS_SUFFIX, CertificateVerifier, INDEXER_NAMESPACE, MAILBOX_SIZE,
+    MAX_MESSAGE_SIZE, P2P_SUFFIX, application,
 };
 use commonware_codec::{Decode, DecodeExt};
 use commonware_consensus::{
@@ -254,10 +254,7 @@ fn main() {
         let this_network =
             Scheme::signer(&consensus_namespace, validators.clone(), identity, share)
                 .expect("share must be in participants");
-        let other_network = Scheme::<ed25519::PublicKey, MinSig>::certificate_verifier(
-            &consensus_namespace,
-            other_public,
-        );
+        let other_network = CertificateVerifier::new(&consensus_namespace, other_public);
         let (application, scheme, mailbox) = application::Application::<_, Sha256, _, _>::new(
             context.child("application"),
             application::Config {

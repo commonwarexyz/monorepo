@@ -261,21 +261,6 @@ impl<N: Array, V: Variant> Scheme<N, V> {
         }
     }
 
-    /// Creates a verifier that only checks recovered certificates.
-    ///
-    /// This lightweight verifier can authenticate recovered threshold certificates but cannot
-    /// verify individual votes or partial signatures. It is built from the group key alone, so
-    /// it is not a scheme and names no participant.
-    ///
-    /// * `namespace`: base namespace for domain separation
-    /// * `identity`: public identity of the committee (constant across reshares)
-    pub fn certificate_verifier(namespace: &[u8], identity: V::Public) -> CertificateVerifier<V> {
-        CertificateVerifier {
-            identity,
-            namespace: Namespace::new(namespace),
-        }
-    }
-
     /// Returns the ordered set of participant names in the committee.
     pub const fn participants(&self) -> &Set<N> {
         match &self.role {
@@ -357,7 +342,8 @@ impl<N: Array, V: Variant> Scheme<N, V> {
 ///   CertificateVerifier   group key                           yes       no      no
 /// ```
 ///
-/// Build one with [`Scheme::certificate_verifier`].
+/// This lightweight verifier can authenticate recovered threshold certificates but cannot
+/// verify individual votes or partial signatures.
 ///
 /// ```
 /// # use commonware_consensus::simplex::scheme::{
@@ -419,6 +405,17 @@ pub struct CertificateVerifier<V: Variant> {
 }
 
 impl<V: Variant> CertificateVerifier<V> {
+    /// Creates a verifier of the certificates recovered under `identity`.
+    ///
+    /// * `namespace`: base namespace for domain separation
+    /// * `identity`: public identity of the committee (constant across reshares)
+    pub fn new(namespace: &[u8], identity: V::Public) -> Self {
+        Self {
+            identity,
+            namespace: Namespace::new(namespace),
+        }
+    }
+
     /// Returns the public identity of the committee (constant across reshares).
     pub const fn identity(&self) -> &V::Public {
         &self.identity
@@ -2078,7 +2075,7 @@ mod tests {
             .expect("assemble certificate");
 
         let certificate_verifier =
-            Scheme::<V>::certificate_verifier(NAMESPACE, *schemes[0].identity());
+            super::CertificateVerifier::<V>::new(NAMESPACE, *schemes[0].identity());
         assert_eq!(certificate_verifier.identity(), schemes[0].identity());
 
         // It verifies a certificate, alone and in a batch, as the scheme does.
@@ -2117,7 +2114,7 @@ mod tests {
             )
         );
         let (unrelated, _) = setup_signers::<V>(4, 38);
-        let stranger = Scheme::<V>::certificate_verifier(NAMESPACE, *unrelated[0].identity());
+        let stranger = super::CertificateVerifier::<V>::new(NAMESPACE, *unrelated[0].identity());
         assert!(!stranger.verify_certificate::<_, Sha256Digest>(
             &mut test_rng(),
             subject,
