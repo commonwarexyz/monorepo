@@ -10,6 +10,7 @@ pub mod fault_budget;
 pub mod fault_envelope;
 pub mod fault_log;
 pub mod gray_failure;
+pub mod ingress;
 pub mod network;
 pub mod progress;
 pub mod reach;

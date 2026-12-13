@@ -41,7 +41,9 @@ use commonware_consensus::{
 use commonware_cryptography::{Digest, sha256::Digest as Sha256Digest};
 use commonware_macros::select;
 use commonware_p2p::{Blocker, Receiver as _, Recipients, simulated::Link};
-use commonware_runtime::{Clock, Handle, IoBuf, Spawner, Supervisor as _, deterministic};
+use commonware_runtime::{
+    Clock, Handle, IoBuf, Spawner, Supervisor as _, deterministic, reschedule,
+};
 use commonware_utils::{
     SystemTimeExt as _,
     channel::{
@@ -1121,6 +1123,17 @@ impl<P: Simplex> ReplicaTap<P> {
         L::gate(self).lock().ready[lane.index()].pop_front()
     }
 
+    /// Whether a message is ready for `lane`.
+    fn has_ready<L: Lane>(&self, lane: L) -> bool {
+        !L::gate(self).lock().ready[lane.index()].is_empty()
+    }
+
+    /// Queues `message`, which the gate of `lane` does not hold, behind the
+    /// messages ready for `lane`.
+    fn queue_ready<L: Lane>(&self, lane: L, message: (PublicKeyOf<P>, IoBuf)) {
+        L::gate(self).lock().ready[lane.index()].push_back(message);
+    }
+
     /// Whether the gate of `lane` holds `message`, which it then keeps.
     fn hold<L: Lane>(&self, lane: L, sender: &PublicKeyOf<P>, payload: &IoBuf) -> bool {
         let gate = L::gate(self);
@@ -1280,6 +1293,16 @@ where
 
 /// The next message `receiver` delivers: one the prefix passed, or one its gate's
 /// filter does not hold.
+///
+/// Ready messages leave paced: before each, the receiver yields, so the
+/// consumer's tasks run between them, as between network deliveries, and then
+/// moves every message `inner` has ready behind them, held or not by the
+/// filter at that time. A release of up to [LOG_CAP] held messages, and what
+/// arrives while it drains, so reach the consumer one per poll, in arrival
+/// order; the simulated receiver has no bound, so a receiver that stopped
+/// reading during the drain and then returned the pile in one poll would
+/// overflow a bounded mailbox behind it. With nothing ready, a message that
+/// the filter does not hold leaves as it arrives, with no yield.
 async fn gated_recv<P, R, L>(
     receiver: &mut GateReceiver<P, R, L>,
 ) -> Result<commonware_p2p::Message<PublicKeyOf<P>>, R::Error>
@@ -1298,9 +1321,22 @@ where
         return inner.recv().await;
     };
     loop {
-        if let Some((sender, payload)) = tap.take_ready(*lane) {
-            tap.delivered(*lane, &sender, &payload);
-            return Ok((sender, payload));
+        if tap.has_ready(*lane) {
+            // Nothing is taken before the await, so a dropped future loses
+            // nothing; what the catch-up reads is queued in the same poll.
+            if crate::clog::paced() {
+                reschedule().await;
+                while let Some(Ok((sender, payload))) = inner.recv().now_or_never() {
+                    if !tap.hold(*lane, &sender, &payload) {
+                        tap.queue_ready(*lane, (sender, payload));
+                    }
+                }
+            }
+            if let Some((sender, payload)) = tap.take_ready(*lane) {
+                tap.delivered(*lane, &sender, &payload);
+                return Ok((sender, payload));
+            }
+            continue;
         }
         let message = match wake.as_mut() {
             Some(signal) => select! {
@@ -1318,6 +1354,12 @@ where
         };
         let (sender, payload) = message?;
         if tap.hold(*lane, &sender, &payload) {
+            continue;
+        }
+        if tap.has_ready(*lane) {
+            // A release came while this receiver waited: the message arrived
+            // after it, so it leaves after it.
+            tap.queue_ready(*lane, (sender, payload));
             continue;
         }
         tap.delivered(*lane, &sender, &payload);
@@ -3680,6 +3722,186 @@ mod tests {
             // Holding takes no position; the first drop takes position 1.
             assert_eq!(tap.gate.lock().dropped, Some(1));
             assert_eq!(tap.open(), LOG_CAP);
+        });
+    }
+
+    /// A receiver over an unbounded channel that reports `capacity`, as the
+    /// simulated network's receiver does.
+    #[derive(Debug)]
+    struct Feed {
+        rx: mpsc::UnboundedReceiver<commonware_p2p::Message<Key>>,
+        capacity: NonZeroUsize,
+    }
+
+    impl commonware_p2p::Receiver for Feed {
+        type Error = commonware_p2p::simulated::Error;
+        type PublicKey = Key;
+
+        async fn recv(&mut self) -> Result<commonware_p2p::Message<Key>, Self::Error> {
+            self.rx
+                .recv()
+                .await
+                .ok_or(commonware_p2p::simulated::Error::NetworkClosed)
+        }
+
+        fn capacity(&self) -> NonZeroUsize {
+            self.capacity
+        }
+    }
+
+    /// A release under load. Ten messages per millisecond arrive at replica
+    /// 1's vote channel until 1 s. Its gate holds them until 0.3 s, more than
+    /// twice the mailbox, then opens while more than the mailbox arrives during
+    /// the drain. From 0.5 s to 0.6 s, during the drain, the filter holds again.
+    /// The gate receiver feeds the p2p codec's background receiver with
+    /// `Sequential` decode, which drops a decoded message when its mailbox of
+    /// the receiver's capacity is full; a consumer task empties the mailbox
+    /// each time it runs.
+    fn gate_under_load() -> crate::ingress::Drain {
+        const CAPACITY: usize = 64;
+        const TICK: Duration = Duration::from_millis(10);
+        const BATCH: u64 = 100;
+        const OPEN: Duration = Duration::from_millis(300);
+        const REHOLD: Duration = Duration::from_millis(500);
+        const REOPEN: Duration = Duration::from_millis(600);
+        const STOP: Duration = Duration::from_secs(1);
+        const DEADLINE: Duration = Duration::from_secs(30);
+        let executor = deterministic::Runner::seeded(1);
+        executor.start(|mut context| async move {
+            let input = test_input();
+            let (_oracle, participants, _schemes, _registrations) =
+                crate::setup_network::<P>(&mut context, &input).await;
+            let tap = Arc::new(ReplicaTap::<P>::new(
+                1,
+                participants.clone().into(),
+                Arc::new(Watch::default()),
+                Arc::new(AtomicBool::new(true)),
+            ));
+            tap.gate.lock().hold = Some(Arc::new(|_| true));
+            let (feed, rx) = mpsc::unbounded_channel();
+            let capacity = commonware_utils::NZUsize!(CAPACITY);
+            let receiver = gate(Some(&tap), Feed { rx, capacity }, Channel::Vote);
+            let (ingress, mut mailbox) = commonware_p2p::utils::codec::WrappedBackgroundReceiver::<
+                _,
+                Key,
+                _,
+                _,
+                u64,
+                _,
+            >::new(
+                context.child("ingress"),
+                receiver,
+                (),
+                commonware_p2p::utils::mocks::NoopBlocker::default(),
+                commonware_parallel::Sequential,
+            );
+            ingress.start();
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let sink = delivered.clone();
+            let start = context.current();
+            context.child("consumer").spawn(move |context| async move {
+                while let Some((_, seq)) = mailbox.recv().await {
+                    let at = context.current().duration_since(start).unwrap();
+                    sink.lock().push((seq, at));
+                }
+            });
+            let from = participants[2].clone();
+            let (mut sent, mut held, mut last_held, mut sends) = (0u64, 0, 0, Vec::new());
+            for tick in 1..(STOP.as_millis() / TICK.as_millis()) as u32 {
+                let at = TICK * tick;
+                context.sleep_until(start + at).await;
+                if at == OPEN {
+                    held = tap.open();
+                    last_held = sent - 1;
+                } else if at == REHOLD {
+                    tap.gate.lock().hold = Some(Arc::new(|_| true));
+                } else if at == REOPEN {
+                    tap.open();
+                }
+                for _ in 0..BATCH {
+                    let payload = IoBuf::copy_from_slice(&commonware_codec::Encode::encode(&sent));
+                    feed.send((from.clone(), payload)).unwrap();
+                    sent += 1;
+                }
+                sends.push(at);
+            }
+            while delivered.lock().len() < sent as usize && context.current() < start + DEADLINE {
+                context.sleep(Duration::from_secs(1)).await;
+            }
+            let delivered = delivered.lock().clone();
+            let drained = delivered
+                .iter()
+                .filter(|(seq, _)| *seq <= last_held)
+                .map(|(_, at)| *at)
+                .max()
+                .unwrap_or_default();
+            let during = sends
+                .iter()
+                .filter(|at| **at >= OPEN && **at <= drained)
+                .count()
+                * BATCH as usize;
+            crate::ingress::Drain {
+                capacity: CAPACITY,
+                held,
+                during,
+                sent: sent as usize,
+                delivered: delivered.into_iter().map(|(seq, _)| (2, seq)).collect(),
+            }
+        })
+    }
+
+    /// Healthy side of [`an_unpaced_gate_fails_pace`]: a released gate drains
+    /// paced, and a message that arrives during the drain leaves after the
+    /// released ones.
+    #[test]
+    fn a_released_gate_keeps_pace() {
+        gate_under_load().check(true);
+    }
+
+    /// Planted fault: a gate that releases its whole backlog in one poll
+    /// overflows the mailbox of [`gate_under_load`].
+    #[test]
+    #[should_panic(expected = "PACE violated")]
+    fn an_unpaced_gate_fails_pace() {
+        crate::clog::unpaced(gate_under_load).check(true);
+    }
+
+    /// A drain reads what the network has ready and judges each message by
+    /// the filter at its arrival: after a release, a message the filter holds
+    /// again stays with the gate, and the released ones leave in order.
+    #[test]
+    fn a_gate_catch_up_judges_each_message_at_arrival() {
+        let executor = deterministic::Runner::default();
+        executor.start(|mut context| async move {
+            let input = test_input();
+            let (_oracle, participants, _schemes, _registrations) =
+                crate::setup_network::<P>(&mut context, &input).await;
+            let tap = Arc::new(ReplicaTap::<P>::new(
+                1,
+                participants.clone().into(),
+                Arc::new(Watch::default()),
+                Arc::new(AtomicBool::new(true)),
+            ));
+            tap.gate.lock().hold = Some(Arc::new(|_| true));
+            let message = |seq: u8| (participants[2].clone(), IoBuf::from(vec![seq]));
+            let capacity = commonware_utils::NZUsize!(1);
+            let (feed, rx) = mpsc::unbounded_channel();
+            let mut receiver = gate(Some(&tap), Feed { rx, capacity }, Channel::Vote);
+            for seq in 0..2 {
+                assert!(tap.hold(Channel::Vote, &participants[2], &message(seq).1));
+            }
+            assert_eq!(tap.open(), 2);
+            tap.gate.lock().hold = Some(Arc::new(|_| true));
+            feed.send(message(2)).unwrap();
+            for seq in 0..2 {
+                let (_, payload) = commonware_p2p::Receiver::recv(&mut receiver).await.unwrap();
+                assert_eq!(payload.as_ref(), [seq]);
+            }
+            assert_eq!(
+                tap.gate.lock().held.len(),
+                1,
+                "the filter held the late message"
+            );
         });
     }
 

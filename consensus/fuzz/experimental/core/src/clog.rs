@@ -11,6 +11,17 @@
 //! crossed its link, so it arrives at the release with no new link delay.
 //! Without an armed clog a wrapped receiver only forwards.
 //!
+//! A release is paced: the receiver yields before each message it returns from
+//! its queue, so the consumer's tasks run between them, as between network
+//! deliveries. While its queue drains, it moves every message the network has
+//! ready into the queue first, each held or not by the hold at that time, so
+//! what arrives during a drain leaves through the same paced path, in arrival
+//! order. The simulated network's receiver has no bound: it reports a capacity
+//! but queues every message, so a receiver that stopped reading during a drain
+//! and then returned the pile in one poll would overflow any bounded mailbox
+//! behind it. A receiver with an empty queue returns each message as it
+//! arrives, with no yield.
+//!
 //! A fuzz target opts in by wrapping its input in [`Clogged`] and calling
 //! [`Clogged::run`]. The plan reaches the network builders through a
 //! thread-local: the deterministic runtime executes every task inline on the
@@ -44,7 +55,7 @@ use commonware_utils::{
     channel::{fallible::OneshotExt as _, mpsc, oneshot},
     sync::Mutex,
 };
-use futures::StreamExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use rand::RngExt as _;
 use std::{
     any::Any,
@@ -448,6 +459,49 @@ thread_local! {
     static HELD: Cell<usize> = const { Cell::new(0) };
     /// The pair hold of the current run, an `Arc<Hold<P>>`.
     static PAIRS: RefCell<Option<Arc<dyn Any + Send + Sync>>> = const { RefCell::new(None) };
+    /// The planted fault of [`unpaced`]: set while held receivers release
+    /// with no pacing.
+    static UNPACED: Cell<bool> = const { Cell::new(false) };
+    /// The capacity held receivers report under [`capacity`], if any.
+    static CAPACITY: Cell<Option<NonZeroUsize>> = const { Cell::new(None) };
+}
+
+/// Restores a thread-local test setting when dropped.
+struct Restore<T: Copy + 'static>(&'static std::thread::LocalKey<Cell<T>>, T);
+
+impl<T: Copy + 'static> Drop for Restore<T> {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
+}
+
+/// Runs `f` with a planted fault in every hold-and-release layer on this
+/// thread (held receivers, continuation gates, the packet pump): a release
+/// returns everything it frees in one poll, with no yield and without reading
+/// what arrived meanwhile. Only planted-fault controls use it: a bounded
+/// mailbox behind such a layer overflows at a release of more messages than
+/// it holds. The fault is cleared when `f` returns or unwinds.
+#[doc(hidden)]
+pub fn unpaced<R>(f: impl FnOnce() -> R) -> R {
+    let _restore = Restore(&UNPACED, UNPACED.replace(true));
+    f()
+}
+
+/// Whether hold-and-release layers pace their releases: false only inside
+/// [`unpaced`].
+#[doc(hidden)]
+pub fn paced() -> bool {
+    !UNPACED.get()
+}
+
+/// Runs `f` with every held receiver reporting `capacity` in place of its
+/// network's, so a mailbox sized from it holds `capacity` messages. Only the
+/// planted-fault controls of drop checks use it, with and without
+/// [`unpaced`]. The setting is cleared when `f` returns or unwinds.
+#[doc(hidden)]
+pub fn capacity<R>(capacity: NonZeroUsize, f: impl FnOnce() -> R) -> R {
+    let _restore = Restore(&CAPACITY, CAPACITY.replace(Some(capacity)));
+    f()
 }
 
 /// Arms a plan for the life of the guard.
@@ -911,7 +965,10 @@ pub fn wrap<P: PublicKey>(key: &P, receiver: simulated::Receiver<P>) -> Receiver
 /// earliest-read message that is not held, so each origin's messages leave in
 /// the order they arrived, and all of them in arrival order once nothing is
 /// held. A queued message leaves only as the return value of `recv`, and
-/// dropping a `recv` future loses nothing. A plain receiver only forwards.
+/// dropping a `recv` future loses nothing. While the queue drains, `recv`
+/// yields before each message and first queues every message the network has
+/// ready, held or not at that time, so no more than one message leaves per
+/// poll until the queue is empty. A plain receiver only forwards.
 ///
 /// [`recv`]: commonware_p2p::Receiver::recv
 pub struct Receiver<P: PublicKey> {
@@ -979,6 +1036,20 @@ impl<P: PublicKey> Queue<P> {
         if !held && self.len == 0 {
             return Some((origin, payload));
         }
+        self.enqueue(origin, payload, held);
+        None
+    }
+
+    /// Queues every message `inner` has ready now, each held or not by the hold
+    /// at this time. Nothing is awaited, so a dropped future loses nothing.
+    fn catch_up<R: commonware_p2p::Receiver<PublicKey = P>>(&mut self, inner: &mut R) {
+        while let Some(Ok((origin, payload))) = inner.recv().now_or_never() {
+            let held = Hold::holds(&self.hold.state.lock(), &origin, &self.me);
+            self.enqueue(origin, payload, held);
+        }
+    }
+
+    fn enqueue(&mut self, origin: P, payload: IoBuf, held: bool) {
         if held {
             HELD.set(HELD.get() + 1);
         }
@@ -988,7 +1059,6 @@ impl<P: PublicKey> Queue<P> {
             .push_back((self.arrivals, payload));
         self.arrivals += 1;
         self.len += 1;
-        None
     }
 }
 
@@ -1045,8 +1115,14 @@ impl<P: PublicKey> commonware_p2p::Receiver for Receiver<P> {
                 // them, as they do between network deliveries; a bounded
                 // mailbox behind this receiver would otherwise overflow.
                 // Nothing is taken before the await, so a dropped future loses
-                // nothing.
-                reschedule().await;
+                // nothing. What the network delivered meanwhile joins the queue
+                // first: it leaves paced and in arrival order too, and the
+                // network's receiver, which has no bound, never piles up
+                // behind a drain.
+                if paced() {
+                    reschedule().await;
+                    held.catch_up(inner);
+                }
                 if let Some(message) = held.pop() {
                     return Ok(message);
                 }
@@ -1066,7 +1142,10 @@ impl<P: PublicKey> commonware_p2p::Receiver for Receiver<P> {
     }
 
     fn capacity(&self) -> NonZeroUsize {
-        self.inner.capacity()
+        match (&self.held, CAPACITY.get()) {
+            (Some(_), Some(capacity)) => capacity,
+            _ => self.inner.capacity(),
+        }
     }
 }
 
@@ -1084,16 +1163,19 @@ impl<P: PublicKey> fmt::Debug for Receiver<P> {
 mod tests {
     use super::*;
     use crate::{
-        CertifyChoice, FuzzInput, N4F1C3, ReporterWiring, block_relay, setup_network,
+        CertifyChoice, FuzzInput, N4F1C3, ReporterWiring, block_relay, ingress, setup_network,
         simplex::{Simplex as _, SimplexCertificateMock},
         spawn_filtered_honest_validator,
         utils::{Action, Partition, link_peers},
     };
+    use commonware_codec::Encode as _;
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_p2p::{
         Manager as _, Provider as _, Receiver as _, Recipients, Sender as _,
         simulated::{Config, Link, Network, Sender, SplitTarget},
+        utils::{codec::WrappedBackgroundReceiver, mocks::NoopBlocker},
     };
+    use commonware_parallel::Sequential;
     use commonware_runtime::{Quota, Runner as _};
     use commonware_utils::{NZU32, NZUsize, ordered::Set, probability};
     use rand::Rng as _;
@@ -1605,6 +1687,161 @@ mod tests {
             );
             assert_eq!(held_messages(), BACKLOG);
         });
+    }
+
+    /// A drain under sustained load. Nodes 0, 2 and 3 each send [`BATCH`]
+    /// messages to node 1 every [`TICK`], within the quota, until [`STOP`].
+    /// Node 1's receives are held until [`RELEASE`], so its queue holds more
+    /// than twice its capacity, and node 2's sends are held during the drain,
+    /// from 5 s to 6 s. Node 1 reads through the p2p codec's background
+    /// receiver with `Sequential` decode, which drops a decoded message when
+    /// its mailbox of the receiver's capacity is full; a consumer task empties
+    /// the mailbox each time it runs.
+    fn drain_under_load() -> ingress::Drain {
+        let plan = ClogPlan::new(vec![clog(1, Dir::Receive, 0, 3), clog(2, Dir::Send, 5, 1)]);
+        let drain = Arc::new(Mutex::new(None));
+        let result = drain.clone();
+        armed(plan, move |mut world| async move {
+            let receiver = world.receivers.remove(1);
+            let capacity = receiver.capacity().get();
+            let (ingress, mut mailbox) = WrappedBackgroundReceiver::<_, Key, _, _, u64, _>::new(
+                world.context.child("ingress"),
+                receiver,
+                (),
+                NoopBlocker::default(),
+                Sequential,
+            );
+            ingress.start();
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let (sink, peers) = (delivered.clone(), world.peers.clone());
+            let _consumer = world
+                .context
+                .child("consumer")
+                .spawn(move |context| async move {
+                    while let Some((peer, seq)) = mailbox.recv().await {
+                        let from = peers.iter().position(|key| *key == peer).unwrap();
+                        sink.lock().push((from, seq, context.current()));
+                    }
+                });
+            let senders = [0, 2, 3];
+            let mut next = [0u64; PEERS];
+            let (mut held, mut last_held, mut sends) = (0, [0u64; PEERS], Vec::new());
+            for tick in 1..(STOP.as_millis() / TICK.as_millis()) as u32 {
+                let at = TICK * tick;
+                world.sleep_to(at).await;
+                for from in senders {
+                    for _ in 0..BATCH {
+                        world.send(from, 1, &next[from].encode());
+                        next[from] += 1;
+                    }
+                    if at < RELEASE {
+                        held += BATCH;
+                        last_held[from] = next[from] - 1;
+                    }
+                }
+                sends.push(at);
+            }
+            let sent = senders.len() * BATCH * sends.len();
+            while delivered.lock().len() < sent && world.now() < DEADLINE {
+                world.context.sleep(SECOND).await;
+            }
+            let delivered = delivered.lock().clone();
+            let drained = delivered
+                .iter()
+                .filter(|(from, seq, _)| *seq <= last_held[*from])
+                .map(|(_, _, at)| at.duration_since(world.origin).unwrap())
+                .max()
+                .unwrap_or_default();
+            let during = sends
+                .iter()
+                .filter(|at| **at >= RELEASE && **at <= drained)
+                .count()
+                * senders.len()
+                * BATCH;
+            *result.lock() = Some(ingress::Drain {
+                capacity,
+                held,
+                during,
+                sent,
+                delivered: delivered
+                    .into_iter()
+                    .map(|(from, seq, _)| (from, seq))
+                    .collect(),
+            });
+        });
+        drain.lock().take().unwrap()
+    }
+
+    const BATCH: usize = 100;
+    const TICK: Duration = Duration::from_millis(100);
+    const RELEASE: Duration = Duration::from_secs(3);
+    const STOP: Duration = Duration::from_secs(6);
+    const DEADLINE: Duration = Duration::from_secs(60);
+
+    /// Healthy side of [`an_unpaced_release_fails_pace`]: messages that arrive
+    /// while a backlog drains leave paced too, so the pacing check holds.
+    #[test]
+    fn a_paced_release_keeps_pace() {
+        drain_under_load().check(true);
+    }
+
+    /// Planted fault: a release that returns its whole queue in one poll
+    /// overflows the mailbox of [`drain_under_load`].
+    #[test]
+    #[should_panic(expected = "PACE violated")]
+    fn an_unpaced_release_fails_pace() {
+        unpaced(drain_under_load).check(true);
+    }
+
+    /// A drain reads what the network has ready and judges each message by
+    /// the hold at its arrival: a message from a node whose sends are held
+    /// stays queued, and the rest leave in arrival order behind the backlog.
+    #[test]
+    fn a_catch_up_judges_each_message_at_arrival() {
+        let keys: Vec<Key> = (0..3u64)
+            .map(|seed| ed25519::PrivateKey::from_seed(seed).public_key())
+            .collect();
+        let hold = Arc::new(Hold::new());
+        let mut queue = Queue::new(keys[1].clone(), hold.clone());
+        let message = |from: usize, seq: u8| (keys[from].clone(), IoBuf::from(vec![seq]));
+        let seq = |message: Option<Message<Key>>| message.map(|(_, payload)| payload.as_ref()[0]);
+        hold.set(&keys[1], false, true);
+        assert!(queue.push(message(0, 0)).is_none());
+        assert!(queue.push(message(0, 1)).is_none());
+        assert_eq!(queue.ready(), None, "a held receiver releases nothing");
+        hold.set(&keys[1], false, false);
+        hold.set(&keys[2], true, false);
+        let (feed, rx) = mpsc::unbounded_channel();
+        let mut network = Feed(rx);
+        for message in [message(2, 2), message(0, 3)] {
+            feed.send(message).unwrap();
+        }
+        let before = held_messages();
+        queue.catch_up(&mut network);
+        assert_eq!(held_messages() - before, 1, "the held sender's message");
+        assert_eq!(seq(queue.pop()), Some(0));
+        assert_eq!(seq(queue.pop()), Some(1));
+        assert_eq!(seq(queue.pop()), Some(3));
+        assert_eq!(seq(queue.pop()), None, "node 2's sends are still held");
+        hold.set(&keys[2], false, false);
+        assert_eq!(seq(queue.pop()), Some(2));
+    }
+
+    /// A receiver over an unbounded channel, as the simulated network's is.
+    #[derive(Debug)]
+    struct Feed(mpsc::UnboundedReceiver<Message<Key>>);
+
+    impl commonware_p2p::Receiver for Feed {
+        type Error = Error;
+        type PublicKey = Key;
+
+        async fn recv(&mut self) -> Result<Message<Key>, Error> {
+            self.0.recv().await.ok_or(Error::NetworkClosed)
+        }
+
+        fn capacity(&self) -> NonZeroUsize {
+            NZUsize!(1)
+        }
     }
 
     /// The delays of messages from node 0 to node 1, one every 100 ms for 120 s,

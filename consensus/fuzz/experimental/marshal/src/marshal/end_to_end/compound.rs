@@ -45,6 +45,7 @@ use commonware_consensus_fuzz_core::{
     BYZANTINE_IDX, FAULT_PHASE, clog,
     fault_budget::{self, Fault, FaultBudget, Lifetime, Phase},
     fault_envelope::{Axes, CRASH_TAG, FaultEnvelope, Heal, grant},
+    ingress,
     simplex::Simplex,
     slow,
 };
@@ -92,11 +93,22 @@ impl fmt::Display for Report {
 /// The entry of `exp_marshal_e2e_standard_deferred_cert_mock_compound`: the
 /// standard deferred disrupter run of `envelope`'s input with its stacked
 /// faults (see the module documentation).
+///
+/// RD-2 is checked ([`ingress::checked`]): no honest node drops a decoded
+/// message at a full ingress mailbox. Its precondition holds here. The only
+/// such mailbox is the buffered broadcast engine's, which handles each block
+/// without waiting on the network. Blocks come only from leaders, about one per
+/// view through the simulated network's quota, far below the mailbox's
+/// capacity. The disrupter sends no blocks; the clog layer releases what
+/// it holds paced, one message per poll; slow links and the cut change only the
+/// simulated network's links; the crashed node is checked before its abort.
 pub fn fuzz_marshal_standard_compound<P: Simplex>(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
 ) -> Report {
-    run(envelope, false, |input| {
-        let _ = run_standard_disrupter::<P>(input, None, None, None);
+    ingress::checked(|| {
+        run(envelope, false, |input| {
+            let _ = run_standard_disrupter::<P>(input, None, None, None);
+        })
     })
 }
 

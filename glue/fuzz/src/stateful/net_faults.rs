@@ -30,10 +30,11 @@ use super::{
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus_fuzz_core::{
     clog::{self, Clog, ClogPlan, Clogged, PLAN_TAIL_BYTES},
+    ingress::{self, Sample},
     slow::{self, SlowPlan, Slowed},
 };
 use commonware_p2p::simulated::{Link, Oracle, Receiver};
-use commonware_runtime::{Supervisor as _, deterministic};
+use commonware_runtime::{Metrics as _, Supervisor as _, deterministic};
 use std::{fmt, time::Duration};
 
 /// Every drawn clog starts and lasts this many times sooner and shorter, so
@@ -128,22 +129,50 @@ impl<I> NetFaults<I> {
     /// Runs `f` on the inner input with both plans armed on this thread, and
     /// reports what they did. The plans are disarmed when `f` returns or
     /// unwinds.
+    ///
+    /// The run checks I15 (`check_ingress`). Its precondition holds here:
+    /// the only ingress mailbox that drops is each engine's buffered broadcast
+    /// engine's, which handles each block without waiting on the network;
+    /// every engine is correct and sends about one block per view through the
+    /// simulated network's quota, far below the mailbox's capacity; the clogs
+    /// release what they hold paced, one message per poll; and a slow link or a
+    /// spell changes only the simulated network's links, so what a spell
+    /// bunches stays far below the mailbox's capacity.
     pub fn run(self, f: impl FnOnce(I) -> RunReport) -> NetFaultsReport {
         let Self { inner, clogs, slow } = self;
-        Clogged { inner, plan: clogs }.run(|inner| {
-            let (run, slowed) = clog::gated(clog::ONSET_FALLBACK, || {
-                Slowed { inner, plan: slow }.run(|inner| {
-                    let run = f(inner);
-                    (run, slowed())
-                })
-            });
-            NetFaultsReport {
-                run,
-                held: clog::held_this_run(),
-                slowed,
-            }
+        ingress::checked(|| {
+            Clogged { inner, plan: clogs }.run(|inner| {
+                let (run, slowed) = clog::gated(clog::ONSET_FALLBACK, || {
+                    Slowed { inner, plan: slow }.run(|inner| {
+                        let run = f(inner);
+                        (run, slowed())
+                    })
+                });
+                NetFaultsReport {
+                    run,
+                    held: clog::held_this_run(),
+                    slowed,
+                }
+            })
         })
     }
+}
+
+/// I15, when the run checks it ([`ingress::checked`]): no correct engine of
+/// `engines` dropped a decoded message at a full ingress mailbox, as the
+/// current metrics of `context` count it. A snapshot before an engine's abort
+/// takes [`Sample::Optional`], since its counters go with its tasks; the
+/// measurement point takes [`Sample::Required`].
+pub(super) fn check_ingress(context: &deterministic::Context, engines: &[usize], sample: Sample) {
+    if !ingress::armed() {
+        return;
+    }
+    ingress::check_no_dropped(
+        "I15",
+        &context.encode(),
+        sample,
+        ingress::labelled("index", engines),
+    );
 }
 
 /// The links of this run that a slow plan changed: the links it gave a pair
@@ -271,7 +300,7 @@ mod tests {
         clog::{CLOG_WINDOW, Dir},
         slow::{NODES, Spell},
     };
-    use commonware_utils::NZU32;
+    use commonware_utils::{NZU32, NZUsize};
 
     fn tape(seed: u8) -> Vec<u8> {
         (0..96u8)
@@ -524,6 +553,37 @@ mod tests {
             assert_eq!(report.run, run_stateful_db_restarts(inner), "{report}");
             assert_eq!((report.held, report.slowed), (0, 0), "{report}");
         }
+    }
+
+    /// A run with node 2's receives clogged for 2 s while the others apply
+    /// heights, I15 checked, and every held receiver reporting a capacity of 2,
+    /// its release paced or not (`unpaced`): the release frees more blocks than
+    /// the mailbox holds.
+    fn planted_run(unpaced: bool) {
+        let input = NetFaults {
+            inner: inner(DatabaseKind::Any, 8, 1, 3),
+            clogs: ClogPlan::new(vec![clog(2, Dir::Receive, 0, 2_000)]),
+            slow: SlowPlan::default(),
+        };
+        let run = || input.run(run_stateful_db_restarts);
+        clog::capacity(NZUsize!(2), || {
+            if unpaced { clog::unpaced(run) } else { run() }
+        });
+    }
+
+    /// The paced side of the I15 control: with the small mailbox the run
+    /// passes.
+    #[test]
+    fn a_paced_release_keeps_i15_at_a_small_capacity() {
+        planted_run(false);
+    }
+
+    /// Planted-fault control of I15: the same run with a release that frees
+    /// everything held in one poll fails I15.
+    #[test]
+    #[should_panic(expected = "I15 violated")]
+    fn an_unpaced_release_fails_i15() {
+        planted_run(true);
     }
 
     /// The same input runs the same way (I6).

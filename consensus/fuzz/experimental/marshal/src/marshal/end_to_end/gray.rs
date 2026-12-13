@@ -41,6 +41,7 @@ use commonware_consensus_fuzz_core::{
     clog::CLOG_STEP,
     fault_log,
     gray_failure::{self, GrayController, GrayFailureInput, GrayFailurePlan, StartTrigger},
+    ingress,
     progress::{self, HealMode, Phase, TargetPolicy},
     simplex::Simplex,
     state_bounds,
@@ -159,10 +160,21 @@ fn run<R>(
 /// Fuzz entry of `exp_marshal_e2e_standard_deferred_cert_mock_gray_failure`:
 /// the standard runner with the deferred wrapper on the input of [`decode`],
 /// its plan and its knobs armed. Crypto: `P`.
+///
+/// RD-2 is checked ([`ingress::checked`]): no honest node drops a decoded
+/// message at a full ingress mailbox. Its precondition holds here. The only
+/// such mailbox is the buffered broadcast engine's, which handles each block
+/// without waiting on the network. Blocks come only from leaders, about one per
+/// view through the simulated network's quota, far below the mailbox's
+/// capacity. All four nodes are honest; a held pair releases what it holds
+/// paced, one message per poll; a slow or lossy pair changes only the simulated
+/// network's link; a slow acknowledgement holds marshal, not the engine.
 pub fn fuzz_marshal_standard_gray_failure<P: Simplex>(input: GrayFailureInput) {
     let (input, plan, knobs) = decode(&input);
-    run(&input.clone(), plan, knobs, move || {
-        let _ = run_standard_disrupter::<P>(input, None, None, None);
+    ingress::checked(|| {
+        run(&input.clone(), plan, knobs, move || {
+            let _ = run_standard_disrupter::<P>(input, None, None, None);
+        });
     });
 }
 
@@ -553,6 +565,37 @@ pub(crate) mod tests {
                 check_report(plan);
             }
         }
+    }
+
+    /// The standard run of [`held`] on node 1 with RD-2 checked and every held
+    /// receiver reporting a capacity of 2, its release paced or not
+    /// (`unpaced`). The three other nodes finalize while node 1 holds their
+    /// blocks, so the release frees more blocks than the mailbox holds.
+    fn planted_hold_run(unpaced: bool) {
+        let run = || {
+            ingress::checked(|| {
+                gray_run(Stack::Standard, run_input(12, 3), held(1), PLAIN);
+            })
+        };
+        clog::capacity(NZUsize!(2), || {
+            if unpaced { clog::unpaced(run) } else { run() }
+        });
+    }
+
+    /// The paced side of the RD-2 control on the standard disrupter runner,
+    /// which runs the disrupter clog, compound, gray-failure and rollback
+    /// targets: with the small mailbox the run passes.
+    #[test]
+    fn a_paced_release_keeps_rd2_at_a_small_capacity() {
+        planted_hold_run(false);
+    }
+
+    /// Planted-fault control of RD-2 on the standard disrupter runner: the
+    /// same run with a release that frees everything held in one poll fails.
+    #[test]
+    #[should_panic(expected = "RD-2 violated")]
+    fn an_unpaced_release_fails_rd2() {
+        planted_hold_run(true);
     }
 
     #[test]

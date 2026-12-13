@@ -654,7 +654,8 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    the node's channels behind the same clogs. No other link change happens in the run, so a
    spell never meets another one.
 3. **Measurement.** As in §7.2: I1-I4, I9 and I13 are checked, and I14 for every adapter but the
-   compact ones. A stalled run is not a liveness failure.
+   compact ones. I15 is checked before each restart and at the measurement point. A stalled run
+   is not a liveness failure.
 4. **Report.** The run's report, plus the messages the clogs held and the links the slow plan
    changed (class links and spell links).
 
@@ -670,7 +671,8 @@ and to every cluster target. I13 applies to the restart, database-adapter, state
 rollback targets. I14 applies to correct nodes in the Twins, restart, database-adapter,
 state-sync, and rollback targets whose adapter is `any`, `current`, immutable standard, or
 keyless standard, and to the members of those adapters in the database-set target. The compact
-adapters support no historical reads (R19), so they read nothing.
+adapters support no historical reads (R19), so they read nothing. I15 applies to the correct nodes
+of the clogged database-adapter target.
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
@@ -819,6 +821,29 @@ adapters support no historical reads (R19), so they read nothing.
   fault it reproduces is in the stored state. Both classes are candidate defects. A mismatch
   traced to the harness, such as a read at a height the database does not hold, is fixed in the
   harness.
+
+- **I15 — No decoded message dropped at a full ingress mailbox.** In the clogged database-adapter
+  target (§7.7), no correct node MUST drop a decoded message at a full ingress mailbox. Every
+  ingress mailbox of the p2p codec's background receiver holds as many decoded messages as its
+  network receiver reports through `capacity`, drops one that arrives when it is full, and counts
+  it under a counter whose name ends with `ingress_decode_total`, with the status `Dropped`. The
+  sum of the `Dropped` samples of the correct nodes MUST be 0 before each restart aborts a node,
+  for that node, and at the measurement point, for every correct node. At the measurement point
+  at least one sample of that counter of a correct node MUST exist; a run without one fails as
+  blind, because a renamed counter or a wrong node filter would hide every drop.
+
+  Precondition. The production receiver drops by design when its consumer stalls, so I15 holds
+  only where the run keeps two things: every consumer behind such a mailbox is responsive (it
+  handles each message without waiting on the network, and nothing stalls it), and every arrival
+  is quota-bound (every sender goes through the simulated network's quota, and every fault layer
+  between the network and the receiver releases what it holds paced, at most one message per
+  poll). The target keeps both: the only such mailbox is each node's buffered broadcast engine's,
+  every node is correct and sends about one block per view, far below the mailbox's capacity, a
+  clog releases what it holds paced, and a slow link or spell changes only the simulated
+  network's links.
+
+  Decision, 2026-12-13: added I15 for the clogged database-adapter target, with the precondition
+  above, after a clogged run dropped decoded messages that a clog released in one poll.
 
 An invariant MUST NOT be disabled, weakened, or narrowed to make a configuration pass. A
 configuration that cannot satisfy one is either a reportable defect or an exclusion recorded in §9;
@@ -973,6 +998,8 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
      shape.
    - I13: a restarted engine reports a marshal processed height it lost, or one above every
      height it applied.
+   - I15: every held receiver reports a capacity of 2, and a clog's release frees everything
+     it holds in one poll; the same run with the release paced passes at that capacity.
    - I7, I8, I12: the probe records a finalization floor one view above the one it sampled,
      leaves the first block it places unrecorded, or records the first message it takes as
      blocked as well; the probe and the database resolver each measure one payload one byte over

@@ -21,7 +21,8 @@
 //! A [`pump`] task owns the simulated receiver and pushes each message into an
 //! unbounded internal FIFO, applying the single active packet fault held in the
 //! shared [`PacketFaultCell`]. With no matching fault the pump is a transparent
-//! in-order relay, so liveness and order are unchanged. All randomness is sampled
+//! in-order relay, so liveness and order are unchanged. A pile that forms while
+//! the pump sleeps on a delay drains one packet per yield (see [`pump`]). All randomness is sampled
 //! by the runner at enact time (see [`crate::mallory::fault`]); the pump applies
 //! a deterministic, param-driven transform and draws none of its own, so a
 //! replayed input relays identically. Exactly one fault is active at a time (the
@@ -40,11 +41,12 @@ use commonware_p2p::{
     Message,
     simulated::{Error, Link, Oracle},
 };
-use commonware_runtime::{Clock, IoBuf};
+use commonware_runtime::{Clock, IoBuf, reschedule};
 use commonware_utils::{
     channel::{mpsc, oneshot},
     sync::Mutex,
 };
+use futures::FutureExt as _;
 use std::{
     collections::VecDeque,
     fmt,
@@ -115,11 +117,11 @@ impl<P: PublicKey, E: Clock> Topology<P, E> {
 }
 
 /// The reply half a heal-time flush carries (the quiescence barrier). The
-/// runner sends the [`oneshot::Sender`] to a [`pump`] and awaits its receiver; the
-/// pump replies with `()` only AFTER draining its held reorder buffer and finishing
-/// any in-flight per-packet delay, so once the runner's await returns that pump
-/// holds no fault-injected packet and the fault can be cleared without leaking into
-/// the next decision step.
+/// runner clears the fault, sends the [`oneshot::Sender`] to a [`pump`] and awaits
+/// its receiver ([`heal`]); the pump replies with `()` only AFTER draining its held
+/// reorder buffer and finishing any in-flight per-packet delay, so once the
+/// runner's await returns that pump holds no fault-injected packet and the fault
+/// does not leak into the next decision step.
 pub(crate) type FlushAck = oneshot::Sender<()>;
 
 /// The deterministic, param-driven transform a [`pump`] applies to one honest
@@ -241,14 +243,21 @@ impl PacketFaultCell {
 
     /// Clear the active fault: every pump reverts to a transparent FIFO relay and
     /// the match / drop / corrupt counters reset. Idempotent. A pump's reorder
-    /// buffer is held locally; the runner drains it via the per-pump flush signal
-    /// before clearing (see [`crate::mallory::runner`]), so clearing the cell only
-    /// stops future buffering.
+    /// buffer is held locally; [`heal`] clears the cell first, so no later packet
+    /// is buffered, and then drains the buffer via the per-pump flush signal.
     pub(crate) fn clear(&self) {
         *self.inner.active.lock() = None;
         self.inner.matched.store(false, Ordering::Relaxed);
         self.inner.remaining_drops.store(0, Ordering::Relaxed);
         self.inner.remaining_corrupts.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether the active fault acts on the pump for `(node, channel)`.
+    fn active_on(&self, node: usize, channel: SniffChannel) -> bool {
+        self.inner
+            .active
+            .lock()
+            .is_some_and(|fault| fault.node == node && fault.channel == channel)
     }
 
     /// Whether any pump has acted on a matching packet since the last
@@ -383,13 +392,23 @@ fn reorder_step<P: PublicKey>(
 /// leaves that buffer empty, so the pump stays a direct FIFO relay. `flush_rx`
 /// carries the runner's heal-time flush requests, each a [`FlushAck`] the pump
 /// replies on: it drains the held buffer in order, then acks, so the runner can
-/// WAIT for quiescence before clearing the fault (the quiescence barrier). The flush branch
+/// WAIT for quiescence after clearing the fault (the quiescence barrier,
+/// [`heal`]); a flush under an active fault breaks it and panics. The flush branch
 /// is biased first so a pending flush drains promptly even under a steady packet
 /// stream, and a per-packet delay in the sim branch is polled to completion before
 /// the flush is handled, so the ack implies no in-flight delayed packet remains.
 /// Breaks when the simulated channel closes, the internal receiver is dropped, or
 /// the runner drops the flush sender at teardown (any buffer still held is then
 /// discarded).
+///
+/// The pump reads nothing while it sleeps on a per-packet delay, and the
+/// simulated receiver has no bound, so packets pile up there. After a delay
+/// the pump yields before each packet it reads until the simulated receiver
+/// has none ready, so the pile and what arrives while it drains reach the
+/// engine-facing receiver one packet per poll, in arrival order; a bounded
+/// mailbox behind it would otherwise overflow. A flush frees the reorder
+/// buffer one packet per poll too, and what arrived during it drains the same
+/// way.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn pump<P, R, E>(
     context: E,
@@ -411,81 +430,171 @@ pub(crate) async fn pump<P, R, E>(
     // deterministic non-FIFO release policy and draws no randomness.
     let mut buffer: VecDeque<Message<P>> = VecDeque::new();
     let mut toggle: u64 = 0;
+    // Set after a per-packet delay: the pump read nothing while it slept, so
+    // what the simulated receiver holds now is a backlog.
+    let mut backlog = false;
     loop {
-        select! {
-            // Heal-time flush (biased first): drain any held reorder packets in
-            // arrival order, then ACK so the runner's request-reply flush can wait
-            // for quiescence before clearing the fault. `None` means the runner
-            // dropped the flush sender at teardown. The ack is sent even if the
-            // internal receiver has gone away, so the runner's await never hangs.
-            ack = flush_rx.recv() => {
+        let message = if backlog {
+            // A backlog leaves one packet per yield, so the consumer's tasks
+            // run between them, as between network deliveries, and a bounded
+            // mailbox behind the engine-facing receiver never gets the pile in
+            // one poll. The simulated receiver has no bound and is the queue
+            // itself, so packets that arrive meanwhile join it in arrival
+            // order and leave the same way. A flush still comes first.
+            if commonware_consensus_fuzz_core::clog::paced() {
+                reschedule().await;
+            }
+            if let Some(ack) = flush_rx.recv().now_or_never() {
                 let Some(ack) = ack else {
                     break;
                 };
-                let mut alive = true;
-                while let Some(held) = buffer.pop_front() {
-                    if internal_tx.send(held).is_err() {
-                        alive = false;
+                assert_cleared(&cell, node, channel);
+                if !flush(&mut buffer, &internal_tx, ack).await {
+                    return;
+                }
+                continue;
+            }
+            match sim_rx.recv().now_or_never() {
+                Some(message) => message,
+                None => {
+                    backlog = false;
+                    continue;
+                }
+            }
+        } else {
+            select! {
+                // Heal-time flush (biased first): drain any held reorder packets
+                // in arrival order, then ACK so the runner's request-reply flush
+                // can wait for quiescence after clearing the fault. `None` means
+                // the runner dropped the flush sender at teardown.
+                ack = flush_rx.recv() => {
+                    let Some(ack) = ack else {
+                        break;
+                    };
+                    assert_cleared(&cell, node, channel);
+                    // What arrived while the flush yielded is a backlog.
+                    backlog = !buffer.is_empty();
+                    if !flush(&mut buffer, &internal_tx, ack).await {
+                        return;
+                    }
+                    continue;
+                },
+                message = sim_rx.recv() => message,
+            }
+        };
+        let Ok(message) = message else {
+            break;
+        };
+        let from_byzantine = message.0 == byzantine;
+        match cell.decide(node, channel, from_byzantine) {
+            PumpDecision::Forward => {
+                if internal_tx.send(message).is_err() {
+                    break;
+                }
+            }
+            PumpDecision::Drop => {}
+            PumpDecision::Delay(per_packet) => {
+                context.sleep(per_packet).await;
+                backlog = true;
+                if internal_tx.send(message).is_err() {
+                    break;
+                }
+            }
+            PumpDecision::Corrupt { offset, mask } => {
+                if internal_tx
+                    .send(corrupt_message(message, offset, mask))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            PumpDecision::Duplicate { extra } => {
+                // The original packet plus `extra` identical copies (the
+                // engine's vote handling is idempotent); bounded so the FIFO
+                // cannot blow up.
+                let mut copies_ok = true;
+                for _ in 0..extra {
+                    if internal_tx.send(message.clone()).is_err() {
+                        copies_ok = false;
                         break;
                     }
                 }
-                let _ = ack.send(());
-                if !alive {
-                    return;
-                }
-            },
-            message = sim_rx.recv() => {
-                let Ok(message) = message else {
+                if !copies_ok || internal_tx.send(message).is_err() {
                     break;
-                };
-                let from_byzantine = message.0 == byzantine;
-                match cell.decide(node, channel, from_byzantine) {
-                    PumpDecision::Forward => {
-                        if internal_tx.send(message).is_err() {
-                            break;
-                        }
-                    }
-                    PumpDecision::Drop => {}
-                    PumpDecision::Delay(per_packet) => {
-                        context.sleep(per_packet).await;
-                        if internal_tx.send(message).is_err() {
-                            break;
-                        }
-                    }
-                    PumpDecision::Corrupt { offset, mask } => {
-                        if internal_tx
-                            .send(corrupt_message(message, offset, mask))
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    PumpDecision::Duplicate { extra } => {
-                        // The original packet plus `extra` identical copies (the
-                        // engine's vote handling is idempotent); bounded so the
-                        // FIFO cannot blow up.
-                        let mut copies_ok = true;
-                        for _ in 0..extra {
-                            if internal_tx.send(message.clone()).is_err() {
-                                copies_ok = false;
-                                break;
-                            }
-                        }
-                        if !copies_ok || internal_tx.send(message).is_err() {
-                            break;
-                        }
-                    }
-                    PumpDecision::Reorder { buffer: cap } => {
-                        if let Some(release) = reorder_step(&mut buffer, &mut toggle, message, cap)
-                            && internal_tx.send(release).is_err()
-                        {
-                            break;
-                        }
-                    }
                 }
-            },
+            }
+            PumpDecision::Reorder { buffer: cap } => {
+                if let Some(release) = reorder_step(&mut buffer, &mut toggle, message, cap)
+                    && internal_tx.send(release).is_err()
+                {
+                    break;
+                }
+            }
         }
     }
+}
+
+/// The quiescence contract of a flush: the runner clears the fault before it
+/// asks a pump to free its reorder buffer ([`heal`]), so no packet the pump
+/// reads after its ack can be held again under the old fault.
+///
+/// # Panics
+///
+/// Panics with `QUIESCENCE violated` when the active fault still acts on this
+/// pump.
+fn assert_cleared(cell: &PacketFaultCell, node: usize, channel: SniffChannel) {
+    assert!(
+        !cell.active_on(node, channel),
+        "QUIESCENCE violated: node {node}'s pump flushed under its active fault"
+    );
+}
+
+/// Heals the packet fault of `cell` at a step's end, behind the quiescence
+/// barrier: clears the fault, so every packet a pump reads from now on is
+/// relayed unchanged, then asks the pump behind `flush` to free its reorder
+/// buffer and waits for its ack. A per-packet delay already started finishes
+/// before the pump takes the request. Returns whether the fault matched a
+/// packet. A stopped pump (`None`, or a failed send) has nothing to free.
+pub(crate) async fn heal(
+    cell: &PacketFaultCell,
+    flush: Option<&mpsc::UnboundedSender<FlushAck>>,
+) -> bool {
+    let matched = cell.matched();
+    cell.clear();
+    if let Some(flush) = flush {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if flush.send(ack_tx).is_ok() {
+            let _ = ack_rx.await;
+        }
+    }
+    matched
+}
+
+/// Drains the held reorder `buffer` into `internal_tx` in arrival order, one
+/// packet per yield, as a backlog leaves, then acks the flush. The ack is sent
+/// even if the internal receiver has gone away, so the runner's await never
+/// hangs. Returns whether the internal receiver is still alive.
+async fn flush<P: PublicKey>(
+    buffer: &mut VecDeque<Message<P>>,
+    internal_tx: &mpsc::UnboundedSender<Message<P>>,
+    ack: FlushAck,
+) -> bool {
+    let mut alive = true;
+    while !buffer.is_empty() {
+        // Nothing is taken before the yield.
+        if commonware_consensus_fuzz_core::clog::paced() {
+            reschedule().await;
+        }
+        let Some(held) = buffer.pop_front() else {
+            break;
+        };
+        if internal_tx.send(held).is_err() {
+            alive = false;
+            break;
+        }
+    }
+    let _ = ack.send(());
+    alive
 }
 
 /// The engine-facing receiver below the sniffer: drains the internal FIFO the
@@ -527,11 +636,16 @@ impl<P: PublicKey> commonware_p2p::Receiver for PacketFaultReceiver<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_codec::Encode as _;
     use commonware_cryptography::{
         Signer as _,
         ed25519::{PrivateKey, PublicKey as Ed25519PublicKey},
     };
-    use commonware_p2p::Receiver as _;
+    use commonware_p2p::{
+        Receiver as _,
+        utils::{codec::WrappedBackgroundReceiver, mocks::NoopBlocker},
+    };
+    use commonware_parallel::Sequential;
     use commonware_runtime::{IoBuf, Runner, Spawner, Supervisor as _, deterministic};
 
     const NODE: usize = 1;
@@ -647,11 +761,10 @@ mod tests {
             // The pump drains the queued source at t=0; wake later to flush the
             // held buffer in order (request-reply: await the pump's ack), then close
             // the source so the pump stops.
+            let flush_cell = cell.clone();
             context.child("flusher").spawn(move |ctx| async move {
                 ctx.sleep(Duration::from_secs(1)).await;
-                let (ack_tx, ack_rx) = oneshot::channel();
-                let _ = flush_tx.send(ack_tx);
-                let _ = ack_rx.await;
+                heal(&flush_cell, Some(&flush_tx)).await;
                 drop(src_tx);
             });
 
@@ -753,6 +866,218 @@ mod tests {
         let (got, matched) = drive(Some(fault), SniffChannel::Vote, &[1, 2, 3, 4]);
         assert!(matched, "a delay acts on every matching packet");
         assert_eq!(got, vec![1, 2, 3, 4], "delay preserves delivery and order");
+    }
+
+    const CAPACITY: usize = 64;
+
+    /// How a load test releases what the pump holds.
+    #[derive(Clone, Copy)]
+    enum Release {
+        /// A per-packet delay holds the pump until it is cleared.
+        Delay,
+        /// A reorder fault holds up to 200 packets until the heal.
+        Reorder,
+    }
+
+    impl Release {
+        /// The tick, the packets sent per tick, the release and the end of
+        /// the sends. A reorder fault relays a tick's packets in one poll, so
+        /// they stay below the mailbox, as the network's quota keeps them.
+        const fn timing(self) -> (Duration, u64, Duration, Duration) {
+            match self {
+                Self::Delay => (
+                    Duration::from_millis(10),
+                    100,
+                    Duration::from_millis(500),
+                    Duration::from_secs(1),
+                ),
+                Self::Reorder => (
+                    Duration::from_millis(1),
+                    20,
+                    Duration::from_millis(60),
+                    Duration::from_millis(150),
+                ),
+            }
+        }
+    }
+
+    /// A release under load. The source sends packets every tick until the
+    /// end of [`Release::timing`]; the pump holds them under `release`'s fault
+    /// until the release, more than twice the mailbox, then releases them
+    /// while more than the mailbox arrives during the drain. A delay is cleared; a
+    /// reorder fault is healed as the runner does ([`heal`]). The engine-facing
+    /// receiver feeds the p2p codec's background receiver with `Sequential`
+    /// decode, which drops a decoded packet when its mailbox of [`CAPACITY`] is
+    /// full; a consumer task empties the mailbox each time it runs.
+    fn pump_under_load(release: Release) -> commonware_consensus_fuzz_core::ingress::Drain {
+        const DEADLINE: Duration = Duration::from_secs(30);
+        let (tick_every, batch, clear, stop) = release.timing();
+        let executor = deterministic::Runner::seeded(1);
+        executor.start(|context| async move {
+            let (src_tx, src_rx) = mpsc::unbounded_channel::<Message<Ed25519PublicKey>>();
+            let (internal_tx, internal_rx) = mpsc::unbounded_channel();
+            let (flush_tx, flush_rx) = mpsc::unbounded_channel::<FlushAck>();
+            let cell = PacketFaultCell::new();
+            let kind = match release {
+                Release::Delay => PacketFaultKind::Delay {
+                    per_packet: tick_every,
+                },
+                Release::Reorder => PacketFaultKind::Reorder { buffer: 200 },
+            };
+            cell.set(PacketFault {
+                node: NODE,
+                channel: SniffChannel::Vote,
+                kind,
+            });
+            let capacity = commonware_utils::NZUsize!(CAPACITY);
+            let pump_cell = cell.clone();
+            context.child("packet_pump").spawn(move |ctx| {
+                pump(
+                    ctx,
+                    PacketFaultReceiver::new(src_rx, capacity),
+                    internal_tx,
+                    flush_rx,
+                    pump_cell,
+                    sender(),
+                    NODE,
+                    SniffChannel::Vote,
+                )
+            });
+            let (ingress, mut mailbox) =
+                WrappedBackgroundReceiver::<_, Ed25519PublicKey, _, _, u64, _>::new(
+                    context.child("ingress"),
+                    PacketFaultReceiver::new(internal_rx, capacity),
+                    (),
+                    NoopBlocker::default(),
+                    Sequential,
+                );
+            ingress.start();
+            let delivered = Arc::new(Mutex::new(Vec::new()));
+            let sink = delivered.clone();
+            let start = context.current();
+            context.child("consumer").spawn(move |context| async move {
+                while let Some((_, seq)) = mailbox.recv().await {
+                    let at = context.current().duration_since(start).unwrap();
+                    sink.lock().push((seq, at));
+                }
+            });
+            let (mut sent, mut held, mut last_held, mut sends) = (0u64, 0, 0, Vec::new());
+            for tick in 1..(stop.as_millis() / tick_every.as_millis()) as u32 {
+                let at = tick_every * tick;
+                context.sleep_until(start + at).await;
+                if at == clear {
+                    held = sent as usize - delivered.lock().len();
+                    last_held = sent - 1;
+                    match release {
+                        Release::Delay => cell.clear(),
+                        Release::Reorder => {
+                            let (cell, flush_tx) = (cell.clone(), flush_tx.clone());
+                            context.child("heal").spawn(move |_| async move {
+                                heal(&cell, Some(&flush_tx)).await;
+                            });
+                        }
+                    }
+                }
+                for _ in 0..batch {
+                    src_tx
+                        .send((sender(), IoBuf::copy_from_slice(&sent.encode())))
+                        .unwrap();
+                    sent += 1;
+                }
+                sends.push(at);
+            }
+            while delivered.lock().len() < sent as usize && context.current() < start + DEADLINE {
+                context.sleep(Duration::from_secs(1)).await;
+            }
+            let delivered = delivered.lock().clone();
+            let drained = delivered
+                .iter()
+                .filter(|(seq, _)| *seq <= last_held)
+                .map(|(_, at)| *at)
+                .max()
+                .unwrap_or_default();
+            let during = sends
+                .iter()
+                .filter(|at| **at >= clear && **at <= drained)
+                .count()
+                * batch as usize;
+            commonware_consensus_fuzz_core::ingress::Drain {
+                capacity: CAPACITY,
+                held,
+                during,
+                sent: sent as usize,
+                delivered: delivered.into_iter().map(|(seq, _)| (0, seq)).collect(),
+            }
+        })
+    }
+
+    /// Healthy side of [`an_unpaced_delay_fails_pace`]: a pile behind a
+    /// per-packet delay, and what arrives while it drains, leave paced.
+    #[test]
+    fn a_pile_behind_a_delay_keeps_pace() {
+        pump_under_load(Release::Delay).check(true);
+    }
+
+    /// Planted fault: a pump that drains its pile in one poll overflows the
+    /// mailbox of [`pump_under_load`].
+    #[test]
+    #[should_panic(expected = "PACE violated")]
+    fn an_unpaced_delay_fails_pace() {
+        commonware_consensus_fuzz_core::clog::unpaced(|| pump_under_load(Release::Delay))
+            .check(true);
+    }
+
+    /// Healthy side of [`an_unpaced_reorder_flush_fails_pace`] and of
+    /// [`a_flush_under_an_active_fault_fails_quiescence`]: a heal frees a
+    /// reorder buffer larger than the mailbox paced, under load, with the fault
+    /// cleared first. The reorder fault changes the order, so only drops and
+    /// repeats are checked.
+    #[test]
+    fn a_reorder_heal_keeps_pace() {
+        pump_under_load(Release::Reorder).check(false);
+    }
+
+    /// Planted fault: a heal that frees the reorder buffer in one poll
+    /// overflows the mailbox of [`pump_under_load`].
+    #[test]
+    #[should_panic(expected = "PACE violated")]
+    fn an_unpaced_reorder_flush_fails_pace() {
+        commonware_consensus_fuzz_core::clog::unpaced(|| pump_under_load(Release::Reorder))
+            .check(false);
+    }
+
+    /// Planted fault: a flush requested before the fault is cleared lets the
+    /// pump hold a packet it reads after the ack, so the pump refuses it.
+    #[test]
+    #[should_panic(expected = "QUIESCENCE violated")]
+    fn a_flush_under_an_active_fault_fails_quiescence() {
+        let executor = deterministic::Runner::seeded(1);
+        executor.start(|context| async move {
+            let (_src_tx, src_rx) = mpsc::unbounded_channel::<Message<Ed25519PublicKey>>();
+            let (internal_tx, _internal_rx) = mpsc::unbounded_channel();
+            let (flush_tx, flush_rx) = mpsc::unbounded_channel::<FlushAck>();
+            let cell = PacketFaultCell::new();
+            cell.set(PacketFault {
+                node: NODE,
+                channel: SniffChannel::Vote,
+                kind: PacketFaultKind::Reorder { buffer: 8 },
+            });
+            let pump = context.child("packet_pump").spawn(move |ctx| {
+                pump(
+                    ctx,
+                    PacketFaultReceiver::new(src_rx, commonware_utils::NZUsize!(1)),
+                    internal_tx,
+                    flush_rx,
+                    cell,
+                    sender(),
+                    NODE,
+                    SniffChannel::Vote,
+                )
+            });
+            let (ack_tx, _ack_rx) = oneshot::channel();
+            flush_tx.send(ack_tx).unwrap();
+            let _ = pump.await;
+        });
     }
 
     #[test]
@@ -983,10 +1308,8 @@ mod tests {
 
             // Let the pump process the queued source (some released, some held).
             context.sleep(Duration::from_millis(10)).await;
-            // Request-reply flush and WAIT for the ack.
-            let (ack_tx, ack_rx) = oneshot::channel();
-            flush_tx.send(ack_tx).unwrap();
-            ack_rx.await.expect("the pump must ack the flush");
+            // Clear the fault, request-reply flush and WAIT for the ack.
+            heal(&cell, Some(&flush_tx)).await;
             // After the ack, every packet (released + drained-on-flush) is already
             // queued in the engine-facing receiver.
             let mut drained = Vec::new();
