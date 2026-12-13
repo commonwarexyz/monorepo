@@ -374,6 +374,7 @@ use commonware_math::{
     poly::{Interpolator, Poly},
 };
 use commonware_parallel::{Sequential, Strategy};
+#[commonware_macros::stability(ALPHA)]
 #[cfg(feature = "arbitrary")]
 use commonware_utils::N3f1;
 use commonware_utils::{
@@ -673,6 +674,7 @@ impl<V: Variant, P: PublicKey> Read for Output<V, P> {
     }
 }
 
+#[commonware_macros::stability(ALPHA)]
 #[cfg(feature = "arbitrary")]
 impl<P: PublicKey, V: Variant> arbitrary::Arbitrary<'_> for Output<V, P>
 where
@@ -2287,6 +2289,7 @@ pub fn deal_anonymous<V: Variant, M: Faults>(
     (output.public().clone(), shares.values().to_vec())
 }
 
+#[commonware_macros::stability(ALPHA)]
 #[cfg(any(feature = "arbitrary", test))]
 mod test_plan {
     use super::*;
@@ -3347,6 +3350,7 @@ mod test_plan {
     }
 }
 
+#[commonware_macros::stability(ALPHA)]
 #[cfg(feature = "arbitrary")]
 pub use test_plan::Plan as FuzzPlan;
 

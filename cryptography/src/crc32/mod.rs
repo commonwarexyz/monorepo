@@ -44,7 +44,7 @@ use rand_core::CryptoRng;
 const SIZE: usize = 4;
 
 // Independent reference for the table and hardware implementations.
-#[cfg(any(test, feature = "fuzz"))]
+#[cfg(any(test, all(feature = "fuzz", not(commonware_stability_BETA))))]
 pub(crate) fn bitwise(checksum: u32, data: &[u8]) -> u32 {
     let mut crc = !checksum;
     for &byte in data {
