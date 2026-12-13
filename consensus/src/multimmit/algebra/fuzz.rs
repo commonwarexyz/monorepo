@@ -110,6 +110,7 @@ pub(crate) fn exercise(input: &[u8]) {
             signers.swap(end, next() % (end + 1));
         }
         let mut retained = Vec::new();
+        let mut settled = vec![None; chains];
         let mut pool = PoolExtractor::new::<Sha256, Bls<MinSig>>(&leader, config).unwrap();
         for signer in signers {
             let signer = Participant::new(signer as u32);
@@ -172,6 +173,14 @@ pub(crate) fn exercise(input: &[u8]) {
                 let id = ChainId::new(chain as u32);
                 assert_eq!(incremental.position(id), Some(expected.positions[chain]));
                 assert_eq!(incremental.settled(id), Some(expected.settled[chain]));
+                // A settled child bound already includes every unseen voter.
+                // Completing the pool must preserve both the decision and its tip.
+                if let Some(tip) = settled[chain] {
+                    assert_eq!(incremental.blocks()[chain], tip);
+                    assert_eq!(incremental.settled(id), Some(true));
+                } else if expected.settled[chain] {
+                    settled[chain] = Some(expected.blocks[chain]);
+                }
             }
         }
         anchors = pool.final_tips().unwrap().blocks().to_vec();
