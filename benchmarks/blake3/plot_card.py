@@ -109,9 +109,13 @@ def render_svg(data: dict, subtitle: str) -> str:
 
     text(126, 62, "Commonware BLAKE3", 38, ink, True)
     text(126, 94, subtitle, 20, muted)
-    for x, c, l in zip([668, 862, 1080], colors, ["Commonware", "blake3 1.8.9", "blake3-servil 0.19.0"]):
-        rect(x, 47, 19, 19, c)
-        text(x + 28, 63, l, 18, blue if c == blue else ink, True)
+    for x, c, l in zip(
+        [572, 994, 1154],
+        colors,
+        ["commonware-cryptography-blake3 2026.12.0", "blake3 1.8.9", "blake3-servil 0.19.0"],
+    ):
+        rect(x, 49, 16, 16, c)
+        text(x + 24, 63, l, 15.5, blue if c == blue else ink, True)
     text(W - pad, 94, "Shorter bars mean less time", 17, muted, False, "end")
 
     rule(121, ink, 2)
