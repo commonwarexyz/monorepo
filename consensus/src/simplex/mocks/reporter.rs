@@ -178,14 +178,14 @@ where
                 }
                 let encoded = notarize.encode();
                 Notarize::<S, D>::decode(encoded).unwrap();
-                let public_key = self.participants.key(notarize.signer()).unwrap().clone();
+                let name = self.participants.key(notarize.signer()).unwrap().clone();
                 self.notarizes
                     .lock()
                     .entry(notarize.view())
                     .or_default()
                     .entry(notarize.proposal.payload)
                     .or_default()
-                    .insert(public_key);
+                    .insert(name);
             }
             Activity::Notarization(notarization) | Activity::Certification(notarization) => {
                 // Verify notarization
@@ -223,12 +223,12 @@ where
                 }
                 let encoded = nullify.encode();
                 Nullify::<S>::decode(encoded).unwrap();
-                let public_key = self.participants.key(nullify.signer()).unwrap().clone();
+                let name = self.participants.key(nullify.signer()).unwrap().clone();
                 self.nullifies
                     .lock()
                     .entry(nullify.view())
                     .or_default()
-                    .insert(public_key);
+                    .insert(name);
             }
             Activity::Nullification(nullification) => {
                 // Verify nullification
@@ -265,14 +265,14 @@ where
                 }
                 let encoded = finalize.encode();
                 Finalize::<S, D>::decode(encoded).unwrap();
-                let public_key = self.participants.key(finalize.signer()).unwrap().clone();
+                let name = self.participants.key(finalize.signer()).unwrap().clone();
                 self.finalizes
                     .lock()
                     .entry(finalize.view())
                     .or_default()
                     .entry(finalize.proposal.payload)
                     .or_default()
-                    .insert(public_key);
+                    .insert(name);
             }
             Activity::Finalization(finalization) => {
                 // Verify finalization
@@ -316,10 +316,10 @@ where
                 }
                 let encoded = conflicting.encode();
                 ConflictingNotarize::<S, D>::decode(encoded).unwrap();
-                let public_key = self.participants.key(conflicting.signer()).unwrap().clone();
+                let name = self.participants.key(conflicting.signer()).unwrap().clone();
                 self.faults
                     .lock()
-                    .entry(public_key)
+                    .entry(name)
                     .or_default()
                     .entry(view)
                     .or_default()
@@ -333,10 +333,10 @@ where
                 }
                 let encoded = conflicting.encode();
                 ConflictingFinalize::<S, D>::decode(encoded).unwrap();
-                let public_key = self.participants.key(conflicting.signer()).unwrap().clone();
+                let name = self.participants.key(conflicting.signer()).unwrap().clone();
                 self.faults
                     .lock()
-                    .entry(public_key)
+                    .entry(name)
                     .or_default()
                     .entry(view)
                     .or_default()
@@ -350,10 +350,10 @@ where
                 }
                 let encoded = conflicting.encode();
                 NullifyFinalize::<S, D>::decode(encoded).unwrap();
-                let public_key = self.participants.key(conflicting.signer()).unwrap().clone();
+                let name = self.participants.key(conflicting.signer()).unwrap().clone();
                 self.faults
                     .lock()
-                    .entry(public_key)
+                    .entry(name)
                     .or_default()
                     .entry(view)
                     .or_default()

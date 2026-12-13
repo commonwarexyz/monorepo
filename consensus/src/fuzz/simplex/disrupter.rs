@@ -381,7 +381,7 @@ where
             .iter()
             .enumerate()
             .filter(|(idx, _)| Participant::from_usize(*idx) != me)
-            .map(|(_, pk)| pk.clone())
+            .map(|(_, name)| name.clone())
             .collect();
 
         if participants.is_empty() {

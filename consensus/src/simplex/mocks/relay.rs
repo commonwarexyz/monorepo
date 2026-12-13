@@ -52,28 +52,28 @@ impl<D: Digest, N: Array> Relay<D, N> {
             let registered = self.recipients.lock();
             match recipients {
                 Recipients::All => {
-                    for (public_key, channel) in registered.iter() {
-                        if public_key == sender {
+                    for (name, channel) in registered.iter() {
+                        if name == sender {
                             continue;
                         }
-                        channels.push((public_key.clone(), channel.clone()));
+                        channels.push((name.clone(), channel.clone()));
                     }
                 }
                 Recipients::Some(peers) => {
-                    for public_key in peers {
-                        if &public_key == sender {
+                    for name in peers {
+                        if &name == sender {
                             continue;
                         }
-                        if let Some(channel) = registered.get(&public_key) {
-                            channels.push((public_key, channel.clone()));
+                        if let Some(channel) = registered.get(&name) {
+                            channels.push((name, channel.clone()));
                         }
                     }
                 }
-                Recipients::One(public_key) => {
-                    if public_key != *sender
-                        && let Some(channel) = registered.get(&public_key)
+                Recipients::One(name) => {
+                    if name != *sender
+                        && let Some(channel) = registered.get(&name)
                     {
-                        channels.push((public_key, channel.clone()));
+                        channels.push((name, channel.clone()));
                     }
                 }
             }

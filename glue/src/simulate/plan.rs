@@ -381,14 +381,14 @@ impl<D: EngineDefinition> Plan<D> {
                     continue;
                 }
                 crashes += 1;
-                let pk = participant.clone();
+                let name = participant.clone();
                 let restart_tx = restart_tx.clone();
                 ctx.child("processed_height_restart")
                     .spawn(move |ctx| async move {
                         if downtime > Duration::ZERO {
                             ctx.sleep(downtime).await;
                         }
-                        let _ = restart_tx.send(pk).await;
+                        let _ = restart_tx.send(name).await;
                     });
             }
         }
@@ -607,20 +607,20 @@ impl<D: EngineDefinition> Plan<D> {
             on_stopped => {
                 result = Err("simulation stopped".into());
             },
-            Some(pk) = restart_rx.recv() else break => {
-                let was_delayed = delayed.contains(&pk);
-                team.restart(&ctx, &oracle, pk, monitor_tx.clone(), was_delayed)
+            Some(name) = restart_rx.recv() else break => {
+                let was_delayed = delayed.contains(&name);
+                team.restart(&ctx, &oracle, name, monitor_tx.clone(), was_delayed)
                     .await;
             },
             Some(cmd) = schedule_rx.recv() else break => match cmd {
-                ScheduleCmd::Crash(pk) => {
-                    if team.crash(&pk) {
+                ScheduleCmd::Crash(name) => {
+                    if team.crash(&name) {
                         crashes += 1;
                     }
                 }
-                ScheduleCmd::Restart(pk) => {
-                    let was_delayed = delayed.contains(&pk);
-                    team.restart(&ctx, &oracle, pk, monitor_tx.clone(), was_delayed)
+                ScheduleCmd::Restart(name) => {
+                    let was_delayed = delayed.contains(&name);
+                    team.restart(&ctx, &oracle, name, monitor_tx.clone(), was_delayed)
                         .await;
                 }
             },
@@ -632,8 +632,8 @@ impl<D: EngineDefinition> Plan<D> {
                 let crash_count = count.min(active.len());
                 let to_crash: Vec<D::Name> =
                     active.sample(&mut ctx, crash_count).cloned().collect();
-                for pk in to_crash {
-                    if !team.crash(&pk) {
+                for name in to_crash {
+                    if !team.crash(&name) {
                         continue;
                     }
                     crashes += 1;
@@ -642,7 +642,7 @@ impl<D: EngineDefinition> Plan<D> {
                         if downtime > Duration::ZERO {
                             ctx.sleep(downtime).await;
                         }
-                        let _ = restart_tx.send(pk).await;
+                        let _ = restart_tx.send(name).await;
                     });
                 }
             },
@@ -696,8 +696,8 @@ impl<D: EngineDefinition> Plan<D> {
                     info!(target: "simulator", "starting delayed participants");
                     let mut order: Vec<_> = delayed.iter().cloned().collect();
                     order.shuffle(&mut ctx);
-                    for pk in order {
-                        team.start_one(&ctx, &oracle, pk, monitor_tx.clone(), true)
+                    for name in order {
+                        team.start_one(&ctx, &oracle, name, monitor_tx.clone(), true)
                             .await;
                     }
                     delayed_started = true;
@@ -830,14 +830,18 @@ impl<D: EngineDefinition> Plan<D> {
                     actions_applied.fetch_add(1, Ordering::Relaxed);
                     info!(target: "simulator", ?from, ?to, "link updated");
                 }
-                Action::Crash(ref pk) => {
-                    if cmd_tx.send(ScheduleCmd::Crash(pk.clone())).await.is_err() {
+                Action::Crash(ref name) => {
+                    if cmd_tx.send(ScheduleCmd::Crash(name.clone())).await.is_err() {
                         break;
                     }
                     actions_applied.fetch_add(1, Ordering::Relaxed);
                 }
-                Action::Restart(ref pk) => {
-                    if cmd_tx.send(ScheduleCmd::Restart(pk.clone())).await.is_err() {
+                Action::Restart(ref name) => {
+                    if cmd_tx
+                        .send(ScheduleCmd::Restart(name.clone()))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                     actions_applied.fetch_add(1, Ordering::Relaxed);
