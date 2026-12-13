@@ -66,6 +66,18 @@ pub fn fuzz_twins(input: &[u8]) {
     super::twins::randomized::exercise(input);
 }
 
+/// Exercises live Marshal storage, peer recovery and acknowledged delivery.
+#[cfg(feature = "fuzz")]
+pub fn fuzz_marshal_live(input: &[u8]) {
+    super::marshal::live::exercise(input);
+}
+
+/// Checks indexed delivery from honest engines under a split validator and restart.
+#[cfg(feature = "fuzz")]
+pub fn fuzz_delivery(input: &[u8]) {
+    super::marshal::delivery::exercise(input);
+}
+
 /// Returns the acknowledged journal cursor behind `inspection`, which never decreases for one
 /// node, including across restarts.
 pub const fn inspection_cursor<D: Digest>(inspection: &Inspection<D>) -> u64 {

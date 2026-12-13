@@ -55,8 +55,10 @@ mod metrics;
 mod relay;
 mod service;
 mod store;
-#[cfg(test)]
+#[cfg(any(test, feature = "fuzz"))]
 mod tests;
+#[cfg(feature = "fuzz")]
+pub(crate) use tests::{delivery, live};
 mod types;
 mod verifier;
 mod wire;

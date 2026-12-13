@@ -1,6 +1,15 @@
 //! Bounded, reproducible schedules over complete engines sharing Byzantine identities.
 
 use super::*;
+#[cfg(test)]
+use crate::{
+    Epochable as _,
+    multimmit::{
+        mocks::Committee,
+        types::{SignedTransactionBlock, ViewMessage},
+    },
+    types::Round,
+};
 use crate::{
     Viewable as _,
     multimmit::{
@@ -13,22 +22,13 @@ use crate::{
     types::{Attributable as _, Height},
 };
 use commonware_actor::Feedback;
+use commonware_codec::Encode as _;
+use commonware_cryptography::Hasher as _;
+use commonware_p2p::Sender as _;
 use commonware_utils::{TestRng, test_rng};
 use std::{
     collections::{BTreeSet, VecDeque},
     time::SystemTime,
-};
-#[cfg(test)]
-use {
-    crate::{
-        Epochable as _,
-        multimmit::{
-            mocks::Committee,
-            types::{SignedTransactionBlock, ViewMessage},
-        },
-        types::Round,
-    },
-    commonware_codec::Encode as _,
 };
 
 const MAX_SCHEDULE_BYTES: usize = 768;
@@ -1012,6 +1012,58 @@ impl Safety {
         }
     }
 
+    // Preserve the observer's evidence and the original healing deadline across restart.
+    async fn launch(
+        &mut self,
+        context: &deterministic::Context,
+        cluster: &mut Cluster<Bls<MinPk>>,
+        participant: usize,
+        scripts: &[[u8; 16]],
+        deadline: SystemTime,
+        coverage: &Arc<Mutex<Coverage>>,
+    ) {
+        let delivered = self.delivered(participant);
+        let mut planes = Vec::new();
+        for plane in 0..4 {
+            let (sender, receiver) = cluster.tap(participant, plane).await;
+            let receiver = PumpedReceiver::spawn(
+                context
+                    .child("random_delivery")
+                    .with_attribute("participant", participant)
+                    .with_attribute("plane", plane),
+                receiver,
+                RandomizedDelivery {
+                    script: scripts[plane as usize],
+                    deadline,
+                    coverage: coverage.clone(),
+                    evidence: WireEvidence {
+                        node: participant,
+                        plane,
+                        agreement: Arc::clone(&self.agreement),
+                        delivered: Arc::clone(&delivered),
+                        epoch: Epoch::new(self.seed),
+                        codec: self.codec,
+                    },
+                },
+            );
+            planes.push((sender, receiver));
+        }
+        let [data, consensus, certificates, resolver] = planes
+            .try_into()
+            .unwrap_or_else(|_| panic!("exactly four network planes"));
+        cluster
+            .launch_over(
+                LaunchSpec::new(participant).reporter(self.reporter(participant)),
+                Planes {
+                    data,
+                    consensus,
+                    certificates,
+                    resolver,
+                },
+            )
+            .await;
+    }
+
     async fn observe(&mut self, cluster: &mut Cluster<Bls<MinPk>>, honest: &[usize]) -> bool {
         cluster.observe_finality(honest).await;
         let mut complete = true;
@@ -1049,7 +1101,9 @@ impl Safety {
 pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
     let seed = u64::from_le_bytes(ByteSchedule::padded(input).take());
     let mut schedule = ByteSchedule::cycling(&input[..input.len().min(MAX_SCHEDULE_BYTES)]);
-    let participants = if schedule.byte() == u8::MAX {
+    let flags = schedule.byte();
+    // Reserve a quadrant for the larger committee, including the original 255 selector.
+    let participants = if flags >= 192 {
         LARGE_PARTICIPANTS
     } else {
         PARTICIPANTS
@@ -1105,6 +1159,9 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
             }
         })
         .collect::<Vec<_>>();
+    let victim = honest[schedule.index() % honest.len()];
+    let observer = honest[schedule.index() % honest.len()];
+    let restart_at = schedule.index() % link_steps.len();
     let executor = deterministic::Runner::new(
         deterministic::Config::new()
             .with_seed(seed)
@@ -1123,6 +1180,12 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
             },
         )
         .await;
+        if flags & 16 != 0 {
+            cluster.set_journal_capacity(commonware_utils::NZUsize!(1 + schedule.index() % 8));
+            cluster.set_storage_sync_interval(Duration::from_millis(
+                1 + u64::from(schedule.byte() % 20),
+            ));
+        }
         for participant in 0..participants as usize {
             assert_eq!(cluster.reserve_slot(""), participant);
         }
@@ -1133,7 +1196,7 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
             .copied()
             .map(Participant::from_usize)
             .collect();
-        let mut safety = Safety::new(fixture.verifier, codec, seed, targets);
+        let mut safety = Safety::new(fixture.verifier.clone(), codec, seed, targets);
         let identities = cluster.identities();
         for &participant in &honest {
             safety.delivered(participant);
@@ -1162,44 +1225,14 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
             });
         });
         for &participant in &honest {
-            let delivered = safety.delivered(participant);
-            let mut planes = Vec::new();
-            for plane in 0..4 {
-                let (sender, receiver) = cluster.tap(participant, plane).await;
-                let receiver = PumpedReceiver::spawn(
-                    context
-                        .child("random_delivery")
-                        .with_attribute("participant", participant)
-                        .with_attribute("plane", plane),
-                    receiver,
-                    RandomizedDelivery {
-                        script: delivery_scripts[participant][plane as usize],
-                        deadline,
-                        coverage: coverage.clone(),
-                        evidence: WireEvidence {
-                            node: participant,
-                            plane,
-                            agreement: Arc::clone(&safety.agreement),
-                            delivered: Arc::clone(&delivered),
-                            epoch: Epoch::new(seed),
-                            codec: safety.codec,
-                        },
-                    },
-                );
-                planes.push((sender, receiver));
-            }
-            let [data, consensus, certificates, resolver] = planes
-                .try_into()
-                .unwrap_or_else(|_| panic!("exactly four network planes"));
-            cluster
-                .launch_over(
-                    LaunchSpec::new(participant).reporter(safety.reporter(participant)),
-                    Planes {
-                        data,
-                        consensus,
-                        certificates,
-                        resolver,
-                    },
+            safety
+                .launch(
+                    &context,
+                    &mut cluster,
+                    participant,
+                    &delivery_scripts[participant],
+                    deadline,
+                    &coverage,
                 )
                 .await;
         }
@@ -1218,13 +1251,43 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
         }
         cluster.await_ready(&honest).await;
         cluster.produce_once();
-        for step in link_steps {
+        if flags & 32 != 0 {
+            // Sign two incompatible first-height headers with the actual faulty key.
+            // Both pass through the honest receiver pump and its independent evidence log.
+            let chain = ChainId::new(byzantine[0] as u32);
+            for branch in [0, 1] {
+                let block = fixture.signed_block(chain, Sha256::hash(&[b"fork", &[branch]]));
+                let message = Envelope::new(Epoch::new(seed), DataMessage::Block(block));
+                let _ = twins[0].data.send(
+                    Recipients::One(identities[observer].clone()),
+                    IoBuf::from(message.encode()),
+                    true,
+                );
+            }
+        }
+        for (index, step) in link_steps.into_iter().enumerate() {
             cluster
                 .set_directed_success_rate(step.from, step.to, step.success_rate)
                 .await;
             for _ in 0..step.observations {
                 context.sleep(Duration::from_millis(20)).await;
                 safety.observe(&mut cluster, &honest).await;
+            }
+            if flags & 64 != 0 && index == restart_at {
+                let generation = cluster.inspect(victim).await.unwrap().generation();
+                cluster.crash_observing(victim, Some(&honest)).await;
+                safety
+                    .launch(
+                        &context,
+                        &mut cluster,
+                        victim,
+                        &delivery_scripts[victim],
+                        deadline,
+                        &coverage,
+                    )
+                    .await;
+                cluster.await_ready(&[victim]).await;
+                assert!(cluster.inspect(victim).await.unwrap().generation() > generation);
             }
         }
         context
@@ -1501,6 +1564,8 @@ fn accountability_oracle_expands_authenticated_certificate_transcripts() {
 fn randomized_twins_smoke() {
     exercise(&0u64.to_le_bytes());
     exercise(&[10, 10, 1]);
+    // Large committee, two twin identities, crafted fork, small journal and restart.
+    exercise(&[255, 1, 4, 5, 2, 3]);
 }
 
 #[test]
