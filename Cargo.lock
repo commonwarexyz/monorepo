@@ -2255,6 +2255,7 @@ dependencies = [
  "commonware-cryptography",
  "commonware-cryptography-slh-dsa",
  "commonware-formatting",
+ "commonware-invariants",
  "commonware-macros",
  "commonware-math",
  "commonware-parallel",

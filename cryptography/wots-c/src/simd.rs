@@ -1,6 +1,6 @@
 //! Multi-lane BLAKE3, SHA-256, and SHA3-256 kernels for WOTS+C built on `commonware-simd`.
 //!
-//! All kernels are safe Rust generic over `commonware_simd::Simd`, automatically dispatching
+//! All kernels are generic over `commonware_simd::Simd`, automatically dispatching
 //! to 16-lane AVX-512, 8-lane AVX2, 4-lane SVE2/NEON (or 8/4/2-lane `u64` for SHA3-256), and
 //! scalar fallbacks.
 
@@ -414,12 +414,20 @@ fn b3_g_opt_portable<S: Simd>(
     my: Option<S::U32>,
 ) {
     let ab = simd.u32_add(v[a], v[b]);
-    v[a] = mx.map_or(ab, |x| simd.u32_add(ab, x));
+    v[a] = if let Some(x) = mx {
+        simd.u32_add(ab, x)
+    } else {
+        ab
+    };
     v[d] = simd.u32_rotate_right::<16>(simd.u32_xor(v[d], v[a]));
     v[c] = simd.u32_add(v[c], v[d]);
     v[b] = simd.u32_rotate_right::<12>(simd.u32_xor(v[b], v[c]));
     let ab = simd.u32_add(v[a], v[b]);
-    v[a] = my.map_or(ab, |y| simd.u32_add(ab, y));
+    v[a] = if let Some(y) = my {
+        simd.u32_add(ab, y)
+    } else {
+        ab
+    };
     v[d] = simd.u32_rotate_right::<8>(simd.u32_xor(v[d], v[a]));
     v[c] = simd.u32_add(v[c], v[d]);
     v[b] = simd.u32_rotate_right::<7>(simd.u32_xor(v[b], v[c]));
@@ -438,12 +446,20 @@ fn b3_g_opt_arm_v9<S: ArmV9>(
     my: Option<S::U32>,
 ) {
     let ab = simd.u32_add(v[a], v[b]);
-    v[a] = mx.map_or(ab, |x| simd.u32_add(ab, x));
+    v[a] = if let Some(x) = mx {
+        simd.u32_add(ab, x)
+    } else {
+        ab
+    };
     v[d] = simd.u32_xor_rotate_right::<16>(v[d], v[a]);
     v[c] = simd.u32_add(v[c], v[d]);
     v[b] = simd.u32_xor_rotate_right::<12>(v[b], v[c]);
     let ab = simd.u32_add(v[a], v[b]);
-    v[a] = my.map_or(ab, |y| simd.u32_add(ab, y));
+    v[a] = if let Some(y) = my {
+        simd.u32_add(ab, y)
+    } else {
+        ab
+    };
     v[d] = simd.u32_xor_rotate_right::<8>(v[d], v[a]);
     v[c] = simd.u32_add(v[c], v[d]);
     v[b] = simd.u32_xor_rotate_right::<7>(v[b], v[c]);
@@ -743,14 +759,18 @@ struct Blake3GrindOp<'a> {
 
 macro_rules! impl_blake3_grind_body {
     ($self:ident, $simd:ident, $r0_fn:ident, $xof_fn:ident) => {{
-        let iv = core::array::from_fn(|i| $simd.u32_splat(BLAKE3_IV[i]));
-        let key: [S::U32; 8] = core::array::from_fn(|w| {
-            $simd.u32_splat(u32::from_le_bytes(
-                $self.base_key[w * 4..w * 4 + 4].try_into().unwrap(),
-            ))
-        });
-        let r0_cols = $r0_fn($simd, &key, &iv);
         let zero = $simd.u32_splat(0);
+        let mut iv = [zero; 8];
+        for i in 0..8 {
+            iv[i] = $simd.u32_splat(BLAKE3_IV[i]);
+        }
+        let mut key = [zero; 8];
+        for w in 0..8 {
+            key[w] = $simd.u32_splat(u32::from_le_bytes(
+                $self.base_key[w * 4..w * 4 + 4].try_into().unwrap(),
+            ));
+        }
+        let r0_cols = $r0_fn($simd, &key, &iv);
         let target_v = $simd.u32_splat($self.target_sum);
         let hi_ff = $simd.u32_splat(0xFFFF_FF00);
         let zero_u8 = $simd.u8_splat(0);
@@ -766,7 +786,10 @@ macro_rules! impl_blake3_grind_body {
         }
 
         let lanes = S::U32_LANES;
-        let lane_offsets_arr: [u32; MAX_U32_LANES] = core::array::from_fn(|i| i as u32);
+        let mut lane_offsets_arr = [0u32; MAX_U32_LANES];
+        for (i, slot) in lane_offsets_arr.iter_mut().enumerate() {
+            *slot = i as u32;
+        }
         let lane_offsets = $simd.u32_load(&lane_offsets_arr);
         let mut block_ctr_base = 0u32;
 
@@ -910,9 +933,12 @@ struct Blake3ChainsOp<'a> {
 
 macro_rules! impl_blake3_chains_body {
     ($self:ident, $simd:ident, $r0_fn:ident, $from_r0_fn:ident, $full_fn:ident) => {{
-        let iv = core::array::from_fn(|i| $simd.u32_splat(BLAKE3_IV[i]));
-        let flags = B3_FLAG_KEYED_HASH | B3_FLAG_CHUNK_START | B3_FLAG_CHUNK_END | B3_FLAG_ROOT;
         let zero = $simd.u32_splat(0);
+        let mut iv = [zero; 8];
+        for i in 0..8 {
+            iv[i] = $simd.u32_splat(BLAKE3_IV[i]);
+        }
+        let flags = B3_FLAG_KEYED_HASH | B3_FLAG_CHUNK_START | B3_FLAG_CHUNK_END | B3_FLAG_ROOT;
         let one = $simd.u32_splat(1);
         let lanes = S::U32_LANES;
         let n = $self.n;
@@ -931,7 +957,13 @@ macro_rules! impl_blake3_chains_body {
             let mut min_steps = u32::MAX;
 
             let first_key = $self.jobs[base].key;
-            let same_key = (1..active).all(|lane| $self.jobs[base + lane].key == first_key);
+            let mut same_key = true;
+            for lane in 1..active {
+                if $self.jobs[base + lane].key != first_key {
+                    same_key = false;
+                    break;
+                }
+            }
             for lane in 0..active {
                 let job = &$self.jobs[base + lane];
                 if !same_key {
@@ -954,27 +986,27 @@ macro_rules! impl_blake3_chains_body {
                 }
             }
 
-            let key_v: [S::U32; 8] = if same_key {
-                core::array::from_fn(|w| {
-                    $simd.u32_splat(u32::from_le_bytes(
+            let mut key_v = [zero; 8];
+            if same_key {
+                for w in 0..8 {
+                    key_v[w] = $simd.u32_splat(u32::from_le_bytes(
                         first_key[w * 4..w * 4 + 4].try_into().unwrap(),
-                    ))
-                })
+                    ));
+                }
             } else {
-                core::array::from_fn(|w| $simd.u32_load(&key_w[w]))
-            };
+                for w in 0..8 {
+                    key_v[w] = $simd.u32_load(&key_w[w]);
+                }
+            }
             let r0_cols = if can_hoist_r0 {
                 $r0_fn($simd, &key_v, &iv)
             } else {
                 [zero; 16]
             };
-            let mut cur_val: [S::U32; 8] = core::array::from_fn(|w| {
-                if w < val_words {
-                    $simd.u32_load(&val_w[w])
-                } else {
-                    zero
-                }
-            });
+            let mut cur_val = [zero; 8];
+            for w in 0..val_words {
+                cur_val[w] = $simd.u32_load(&val_w[w]);
+            }
             let mut pos_v = $simd.u32_load(&pos_arr);
             if let Some((ref mut tbl, total_jobs)) = $self.table {
                 for w in 0..val_words {
@@ -1341,7 +1373,10 @@ impl<S: Simd> Operation<S> for Sha256GrindOp<'_> {
     #[inline(always)]
     fn portable(self, simd: S) -> Self::Output {
         let zero = simd.u32_splat(0);
-        let iv: [S::U32; 8] = core::array::from_fn(|i| simd.u32_splat(SHA256_IV[i]));
+        let mut iv = [zero; 8];
+        for i in 0..8 {
+            iv[i] = simd.u32_splat(SHA256_IV[i]);
+        }
 
         // Block 0: base_key[32] || 0^{32}
         let mut blk0 = [zero; 16];
@@ -1422,7 +1457,10 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
     #[inline(always)]
     fn portable(mut self, simd: S) {
         let zero = simd.u32_splat(0);
-        let iv: [S::U32; 8] = core::array::from_fn(|i| simd.u32_splat(SHA256_IV[i]));
+        let mut iv = [zero; 8];
+        for i in 0..8 {
+            iv[i] = simd.u32_splat(SHA256_IV[i]);
+        }
         let lanes = S::U32_LANES;
         let val_words = self.n / 4;
         let total_bits = ((64 + self.n + 4) as u64) * 8;
@@ -1463,13 +1501,10 @@ impl<S: Simd> Operation<S> for Sha256ChainsOp<'_> {
             }
             let mid = sha256_compress_lanes(simd, &iv, &blk0);
 
-            let mut cur_val: [S::U32; 8] = core::array::from_fn(|w| {
-                if w < val_words {
-                    simd.u32_load(&val_w[w])
-                } else {
-                    zero
-                }
-            });
+            let mut cur_val = [zero; 8];
+            for w in 0..val_words {
+                cur_val[w] = simd.u32_load(&val_w[w]);
+            }
 
             if let Some((ref mut tbl, total_jobs)) = self.table {
                 for (w, vw) in val_w.iter().enumerate().take(val_words) {
@@ -1713,11 +1748,12 @@ macro_rules! impl_sha3_grind_body {
         base_block[in_len] = 0x06;
         base_block[SHA3_RATE - 1] |= 0x80;
 
-        let base_words: [S::U64; 17] = core::array::from_fn(|w| {
-            $simd.u64_splat(u64::from_le_bytes(
+        let mut base_words = [zero; 17];
+        for w in 0..17 {
+            base_words[w] = $simd.u64_splat(u64::from_le_bytes(
                 base_block[w * 8..w * 8 + 8].try_into().unwrap(),
-            ))
-        });
+            ));
+        }
         let ctr_word_idx = (32 + $self.n - 4) / 8;
         let ctr_lo_half = u64::from(u32::from_le_bytes(
             base_block[ctr_word_idx * 8..ctr_word_idx * 8 + 4]
@@ -1836,14 +1872,14 @@ macro_rules! impl_sha3_chains_body {
                 }
             }
 
-            let key_v: [S::U64; 4] = core::array::from_fn(|w| $simd.u64_load(&key_w[w]));
-            let mut cur_val: [S::U64; 4] = core::array::from_fn(|w| {
-                if w < val_words {
-                    $simd.u64_load(&val_w[w])
-                } else {
-                    zero
-                }
-            });
+            let mut key_v = [zero; 4];
+            for w in 0..4 {
+                key_v[w] = $simd.u64_load(&key_w[w]);
+            }
+            let mut cur_val = [zero; 4];
+            for w in 0..val_words {
+                cur_val[w] = $simd.u64_load(&val_w[w]);
+            }
 
             let u32_words = val_words * 2;
             if let Some((ref mut tbl, total_jobs)) = $self.table {
@@ -1967,14 +2003,16 @@ pub(crate) fn sha3_run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::check_consistent;
+    use crate::backends;
+    use commonware_invariants::minifuzz;
 
-    fn make_jobs(count: usize, n: usize) -> Vec<ChainJob> {
+    fn make_jobs(count: usize, n: usize, same_key: bool) -> Vec<ChainJob> {
         (0..count)
             .map(|i| {
                 let mut key = [0u8; 32];
                 for (j, b) in key.iter_mut().enumerate() {
-                    *b = ((i * 31 + j * 7 + n) & 0xff) as u8;
+                    let k = if same_key { 0 } else { i };
+                    *b = ((k * 31 + j * 7 + n) & 0xff) as u8;
                 }
                 let mut val = [0u8; MAX_N];
                 for (j, b) in val.iter_mut().enumerate().take(n) {
@@ -1990,30 +2028,185 @@ mod tests {
             .collect()
     }
 
+    struct RunBlake3Chains<'a> {
+        jobs: &'a [ChainJob],
+        n: usize,
+        with_table: bool,
+    }
+
+    impl<S: Simd> Operation<S> for &RunBlake3Chains<'_> {
+        type Output = (Vec<[u8; MAX_N]>, Vec<u32>);
+
+        fn portable(self, simd: S) -> Self::Output {
+            let mut jobs = self.jobs.to_vec();
+            let max_steps = jobs.iter().map(|j| j.steps as usize).max().unwrap_or(0);
+            let mut tbl = if self.with_table {
+                vec![0u32; (max_steps + 1) * (self.n / 4) * jobs.len()]
+            } else {
+                Vec::new()
+            };
+            let total = jobs.len();
+            simd.execute(Blake3ChainsOp {
+                jobs: &mut jobs,
+                n: self.n,
+                table: self.with_table.then_some((&mut tbl[..], total)),
+            });
+            (jobs.into_iter().map(|j| j.val).collect(), tbl)
+        }
+    }
+
+    struct RunSha256Chains<'a> {
+        jobs: &'a [ChainJob],
+        n: usize,
+        with_table: bool,
+    }
+
+    impl<S: Simd> Operation<S> for &RunSha256Chains<'_> {
+        type Output = (Vec<[u8; MAX_N]>, Vec<u32>);
+
+        fn portable(self, simd: S) -> Self::Output {
+            let mut jobs = self.jobs.to_vec();
+            let max_steps = jobs.iter().map(|j| j.steps as usize).max().unwrap_or(0);
+            let mut tbl = if self.with_table {
+                vec![0u32; (max_steps + 1) * (self.n / 4) * jobs.len()]
+            } else {
+                Vec::new()
+            };
+            let total = jobs.len();
+            simd.execute(Sha256ChainsOp {
+                jobs: &mut jobs,
+                n: self.n,
+                table: self.with_table.then_some((&mut tbl[..], total)),
+            });
+            (jobs.into_iter().map(|j| j.val).collect(), tbl)
+        }
+    }
+
+    struct RunSha3Chains<'a> {
+        jobs: &'a [ChainJob],
+        n: usize,
+        with_table: bool,
+    }
+
+    impl<S: Simd> Operation<S> for &RunSha3Chains<'_> {
+        type Output = (Vec<[u8; MAX_N]>, Vec<u32>);
+
+        fn portable(self, simd: S) -> Self::Output {
+            let mut jobs = self.jobs.to_vec();
+            let max_steps = jobs.iter().map(|j| j.steps as usize).max().unwrap_or(0);
+            let mut tbl = if self.with_table {
+                vec![0u32; (max_steps + 1) * (self.n / 4) * jobs.len()]
+            } else {
+                Vec::new()
+            };
+            let total = jobs.len();
+            simd.execute(Sha3ChainsOp {
+                jobs: &mut jobs,
+                n: self.n,
+                table: self.with_table.then_some((&mut tbl[..], total)),
+            });
+            (jobs.into_iter().map(|j| j.val).collect(), tbl)
+        }
+    }
+
+    struct RunGrind<'a> {
+        base_key: &'a [u8; 32],
+        salt_prefix: &'a [u8],
+        n: usize,
+        w: usize,
+        target_sum: u32,
+        kind: u8,
+    }
+
+    impl<S: Simd> Operation<S> for &RunGrind<'_> {
+        type Output = (u32, [u8; MAX_N]);
+
+        fn portable(self, simd: S) -> Self::Output {
+            match self.kind {
+                0 => simd.execute(Blake3GrindOp {
+                    base_key: self.base_key,
+                    salt_prefix: self.salt_prefix,
+                    n: self.n,
+                    w: self.w,
+                    target_sum: self.target_sum,
+                }),
+                1 => simd.execute(Sha256GrindOp {
+                    base_key: self.base_key,
+                    salt_prefix: self.salt_prefix,
+                    n: self.n,
+                    w: self.w,
+                    target_sum: self.target_sum,
+                }),
+                _ => simd.execute(Sha3GrindOp {
+                    base_key: self.base_key,
+                    salt_prefix: self.salt_prefix,
+                    n: self.n,
+                    w: self.w,
+                    target_sum: self.target_sum,
+                }),
+            }
+        }
+    }
+
     #[test]
     fn blake3_chains_and_grind_match_scalar_and_all_profiles() {
+        let base_key = [0xABu8; 32];
+        let salt_prefix = [0xCDu8; MAX_N];
         for (n, w, s) in [
+            (16, 512, 4900),
             (16, 256, 2040),
             (16, 16, 240),
             (24, 256, 3060),
             (32, 256, 4080),
         ] {
-            let init = make_jobs(20, n);
-            let mut simd_jobs = init.clone();
-            blake3_run_chains(&mut simd_jobs, n, None);
-            for (orig, got) in init.iter().zip(simd_jobs.iter()) {
-                let mut cur = orig.val;
-                let mut next = [0u8; MAX_N];
-                for step in 0..orig.steps {
-                    blake3_chain_step_scalar(&orig.key, &cur, orig.start_pos + step, n, &mut next);
-                    cur = next;
+            for same_key in [false, true] {
+                let init = make_jobs(20, n, same_key);
+                let (got_vals, _) = backends::run!(&RunBlake3Chains {
+                    jobs: &init,
+                    n,
+                    with_table: false,
+                });
+                let mut simd_jobs = init.clone();
+                blake3_run_chains(&mut simd_jobs, n, None);
+                for ((orig, got_api), got_emul) in init.iter().zip(&simd_jobs).zip(&got_vals) {
+                    let mut cur = orig.val;
+                    let mut next = [0u8; MAX_N];
+                    for step in 0..orig.steps {
+                        blake3_chain_step_scalar(
+                            &orig.key,
+                            &cur,
+                            orig.start_pos + step,
+                            n,
+                            &mut next,
+                        );
+                        cur = next;
+                    }
+                    assert_eq!(&got_api.val[..n], &cur[..n]);
+                    assert_eq!(&got_emul[..n], &cur[..n]);
                 }
-                assert_eq!(&got.val[..n], &cur[..n]);
             }
 
-            let base_key = [0xABu8; 32];
-            let salt_prefix = [0xCDu8; MAX_N];
-            let (ctr, digest) = blake3_grind_salt(&base_key, &salt_prefix, n, w, s);
+            // Table-recording path with uniform steps across all backends.
+            let mut tbl_jobs = make_jobs(16, n, true);
+            for j in &mut tbl_jobs {
+                j.start_pos = 0;
+                j.steps = 5;
+            }
+            backends::run!(&RunBlake3Chains {
+                jobs: &tbl_jobs,
+                n,
+                with_table: true,
+            });
+
+            // Wide-XOF salt grinding across all emulated and native backends.
+            let (ctr, digest) = backends::run!(&RunGrind {
+                base_key: &base_key,
+                salt_prefix: &salt_prefix,
+                n,
+                w,
+                target_sum: s,
+                kind: 0,
+            });
             let mut full_salt = [0u8; MAX_N];
             full_salt[..n - 4].copy_from_slice(&salt_prefix[..n - 4]);
             full_salt[n - 4..n].copy_from_slice(&ctr.to_le_bytes());
@@ -2022,80 +2215,57 @@ mod tests {
             assert_eq!(&digest[..n], &expected[..n]);
             assert!(digits_sum_matches(&digest, n, w, s));
         }
-
-        // Cross-profile SIMD consistency check for BLAKE3 chains & wide-XOF grind.
-        let init = make_jobs(16, 16);
-        check_consistent(|| {
-            struct Owned(Vec<ChainJob>);
-            impl<S: Simd> Operation<S> for Owned {
-                type Output = Vec<[u8; MAX_N]>;
-                fn portable(mut self, simd: S) -> Self::Output {
-                    Blake3ChainsOp {
-                        jobs: &mut self.0,
-                        n: 16,
-                        table: None,
-                    }
-                    .portable(simd);
-                    self.0.into_iter().map(|j| j.val).collect()
-                }
-                fn arm_v9(mut self, simd: S) -> Self::Output
-                where
-                    S: ArmV9,
-                {
-                    Blake3ChainsOp {
-                        jobs: &mut self.0,
-                        n: 16,
-                        table: None,
-                    }
-                    .arm_v9(simd);
-                    self.0.into_iter().map(|j| j.val).collect()
-                }
-            }
-            Owned(init.clone())
-        });
-
-        let grind_key = [0xABu8; 32];
-        let grind_prefix = [0xCDu8; MAX_N];
-        for (n, w, target_sum) in [
-            (16, 256, 2040),
-            (16, 16, 240),
-            (24, 256, 3060),
-            (32, 256, 4080),
-        ] {
-            check_consistent(|| Blake3GrindOp {
-                base_key: &grind_key,
-                salt_prefix: &grind_prefix,
-                n,
-                w,
-                target_sum,
-            });
-        }
     }
 
     #[test]
     fn sha256_chains_and_grind_match_scalar_and_all_profiles() {
+        let base_key = [0x42u8; 32];
+        let salt_prefix = [0x99u8; MAX_N];
         for (n, w, s) in [
+            (16, 512, 4900),
             (16, 256, 2040),
             (16, 16, 240),
             (24, 256, 3060),
             (32, 256, 4080),
         ] {
-            let init = make_jobs(20, n);
+            let init = make_jobs(20, n, false);
+            let (got_vals, _) = backends::run!(&RunSha256Chains {
+                jobs: &init,
+                n,
+                with_table: false,
+            });
             let mut simd_jobs = init.clone();
             sha256_run_chains(&mut simd_jobs, n, None);
-            for (orig, got) in init.iter().zip(simd_jobs.iter()) {
+            for ((orig, got_api), got_emul) in init.iter().zip(&simd_jobs).zip(&got_vals) {
                 let mut cur = orig.val;
                 let mut next = [0u8; MAX_N];
                 for step in 0..orig.steps {
                     sha256_chain_step_scalar(&orig.key, &cur, orig.start_pos + step, n, &mut next);
                     cur = next;
                 }
-                assert_eq!(&got.val[..n], &cur[..n]);
+                assert_eq!(&got_api.val[..n], &cur[..n]);
+                assert_eq!(&got_emul[..n], &cur[..n]);
             }
 
-            let base_key = [0x42u8; 32];
-            let salt_prefix = [0x99u8; MAX_N];
-            let (ctr, digest) = sha256_grind_salt(&base_key, &salt_prefix, n, w, s);
+            let mut tbl_jobs = make_jobs(16, n, true);
+            for j in &mut tbl_jobs {
+                j.start_pos = 0;
+                j.steps = 5;
+            }
+            backends::run!(&RunSha256Chains {
+                jobs: &tbl_jobs,
+                n,
+                with_table: true,
+            });
+
+            let (ctr, digest) = backends::run!(&RunGrind {
+                base_key: &base_key,
+                salt_prefix: &salt_prefix,
+                n,
+                w,
+                target_sum: s,
+                kind: 1,
+            });
             let mut full_salt = [0u8; MAX_N];
             full_salt[..n - 4].copy_from_slice(&salt_prefix[..n - 4]);
             full_salt[n - 4..n].copy_from_slice(&ctr.to_le_bytes());
@@ -2104,50 +2274,57 @@ mod tests {
             assert_eq!(&digest[..n], &expected[..n]);
             assert!(digits_sum_matches(&digest, n, w, s));
         }
-
-        let init = make_jobs(16, 16);
-        check_consistent(|| {
-            struct Owned(Vec<ChainJob>);
-            impl<S: Simd> Operation<S> for Owned {
-                type Output = Vec<[u8; MAX_N]>;
-                fn portable(mut self, simd: S) -> Self::Output {
-                    Sha256ChainsOp {
-                        jobs: &mut self.0,
-                        n: 16,
-                        table: None,
-                    }
-                    .portable(simd);
-                    self.0.into_iter().map(|j| j.val).collect()
-                }
-            }
-            Owned(init.clone())
-        });
     }
 
     #[test]
     fn sha3_chains_and_grind_match_scalar_and_all_profiles() {
+        let base_key = [0x77u8; 32];
+        let salt_prefix = [0x11u8; MAX_N];
         for (n, w, s) in [
+            (16, 512, 4900),
             (16, 256, 2040),
             (16, 16, 240),
             (24, 256, 3060),
             (32, 256, 4080),
         ] {
-            let init = make_jobs(12, n);
+            let init = make_jobs(12, n, false);
+            let (got_vals, _) = backends::run!(&RunSha3Chains {
+                jobs: &init,
+                n,
+                with_table: false,
+            });
             let mut simd_jobs = init.clone();
             sha3_run_chains(&mut simd_jobs, n, None);
-            for (orig, got) in init.iter().zip(simd_jobs.iter()) {
+            for ((orig, got_api), got_emul) in init.iter().zip(&simd_jobs).zip(&got_vals) {
                 let mut cur = orig.val;
                 let mut next = [0u8; MAX_N];
                 for step in 0..orig.steps {
                     sha3_chain_step_scalar(&orig.key, &cur, orig.start_pos + step, n, &mut next);
                     cur = next;
                 }
-                assert_eq!(&got.val[..n], &cur[..n]);
+                assert_eq!(&got_api.val[..n], &cur[..n]);
+                assert_eq!(&got_emul[..n], &cur[..n]);
             }
 
-            let base_key = [0x77u8; 32];
-            let salt_prefix = [0x11u8; MAX_N];
-            let (ctr, digest) = sha3_grind_salt(&base_key, &salt_prefix, n, w, s);
+            let mut tbl_jobs = make_jobs(12, n, true);
+            for j in &mut tbl_jobs {
+                j.start_pos = 0;
+                j.steps = 5;
+            }
+            backends::run!(&RunSha3Chains {
+                jobs: &tbl_jobs,
+                n,
+                with_table: true,
+            });
+
+            let (ctr, digest) = backends::run!(&RunGrind {
+                base_key: &base_key,
+                salt_prefix: &salt_prefix,
+                n,
+                w,
+                target_sum: s,
+                kind: 2,
+            });
             let mut full_salt = [0u8; MAX_N];
             full_salt[..n - 4].copy_from_slice(&salt_prefix[..n - 4]);
             full_salt[n - 4..n].copy_from_slice(&ctr.to_le_bytes());
@@ -2156,47 +2333,69 @@ mod tests {
             assert_eq!(&digest[..n], &expected[..n]);
             assert!(digits_sum_matches(&digest, n, w, s));
         }
+    }
 
-        let init = make_jobs(12, 16);
-        check_consistent(|| {
-            struct Owned(Vec<ChainJob>);
-            impl<S: Simd> Operation<S> for Owned {
-                type Output = Vec<[u8; MAX_N]>;
-                fn portable(mut self, simd: S) -> Self::Output {
-                    Sha3ChainsOp {
-                        jobs: &mut self.0,
-                        n: 16,
-                        table: None,
+    #[test]
+    fn minifuzz_wots_c_chains() {
+        minifuzz::Builder::default()
+            .with_seed(0)
+            .with_search_limit(32)
+            .test(|u| {
+                let n = *u.choose(&[16usize, 24, 32])?;
+                let count = u.int_in_range(1usize..=18)?;
+                let same_key: bool = u.arbitrary()?;
+                let mut shared_key = [0u8; 32];
+                u.fill_buffer(&mut shared_key)?;
+                let mut jobs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let mut key = shared_key;
+                    if !same_key {
+                        u.fill_buffer(&mut key)?;
                     }
-                    .portable(simd);
-                    self.0.into_iter().map(|j| j.val).collect()
+                    let mut val = [0u8; MAX_N];
+                    u.fill_buffer(&mut val[..n])?;
+                    jobs.push(ChainJob {
+                        key,
+                        val,
+                        start_pos: u.int_in_range(0u32..=12)?,
+                        steps: u.int_in_range(0u32..=6)?,
+                    });
                 }
-                fn x86_v4c(mut self, simd: S) -> Self::Output
-                where
-                    S: X86V4C,
-                {
-                    Sha3ChainsOp {
-                        jobs: &mut self.0,
-                        n: 16,
-                        table: None,
+
+                let (b3_vals, _) = backends::run!(&RunBlake3Chains {
+                    jobs: &jobs,
+                    n,
+                    with_table: false,
+                });
+                let (s2_vals, _) = backends::run!(&RunSha256Chains {
+                    jobs: &jobs,
+                    n,
+                    with_table: false,
+                });
+                let (s3_vals, _) = backends::run!(&RunSha3Chains {
+                    jobs: &jobs,
+                    n,
+                    with_table: false,
+                });
+
+                for i in 0..count {
+                    let job = &jobs[i];
+                    let (mut c3, mut c2, mut ck) = (job.val, job.val, job.val);
+                    let mut next = [0u8; MAX_N];
+                    for step in 0..job.steps {
+                        let pos = job.start_pos + step;
+                        blake3_chain_step_scalar(&job.key, &c3, pos, n, &mut next);
+                        c3 = next;
+                        sha256_chain_step_scalar(&job.key, &c2, pos, n, &mut next);
+                        c2 = next;
+                        sha3_chain_step_scalar(&job.key, &ck, pos, n, &mut next);
+                        ck = next;
                     }
-                    .x86_v4c(simd);
-                    self.0.into_iter().map(|j| j.val).collect()
+                    assert_eq!(&b3_vals[i][..n], &c3[..n]);
+                    assert_eq!(&s2_vals[i][..n], &c2[..n]);
+                    assert_eq!(&s3_vals[i][..n], &ck[..n]);
                 }
-                fn arm_v9(mut self, simd: S) -> Self::Output
-                where
-                    S: ArmV9,
-                {
-                    Sha3ChainsOp {
-                        jobs: &mut self.0,
-                        n: 16,
-                        table: None,
-                    }
-                    .arm_v9(simd);
-                    self.0.into_iter().map(|j| j.val).collect()
-                }
-            }
-            Owned(init.clone())
-        });
+                Ok(())
+            });
     }
 }

@@ -16,8 +16,7 @@
 //! ```
 //!
 //! Multi-lane chain advancement, salt grinding, and cross-signature batch verification run
-//! through `commonware-simd` across AVX-512, AVX2, Armv9 SVE2, NEON, and scalar targets with
-//! zero `unsafe` code.
+//! through `commonware-simd` across AVX-512, AVX2, Armv9 SVE2, NEON, and scalar targets.
 //!
 //! - Core one-time keys and precomputed chain tables: [PreparedKey], [PublicKey], [Signature].
 //! - Chained keys for ordered hash-only streams: [ChainSigner], [ChainVerifier],
@@ -36,6 +35,8 @@ extern crate alloc;
 
 // Modules containing #[macro_export] macros must use verbose cfg.
 // See rust-lang/rust#52234: macro-expanded macro_export macros cannot be referenced by absolute paths.
+#[cfg(test)]
+mod backends;
 #[cfg(not(any(
     commonware_stability_BETA,
     commonware_stability_GAMMA,
