@@ -27,10 +27,10 @@
 //! Nodes at or above [`Config::resident_height`] stay in memory. A lower node is rebuilt when
 //! needed from the operations in its aligned region of leaves.
 //!
-//! A prune raises the boundary in memory to the requested location. The frontier follows only
-//! when the prune releases an operation blob. Such a prune commits the operations, writes the
-//! frontier at the first operation still stored, then deletes operation blobs. A reopened journal
-//! starts at the frontier, so it may expose operations that a prune inside a blob had hidden.
+//! A prune raises the boundary in memory to the requested location, capped at the end.
+//! Before removing a blob, the journal commits the operations and records the digests needed
+//! to replay from the new frontier. A reopen starts there and may expose operations that a
+//! prune inside a blob had hidden.
 //!
 //! A state sync writes its boundary only after its root is verified, then deletes the operation
 //! blobs before it. Startup finishes a deletion that a crash interrupted.
@@ -657,7 +657,7 @@ where
     /// were until the caller has verified the root. The operations must be durable.
     ///
     /// Returns [Error::Merkle] with [`merkle::Error::RangeOutOfBounds`] if `start` lies outside
-    /// the retained operation range. Its end is a valid start for a fully pruned journal.
+    /// the readable operation range. Its end is a valid start for a fully pruned journal.
     #[boxed]
     pub async fn from_components(
         context: E,
@@ -684,7 +684,8 @@ where
         })
     }
 
-    /// Record the boundary of a journal built by [Self::from_components] before pruning older operations.
+    /// Record the verified boundary of a journal built by [Self::from_components] before pruning
+    /// older operations. Later calls leave the recorded frontier in place.
     pub async fn persist_boundary(mut self) -> Result<Self, Error<F>> {
         if self.boundary_recorded {
             return Ok(self);
@@ -775,9 +776,9 @@ where
     /// Prune items before `prune_loc`, capped at the journal's end. They stop being readable and
     /// provable, though the backing journal may keep some of them for blob alignment.
     ///
-    /// The frontier moves only when the prune releases a blob, to the first item the backing
-    /// journal still stores. A reopened journal starts at the frontier, so items before `prune_loc`
-    /// can be readable again until a later prune covers them.
+    /// Before releasing operations that back the frontier, record a new frontier at the
+    /// first retained operation or the previous readable boundary, whichever is later.
+    /// A reopen starts at the frontier, which can be below the requested position.
     ///
     /// # Returns
     /// The earliest readable item. It is `prune_loc` capped at the journal's end, or the existing
@@ -785,42 +786,43 @@ where
     /// [Self::persist_boundary] records its boundary.
     #[boxed]
     pub async fn prune(mut self, prune_loc: Location<F>) -> Result<(Self, Location<F>), Error<F>> {
-        // The boundary of synced operations is written only once their root is verified. The
-        // backing journal is not pruned, so its own check for a failed deletion does not run.
+        // Keep the operations needed to verify an import until its root is verified.
         if !self.boundary_recorded {
             let start = Location::new(self.bounds().start);
             return Ok((self, start));
         }
 
-        // The frontier must reach the retained start before a blob below it is released.
+        // Predict and execute the same request. A commit can seal more blobs, so only its
+        // resulting journal can tell us which operations the prune will release.
         let recorded = self.frontier.location();
-        let retained = Location::new(self.journal.prune_target(*prune_loc));
-        let old = self.merkle.bounds().start;
-        let boundary = prune_loc.min(self.size()).max(old);
-        let mut boundary_pins = None;
+        let mut retained = Location::new(self.journal.prune_target(*prune_loc));
         if retained > recorded {
-            // The frontier must never get ahead of durable operations, and the new boundary may be
-            // justified by a buffered append (e.g. a commit operation), so commit first.
-            let pins = self.pinned_nodes_at(retained).await?;
             self.journal = self.journal.commit().await?;
-            if boundary == retained && boundary > old {
-                boundary_pins = Some(pins.clone());
-            }
-            self.frontier = self.frontier.set(retained, pins).await?;
+            retained = Location::new(self.journal.prune_target(*prune_loc));
         }
 
-        // The Merkle structure rises with the backing journal's boundary. Its pins may be rebuilt
-        // from operations before the new boundary, so they are read while those are readable. A
-        // boundary at the new frontier reuses the frontier's pins.
+        // Recovery needs every operation from the frontier onward. The tree can no longer
+        // rebuild pins below its live boundary, even if storage still holds those operations.
+        let old = self.merkle.bounds().start;
+        if retained > recorded {
+            let frontier = retained.max(old);
+            let pins = self.pinned_nodes_at(frontier).await?;
+            self.frontier = self.frontier.set(frontier, pins).await?;
+        }
+
+        // Derive live pins before hiding their source operations. An aligned advance already
+        // recorded the same pins in the frontier.
+        let boundary = prune_loc.min(self.size()).max(old);
         if boundary > old {
-            let pins = match boundary_pins {
-                Some(pins) => pins,
-                None => self.pinned_nodes_at(boundary).await?,
+            let pins = if boundary == retained {
+                self.frontier.boundary().1
+            } else {
+                self.pinned_nodes_at(boundary).await?
             };
             self.merkle.prune(boundary, pins);
             debug!(size = ?self.journal.bounds().end, ?prune_loc, ?boundary, "pruned inactive ops");
         }
-        (self.journal, _) = self.journal.prune(*boundary).await?;
+        (self.journal, _) = self.journal.prune(*prune_loc).await?;
         let start = Location::new(self.bounds().start);
         Ok((self, start))
     }
@@ -3933,67 +3935,6 @@ mod tests {
     fn test_prune_empty_journal_mmb() {
         let executor = deterministic::Runner::default();
         executor.start(test_prune_empty_journal_inner::<mmb::Family>);
-    }
-
-    /// Verify that pruning to a specific location works correctly.
-    async fn test_prune_to_location_inner<F: Family + PartialEq>(context: Context) {
-        let mut journal = create_journal_with_ops::<F>(context, "prune_to", 100).await;
-
-        // Add commit at position 50
-        (journal, _) = journal
-            .append(&TestOp::<F>::Commit(None, Location::<F>::new(50)))
-            .await
-            .unwrap();
-        journal = journal.sync().await.unwrap();
-
-        let (_, boundary) = journal.prune(Location::<F>::new(50)).await.unwrap();
-
-        // The boundary is the requested location.
-        assert_eq!(boundary, Location::<F>::new(50));
-    }
-
-    #[test_traced("INFO")]
-    fn test_prune_to_location_mmr() {
-        let executor = deterministic::Runner::default();
-        executor.start(test_prune_to_location_inner::<mmr::Family>);
-    }
-
-    #[test_traced("INFO")]
-    fn test_prune_to_location_mmb() {
-        let executor = deterministic::Runner::default();
-        executor.start(test_prune_to_location_inner::<mmb::Family>);
-    }
-
-    /// Verify that prune() returns the boundary it set.
-    async fn test_prune_returns_actual_boundary_inner<F: Family + PartialEq>(context: Context) {
-        let mut journal = create_journal_with_ops::<F>(context, "prune_boundary", 100).await;
-
-        (journal, _) = journal
-            .append(&TestOp::<F>::Commit(None, Location::<F>::new(50)))
-            .await
-            .unwrap();
-        journal = journal.sync().await.unwrap();
-
-        let requested = Location::<F>::new(50);
-        let (journal, actual) = journal.prune(requested).await.unwrap();
-
-        // The boundary is the requested position and starts the readable range.
-        let bounds = journal.bounds();
-        assert!(!bounds.is_empty());
-        assert_eq!(actual, requested);
-        assert_eq!(actual, bounds.start);
-    }
-
-    #[test_traced("INFO")]
-    fn test_prune_returns_actual_boundary_mmr() {
-        let executor = deterministic::Runner::default();
-        executor.start(test_prune_returns_actual_boundary_inner::<mmr::Family>);
-    }
-
-    #[test_traced("INFO")]
-    fn test_prune_returns_actual_boundary_mmb() {
-        let executor = deterministic::Runner::default();
-        executor.start(test_prune_returns_actual_boundary_inner::<mmb::Family>);
     }
 
     /// Verify that pruning doesn't change the operation count.

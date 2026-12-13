@@ -103,8 +103,8 @@ pub struct Queue<E: Context, V: CodecShared> {
     /// Total enqueued items.
     tip: Gauge,
 
-    /// Bounds of the last published snapshot.
-    published: Range<u64>,
+    /// End of the last published snapshot.
+    published_end: u64,
 
     /// Publishes snapshots to the reader.
     snapshots: watch::Sender<Snapshot<E, V>>,
@@ -159,7 +159,7 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
         let queue = Self {
             journal,
             tip: metrics.tip,
-            published: bounds,
+            published_end: bounds.end,
             snapshots: sender,
             floor: floor.clone(),
         };
@@ -232,23 +232,23 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
     /// recovery and prunes acknowledged items, use [Self::sync] instead.
     pub async fn commit(mut self) -> Result<Self, Error> {
         self.journal = self.journal.commit().await?;
-        self.publish().await
+        self.publish(false).await
     }
 
     /// Durably persist the queue, guaranteeing the current state will survive a crash, and that
     /// no recovery will be needed on startup.
     ///
-    /// This also prunes items below the reader's ack floor and publishes the result to the reader.
+    /// This also prunes items below the reader's ack floor and publishes a new snapshot when
+    /// items were appended or whole sections were removed.
     pub async fn sync(mut self) -> Result<Self, Error> {
         // Make appended items durable before pruning their predecessors.
         self.journal = self.journal.sync().await?;
 
         // Sample the reader's monotonic floor. A stale value only delays pruning.
         let floor = self.floor.load(Ordering::Relaxed);
-        (self.journal, _) = self.journal.prune(floor).await?;
-
-        // Publish a view with the retained bounds.
-        self.publish().await
+        let removed;
+        (self.journal, removed) = self.journal.prune(floor).await?;
+        self.publish(removed).await
     }
 
     /// Returns the total number of items that have been appended.
@@ -256,17 +256,18 @@ impl<E: Context, V: CodecShared> Queue<E, V> {
         self.journal.size()
     }
 
-    /// Publish a snapshot of the journal if its bounds changed since the last one.
-    async fn publish(mut self) -> Result<Self, Error> {
-        let bounds = self.journal.bounds();
-        if bounds == self.published {
+    /// Publish new items and release removed blobs. The reader already skips items below
+    /// its own ack floor, so moving the floor within a section needs no new snapshot.
+    async fn publish(mut self, removed: bool) -> Result<Self, Error> {
+        let end = self.journal.size();
+        if !removed && end == self.published_end {
             return Ok(self);
         }
 
-        // Capture the new view before publishing its bounds and waking the reader.
+        // Capture the new view before waking the reader.
         let snapshot;
         (self.journal, snapshot) = self.journal.snapshot().await?;
-        self.published = bounds;
+        self.published_end = end;
         self.snapshots.send_replace(Arc::new(snapshot));
         Ok(self)
     }
@@ -968,7 +969,10 @@ mod tests {
                 reader.ack(2).unwrap();
                 assert_eq!(reader.ack_floor(), 3);
 
-                queue.sync().await.unwrap();
+                // The reader already skips acknowledged items. No blob needs releasing.
+                reader.snapshots.borrow_and_update();
+                let _queue = queue.sync().await.unwrap();
+                assert!(!reader.snapshots.has_changed().unwrap());
             }
 
             // Second session: all items are re-delivered, since no section was removed

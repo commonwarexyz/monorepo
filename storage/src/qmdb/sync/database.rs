@@ -198,8 +198,7 @@ pub trait MerkleizedBatch {
     fn target(&self) -> Target<Self::Family, Self::Digest>;
 }
 
-/// Whether a completed sync journal's `bounds` cover `range`: retained data reaches back to
-/// `range.start()` and ends exactly at `range.end()`.
+/// A completed sync journal must be readable from `range.start()` and end at `range.end()`.
 fn journal_covers_range<F: Family>(
     bounds: std::ops::Range<u64>,
     range: &NonEmptyRange<Location<F>>,
@@ -211,8 +210,8 @@ fn journal_covers_range<F: Family>(
 /// journal. Genesis needs no pins, and an incomplete journal cannot supply them. Otherwise,
 /// returns the pinned nodes at `target.range.start()`, rebuilt by replaying `journal`
 /// from the boundary of the frontier read from `config` through its end. Returns `None`
-/// if that boundary lies after the target start, `journal` does not hold the operations from the
-/// boundary through the target start, or the rebuilt root differs from the target root.
+/// if that boundary lies after the target start, `journal` cannot replay from that boundary,
+/// or the rebuilt root differs from the target root.
 pub(crate) async fn local_pinned_nodes<F, E, H, S>(
     context: E,
     config: &authenticated::Config<S>,
@@ -388,43 +387,6 @@ mod tests {
             let db = sync_to("local", 51).await.unwrap();
             assert_eq!(db.bounds(), Location::new(30)..Location::new(51));
             assert_eq!(db.root(), root);
-            drop(db);
-            let db = KeylessDb::init(context.child("reopen"), config, None)
-                .await
-                .unwrap();
-            assert_eq!(db.bounds(), Location::new(30)..Location::new(51));
-            assert_eq!(db.root(), root);
-        });
-    }
-
-    /// A sync that reuses local operations releases the blobs below its start, and the gauges
-    /// of the database it returns count what the log still stores.
-    #[test]
-    fn sync_updates_gauges_after_releasing_local_blobs() {
-        deterministic::Runner::default().start(|context| async move {
-            let config = keyless_config("");
-            let values: Vec<u64> = (0..49).collect();
-            let db = keyless_db(context.child("create"), config.clone(), 30, &[&values]).await;
-            let root = db.root();
-            drop(db);
-            let db = sync::sync::<KeylessDb, _>(Config {
-                context: context.child("local"),
-                source: FailSource::<MmrFamily, Op, Digest>::new(),
-                target: Target {
-                    root,
-                    range: non_empty_range!(Location::new(30), Location::new(51)),
-                },
-                max_outstanding_requests: NZUsize!(1),
-                fetch_batch_size: NZU64!(10),
-                apply_batch_size: NZU64!(10),
-                db_config: config.clone(),
-                update_rx: None,
-                finish_rx: None,
-                reached_target_tx: None,
-            })
-            .await
-            .unwrap();
-            assert_eq!(db.bounds(), Location::new(30)..Location::new(51));
 
             // The log keeps the blob holding location 30, which starts at 28.
             let metrics = context.encode();
@@ -433,6 +395,13 @@ mod tests {
                 "{metrics}"
             );
             assert!(metrics.contains("\nlocal_retained 23\n"), "{metrics}");
+
+            drop(db);
+            let db = KeylessDb::init(context.child("reopen"), config, None)
+                .await
+                .unwrap();
+            assert_eq!(db.bounds(), Location::new(30)..Location::new(51));
+            assert_eq!(db.root(), root);
         });
     }
 
@@ -860,7 +829,7 @@ mod tests {
     }
 
     /// Local pins come from replaying the sync journal from the frontier's boundary, and are
-    /// unavailable once the sync journal no longer holds the operations from that boundary.
+    /// unavailable once the sync journal can no longer read from that boundary.
     #[test]
     fn local_pinned_nodes_replay_from_the_frontier() {
         deterministic::Runner::default().start(|context| async move {

@@ -1498,16 +1498,14 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         mut self: Box<Self>,
         min_item_pos: u64,
     ) -> Result<(Box<Self>, bool), Error> {
-        let target = self
-            .blobs
-            .prune_target(min_item_pos, self.items_per_blob.get());
-
-        // A prune that releases no blob and leaves the boundary where it was changes nothing.
+        // The boundary is in the oldest blob. An unchanged boundary cannot release a blob.
         let boundary = min_item_pos.clamp(self.boundary, self.retained.end);
-        if target.is_none() && boundary == self.boundary {
+        if boundary == self.boundary {
             return Ok((self, false));
         }
 
+        // Only a whole-blob removal needs a durability barrier.
+        let target = self.blobs.prune_target(boundary, self.items_per_blob.get());
         if let Some((min_blob, new_boundary)) = target {
             // Make all data durable before removing any. The prune target may be justified by an
             // appended-but-unflushed item (e.g. a consumer's commit record), and removals are
@@ -4025,7 +4023,7 @@ mod tests {
             // Sync the journal
             journal = journal.sync().await.expect("failed to sync journal");
 
-            // Pruning to 1 should be a no-op because there's no blob with only older items.
+            // Pruning to 1 hides the first item but keeps its blob.
             (journal, _) = journal.prune(1).await.expect("failed to prune journal 1");
 
             // Pruning to 2 should allow the first blob to be pruned.
@@ -4952,7 +4950,7 @@ mod tests {
         });
     }
 
-    /// `prune_target` predicts where each prune leaves the start, across blob boundaries.
+    /// `prune_target` predicts the retained start across blob boundaries.
     #[test_traced]
     fn test_fixed_journal_prune_target() {
         let executor = deterministic::Runner::default();

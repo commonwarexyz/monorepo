@@ -2138,17 +2138,14 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         mut self: Box<Self>,
         min_position: u64,
     ) -> Result<(Box<Self>, bool), Error> {
-        let target = self
-            .blobs
-            .prune_target(min_position, self.items_per_blob.get());
-
-        // A prune that releases no blob and leaves the boundary where it was changes nothing, so
-        // it reads no offset and touches neither journal.
+        // The boundary is in the oldest blob. An unchanged boundary cannot release a blob.
         let start = min_position.clamp(self.bounds.start, self.bounds.end);
-        if target.is_none() && start == self.bounds.start {
+        if start == self.bounds.start {
             return Ok((self, false));
         }
 
+        // Only a whole-blob removal needs a durability barrier.
+        let target = self.blobs.prune_target(start, self.items_per_blob.get());
         if let Some((min_blob, _)) = target {
             // Make all data durable before removing any. The prune target may be justified by an
             // appended-but-unflushed item (e.g. a consumer's commit record), and removals are
