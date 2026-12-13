@@ -71,14 +71,16 @@ pub(super) fn runner(seed: u64) -> deterministic::Runner {
 #[derive(Clone)]
 pub(super) struct Verifier(Generic<S>, VerificationGate);
 
+type VerificationRelease = oneshot::Receiver<Result<(), Rejected>>;
+
 #[derive(Clone, Default)]
 pub(super) struct VerificationGate {
-    next: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    next: Arc<Mutex<Option<VerificationRelease>>>,
     started: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl VerificationGate {
-    pub(super) fn pause(&self) -> oneshot::Sender<()> {
+    pub(super) fn pause(&self) -> oneshot::Sender<Result<(), Rejected>> {
         let (sender, receiver) = oneshot::channel();
         *self.next.lock() = Some(receiver);
         sender
@@ -110,7 +112,7 @@ impl LqcVerifier<Sha256, S> for Verifier {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         async move {
             if let Some(release) = pause {
-                release.await.unwrap();
+                release.await.unwrap()?;
             }
             valid.then_some(()).ok_or(Rejected)
         }
