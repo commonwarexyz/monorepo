@@ -1,7 +1,7 @@
 //! CRC32C implementation of the `Hasher` trait.
 //!
-//! CRC-32C uses the Castagnoli polynomial (0x1EDC6F41) specified in RFC 3720.
-//! The digest encodes the checksum as a big-endian four-byte integer.
+//! RFC 3720 specifies the Castagnoli polynomial (0x1EDC6F41). The digest stores the checksum as
+//! four bytes in big-endian order.
 //!
 //! # Warning
 //!
@@ -56,7 +56,7 @@ pub(crate) fn bitwise(checksum: u32, data: &[u8]) -> u32 {
     !crc
 }
 
-/// CRC-32C hasher holding the finalized checksum of the bytes seen so far.
+/// Incremental CRC-32C hasher. Finalizing a stream resets the checksum to zero.
 #[derive(Debug, Default)]
 pub struct Crc32 {
     checksum: u32,
@@ -69,7 +69,7 @@ impl Crc32 {
         extend(0, data)
     }
 
-    /// Resume a CRC-32C stream from a previously finalized checksum.
+    /// Continue a stream from its finalized CRC-32C checksum.
     pub const fn resume(checksum: u32) -> Self {
         Self { checksum }
     }
@@ -260,7 +260,7 @@ mod tests {
         verify(&sequential_240, 0x24C5D375);
     }
 
-    /// Checksums of sequential bytes from the reference CRC-32C implementation.
+    /// Reference checksums for the repeating byte sequence 0, 1, ..., 255.
     #[test]
     fn simd_boundaries() {
         const EXPECTED: &[(usize, u32)] = &[

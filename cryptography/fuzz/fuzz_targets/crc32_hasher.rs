@@ -13,7 +13,7 @@ use libfuzzer_sys::fuzz_target;
 enum Operation {
     /// Differential hashing with chunks.
     BasicHashing(Vec<Vec<u8>>),
-    /// Finalize a resumed stream and reuse the reset hasher.
+    /// Finalizing a resumed stream must reset the checksum to zero.
     ResetFunctionality { seed: u32, chunks: Vec<Vec<u8>> },
     /// Chunked hashing matches all-at-once.
     ChunkedVsWhole(Vec<Vec<u8>>),
@@ -47,7 +47,7 @@ fn fuzz_basic_hashing(chunks: &[Vec<u8>]) {
 }
 
 fn fuzz_reset_functionality(seed: u32, chunks: &[Vec<u8>]) {
-    // Resume from an arbitrary finalized checksum, including an empty suffix.
+    // With no chunks, finalize must return the seed.
     let mut hasher = OurCrc32::resume(seed);
     let mut expected = seed;
     for chunk in chunks {
@@ -57,7 +57,7 @@ fn fuzz_reset_functionality(seed: u32, chunks: &[Vec<u8>]) {
     let (mut reset, digest) = hasher.finalize();
     assert_eq!(digest.as_u32(), expected);
 
-    // The next message starts from the default checksum.
+    // Hash the same chunks again from zero to catch a reset to the seed.
     let mut expected = 0;
     for chunk in chunks {
         reset.update(chunk);

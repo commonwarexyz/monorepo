@@ -334,7 +334,7 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
 
 #[cfg(not(miri))]
 fn clmul<N: ClMul, E: ClMul>(n: N, e: E, a: &[u64], b: &[u64]) {
-    // Exercise each word selection and both values of the ignored bits.
+    // Setting the ignored bits turns 0x00 into 0xee and 0x11 into 0xff.
     let (na, nb) = (n.u64_load(a), n.u64_load(b));
     let (ea, eb) = (e.u64_load(a), e.u64_load(b));
     macro_rules! check {

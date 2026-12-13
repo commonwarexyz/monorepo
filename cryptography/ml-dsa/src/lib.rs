@@ -17,11 +17,10 @@
 //! The `ml-dsa` crate is the pure Rust implementation of RustCrypto. Builds inside this repository
 //! include `WIP`, and dependents build at `ALPHA`.
 //!
-//! The native implementation uses the [CPU profiles of commonware-simd](commonware_simd).
-//! When `commonware-simd/std` is enabled, dispatch selects a profile at runtime. Otherwise
-//! it uses the target features enabled at compile time. Dispatch falls back to scalar words
-//! when no native profile applies.
-//! All profiles give the same keys and signatures for the same inputs.
+//! The native implementation uses the [CPU profiles of commonware-simd](commonware_simd). With
+//! `commonware-simd/std`, it selects a profile at runtime. Otherwise it uses the CPU features
+//! enabled at compile time. If no profile matches, it uses scalar arithmetic. All profiles produce
+//! the same keys and signatures for the same inputs.
 //!
 //! Each type is generic over a [Variant], which selects the parameter set and its implementation.
 //! Sizes are in bytes:

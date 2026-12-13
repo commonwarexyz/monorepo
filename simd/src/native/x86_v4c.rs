@@ -4,19 +4,17 @@ use super::x86_u32x4;
 use crate::{ClMul, Operation, Simd, X86V4C};
 use core::arch::x86_64::*;
 
-/// Native x86v4c execution token with 64 byte, 32 u16, 16 u32, and eight u64 lanes.
+/// Native x86v4c execution token for 512-bit vectors.
 ///
-/// Construction checks SSE4.2, AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, SHA,
-/// PCLMULQDQ, and VPCLMULQDQ. AVX-512BW supplies byte-masked memory
-/// operations, byte shuffles, and the arithmetic,
-/// minimum, and shifts of 16-bit lanes. The shifts also implement independent
-/// byte shifts. Copies preserve the feature guarantee. No CPU vendor or model is
-/// required.
+/// AVX-512BW provides byte-masked loads and stores, byte shuffles, and 16-bit
+/// arithmetic, minima, and shifts. The backend uses 16-bit shifts and masks to
+/// shift individual bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeX86V4C(());
 
 impl NativeX86V4C {
-    /// Returns a token if all required instruction features are available.
+    /// Returns a token when the CPU supports SSE4.2, AVX-512F, AVX-512BW, GFNI,
+    /// AVX-512IFMA, SHA-NI, PCLMULQDQ, and VPCLMULQDQ.
     ///
     /// With `std`, checks the current CPU and operating system's vector support.
     /// Without `std`, requires all features to be enabled at compile time.

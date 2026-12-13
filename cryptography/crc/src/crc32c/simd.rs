@@ -1,18 +1,24 @@
-//! CRC instructions and polynomial multiplication can run in parallel.
-//! Each stripe contributes one chunk to every scalar stream and one vector row.
+//! `group_crc` runs CRC instructions and carry-less multiplies in parallel. Each stripe adds one
+//! chunk to each CRC stream and one vector row. The first row seeds the vector accumulators.
 //!
 //! ```text
-//!             scalar streams                 vector rows
-//! AArch64     [ A0 A1 A2 ][ B0 B1 B2 ]       [ V0 V1 V2 ]
-//! x86v4c      [ A0 A1 A2 ] ... [ D0 D1 D2 ]  [ V0 V1 V2 ]
-//! iteration i   Ai, Bi, ...                  Vi
+//! Three stripes on Arm
+//! input       [ A0 A1 A2 ][ B0 B1 B2 ][ V0 V1 V2 ]
+//!
+//!                start    loop 1    loop 2    finish
+//! CRC streams             A0 B0     A1 B1     A2 B2
+//! vector rows    V0       V1        V2
 //! ```
 
 use super::{TABLE, portable};
 use commonware_simd::{ClMul, Neon, Operation, Simd, X86V4C, dispatch};
 
+// Bytes per CRC stream in one stripe.
 const CHUNK: usize = 32;
+
+// Each additional stripe needs one more row of shift factors.
 const MAX_STRIPES: usize = 256;
+
 type Chunk = [u8; CHUNK];
 
 #[derive(Clone, Copy)]
@@ -35,8 +41,8 @@ impl<S: Simd> Operation<S> for Update<'_> {
     where
         S: X86V4C,
     {
-        // Whole KiB groups share one reduction. On longer inputs the wider
-        // spacing of the streams in the bulk loop amortizes its setup cost.
+        // Whole KiB groups share one final reduction. On longer inputs the bulk loop
+        // combines streams less often.
         let (groups, tail) = self.1.as_chunks::<1024>();
         if tail.is_empty() && (1..=16).contains(&groups.len()) {
             return X86::pages(simd, self.0, groups);
@@ -58,7 +64,7 @@ pub(super) fn update(crc: u32, data: &[u8]) -> u32 {
     dispatch(Update(crc, data))
 }
 
-// Appending n zero bytes to register 1 gives the multiplier for an n-byte shift.
+// The raw CRC of n zero bytes starting from 1 is the multiplier for an n-byte shift.
 const fn advance(mut crc: u32, mut bytes: usize) -> u32 {
     while bytes > 0 {
         crc = (crc >> 8) ^ TABLE[crc as u8 as usize];
@@ -67,8 +73,11 @@ const fn advance(mut crc: u32, mut bytes: usize) -> u32 {
     crc
 }
 
-// Each stream advances past all later streams and the final block.
-// The reduction already advances each product through the word or vector that holds it.
+// The last CRC instruction or vector fold advances each stream by `reduction` bytes.
+// The multiplier accounts for the rest.
+//
+//     bytes after stream i = (row + 1) * stride
+//                          = shift + reduction
 const fn shifts<const N: usize, const ROWS: usize>(
     chunk: usize,
     block: usize,
@@ -90,7 +99,7 @@ const fn shifts<const N: usize, const ROWS: usize>(
     shifts
 }
 
-// The high half arrives eight bytes later than the low half.
+// The high word starts eight bytes closer to the next block.
 const fn factors(bytes: usize) -> [u64; 2] {
     [advance(1, bytes) as u64, advance(1, bytes - 8) as u64]
 }
@@ -107,24 +116,27 @@ fn fold<S: ClMul>(simd: S, a: S::U64, k: S::U64, b: S::U64) -> S::U64 {
     simd.u64_xor3(b, lo, hi)
 }
 
-// Balance independent CRC chains against vector multiply throughput.
+// Each layout pairs independent CRC streams with a row of vectors.
 struct Layout<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>;
 type X86 = Layout<64, 4, 4>;
 type Arm = Layout<16, 2, 8>;
 
 impl X86 {
-    // Keep reads close together on a sequential scan. Each group contains four
-    // CRC streams followed by two vector rows. Each column folds into the next row.
+    // Keep reads within one KiB while folding each column across groups.
     //
     //      4 x 128 bytes          4 x 64 bytes      4 x 64 bytes
     //     [ A ][ B ][ C ][ D ]  [ V0 V1 V2 V3 ]   [ V4 V5 V6 V7 ]
     #[inline(always)]
     fn pages<S: X86V4C>(simd: S, mut crc: u32, groups: &[[u8; 1024]]) -> u32 {
+        // The four CRCs enter at the start of V7, 64 bytes from the end of the group.
         const K: [u32; 4] = shifts::<4, 1>(128, 512, 64)[0];
+
+        // The next group's first row follows 512 bytes of CRC streams.
         const BETWEEN_GROUPS: [u64; 2] = factors(512 + X86::ROW);
+
         let mut lanes = [simd.u64_splat(0); 4];
         for group in groups {
-            // Only the first group starts with the incoming register.
+            // The incoming CRC belongs to stream A of the first group only.
             let (scalar, vector) = group.split_at(512);
             let chunks = scalar.as_chunks::<16>().0;
             let mut sums = [crc, 0, 0, 0];
@@ -135,12 +147,12 @@ impl X86 {
             }
             crc = 0;
 
-            // The first fold spans the 512 scalar bytes between vector rows.
+            // Each column advances 768 bytes between groups and 256 bytes within a group.
             let rows = vector.as_chunks::<64>().0.as_chunks::<4>().0;
             Self::fold_row(simd, &mut lanes, &rows[0], BETWEEN_GROUPS);
             Self::fold_row(simd, &mut lanes, &rows[1], Self::ROW_SHIFT);
 
-            // The first word of V7 is 64 bytes from the end of the group.
+            // Merge the four streams into V7 so later folds advance their CRCs too.
             let mut carry = 0;
             for i in 0..4 {
                 carry ^= simd.clmul_u32(sums[i], K[i]);
@@ -148,6 +160,7 @@ impl X86 {
             let contribution = simd.u64_insert::<0>(simd.u64_splat(0), carry);
             lanes[3] = simd.u64_xor(lanes[3], contribution);
         }
+
         Self::finish(simd, lanes, &[], 0)
     }
 }
@@ -155,10 +168,16 @@ impl X86 {
 impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
     Layout<WIDTH, STREAMS, VECTORS>
 {
+    // Bytes between consecutive vectors in the same column.
     const ROW: usize = VECTORS * WIDTH;
+
+    // Multipliers for the two words in each 128-bit lane.
     const ROW_SHIFT: [u64; 2] = factors(Self::ROW);
+
+    // Bytes consumed by one step across all streams and columns.
     const STRIPE: usize = STREAMS * CHUNK + Self::ROW;
 
+    // Row i combines the CRCs of a group with i + 1 stripes.
     const SHIFTS: [[u32; STREAMS]; MAX_STRIPES] = shifts(CHUNK, Self::ROW, 8);
 
     #[inline(always)]
@@ -172,7 +191,7 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
             return words(simd, crc, data);
         }
 
-        // Amortize the alignment prefix over the long vector loop.
+        // Process the prefix with CRC instructions to align the remaining vector loads.
         let align_at = if WIDTH == 64 { 2048 } else { 1024 };
         if data.len() >= align_at {
             let pad = data.as_ptr().addr().wrapping_neg() & (WIDTH - 1);
@@ -180,8 +199,7 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
             data = &data[pad..];
         }
 
-        // Bound the shift table by reducing long messages one group at a time.
-        // Short groups with a long remainder cost more to combine than a single vector fold.
+        // Leave short groups for the vector loop to avoid combining separate CRCs.
         let min_stripes = if WIDTH == 64 { 4 } else { 2 };
         while data.len() >= min_stripes * Self::STRIPE {
             let count = (data.len() / Self::STRIPE).min(MAX_STRIPES);
@@ -190,7 +208,7 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
             data = rest;
         }
 
-        // Fold the remaining complete vectors before consuming the last words.
+        // With no scalar streams left, the incoming CRC goes into the first vector.
         if data.len() >= Self::ROW {
             let (blocks, tail) = data.as_chunks::<WIDTH>();
             let (rows, extra) = blocks.as_chunks::<VECTORS>();
@@ -211,7 +229,7 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
 
     #[inline(always)]
     fn group_crc<S: ClMul>(simd: S, crc: u32, data: &[u8], count: usize) -> u32 {
-        // Split the scalar streams from the vector rows. Each has count entries.
+        // Each stream occupies `count` consecutive chunks. The vector rows follow.
         let (scalar, vectors) = data.split_at(count * STREAMS * CHUNK);
         let mut chunks = scalar.as_chunks::<CHUNK>().0;
         let streams: [&[Chunk]; STREAMS] = core::array::from_fn(
@@ -232,7 +250,7 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
         let mut sums = [0; STREAMS];
         sums[0] = crc;
 
-        // Seeding the lanes leaves one scalar chunk per stream for the final reduction.
+        // Row 0 initializes the lanes, so chunk i pairs with row i + 1.
         for index in 0..count - 1 {
             for i in 0..STREAMS {
                 sums[i] = words(simd, sums[i], &streams[i][index]);
@@ -240,7 +258,7 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
             Self::fold_row(simd, &mut lanes, &rows[index + 1], Self::ROW_SHIFT);
         }
 
-        // Linearity lets one final CRC instruction reduce all shifted stream products.
+        // Finish each stream's last chunk. The shifted CRCs share one final CRC instruction.
         let mut carry = 0;
         for i in 0..STREAMS {
             let sum = words(simd, sums[i], &streams[i][count - 1]);
@@ -262,14 +280,13 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
         }
     }
 
-    // Combine the two halves of a row, then absorb another half-row if it fits.
-    // For example, eleven vectors occupy one full row and three extra vectors.
+    // Fold in vectors 8 and 9 when two columns remain, then A when only one remains.
     //
-    //     width    columns folded together             extra
-    //       8      0   1   2   3   4   5   6   7      8 9 A
-    //       4      04  15  26  37                     8 9 A
-    //       2      02468   13579                      A
-    //       1      0123456789A
+    //     columns   vectors combined in each column          unused
+    //        8      [0] [1] [2] [3] [4] [5] [6] [7]         8 9 A
+    //        4      [04] [15] [26] [37]                     8 9 A
+    //        2      [02468] [13579]                         A
+    //        1      [0123456789A]                           none
     #[inline(always)]
     fn halve<'a, const HALF: usize, S: ClMul>(
         simd: S,
@@ -281,7 +298,7 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
             lanes[i] = fold(simd, lanes[i], k, lanes[i + HALF]);
         }
 
-        // A complete half-row advances each column by the same distance.
+        // A full row at the new width can reuse the same multipliers.
         if let Some((row, rest)) = extra.split_first_chunk::<HALF>() {
             for i in 0..HALF {
                 lanes[i] = fold(simd, lanes[i], k, simd.u8_as_u64(simd.u8_load(&row[i])));
@@ -299,7 +316,7 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
         extra: &[[u8; WIDTH]],
         carry: u64,
     ) -> u32 {
-        // Each step consumes one bit of the number of extra vectors.
+        // Take the extra vectors in powers of two, largest first.
         let extra = if VECTORS == 8 {
             Self::halve::<4, S>(simd, &mut lanes, extra)
         } else {
@@ -309,11 +326,15 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
         let extra = Self::halve::<1, S>(simd, &mut lanes, extra);
         debug_assert!(extra.is_empty());
 
-        // A 512-bit register holds four consecutive 128-bit polynomials.
-        // Shift the first three to the position of the fourth before XORing.
+        // Shift the first three 128-bit polynomials to the position of the fourth.
+        //
+        //     polynomial     0    1    2    3
+        //     shift (bytes) 48   32   16    0
         let v = lanes[0];
         let (lo, hi) = if WIDTH == 64 {
+            // Zero the last product because the fourth polynomial enters the XOR directly.
             const K: [[u64; 2]; 4] = [factors(48), factors(32), factors(16), [0, 0]];
+
             let k = simd.u64_load(K.as_flattened());
             let products = simd.u64_xor(simd.u64_clmul::<0>(v, k), simd.u64_clmul::<0x11>(v, k));
             let mut p = [0; 8];
@@ -325,6 +346,8 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
         } else {
             (simd.u64_extract::<0>(v), simd.u64_extract::<1>(v))
         };
+
+        // Any CRCs in `carry` still need the final eight-byte shift.
         let crc = simd.crc32c_u64(0, lo);
         simd.crc32c_u64(crc, hi ^ carry)
     }
@@ -336,9 +359,16 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
 //     [ A0 .. A7 ][ B0 .. B7 ][ C0 .. C7 ][ P0 .. P7 ]
 #[inline(always)]
 fn narrow<S: Simd>(simd: S, mut crc: u32, mut data: &[u8]) -> u32 {
+    // Blocks per stream.
     const STEPS: usize = 8;
+
+    // Four streams contribute 64 bytes per step.
     const GROUP: usize = STEPS * 64;
+
+    // Shift the incoming CRC and the CRCs of A, B and C to the last word of P.
     const K: [u32; 4] = shifts::<4, STEPS>(16, 16, 8)[STEPS - 1];
+
+    // Shift P by one 16-byte block.
     const FOLD: [u64; 2] = factors(16);
 
     while let Some((group, rest)) = data.split_first_chunk::<GROUP>() {
@@ -346,7 +376,7 @@ fn narrow<S: Simd>(simd: S, mut crc: u32, mut data: &[u8]) -> u32 {
         let (mut a, mut b, mut c) = (0, 0, 0);
         let mut v = u128::from_le_bytes(blocks[3 * STEPS]);
 
-        // Fold the fourth stream alongside the three independent CRC chains.
+        // P0 seeds the fold, so the first step only advances A, B and C.
         for i in 0..STEPS {
             a = words(simd, a, &blocks[i]);
             b = words(simd, b, &blocks[STEPS + i]);
@@ -358,7 +388,7 @@ fn narrow<S: Simd>(simd: S, mut crc: u32, mut data: &[u8]) -> u32 {
             }
         }
 
-        // Shift the incoming register independently so the next group can start early.
+        // Only this step depends on the previous group's checksum.
         let carry = simd.clmul_u32(crc, K[0])
             ^ simd.clmul_u32(a, K[1])
             ^ simd.clmul_u32(b, K[2])
@@ -368,9 +398,11 @@ fn narrow<S: Simd>(simd: S, mut crc: u32, mut data: &[u8]) -> u32 {
         data = rest;
     }
 
-    // Finish a partial group with four equal word streams and a short tail.
+    // Split the tail only when each stream gets at least eight words.
     if data.len() >= 256 {
+        // Row i gives the shifts for i + 1 words per stream.
         const SHIFTS: [[u32; 3]; GROUP / 32] = shifts(8, 8, 8);
+
         let count = data.len() / 32;
         let (group, rest) = data.split_at(32 * count);
         let (a, tail) = group.as_chunks::<8>().0.split_at(count);
@@ -384,7 +416,7 @@ fn narrow<S: Simd>(simd: S, mut crc: u32, mut data: &[u8]) -> u32 {
             w = simd.crc32c_u64(w, u64::from_le_bytes(d[i]));
         }
 
-        // Shift the first three checksums into the last word of the fourth stream.
+        // XOR the first three CRCs into the last word of the fourth stream.
         let last = count - 1;
         let [kx, ky, kz] = SHIFTS[last];
         let carry = simd.clmul_u32(simd.crc32c_u64(x, u64::from_le_bytes(a[last])), kx)
@@ -441,18 +473,22 @@ mod tests {
 
     #[test]
     fn folding_boundaries() {
-        // Align both layouts to make each group boundary exact.
+        // Reserve space for the largest group and a two-stripe remainder.
         const LEN: usize = (MAX_STRIPES + 2) * X86::STRIPE;
+
+        // Align the buffer so both backends start their first group at byte zero.
         let data: [u8; LEN + 64] = core::array::from_fn(|i| (i ^ (i >> 7) ^ (i >> 13)) as u8);
         let pad = data.as_ptr().addr().wrapping_neg() & 63;
         let aligned = &data[pad..];
 
-        // Cover initial folds, every partial row, and a carry into the next group.
+        // Each possible partial row must give the same CRC as the scalar backend.
         for (stripe, row, width) in [(Arm::STRIPE, Arm::ROW, 16), (X86::STRIPE, X86::ROW, 64)] {
             let group = MAX_STRIPES * stripe;
             for len in (row..2 * row).step_by(width) {
                 check(0, &aligned[..len + 7]);
             }
+
+            // Check when groups start and how a full group seeds the remaining bytes.
             for len in [
                 row,
                 2 * stripe - 1,
@@ -469,20 +505,20 @@ mod tests {
             }
         }
 
-        // Exercise every whole KiB group count and the first one above the cutoff.
+        // The page loop accepts unaligned input through 16 KiB. The bulk loop handles 17 KiB.
         for count in 1..=17 {
             let len = count * 1024;
             check(0x1234_abcd, &aligned[1..1 + len]);
         }
 
-        // Exercise the x86-64-v3 group, then both sides of the word-stream cutoff.
+        // Check the 256-byte threshold both with and without a preceding 512-byte group.
         for len in [
             255, 256, 511, 512, 513, 767, 768, 1023, 1024, 1025, 8191, 8192, 8193, 16384,
         ] {
             check(0x1234_abcd, &aligned[..len]);
         }
 
-        // A nonzero prefix must update the register before the first aligned row.
+        // The CRC of the unaligned prefix must seed the first aligned group.
         for offset in [1, 15, 63] {
             check(u32::MAX, &aligned[offset..offset + 8193]);
         }

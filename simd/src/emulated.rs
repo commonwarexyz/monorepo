@@ -1285,7 +1285,7 @@ mod polynomial_tests {
     use crate::{ClMul, Simd};
 
     fn check<S: ClMul>(simd: S) {
-        // The high bit of each input contributes to bit 126 of the product.
+        // X^63 * X^63 sets bit 62 of the high word.
         let value = simd.u64_splat(1 << 63);
         let product = simd.u64_clmul::<0x11>(value, value);
         assert_eq!(simd.u64_extract::<0>(product), 0);
@@ -1310,11 +1310,11 @@ mod polynomial_tests {
     #[test]
     fn crc32c_instructions() {
         fn check<S: Simd>(s: S) {
-            // The leading bit of each input contributes to bit 126 of the product.
+            // Check the highest possible product bit and cancellation in (X + 1)^2.
             assert_eq!(s.clmul_u64(1 << 63, 1 << 63), 1 << 126);
             assert_eq!(s.clmul_u32(3, 3), 5);
 
-            // The check value is independent of word boundaries.
+            // Check the standard CRC-32C of "123456789" and split its prefix across word sizes.
             let crc = s.crc32c_u64(u32::MAX, u64::from_le_bytes(*b"12345678"));
             assert_eq!(!s.crc32c_u8(crc, b'9'), 0xe306_9283);
 

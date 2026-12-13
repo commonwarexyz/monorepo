@@ -44,10 +44,9 @@
 //! Builds inside this repository include `WIP`, and dependents build at `ALPHA`. A build in which
 //! neither row applies has no variants.
 //!
-//! The native implementation uses the [CPU profiles of commonware-simd](commonware_simd).
-//! When `commonware-simd/std` is enabled, dispatch selects a profile at runtime. Otherwise
-//! it uses the target features enabled at compile time. Dispatch falls back to scalar words
-//! when no native profile applies.
+//! The native implementation uses the [CPU profiles of commonware-simd](commonware_simd). With
+//! `commonware-simd/std`, it selects a profile at runtime. Otherwise it uses the CPU features
+//! enabled at compile time. If no profile matches, it uses scalar arithmetic.
 //!
 //! # Randomness
 //!

@@ -20,14 +20,13 @@ mod neon;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub use neon::NativeNeon;
 
-// Both x86 backends provide SSE4.2 and PCLMULQDQ.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 macro_rules! impl_polynomial {
     () => {
         #[inline]
         fn clmul_u64(self, a: u64, b: u64) -> u128 {
-            // SAFETY: Construction established PCLMULQDQ and SSE2. The product
-            // and u128 have the same little-endian bit layout.
+            // SAFETY: Both x86 tokens guarantee SSE2 and PCLMULQDQ. The low word
+            // of the product occupies the low 64 bits of a little-endian u128.
             unsafe {
                 let x = _mm_cvtsi64_si128(a as i64);
                 let y = _mm_cvtsi64_si128(b as i64);

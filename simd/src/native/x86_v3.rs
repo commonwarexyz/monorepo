@@ -7,14 +7,11 @@ use super::{
 use crate::{Operation, Simd};
 use core::arch::x86_64::*;
 
-/// Native x86-64-v3 execution token with 32 byte, 16 u16, eight u32, and four u64 lanes.
+/// Native x86-64-v3 execution token for 256-bit AVX2 vectors.
 ///
-/// Implements only the common [`Simd`] instructions, with 256-bit AVX2 vectors, and has
-/// no instruction profile. [`Simd::execute`] runs [`Operation::portable`] within the
-/// checked target-feature scope.
-///
-/// Construction checks AVX2, SSE4.2, and PCLMULQDQ. Copies preserve these guarantees.
-/// No CPU vendor or model is required.
+/// This backend implements only the common [`Simd`] instructions. [`Simd::execute`]
+/// runs [`Operation::portable`] with 32 byte lanes, 16 `u16` lanes, eight `u32` lanes,
+/// or four `u64` lanes.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeX86V3(());
 

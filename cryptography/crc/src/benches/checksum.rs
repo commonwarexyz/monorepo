@@ -4,7 +4,7 @@ use criterion::{Criterion, criterion_group};
 use std::hint::black_box;
 
 fn bench_checksum(c: &mut Criterion) {
-    // Include partial vector rows and the payload of a 4 KiB storage page.
+    // A 4 KiB storage page has 4084 bytes of payload.
     let sizes: &[usize] = match Inputs::current() {
         Inputs::Smoke => &[64, 4084],
         Inputs::Standard => &[8, 64, 256, 1023, 1024, 4084, 4096, 65536, 1048576],
@@ -14,7 +14,7 @@ fn bench_checksum(c: &mut Criterion) {
         ],
     };
 
-    // Use the same cache-line alignment for both vector widths.
+    // Start each input on a 64-byte boundary and again one byte past it.
     for &size in sizes {
         let data = vec![0x5a; size + 64];
         let pad = data.as_ptr().addr().wrapping_neg() & 63;

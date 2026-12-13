@@ -1,4 +1,4 @@
-//! Native implementation of the AArch64 NEON, SHA2, CRC, and AES instruction profile.
+//! Native implementation of the AArch64 NEON profile.
 
 use super::partial::{load_below_8, store_below_8};
 use crate::{ClMul, Neon, Operation, Simd};
@@ -24,10 +24,7 @@ use core::arch::aarch64::{
     vsubq_u16, vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp2q_u8, vuzp2q_u16, vzip1q_u8, vzip2q_u8,
 };
 
-/// Native NEON execution token with 16 byte, eight u16, four u32, and two u64 lanes.
-///
-/// Construction checks NEON, SHA2, CRC, and AES with PMULL. Copies preserve these
-/// guarantees for instructions and child operations.
+/// Native NEON execution token for 128-bit vectors.
 ///
 /// # Examples
 ///
@@ -50,8 +47,9 @@ pub struct NativeNeon(());
 impl NativeNeon {
     /// Returns a token if the CPU supports NEON, SHA2, CRC, AES, and PMULL.
     ///
-    /// Without `std`, SHA2, CRC, and AES must be enabled at compile time.
-    /// NEON is always enabled when this type exists.
+    /// With `std`, checks at runtime. Otherwise the build must enable SHA2, CRC,
+    /// and AES. Rust's AES target feature includes PMULL. This type is available
+    /// only on targets with NEON.
     pub fn new() -> Option<Self> {
         #[cfg(feature = "std")]
         {
@@ -924,7 +922,7 @@ impl Simd for NativeNeon {
             operation.neon(simd)
         }
 
-        // SAFETY: Construction of this token established NEON, SHA2, CRC, and AES support.
+        // SAFETY: The token guarantees NEON, SHA2, CRC, and AES with PMULL.
         unsafe { execute_neon(self, operation) }
     }
 }
@@ -933,8 +931,9 @@ impl ClMul for NativeNeon {
     #[inline]
     fn u64_clmul<const IMM: i32>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         const { assert!(IMM >= 0 && IMM < 256) };
-        // SAFETY: Construction established NEON and PMULL. All bit patterns
-        // are valid and the product is split into low and high words.
+
+        // SAFETY: The token guarantees NEON and PMULL. Both lane indices are
+        // valid for a two-lane vector, and every bit pattern is valid.
         unsafe {
             let product = match IMM & 0x11 {
                 0x00 => vmull_p64(vgetq_lane_u64::<0>(a), vgetq_lane_u64::<0>(b)),

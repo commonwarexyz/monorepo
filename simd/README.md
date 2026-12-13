@@ -35,10 +35,9 @@ We also support NEON for platforms such as Apple silicon that lack SVE2.
 
 These platforms are:
 
-- **x86v4c**: x86-64-v4 (AVX-512) plus crypto instructions (AVX-512IFMA, GFNI,
-  and SHA-NI). We target Intel Ice Lake and AMD Zen 4 and later CPUs with
-  AVX-512. We check SSE4.2, AVX-512F, AVX-512BW, GFNI, AVX-512IFMA, SHA-NI,
-  PCLMULQDQ, and VPCLMULQDQ.
+- **x86v4c**: x86-64 with SSE4.2, AVX-512F, AVX-512BW, GFNI, AVX-512IFMA,
+  SHA-NI, PCLMULQDQ, and VPCLMULQDQ. This includes Intel Ice Lake and AMD
+  Zen 4 CPUs with AVX-512.
 - **NEON**: AArch64 with NEON, SHA2, CRC, and AES with PMULL.
 - **Armv9**: The NEON profile plus SVE and SVE2.
 
@@ -57,13 +56,10 @@ Such a backend runs through `Simd::execute` rather than `dispatch`, which only
 selects the backends defined in this crate, and algorithms may not be aware of
 particular instructions they could be using on your platform.
 
-The crate ships one such common-subset backend, and `dispatch` selects it on
-x86-64 CPUs that meet the following requirements and lack x86v4c:
-
-- **x86-64-v3**: x86-64 with AVX2, SSE4.2, and PCLMULQDQ, using 256-bit vectors.
-  This covers Intel Haswell and later client CPUs without AVX-512, Intel
-  Skylake-SP and Cascade Lake, and AMD Zen 1 through Zen 3. Unlike the frontier targets, it exposes
-  only the common subset and runs the `portable` path of every operation.
+On x86-64 CPUs that lack x86v4c, `dispatch` selects **x86-64-v3** if AVX2,
+SSE4.2, and PCLMULQDQ are available. This backend runs `Operation::portable`
+with 256-bit vectors. It covers Intel Haswell, Skylake-SP, and Cascade Lake,
+as well as AMD Zen 1 through Zen 3.
 
 ## Usage
 
@@ -218,13 +214,14 @@ half of the unsigned product with `u16_mul_high`, `u16_min`, the bitwise
 products into `u32` lanes, wrapping. The NEON profile, and with it Armv9, adds
 `u16_doubling_mul_high` (SQDMULH).
 
-### Polynomial operations
+### CRC-32C and carry-less multiplication
 
-Every backend can multiply two 32-bit or two 64-bit polynomials without carries and
-advance a CRC-32C register by 1, 2, 4, or 8 bytes.
-The scalar instructions take the raw register and consume each word low byte first.
-The x86v4c, NEON, and Armv9 profiles also implement `ClMul` for carry-less
-multiplication. Each pair of 64-bit lanes holds one 128-bit product.
+Every backend can update a raw CRC-32C register with 1, 2, 4, or 8 bytes at a
+time, low byte first. The caller applies the initial and final XOR masks.
+
+`Simd` provides carry-less multiplication of 32-bit and 64-bit words. On
+x86v4c, NEON, and Armv9, `ClMul` works on 128-bit blocks. It multiplies one
+64-bit word from each input block and returns the full product, low word first.
 
 ### Operations
 

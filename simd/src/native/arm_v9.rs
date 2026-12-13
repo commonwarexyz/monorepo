@@ -7,22 +7,18 @@ use core::arch::{
     asm,
 };
 
-/// Native Armv9 execution token with 16 byte, eight u16, four u32, and two u64 lanes.
+/// Native Armv9 execution token for the NEON profile plus SVE and SVE2.
 ///
-/// This profile extends the NEON profile with SVE2 and retains 128-bit logical vectors.
-/// It does not expose scalable SVE vectors.
-///
-/// Construction checks NEON, SHA2, CRC, AES, PMULL, SVE, and SVE2. Only the low 128 bits are
-/// modeled, independently of the full SVE width. Every SVE vector length is at
-/// least 128 bits, so the fixed lane counts hold on any thread.
+/// Every SVE register has at least 128 bits. Using only the low 128 bits preserves
+/// the NEON lane counts across threads with different SVE vector lengths.
 #[derive(Clone, Copy, Debug)]
 pub struct NativeArmV9(NativeNeon);
 
 impl NativeArmV9 {
-    /// Returns a token if NEON, SHA2, CRC, AES, PMULL, SVE, and SVE2 are available.
+    /// Returns a token when the CPU supports the NEON profile, SVE, and SVE2.
     ///
-    /// With `std`, detects features at runtime. Without `std`, requires them
-    /// to be enabled at compile time.
+    /// With `std`, checks at runtime. Otherwise all features must be enabled at
+    /// compile time.
     #[inline]
     pub fn new() -> Option<Self> {
         let neon = NativeNeon::new()?;
@@ -643,8 +639,8 @@ impl Simd for NativeArmV9 {
 
     #[inline]
     fn execute<O: Operation<Self>>(self, operation: O) -> O::Output {
-        // SAFETY: Construction checked NEON, SHA2, CRC, AES, PMULL, SVE, and SVE2. Passing
-        // this token preserves the Armv9 path for nested child operations.
+        // SAFETY: The inner token guarantees NEON, SHA2, CRC, AES, and PMULL.
+        // The Armv9 constructor also checks SVE and SVE2.
         unsafe { self.execute_arm_v9(operation) }
     }
 }

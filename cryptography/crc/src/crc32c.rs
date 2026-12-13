@@ -8,15 +8,24 @@ pub fn checksum(data: &[u8]) -> u32 {
     extend(0, data)
 }
 
-/// Append `data` to a stream whose finalized CRC-32C is `checksum`.
+/// Extend a finalized CRC-32C checksum with the bytes in `data`.
 ///
-/// Zero starts a new stream. An empty slice preserves every checksum.
+/// Pass zero for a new stream. An empty slice returns `checksum`.
+///
+/// # Examples
+///
+/// ```rust
+/// use commonware_cryptography_crc::{checksum, extend};
+///
+/// let prefix = checksum(b"1234");
+/// assert_eq!(extend(prefix, b"56789"), 0xe306_9283);
+/// ```
 #[inline]
 pub fn extend(checksum: u32, data: &[u8]) -> u32 {
     !simd::update(!checksum, data)
 }
 
-// A reflected register consumes the least significant bit first.
+// Entry i is the raw CRC of byte i starting from zero, least significant bit first.
 const TABLE: [u32; 256] = {
     let mut table = [0; 256];
     let mut i = 0;
@@ -54,7 +63,7 @@ mod tests {
 
     #[test]
     fn folding_matches_bytewise_updates() {
-        // Give each column different bytes so reordering columns changes the checksum.
+        // Vary the bytes across columns to catch folds that swap them.
         let data: [u8; 4097] = core::array::from_fn(|i| (i * 37 + i / 11) as u8);
         for seed in [0, u32::MAX, 0x0123_4567] {
             let mut expected = seed;
@@ -62,7 +71,7 @@ mod tests {
                 assert_eq!(
                     extend(seed, &data[..len]),
                     expected,
-                    "seed={seed} len={len}"
+                    "CRC must match bytewise updates for seed={seed} len={len}"
                 );
                 if let Some(&byte) = data.get(len) {
                     expected = !portable(!expected, &[byte]);
