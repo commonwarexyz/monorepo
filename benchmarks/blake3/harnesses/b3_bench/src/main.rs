@@ -111,7 +111,7 @@ fn main() {
                 fill_pattern(m);
                 m[0] = i as u8;
             }
-            let bpb = blake3_servil_core::throughput::blocks_per(len);
+            let bpb = len.div_ceil(64).max(1);
             let mut sv_batch_blocks = vec![SvBlock::ZERO; 128 * bpb];
             let sv_batch = SvBatch::from_blocks_with(&mut sv_batch_blocks, len, |i, dst| {
                 dst.copy_from_slice(&msgs[i]);
@@ -150,7 +150,7 @@ fn main() {
         let h_cw = cw_b3::hash(&msg);
         let h_rf = blake3::hash(&msg);
         let h_sv = blake3_servil_core::convenience::hash(&msg);
-        let h_sv_blk = blake3_servil_core::throughput::hash(blake3_servil_core::Mode::Plain, &sv_blocks, len);
+        let h_sv_blk = blake3_servil_core::throughput::hash_blocks(blake3_servil_core::Mode::Plain, &sv_blocks, len);
         assert_eq!(h_cw.as_bytes(), h_rf.as_bytes());
         assert_eq!(h_sv.as_bytes(), h_rf.as_bytes());
         assert_eq!(h_sv_blk.as_bytes(), h_rf.as_bytes());
@@ -161,7 +161,7 @@ fn main() {
         let rf = measure_us(|| { black_box(blake3::hash(black_box(&msg))); }, min_it, secs);
         let sv = measure_us(|| { black_box(blake3_servil_core::convenience::hash(black_box(&msg))); }, min_it, secs);
         let sv_blk = measure_us(|| {
-            black_box(blake3_servil_core::throughput::hash(blake3_servil_core::Mode::Plain, black_box(&sv_blocks), len));
+            black_box(blake3_servil_core::throughput::hash_blocks(blake3_servil_core::Mode::Plain, black_box(&sv_blocks), len));
         }, min_it, secs);
         single_shot.push(serde_json::json!({
             "len": len,
@@ -232,7 +232,7 @@ fn main() {
         let mut out_rf = [[0u8; 32]; 64];
         let mut out_sv = [[0u8; 32]; 64];
 
-        let bpb = blake3_servil_core::throughput::blocks_per(len);
+        let bpb = len.div_ceil(64).max(1);
         let mut sv_blocks = vec![SvBlock::ZERO; 64 * bpb];
         let sv_batch = SvBatch::from_blocks_with(&mut sv_blocks, len, |i, dst| {
             dst.copy_from_slice(&msgs[i]);
@@ -266,20 +266,17 @@ fn main() {
         }));
     }
 
-    // Merkle pairs (64 x 64B): contiguous [[u8; 64]; 64] vs Servil zero-copy [Block; 64]
+    // Merkle pairs (64 x 64B): contiguous [[u8; 64]; 64] vs Servil 0.19 direct &[[u8; 64]]
     let mut pairs = [[0u8; 64]; 64];
-    let mut pair_blocks = [SvBlock::ZERO; 64];
     for i in 0..64 {
         fill_pattern(&mut pairs[i]);
         pairs[i][0] = i as u8;
-        pair_blocks[i].0 = pairs[i];
     }
-    let sv_pairs_batch = SvBatch::from_blocks(&pair_blocks, 64);
     let mut p_out_cw = [[0u8; 32]; 64];
     let mut p_out_rf = [[0u8; 32]; 64];
     let mut p_out_sv = [[0u8; 32]; 64];
     cw_b3::hash_pairs(&pairs, &mut p_out_cw);
-    blake3_servil_core::throughput::hash_many(blake3_servil_core::Mode::Plain, &sv_pairs_batch, &mut p_out_sv);
+    blake3_servil_core::throughput::hash_many(blake3_servil_core::Mode::Plain, &pairs[..], &mut p_out_sv);
     assert_eq!(p_out_cw, p_out_sv);
 
     let pairs_cw = measure_us(|| { cw_b3::hash_pairs(black_box(&pairs), black_box(&mut p_out_cw)); }, 100, 0.15);
@@ -289,7 +286,7 @@ fn main() {
         }
     }, 100, 0.15);
     let pairs_sv = measure_us(|| {
-        blake3_servil_core::throughput::hash_many(blake3_servil_core::Mode::Plain, black_box(&sv_pairs_batch), black_box(&mut p_out_sv));
+        blake3_servil_core::throughput::hash_many(blake3_servil_core::Mode::Plain, black_box(&pairs[..]), black_box(&mut p_out_sv));
     }, 100, 0.15);
 
     // XOF 16 KiB

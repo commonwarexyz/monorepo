@@ -6,7 +6,7 @@ Commonware's `commonware-simd` BLAKE3 implementation
 against C/ASM baselines on both `x86_64` (AVX-512) and `AArch64` (SVE2):
 
 - **`blake3` 1.8.9**: official BLAKE3 crate (C/ASM AVX-512 / NEON; 8-core parallel uses `Hasher::update_rayon` in an 8-thread `rayon::ThreadPool`)
-- **`blake3-servil` 0.15.0** (`v0.15.0+blake3-1383ed54c8450c77ade98d99484a21abce7e8af21bf3633fbe6da7c73e268689`): `blake3-servil` / `blake3-servil-core` (C/ASM; batched rows use zero-copy `Batch::from_blocks` / `&[[u8; 32]]`, plus slice-copying `Batch::from_blocks_with` and 64-byte-aligned `&[Block]` variants recorded in JSON)
+- **`blake3-servil` 0.19.0** (`v0.19.0+blake3-5e110f0a6d40539a0f2cbf61001a8628ff8601ce5030e969994147917bf2fa70`): `blake3-servil` / `blake3-servil-core` (C/ASM; batched rows use zero-copy `Batch::from_blocks_with` / `&[[u8; 32]]` / direct `&[[u8; 64]]`, and 8-core parallel takes the faster of slice `hash` and 64-byte-aligned `&[Block]` `hash_blocks`)
 
 ## Test Environment
 
@@ -20,8 +20,9 @@ against C/ASM baselines on both `x86_64` (AVX-512) and `AArch64` (SVE2):
 
 All three crates dispatch into their full native SIMD kernels at runtime under default portable release builds. Compiling with `-C target-cpu=native` + `CFLAGS="-O3 -march=native"`:
 - Leaves `blake3-servil` unchanged (its hot kernels are hand-written `.S` assembly).
-- Leaves `blake3` 1.8.9 flat on large streams and slightly slower on short inputs (x86 32 B: `98.9 -> 115.4 ns`; Graviton4 32 B–1 KB: `+6–9%` slower).
-- On Graviton4 (`rustc 1.100.1`), `-C target-cpu=native` (`neoverse-v2` scheduling) regresses high-register-pressure Rust codegen in our 6-way hybrid kernel (`2.30 -> 1.62 GB/s`), whereas `-C target-feature=+sve2` with generic scheduling preserves the full `2.30 GB/s`.
+- Leaves `blake3` 1.8.9 flat on large streams and slightly slower on short inputs (x86 32 B: `98.1 -> 115.4 ns`; Graviton4 32 B–1 KB: `+5–8%` slower).
+- On Zen 5 (`c8a`), `-C target-cpu=native` trims short single-block hashes (`32 B: 93.5 -> 88.3 ns`, `64 B: 94.2 -> 88.8 ns`, `XOF 16 KB: 1.17 -> 1.12 us`), while default portable builds retain faster sustained streaming (`14.96 vs. 14.06 GB/s` on 16 MB; `101.0 vs. 89.2 GB/s` on 8-core 16 MB).
+- On Graviton4 (`rustc 1.100.1`), `-C target-cpu=native` (`neoverse-v2` scheduling) regresses high-register-pressure codegen in our 6-way hybrid kernel (`2.31 -> 1.53 GB/s`), whereas default portable builds (and `-C target-feature=+sve2` with generic scheduling) preserve the full `2.31 GB/s`.
 
 Both raw result sets are included in `results/`.
 
@@ -52,28 +53,28 @@ python3 benchmarks/blake3/plot_blake3.py \
 
 ### AWS `c8a.4xlarge` (x86_64 Zen 5, AVX-512)
 
-| Workload | Commonware | `blake3` 1.8.9 | `blake3-servil` 0.15.0 | vs. `blake3` | vs. `servil` |
+| Workload | Commonware | `blake3` 1.8.9 | `blake3-servil` 0.19.0 | vs. `blake3` | vs. `servil` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Single 32 B / 64 B | 92.7 ns / 93.9 ns | 98.9 ns / 99.2 ns | 97.6 ns / 95.0 ns | **-6.2% / -5.3%** | **-5.0% / -1.1%** |
-| QMDB BMT Leaf (36 B) / MMR Leaf (40 B) | 108.1 ns / 108.1 ns | 122.5 ns / 122.5 ns | 115.1 ns / 115.0 ns | **-12% / -12%** | **-6.1% / -6.0%** |
-| QMDB BMT Node (64 B) / MMR Node (72 B) | 95.4 ns / 189.9 ns | 111.1 ns / 203.3 ns | 103.7 ns / 195.8 ns | **-14% / -6.6%** | **-8.0% / -3.0%** |
-| Single 32 KB / 256 KB | 13.67 / 15.01 GB/s | 10.13 / 10.92 GB/s | 13.59 / 14.80 GB/s | **-26% / -27%** | **-0.6% / -1.4%** |
-| Single 16 MB | 14.44 GB/s (1.16 ms) | 10.70 GB/s (1.57 ms) | 14.31 GB/s (1.17 ms) | **-26%** | **-0.9%** |
-| XOF 16 KB | 13.95 GB/s (1.17 us) | 11.05 GB/s (1.48 us) | 10.42 GB/s (1.57 us) | **-21%** | **-25%** |
-| Batch 64x32 B / 64x64 B / Pairs 64 | 0.25 / 0.40 / 0.32 us | 4.02 / 4.04 / 4.03 us | 0.28 / 0.41* / 0.41* us | **-94% / -90% / -92%** | **-11% / -1.5% / -22%** |
-| 8-Core 256 KB / 1 MB / 16 MB | 29.0 / 47.4 / 97.1 GB/s | 22.5 / 44.0 / 75.5 GB/s | 14.9 / 44.1 / 96.2 GB/s | **-22% / -7.1% / -22%** | **-49% / -6.8% / -0.9%** |
+| Single 32 B / 64 B | 93.5 ns / 94.2 ns | 98.1 ns / 98.2 ns | 96.9 ns / 94.6 ns | **-4.7% / -4.1%** | **-3.5% / -0.4%** |
+| QMDB BMT Leaf (36 B) / MMR Leaf (40 B) | 107.7 ns / 107.7 ns | 123.6 ns / 123.5 ns | 116.9 ns / 116.6 ns | **-13% / -13%** | **-7.9% / -7.6%** |
+| QMDB BMT Node (64 B) / MMR Node (72 B) | 95.2 ns / 184.5 ns | 110.9 ns / 204.3 ns | 103.4 ns / 193.8 ns | **-14% / -9.7%** | **-7.9% / -4.8%** |
+| Single 32 KB / 256 KB | 13.8 / 15.3 GB/s | 10.2 / 10.9 GB/s | 13.6 / 14.8 GB/s | **-26% / -29%** | **-1.4% / -3.1%** |
+| Single 16 MB | 15.0 GB/s (1.12 ms) | 10.7 GB/s (1.57 ms) | 14.4 GB/s (1.17 ms) | **-28%** | **-4.0%** |
+| XOF 16 KB | 14.0 GB/s (1.17 us) | 11.1 GB/s (1.48 us) | 10.5 GB/s (1.57 us) | **-21%** | **-25%** |
+| Batch 64x32 B / 64x64 B / Pairs 64 | 247.9 / 312.7 / 296.7 ns | 4.01 / 4.02 / 4.02 us | 261.4 / 345.5* / 314.6 ns | **-94% / -92% / -93%** | **-5.2% / -9.5% / -5.7%** |
+| 8-Core 256 KB / 1 MB / 16 MB | 29.4 / 64.7 / 101.0 GB/s | 22.6 / 44.4 / 75.6 GB/s | 15.2 / 44.1 / 98.0 GB/s | **-23% / -31% / -25%** | **-48% / -32% / -2.9%** |
 
 ### AWS `c8g.4xlarge` (AArch64 Graviton4, SVE2)
 
-| Workload | Commonware | `blake3` 1.8.9 | `blake3-servil` 0.15.0 | vs. `blake3` | vs. `servil` |
+| Workload | Commonware | `blake3` 1.8.9 | `blake3-servil` 0.19.0 | vs. `blake3` | vs. `servil` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Single 32 B / 64 B | 118.9 ns / 119.4 ns | 138.4 ns / 138.3 ns | 149.0 ns / 128.2 ns | **-14% / -14%** | **-20% / -6.9%** |
-| QMDB BMT Leaf (36 B) / MMR Leaf (40 B) | 138.6 ns / 124.0 ns | 159.1 ns / 159.0 ns | 169.8 ns / 166.9 ns | **-13% / -22%** | **-18% / -26%** |
-| QMDB BMT Node (64 B) / MMR Node (72 B) | 119.7 ns / 218.6 ns | 158.9 ns / 255.5 ns | 166.4 ns / 258.6 ns | **-25% / -14%** | **-28% / -15%** |
-| Single 32 KB / 256 KB | 2.13 / 2.27 GB/s | 1.46 / 1.46 GB/s | 1.72 / 1.75 GB/s | **-32% / -36%** | **-19% / -23%** |
-| Single 16 MB | 2.31 GB/s (7.26 ms) | 1.46 GB/s (11.52 ms) | 1.70 GB/s (9.87 ms) | **-37%** | **-26%** |
-| XOF 16 KB | 1.98 GB/s (8.27 us) | 0.76 GB/s (21.5 us) | 1.64 GB/s (10.0 us) | **-62%** | **-17%** |
-| Batch 64x32 B / 64x64 B / Pairs 64 | 1.60 / 1.86 / 1.64 us | 6.10 / 6.07 / 6.11 us | 1.78 / 2.31* / 2.31* us | **-74% / -69% / -73%** | **-9.8% / -20% / -29%** |
-| 8-Core 256 KB / 1 MB / 16 MB | 10.9 / 15.1 / 17.1 GB/s | 8.1 / 10.2 / 11.4 GB/s | 1.7 / 8.6 / 13.2 GB/s | **-26% / -33% / -33%** | **-84% / -43% / -23%** |
+| Single 32 B / 64 B | 118.6 ns / 123.3 ns | 137.1 ns / 136.9 ns | 149.8 ns / 128.5 ns | **-14% / -10%** | **-21% / -4.1%** |
+| QMDB BMT Leaf (36 B) / MMR Leaf (40 B) | 138.8 ns / 124.0 ns | 159.1 ns / 159.0 ns | 168.7 ns / 165.5 ns | **-13% / -22%** | **-18% / -25%** |
+| QMDB BMT Node (64 B) / MMR Node (72 B) | 120.2 ns / 218.6 ns | 159.0 ns / 256.3 ns | 161.0 ns / 253.4 ns | **-24% / -15%** | **-25% / -14%** |
+| Single 32 KB / 256 KB | 2.13 / 2.27 GB/s | 1.46 / 1.46 GB/s | 1.72 / 1.75 GB/s | **-32% / -36%** | **-20% / -23%** |
+| Single 16 MB | 2.31 GB/s (7.27 ms) | 1.46 GB/s (11.52 ms) | 1.70 GB/s (9.89 ms) | **-37%** | **-27%** |
+| XOF 16 KB | 1.98 GB/s (8.28 us) | 0.76 GB/s (21.5 us) | 1.64 GB/s (9.98 us) | **-61%** | **-17%** |
+| Batch 64x32 B / 64x64 B / Pairs 64 | 1.61 / 1.71 / 1.71 us | 6.08 / 6.06 / 6.09 us | 1.78 / 2.00* / 2.00 us | **-74% / -72% / -72%** | **-9.7% / -14% / -15%** |
+| 8-Core 256 KB / 1 MB / 16 MB | 10.9 / 14.8 / 17.2 GB/s | 8.1 / 10.2 / 11.4 GB/s | 1.7 / 8.6 / 13.1 GB/s | **-26% / -31% / -33%** | **-84% / -42% / -24%** |
 
-\* `blake3-servil` pre-prepared zero-copy `Batch::from_blocks` (`[Block; 64]`); copying from `Vec<Vec<u8>>` via `Batch::from_blocks_with` is `0.58 us` (x86) / `2.55 us` (ARM) on `64x64 B`.
+\* `blake3-servil` pre-prepared zero-copy `Batch` (`[Block; 64]`); copying from `Vec<Vec<u8>>` via `Batch::from_blocks_with` is `0.49 us` (x86) / `2.26 us` (ARM) on `64x64 B`.

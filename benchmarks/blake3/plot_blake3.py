@@ -15,7 +15,7 @@ GRID = "#f0f0f3"
 REF_LINE = "#b0b5be"
 BLUE = "#2424d4"        # Commonware blue
 GRAY_REF = "#c4c4c4"    # blake3 1.8.9 (C/ASM)
-GRAY_SRV = "#8a919e"    # blake3-servil 0.15.0 (C/ASM)
+GRAY_SRV = "#8a919e"    # blake3-servil 0.19.0 (C/ASM)
 GREEN = "#0e8f3e"
 GREEN_BG = "#e9f5ec"
 FLAT = "#555555"
@@ -73,7 +73,8 @@ def load_arch_sections(single_path, parallel_path):
         return row["ref_rayon_us"] if "ref_rayon_us" in row else row["ref_us"]
 
     def par_srv(row):
-        return row["servil_slice_us"] if "servil_slice_us" in row else row["servil_us"]
+        vals = [row[k] for k in ("servil_slice_us", "servil_blk_us", "servil_us") if k in row and row[k] is not None]
+        return min(vals) if vals else None
 
     sec1 = [
         ("32 B", by_len[32]["cw_us"], by_len[32]["ref_us"], by_len[32]["servil_us"], None),
@@ -144,7 +145,7 @@ def render_svg(x86_sections, arm_sections, footer_note):
     out = []
     out.append(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-labelledby="title desc">')
     out.append('  <title id="title">Commonware BLAKE3 vs. C/ASM Baselines</title>')
-    out.append('  <desc id="desc">Relative execution time (lower is faster) comparing Commonware (commonware-simd) BLAKE3 against blake3 1.8.9 (with update_rayon on 8 cores) and blake3-servil 0.15.0 (with zero-copy Batch on batched rows) on AWS c8a.4xlarge (Zen 5 AVX-512) and c8g.4xlarge (Graviton4 SVE2).</desc>')
+    out.append('  <desc id="desc">Relative execution time (lower is faster) comparing Commonware (commonware-simd) BLAKE3 against blake3 1.8.9 (with update_rayon on 8 cores) and blake3-servil 0.19.0 (with zero-copy Batch, direct &amp;[[u8; 64]] pairs, and &amp;[Block] parallel) on AWS c8a.4xlarge (Zen 5 AVX-512) and c8g.4xlarge (Graviton4 SVE2).</desc>')
     out.append(f'  <rect width="{W}" height="{H}" fill="{BG}"/>')
     out.append(f'''  <style>
     text {{ font-family: "Liberation Mono", "DejaVu Sans Mono", "Menlo", monospace; }}
@@ -186,7 +187,7 @@ def render_svg(x86_sections, arm_sections, footer_note):
     leg_items = [
         (BLUE, "Commonware (commonware-simd)", BLUE),
         (GRAY_REF, "blake3 1.8.9 (C/ASM)", MUTED),
-        (GRAY_SRV, "blake3-servil 0.15.0 (C/ASM)", MUTED),
+        (GRAY_SRV, "blake3-servil 0.19.0 (C/ASM)", MUTED),
     ]
     lx = PAD_X
     for sw_color, lbl, txt_color in leg_items:
@@ -317,9 +318,9 @@ def main():
         arm = load_arch_sections(rdir / f"ab_arm_{prof}_single.json", rdir / f"ab_arm_{prof}_parallel.json")
 
     if prof == "portable":
-        note = "5-round median (rustc 1.100.1, default release, runtime SIMD dispatch)  |  8-core blake3 uses update_rayon; batched servil uses zero-copy Batch; blake3 has no batch API"
+        note = "5-round median (rustc 1.100.1, default release, runtime SIMD dispatch)  |  8-core blake3 uses update_rayon; servil 0.19.0 uses zero-copy Batch, direct pairs, and &amp;[Block]"
     else:
-        note = "5-round median (rustc 1.100.1, -C target-cpu=native + CFLAGS=-O3 -march=native)  |  8-core blake3 uses update_rayon; batched servil uses zero-copy Batch"
+        note = "5-round median (rustc 1.100.1, -C target-cpu=native + CFLAGS=-O3 -march=native)  |  8-core blake3 uses update_rayon; servil 0.19.0 uses zero-copy Batch, direct pairs, and &amp;[Block]"
 
     svg_text = render_svg(x86, arm, note)
     Path(args.svg).write_text(svg_text, encoding="utf-8")
