@@ -1025,7 +1025,7 @@ pub mod tests {
         num_keys: u64,
     ) -> String
     where
-        M: merkle::Graftable + 'static,
+        M: merkle::Graftable,
         C: DbAny<Family = M> + 'static,
         C::Key: TestKey,
         C::Value: TestValue,
