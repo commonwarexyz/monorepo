@@ -15,7 +15,7 @@ use crate::{
             Bls, Committee, Mock, RecordingBlocker,
             cluster::{QUOTA, link_all, start_network},
         },
-        testing::{SpanRecorder, expect_before, expect_within},
+        testing::{SpanRecorder, expect_before, expect_within, metric_total},
         types::{ChainId, DaCertificate, TransactionBlockHeader, ViewProof},
     },
     types::{Epoch, Height, Round, View},
@@ -397,6 +397,141 @@ fn local_cache_materialization_keeps_request_trace_parent_and_root_until_cancel(
             let _ = task.await;
         });
     });
+}
+
+/// Keep the deterministic executor runnable while a Rayon worker finishes an encode.
+async fn check_peer_response(
+    receiver: &mut impl commonware_p2p::Receiver,
+    id: u64,
+    expected: Option<Bytes>,
+) {
+    let mut receive = std::pin::pin!(receiver.recv());
+    let bytes = loop {
+        if let std::task::Poll::Ready(result) = futures::poll!(&mut receive) {
+            break result.unwrap().1;
+        }
+        commonware_runtime::utils::reschedule().await;
+    };
+    let mut response = Copying(bytes.as_ref());
+    assert_eq!(u64::read(&mut response).unwrap(), id);
+    assert_eq!(
+        u8::read(&mut response).unwrap(),
+        if expected.is_some() { 1 } else { 2 }
+    );
+    if let Some(value) = expected {
+        assert_eq!(
+            Bytes::read_cfg(&mut response, &RangeCfg::from(..)).unwrap(),
+            value
+        );
+    }
+    assert!(response.0.is_empty());
+}
+
+#[test]
+fn uncached_peer_encodes_share_a_bound_without_blocking_cached_service() {
+    for certificate_first in [false, true] {
+        Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let committee = committee();
+            let local = committee.identities[0].clone();
+            let peer = committee.identities[1].clone();
+            let oracle =
+                start_network(&context, committee.identities.clone(), 2 * 1024 * 1024).await;
+            link_all(&oracle, &[local.clone(), peer.clone()]).await;
+            let network = oracle
+                .control(local.clone())
+                .register(3, QUOTA)
+                .await
+                .unwrap();
+            let (mut sender, mut receiver) = oracle.control(peer).register(3, QUOTA).await.unwrap();
+            let strategy = mocks::Explorer::parallel(
+                &Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap())).unwrap(),
+            );
+            let (actor, endpoints): (Actor<_, Sha256, _, Bls<MinPk>, _, _>, _) = Actor::new(
+                context.child("resolver"),
+                Config {
+                    scheme: committee.signers[0].clone(),
+                    blocker: RecordingBlocker::default(),
+                    strategy: strategy.clone(),
+                    fetch_timeout: NZDuration!(Duration::from_secs(1)),
+                    mailbox_size: NonZeroUsize::MIN,
+                },
+            );
+            let (voter, _inbox) = VoterMailbox::<Ed25519PublicKey, Bls<MinPk>, Digest>::new(
+                &context.child("voter"),
+                &context,
+                NonZeroUsize::MIN,
+            );
+            let task = actor.start(voter.into_endpoints().resolutions, network);
+            let warm = View::new(2);
+            let cached = ViewProof::Vqc(Box::new(committee.vqc(warm)));
+            let view = View::new(3);
+            let proof = ViewProof::Vqc(Box::new(committee.vqc(view)));
+            let chain = ChainId::new(1);
+            let certificate = committee.da_certificate(header_at(&committee, chain, 4));
+            let mut ask = |id: u64, key: ResolverKey| {
+                let mut request = BytesMut::new();
+                id.write(&mut request);
+                0u8.write(&mut request);
+                key.write(&mut request);
+                assert_eq!(
+                    sender.send(Recipients::One(local.clone()), request.freeze(), false),
+                    vec![local.clone()]
+                );
+            };
+            assert!(endpoints.retain(cached.clone()).accepted());
+            ask(0, ResolverKey::View(warm));
+            check_peer_response(&mut receiver, 0, Some(cached.encode())).await;
+            assert!(endpoints.retain(proof.clone()).accepted());
+            assert!(endpoints.retain_certificate(certificate.clone()).accepted());
+            let mut requests = [
+                (ResolverKey::View(view), proof.encode()),
+                (
+                    ResolverKey::Certificate {
+                        chain,
+                        after: Height::zero(),
+                    },
+                    certificate.encode(),
+                ),
+            ];
+            if certificate_first {
+                requests.reverse();
+            }
+            let [(first, encoded), (extra, retry)] = requests;
+
+            // Queue the only allowed encode behind both pool workers.
+            let gate = Arc::new(CodecGate::default());
+            let blockers = [(); 2].map(|_| {
+                let gate = Arc::clone(&gate);
+                strategy.spawn(1, move |_| gate.block())
+            });
+            gate.wait_started(2);
+            ask(1, first);
+            while metric_total(&context.encode(), "resolver_serving") == 0 {
+                context.sleep(Duration::from_millis(1)).await;
+            }
+            ask(2, extra);
+            check_peer_response(&mut receiver, 2, None).await;
+            ask(3, ResolverKey::View(warm));
+            check_peer_response(&mut receiver, 3, Some(cached.encode())).await;
+            let local_reply = endpoints.server().serve(view).await.unwrap();
+            let saturated = context.encode();
+            gate.release();
+            gate.wait_finished(2);
+            drop(blockers);
+            assert_eq!(local_reply.as_deref(), Some(&proof));
+            assert_eq!(metric_total(&saturated, "resolver_serving"), 1);
+            assert_eq!(metric_total(&saturated, "resolver_serve_busy_total"), 1);
+            check_peer_response(&mut receiver, 1, Some(encoded)).await;
+            ask(4, extra);
+            check_peer_response(&mut receiver, 4, Some(retry)).await;
+            let finished = context.encode();
+            assert_eq!(metric_total(&finished, "resolver_serving"), 0);
+            assert_eq!(metric_total(&finished, "resolver_serving_peak"), 1);
+            assert_eq!(metric_total(&finished, "resolver_serve_busy_total"), 1);
+            task.abort();
+            let _ = task.await;
+        });
+    }
 }
 
 #[test]
