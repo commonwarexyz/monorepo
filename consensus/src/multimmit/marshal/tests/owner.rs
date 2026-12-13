@@ -16,7 +16,7 @@ use crate::{
 use commonware_actor::Feedback;
 use commonware_codec::EncodeSize as _;
 use commonware_cryptography::Sha256;
-use commonware_resolver::{Consumer as _, Delivery, Outcome};
+use commonware_resolver::{Consumer as _, Delivery, Outcome, p2p::Producer as _};
 use commonware_runtime::{Clock as _, Runner as _, Spawner as _, Supervisor as _};
 use commonware_utils::{NZUsize, channel::mpsc, vec::NonEmptyVec};
 use std::{
@@ -78,6 +78,23 @@ fn a_stalled_append_keeps_its_fetch_credit_until_storage_finishes() {
         assert!(futures::poll!(&mut second).is_pending());
         first.await.unwrap();
         gate.blocked.await.unwrap();
+        // A replay of the satisfied range owns no credit, even before append finishes.
+        let mut bridge = harness.nodes[1].as_ref().unwrap().bridge.clone();
+        let duplicate = bridge.deliver(
+            Delivery {
+                key: Key::Blocks {
+                    head: blocks[0].reference(),
+                    len: NonZeroU16::MIN,
+                },
+                subscribers: NonEmptyVec::new(((), tracing::Span::none())),
+            },
+            wire::encode_blocks::<Sha256, TestBody>(&blocks[..1]),
+        );
+        assert_eq!(duplicate.await.unwrap(), Outcome::Ignored);
+        assert_eq!(
+            counter(&context, "ledger_fetch_bytes"),
+            blocks[0].encode_size() as u64
+        );
         mailbox.fetch_block(blocks[0].reference()).await.unwrap();
         let mut third = Box::pin(mailbox.fetch_block(blocks[2].reference()));
         assert!(futures::poll!(&mut third).is_pending());
@@ -160,6 +177,61 @@ fn canceling_a_missing_fetch_returns_its_last_credit() {
         drop(missing);
         assert_eq!(next.await.unwrap().reference(), blocks[1].reference());
     });
+}
+
+#[test]
+fn serving_fits_the_longest_encoded_block_and_record_prefix() {
+    for records in [false, true] {
+        runner(62).start(|context| async move {
+            let mut harness = Harness::new(context, 62, 2).await;
+            let mut blocks = harness.script.certify([2, 0]).blocks[0].clone();
+            blocks.reverse();
+            harness.script.certify([1, 0]);
+            let history = harness
+                .script
+                .views
+                .iter()
+                .rev()
+                .map(|view| Arc::clone(&view.history))
+                .collect::<Vec<_>>();
+            let key = if records {
+                Key::Records {
+                    before: history[0].commitment::<Sha256>(),
+                }
+            } else {
+                Key::Blocks {
+                    head: blocks[0].reference(),
+                    len: NonZeroU16::new(2).unwrap(),
+                }
+            };
+            let prefix = |count| {
+                if records {
+                    wire::encode(&wire::Records::Records(history[..count].to_vec()))
+                } else {
+                    wire::encode_blocks::<Sha256, TestBody>(&blocks[..count])
+                }
+            };
+            let full = prefix(2);
+            for (index, count) in [(0, 2), (1, 1)] {
+                let budget = full.len() - index;
+                harness.limits.max_block_bytes = NZUsize!(budget - 9);
+                harness.limits.max_response_bytes = NZUsize!(budget);
+                harness.start(index).await;
+                let mailbox = harness.mailbox(index);
+                if records {
+                    harness.script.prove(&mailbox, 0);
+                    harness.script.prove(&mailbox, 1);
+                    harness.settle(Duration::from_millis(100)).await;
+                } else {
+                    harness.script.stage(&mailbox, 0).await;
+                }
+                let mut bridge = harness.nodes[index].as_ref().unwrap().bridge.clone();
+                let encoded = bridge.produce(key).await.expect("at least one item fits");
+                assert!(encoded.len() <= budget);
+                assert_eq!(encoded, prefix(count), "key {key:?}, budget {budget}");
+            }
+        });
+    }
 }
 
 #[test]
