@@ -160,6 +160,29 @@ mod tests {
         );
         assert_eq!(words(simd, av), a);
         assert_eq!(words(simd, bv), b);
+
+        let a4: [u32; 4] = core::array::from_fn(|i| a[i]);
+        let b4: [u32; 4] = core::array::from_fn(|i| b[i]);
+        let av4 = simd.u32x4_load(&a4);
+        let bv4 = simd.u32x4_load(&b4);
+        macro_rules! rotations4 { ($($n:literal),*) => { $(
+            let mut got = [0u32; 4];
+            simd.u32x4_store(simd.u32x4_xor_rotate_right::<$n>(av4, bv4), &mut got);
+            assert_eq!(got, core::array::from_fn(|i| (a4[i] ^ b4[i]).rotate_right($n)));
+        )* }; }
+        rotations4!(0, 1, 7, 8, 12, 16, 31);
+        assert!(
+            catch_unwind(AssertUnwindSafe(
+                || simd.u32x4_xor_rotate_right::<32>(av4, bv4)
+            ))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(
+                || simd.u32x4_xor_rotate_right::<{ u32::MAX }>(av4, bv4)
+            ))
+            .is_err()
+        );
     }
 
     fn arm_u64<S: ArmV9>(simd: S) {

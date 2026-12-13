@@ -68,10 +68,22 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
     e.u32x4_store_le(ea, &mut emulated_le[1..]);
     assert_eq!(native_le, emulated_le);
     assert_eq!(fixed(n, n.u32x4_xor(na, nb)), fixed(e, e.u32x4_xor(ea, eb)));
-    assert_eq!(fixed(n, n.u32x4_unpacklo32(na, nb)), fixed(e, e.u32x4_unpacklo32(ea, eb)));
-    assert_eq!(fixed(n, n.u32x4_unpackhi32(na, nb)), fixed(e, e.u32x4_unpackhi32(ea, eb)));
-    assert_eq!(fixed(n, n.u32x4_unpacklo64(na, nb)), fixed(e, e.u32x4_unpacklo64(ea, eb)));
-    assert_eq!(fixed(n, n.u32x4_unpackhi64(na, nb)), fixed(e, e.u32x4_unpackhi64(ea, eb)));
+    assert_eq!(
+        fixed(n, n.u32x4_unpacklo32(na, nb)),
+        fixed(e, e.u32x4_unpacklo32(ea, eb))
+    );
+    assert_eq!(
+        fixed(n, n.u32x4_unpackhi32(na, nb)),
+        fixed(e, e.u32x4_unpackhi32(ea, eb))
+    );
+    assert_eq!(
+        fixed(n, n.u32x4_unpacklo64(na, nb)),
+        fixed(e, e.u32x4_unpacklo64(ea, eb))
+    );
+    assert_eq!(
+        fixed(n, n.u32x4_unpackhi64(na, nb)),
+        fixed(e, e.u32x4_unpackhi64(ea, eb))
+    );
     macro_rules! rot4 {
         ($($k:literal),*) => { $(
             assert_eq!(fixed(n, n.u32x4_rotate_right::<$k>(na)), fixed(e, e.u32x4_rotate_right::<$k>(ea)));
@@ -257,6 +269,16 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
     )* }; }
     lanes!(0, 1, 2, 3, 4, 5, 6, 7);
     let raw: [u8; 64] = u.arbitrary()?;
+    let raw_le: [u8; 65] = u.arbitrary()?;
+    assert_eq!(
+        words(n, n.u32_load_le(&raw_le[1..])),
+        words(e, e.u32_load_le(&raw_le[1..]))
+    );
+    let mut native_u32_le = raw_le;
+    let mut emulated_u32_le = raw_le;
+    n.u32_store_le(n.u32_load_le(&raw_le[1..]), &mut native_u32_le[1..]);
+    e.u32_store_le(e.u32_load_le(&raw_le[1..]), &mut emulated_u32_le[1..]);
+    assert_eq!(native_u32_le, emulated_u32_le);
     let raw_words: [u32; 16] = u.arbitrary()?;
     let raw_longs: [u64; 8] = u.arbitrary()?;
     let nr = n.u8_load(&raw);
@@ -605,6 +627,22 @@ pub fn arm_v9<N: ArmV9, E: ArmV9>(n: N, e: E, u: &mut Unstructured<'_>) -> arbit
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
         25, 26, 27, 28, 29, 30, 31
     );
+    fn fixed4<S: Simd>(simd: S, value: S::U32x4) -> [u32; 4] {
+        let mut out = [0u32; 4];
+        simd.u32x4_store(value, &mut out);
+        out
+    }
+    let na4 = n.u32x4_load(&a);
+    let nb4 = n.u32x4_load(&b);
+    let ea4 = e.u32x4_load(&a);
+    let eb4 = e.u32x4_load(&b);
+    macro_rules! rotations4 { ($($rotation:literal),*) => { $(
+        assert_eq!(
+            fixed4(n, n.u32x4_xor_rotate_right::<$rotation>(na4, nb4)),
+            fixed4(e, e.u32x4_xor_rotate_right::<$rotation>(ea4, eb4)),
+        );
+    )* }; }
+    rotations4!(0, 1, 7, 8, 12, 16, 24, 31);
     let a: [u64; 2] = u.arbitrary()?;
     let b: [u64; 2] = u.arbitrary()?;
     let c: [u64; 2] = u.arbitrary()?;

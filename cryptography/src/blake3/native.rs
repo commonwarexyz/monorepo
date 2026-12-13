@@ -5,6 +5,8 @@
 
 use super::Digest;
 use crate::Hasher;
+#[cfg(not(feature = "std"))]
+use alloc::{vec, vec::Vec};
 use commonware_cryptography_blake3::{
     CHUNK_LEN, Hasher as NativeHasher, hash_many as simd_hash_many, hash_parts as simd_hash_parts,
     hazmat::{
@@ -13,8 +15,6 @@ use commonware_cryptography_blake3::{
     },
 };
 use commonware_parallel::Strategy;
-#[cfg(not(feature = "std"))]
-use alloc::{vec, vec::Vec};
 #[cfg(feature = "std")]
 use std::{vec, vec::Vec};
 
@@ -28,10 +28,10 @@ const MIN_SUBTREE_LEN: usize = 32 * CHUNK_LEN;
 #[cfg(not(target_arch = "x86_64"))]
 const MIN_SUBTREE_LEN: usize = 16 * CHUNK_LEN;
 
-/// Upper clamp on subtree leaf size. On x86_64, 1 MiB leaves keep each core streaming
-/// lookahead-prefetched 256 KiB tiles while providing 2x tasks per core on 16 MiB inputs.
+/// Upper clamp on subtree leaf size. On x86_64, 256 KiB leaves match one full
+/// lookahead-prefetched tile and fit in private L2 while giving 8 tasks per core on 16 MiB.
 #[cfg(target_arch = "x86_64")]
-const MAX_SUBTREE_LEN: usize = 1024 * CHUNK_LEN;
+const MAX_SUBTREE_LEN: usize = 256 * CHUNK_LEN;
 #[cfg(not(target_arch = "x86_64"))]
 const MAX_SUBTREE_LEN: usize = 64 * CHUNK_LEN;
 
@@ -167,7 +167,10 @@ impl Hasher for Blake3 {
     ) -> Vec<Self::Digest> {
         // Batch short single-chunk messages (min 16) for full-width SIMD. Multi-chunk
         // messages saturate SIMD internally, so split them at granularity 1 across workers.
-        let min_batch = if messages.first().is_some_and(|m| m.as_ref().len() > CHUNK_LEN) {
+        let min_batch = if messages
+            .first()
+            .is_some_and(|m| m.as_ref().len() > CHUNK_LEN)
+        {
             1
         } else {
             16
@@ -223,8 +226,14 @@ mod tests {
             let split1 = len / 3;
             let split2 = (2 * len) / 3;
             assert_eq!(
-                Blake3::hash_across(&[&big[..split1], &big[split1..split2], &big[split2..]], &strategy),
-                RefBlake3::hash_across(&[&big[..split1], &big[split1..split2], &big[split2..]], &strategy),
+                Blake3::hash_across(
+                    &[&big[..split1], &big[split1..split2], &big[split2..]],
+                    &strategy
+                ),
+                RefBlake3::hash_across(
+                    &[&big[..split1], &big[split1..split2], &big[split2..]],
+                    &strategy
+                ),
                 "multi-part mismatch at len={len}"
             );
         }

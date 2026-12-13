@@ -11,6 +11,8 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
+#[cfg(test)]
+mod backends;
 commonware_macros::stability_mod!(ALPHA, mod compress);
 commonware_macros::stability_mod!(ALPHA, mod simd);
 commonware_macros::stability_mod!(ALPHA, mod tree);
@@ -21,7 +23,10 @@ commonware_macros::stability_scope!(ALPHA {
         DERIVE_KEY_MATERIAL, IV, KEYED_HASH, PARENT, ROOT, words_from_le_bytes_32,
     };
     use core::fmt;
-    use simd::{hash_chains_64_16, hash_many_32, hash_many_equal_single_chunk, hash_pairs_64_root};
+    use simd::{
+        hash_chains_64_16, hash_many_32, hash_many_64_as_ref, hash_many_equal_single_chunk,
+        hash_pairs_64_root,
+    };
     use tree::{
         ChunkState, MAX_STACK_DEPTH, Output, compress_subtree_non_root, derive_context_key,
         hash_one_shot, hash_parts_short, parent_cv, parent_output,
@@ -108,6 +113,12 @@ commonware_macros::stability_scope!(ALPHA {
     #[inline]
     pub fn hash(input: &[u8]) -> Hash {
         if input.len() <= CHUNK_LEN {
+            if input.len() == BLOCK_LEN {
+                let block: &[u8; BLOCK_LEN] = input.try_into().unwrap();
+                return Hash(commonware_simd::dispatch(
+                    crate::compress::CompressBlock64RootOp { block },
+                ));
+            }
             if input.len() > 64 && (input.len() & 63) == 0 {
                 return Hash(commonware_simd::dispatch(
                     crate::compress::HashSingleChunkBlocksRootOp {
@@ -223,6 +234,13 @@ commonware_macros::stability_scope!(ALPHA {
         let mut i = 0usize;
         while i < inputs.len() {
             let len = inputs[i].as_ref().len();
+            if len == BLOCK_LEN && inputs.len() - i >= 32 {
+                let done = hash_many_64_as_ref(&inputs[i..], &mut outputs[i..]);
+                if done > 0 {
+                    i += done;
+                    continue;
+                }
+            }
             if len <= CHUNK_LEN {
                 let mut end = i + 1;
                 while end < inputs.len() && inputs[end].as_ref().len() == len {
@@ -232,8 +250,8 @@ commonware_macros::stability_scope!(ALPHA {
                 if run_len >= 4 {
                     let mut chunk_start = i;
                     while chunk_start < end {
-                        let take = (end - chunk_start).min(64);
-                        let mut ptrs = [&[][..]; 64];
+                        let take = (end - chunk_start).min(128);
+                        let mut ptrs = [&[][..]; 128];
                         for k in 0..take {
                             ptrs[k] = inputs[chunk_start + k].as_ref();
                         }

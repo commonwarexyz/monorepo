@@ -720,6 +720,13 @@ mod test_utils {
                 ))
                 .is_err()
             );
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u32_load_le(&output))).is_err());
+            assert!(
+                catch_unwind(AssertUnwindSafe(
+                    || simd.u32_store_le(simd.u32_splat(0), &mut output)
+                ))
+                .is_err()
+            );
             assert_eq!(output, vec![42; len]);
         }
         for len in 0..S::U32_LANES {
@@ -882,10 +889,22 @@ mod fixed4_tests {
             words(simd, simd.u32x4_xor(av, bv)),
             [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
         );
-        assert_eq!(words(simd, simd.u32x4_unpacklo32(av, bv)), [a[0], b[0], a[1], b[1]]);
-        assert_eq!(words(simd, simd.u32x4_unpackhi32(av, bv)), [a[2], b[2], a[3], b[3]]);
-        assert_eq!(words(simd, simd.u32x4_unpacklo64(av, bv)), [a[0], a[1], b[0], b[1]]);
-        assert_eq!(words(simd, simd.u32x4_unpackhi64(av, bv)), [a[2], a[3], b[2], b[3]]);
+        assert_eq!(
+            words(simd, simd.u32x4_unpacklo32(av, bv)),
+            [a[0], b[0], a[1], b[1]]
+        );
+        assert_eq!(
+            words(simd, simd.u32x4_unpackhi32(av, bv)),
+            [a[2], b[2], a[3], b[3]]
+        );
+        assert_eq!(
+            words(simd, simd.u32x4_unpacklo64(av, bv)),
+            [a[0], a[1], b[0], b[1]]
+        );
+        assert_eq!(
+            words(simd, simd.u32x4_unpackhi64(av, bv)),
+            [a[2], a[3], b[2], b[3]]
+        );
         macro_rules! rot4_test { ($($n:literal),*) => { $(
             assert_eq!(words(simd, simd.u32x4_rotate_right::<$n>(av)), a.map(|x| x.rotate_right($n)));
         )* }; }
@@ -1000,6 +1019,13 @@ mod fixed4_tests {
             assert!(
                 catch_unwind(AssertUnwindSafe(
                     || simd.u32x4_store_be(av, &mut output[..len])
+                ))
+                .is_err()
+            );
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u32x4_load_le(&output[..len]))).is_err());
+            assert!(
+                catch_unwind(AssertUnwindSafe(
+                    || simd.u32x4_store_le(av, &mut output[..len])
                 ))
                 .is_err()
             );

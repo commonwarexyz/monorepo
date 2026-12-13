@@ -442,13 +442,20 @@ fn compress_block_u32x4_r3<S: Simd>(
     let mut r1 = cv1;
     let mut r2 = iv0;
     let mut r3 = r3_init;
-    run_u32x4_7_rounds!(round_u32x4_portable, simd, &mut r0, &mut r1, &mut r2, &mut r3, m0, m1, m2, m3);
+    run_u32x4_7_rounds!(
+        round_u32x4_portable,
+        simd,
+        &mut r0,
+        &mut r1,
+        &mut r2,
+        &mut r3,
+        m0,
+        m1,
+        m2,
+        m3
+    );
     (simd.u32x4_xor(r0, r2), simd.u32x4_xor(r1, r3))
 }
-
-
-
-
 
 #[inline(always)]
 pub(crate) fn compress_block_u32x4_vecs<S: Simd>(
@@ -484,7 +491,9 @@ pub(crate) fn compress_block_u32x4<S: Simd>(
     let m1 = simd.u32x4_load_le(&block[16..32]);
     let m2 = simd.u32x4_load_le(&block[32..48]);
     let m3 = simd.u32x4_load_le(&block[48..64]);
-    compress_block_u32x4_vecs(simd, cv0, cv1, iv0, m0, m1, m2, m3, counter, block_len, flags)
+    compress_block_u32x4_vecs(
+        simd, cv0, cv1, iv0, m0, m1, m2, m3, counter, block_len, flags,
+    )
 }
 
 /// Full 64-byte block compression via 128-bit U32x4.
@@ -511,7 +520,18 @@ pub(crate) fn compress_xof_u32x4<S: Simd>(
     let mut r2 = iv0;
     let mut r3 = simd.u32x4_load(&[counter as u32, (counter >> 32) as u32, block_len, flags]);
 
-    run_u32x4_7_rounds!(round_u32x4_portable, simd, &mut r0, &mut r1, &mut r2, &mut r3, m0, m1, m2, m3);
+    run_u32x4_7_rounds!(
+        round_u32x4_portable,
+        simd,
+        &mut r0,
+        &mut r1,
+        &mut r2,
+        &mut r3,
+        m0,
+        m1,
+        m2,
+        m3
+    );
     simd.u32x4_store_le(simd.u32x4_xor(r0, r2), &mut out[0..16]);
     simd.u32x4_store_le(simd.u32x4_xor(r1, r3), &mut out[16..32]);
     simd.u32x4_store_le(simd.u32x4_xor(r2, cv0), &mut out[32..48]);
@@ -542,7 +562,18 @@ pub(crate) fn compress_xof_u32x4_arm_v9<S: ArmV9>(
     let mut r2 = iv0;
     let mut r3 = simd.u32x4_load(&[counter as u32, (counter >> 32) as u32, block_len, flags]);
 
-    run_u32x4_7_rounds!(round_u32x4_arm_v9, simd, &mut r0, &mut r1, &mut r2, &mut r3, m0, m1, m2, m3);
+    run_u32x4_7_rounds!(
+        round_u32x4_arm_v9,
+        simd,
+        &mut r0,
+        &mut r1,
+        &mut r2,
+        &mut r3,
+        m0,
+        m1,
+        m2,
+        m3
+    );
     simd.u32x4_store_le(simd.u32x4_xor(r0, r2), &mut out[0..16]);
     simd.u32x4_store_le(simd.u32x4_xor(r1, r3), &mut out[16..32]);
     simd.u32x4_store_le(simd.u32x4_xor(r2, cv0), &mut out[32..48]);
@@ -732,8 +763,7 @@ impl<S: Simd> Operation<S> for HashSingleChunkBlocksRootOp<'_> {
         let mut cv1 = simd.u32x4_load(&IV[4..8]);
         let last = self.blocks.len() - 1;
         // Keep the first six rounds in a compact single-branch rolled loop so the block body
-        // stays op-cache-resident on x86_64 instead of unrolling all seven rounds.
-        #[cfg(target_arch = "x86_64")]
+        // stays op-cache-resident instead of unrolling all seven rounds.
         let six = core::hint::black_box(6usize).max(1);
         for (idx, blk) in self.blocks.iter().enumerate() {
             let bf = if idx == 0 { CHUNK_START } else { 0 }
@@ -752,23 +782,11 @@ impl<S: Simd> Operation<S> for HashSingleChunkBlocksRootOp<'_> {
             let mut r1 = cv1;
             let mut r2 = iv0;
             let mut r3 = simd.u32x4_load(&[0, 0, 64, bf]);
-            #[cfg(target_arch = "x86_64")]
-            {
-                for _ in 0..six {
-                    round_u32x4_portable(simd, &mut r0, &mut r1, &mut r2, &mut r3, b);
-                    permute_u32x4_msg(simd, &mut b);
-                }
+            for _ in 0..six {
                 round_u32x4_portable(simd, &mut r0, &mut r1, &mut r2, &mut r3, b);
+                permute_u32x4_msg(simd, &mut b);
             }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                for r in 0..7 {
-                    round_u32x4_portable(simd, &mut r0, &mut r1, &mut r2, &mut r3, b);
-                    if r < 6 {
-                        permute_u32x4_msg(simd, &mut b);
-                    }
-                }
-            }
+            round_u32x4_portable(simd, &mut r0, &mut r1, &mut r2, &mut r3, b);
             cv0 = simd.u32x4_xor(r0, r2);
             cv1 = simd.u32x4_xor(r1, r3);
         }
@@ -842,8 +860,16 @@ impl<S: Simd> Operation<S> for CompressBlockOp<'_> {
         let cv0 = simd.u32x4_load(&self.key[0..4]);
         let cv1 = simd.u32x4_load(&self.key[4..8]);
         let iv0 = simd.u32x4_load(&IV[0..4]);
-        let (o0, o1) =
-            compress_block_u32x4(simd, cv0, cv1, iv0, self.block, 0, self.block_len, self.flags);
+        let (o0, o1) = compress_block_u32x4(
+            simd,
+            cv0,
+            cv1,
+            iv0,
+            self.block,
+            0,
+            self.block_len,
+            self.flags,
+        );
         let mut out = [0u8; 32];
         simd.u32x4_store_le(o0, &mut out[0..16]);
         simd.u32x4_store_le(o1, &mut out[16..32]);
@@ -875,6 +901,64 @@ impl<S: Simd> Operation<S> for CompressBlockOp<'_> {
             0,
             self.block_len,
             self.flags,
+        ))
+    }
+}
+
+/// Compresses a single 64-byte root block (key == IV, counter == 0, len == 64) with
+/// compile-time constant folding and zero length branches.
+pub(crate) struct CompressBlock64RootOp<'a> {
+    pub block: &'a [u8; 64],
+}
+
+impl<S: Simd> Operation<S> for CompressBlock64RootOp<'_> {
+    type Output = [u8; 32];
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> [u8; 32] {
+        let cv0 = simd.u32x4_load(&IV[0..4]);
+        let cv1 = simd.u32x4_load(&IV[4..8]);
+        let (o0, o1) = compress_block_u32x4(
+            simd,
+            cv0,
+            cv1,
+            cv0,
+            self.block,
+            0,
+            64,
+            CHUNK_START | CHUNK_END | ROOT,
+        );
+        let mut out = [0u8; 32];
+        simd.u32x4_store_le(o0, &mut out[0..16]);
+        simd.u32x4_store_le(o1, &mut out[16..32]);
+        out
+    }
+
+    #[inline(always)]
+    fn neon(self, _simd: S) -> [u8; 32]
+    where
+        S: Neon,
+    {
+        le_bytes_from_words_32(&compress_cv_scalar(
+            &IV,
+            self.block,
+            0,
+            64,
+            CHUNK_START | CHUNK_END | ROOT,
+        ))
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, _simd: S) -> [u8; 32]
+    where
+        S: ArmV9,
+    {
+        le_bytes_from_words_32(&compress_cv_scalar(
+            &IV,
+            self.block,
+            0,
+            64,
+            CHUNK_START | CHUNK_END | ROOT,
         ))
     }
 }
@@ -966,8 +1050,7 @@ impl<S: Simd> Operation<S> for CompressRoot2BlocksOp<'_> {
         let cv0 = simd.u32x4_load(&IV[0..4]);
         let cv1 = simd.u32x4_load(&IV[4..8]);
         let iv0 = cv0;
-        let (cv0, cv1) =
-            compress_block_u32x4(simd, cv0, cv1, iv0, self.block0, 0, 64, CHUNK_START);
+        let (cv0, cv1) = compress_block_u32x4(simd, cv0, cv1, iv0, self.block0, 0, 64, CHUNK_START);
         let (o0, o1) = compress_block_u32x4(
             simd,
             cv0,
@@ -1008,7 +1091,8 @@ impl<S: Simd> Operation<S> for CompressRoot2BlocksOp<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::check_consistent;
+    use crate::backends;
+    use commonware_invariants::minifuzz;
 
     #[test]
     fn all_profiles_agree_on_single_and_two_block_ops() {
@@ -1019,195 +1103,164 @@ mod tests {
         for block_len in [36u32, 40, 64] {
             let mut blk = [0u8; 64];
             blk[..block_len as usize].copy_from_slice(&block0[..block_len as usize]);
-            check_consistent(|| {
-                struct OwnedBlock([u8; 64], u32);
-                impl<S: Simd> Operation<S> for OwnedBlock {
-                    type Output = [u8; 32];
-                    fn portable(self, simd: S) -> [u8; 32] {
-                        CompressBlockOp {
-                            key: &IV,
-                            block: &self.0,
-                            block_len: self.1,
-                            flags: CHUNK_START | CHUNK_END | ROOT,
-                        }
-                        .portable(simd)
-                    }
-                    fn neon(self, simd: S) -> [u8; 32]
-                    where
-                        S: Neon,
-                    {
-                        CompressBlockOp {
-                            key: &IV,
-                            block: &self.0,
-                            block_len: self.1,
-                            flags: CHUNK_START | CHUNK_END | ROOT,
-                        }
-                        .neon(simd)
-                    }
-                    fn arm_v9(self, simd: S) -> [u8; 32]
-                    where
-                        S: ArmV9,
-                    {
-                        CompressBlockOp {
-                            key: &IV,
-                            block: &self.0,
-                            block_len: self.1,
-                            flags: CHUNK_START | CHUNK_END | ROOT,
-                        }
-                        .arm_v9(simd)
-                    }
+            struct RunBlock([u8; 64], u32);
+            impl<S: Simd> Operation<S> for &RunBlock {
+                type Output = [u8; 32];
+                fn portable(self, simd: S) -> [u8; 32] {
+                    simd.execute(CompressBlockOp {
+                        key: &IV,
+                        block: &self.0,
+                        block_len: self.1,
+                        flags: CHUNK_START | CHUNK_END | ROOT,
+                    })
                 }
-                OwnedBlock(blk, block_len)
-            });
+            }
+            let got = backends::run!(&RunBlock(blk, block_len));
+            assert_eq!(got, *blake3::hash(&blk[..block_len as usize]).as_bytes());
         }
 
-        check_consistent(|| {
-            struct OwnedTwoBlock([u8; 64], [u8; 64]);
-            impl<S: Simd> Operation<S> for OwnedTwoBlock {
-                type Output = [u8; 32];
-                fn portable(self, simd: S) -> [u8; 32] {
-                    CompressRoot2BlocksOp {
-                        block0: &self.0,
-                        block1: &self.1,
-                        block1_len: 8,
-                    }
-                    .portable(simd)
-                }
-                fn neon(self, simd: S) -> [u8; 32]
-                where
-                    S: Neon,
-                {
-                    CompressRoot2BlocksOp {
-                        block0: &self.0,
-                        block1: &self.1,
-                        block1_len: 8,
-                    }
-                    .neon(simd)
-                }
-                fn arm_v9(self, simd: S) -> [u8; 32]
-                where
-                    S: ArmV9,
-                {
-                    CompressRoot2BlocksOp {
-                        block0: &self.0,
-                        block1: &self.1,
-                        block1_len: 8,
-                    }
-                    .arm_v9(simd)
-                }
+        // CompressBlock64RootOp
+        struct RunBlock64([u8; 64]);
+        impl<S: Simd> Operation<S> for &RunBlock64 {
+            type Output = [u8; 32];
+            fn portable(self, simd: S) -> [u8; 32] {
+                simd.execute(CompressBlock64RootOp { block: &self.0 })
             }
-            OwnedTwoBlock(block0, block1)
-        });
+        }
+        assert_eq!(
+            backends::run!(&RunBlock64(block0)),
+            *blake3::hash(&block0).as_bytes()
+        );
 
+        // CompressRoot2BlocksOp
+        struct RunTwoBlock([u8; 64], [u8; 64], u32);
+        impl<S: Simd> Operation<S> for &RunTwoBlock {
+            type Output = [u8; 32];
+            fn portable(self, simd: S) -> [u8; 32] {
+                simd.execute(CompressRoot2BlocksOp {
+                    block0: &self.0,
+                    block1: &self.1,
+                    block1_len: self.2,
+                })
+            }
+        }
+        let mut msg72 = [0u8; 72];
+        msg72[..64].copy_from_slice(&block0);
+        msg72[64..72].copy_from_slice(&block1[..8]);
+        assert_eq!(
+            backends::run!(&RunTwoBlock(block0, block1, 8)),
+            *blake3::hash(&msg72).as_bytes()
+        );
+
+        // CompressPairRootOp
         let left: [u8; 32] = block0[..32].try_into().unwrap();
         let right: [u8; 32] = block0[32..64].try_into().unwrap();
-        check_consistent(|| {
-            struct OwnedPair([u8; 32], [u8; 32]);
-            impl<S: Simd> Operation<S> for OwnedPair {
-                type Output = [u8; 32];
-                fn portable(self, simd: S) -> [u8; 32] {
-                    CompressPairRootOp {
-                        left: &self.0,
-                        right: &self.1,
-                    }
-                    .portable(simd)
-                }
-                fn neon(self, simd: S) -> [u8; 32]
-                where
-                    S: Neon,
-                {
-                    CompressPairRootOp {
-                        left: &self.0,
-                        right: &self.1,
-                    }
-                    .neon(simd)
-                }
-                fn arm_v9(self, simd: S) -> [u8; 32]
-                where
-                    S: ArmV9,
-                {
-                    CompressPairRootOp {
-                        left: &self.0,
-                        right: &self.1,
-                    }
-                    .arm_v9(simd)
-                }
+        struct RunPair([u8; 32], [u8; 32]);
+        impl<S: Simd> Operation<S> for &RunPair {
+            type Output = [u8; 32];
+            fn portable(self, simd: S) -> [u8; 32] {
+                simd.execute(CompressPairRootOp {
+                    left: &self.0,
+                    right: &self.1,
+                })
             }
-            OwnedPair(left, right)
-        });
+        }
+        assert_eq!(
+            backends::run!(&RunPair(left, right)),
+            *blake3::hash(&block0).as_bytes()
+        );
 
+        // HashSingleChunkOp & HashSingleChunkRootOp
         let mut buf = [0u8; 1024];
         for (i, byte) in buf.iter_mut().enumerate() {
             *byte = (i.wrapping_mul(29) ^ 0x5a) as u8;
         }
         for len in [0usize, 1, 32, 40, 64, 65, 256, 1024] {
-            check_consistent(|| {
-                struct OwnedRoot([u8; 1024], usize);
-                impl<S: Simd> Operation<S> for OwnedRoot {
-                    type Output = [u8; 32];
-                    fn portable(self, simd: S) -> [u8; 32] {
-                        HashSingleChunkRootOp {
-                            input: &self.0[..self.1],
-                        }
-                        .portable(simd)
-                    }
-                    fn neon(self, simd: S) -> [u8; 32]
-                    where
-                        S: Neon,
-                    {
-                        HashSingleChunkRootOp {
-                            input: &self.0[..self.1],
-                        }
-                        .neon(simd)
-                    }
-                    fn arm_v9(self, simd: S) -> [u8; 32]
-                    where
-                        S: ArmV9,
-                    {
-                        HashSingleChunkRootOp {
-                            input: &self.0[..self.1],
-                        }
-                        .arm_v9(simd)
-                    }
+            struct RunChunk<'a>(&'a [u8], u64, bool);
+            impl<S: Simd> Operation<S> for &RunChunk<'_> {
+                type Output = [u8; 32];
+                fn portable(self, simd: S) -> [u8; 32] {
+                    simd.execute(HashSingleChunkOp {
+                        key: &IV,
+                        input: self.0,
+                        chunk_counter: self.1,
+                        flags: 0,
+                        is_root: self.2,
+                    })
                 }
-                OwnedRoot(buf, len)
-            });
+            }
+            assert_eq!(
+                backends::run!(&RunChunk(&buf[..len], 0, true)),
+                *blake3::hash(&buf[..len]).as_bytes()
+            );
+            backends::run!(&RunChunk(&buf[..len], (1u64 << 32) + 7, false));
+
+            struct RunRoot<'a>(&'a [u8]);
+            impl<S: Simd> Operation<S> for &RunRoot<'_> {
+                type Output = [u8; 32];
+                fn portable(self, simd: S) -> [u8; 32] {
+                    simd.execute(HashSingleChunkRootOp { input: self.0 })
+                }
+            }
+            assert_eq!(
+                backends::run!(&RunRoot(&buf[..len])),
+                *blake3::hash(&buf[..len]).as_bytes()
+            );
         }
 
+        // HashSingleChunkBlocksRootOp
         let blocks: [[u8; 64]; 16] =
             core::array::from_fn(|b| core::array::from_fn(|i| ((b * 64 + i) * 31 + 7) as u8));
         for n_blocks in [2usize, 4, 16] {
-            check_consistent(|| {
-                struct OwnedBlocks([[u8; 64]; 16], usize);
-                impl<S: Simd> Operation<S> for OwnedBlocks {
+            struct RunBlocks<'a>(&'a [[u8; 64]]);
+            impl<S: Simd> Operation<S> for &RunBlocks<'_> {
+                type Output = [u8; 32];
+                fn portable(self, simd: S) -> [u8; 32] {
+                    simd.execute(HashSingleChunkBlocksRootOp { blocks: self.0 })
+                }
+            }
+            let got = backends::run!(&RunBlocks(&blocks[..n_blocks]));
+            assert_eq!(
+                got,
+                *blake3::hash(blocks[..n_blocks].as_flattened()).as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn minifuzz_single_chunk_ops() {
+        minifuzz::Builder::default()
+            .with_seed(0)
+            .with_search_limit(128)
+            .test(|u| {
+                let len = u.int_in_range(0usize..=1024)?;
+                let data = u.bytes(len)?;
+                struct RunRoot<'a>(&'a [u8]);
+                impl<S: Simd> Operation<S> for &RunRoot<'_> {
                     type Output = [u8; 32];
                     fn portable(self, simd: S) -> [u8; 32] {
-                        HashSingleChunkBlocksRootOp {
-                            blocks: &self.0[..self.1],
-                        }
-                        .portable(simd)
-                    }
-                    fn neon(self, simd: S) -> [u8; 32]
-                    where
-                        S: Neon,
-                    {
-                        HashSingleChunkBlocksRootOp {
-                            blocks: &self.0[..self.1],
-                        }
-                        .neon(simd)
-                    }
-                    fn arm_v9(self, simd: S) -> [u8; 32]
-                    where
-                        S: ArmV9,
-                    {
-                        HashSingleChunkBlocksRootOp {
-                            blocks: &self.0[..self.1],
-                        }
-                        .arm_v9(simd)
+                        simd.execute(HashSingleChunkRootOp { input: self.0 })
                     }
                 }
-                OwnedBlocks(blocks, n_blocks)
+                assert_eq!(
+                    backends::run!(&RunRoot(data)),
+                    *blake3::hash(data).as_bytes()
+                );
+                if len == 64 {
+                    let block: &[u8; 64] = data.try_into().unwrap();
+                    struct Run64<'a>(&'a [u8; 64]);
+                    impl<S: Simd> Operation<S> for &Run64<'_> {
+                        type Output = [u8; 32];
+                        fn portable(self, simd: S) -> [u8; 32] {
+                            simd.execute(CompressBlock64RootOp { block: self.0 })
+                        }
+                    }
+                    assert_eq!(
+                        backends::run!(&Run64(block)),
+                        *blake3::hash(data).as_bytes()
+                    );
+                }
+                Ok(())
             });
-        }
     }
 }

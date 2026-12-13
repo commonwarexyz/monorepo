@@ -2115,6 +2115,7 @@ version = "2026.11.0"
 dependencies = [
  "blake3",
  "commonware-allocator",
+ "commonware-invariants",
  "commonware-macros",
  "commonware-simd",
  "commonware-utils",

@@ -811,7 +811,10 @@ mod tests {
         // 128-bit quad broadcast repeats the four u32 lanes into all four 128-bit groups.
         let quad = [0x1122_3344u32, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00];
         let mut bcast_out = [0u32; 16];
-        simd.u32_store(simd.u32_broadcast_u32x4(simd.u32x4_load(&quad)), &mut bcast_out);
+        simd.u32_store(
+            simd.u32_broadcast_u32x4(simd.u32x4_load(&quad)),
+            &mut bcast_out,
+        );
         assert_eq!(bcast_out, core::array::from_fn(|i| quad[i % 4]));
     }
 
