@@ -46,6 +46,11 @@ pub struct Config {
     /// The cooldown between reservations for a given peer.
     pub peer_connection_cooldown: Duration,
 
+    /// The time a listener with the handshake quotas of the local node takes to admit another
+    /// handshake from one address. A peer with several pairs to dial is not dialed again
+    /// sooner ([Directory::dialable]).
+    pub handshake_interval: Duration,
+
     /// Duration after which a blocked peer is allowed to reconnect.
     pub block_duration: Duration,
 }
@@ -82,6 +87,9 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, N: Array, S> {
 
     /// Minimum duration between reservations for a given peer.
     peer_connection_cooldown: Duration,
+
+    /// Minimum duration between dials of a peer with several pairs to dial.
+    handshake_interval: Duration,
 
     /// The records of all peers.
     peers: HashMap<N, Record<S>>,
@@ -130,6 +138,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
             bypass_ip_check: cfg.bypass_ip_check,
             block_duration: cfg.block_duration,
             peer_connection_cooldown: cfg.peer_connection_cooldown,
+            handshake_interval: cfg.handshake_interval,
             peers,
             peer_sets: BTreeMap::new(),
             blocked: PrioritySet::new(),
@@ -505,9 +514,15 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
     }
 
     /// Returns dialable peers and the next time another peer may become dialable.
+    ///
+    /// A peer with several pairs to dial waits for the handshake interval where that is longer
+    /// than the cooldown ([Record::dialable]).
     pub fn dialable(&self) -> Dialable<N> {
         let now = self.context.current();
         let local = self.local();
+        let extra = self
+            .handshake_interval
+            .saturating_sub(self.peer_connection_cooldown);
         let mut next_query_at: Option<SystemTime> = None;
         let mut peers = Vec::new();
         for (peer, record) in &self.peers {
@@ -515,7 +530,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
                 next_query_at = earliest(next_query_at, blocked_until);
                 continue;
             }
-            match record.dialable(now, self.allow_private_ips, self.allow_dns, &local) {
+            match record.dialable(now, extra, self.allow_private_ips, self.allow_dns, &local) {
                 DialStatus::Now => peers.push(peer.clone()),
                 DialStatus::After(t) => {
                     next_query_at = earliest(next_query_at, t);
@@ -726,6 +741,7 @@ mod tests {
         NZUsize, SystemTimeExt, hostname,
         ordered::{Map, Set},
     };
+    use rstest::rstest;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
         time::Duration,
@@ -783,6 +799,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(1),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -858,6 +875,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(1),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -907,6 +925,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(2),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -980,6 +999,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1103,6 +1123,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1167,6 +1188,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1221,6 +1243,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(2),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1311,6 +1334,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::ZERO,
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1373,6 +1397,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1450,6 +1475,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(1),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1508,6 +1534,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(2),
             peer_connection_cooldown: cooldown,
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1589,6 +1616,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -1667,6 +1695,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1769,6 +1798,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1836,6 +1866,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1903,6 +1934,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1972,6 +2004,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2058,6 +2091,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(1), // Only keep 1 set so we can evict peers
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2149,6 +2183,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2217,6 +2252,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2262,6 +2298,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2352,6 +2389,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2431,6 +2469,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2489,6 +2528,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: cooldown,
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -2546,6 +2586,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: cooldown,
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -2590,6 +2631,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: cooldown,
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -2621,6 +2663,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: cooldown,
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(3600),
         };
 
@@ -2663,6 +2706,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(200),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2716,6 +2760,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(200),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2764,6 +2809,7 @@ mod tests {
             bypass_ip_check: true, // Bypass IP check to simplify test
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2822,6 +2868,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2880,6 +2927,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2935,6 +2983,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -2975,6 +3024,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -3001,6 +3051,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(1),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -3039,6 +3090,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -3089,6 +3141,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -3114,6 +3167,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -3152,6 +3206,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -3193,6 +3248,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: NZUsize!(3),
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::MAX,
         };
 
@@ -3225,6 +3281,7 @@ mod tests {
             bypass_ip_check: false,
             max_sets: std::num::NonZeroUsize::new(max_sets).unwrap(),
             peer_connection_cooldown: SUITED_COOLDOWN,
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
         Directory::init(
@@ -3431,6 +3488,56 @@ mod tests {
         });
     }
 
+    /// Checks that a peer with several pairs to dial may be dialed again once the handshake
+    /// interval has passed, and a peer with one pair once its cooldown has. The cooldown is
+    /// 100ms with a jitter of up to 100ms, and the handshake interval is 1000ms.
+    ///
+    /// ```text
+    ///   tracked sets     pairs to dial     next dial after a failed dial
+    ///   0                (1, 1)            100ms to 200ms
+    ///   0, 1             (2, 2) (1, 1)     1000ms to 1100ms
+    /// ```
+    #[rstest]
+    #[case::one_pair(1, 100)]
+    #[case::two_pairs(2, 1000)]
+    fn test_peer_with_several_pairs_is_dialed_at_the_handshake_interval(
+        #[case] sets: u8,
+        #[case] earliest: u64,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            let mut directory = suited_directory(&context, 2);
+            directory.handshake_interval = Duration::from_millis(1000);
+            let (peer, _) = suited_peer();
+            for set in 1..=sets {
+                let index = u64::from(set) - 1;
+                directory
+                    .track(index, pairing(Some(set), Some(set)))
+                    .unwrap();
+            }
+
+            // A dial of the peer fails.
+            let start = context.current();
+            let (failed, _, _) = directory.dial(&peer).expect("peer must reserve");
+            assert!(directory.release(failed.metadata().clone(), failed.id()));
+
+            // The peer may be dialed again within the jitter after the earliest time.
+            let dialable = directory.dialable();
+            assert!(dialable.peers.is_empty());
+            let earliest = Duration::from_millis(earliest);
+            let wait = dialable
+                .next_query_at
+                .expect("peer must become dialable")
+                .duration_since(start)
+                .unwrap();
+            assert!(
+                (earliest..=earliest + Duration::from_millis(100)).contains(&wait),
+                "{wait:?}"
+            );
+            context.sleep(wait).await;
+            assert_eq!(directory.dialable().peers, vec![peer]);
+        });
+    }
+
     /// Checks that a registration that leaves the pairs a peer is dialed under as they were
     /// keeps the place of the next dial. Set 0 alone names the node under protocol 1. A set
     /// that names neither end evicts it. The node still dials the newest suite of the peer with
@@ -3451,6 +3558,7 @@ mod tests {
                 bypass_ip_check: false,
                 max_sets: std::num::NonZeroUsize::new(3).unwrap(),
                 peer_connection_cooldown: SUITED_COOLDOWN,
+                handshake_interval: Duration::ZERO,
                 block_duration: Duration::from_secs(100),
             };
             let mut directory: Directory<_, _, u8> = Directory::init(

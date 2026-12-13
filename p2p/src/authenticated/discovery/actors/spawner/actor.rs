@@ -644,6 +644,7 @@ mod tests {
                     max_peers_per_set: 16,
                     tracked_peer_sets: NZUsize!(2),
                     peer_connection_cooldown: COOLDOWN,
+                    handshake_interval: Duration::ZERO,
                     peer_gossip_max_count: 5,
                     dial_fail_limit: 1,
                     block_duration: Duration::from_secs(100),

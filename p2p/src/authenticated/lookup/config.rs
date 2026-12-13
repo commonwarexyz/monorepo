@@ -105,9 +105,16 @@ pub struct Config<U: Upgrader> {
     ///
     /// To cap the number of handshakes concurrently attempted for a single
     /// IP, set this to [Config::handshake_timeout].
+    ///
+    /// This quota also spaces dials. A peer that may be dialed under several key pairs is not
+    /// dialed again before this quota and [Config::allowed_handshake_rate_per_subnet] would
+    /// each admit another handshake, so a peer with the same quotas admits every such dial.
     pub allowed_handshake_rate_per_ip: Quota,
 
     /// Quota for handshake attempts originating from a single IP subnet.
+    ///
+    /// This quota also spaces the dials of a peer that may be dialed under several key pairs
+    /// ([Config::allowed_handshake_rate_per_ip]).
     pub allowed_handshake_rate_per_subnet: Quota,
 
     /// Frequency at which we send ping messages to peers.

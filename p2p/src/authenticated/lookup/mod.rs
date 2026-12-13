@@ -116,7 +116,8 @@
 //! behind dials the pairs it knows, which the node ahead accepts while it tracks them. A pair that
 //! several sets register is tried once. New sets that change the candidates return the next dial
 //! to the preferred pair, and sets that leave them unchanged keep its place. Each try is an
-//! ordinary dial, paced by `dial_frequency` and `peer_connection_cooldown`.
+//! ordinary dial, paced by `dial_frequency`, `peer_connection_cooldown` and, for a peer with
+//! several pairs, the handshake quotas.
 //!
 //! ### Every Failed Dial Moves to the Next Pair
 //!
@@ -152,6 +153,29 @@
 //! after the dial of (a2, b2) failed, the next dial runs under (a1, b1), the pair after it. A
 //! registration that changes the pairs returns the next dial to the first, also when a dial that
 //! was running then fails.
+//!
+//! A listener drops a handshake over `allowed_handshake_rate_per_ip` or
+//! `allowed_handshake_rate_per_subnet` without an answer, and the dialer moves to the next pair
+//! as after any failed dial. Dials that come faster than the peer admits them could alternate
+//! so that the peer only ever admits the pair it refuses:
+//!
+//! ```text
+//!   the peer admits one handshake a second, the dials come every 700ms
+//!   0 ms       (a1, b1)   admitted, refused: the peer has not learned a1 and b1
+//!   700 ms     (a0, b0)   dropped by the quota
+//!   1400 ms    (a1, b1)   admitted, refused
+//!   2100 ms    (a0, b0)   dropped by the quota
+//! ```
+//!
+//! So a node waits longer to dial a peer again when it may dial the peer under more than one
+//! pair: until a listener with the node's own two quotas would admit another handshake from one
+//! address, where that is longer than `peer_connection_cooldown`.
+//!
+//! ```text
+//!   pairs the peer may be dialed under     time between two dials of the peer
+//!   one                                    cooldown + jitter
+//!   several                                max(cooldown, time to admit a handshake) + jitter
+//! ```
 //!
 //! ### A Claim Writes No Tracker State
 //!
@@ -308,6 +332,10 @@
 //! - A listener reads a first frame of up to the size of a SAKE V2 claim before it refuses one of
 //!   any other length, even when it accepts only legacy suites. Valid V0 and V1 peers see no
 //!   difference.
+//! - A node spaces the dials of a peer with several pairs by its own handshake quotas. A peer
+//!   that admits fewer handshakes, or that receives the dials of other nodes from the same
+//!   address or subnet, may drop the dial of the pair it would accept every time. The node then
+//!   reaches it only once the peer has learned the newer set or dials the node.
 //!
 //! ## Messages
 //!

@@ -50,6 +50,11 @@ pub struct Config {
     /// The cooldown between reservations for a given peer.
     pub peer_connection_cooldown: Duration,
 
+    /// The time a listener with the handshake quotas of the local node takes to admit another
+    /// handshake from one address. A peer with several pairs to dial is not dialed again
+    /// sooner ([Directory::dialable]).
+    pub handshake_interval: Duration,
+
     /// Duration after which a blocked peer is allowed to reconnect.
     pub block_duration: Duration,
 }
@@ -90,6 +95,9 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, N: Array, S> {
 
     /// Minimum duration between reservations for a given peer.
     peer_connection_cooldown: Duration,
+
+    /// Minimum duration between dials of a peer with several pairs to dial.
+    handshake_interval: Duration,
 
     /// The records of all peers.
     peers: HashMap<N, Record<N, S>>,
@@ -160,6 +168,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
             dial_fail_limit: cfg.dial_fail_limit,
             block_duration: cfg.block_duration,
             peer_connection_cooldown: cfg.peer_connection_cooldown,
+            handshake_interval: cfg.handshake_interval,
             peers,
             peer_sets: BTreeMap::new(),
             known,
@@ -709,9 +718,15 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
     }
 
     /// Returns dialable peers and the next time another peer may become dialable.
+    ///
+    /// A peer with several pairs to dial waits for the handshake interval where that is longer
+    /// than the cooldown ([Record::dialable]).
     pub fn dialable(&self) -> Dialable<N> {
         let now = self.context.current();
         let local = self.local();
+        let extra = self
+            .handshake_interval
+            .saturating_sub(self.peer_connection_cooldown);
         let mut next_query_at: Option<SystemTime> = None;
         let mut peers = Vec::new();
         for (peer, record) in &self.peers {
@@ -719,7 +734,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
                 next_query_at = earliest(next_query_at, blocked_until);
                 continue;
             }
-            match record.dialable(now, self.allow_private_ips, self.allow_dns, &local) {
+            match record.dialable(now, extra, self.allow_private_ips, self.allow_dns, &local) {
                 DialStatus::Now => peers.push(peer.clone()),
                 DialStatus::After(t) => {
                     next_query_at = earliest(next_query_at, t);
@@ -1005,6 +1020,7 @@ mod tests {
             max_sets: NZUsize!(1),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1056,6 +1072,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -1102,6 +1119,7 @@ mod tests {
             max_sets: NZUsize!(2),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
         let primary_0 = PrivateKey::from_seed(1).public_key();
@@ -1172,6 +1190,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
         let pk_a = PrivateKey::from_seed(1).public_key();
@@ -1234,6 +1253,7 @@ mod tests {
             max_sets: NZUsize!(2),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
         let pk_x = PrivateKey::from_seed(1).public_key();
@@ -1335,6 +1355,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
         let pk_a = PrivateKey::from_seed(31).public_key();
@@ -1407,6 +1428,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -1491,6 +1513,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -1548,6 +1571,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -1626,6 +1650,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -1699,6 +1724,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -1781,6 +1807,7 @@ mod tests {
             max_sets: NZUsize!(1), // Only keep 1 set so we can evict peers
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -1868,6 +1895,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -1928,6 +1956,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -1992,6 +2021,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2055,6 +2085,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2115,6 +2146,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2202,6 +2234,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2269,6 +2302,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2355,6 +2389,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: cooldown,
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -2417,6 +2452,7 @@ mod tests {
             max_sets: NZUsize!(2),
             dial_fail_limit: 2,
             peer_connection_cooldown: cooldown,
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -2478,6 +2514,7 @@ mod tests {
             max_sets: NZUsize!(2),
             dial_fail_limit: 2,
             peer_connection_cooldown: cooldown,
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -2563,6 +2600,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: cooldown,
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -2612,6 +2650,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(200),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -2647,6 +2686,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(200),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2691,6 +2731,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(200),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2749,6 +2790,7 @@ mod tests {
             max_sets: NZUsize!(3),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(200),
+            handshake_interval: Duration::ZERO,
             block_duration,
         };
 
@@ -2802,6 +2844,7 @@ mod tests {
             max_sets: NZUsize!(1),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -2862,6 +2905,7 @@ mod tests {
             max_sets: NZUsize!(1),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
 
@@ -2917,6 +2961,7 @@ mod tests {
             max_sets: NZUsize!(1),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::MAX,
         };
 
@@ -2953,6 +2998,7 @@ mod tests {
             max_sets: NonZeroUsize::new(max_sets).unwrap(),
             dial_fail_limit: 1,
             peer_connection_cooldown: Duration::from_millis(100),
+            handshake_interval: Duration::ZERO,
             block_duration: Duration::from_secs(100),
         };
         let releaser = new_releaser(context.child("releaser"));
@@ -3032,6 +3078,7 @@ mod tests {
                 max_sets: NZUsize!(2),
                 dial_fail_limit: 1,
                 peer_connection_cooldown: Duration::from_millis(100),
+                handshake_interval: Duration::ZERO,
                 block_duration: Duration::from_secs(100),
             };
             let mut directory = Directory::<_, ed25519::PublicKey, SakeCupsSuite>::init(
@@ -3399,6 +3446,7 @@ mod tests {
                 max_sets: NZUsize!(2),
                 dial_fail_limit: 1,
                 peer_connection_cooldown: Duration::from_millis(100),
+                handshake_interval: Duration::ZERO,
                 block_duration: Duration::from_secs(100),
             };
             let releaser = new_releaser(context.child("releaser"));
@@ -3578,6 +3626,7 @@ mod tests {
                 max_sets: NZUsize!(1),
                 dial_fail_limit: 1,
                 peer_connection_cooldown: Duration::from_millis(100),
+                handshake_interval: Duration::ZERO,
                 block_duration: Duration::from_secs(100),
             };
             let myself = Myself {
@@ -3961,6 +4010,7 @@ mod tests {
                     dial_fail_limit: 1,
                     block_duration: Duration::from_secs(10),
                     peer_connection_cooldown: Duration::from_secs(1),
+                    handshake_interval: Duration::ZERO,
                 },
                 new_releaser(context.child("releaser")),
                 |_, _| true,
@@ -4181,6 +4231,59 @@ mod tests {
         });
     }
 
+    /// Checks that a peer with several pairs to dial may be dialed again once the handshake
+    /// interval has passed, and a peer with one pair once its cooldown has. The cooldown is
+    /// 100ms with a jitter of up to 100ms, and the handshake interval is 1000ms.
+    ///
+    /// ```text
+    ///   tracked sets     pairs to dial     next dial after a failed dial
+    ///   0                (0, 0)            100ms to 200ms
+    ///   0, 1             (1, 1) (0, 0)     1000ms to 1100ms
+    /// ```
+    #[rstest]
+    #[case::one_pair(1, 100)]
+    #[case::two_pairs(2, 1000)]
+    fn test_peer_with_several_pairs_is_dialed_at_the_handshake_interval(
+        #[case] sets: u8,
+        #[case] earliest: u64,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            let (mut directory, local, peer) = paired_directory(&context, 2);
+            directory.handshake_interval = Duration::from_millis(1000);
+            let peer_signer = PrivateKey::from_seed(1);
+            for set in 0..sets {
+                directory
+                    .track(u64::from(set), pair_set(&local, set, &peer, set))
+                    .unwrap();
+            }
+            directory.update_peers(vec![(
+                Signed::Keyed(create_info(&peer_signer, test_socket(), 200)),
+                sets - 1,
+            )]);
+
+            // A dial of the peer fails.
+            let start = context.current();
+            let (failed, _) = directory.dial(&peer).expect("peer must reserve");
+            assert!(directory.release(failed.metadata().clone(), failed.id()));
+
+            // The peer may be dialed again within the jitter after the earliest time.
+            let dialable = directory.dialable();
+            assert!(dialable.peers.is_empty());
+            let earliest = Duration::from_millis(earliest);
+            let wait = dialable
+                .next_query_at
+                .expect("peer must become dialable")
+                .duration_since(start)
+                .unwrap();
+            assert!(
+                (earliest..=earliest + Duration::from_millis(100)).contains(&wait),
+                "{wait:?}"
+            );
+            context.sleep(wait).await;
+            assert_eq!(directory.dialable().peers, vec![peer]);
+        });
+    }
+
     /// Checks that a set that names a peer again asks for no connection to close. The peer
     /// leaves every tracked set while a reservation for it is held, which queues it once. A
     /// later set names it again before the reservation is released and queues nothing.
@@ -4228,6 +4331,7 @@ mod tests {
                 max_sets: NonZeroUsize::new(3).unwrap(),
                 dial_fail_limit: 1,
                 peer_connection_cooldown: Duration::from_millis(100),
+                handshake_interval: Duration::ZERO,
                 block_duration: Duration::from_secs(100),
             };
             let mut directory: Directory<_, _, u8> = Directory::init(

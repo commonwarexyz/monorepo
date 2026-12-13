@@ -957,9 +957,51 @@ impl<S: Clone + PartialEq> Dialing<S> {
 
     /// Returns [DialStatus::After] with the time the peer may be dialed again if that is after
     /// `now`, and [DialStatus::Now] otherwise.
-    pub fn dialable(&self, now: SystemTime) -> DialStatus {
-        if self.next_dial_at > now {
-            DialStatus::After(self.next_dial_at)
+    ///
+    /// A peer may be dialed again one cooldown and a jitter after its last reservation. A peer
+    /// that may be dialed under more than one pair waits `extra` longer. `extra` is the time by
+    /// which a listener with the handshake quotas of the local node takes longer than the
+    /// cooldown to admit another handshake from one address, so such a listener admits every
+    /// dial of the peer:
+    ///
+    /// ```text
+    ///   pairs that may be dialed     next dial after the last reservation
+    ///   one                          cooldown + jitter
+    ///   several                      max(cooldown, time to admit another handshake) + jitter
+    /// ```
+    ///
+    /// A listener drops a handshake over its quota without an answer, which a dialer cannot
+    /// tell from a refusal, and every failed dial moves to the next pair. Dials that come
+    /// faster than the listener admits them can alternate so that it only ever admits one of
+    /// the pairs, the one it refuses:
+    ///
+    /// ```text
+    ///   the listener admits one handshake a second, the dials come every 700ms
+    ///   0 ms       (a1, b1)   admitted, refused: the listener has not learned a1 and b1
+    ///   700 ms     (a0, b0)   dropped by the quota
+    ///   1400 ms    (a1, b1)   admitted, refused
+    ///   2100 ms    (a0, b0)   dropped by the quota
+    /// ```
+    ///
+    /// A peer with one pair has no other pair to alternate with and keeps the cooldown.
+    pub fn dialable(
+        &self,
+        now: SystemTime,
+        extra: Duration,
+        registered: &[(u64, S)],
+        latest: Option<&S>,
+        local: &Local<'_, S>,
+    ) -> DialStatus {
+        // The pairs are counted only when there is extra time to wait.
+        let mut next = self.next_dial_at;
+        if !extra.is_zero() {
+            let candidates = local.candidates(registered, latest);
+            if self.sessions.ahead(&candidates).len() > 1 {
+                next = next.saturating_add_ext(extra);
+            }
+        }
+        if next > now {
+            DialStatus::After(next)
         } else {
             DialStatus::Now
         }
@@ -1371,6 +1413,76 @@ mod tests {
                 dialing.target(&registered, Some(&3), &local),
                 Some(pair(next, next))
             );
+        });
+    }
+
+    /// Checks when a peer may be dialed again after its last reservation. A peer that may be
+    /// dialed under several pairs waits the extra time, and a peer that may be dialed under
+    /// one pair does not. A reservation waits for the cooldown alone in every case.
+    ///
+    /// ```text
+    ///   cooldown 1200ms with a jitter of up to 1200ms, extra 2300ms
+    ///
+    ///   suites of both ends     connection     pairs to dial     next dial after
+    ///   1                       none           (1, 1)            1200ms to 2400ms
+    ///   1 2                     none           (2, 2) (1, 1)     3500ms to 4700ms
+    ///   1 2                     (1, 1)         (2, 2)            1200ms to 2400ms
+    ///   1 2 3                   (1, 1)         (3, 3) (2, 2)     3500ms to 4700ms
+    /// ```
+    #[rstest]
+    #[case::one_pair(&[1], false, false)]
+    #[case::two_pairs(&[1, 2], false, true)]
+    #[case::one_pair_ahead(&[1, 2], true, false)]
+    #[case::two_pairs_ahead(&[1, 2, 3], true, true)]
+    fn test_peer_with_several_pairs_waits_longer_for_its_next_dial(
+        #[case] suites: &'static [u8],
+        #[case] connected: bool,
+        #[case] waits: bool,
+        #[values(0, 1, 2)] seed: u64,
+    ) {
+        const COOLDOWN: Duration = Duration::from_millis(1200);
+        const EXTRA: Duration = Duration::from_millis(2300);
+        deterministic::Runner::seeded(seed).start(|mut context| async move {
+            let registered: Vec<_> = (0..).zip(suites.iter().copied()).collect();
+            let latest = suites.last();
+            let local = Local::new(&registered, &[], |_, _| true);
+            let mut dialing = Dialing::new();
+
+            // The peer is reserved once: for its connection under the oldest pair, or for a
+            // dial of the newest pair that fails.
+            let start = context.current();
+            let suite = if connected {
+                suites[0]
+            } else {
+                *latest.unwrap()
+            };
+            assert_eq!(
+                dialing.reserve(&mut context, COOLDOWN, 0, pair(suite, suite), None, suites),
+                ReserveResult::Reserved
+            );
+            if connected {
+                assert_eq!(dialing.connect(suites, suite), ConnectResult::Session);
+            } else {
+                assert!(dialing.release(0));
+            }
+
+            // Without extra time, the next dial comes one cooldown and its jitter later.
+            let status = |now, extra| dialing.dialable(now, extra, &registered, latest, &local);
+            let after = |extra| match status(start, extra) {
+                DialStatus::After(at) => at.duration_since(start).unwrap(),
+                status => panic!("peer must wait: {status:?}"),
+            };
+            let base = after(Duration::ZERO);
+            assert!((COOLDOWN..=COOLDOWN * 2).contains(&base), "{base:?}");
+
+            // Only a peer with several pairs to dial waits the extra time as well.
+            let wait = if waits { base + EXTRA } else { base };
+            assert_eq!(after(EXTRA), wait);
+            assert_eq!(status(start + wait, EXTRA), DialStatus::Now);
+
+            // A reservation waits for the cooldown.
+            assert!(dialing.cooling(start + COOLDOWN - Duration::from_millis(1)));
+            assert!(!dialing.cooling(start + COOLDOWN));
         });
     }
 
