@@ -114,6 +114,12 @@ async fn run<B: Backend>(
         }
     };
 
+    #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+    super::net_faults::check_ingress(
+        &context,
+        &correct.iter().map(|node| node.engine).collect::<Vec<_>>(),
+        commonware_consensus_fuzz_core::ingress::Sample::Required,
+    );
     runner::measure(
         target,
         outcome,

@@ -617,6 +617,12 @@ where
         // Wait until every task of the old engine is gone, and with it every
         // sync it started, before the same partitions reopen.
         let live = self.observations.live();
+        #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+        net_faults::check_ingress(
+            context,
+            &[self.engine],
+            commonware_consensus_fuzz_core::ingress::Sample::Optional,
+        );
         self.handle.abort();
         let _ = (&mut self.handle).await;
         commonware_runtime::Clock::sleep(context, downtime).await;

@@ -56,6 +56,7 @@ use commonware_consensus_fuzz_core::{
     continuation::{
         Channel, Hook, ReplicaTap, Role, gate, tap_automaton, tap_elector, tap_reporter,
     },
+    ingress::Sample,
     run_twins_with_backend_and_hook,
     simplex::Simplex,
     strategy::StrategyChoice,
@@ -203,6 +204,8 @@ struct MarshalTwinsBackend<P: Simplex, A: TwinsBlockBuilder<P>, M, W = NoWorkloa
     workload: W,
     /// The second instance of the Byzantine identity.
     second: SecondInstance,
+    /// The honest nodes at the end of the run, for RD-2.
+    honest: Vec<usize>,
     _marker: BackendMarker<P, A, M>,
 }
 
@@ -286,6 +289,7 @@ where
             floor_node: None,
             workload,
             second,
+            honest: Vec::new(),
             _marker: std::marker::PhantomData,
         }
     }
@@ -459,7 +463,9 @@ where
         let floor = match anchor.map(|(finalization, _)| finalization) {
             Some(finalization) => {
                 // The genesis-configured actor is replaced on the same partition,
-                // so the floor actor recovers only the stored genesis block.
+                // so the floor actor recovers only the stored genesis block. Its
+                // counters go with it, so RD-2 reads them first.
+                super::runner::check_ingress(context, "index", &[pending.idx], Sample::Optional);
                 drop(state.validators.remove(pending.idx));
                 let mut oracle = state.oracle.clone();
                 let validator = setup_validator::<P>(
@@ -906,6 +912,9 @@ where
         _topology: &TwinsTopology<P, Self::Case>,
     ) {
         self.workload.check_end();
+        // The compromised primary's engines carry its index too, so RD-2 judges
+        // only the honest indices, once the run's auditor state is read.
+        self.honest = state.honest.iter().map(|(idx, _)| *idx).collect();
         // The compromised primary's application accepts everything.
         for (idx, application) in &state.primaries {
             invariants::check_local_blocks(
@@ -1196,11 +1205,13 @@ where
         );
         run_twins_with_backend_and_hook::<P, _>(&mut context, &mut backend, scenario_entropy, hook)
             .await;
-        (
-            backend.floor_node,
-            context.auditor().state(),
-            context.current().epoch(),
-        )
+        // A metrics read is an auditor event, so RD-2 runs after the state is
+        // read. A run that selected no case judges no node.
+        let state = context.auditor().state();
+        if !backend.honest.is_empty() {
+            super::runner::check_ingress(&context, "index", &backend.honest, Sample::Required);
+        }
+        (backend.floor_node, state, context.current().epoch())
     })
 }
 

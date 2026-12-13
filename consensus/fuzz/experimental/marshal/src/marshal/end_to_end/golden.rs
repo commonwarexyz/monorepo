@@ -20,11 +20,12 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
     clog::{self, Clog, ClogPlan, Clogged, Dir},
+    ingress,
     network::CertificatePoison,
     strategy::StrategyChoice,
     utils::{Partition, SetPartition},
 };
-use commonware_utils::{FuzzRng, NZU32};
+use commonware_utils::{FuzzRng, NZU32, NZUsize};
 use std::time::Duration;
 
 fn disrupter_input(
@@ -195,7 +196,8 @@ fn ordinary_marshal_runs_are_reproducible() {
 
 /// The connected disrupter run of [`ordinary_marshal_runs_are_reproducible`] with one
 /// honest node clogged in both directions from the start for 5 s: the run passes
-/// with the hold and its release applied, and differs from the unclogged run. The
+/// with the hold and its release applied, RD-2 included, and differs from the
+/// unclogged run. The
 /// clog starts at once because this run ends its fault phase within a second.
 #[test]
 fn clogged_marshal_disrupter_run_passes() {
@@ -211,11 +213,14 @@ fn clogged_marshal_disrupter_run_passes() {
             length: Duration::from_secs(5),
         }]),
     };
-    let state = clogged.run(|input| {
-        let (state, _, _) =
-            run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
-        assert!(clog::clogged_run());
-        state
+    // RD-2 is checked, as the clog target checks it.
+    let state = ingress::checked(|| {
+        clogged.run(|input| {
+            let (state, _, _) =
+                run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
+            assert!(clog::clogged_run());
+            state
+        })
     });
     assert_ne!(state, unclogged);
     let log = clog::log();
@@ -359,7 +364,7 @@ fn coding_early_phase_one_release_lifts_the_clog() {
 /// The standard Twins run of [`ordinary_marshal_runs_are_reproducible`] with one
 /// node clogged in both directions from the start for 5 s: the run passes with
 /// the hold, its release and the wait for the last clog before the liveness
-/// check, and differs from the unclogged run.
+/// check, RD-2 included, and differs from the unclogged run.
 #[test]
 fn clogged_standard_twins_run_passes() {
     let input = twins_input(vec![0, 0b11_0000], 2);
@@ -373,11 +378,14 @@ fn clogged_standard_twins_run_passes() {
             length: Duration::from_secs(5),
         }]),
     };
-    let state = clogged.run(|input| {
-        let (floor, state, _) = run_standard_twins(input, None);
-        assert_eq!(floor, None);
-        assert!(clog::clogged_run());
-        state
+    // RD-2 is checked, as the clog target checks it.
+    let state = ingress::checked(|| {
+        clogged.run(|input| {
+            let (floor, state, _) = run_standard_twins(input, None);
+            assert_eq!(floor, None);
+            assert!(clog::clogged_run());
+            state
+        })
     });
     assert_ne!(state, unclogged);
     assert_eq!(hold_calls(), vec![(1, true, true), (1, false, false)]);
@@ -386,7 +394,7 @@ fn clogged_standard_twins_run_passes() {
 
 /// The floor run of [`ordinary_marshal_runs_are_reproducible`] with one node
 /// clogged in both directions from the start for 5 s: the floor node still
-/// joins and the run passes.
+/// joins and the run passes, RD-2 included.
 #[test]
 fn clogged_standard_twins_floor_run_passes() {
     let mut floored = twins_input(vec![0, 0b11_0000], 1);
@@ -396,7 +404,9 @@ fn clogged_standard_twins_floor_run_passes() {
     };
     floored.trailing_blocks = 2;
     floored.floor = Some(FloorStart { slot: 1, height: 3 });
-    let (_, unclogged, _) = run_standard_twins(floored.clone(), None);
+    // RD-2 is checked in both runs: the floor node's snapshot before its
+    // replacement is an auditor event, so both runs carry it.
+    let (_, unclogged, _) = ingress::checked(|| run_standard_twins(floored.clone(), None));
     let clogged = Clogged {
         inner: floored,
         plan: ClogPlan::new(vec![Clog {
@@ -406,13 +416,57 @@ fn clogged_standard_twins_floor_run_passes() {
             length: Duration::from_secs(5),
         }]),
     };
-    let state = clogged.run(|input| {
-        let (floor, state, _) = run_standard_twins(input, None);
-        assert!(floor.is_some(), "no node joined from the floor");
-        assert!(clog::clogged_run());
-        state
+    let state = ingress::checked(|| {
+        clogged.run(|input| {
+            let (floor, state, _) = run_standard_twins(input, None);
+            assert!(floor.is_some(), "no node joined from the floor");
+            assert!(clog::clogged_run());
+            state
+        })
     });
     assert_ne!(state, unclogged);
     assert_eq!(hold_calls(), vec![(2, true, true), (2, false, false)]);
     assert!(clog::held_messages() > 0);
+}
+
+/// The input of [`clogged_standard_twins_run_passes`] with a 6-round prefix
+/// and node 1 clogged on receive only for 20 s, run with RD-2 checked and every
+/// clogged receiver reporting a capacity of 2, released paced (`unpaced` false)
+/// or all in one poll (`unpaced` true). The others keep finalizing the prefix,
+/// so the release frees more blocks than the mailbox holds.
+fn planted_twins_run(unpaced: bool) {
+    let clogged = Clogged {
+        inner: twins_input(vec![0, 0b11_0000], 6),
+        plan: ClogPlan::new(vec![Clog {
+            node: 1,
+            dir: Dir::Receive,
+            start: Duration::ZERO,
+            length: Duration::from_secs(20),
+        }]),
+    };
+    let run = || {
+        ingress::checked(|| {
+            clogged.run(|input| {
+                run_standard_twins(input, None);
+            })
+        })
+    };
+    clog::capacity(NZUsize!(2), || {
+        if unpaced { clog::unpaced(run) } else { run() }
+    });
+}
+
+/// The paced side of the RD-2 control on the standard Twins runner: with the
+/// small mailbox the run passes.
+#[test]
+fn a_paced_release_keeps_rd2_at_a_small_capacity_on_twins() {
+    planted_twins_run(false);
+}
+
+/// Planted-fault control of RD-2 on the standard Twins runner: the same run with
+/// a release that frees everything held in one poll fails RD-2.
+#[test]
+#[should_panic(expected = "RD-2 violated")]
+fn an_unpaced_release_fails_rd2_on_twins() {
+    planted_twins_run(true);
 }

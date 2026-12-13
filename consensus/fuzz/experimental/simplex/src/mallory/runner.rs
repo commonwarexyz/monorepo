@@ -398,30 +398,6 @@ fn spawn_packet_pump<P: Simplex>(
     )
 }
 
-/// Signal the pump for `(node, channel)` to drain its held reorder buffer in arrival
-/// order and finish any in-flight per-packet delay, and WAIT for its ack (the
-/// quiescence barrier): once this returns, that pump holds no fault-injected packet, so
-/// the runner may clear the fault without step N's effects leaking into step N+1. Only
-/// the single active pump ever buffers (one fault at a time), so every other pump acks
-/// immediately. A dropped receiver or a failed send (the pump stopped) is ignored,
-/// there is nothing to drain from a stopped pump.
-async fn flush_pump_and_wait(
-    senders: &[(
-        usize,
-        SniffChannel,
-        mpsc::UnboundedSender<network::FlushAck>,
-    )],
-    node: usize,
-    channel: SniffChannel,
-) {
-    if let Some((_, _, tx)) = senders.iter().find(|(n, c, _)| *n == node && *c == channel) {
-        let (ack_tx, ack_rx) = oneshot::channel();
-        if tx.send(ack_tx).is_ok() {
-            let _ = ack_rx.await;
-        }
-    }
-}
-
 /// The engine-facing receive stack [`wrap_receive`] builds for one channel: the
 /// original simulated sender paired with the sniffer-over-pump receiver, plus the
 /// pump's heal-time flush sender.
@@ -1316,13 +1292,14 @@ fn run_inner<P: Simplex>(
             // (i) Heal the transient fault before the next decision, so at most one
             // fault is ever active (v1 contract). A topology fault heals via the
             // topology authority. A packet fault heals behind the QUIESCENCE
-            // BARRIER: request-reply flush the target pump and WAIT for its ack, which
-            // (single-threaded pump) implies its reorder buffer is drained and any
-            // in-flight per-packet delay finished, so no fault-injected packet is left
-            // buffered; then clear the cell and run a brief deterministic settle so the
-            // engine consumes the just-flushed packets before next-state, keeping
-            // this step's fault effect out of the next step. `matched` is read before
-            // the clear resets it. `enactment` is logging-only: a packet fault
+            // BARRIER (`network::heal`): clear the cell, so the pump relays every
+            // later packet unchanged, then request-reply flush the target pump and
+            // WAIT for its ack, which (single-threaded pump) implies its reorder
+            // buffer is drained and any in-flight per-packet delay finished, so no
+            // fault-injected packet is left buffered; then run a brief deterministic
+            // settle so the engine consumes the just-flushed packets before
+            // next-state, keeping this step's fault effect out of the next step.
+            // `matched` is read before the clear resets it. `enactment` is logging-only: a packet fault
             // that matched nothing is `NoEffect`, a lifecycle/topology fault is always
             // `Applied`. NoFault installs nothing, so there is nothing to heal.
             let (healed, matched_log, enactment) = match &plan {
@@ -1336,9 +1313,11 @@ fn run_inner<P: Simplex>(
                 | fault::FaultPlan::PacketCorrupt { node, channel, .. }
                 | fault::FaultPlan::PacketDuplicate { node, channel, .. }
                 | fault::FaultPlan::PacketReorder { node, channel, .. } => {
-                    let matched = packet_cell.matched();
-                    flush_pump_and_wait(&flush_senders, *node, *channel).await;
-                    packet_cell.clear();
+                    let flush = flush_senders
+                        .iter()
+                        .find(|(n, c, _)| n == node && c == channel)
+                        .map(|(_, _, tx)| tx);
+                    let matched = network::heal(&packet_cell, flush).await;
                     context.sleep(MALLORY_SETTLE).await;
                     (
                         "packet_flush",

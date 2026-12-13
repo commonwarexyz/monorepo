@@ -62,7 +62,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     FUZZ_LOG_ENV,
     durability::ReportedArtifacts,
-    fault_log,
+    fault_log, ingress,
     progress::{self, HealMode, Phase, TargetPolicy},
     rollback::{self, Controller, NODES, Roles, RollbackInput, RollbackPlan, Sighting},
     simplex::Simplex,
@@ -152,10 +152,21 @@ fn run<R>(
 /// Fuzz entry of `exp_marshal_e2e_standard_deferred_cert_mock_rollback`: the
 /// standard runner with the deferred wrapper on the input of [`decode`], its
 /// plan armed. Crypto: `P`.
+///
+/// RD-2 is checked ([`ingress::checked`]): no honest node drops a decoded
+/// message at a full ingress mailbox. Its precondition holds here. The only
+/// such mailbox is the buffered broadcast engine's, which handles each block
+/// without waiting on the network. Blocks come only from leaders, about one per
+/// view through the simulated network's quota, far below the mailbox's
+/// capacity. All four nodes are honest; the pair hold releases what it holds
+/// paced, one message per poll; a cut changes only the simulated network's
+/// links; the crashed leader is checked before its abort.
 pub fn fuzz_marshal_standard_rollback<P: Simplex>(input: RollbackInput) {
     let (input, plan) = decode(&input);
-    run(input, plan, |input| {
-        let _ = run_standard_disrupter::<P>(input, None, None, None);
+    ingress::checked(|| {
+        run(input, plan, |input| {
+            let _ = run_standard_disrupter::<P>(input, None, None, None);
+        });
     });
 }
 

@@ -128,6 +128,7 @@ use commonware_consensus_fuzz_core::{
     durability::{DurabilityTap, ReportedArtifacts, check_reported_durable},
     fault_budget::{self, Fault},
     gray_failure::GrayController,
+    ingress::{self, Sample},
     journaled_votes, journaled_votes_with_digest,
     network::{ActivityKind, CertificatePoison, CertificatePoisonReceiver},
     progress::{self, HealMode, Phase, TargetPolicy},
@@ -1281,6 +1282,13 @@ where
             drop(mailbox);
             schedule.cut(&context, &oracle, &participants).await;
             let crashed_at = context.current();
+            // The crashed node's counters go with its tasks.
+            check_ingress(
+                &context,
+                "public_key",
+                &honest_keys::<P>(&participants, &honest_apps),
+                Sample::Optional,
+            );
             node.abort();
             let _ = node.await;
             // Every task of the node was aborted at once, so the executor drops them
@@ -1426,12 +1434,51 @@ where
             },
             None,
         );
-        (
-            context.auditor().state(),
-            context.current().epoch(),
-            honest_apps,
-        )
+        let state = context.auditor().state();
+        check_ingress(
+            &context,
+            "public_key",
+            &honest_keys::<P>(&participants, &honest_apps),
+            Sample::Required,
+        );
+        (state, context.current().epoch(), honest_apps)
     })
+}
+
+/// The public keys of the nodes of `honest_apps`.
+fn honest_keys<P: Simplex>(
+    participants: &[PublicKeyOf<P>],
+    honest_apps: &HonestApps<P>,
+) -> Vec<PublicKeyOf<P>> {
+    honest_apps
+        .iter()
+        .map(|(idx, _)| participants[*idx].clone())
+        .collect()
+}
+
+/// RD-2, when the run checks it ([`ingress::checked`]): no honest node of
+/// `honest` dropped a decoded message at a full ingress mailbox, as the current
+/// metrics of `context` count it. `honest` holds the values of `label`, the
+/// label that names each node's engines.
+///
+/// A target arms the check only where its harness keeps the precondition of
+/// [`ingress`]: every honest ingress consumer stays responsive, and every
+/// arrival is quota-bound, each fault layer releasing what it holds paced.
+pub(super) fn check_ingress<T: std::fmt::Display>(
+    context: &deterministic::Context,
+    label: &str,
+    honest: &[T],
+    sample: Sample,
+) {
+    if !ingress::armed() {
+        return;
+    }
+    ingress::check_no_dropped(
+        "RD-2",
+        &context.encode(),
+        sample,
+        ingress::labelled(label, honest),
+    );
 }
 
 /// Crypto: `P`. Marshal: coding. Cluster: `N4F1C3`, disrupter only (no Twins).
