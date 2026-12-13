@@ -71,6 +71,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "multimmit_delivery"
+path = "fuzz_targets/multimmit_delivery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multimmit_marshal_live"
+path = "fuzz_targets/multimmit_marshal_live.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "multimmit_artifacts"
 path = "fuzz_targets/multimmit_artifacts.rs"
 test = false

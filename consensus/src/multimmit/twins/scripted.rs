@@ -581,7 +581,7 @@ async fn launch_traced_honest(
             let forwarder = move |origin: SplitOrigin,
                                   recipients: &Recipients<ed25519::PublicKey>,
                                   message: &IoBuf| {
-                if message_view(plane, message.as_ref(), trace.epoch, trace.codec)
+                if message_view::<Bls<MinPk>>(plane, message.as_ref(), trace.epoch, trace.codec)
                     .is_some_and(|view| view > CENSORSHIP_DEADLINE_VIEW)
                 {
                     return None;
