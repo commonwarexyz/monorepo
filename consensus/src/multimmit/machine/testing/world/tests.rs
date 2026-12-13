@@ -849,6 +849,15 @@ fn poll_budget_changes_latency_not_durable_semantics() {
 }
 
 #[test]
+fn restart_at_aggregation_drains_replayed_work() {
+    // The retired view loses its nullification record while a durable
+    // reference keeps the verified artifact cached. A retry must drain.
+    exercise(&[0xa4]);
+    // The equivalent schedule in the original explicit selector format.
+    exercise(&[0xa4, 0, 0, 0, 0, 0, 0, 0, 0xa4, 0xa4, 0xa4]);
+}
+
+#[test]
 fn canonical_fault_schedule_drains_all_locally_answerable_work() {
     exercise(&[]);
 }
