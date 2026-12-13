@@ -1827,15 +1827,30 @@ mod tests {
             .assemble(non_empty![@attestations], &Sequential)
             .unwrap();
 
-        // Clones share the underlying Arc allocation and compare equal.
         let cloned = certificate.clone();
-        assert!(Arc::ptr_eq(&certificate.inner, &cloned.inner));
-        assert_eq!(certificate, cloned);
 
-        // A freshly decoded certificate has a distinct allocation yet compares and hashes equal.
-        let decoded = Certificate::decode_cfg(certificate.encode(), &schemes.len()).unwrap();
+        // Verify through the clone first so it decodes the shared signatures.
+        let encoded = certificate.encode();
+        let decoded = Certificate::decode_cfg(encoded.clone(), &schemes.len()).unwrap();
+        let decoded_clone = decoded.clone();
+        for cert in [&decoded_clone, &decoded] {
+            assert!(verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject.clone(),
+                cert,
+                &Sequential,
+            ));
+        }
+
+        // Each clone shares its source's allocation.
+        assert!(Arc::ptr_eq(&certificate.inner, &cloned.inner));
         assert!(!Arc::ptr_eq(&certificate.inner, &decoded.inner));
+        assert!(Arc::ptr_eq(&decoded.inner, &decoded_clone.inner));
+
+        // Both decoded handles match the assembled certificate.
+        assert_eq!(certificate, cloned);
         assert_eq!(certificate, decoded);
+        assert_eq!(certificate, decoded_clone);
         let hash = |cert: &Certificate| {
             let mut hasher = DefaultHasher::new();
             cert.hash(&mut hasher);
@@ -1843,17 +1858,9 @@ mod tests {
         };
         assert_eq!(hash(&certificate), hash(&cloned));
         assert_eq!(hash(&certificate), hash(&decoded));
-
-        // Clones of a lazily decoded certificate also share storage and verify.
-        let decoded_clone = decoded.clone();
-        assert!(Arc::ptr_eq(&decoded.inner, &decoded_clone.inner));
-        assert!(verifier.verify_certificate::<_, Sha256Digest>(
-            &mut rng,
-            subject,
-            &decoded_clone,
-            &Sequential,
-        ));
-        assert_eq!(decoded.encode(), certificate.encode());
+        assert_eq!(hash(&certificate), hash(&decoded_clone));
+        assert_eq!(decoded.encode(), encoded);
+        assert_eq!(decoded_clone.encode(), encoded);
 
         // Distinct certificates do not compare equal.
         let mut signatures = certificate.signatures().to_vec();

@@ -1754,10 +1754,24 @@ macro_rules! certificate_tests {
                 .unwrap();
 
             let cloned = certificate.clone();
-            let decoded = Certificate::decode_cfg(certificate.encode(), &schemes.len()).unwrap();
+
+            // Verify through the clone first so it decodes the shared signatures.
+            let encoded = certificate.encode();
+            let decoded = Certificate::decode_cfg(encoded.clone(), &schemes.len()).unwrap();
+            let decoded_clone = decoded.clone();
+            for cert in [&decoded_clone, &decoded] {
+                assert!(verifier.verify_certificate::<_, Sha256Digest>(
+                    &mut rng,
+                    subject(),
+                    cert,
+                    &Sequential,
+                ));
+            }
+
+            // Both decoded handles match the assembled certificate.
             assert_eq!(certificate, cloned);
             assert_eq!(certificate, decoded);
-
+            assert_eq!(certificate, decoded_clone);
             let hash = |cert: &Certificate| {
                 let mut hasher = DefaultHasher::new();
                 cert.hash(&mut hasher);
@@ -1765,12 +1779,9 @@ macro_rules! certificate_tests {
             };
             assert_eq!(hash(&certificate), hash(&cloned));
             assert_eq!(hash(&certificate), hash(&decoded));
-            assert!(verifier.verify_certificate::<_, Sha256Digest>(
-                &mut rng,
-                subject(),
-                &decoded.clone(),
-                &Sequential,
-            ));
+            assert_eq!(hash(&certificate), hash(&decoded_clone));
+            assert_eq!(decoded.encode(), encoded);
+            assert_eq!(decoded_clone.encode(), encoded);
 
             let mut swapped = certificate.signatures().to_vec();
             swapped.swap(0, 1);
