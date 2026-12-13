@@ -23,7 +23,7 @@ use commonware_utils::{
     iter::NonEmpty,
     ordered::{BiMap, Quorum, Set},
 };
-use core::{fmt, hash::Hash};
+use core::fmt;
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::{collections::BTreeSet, sync::Arc};
@@ -296,7 +296,7 @@ struct Inner<S: Signature> {
 ///
 /// Cloning is `O(1)` because the signer bitmap and signatures share a single
 /// reference-counted allocation.
-#[derive(Clone, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Certificate<S: Signature> {
     inner: Arc<Inner<S>>,
 }
@@ -329,18 +329,6 @@ impl<S: Signature> fmt::Debug for Certificate<S> {
             .field("signers", &self.inner.signers)
             .field("signatures", &self.inner.signatures)
             .finish()
-    }
-}
-
-impl<S: Signature> PartialEq for Certificate<S> {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner) || self.inner == other.inner
-    }
-}
-
-impl<S: Signature> Hash for Certificate<S> {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.inner.hash(state);
     }
 }
 
@@ -1744,6 +1732,11 @@ macro_rules! certificate_tests {
                 &decoded.clone(),
                 &Sequential,
             ));
+
+            let mut swapped = certificate.signatures().to_vec();
+            swapped.swap(0, 1);
+            let different = Certificate::new(certificate.signers().clone(), swapped);
+            assert_ne!(certificate, different);
         }
     };
 }
@@ -1759,7 +1752,6 @@ mod tests {
     use commonware_codec::{Decode, Encode};
     use commonware_math::algebra::Random;
     use commonware_utils::test_rng;
-    use std::hash::{DefaultHasher, Hasher as _};
 
     #[test]
     fn test_certificate_clone_shares_arc() {
@@ -1775,24 +1767,10 @@ mod tests {
 
         let cloned = certificate.clone();
         assert!(Arc::ptr_eq(&certificate.inner, &cloned.inner));
-        assert_eq!(certificate, cloned);
 
         let decoded = Certificate::<Secp256r1Signature>::decode_cfg(certificate.encode(), &4)
             .expect("decode certificate");
         assert!(!Arc::ptr_eq(&certificate.inner, &decoded.inner));
-        assert_eq!(certificate, decoded);
-
-        let hash = |cert: &Certificate<Secp256r1Signature>| {
-            let mut hasher = DefaultHasher::new();
-            cert.hash(&mut hasher);
-            hasher.finish()
-        };
-        assert_eq!(hash(&certificate), hash(&cloned));
-        assert_eq!(hash(&certificate), hash(&decoded));
-
-        let mut swapped = certificate.signatures().to_vec();
-        swapped.swap(0, 1);
-        let different = Certificate::new(certificate.signers().clone(), swapped);
-        assert_ne!(certificate, different);
+        assert!(Arc::ptr_eq(&decoded.inner, &decoded.clone().inner));
     }
 }

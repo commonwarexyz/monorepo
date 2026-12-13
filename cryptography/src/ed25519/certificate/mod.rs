@@ -23,7 +23,7 @@ use commonware_utils::{
     iter::NonEmpty,
     ordered::{Quorum, Set},
 };
-use core::{fmt, hash::Hash};
+use core::fmt;
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::{collections::BTreeSet, sync::Arc};
@@ -351,7 +351,7 @@ struct Inner {
 ///
 /// Cloning is `O(1)` because the signer bitmap and signatures share a single
 /// reference-counted allocation.
-#[derive(Clone, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Certificate {
     inner: Arc<Inner>,
 }
@@ -385,18 +385,6 @@ impl fmt::Debug for Certificate {
             .field("signers", &self.inner.signers)
             .field("signatures", &self.inner.signatures)
             .finish()
-    }
-}
-
-impl PartialEq for Certificate {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner) || self.inner == other.inner
-    }
-}
-
-impl Hash for Certificate {
-    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
-        self.inner.hash(state);
     }
 }
 
@@ -1768,7 +1756,7 @@ mod tests {
 
     #[test]
     fn test_certificate_clone_shares_storage() {
-        use std::hash::{DefaultHasher, Hasher as _};
+        use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers(&mut rng, 4);
