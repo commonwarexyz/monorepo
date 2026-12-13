@@ -353,8 +353,6 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! For a complete example with resharing, see [commonware-dkg](https://github.com/commonwarexyz/monorepo/tree/main/examples/dkg).
 
 use crate::{
     BatchEntry, BatchVerifier, PublicKey, Secret, Signer,

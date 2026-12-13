@@ -1,12 +1,9 @@
-//! Floor sampling shared by the stateful and DKG probes.
+//! Floor sampling for [`stateful::probe`](crate::stateful::probe).
 //!
-//! [`stateful::probe`](crate::stateful::probe) and
-//! [`dkg::probe`](crate::dkg::probe) both discover a floor by soliciting a
-//! committee's latest finalizations and selecting the highest from `f + 1`
-//! distinct replies. [`Sample`] owns the bookkeeping of that protocol: one
-//! reply per peer, the fault-budget threshold, and selection of the highest
-//! reply. Each probe keeps its own wire format, committee source,
-//! minimum-epoch filter, verification, and peer blocking.
+//! The probe discovers a floor by soliciting a committee's latest
+//! finalizations and selecting the highest from `f + 1` distinct replies.
+//! [`Sample`] owns the bookkeeping of that protocol: one reply per peer, the
+//! fault-budget threshold, and selection of the highest reply.
 
 use commonware_consensus::{
     simplex::{
