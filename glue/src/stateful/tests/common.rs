@@ -7,7 +7,7 @@ use commonware_consensus::{
     },
     types::{Height, TermLength, ViewDelta},
 };
-use commonware_cryptography::{Digestible, ed25519, sha256};
+use commonware_cryptography::{Digestible, certificate::Roster, ed25519, sha256};
 use commonware_runtime::{Quota, buffer::paged::CacheRef};
 use commonware_storage::{archive::prunable, translator::TwoCap};
 use commonware_utils::{NZDuration, NZU16, NZU32, NZU64, NZUsize};
@@ -98,21 +98,21 @@ pub(super) fn archive_config<C>(
 /// Generic over the marshal variant so both single-db and multi-db engines
 /// can share the same state type and property implementations.
 #[derive(Clone)]
-pub(crate) struct MockValidatorState<V: Variant> {
-    pub(super) marshal: marshal::core::Mailbox<MockScheme<ed25519::PublicKey>, V>,
+pub(crate) struct MockValidatorState<V: Variant, S: Roster = MockScheme<ed25519::PublicKey>> {
+    pub(super) marshal: marshal::core::Mailbox<S, V>,
     pub(super) state_sync_resumed: bool,
     pub(super) state_sync_height: Option<u64>,
     pub(super) oldest_retained: OldestRetained,
 }
 
-impl<V: Variant> PartialEq for MockValidatorState<V> {
+impl<V: Variant, S: Roster> PartialEq for MockValidatorState<V, S> {
     fn eq(&self, other: &Self) -> bool {
         self.state_sync_resumed == other.state_sync_resumed
             && self.state_sync_height == other.state_sync_height
     }
 }
 
-impl<V> MockValidatorState<V>
+impl<V, S: Roster> MockValidatorState<V, S>
 where
     V: Variant,
     V::ApplicationBlock: Digestible<Digest = sha256::Digest>,
@@ -137,7 +137,7 @@ where
     }
 }
 
-impl<V> ProcessedHeight for MockValidatorState<V>
+impl<V, S: Roster> ProcessedHeight for MockValidatorState<V, S>
 where
     V: Variant,
     V::ApplicationBlock: Digestible<Digest = sha256::Digest>,
