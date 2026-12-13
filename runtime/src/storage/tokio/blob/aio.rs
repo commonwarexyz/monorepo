@@ -745,6 +745,7 @@ mod tests {
                 File::open(&path).unwrap(),
                 0,
                 storage.hold.clone(),
+                storage.closer.clone(),
                 generation,
             );
             assert!(

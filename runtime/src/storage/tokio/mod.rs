@@ -3,6 +3,7 @@ use super::{
     sync_open_dir,
 };
 use crate::{BlobVersion, Error, Removal};
+use blob::Closer;
 use commonware_formatting::{from_hex, hex};
 use commonware_utils::{
     channel::oneshot,
@@ -79,6 +80,10 @@ impl Config {
 /// successor [Storage::new] on the same directory waits for their closes. A panic in a removal
 /// batch is reported through its [Removal] as [Error::Closed].
 ///
+/// A handle left open on a removed blob keeps the blob's space until its last drop, which leaves
+/// the close to a thread of this storage instance rather than the dropping thread. A successor
+/// [Storage::new] waits for those closes as well.
+///
 /// # Shutdown
 ///
 /// Directory work submitted before the runtime shuts down finishes before shutdown completes,
@@ -91,6 +96,8 @@ pub struct Storage {
     cfg: Config,
     /// Directory exclusion also retained by opened files and dispatched blocking operations.
     hold: Arc<Hold>,
+    /// Closes the files of blobs whose last handle dropped after their removal.
+    closer: Closer,
     /// The live open of each blob and the debt its dropped handles left behind.
     pending: Arc<Pending>,
 }
@@ -289,7 +296,8 @@ impl Storage {
     ///
     /// # Panics
     ///
-    /// Panics if the directory cannot be created or its hold cannot be acquired.
+    /// Panics if the directory cannot be created, its hold cannot be acquired, or the thread
+    /// that closes removed blobs cannot start.
     pub fn new(cfg: Config) -> Self {
         let hold = Hold::acquire(&cfg.storage_directory).unwrap_or_else(|e| {
             panic!(
@@ -297,10 +305,13 @@ impl Storage {
                 cfg.storage_directory.display()
             )
         });
+        let closer = Closer::spawn()
+            .unwrap_or_else(|e| panic!("failed to start the storage closing thread: {e}"));
         Self {
             partitions: Arc::new(Partitions::default()),
             cfg,
             hold,
+            closer,
             pending: Arc::new(Pending::default()),
         }
     }
@@ -473,6 +484,7 @@ impl crate::Storage for Storage {
         let name = name.to_vec();
         let blob_layouts = self.cfg.blob_layouts.clone();
         let hold = self.hold.clone();
+        let closer = self.closer.clone();
         let pending = self.pending.clone();
 
         // Run the open to completion: it mutates the partition directory and the
@@ -542,7 +554,7 @@ impl crate::Storage for Storage {
                 }
 
                 // Construct the blob while still holding the partition's turn.
-                let blob = Self::Blob::new(file, data_offset, hold, generation);
+                let blob = Self::Blob::new(file, data_offset, hold, closer, generation);
                 Ok((blob, logical_size, blob_version, wait, owed))
             })
             .await?;
