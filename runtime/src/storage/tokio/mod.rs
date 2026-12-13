@@ -3,7 +3,6 @@ use super::{
     sync_open_dir,
 };
 use crate::{BlobVersion, Error, Removal};
-use blob::Closer;
 use commonware_formatting::{from_hex, hex};
 use commonware_utils::{
     channel::oneshot,
@@ -22,6 +21,8 @@ use std::{
     sync::{Arc, Weak},
     task::{Context, Poll, Waker},
 };
+#[cfg(test)]
+use std::{sync::mpsc, thread};
 
 mod blob;
 
@@ -80,16 +81,14 @@ impl Config {
 /// successor [Storage::new] on the same directory waits for their closes. A panic in a removal
 /// batch is reported through its [Removal] as [Error::Closed].
 ///
-/// A removed blob keeps its space until its last descriptor closes. Dropping a blob's last handle
-/// leaves its close to a thread of this storage instance rather than the dropping thread, and a
-/// successor [Storage::new] waits for those closes as well.
+/// The last owner closes the blob on the opening runtime's blocking pool, even if its name
+/// is still registered. Both descriptors retain the directory hold until they close. An open
+/// that cannot deliver its result closes on its worker. After shutdown, files close inline.
 ///
 /// # Shutdown
 ///
 /// Directory work submitted before the runtime shuts down finishes before shutdown completes,
-/// including the closes of the blobs a removal batch holds open. Closes of dropped blobs, left to
-/// the storage instance's thread, can finish after shutdown, and a successor [Storage::new] still
-/// waits for them.
+/// including the closes that follow removals.
 #[derive(Clone)]
 pub struct Storage {
     /// Orders each partition's namespace operations and records partition durability.
@@ -98,8 +97,6 @@ pub struct Storage {
     cfg: Config,
     /// Directory exclusion also retained by opened files and dispatched blocking operations.
     hold: Arc<Hold>,
-    /// Closes the files of dropped blobs.
-    closer: Closer,
     /// The live open of each blob and the debt its dropped handles left behind.
     pending: Arc<Pending>,
 }
@@ -171,6 +168,9 @@ struct Partitions {
     synced: Mutex<HashSet<PathBuf>>,
     #[cfg(test)]
     sync_hook: Mutex<tests::SyncHook>,
+    /// Pause partition removal after unlinking its files, before retiring their names.
+    #[cfg(test)]
+    before_forget: Mutex<Option<(oneshot::Sender<thread::ThreadId>, mpsc::Receiver<()>)>>,
 }
 
 impl Partitions {
@@ -294,12 +294,15 @@ impl Partitions {
 impl Storage {
     /// Create a storage instance rooted at `cfg.storage_directory`, creating the
     /// directory if missing and holding it until every operation of this
-    /// instance has finished. Blocks while a previous instance still holds it.
+    /// instance has finished.
+    ///
+    /// This call blocks until the previous instance releases its directory hold.
+    /// Its queued operations and deferred closes must be able to finish without
+    /// this thread.
     ///
     /// # Panics
     ///
-    /// Panics if the directory cannot be created, its hold cannot be acquired, or the thread
-    /// that closes dropped blobs cannot start.
+    /// Panics if the directory cannot be created or its hold cannot be acquired.
     pub fn new(cfg: Config) -> Self {
         let hold = Hold::acquire(&cfg.storage_directory).unwrap_or_else(|e| {
             panic!(
@@ -307,13 +310,10 @@ impl Storage {
                 cfg.storage_directory.display()
             )
         });
-        let closer = Closer::spawn()
-            .unwrap_or_else(|e| panic!("failed to start the storage closing thread: {e}"));
         Self {
             partitions: Arc::new(Partitions::default()),
             cfg,
             hold,
-            closer,
             pending: Arc::new(Pending::default()),
         }
     }
@@ -340,13 +340,16 @@ impl Storage {
     /// lets a successor storage instance initialize before `f` has finished, and a caller that
     /// stops polling never holds the partition's turn. A panic in `f` resumes in the caller when
     /// it polls for the result. A closure dropped unstarted at runtime shutdown yields
-    /// [Error::Closed].
+    /// [Error::Closed]. If delivery fails, the worker calls `discard` on a successful result.
     async fn dispatch<T: Send + 'static>(
         &self,
         partition: &str,
+        discard: fn(T),
         f: impl FnOnce(&Partitions) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
-        let submitted = self.submit(&[partition], None, move |partitions, _| f(partitions));
+        let submitted = self.submit(&[partition], None, discard, move |partitions, _| {
+            f(partitions)
+        });
         match submitted.await {
             Ok(Ok(result)) => result,
             Ok(Err(panic)) => std::panic::resume_unwind(panic),
@@ -380,12 +383,14 @@ impl Storage {
     /// receiver.
     ///
     /// The receiver reports what `f` returned, or the payload of its panic. Either is delivered
-    /// before any turn is released. The blobs `f` leaves in its [Unlinked] are closed once every
-    /// turn is released, while the directory hold is still owned.
+    /// before any turn is released. If delivery fails, the worker calls `discard` on a successful
+    /// result while it still owns the turns. The blobs `f` leaves in its [Unlinked] close after
+    /// every turn is released, while the directory hold is still owned.
     fn submit<T: Send + 'static>(
         &self,
         partitions: &[impl AsRef<str>],
         after: Option<Removal>,
+        discard: fn(T),
         f: impl FnOnce(&Partitions, &mut Unlinked) -> Result<T, Error> + Send + 'static,
     ) -> oneshot::Receiver<std::thread::Result<Result<T, Error>>> {
         let hold = self.hold.clone();
@@ -403,7 +408,9 @@ impl Storage {
                 tokio::task::spawn_blocking(move || {
                     let mut unlinked = Unlinked::default();
                     let outcome = catch_unwind(AssertUnwindSafe(|| f(&records, &mut unlinked)));
-                    let _ = sender.send(outcome);
+                    if let Err(Ok(Ok(value))) = sender.send(outcome) {
+                        discard(value);
+                    }
                     drop(turns);
 
                     // Closing the unlinked blobs can free their blocks. The closes run with
@@ -429,11 +436,9 @@ impl Storage {
             }
         };
 
-        // A queue serves waiters in the order they join it, so the first poll of each
-        // acquisition takes the operation's place in that partition. The polls are exempt from
-        // the task's cooperative budget, which could otherwise return before joining, and all
-        // happen under the registry lock so no other batch joins between them. Waiting for a
-        // turn or for `after` continues on its own task.
+        // Poll under the registry lock so batches join shared queues in the same order.
+        // Ignore the caller's cooperative budget so an uncontended lock returns its guard
+        // on the first poll. Only contention or an `after` dependency needs a separate task.
         let mut turns = Vec::with_capacity(partitions.len());
         let mut waiting = Vec::new();
         {
@@ -486,8 +491,10 @@ impl crate::Storage for Storage {
         let name = name.to_vec();
         let blob_layouts = self.cfg.blob_layouts.clone();
         let hold = self.hold.clone();
-        let closer = self.closer.clone();
         let pending = self.pending.clone();
+
+        // Close a result the caller abandoned before this worker takes another open.
+        let discard = |(blob, _, _, _, _)| Self::Blob::discard(blob);
 
         // Run the open to completion: it mutates the partition directory and the
         // blob (create, truncate, header write, syncs), and dropping this future
@@ -495,7 +502,7 @@ impl crate::Storage for Storage {
         // clobber a successor's blob) or leave a later open trusting a header
         // whose syncs never ran.
         let (blob, mut logical_size, blob_version, wait, owed) = self
-            .dispatch(queued, move |partitions| {
+            .dispatch(queued, discard, move |partitions| {
                 let parent = match path.parent() {
                     Some(parent) => parent,
                     None => return Err(Error::PartitionCreationFailed(partition)),
@@ -556,7 +563,7 @@ impl crate::Storage for Storage {
                 }
 
                 // Construct the blob while still holding the partition's turn.
-                let blob = Self::Blob::new(file, data_offset, hold, closer, generation);
+                let blob = Self::Blob::new(file, data_offset, hold, generation);
                 Ok((blob, logical_size, blob_version, wait, owed))
             })
             .await?;
@@ -588,7 +595,7 @@ impl crate::Storage for Storage {
         // Run the removal to completion: dropping this future must not abandon
         // the sequence between the unlinks and the directory sync that makes
         // them durable.
-        self.dispatch(queued, move |partitions| {
+        self.dispatch(queued, drop, move |partitions| {
             // Invalidate before removing so a failed removal cannot leave the partition marked
             // durable.
             partitions.invalidate(&path);
@@ -599,6 +606,11 @@ impl crate::Storage for Storage {
                 _ => Error::Io(error.into()),
             })?;
 
+            #[cfg(test)]
+            if let Some((entered, release)) = partitions.before_forget.lock().take() {
+                let _ = entered.send(thread::current().id());
+                let _ = release.recv();
+            }
             pending.forget(&partition, None);
 
             // Sync the storage directory to ensure the removal is durable.
@@ -632,7 +644,7 @@ impl crate::Storage for Storage {
 
         let storage_directory = self.cfg.storage_directory.clone();
         let pending = self.pending.clone();
-        let batch = self.submit(&partitions, after, move |partitions, unlinked| {
+        let batch = self.submit(&partitions, after, drop, move |partitions, unlinked| {
             for (partition, name) in &removals {
                 partitions.remove_blob(&pending, &storage_directory, partition, name, unlinked)?;
             }
@@ -657,7 +669,7 @@ impl crate::Storage for Storage {
         let queued = partition;
         let path = self.cfg.storage_directory.join(partition);
         let partition = partition.to_string();
-        self.dispatch(queued, move |partitions| {
+        self.dispatch(queued, drop, move |partitions| {
             // Distinguish missing partitions from other filesystem failures.
             let entries = fs::read_dir(&path).map_err(|error| match error.kind() {
                 ErrorKind::NotFound => Error::PartitionMissing(partition.clone()),
@@ -1224,7 +1236,7 @@ mod tests {
                 env::temp_dir().join(format!("storage_tokio_panic_{}", random_suffix()));
             let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
 
-            let dispatched = storage.dispatch("partition", |_| -> Result<(), Error> {
+            let dispatched = storage.dispatch("partition", drop, |_| -> Result<(), Error> {
                 panic!("dispatched work panicked")
             });
             let payload = std::panic::AssertUnwindSafe(dispatched)
@@ -1235,9 +1247,10 @@ mod tests {
                 payload.downcast_ref::<&str>(),
                 Some(&"dispatched work panicked")
             );
-            let submitted = storage.submit(&["partition"], None, |_, _| -> Result<(), Error> {
-                panic!("submitted work panicked")
-            });
+            let submitted =
+                storage.submit(&["partition"], None, drop, |_, _| -> Result<(), Error> {
+                    panic!("submitted work panicked")
+                });
             assert!(matches!(submitted.await, Ok(Err(_))));
 
             // The partition is free for the next operation.
