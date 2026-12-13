@@ -175,6 +175,13 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 if !matches!(entry.state, ArtifactState::Ready) {
                     self.resolution.begin_verification(view, id);
                 } else {
+                    // Retirement can drop a gap witness while the outbox still
+                    // pins its verified artifact. A cache hit skips promotion,
+                    // so restore the view record at its original observation.
+                    if matches!(entry.artifact.as_ref(), Artifact::Nullification(_)) {
+                        self.views
+                            .observe::<H>(id, entry.observation, &entry.artifact, None)?;
+                    }
                     self.cancel_resolution(view);
                     self.wake_components();
                 }
