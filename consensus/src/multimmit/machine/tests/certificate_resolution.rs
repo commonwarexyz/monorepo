@@ -1,8 +1,8 @@
 //! DA-certificate recovery: certificates carried by view certificates and fetched from peers.
 
 use super::fixtures::{
-    Harness, TestMachine, da_run_headers, genesis_tip_history, observe, start_profile,
-    symbolic_da_certificate, symbolic_nullification, view_vote, vqc,
+    Harness, TEST_RESOURCES, TestMachine, da_run_headers, genesis_tip_history, no_vote, observe,
+    start_profile, symbolic_da_certificate, symbolic_nullification, view_vote, vqc,
 };
 use crate::{
     Epochable as _,
@@ -20,9 +20,10 @@ use crate::{
             TransactionBlockHeader, ViewMessage,
         },
     },
-    types::{Height, Round, View},
+    types::{Epoch, Height, Round, View},
 };
 use commonware_cryptography::{bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_utils::NZUsize;
 
 const CHAIN: ChainId = ChainId::new(1);
 
@@ -40,6 +41,7 @@ fn exit_on_a_certified_placement() -> (
     let harness = |participant: u32| {
         Harness::validator(participant)
             .participants(6)
+            .resources(TEST_RESOURCES.with_max_inflight_verifications(NZUsize!(3)))
             .chain_limits(chain_limits.clone())
     };
     let producer = harness(0)
@@ -83,8 +85,7 @@ fn exit_on_a_certified_placement() -> (
     let certificate = vqc(&machine, placing, &messages);
     let verification = observe(&mut machine, Artifact::Vqc(certificate));
     let exited = machine.verify(&verification, true, Until::CursorAdvance);
-    let mut effects = exited.capabilities().to_vec();
-    effects.extend(machine.drain_persisting(exited));
+    let effects = machine.drain_persisting(exited);
     assert_eq!(machine.durable.state.view, View::new(2));
     assert_eq!(
         machine.durable.state.certified_height(CHAIN),
@@ -130,8 +131,7 @@ fn a_certificate_a_view_certificate_carries_is_admitted_without_its_leader_block
     assert!(certificate_request(&effects).is_none());
 }
 
-#[test]
-fn a_node_placed_above_every_certificate_it_holds_fetches_one_after_a_view() {
+fn open_request() -> (TestMachine, TransactionBlockHeader<Digest>, CertificateJob) {
     let (mut machine, header, effects) = exit_on_a_certified_placement();
     assert!(certificate_request(&effects).is_none());
 
@@ -139,8 +139,7 @@ fn a_node_placed_above_every_certificate_it_holds_fetches_one_after_a_view() {
     // chain is behind from view 2, and no request goes out within that view.
     let job = certificate_verification(&effects).expect("the carried certificate is verified");
     let rejected = machine.verify(&job, false, Until::CursorAdvance);
-    let mut effects = rejected.capabilities().to_vec();
-    effects.extend(machine.drain_persisting(rejected));
+    let effects = machine.drain_persisting(rejected);
     assert!(certificate_request(&effects).is_none());
 
     // A view later the chain is still behind, so the node asks peers for a certificate above its
@@ -148,13 +147,18 @@ fn a_node_placed_above_every_certificate_it_holds_fetches_one_after_a_view() {
     let nullification = symbolic_nullification(&machine, View::new(2), 7);
     let verification = observe(&mut machine, Artifact::Nullification(nullification));
     let exited = machine.verify(&verification, true, Until::CursorAdvance);
-    let mut effects = exited.capabilities().to_vec();
-    effects.extend(machine.drain_persisting(exited));
+    let effects = machine.drain_persisting(exited);
     assert_eq!(machine.durable.state.view, View::new(3));
     let request = certificate_request(&effects).expect("the behind chain is requested");
     assert_eq!(request.chain(), CHAIN);
     assert_eq!(request.after(), Height::zero());
 
+    (machine, header, request)
+}
+
+#[test]
+fn a_node_placed_above_every_certificate_it_holds_fetches_one_after_a_view() {
+    let (mut machine, header, request) = open_request();
     // The fetched certificate is admitted like any other; once it is verified and durable, the
     // chain is no longer behind and the request is retired.
     let completed = machine
@@ -167,8 +171,7 @@ fn a_node_placed_above_every_certificate_it_holds_fetches_one_after_a_view() {
     let verification = certificate_verification(completed.capabilities())
         .expect("the fetched certificate is verified");
     let verified = machine.verify(&verification, true, Until::CursorAdvance);
-    let mut effects = verified.capabilities().to_vec();
-    effects.extend(machine.drain_persisting(verified));
+    let effects = machine.drain_persisting(verified);
     assert_eq!(
         machine.durable.state.certified_height(CHAIN),
         Some(header.height())
@@ -191,4 +194,121 @@ fn a_fetched_certificate_must_answer_the_open_request() {
         )))
         .unwrap();
     assert!(step.capabilities().is_empty());
+}
+
+#[test]
+fn a_fetched_certificate_waits_for_verification_capacity_without_refetching() {
+    let (mut machine, header, request) = open_request();
+    // Of three slots, one is reserved for view proofs and one for view messages.
+    let vote = no_vote(&machine, View::new(3), 1);
+    let busy = observe(&mut machine, Artifact::NoVote(vote));
+    let certificate = symbolic_da_certificate(header.clone(), 2);
+    let complete =
+        || Input::CertificateResolved(CertificateCompletion::new(request, certificate.clone()));
+    let step = machine.step(complete()).unwrap();
+    let held = machine.settle(step, Until::Quiesce);
+    assert!(
+        held.capabilities()
+            .iter()
+            .all(|effect| !matches!(effect, Capability::Verify(_) | Capability::Resolver(_)))
+    );
+    assert_eq!(machine.resolution.certificate_job(CHAIN), Some(request));
+
+    let resumed = machine.verify(&busy, false, Until::Quiesce);
+    assert!(certificate_request(resumed.capabilities()).is_none());
+    let verification = certificate_verification(resumed.capabilities()).unwrap();
+    assert_eq!(verification.items().len(), 1);
+    assert_eq!(
+        verification.items()[0].shared_artifact().as_ref(),
+        &Artifact::DaCertificate(certificate.clone())
+    );
+    assert_eq!(machine.inspect().verification_jobs().len(), 1);
+    assert!(machine.step(complete()).unwrap().capabilities().is_empty());
+    let verified = machine.verify(&verification, true, Until::Quiesce);
+    let effects = machine.drain_persisting(verified);
+    assert_eq!(
+        machine.durable.state.certified_height(CHAIN),
+        Some(header.height())
+    );
+    assert_eq!(machine.resolution.certificate_job(CHAIN), None);
+    assert!(certificate_request(&effects).is_none());
+    assert_eq!(
+        effects
+            .iter()
+            .filter(|effect| matches!(effect,
+        Capability::Resolver(ResolverCommand::CancelCertificate(job)) if *job == request))
+            .count(),
+        1
+    );
+    assert!(machine.step(complete()).unwrap().capabilities().is_empty());
+    assert!(machine.inspect().verification_jobs().is_empty());
+}
+
+#[test]
+fn a_fetched_copy_joins_pending_verification_and_rejects_an_invalid_answer() {
+    let (mut machine, header, request) = open_request();
+    let certificate = symbolic_da_certificate(header, 2);
+    let pending = observe(&mut machine, Artifact::DaCertificate(certificate.clone()));
+    let copy = machine
+        .step(Input::CertificateResolved(CertificateCompletion::new(
+            request,
+            certificate,
+        )))
+        .unwrap();
+    assert!(certificate_verification(copy.capabilities()).is_none());
+    assert_eq!(machine.inspect().verification_jobs().len(), 1);
+    let rejected = machine.verify(&pending, false, Until::Quiesce);
+    assert!(rejected.capabilities().iter().any(|effect| matches!(effect,
+        Capability::Resolver(ResolverCommand::RejectCertificate(job)) if *job == request)));
+    let replacement = certificate_request(rejected.capabilities()).unwrap();
+    assert_ne!(replacement, request);
+    assert_eq!(replacement.chain(), CHAIN);
+}
+
+#[test]
+fn a_ready_gossip_copy_retires_the_exact_certificate_request() {
+    let (mut machine, header, request) = open_request();
+    let certificate = symbolic_da_certificate(header, 2);
+    let pending = observe(&mut machine, Artifact::DaCertificate(certificate.clone()));
+    let _ = machine.verify(&pending, true, Until::Step);
+    // Before driving the durable advance, the answer is already in the ready set.
+    assert_eq!(machine.resolution.certificate_job(CHAIN), Some(request));
+    let copy = machine
+        .step(Input::CertificateResolved(CertificateCompletion::new(
+            request,
+            certificate,
+        )))
+        .unwrap();
+    assert_eq!(machine.resolution.certificate_job(CHAIN), None);
+    let effects = machine.drain_persisting(copy);
+    assert!(certificate_verification(&effects).is_none());
+    assert!(certificate_request(&effects).is_none());
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Capability::Resolver(ResolverCommand::CancelCertificate(job)) if *job == request)));
+}
+
+#[test]
+fn an_out_of_epoch_certificate_is_rejected_before_verification() {
+    let (mut machine, header, request) = open_request();
+    let other = TransactionBlockHeader::new(
+        Epoch::new(header.epoch().get() + 1),
+        CHAIN,
+        header.height(),
+        header.parent(),
+        header.body_digest(),
+    )
+    .unwrap();
+    let step = machine
+        .step(Input::CertificateResolved(CertificateCompletion::new(
+            request,
+            symbolic_da_certificate(other, 2),
+        )))
+        .unwrap();
+    let effects = machine.drain_persisting(step);
+    assert!(certificate_verification(&effects).is_none());
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Capability::Resolver(ResolverCommand::RejectCertificate(job)) if *job == request)));
+    let next = certificate_request(&effects).expect("invalid peer response is retried");
+    assert_ne!(next, request);
+    assert_eq!(next.chain(), CHAIN);
 }
