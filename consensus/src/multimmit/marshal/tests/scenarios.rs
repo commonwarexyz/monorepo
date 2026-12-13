@@ -1,8 +1,17 @@
 //! End-to-end scenarios.
 
 use super::harness::*;
-use crate::multimmit::marshal::{Error, OutputIndex};
-use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _};
+use crate::{
+    Reporter as _,
+    multimmit::{
+        marshal::{Error, OutputIndex},
+        testing::metric_total,
+        types::Activity,
+    },
+};
+use commonware_cryptography::Sha256;
+use commonware_runtime::{Metrics as _, Runner as _, Spawner as _, Supervisor as _};
+use commonware_utils::NZU64;
 use std::{
     sync::{
         Arc,
@@ -432,6 +441,90 @@ fn a_node_without_a_consensus_feed_catches_up_through_peer_proofs() {
             stream(&harness.applications[1].delivered()),
             numbered(first + 1, &expected[first as usize..])
         );
+    });
+}
+
+#[test]
+fn pruning_overtakes_cold_local_reads_without_starting_peer_fetches() {
+    runner(63).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 63, 1).await;
+        harness.limits.blocks_per_segment = NZU64!(1);
+        harness.limits.proofs_per_segment = NZU64!(1);
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        for view in 0..3 {
+            harness.script.certify([1, 1]);
+            harness.script.stage(&mailbox, view).await;
+            harness.script.prove(&mailbox, view);
+        }
+        harness
+            .wait_progress(0, |p| p.acknowledged.get() == 6)
+            .await;
+        assert_eq!(wait_floor(&mut harness, &mailbox, 4).await, 4);
+        harness.crash(0).await;
+        drop(mailbox);
+        harness.start(0).await;
+        let mut mailbox = harness.mailbox(0);
+        for tip in &harness.script.tips[3] {
+            let _ = mailbox.report(Activity::CertificateRecorded {
+                certified: *tip,
+                released: tip.height(),
+            });
+        }
+        harness.settle(Duration::from_millis(20)).await;
+        let opens = harness.nodes[0].as_ref().unwrap().opens.clone();
+        let cut = OutputIndex::new(4);
+        // Cancel while reading the cut, before a progress write can own the prune.
+        let gate = opens.arm();
+        let mut canceled = Box::pin(mailbox.prune(cut));
+        assert!(futures::poll!(&mut canceled).is_pending());
+        gate.blocked.await.unwrap();
+        drop(canceled);
+        gate.release.send(()).unwrap();
+        harness.settle(Duration::from_millis(20)).await;
+        assert!(mailbox.progress().await.unwrap().floor.is_none());
+
+        let first = &harness.script.views[0];
+        let block = first.blocks[0][0].reference();
+        let id = first.lqc.id::<Sha256>();
+        let before = metric_total(&context.encode(), "ledger_fetches_total");
+        let body = opens.arm();
+        let mut get = Box::pin(mailbox.get_block(block));
+        assert!(futures::poll!(&mut get).is_pending());
+        body.blocked.await.unwrap();
+        let mut fetch = Box::pin(mailbox.fetch_block(block));
+        assert!(futures::poll!(&mut fetch).is_pending());
+        let proof = opens.arm();
+        let mut certificate = Box::pin(mailbox.get_certificate(id));
+        assert!(futures::poll!(&mut certificate).is_pending());
+        proof.blocked.await.unwrap();
+
+        // Keep a new proof queued for append across the older prune. Its local
+        // lookup must still succeed before the proof has an index entry.
+        let fresh = Arc::clone(&harness.script.certify([1, 1]).lqc);
+        let append = opens.arm();
+        harness.script.prove(&mailbox, 3);
+        append.blocked.await.unwrap();
+        mailbox.prune(cut).await.unwrap();
+        assert_eq!(get.await.unwrap(), None);
+        assert!(matches!(fetch.await, Err(Error::Rejected(_))));
+        assert_eq!(certificate.await.unwrap(), None);
+        assert_eq!(
+            mailbox.get_certificate(fresh.id::<Sha256>()).await.unwrap(),
+            Some(fresh)
+        );
+        assert_eq!(
+            metric_total(&context.encode(), "ledger_fetches_total"),
+            before
+        );
+        assert_eq!(metric_total(&context.encode(), "resolver_fetch_pending"), 0);
+        assert_eq!(metric_total(&context.encode(), "resolver_fetch_active"), 0);
+        body.release.send(()).unwrap();
+        proof.release.send(()).unwrap();
+        append.release.send(()).unwrap();
+        harness.settle(Duration::from_millis(20)).await;
+        assert!(mailbox.get_block(block).await.unwrap().is_none());
+        assert!(mailbox.get_certificate(id).await.unwrap().is_none());
     });
 }
 

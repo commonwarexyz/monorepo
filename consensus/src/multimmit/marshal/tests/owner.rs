@@ -17,7 +17,10 @@ use commonware_actor::Feedback;
 use commonware_codec::EncodeSize as _;
 use commonware_cryptography::Sha256;
 use commonware_resolver::{Consumer as _, Delivery, Outcome, p2p::Producer as _};
-use commonware_runtime::{Clock as _, Runner as _, Spawner as _, Supervisor as _};
+use commonware_runtime::{
+    Clock as _, Metrics as _, Runner as _, Spawner as _, Supervisor as _,
+    telemetry::metrics::metric_sum,
+};
 use commonware_utils::{NZUsize, channel::mpsc, vec::NonEmptyVec};
 use std::{
     num::NonZeroU16,
@@ -395,6 +398,70 @@ fn restart_reclaims_saturated_custody_fetch_and_waiter_slots() {
 }
 
 #[test]
+fn invalid_certificate_retries_follow_the_last_live_caller() {
+    for replace in [false, true] {
+        runner(61).start(|context| async move {
+            let mut harness = Harness::new(context.child("harness"), 61, 3).await;
+            harness.limits.max_serving = NZUsize!(1);
+            let expected = harness.script.certify([1, 0]).lqc.clone();
+            let id = expected.id::<Sha256>();
+            harness.start(0).await;
+            harness.start(1).await;
+            let holder = harness.mailbox(0);
+            harness.script.stage(&holder, 0).await;
+            harness.script.prove(&holder, 0);
+            harness.wait_delivered(0, 1).await;
+
+            let client = harness.mailbox(1);
+            let gate = harness.nodes[1].as_ref().unwrap().verifier.clone();
+            let release = gate.pause();
+            let mut first = Box::pin(client.fetch_certificate(id));
+            assert!(futures::poll!(&mut first).is_pending());
+            while gate.started() == 0 {
+                harness.settle(Duration::from_millis(5)).await;
+            }
+            // Only the first peer could have served the response now under verification.
+            if replace {
+                harness.start(2).await;
+                let peer = harness.mailbox(2);
+                harness.script.stage(&peer, 0).await;
+                harness.script.prove(&peer, 0);
+                harness.wait_delivered(2, 1).await;
+            }
+            let cancellations = || {
+                metric_sum(
+                    &context.encode(),
+                    "resolver_cancel_total",
+                    &[("status", "Success")],
+                ) as u64
+            };
+            let canceled = cancellations();
+            assert_eq!(counter(&context, "ledger_certificate_verifications"), 1);
+            drop(first);
+            let mut second = Box::pin(client.fetch_certificate(id));
+            if replace {
+                assert!(futures::poll!(&mut second).is_pending());
+                client.progress().await.unwrap();
+            }
+            assert_eq!(gate.started(), 1);
+            release.send(Err(Rejected)).unwrap();
+            if replace {
+                assert_eq!(second.await.unwrap(), expected);
+            }
+            harness.settle(Duration::from_millis(150)).await;
+            assert_eq!(gate.started(), 1 + usize::from(replace));
+            assert_eq!(counter(&context, "ledger_invalid_responses_total"), 1);
+            assert_eq!(counter(&context, "ledger_certificate_verifications"), 0);
+            if !replace {
+                assert_eq!(cancellations(), canceled + 1);
+                assert_eq!(counter(&context, "resolver_fetch_active"), 0);
+                assert_eq!(counter(&context, "resolver_fetch_pending"), 0);
+            }
+        });
+    }
+}
+
+#[test]
 fn a_replacement_caller_joins_the_running_certificate_verification() {
     runner(51).start(|context| async move {
         let mut harness = Harness::new(context, 51, 2).await;
@@ -418,7 +485,7 @@ fn a_replacement_caller_joins_the_running_certificate_verification() {
         assert!(futures::poll!(&mut second).is_pending());
         harness.settle(Duration::from_millis(200)).await;
         assert_eq!(node.verifier.started(), 1);
-        release.send(()).unwrap();
+        release.send(Ok(())).unwrap();
         assert_eq!(second.await.unwrap().id::<Sha256>(), id);
     });
 }
