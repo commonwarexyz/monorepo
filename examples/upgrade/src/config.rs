@@ -226,11 +226,7 @@ impl Plan {
 
     /// Returns the marshal dissemination mode `epoch` runs under.
     pub const fn dissemination(&self, epoch: Epoch) -> Dissemination {
-        if epoch.get() < self.ml_dsa_epoch.get() {
-            Dissemination::Standard
-        } else {
-            Dissemination::Coding
-        }
+        self.era(epoch).dissemination()
     }
 
     /// Returns the peer sets a node registers when it enters `epoch`, as the id of each set and

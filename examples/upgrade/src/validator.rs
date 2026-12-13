@@ -189,6 +189,7 @@ where
     let epochs = Epochs::init(
         context.child("epochs"),
         format!("{partition_prefix}-epochs"),
+        page_cache.clone(),
     )
     .await;
 

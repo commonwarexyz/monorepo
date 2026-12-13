@@ -87,6 +87,7 @@ pub use committees::{Certificate, Kind as Committee, Verifier};
 ///   records         CUPS V0       CUPS V1       CUPS V1       CUPS V1       CUPS V1
 ///   certificates    BLS12-381     ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'
 ///   committee       Classical     MlDsa         FnDsa         Rekeyed       Rekeyed
+///   dissemination   Standard      Coding        Coding        Coding        Coding
 /// ```
 ///
 /// `FN-DSA-512'` is the second FN-DSA-512 key of each node. `Rekeyed` changes the keys and keeps
@@ -136,6 +137,14 @@ impl Era {
         }
     }
 
+    /// Returns the marshal dissemination mode of this era.
+    pub const fn dissemination(self) -> Dissemination {
+        match self {
+            Self::Classical => Dissemination::Standard,
+            Self::MlDsa | Self::FnDsa | Self::Rekeyed | Self::MlKem1024 => Dissemination::Coding,
+        }
+    }
+
     /// Encodes this era as a byte for durable storage.
     pub const fn to_u8(self) -> u8 {
         match self {
@@ -173,25 +182,6 @@ pub enum Dissemination {
     Standard,
     /// Erasure-coded shard dissemination via `marshal::coding`.
     Coding,
-}
-
-impl Dissemination {
-    /// Encodes this mode as a byte for durable storage.
-    pub const fn to_u8(self) -> u8 {
-        match self {
-            Self::Standard => 0,
-            Self::Coding => 1,
-        }
-    }
-
-    /// Decodes a mode from its stored byte representation.
-    pub const fn from_u8(byte: u8) -> Option<Self> {
-        match byte {
-            0 => Some(Self::Standard),
-            1 => Some(Self::Coding),
-            _ => None,
-        }
-    }
 }
 
 /// Supplies marshal with the verifier of each epoch: one constant provider for each
@@ -466,6 +456,16 @@ mod tests {
                 Committee::FnDsa,
                 Committee::Rekeyed,
                 Committee::Rekeyed,
+            ]
+        );
+        assert_eq!(
+            Era::ALL.map(Era::dissemination),
+            [
+                Dissemination::Standard,
+                Dissemination::Coding,
+                Dissemination::Coding,
+                Dissemination::Coding,
+                Dissemination::Coding,
             ]
         );
     }

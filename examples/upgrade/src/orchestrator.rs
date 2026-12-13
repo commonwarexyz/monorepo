@@ -16,7 +16,7 @@
 //!                   coding_marshal.set_anchor(anchor(B_H))   durable anchor at H, closes epoch e
 //!                        |
 //!                        v
-//!                   epochs.name(e + 1, era, coding)          disk + coding marshal's schedule
+//!                   epochs.name(e + 1, era)                  disk + coding marshal's schedule
 //!                        |
 //!                        v
 //!                   register peer sets -> start engine(e + 1) -> stop engine(e)
@@ -193,7 +193,7 @@ pub struct Config<E: Clock + Metrics + Storage> {
     /// Schemes the local node votes with.
     pub schemes: Schemes,
 
-    /// Names the era and dissemination mode of each epoch the node enters, for both marshals.
+    /// Names the era of each epoch the node enters, for both marshals.
     pub epochs: Epochs<E>,
 
     /// Registers peer sets with the network and blocks peers for the engines.
@@ -567,6 +567,7 @@ where
     where
         S: Sender<Name = PublicKey>,
     {
+        let plan = self.network.plan;
         let starts_here = delivered.is_none();
         let (prev_dissemination, boundary) = match delivered {
             Some(pair) => pair,
@@ -583,10 +584,7 @@ where
                     )
                 }
                 Some(previous) => {
-                    let prev_dissemination = self
-                        .epochs
-                        .dissemination(previous)
-                        .expect("previous epoch must be recorded before entering the next");
+                    let prev_dissemination = plan.dissemination(previous);
                     let parent_height = epocher
                         .last(previous)
                         .expect("epocher must cover every epoch");
@@ -600,9 +598,8 @@ where
             },
         };
 
-        let plan = self.network.plan;
         let era = plan.era(epoch);
-        let dissemination = plan.dissemination(epoch);
+        let dissemination = era.dissemination();
 
         // Find the block the engine of a coding epoch starts from. In the first coding epoch it
         // is an anchor, installed before the epoch is named in the schedule of the coding
@@ -634,8 +631,8 @@ where
             }
         };
 
-        // Persist the epoch's era and dissemination mode before starting its engine.
-        self.epochs.name(epoch, era, dissemination).await;
+        // Persist the epoch's era before starting its engine.
+        self.epochs.name(epoch, era).await;
 
         // Register the peer sets of the epoch in the order `Plan::peer_sets` returns them. A
         // node that starts here tracks nothing yet, so it registers every set it would track
