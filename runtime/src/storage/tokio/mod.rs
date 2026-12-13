@@ -80,14 +80,15 @@ impl Config {
 /// successor [Storage::new] on the same directory waits for their closes. A panic in a removal
 /// batch is reported through its [Removal] as [Error::Closed].
 ///
-/// A handle left open on a removed blob keeps the blob's space until its last drop, which leaves
-/// the close to a thread of this storage instance rather than the dropping thread. A successor
-/// [Storage::new] waits for those closes as well.
+/// A handle left open on a removed blob keeps the blob's space until its last drop. Dropping a
+/// blob's last handle leaves its close to a thread of this storage instance rather than the
+/// dropping thread, and a successor [Storage::new] waits for those closes as well.
 ///
 /// # Shutdown
 ///
 /// Directory work submitted before the runtime shuts down finishes before shutdown completes,
-/// including the closes that follow removals.
+/// including the closes that follow removals. Closes left to the storage instance's thread can
+/// finish after shutdown, and a successor [Storage::new] still waits for them.
 #[derive(Clone)]
 pub struct Storage {
     /// Orders each partition's namespace operations and records partition durability.
@@ -96,7 +97,7 @@ pub struct Storage {
     cfg: Config,
     /// Directory exclusion also retained by opened files and dispatched blocking operations.
     hold: Arc<Hold>,
-    /// Closes the files of blobs whose last handle dropped after their removal.
+    /// Closes the files of dropped blobs.
     closer: Closer,
     /// The live open of each blob and the debt its dropped handles left behind.
     pending: Arc<Pending>,
