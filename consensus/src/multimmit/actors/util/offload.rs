@@ -206,7 +206,8 @@ mod tests {
     // and the deterministic runtime would report a stall while its only task waits on rayon.
     #[test]
     fn blocked_work_keeps_the_async_executor_serviceable() {
-        let runner = tokio::Runner::new(tokio::Config::default().with_worker_threads(1));
+        let runner =
+            tokio::Runner::new(tokio::Config::default().with_worker_threads(NonZeroUsize::MIN));
         runner.start(|context| async move {
             let probe = Arc::new(ServiceProbe::default());
             let observer = {
