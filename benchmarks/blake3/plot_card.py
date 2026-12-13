@@ -77,12 +77,12 @@ def render_svg(data: dict, subtitle: str) -> str:
     colors = ["#2424d4", "#b8bdc7", "#646b79"]
     blue, ink, muted, line = colors[0], "#11131a", "#454b58", "#d7dce4"
     cases = [
-        ("64 B",          "1-core short",   "64 B"),
-        ("BMT Node",      "64 B 2-part",    "BMT Node"),
-        ("16 MiB",        "1-core stream",  "16 MiB"),
-        ("XOF 16 KiB",    "1-core XOF",     "XOF 16 KiB"),
-        ("Batch 64×32 B", "1-core batched", "Batch 64x32 B"),
-        ("8-Core 16 MiB", "8-thread pool",  "8-Core 16 MiB"),
+        ("64 B",          None,             "64 B"),
+        ("BMT Node",      "64 B, 2 parts",  "BMT Node"),
+        ("16 MiB",        None,             "16 MiB"),
+        ("XOF 16 KiB",    None,             "XOF 16 KiB"),
+        ("Batch 64×32 B", None,             "Batch 64x32 B"),
+        ("8-Core 16 MiB", None,             "8-Core 16 MiB"),
     ]
     W, H = 1400, 1024
     pad, x0, pitch, bw = 34, 225, 390, 256
@@ -143,8 +143,11 @@ def render_svg(data: dict, subtitle: str) -> str:
         y = 327 + j * 104
         if j:
             rule(y - 2)
-        text(pad, y + 45, label_main, 20, ink, True)
-        text(pad, y + 70, label_sub, 15.5, muted)
+        if label_sub:
+            text(pad, y + 45, label_main, 20, ink, True)
+            text(pad, y + 70, label_sub, 15.5, muted)
+        else:
+            text(pad, y + 57, label_main, 20, ink, True)
         vals = [data[h][key] for h in hosts]
         scale = bw / max(max(v) for v in vals)
         for i, times in enumerate(vals):
@@ -156,7 +159,7 @@ def render_svg(data: dict, subtitle: str) -> str:
                 text(x + length + 9, top + 15, fmt(value), 17.5, blue if k == 0 else ink, k == 0)
 
     rule(953, ink, 2)
-    text(pad, 992, "5-round median, rustc 1.100.1, 8-core blake3 uses update_rayon", 16.5, muted)
+    text(pad, 992, "Median of 5 rounds per workload on default release builds", 16.5, muted)
     text(W - pad, 992, "Each row uses one time scale across all three CPUs", 16.5, muted, False, "end")
     out.append("</svg>")
     return "\n".join(out) + "\n"
@@ -174,9 +177,9 @@ def main():
     rdir = Path(args.results_dir)
     data = {h: load_host(rdir, h, args.profile) for h in ("c8a", "c6a", "c8g")}
     subtitle = (
-        "Hash time on AWS (default release, runtime SIMD)"
+        "Hash time on AWS"
         if args.profile == "portable"
-        else "Hash time on AWS (-C target-cpu=native)"
+        else "Hash time on AWS (target-cpu=native)"
     )
     svg = render_svg(data, subtitle)
     Path(args.svg).write_text(svg, encoding="utf-8")
