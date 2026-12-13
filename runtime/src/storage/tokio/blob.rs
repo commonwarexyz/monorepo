@@ -15,8 +15,6 @@ use commonware_utils::{
     sync::{Mutex, MutexGuard},
 };
 use futures::{StreamExt as _, stream};
-#[cfg(test)]
-use std::sync::mpsc;
 use std::{
     fs::File,
     io::IoSlice,
@@ -27,6 +25,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+#[cfg(test)]
+use std::{sync::mpsc, thread};
 use tokio::task;
 
 cfg_if! {
@@ -90,14 +90,50 @@ impl Cache {
     }
 }
 
-/// A blob's file with the writes no completed sync covers.
+/// Field order keeps the directory hold until both descriptors close.
 ///
-/// Every operation retains the file, carrying the directory hold into the blocking pool and
-/// keeping the open's settlement pending until the operation finishes. Dropping the last
-/// reference performs no I/O: it records what the open left unflushed for the next open of the
-/// blob to establish before that open returns.
-struct Shared {
+/// ```text
+/// direct -> buffered file -> directory hold
+/// ```
+struct Files {
+    /// Read-only `O_DIRECT` descriptor on the same inode, opened through
+    /// [crate::storage::open_direct] by the first uncached read that needs it and kept for the life
+    /// of the open. `None` once the filesystem has rejected direct I/O on this file, and empty
+    /// until an open succeeds or is rejected.
+    #[cfg(target_os = "linux")]
+    direct: once_cell::sync::OnceCell<Option<File>>,
     file: Held,
+    #[cfg(test)]
+    closed: Closed,
+}
+
+impl Deref for Files {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.file
+    }
+}
+
+/// Reports the thread that dropped it, after the fields declared before it.
+#[cfg(test)]
+#[derive(Default)]
+struct Closed(Mutex<Option<oneshot::Sender<thread::ThreadId>>>);
+
+#[cfg(test)]
+impl Drop for Closed {
+    fn drop(&mut self) {
+        if let Some(closed) = self.0.get_mut().take() {
+            let _ = closed.send(thread::current().id());
+        }
+    }
+}
+
+/// Every operation retains the open until its I/O and durability accounting finish.
+/// The next open establishes any outstanding mutations before returning.
+struct Shared {
+    /// Taken only in `drop`, when closing can free an unlinked file's blocks.
+    files: Option<Files>,
     tracker: Tracker,
     durability: Mutex<()>,
     pending: Arc<Pending>,
@@ -107,12 +143,8 @@ struct Shared {
     /// Whether the kernel and filesystem may support `RWF_DONTCACHE`.
     /// Cleared on the first EOPNOTSUPP to avoid probing on every hinted I/O operation.
     dont_cache_supported: AtomicBool,
-    /// Read-only `O_DIRECT` descriptor on the same inode, opened through
-    /// [crate::storage::open_direct] by the first uncached read that needs it and kept for the life
-    /// of the open. `None` once the filesystem has rejected direct I/O on this file, and empty
-    /// until an open succeeds or is rejected.
-    #[cfg(target_os = "linux")]
-    direct: once_cell::sync::OnceCell<Option<File>>,
+    /// The opening runtime takes the last close unless the open failed to reach its caller.
+    runtime: Option<tokio::runtime::Handle>,
     #[cfg(test)]
     test: Hooks,
 }
@@ -154,24 +186,31 @@ impl Shared {
 }
 
 impl Deref for Shared {
-    type Target = File;
+    type Target = Files;
 
-    fn deref(&self) -> &File {
-        &self.file
+    fn deref(&self) -> &Files {
+        self.files.as_ref().expect("files are present until drop")
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        let Some(sender) = self.promise.take() else {
-            return;
-        };
-        self.pending.settle(
-            &self.key,
-            sender,
-            self.tracker.is_dirty(),
-            self.tracker.failure(),
-        );
+        // Publish the outcome before handing the descriptors to the blocking pool.
+        if let Some(sender) = self.promise.take() {
+            self.pending.settle(
+                &self.key,
+                sender,
+                self.tracker.is_dirty(),
+                self.tracker.failure(),
+            );
+        }
+
+        // A partition removal can unlink the file before it forgets the name.
+        // Even an open that settled above can free the file's blocks on its last close.
+        if let Some(runtime) = &self.runtime {
+            let files = self.files.take();
+            runtime.spawn_blocking(move || drop(files));
+        }
     }
 }
 
@@ -259,6 +298,12 @@ impl Drop for Blob {
 }
 
 impl Blob {
+    /// Close an undelivered open on its blocking worker before it takes another job.
+    pub(super) fn discard(mut self) {
+        let shared = Arc::get_mut(&mut self.shared).expect("undelivered blob has a single owner");
+        shared.runtime = None;
+    }
+
     /// Establish what the settled predecessor left unflushed, then read the captured file's
     /// length. A failed flush is retained until the name is removed or recreated.
     pub(super) async fn complete(&self) -> Result<u64, Error> {
@@ -292,15 +337,20 @@ impl Blob {
         generation: Arc<Generation>,
     ) -> Self {
         let shared = Arc::new(Shared {
-            file: Held::new(file, hold),
+            files: Some(Files {
+                #[cfg(target_os = "linux")]
+                direct: once_cell::sync::OnceCell::new(),
+                file: Held::new(file, hold),
+                #[cfg(test)]
+                closed: Closed::default(),
+            }),
             tracker: Tracker::default(),
             durability: Mutex::new(()),
             pending: generation.pending.clone(),
             key: generation.key.clone(),
             promise: OnceLock::new(),
             dont_cache_supported: AtomicBool::new(true),
-            #[cfg(target_os = "linux")]
-            direct: once_cell::sync::OnceCell::new(),
+            runtime: tokio::runtime::Handle::try_current().ok(),
             #[cfg(test)]
             test: Hooks::default(),
         });
@@ -900,7 +950,7 @@ mod tests {
         },
     };
     use futures::{FutureExt as _, TryStreamExt as _};
-    use std::{env, ops::RangeInclusive, path::PathBuf, process, sync::mpsc};
+    use std::{env, ops::RangeInclusive, path::PathBuf, process, time::Duration};
     #[cfg(target_os = "linux")]
     use std::{os::unix::fs::OpenOptionsExt as _, path::Path};
 
@@ -2331,6 +2381,138 @@ mod tests {
         drop(blob);
         drop(storage);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn close_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+    }
+
+    async fn removed_blob(storage: &Storage) -> Blob {
+        let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+        storage.remove("partition", Some(b"blob")).await.unwrap();
+        blob
+    }
+
+    /// Report the thread that closes `blob`'s files, once they and their hold have closed.
+    fn closing(blob: &Blob) -> oneshot::Receiver<thread::ThreadId> {
+        let (closed, closing) = oneshot::channel();
+        *blob.shared.closed.0.lock() = Some(closed);
+        closing
+    }
+
+    /// A partition can lose its files while their handles still own their names.
+    #[test]
+    fn test_close_during_partition_removal() {
+        let runtime = close_runtime();
+        runtime.block_on(async {
+            let (storage, directory) = storage_for_reopen_test("close_during_remove", Layout::ALL);
+            let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+            let closing = closing(&blob);
+
+            // Hold the only blocking worker between unlink and registry cleanup.
+            let (entered, entering) = oneshot::channel();
+            let (release, gate) = mpsc::channel();
+            *storage.partitions.before_forget.lock() = Some((entered, gate));
+            let mut removal = std::pin::pin!(storage.remove("partition", None));
+            assert!(futures::poll!(&mut removal).is_pending());
+            let worker = entering.await.unwrap();
+            assert!(!directory.join("partition").exists());
+
+            // The last close must wait for the worker even though the name is still registered.
+            drop(blob);
+            release.send(()).unwrap();
+            removal.await.unwrap();
+            assert_eq!(closing.await.unwrap(), worker);
+            std::fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    /// An abandoned fresh open returns its descriptor before the worker takes the next job.
+    #[test]
+    fn test_close_cancelled_open() {
+        let runtime = close_runtime();
+        runtime.block_on(async {
+            let (storage, directory) = storage_for_reopen_test("cancelled_close", Layout::ALL);
+
+            // Cancel the open behind a busy worker and queue an observer immediately after it.
+            let (release, released) = mpsc::channel();
+            task::spawn_blocking(move || released.recv().unwrap());
+            assert!(storage.open("partition", b"blob").now_or_never().is_none());
+            let hold = Arc::downgrade(&storage.hold);
+            let next = task::spawn_blocking(move || hold.strong_count());
+            release.send(()).unwrap();
+
+            // Only storage itself should still hold the directory.
+            let owners = next.await.unwrap();
+            assert!(directory.join("partition").join(hex(b"blob")).exists());
+            drop(storage);
+            std::fs::remove_dir_all(directory).unwrap();
+            assert_eq!(owners, 1);
+        });
+    }
+
+    /// Rejecting a job drops its last blob handle, which submits a close to the same
+    /// pool. Tokio must release the pool lock before dropping the job.
+    #[test]
+    fn test_close_in_rejected_job() {
+        let runtime = close_runtime();
+        let (storage, directory) = storage_for_reopen_test("rejected_close", Layout::ALL);
+        let blob = runtime.block_on(removed_blob(&storage));
+        let hold = Arc::downgrade(&storage.hold);
+        let handle = runtime.handle().clone();
+        drop(storage);
+        drop(runtime);
+
+        // Bound the wait in case rejecting the job deadlocks the submitting thread.
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            drop(handle.spawn_blocking(move || drop(blob)));
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rejecting a job must release its blob");
+        assert!(hold.upgrade().is_none());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A burst of last drops leaves every removed file for the blocking pool.
+    #[test]
+    fn test_last_drop_closes_file_on_blocking_pool() {
+        let runtime = close_runtime();
+        runtime.block_on(async {
+            let (storage, directory) =
+                storage_for_reopen_test("close_on_blocking_pool", Layout::ALL);
+            let mut blobs = Vec::new();
+            let mut closes = Vec::new();
+            for _ in 0..17 {
+                let blob = removed_blob(&storage).await;
+                closes.push(closing(&blob));
+                blobs.push(blob);
+            }
+
+            // Keep the only blocking worker busy while dropping blobs outside and inside Tokio.
+            let (release, released) = mpsc::channel();
+            let worker = task::spawn_blocking(move || {
+                released.recv().unwrap();
+                thread::current().id()
+            });
+            let last = blobs.pop().unwrap();
+            thread::spawn(move || drop(blobs)).join().unwrap();
+            drop(last);
+
+            // Every close must run on that worker, including the last one in the burst.
+            release.send(()).unwrap();
+            let worker = worker.await.unwrap();
+            for closing in closes {
+                assert_eq!(closing.await.unwrap(), worker);
+            }
+            drop(storage);
+            std::fs::remove_dir_all(directory).unwrap();
+        });
     }
 
     /// Pauses before panicking as the write releases its first buffer.

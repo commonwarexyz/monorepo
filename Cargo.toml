@@ -53,6 +53,8 @@ members = [
     "consensus/fuzz",
     "cryptography/fuzz",
     "cryptography/curve25519/fuzz",
+    "cryptography/ml-dsa/fuzz",
+    "cryptography/ml-kem/fuzz",
     "math/fuzz",
     "p2p/fuzz",
     "parallel/fuzz",
@@ -248,7 +250,7 @@ sysinfo = "0.39.6"
 tempfile = "3.27.0"
 thiserror = { version = "2.0.18", default-features = false }
 tikv-jemallocator = "0.7.0"
-tokio = "1.52.3"
+tokio = "1.54.2"
 toml = "1.1.3"
 tracing = "0.1.44"
 tracing-opentelemetry = "0.33.0"

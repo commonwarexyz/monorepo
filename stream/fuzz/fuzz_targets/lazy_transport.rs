@@ -8,6 +8,7 @@ use commonware_stream::{
     sake::{self, Sake, X25519},
     utils::Timeout,
 };
+use commonware_utils::NZDuration;
 use futures::executor::block_on;
 use libfuzzer_sys::fuzz_target;
 use std::{cell::RefCell, time::Duration};
@@ -51,7 +52,7 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
             },
             cups,
         );
-        let dialer_handshake = Timeout::new(dialer_handshake, Duration::from_secs(2));
+        let dialer_handshake = Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(2)));
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(
             Sake {
@@ -63,7 +64,8 @@ fn connect(sake: sake::Version, cups: cups::Version) -> TransportPair {
             },
             cups,
         );
-        let listener_handshake = Timeout::new(listener_handshake, Duration::from_secs(2));
+        let listener_handshake =
+            Timeout::new(listener_handshake, NZDuration!(Duration::from_secs(2)));
 
         let listener_handle = context.child("listener").spawn(move |context| async move {
             listener_handshake

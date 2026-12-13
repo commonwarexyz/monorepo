@@ -92,7 +92,7 @@ use commonware_runtime::{
 };
 use commonware_storage::{archive::prunable, translator::TwoCap};
 use commonware_utils::{
-    NZUsize, NonZeroDuration, TryCollect,
+    NZDuration, NZUsize, NonZeroDuration, TryCollect,
     channel::{fallible::OneshotExt, oneshot},
     ordered::Set,
     sequence::Unit,
@@ -682,9 +682,9 @@ where
                 replay_buffer,
                 write_buffer,
                 page_cache,
-                leader_timeout: Duration::from_secs(1),
+                leader_timeout: NZDuration!(Duration::from_secs(1)),
                 certification_timeout: Duration::from_secs(2),
-                timeout_retry: Duration::from_millis(500),
+                timeout_retry: NZDuration!(Duration::from_millis(500)),
                 view_retention: ViewDelta::new(10),
                 skip: SkipPolicy::Enabled {
                     timeout: Duration::from_secs(5),

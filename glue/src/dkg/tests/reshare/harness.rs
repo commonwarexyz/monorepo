@@ -1437,9 +1437,9 @@ impl EngineDefinition for ReshareEngine {
                     replay_buffer: IO_BUFFER_SIZE,
                     write_buffer: IO_BUFFER_SIZE,
                     page_cache: page_cache.clone(),
-                    leader_timeout: Duration::from_secs(1),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
                     certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_millis(500),
+                    timeout_retry: NZDuration!(Duration::from_millis(500)),
                     fetch_timeout: NZDuration!(Duration::from_secs(2)),
                     fetch_retry_delay: Duration::from_secs(2),
                     view_retention: ViewDelta::new(10),
@@ -1761,7 +1761,7 @@ pub(super) fn height_round(height: Height) -> Round {
 pub(super) fn stable_leaders() -> RoundRobin {
     RoundRobin::default().with_term(
         TermLength::new(NZU32!(2)),
-        Duration::from_secs(5),
+        NZDuration!(Duration::from_secs(5)),
         ViewDelta::new(2),
     )
 }

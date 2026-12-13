@@ -225,7 +225,7 @@ mod tests {
             .collect::<Vec<_>>();
         let network = NetworkConfig {
             participants: signers.iter().map(|signer| signer.public_key()).collect(),
-            committee_size: 2,
+            committee_size: NZUsize!(2),
             peers: signers
                 .iter()
                 .enumerate()

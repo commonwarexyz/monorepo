@@ -55,7 +55,7 @@ use commonware_runtime::{
 };
 use commonware_storage::archive::immutable;
 use commonware_utils::{
-    Acknowledgement, Hostname, NZDuration, NZU16, NZU32, NZU64, NZUsize,
+    Acknowledgement, Hostname, NZDuration, NZU8, NZU16, NZU32, NZU64, NZUsize,
     acknowledgement::Exact,
     channel::{fallible::OneshotExt, mpsc, oneshot},
     ordered::Set,
@@ -791,8 +791,8 @@ fn archive_config<C>(
         metadata_partition: format!("{prefix}-{name}-metadata"),
         freezer_table_partition: format!("{prefix}-{name}-freezer-table"),
         freezer_table_initial_size: 64,
-        freezer_table_resize_frequency: 10,
-        freezer_table_resize_chunk_size: 10,
+        freezer_table_resize_frequency: NZU8!(10),
+        freezer_table_resize_chunk_size: NZU32!(10),
         freezer_key_partition: format!("{prefix}-{name}-freezer-key"),
         freezer_key_page_cache: page_cache,
         freezer_value_partition: format!("{prefix}-{name}-freezer-value"),
@@ -815,9 +815,9 @@ pub(crate) fn simplex_config() -> orchestrator::SimplexConfig<TestElector> {
         replay_buffer: NZUsize!(1024),
         write_buffer: NZUsize!(1024),
         page_cache: CacheRef::new(NZU16!(1024), NZUsize!(8)),
-        leader_timeout: Duration::from_millis(100),
+        leader_timeout: NZDuration!(Duration::from_millis(100)),
         certification_timeout: Duration::from_millis(200),
-        timeout_retry: Duration::from_millis(500),
+        timeout_retry: NZDuration!(Duration::from_millis(500)),
         fetch_timeout: NZDuration!(Duration::from_millis(100)),
         fetch_retry_delay: Duration::from_millis(100),
         view_retention: ViewDelta::new(8),
