@@ -54,7 +54,7 @@ fn main() {
         panic!("invalid configuration: {error}");
     }
     let runtime = tokio::Config::new()
-        .with_worker_threads(config.worker_threads.get())
+        .with_worker_threads(config.worker_threads)
         .with_storage_directory(&config.identity.storage_dir);
     tokio::Runner::new(runtime).start(|context| node::run(context, config));
 }
