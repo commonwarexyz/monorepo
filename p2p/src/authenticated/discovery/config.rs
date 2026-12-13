@@ -118,10 +118,17 @@ where
 
     /// Minimum time between connection reservations for a single peer.
     ///
-    /// Must exceed the time the [Config::allowed_handshake_rate_per_ip] and
-    /// [Config::allowed_handshake_rate_per_subnet] of the peers take to replenish one
-    /// handshake, by more than two dials of a peer can differ in the time they take to reach
-    /// it. A peer has then admitted this node again by the time it redials.
+    /// Must be longer than the handshake rate limits of the peers
+    /// ([Config::allowed_handshake_rate_per_ip] and [Config::allowed_handshake_rate_per_subnet])
+    /// take to admit the same address again, with slack on top. A dial that travels slowly
+    /// and the next one that travels fast arrive closer together than they were sent, and
+    /// the gap that is left must still be longer than the rate limit takes:
+    ///
+    /// ```text
+    ///   sent       dial 1 |<--------------- cooldown --------------->| dial 2
+    ///   travels           |-------- slow -------->                   |-> fast
+    ///   arrives                            dial 1 |<------- gap ------>| dial 2
+    /// ```
     pub peer_connection_cooldown: Duration,
 
     /// Maximum number of concurrent handshake attempts allowed.

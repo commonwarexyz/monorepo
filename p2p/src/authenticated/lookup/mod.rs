@@ -157,15 +157,17 @@
 //!
 //! A listener drops a handshake over `allowed_handshake_rate_per_ip` or
 //! `allowed_handshake_rate_per_subnet` without an answer, and the dialer moves to the next pair
-//! as after any failed dial. A node that redials a peer sooner than the peer admits it again
-//! could have every dial of one pair dropped. So `peer_connection_cooldown` must exceed the
-//! replenish interval of the peers' quotas, by more than two dials of a peer can differ in the
-//! time they take to reach it:
+//! as after any failed dial. A node whose dials reach a peer sooner than the peer admits its
+//! address again could have every dial of one pair dropped. So `peer_connection_cooldown`
+//! must be longer than the quotas of the peers take to replenish one handshake, with slack on
+//! top. A dial that travels slowly and the next one that travels fast arrive closer together
+//! than they were sent, and the gap that is left must still be longer than the replenish
+//! interval:
 //!
 //! ```text
-//!   dials of one peer    |------------------ cooldown ------------------|
-//!   the peer's quota        |-- replenish --|......... margin ..........|
-//!                           ^ charged when the dial arrives             ^ admitted again
+//!   sent       dial 1 |<--------------- cooldown --------------->| dial 2
+//!   travels           |-------- slow -------->                   |-> fast
+//!   arrives                            dial 1 |<------- gap ------>| dial 2
 //! ```
 //!
 //! ### A Claim Writes No Tracker State
