@@ -6,7 +6,7 @@ use crate::{
     multimmit::{
         actors::util::Completion,
         scheme::Scheme,
-        types::{BlockRef, CertificateId, CodecConfig, Frontier, Lqc, TipRecord},
+        types::{BlockRef, CertificateId, CodecConfig, Lqc, TipRecord, ensure_canonical_chains},
     },
     types::{Epoch, View},
 };
@@ -242,6 +242,19 @@ impl<S: Scheme, D: Digest> Floor<S, D> {
     pub fn emitted(&self) -> &[BlockRef<D>] {
         &self.emitted
     }
+
+    /// Checks the frontier against the receiving epoch before computing its output index.
+    pub(super) fn checked_index(&self, chains: usize) -> Result<u64, &'static str> {
+        if self.emitted.len() != chains {
+            return Err("emitted frontier has the wrong number of chains");
+        }
+        ensure_canonical_chains(self.emitted.iter().map(BlockRef::chain))
+            .map_err(|_| "emitted frontier is not in chain order")?;
+        self.emitted
+            .iter()
+            .try_fold(0u64, |sum, block| sum.checked_add(block.height().get()))
+            .ok_or("emitted frontier overflows the output index")
+    }
 }
 
 /// A floor's epoch is its anchor's, which the anchor's certificate signs.
@@ -280,25 +293,11 @@ impl<S: Scheme, D: Digest> Read for Floor<S, D> {
         let history = TipRecord::<D>::read_cfg(reader, config)?;
         let emitted =
             Vec::<BlockRef<D>>::read_cfg(reader, &(RangeCfg::exact(config.chains()), ()))?;
-        let emitted = Frontier::new(emitted)
-            .map_err(|_| {
-                CodecError::Invalid(
-                    "consensus::multimmit::marshal::Floor",
-                    "emitted frontier is not in chain order",
-                )
-            })?
-            .into_references();
-        if emitted
-            .iter()
-            .try_fold(0u64, |sum, block| sum.checked_add(block.height().get()))
-            .is_none()
-        {
-            return Err(CodecError::Invalid(
-                "consensus::multimmit::marshal::Floor",
-                "emitted frontier overflows the output index",
-            ));
-        }
-        Ok(Self::new(Arc::new(anchor), Arc::new(history), emitted))
+        let floor = Self::new(Arc::new(anchor), Arc::new(history), emitted);
+        floor.checked_index(config.chains()).map_err(|reason| {
+            CodecError::Invalid("consensus::multimmit::marshal::Floor", reason)
+        })?;
+        Ok(floor)
     }
 }
 
