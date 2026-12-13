@@ -1527,6 +1527,20 @@ mod tests {
                 Ok(false)
             ));
 
+            // The next height still awaits its digest. Its buffered acks expire at the same
+            // boundary, including when the same signer also has an ack in the retained epoch.
+            let next = height.next();
+            let item = Item {
+                height: next,
+                digest: theirs.digest,
+            };
+            let mut buffered = BTreeMap::new();
+            for epoch in [EPOCH, EPOCH.next()] {
+                let ack = Ack::sign(&schemes[1], epoch, item.clone()).unwrap();
+                buffered.insert(epoch, BTreeMap::from([(ack.attestation.signer, ack)]));
+            }
+            engine.pending.insert(next, Pending::Unverified(buffered));
+
             // Once its epoch leaves the retained bounds, its dissent is forgotten.
             engine.epoch = EPOCH.next().next();
             engine.prune_epochs();
@@ -1534,6 +1548,11 @@ mod tests {
                 panic!("height must stay pending");
             };
             assert!(dissent.signers.is_empty());
+            let Some(Pending::Unverified(buffered)) = engine.pending.get(&next) else {
+                panic!("the next height must still await its digest");
+            };
+            assert_eq!(buffered.keys().copied().collect::<Vec<_>>(), [EPOCH.next()]);
+            assert_eq!(buffered[&EPOCH.next()][&Participant::new(1)].item, item);
             assert!(mailbox.get_diverged().await.is_empty());
         });
     }
