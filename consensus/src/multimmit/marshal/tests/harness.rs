@@ -298,6 +298,7 @@ impl Producer for Serving {
 /// One node's running marshal and the engines it runs over.
 pub(super) struct Node {
     pub(super) mailbox: TestMailbox,
+    pub(super) bridge: Bridge<Sha256, S, TestBody>,
     pub(super) buffer: buffered::Mailbox<ed25519::PublicKey, TestBlock>,
     pub(super) marshal: ServiceHandle,
     pub(super) opens: Gates,
@@ -767,7 +768,7 @@ impl Harness {
                 blocker: control,
                 consumer: bridge.clone(),
                 producer: Serving {
-                    bridge,
+                    bridge: bridge.clone(),
                     corrupt: self.corrupt[index].then(|| Arc::new(context.child("serving"))),
                 },
                 mailbox_size: NZUsize!(256),
@@ -786,6 +787,7 @@ impl Harness {
             self.applications[index].clone(),
         );
         self.nodes[index] = Some(Node {
+            bridge,
             verifier,
             opens,
             mailbox,
