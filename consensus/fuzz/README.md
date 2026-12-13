@@ -126,8 +126,9 @@ one schedule to grow without limit.
   after pruning must preserve the boundary and discard older blocks.
 - `multimmit_delivery` runs five honest engines with separate Marshal stores and one split
   validator. Input bytes select the restarting validator, acknowledgement cut, pipeline depth,
-  jitter, budgets, twin partitions, body sources and release order. A paced two-chain sweep
-  puts the payment chain first. Later builds require fresh finality after restart.
+  jitter, budgets, twin partitions, body sources and release order. The first nonempty proof record
+  determines whether the two blocks share a sweep or arrive in separate sweeps. Payment goes
+  first within a sweep. Later builds require fresh finality after restart.
 - `multimmit_wire` exercises raw frames and mutations of real signed messages from every
   plane. Accepted frames must encode canonically and fail under a one-byte-short cap.
 - `multimmit_marshal_wire` checks raw keys, proofs and responses. It also generates linked
