@@ -379,17 +379,22 @@ impl<S: Scheme, D: Digest> Certificate<S, D> {
         }
     }
 
-    /// Verifies this certificate against the provided signing scheme.
-    pub fn verify<R: CryptoRng>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
-    where
-        S: scheme::Scheme<D>,
-    {
+    /// Verifies this certificate with the provided verifier.
+    ///
+    /// Any verifier of the certificates of `S` does. It need not be `S` or hold a roster: a
+    /// verifier that holds the group key alone verifies the certificates of a threshold scheme.
+    pub fn verify<R: CryptoRng>(
+        &self,
+        rng: &mut R,
+        verifier: &impl CertificateVerifier<D, Certificate = S::Certificate>,
+        strategy: &impl Strategy,
+    ) -> bool {
         match self {
-            Self::Notarization(notarization) => notarization.verify(rng, scheme, strategy),
+            Self::Notarization(notarization) => notarization.verify(rng, verifier, strategy),
             Self::Nullification(nullification) => {
-                nullification.verify::<_, D>(rng, scheme, strategy)
+                nullification.verify::<_, D>(rng, verifier, strategy)
             }
-            Self::Finalization(finalization) => finalization.verify(rng, scheme, strategy),
+            Self::Finalization(finalization) => finalization.verify(rng, verifier, strategy),
         }
     }
 }
@@ -3169,6 +3174,89 @@ mod tests {
         finalization_verify_wrong_scheme(bls12381_threshold_vrf::fixture::<MinSig, _>);
         finalization_verify_wrong_scheme(bls12381_threshold_std::fixture::<MinPk, _>);
         finalization_verify_wrong_scheme(bls12381_threshold_std::fixture::<MinSig, _>);
+    }
+
+    /// A certificate typed on a scheme verifies with any verifier of the scheme's certificates.
+    /// `group_key` builds the verifier that holds the group key of a scheme and nothing else.
+    ///
+    /// ```text
+    ///   scheme (participants, shares)  --assemble-->  Certificate<S, D>  --encode, decode-->
+    ///
+    ///   verify with the scheme                             true
+    ///   verify with the group key of the scheme            true
+    ///   verify with the group key of another committee     false
+    /// ```
+    fn certificate_verify_group_key<S, C>(
+        fixture: impl Fn(&mut TestRng, &[u8], u32) -> Fixture<S>,
+        group_key: impl Fn(&S) -> C,
+    ) where
+        S: Scheme<Sha256>,
+        C: CertificateVerifier<Sha256, Certificate = S::Certificate>,
+    {
+        // Two committees certify under their own group keys.
+        let mut rng = test_rng();
+        let fixture_a = setup_seeded(5, 0, &fixture);
+        let fixture_b = setup_seeded(5, 1, &fixture);
+        let schemes = &fixture_a.schemes;
+        let verifier = group_key(&schemes[0]);
+        let stranger = group_key(&fixture_b.schemes[0]);
+
+        // The first committee assembles one certificate of each kind.
+        let round = Round::new(Epoch::new(0), View::new(10));
+        let proposal = Proposal::new(round, View::new(5), sample_digest(7));
+        let notarizes: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .collect();
+        let nullifies: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Nullify::sign::<Sha256>(scheme, round).unwrap())
+            .collect();
+        let finalizes: Vec<_> = schemes
+            .iter()
+            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .collect();
+        let certificates = [
+            Certificate::Notarization(
+                Notarization::from_notarizes(&schemes[0], non_empty![@&notarizes], &Sequential)
+                    .unwrap(),
+            ),
+            Certificate::Nullification(
+                Nullification::from_nullifies(&schemes[0], non_empty![@&nullifies], &Sequential)
+                    .unwrap(),
+            ),
+            Certificate::Finalization(
+                Finalization::from_finalizes(&schemes[0], non_empty![@&finalizes], &Sequential)
+                    .unwrap(),
+            ),
+        ];
+
+        // Each certificate, decoded as the scheme's type, verifies with the scheme and with its
+        // group key, and with no other group key.
+        let cfg = schemes[0].certificate_codec_config();
+        for certificate in certificates {
+            let decoded = Certificate::<S, Sha256>::decode_cfg(certificate.encode(), &cfg).unwrap();
+            assert_eq!(decoded.encode(), certificate.encode());
+            assert!(decoded.verify(&mut rng, &schemes[0], &Sequential));
+            assert!(decoded.verify(&mut rng, &verifier, &Sequential));
+            assert!(!decoded.verify(&mut rng, &stranger, &Sequential));
+        }
+    }
+
+    #[test]
+    fn test_certificate_verify_group_key() {
+        certificate_verify_group_key(bls12381_threshold_vrf::fixture::<MinPk, _>, |scheme| {
+            bls12381_threshold_vrf::CertificateVerifier::new(NAMESPACE, *scheme.identity())
+        });
+        certificate_verify_group_key(bls12381_threshold_vrf::fixture::<MinSig, _>, |scheme| {
+            bls12381_threshold_vrf::CertificateVerifier::new(NAMESPACE, *scheme.identity())
+        });
+        certificate_verify_group_key(bls12381_threshold_std::fixture::<MinPk, _>, |scheme| {
+            bls12381_threshold_std::CertificateVerifier::new(NAMESPACE, *scheme.identity())
+        });
+        certificate_verify_group_key(bls12381_threshold_std::fixture::<MinSig, _>, |scheme| {
+            bls12381_threshold_std::CertificateVerifier::new(NAMESPACE, *scheme.identity())
+        });
     }
 
     struct MockAttributable(Participant);
