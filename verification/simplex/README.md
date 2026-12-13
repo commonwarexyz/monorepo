@@ -54,9 +54,12 @@ The claims appear in this order in the Rust source.
 
 [FixedEpocher::containing](../../consensus/src/types.rs) calls the
 [extracted epoch lookup](../../consensus/src/types/fixed_epoch.rs).
-The [Lean corollary](lean/CommonwareSimplex/EpochBinding.lean) composes that
-lookup with an implementor's proof that successful ingestion requires its
-result to contain the signed certificate epoch. The implementation must feed
+[impl-spec.rs](../../consensus/src/simplex/formal/impl-spec.rs) exports two executable
+statements through the verification crate. Implementors call `admission_binds_epoch`
+with their admission result, independent lookup, and signed epoch.
+`accepted_certificate_epoch` states what follows when that obligation holds.
+The [Lean proof](lean/CommonwareSimplex/EpochBinding.lean) checks the extracted
+Rust implication for every input and specializes it to successful admissions. The implementation must feed
 the configured epoch length, the ingested block's height, and the same
 certificate's signed epoch to the check. Successful ingestion then implies
 that the certificate epoch is the height divided by the configured epoch

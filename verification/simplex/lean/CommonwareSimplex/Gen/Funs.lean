@@ -7561,4 +7561,47 @@ def formal.environment.model.quorum.matching_witness
           core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
             formal.environment.model.quorum.MatchingWitness residual
 
+/-- [commonware_verification_simplex::impl_spec::admission_binds_epoch]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 5:0-11:1
+    Visibility: public -/
+def impl_spec.admission_binds_epoch
+  (accepted : Bool) (block_epoch : Option Std.U64)
+  (certificate_epoch : Std.U64) :
+  RustM Bool
+  := do
+  if accepted
+  then
+    match block_epoch with
+    | none => ok false
+    | some epoch => if epoch = certificate_epoch
+                    then ok true
+                    else ok false
+  else ok true
+
+/-- [commonware_verification_simplex::impl_spec::accepted_certificate_epoch]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 15:0-31:1
+    Visibility: public -/
+def impl_spec.accepted_certificate_epoch
+  (length : Std.U64) (height : Std.U64) (certificate_epoch : Std.U64)
+  (accepted : Bool) :
+  RustM Bool
+  := do
+  if length <= 1#u64
+  then ok true
+  else
+    let o ← fixed_epoch.containing length height
+    let epoch ←
+      match o with
+      | none => ok none
+      | some t => let (epoch1, _, _) := t
+                  ok (some epoch1)
+    let b ← impl_spec.admission_binds_epoch accepted epoch certificate_epoch
+    if b
+    then
+      if accepted
+      then let i ← height / length
+           ok (certificate_epoch = i)
+      else ok true
+    else ok true
+
 end commonware_verification_simplex

@@ -77,30 +77,46 @@ theorem fixed_epoch_containing_spec (length height : U64) (hlen : 1 < length.val
     rw [Nat.mul_comm length.val, ← hepoch, ← hfirst] at hdecomp
     exact ⟨hepoch, hmul, hfirst, hlast, by omega, by omega⟩
 
-/-- Compose the implementor's ingestion obligation with the production fixed
-epoch lookup. The implementor supplies the success relation for its own
-block-certificate pair, and proves success requires the supplied lookup to
-yield the signed epoch. The lookup uses that block's actual height. -/
-theorem accepted_certificate_epoch
-    (ingested : Option U64 → U64 → Prop)
-    (checks_epoch : ∀ block_epoch certificate_epoch,
-      ingested block_epoch certificate_epoch → block_epoch = some certificate_epoch)
-    (length height certificate_epoch : U64) (hlen : 1 < length.val)
-    (accepted : (do
+/-- The executable Rust implication holds for every admission outcome. -/
+theorem accepted_certificate_epoch_holds : claim% impl_spec.accepted_certificate_epoch := by
+  intro length height certificateEpoch accepted
+  unfold impl_spec.accepted_certificate_epoch
+  split
+  · rfl
+  · rename_i configured
+    have hlen : 1 < length.val := by scalar_tac
+    obtain ⟨range, hrange, hs⟩ := spec_result (fixed_epoch_containing_spec length height hlen)
+    obtain ⟨quot, hdiv, hquot⟩ := UScalar.div_spec height (y := length) (by omega)
+    rw [hrange]
+    cases range with
+    | none => cases accepted <;> simp [impl_spec.admission_binds_epoch, bind_ok]
+    | some row =>
+      obtain ⟨epoch, first, last⟩ := row
+      have eq := hs.1
+      cases accepted <;> by_cases he : epoch = certificateEpoch <;>
+        simp [impl_spec.admission_binds_epoch, bind_ok, *] <;> scalar_tac
+
+/-- Apply the Rust theorem at a successful admission. The implementor proves the
+Rust obligation on the lookup from the block height and the signed epoch. -/
+theorem accepted_certificate_epoch (length height certificateEpoch : U64)
+    (hlen : 1 < length.val)
+    (checked : (do
       let range ← fixed_epoch.containing length height
-      pure (range.map Prod.fst)) ⦃
-        fun block_epoch => ingested block_epoch certificate_epoch ⦄) :
-    certificate_epoch.val = height.val / length.val := by
-  obtain ⟨range, hlookup, hspec⟩ := CommonwareSimplex.spec_result (fixed_epoch_containing_spec length height hlen)
-  rw [hlookup] at accepted
-  simp only [bind_ok, pure, WP.spec_ok] at accepted
-  have hchecked := checks_epoch _ _ accepted
+      impl_spec.admission_binds_epoch true (range.map Prod.fst) certificateEpoch)
+        = .ok true) :
+    certificateEpoch.val = height.val / length.val := by
+  have sound := accepted_certificate_epoch_holds length height certificateEpoch true
+  obtain ⟨range, hrange, _⟩ := spec_result (fixed_epoch_containing_spec length height hlen)
+  obtain ⟨quot, hdiv, hquot⟩ := UScalar.div_spec height (y := length) (by omega)
+  have valid : ¬ length ≤ 1#u64 := by scalar_tac
+  unfold impl_spec.accepted_certificate_epoch at sound
   cases range with
-  | none => simp at hchecked
-  | some range =>
-    obtain ⟨epoch, first, last⟩ := range
-    have heq : epoch = certificate_epoch := Option.some.inj hchecked
-    exact heq ▸ hspec.1
+  | none => simp [hrange, impl_spec.admission_binds_epoch] at checked
+  | some row =>
+    obtain ⟨epoch, first, last⟩ := row
+    simp [hrange] at checked
+    simp [valid, hrange, checked, hdiv, bind_ok] at sound
+    exact (congrArg UScalar.val sound).trans hquot
 
 end CommonwareSimplex
 

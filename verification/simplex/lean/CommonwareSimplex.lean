@@ -33,3 +33,9 @@ of commonware_verification_simplex.formal.claims
 -/
 #guard_msgs in
 #check_claims commonware_verification_simplex.formal.claims
+
+/--
+info: 'CommonwareSimplex.accepted_certificate_epoch' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms CommonwareSimplex.accepted_certificate_epoch

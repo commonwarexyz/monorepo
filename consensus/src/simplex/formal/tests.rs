@@ -404,3 +404,13 @@ fn issued_or_replayed_votes_keep_their_ancestry_requirements() {
         assert_eq!(counts(&members, &stable_term(2)), Some((1, 1, 0)));
     }
 }
+
+#[test]
+fn implementor_contract_rejects_unbound_acceptance() {
+    use crate::impl_spec::admission_binds_epoch;
+
+    assert!(admission_binds_epoch(true, Some(1), 1));
+    assert!(!admission_binds_epoch(true, Some(1), 0));
+    assert!(!admission_binds_epoch(true, None, 0));
+    assert!(admission_binds_epoch(false, None, 0));
+}

@@ -21,3 +21,6 @@ pub mod threshold;
 
 #[cfg(feature = "arbitrary")]
 pub use formal::fuzz::{Claim, check};
+
+#[path = "formal/impl-spec.rs"]
+pub mod impl_spec;
