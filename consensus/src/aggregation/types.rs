@@ -34,7 +34,7 @@ pub enum Error {
     UnknownValidator(Epoch, String),
 
     // Peer Errors
-    /// The sender's public key doesn't match the expected key
+    /// The sender's name maps to a different index than the attestation's signer.
     #[error("Peer mismatch")]
     PeerMismatch,
 

@@ -19,10 +19,10 @@ pub struct Team<D: EngineDefinition> {
     /// Engine definition shared by every validator init and restart.
     definition: D,
 
-    /// All participant public keys in order.
+    /// All participant names in order.
     participants: Vec<D::Name>,
 
-    /// Running task handles, keyed by public key.
+    /// Running task handles, keyed by validator name.
     handles: BTreeMap<D::Name, Handle<()>>,
 
     /// Inspectable state per validator.
@@ -51,20 +51,20 @@ impl<D: EngineDefinition> Team<D> {
         &mut self,
         ctx: &deterministic::Context,
         oracle: &Oracle<D::Name, deterministic::Context>,
-        pk: D::Name,
+        name: D::Name,
         monitor: mpsc::UnboundedSender<FinalizationUpdate<D::Name>>,
         delayed: bool,
     ) {
         // Abort existing handle if present
-        if let Some(handle) = self.handles.remove(&pk) {
+        if let Some(handle) = self.handles.remove(&name) {
             handle.abort();
         }
 
-        let restart_count = self.restart_counts.entry(pk.clone()).or_insert(0);
+        let restart_count = self.restart_counts.entry(name.clone()).or_insert(0);
         let index = self
             .participants
             .iter()
-            .position(|p| p == &pk)
+            .position(|p| p == &name)
             .expect("participant not found");
         let validator_ctx = ctx
             .child("validator")
@@ -73,7 +73,7 @@ impl<D: EngineDefinition> Team<D> {
         *restart_count += 1;
 
         // Register channels
-        let control = oracle.control(pk.clone());
+        let control = oracle.control(name.clone());
         let channel_specs = self.definition.channels();
         let mut channels: Vec<ChannelPair<D::Name>> = Vec::with_capacity(channel_specs.len());
         for (channel_id, quota) in &channel_specs {
@@ -91,7 +91,7 @@ impl<D: EngineDefinition> Team<D> {
                 context: validator_ctx,
                 index,
                 delayed,
-                name: &pk,
+                name: &name,
                 oracle,
                 channels,
                 participants: &self.participants,
@@ -101,8 +101,8 @@ impl<D: EngineDefinition> Team<D> {
 
         // Start engine
         let handle = D::start(engine);
-        self.handles.insert(pk.clone(), handle);
-        self.states.insert(pk, state);
+        self.handles.insert(name.clone(), handle);
+        self.states.insert(name, state);
     }
 
     /// Start all non-delayed validators and link all peers.
@@ -129,12 +129,12 @@ impl<D: EngineDefinition> Team<D> {
         }
 
         // Start non-delayed participants
-        for pk in participants {
-            if delayed.contains(&pk) {
-                info!(target: "simulator", ?pk, "delayed participant");
+        for name in participants {
+            if delayed.contains(&name) {
+                info!(target: "simulator", ?name, "delayed participant");
                 continue;
             }
-            self.start_one(ctx, oracle, pk, monitor.clone(), false)
+            self.start_one(ctx, oracle, name, monitor.clone(), false)
                 .await;
         }
     }
@@ -142,10 +142,10 @@ impl<D: EngineDefinition> Team<D> {
     /// Crash a validator by aborting its task handle.
     ///
     /// Returns `true` if the validator was running and is now crashed.
-    pub fn crash(&mut self, pk: &D::Name) -> bool {
-        self.handles.remove(pk).is_some_and(|handle| {
+    pub fn crash(&mut self, name: &D::Name) -> bool {
+        self.handles.remove(name).is_some_and(|handle| {
             handle.abort();
-            info!(target: "simulator", ?pk, "crashed validator");
+            info!(target: "simulator", ?name, "crashed validator");
             true
         })
     }
@@ -155,33 +155,33 @@ impl<D: EngineDefinition> Team<D> {
         &mut self,
         ctx: &deterministic::Context,
         oracle: &Oracle<D::Name, deterministic::Context>,
-        pk: D::Name,
+        name: D::Name,
         monitor: mpsc::UnboundedSender<FinalizationUpdate<D::Name>>,
         delayed: bool,
     ) {
-        info!(target: "simulator", ?pk, "restarting validator");
-        self.start_one(ctx, oracle, pk, monitor, delayed).await;
+        info!(target: "simulator", ?name, "restarting validator");
+        self.start_one(ctx, oracle, name, monitor, delayed).await;
     }
 
     /// Collect references to all active (non-crashed) validator states.
     pub fn active_states(&self) -> Vec<&D::State> {
         self.handles
             .keys()
-            .filter_map(|pk| self.states.get(pk))
+            .filter_map(|name| self.states.get(name))
             .collect()
     }
 
-    /// Get the public keys of all currently active validators.
-    pub fn active_keys(&self) -> Vec<D::Name> {
+    /// Get the names of all currently active validators.
+    pub fn active_names(&self) -> Vec<D::Name> {
         self.handles.keys().cloned().collect()
     }
 
     /// Get a validator's inspectable state if it is currently active.
-    pub fn active_state(&self, pk: &D::Name) -> Option<&D::State> {
-        if !self.handles.contains_key(pk) {
+    pub fn active_state(&self, name: &D::Name) -> Option<&D::State> {
+        if !self.handles.contains_key(name) {
             return None;
         }
-        self.states.get(pk)
+        self.states.get(name)
     }
 
     /// All participants (including crashed ones).

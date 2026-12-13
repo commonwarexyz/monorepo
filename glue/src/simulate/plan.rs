@@ -59,8 +59,7 @@ pub struct Plan<D: EngineDefinition> {
     /// Deterministic seed. Same seed produces identical execution.
     pub seed: u64,
 
-    /// Participant public keys in order. The caller is responsible for
-    /// generating these (e.g. via `PrivateKey::from_seed`).
+    /// Participant names in order.
     pub participants: Vec<D::Name>,
 
     /// Network link configuration.
@@ -629,7 +628,7 @@ impl<D: EngineDefinition> Plan<D> {
                 let Some((_, downtime, count)) = self.random_crash() else {
                     continue;
                 };
-                let active = team.active_keys();
+                let active = team.active_names();
                 let crash_count = count.min(active.len());
                 let to_crash: Vec<D::Name> =
                     active.sample(&mut ctx, crash_count).cloned().collect();
@@ -1083,7 +1082,7 @@ mod tests {
                 for (pk, view, digest) in script {
                     monitor
                         .send(FinalizationUpdate {
-                            pk,
+                            name: pk,
                             round: Round::new(Epoch::zero(), View::new(view)),
                             height: Height::new(view),
                             block_digest: vec![digest],
@@ -1095,7 +1094,7 @@ mod tests {
                 // keeps the reporter active while the plan checks completion.
                 for view in 1..=finalizations {
                     let _ = monitor.send(FinalizationUpdate {
-                        pk: pk.clone(),
+                        name: pk.clone(),
                         round: Round::new(Epoch::zero(), View::new(view)),
                         height: Height::new(view),
                         block_digest: vec![view as u8],
@@ -1149,7 +1148,7 @@ mod tests {
             engine.context.spawn(move |ctx| async move {
                 ctx.sleep(Duration::from_millis(10)).await;
                 let _ = monitor.send(FinalizationUpdate {
-                    pk,
+                    name: pk,
                     round: Round::new(Epoch::zero(), View::new(1)),
                     height: Height::new(1),
                     block_digest: vec![1],
@@ -1212,7 +1211,7 @@ mod tests {
                     context.sleep(period).await;
                     let height = processed.fetch_add(1, Ordering::Relaxed) + 1;
                     let _ = monitor.send(FinalizationUpdate {
-                        pk: pk.clone(),
+                        name: pk.clone(),
                         round: Round::new(Epoch::zero(), View::new(height)),
                         height: Height::new(height),
                         block_digest: vec![height as u8],

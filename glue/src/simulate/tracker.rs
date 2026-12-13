@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 /// A finalization event from a validator.
 pub struct FinalizationUpdate<N: Array> {
     /// Which validator reported this finalization.
-    pub pk: N,
+    pub name: N,
     /// The finalized round.
     pub round: Round,
     /// The finalized application height.
@@ -49,7 +49,7 @@ impl<N: Array> ProgressTracker<N> {
     /// agreement without regressing the validator's latest finalized round.
     pub fn observe(&mut self, update: FinalizationUpdate<N>) -> Result<(), String> {
         let FinalizationUpdate {
-            pk,
+            name,
             round,
             height,
             block_digest,
@@ -70,7 +70,7 @@ impl<N: Array> ProgressTracker<N> {
         }
 
         self.status
-            .entry(pk)
+            .entry(name)
             .and_modify(|previous| *previous = (*previous).max(round))
             .or_insert(round);
         Ok(())
@@ -126,7 +126,7 @@ mod tests {
     ) {
         tracker
             .observe(FinalizationUpdate {
-                pk: ed25519::PrivateKey::from_seed(seed).public_key(),
+                name: ed25519::PrivateKey::from_seed(seed).public_key(),
                 round: Round::new(Epoch::new(epoch), View::new(view)),
                 height: Height::new(view),
                 block_digest: view.to_le_bytes().to_vec(),
@@ -137,12 +137,12 @@ mod tests {
     #[test]
     fn conflicting_same_round_from_same_validator_is_rejected() {
         // Establish the digest for a round before the validator reports a conflict.
-        let pk = ed25519::PrivateKey::from_seed(7).public_key();
+        let name = ed25519::PrivateKey::from_seed(7).public_key();
         let mut tracker = ProgressTracker::default();
 
         tracker
             .observe(FinalizationUpdate {
-                pk: pk.clone(),
+                name: name.clone(),
                 round: Round::new(Epoch::zero(), View::new(3)),
                 height: Height::new(3),
                 block_digest: vec![1, 2, 3],
@@ -152,7 +152,7 @@ mod tests {
         // Use a different height so rejection depends on round agreement alone.
         let err = tracker
             .observe(FinalizationUpdate {
-                pk,
+                name,
                 round: Round::new(Epoch::zero(), View::new(3)),
                 height: Height::new(4),
                 block_digest: vec![9, 9, 9],
@@ -173,7 +173,7 @@ mod tests {
 
         tracker
             .observe(FinalizationUpdate {
-                pk: pk1.clone(),
+                name: pk1.clone(),
                 round: Round::new(Epoch::zero(), View::new(5)),
                 height: Height::new(5),
                 block_digest: vec![5, 5, 5],
@@ -183,7 +183,7 @@ mod tests {
         // A replay adds agreement evidence without lowering the validator's progress.
         tracker
             .observe(FinalizationUpdate {
-                pk: pk1,
+                name: pk1,
                 round: Round::new(Epoch::zero(), View::new(3)),
                 height: Height::new(3),
                 block_digest: vec![1, 1, 1],
@@ -194,7 +194,7 @@ mod tests {
         // Another validator must agree with the replay even though its round is stale.
         let err = tracker
             .observe(FinalizationUpdate {
-                pk: pk2,
+                name: pk2,
                 round: Round::new(Epoch::zero(), View::new(3)),
                 height: Height::new(3),
                 block_digest: vec![2, 2, 2],
@@ -212,7 +212,7 @@ mod tests {
 
         tracker
             .observe(FinalizationUpdate {
-                pk: pk1,
+                name: pk1,
                 round: Round::new(Epoch::zero(), View::new(3)),
                 height: Height::new(3),
                 block_digest: vec![1, 1, 1],
@@ -223,7 +223,7 @@ mod tests {
         // keeps these finalizations independent under both agreement checks.
         tracker
             .observe(FinalizationUpdate {
-                pk: pk2,
+                name: pk2,
                 round: Round::new(Epoch::new(1), View::new(3)),
                 height: Height::new(8),
                 block_digest: vec![2, 2, 2],

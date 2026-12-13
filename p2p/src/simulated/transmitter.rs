@@ -411,8 +411,8 @@ impl<N: Array> State<N> {
             return finished;
         }
 
-        let mut egress_cap = |pk: &N| self.egress_cap(pk);
-        let mut ingress_cap = |pk: &N| self.ingress_cap(pk);
+        let mut egress_cap = |name: &N| self.egress_cap(name);
+        let mut ingress_cap = |name: &N| self.ingress_cap(name);
         let allocations = bandwidth::allocate(&active, &mut egress_cap, &mut ingress_cap);
         let mut earliest: Option<Duration> = None;
         for (flow_id, rate) in allocations {

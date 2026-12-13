@@ -55,7 +55,7 @@ struct ActiveRequest<N, Key> {
     start: SystemTime,
 }
 
-/// Throughput scores of the latest tracked peer set in public-key order.
+/// Throughput scores for the latest tracked peer set, sorted by peer name.
 /// Local and blocked peers have zero sampling weight.
 struct Participants<N> {
     peers: Vec<(N, Score)>,
@@ -67,7 +67,7 @@ impl<N: Array> Participants<N> {
         self.peers.binary_search_by(|(p, _)| p.cmp(peer)).ok()
     }
 
-    /// Intersects a peer set with eligible participants, returning indices in public-key order.
+    /// Intersects a peer set with eligible participants, returning indices sorted by peer name.
     fn eligible_subset(&self, peers: &AHashSet<N>) -> Vec<usize> {
         // Target sets can retain many peers that are no longer participants. Look each one up
         // only while the estimated lookup work stays below one scan of the participants, so a
@@ -201,7 +201,7 @@ where
     me: Option<N>,
     /// Peers the network currently blocks, replaced wholesale on every update.
     blocked: AHashSet<N>,
-    /// Peers of the latest tracked peer set and their throughput scores. Public-key order
+    /// Peers of the latest tracked peer set and their throughput scores. Sorting by peer name
     /// keeps weighted draws reproducible for a given random source.
     participants: Participants<N>,
 

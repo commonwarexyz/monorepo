@@ -19,21 +19,25 @@ use commonware_utils::{Array, channel::mpsc};
 pub struct MonitorReporter<N: Array, R> {
     inner: R,
     monitor: mpsc::UnboundedSender<FinalizationUpdate<N>>,
-    pk: N,
+    name: N,
 }
 
 impl<N: Array, R> MonitorReporter<N, R> {
     /// Create a new monitor reporter.
     ///
-    /// - `pk`: the public key of the validator this reporter belongs to.
+    /// - `name`: the reporting validator's name.
     /// - `monitor`: channel for sending finalization updates to the harness.
     /// - `inner`: the wrapped reporter to delegate to after interception.
     pub const fn new(
-        pk: N,
+        name: N,
         monitor: mpsc::UnboundedSender<FinalizationUpdate<N>>,
         inner: R,
     ) -> Self {
-        Self { inner, monitor, pk }
+        Self {
+            inner,
+            monitor,
+            name,
+        }
     }
 }
 
@@ -48,7 +52,7 @@ where
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         if let Update::Tip(round, height, ref digest) = activity {
             let _ = self.monitor.send(FinalizationUpdate {
-                pk: self.pk.clone(),
+                name: self.name.clone(),
                 round,
                 height,
                 block_digest: digest.as_ref().to_vec(),

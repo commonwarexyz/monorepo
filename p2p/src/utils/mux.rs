@@ -159,11 +159,11 @@ impl<E: Spawner, S: Sender, R: Receiver<Name = S::Name>> Muxer<E, S, R> {
             // Process network messages.
             message = self.receiver.recv() => {
                 // Decode the message.
-                let (pk, bytes) = message?;
+                let (name, bytes) = message?;
                 let (subchannel, bytes) = match parse(bytes) {
                     Ok(parsed) => parsed,
                     Err(_) => {
-                        debug!(?pk, "invalid message: missing subchannel");
+                        debug!(?name, "invalid message: missing subchannel");
                         continue;
                     }
                 };
@@ -172,7 +172,7 @@ impl<E: Spawner, S: Sender, R: Receiver<Name = S::Name>> Muxer<E, S, R> {
                 let Some(sender) = self.routes.get_mut(&subchannel) else {
                     // Attempt to use the backup channel if available.
                     if let Some(backup) = &mut self.backup
-                        && let Err(e) = backup.try_send((subchannel, (pk, bytes)))
+                        && let Err(e) = backup.try_send((subchannel, (name, bytes)))
                     {
                         debug!(?subchannel, ?e, "failed to send message to backup channel");
                     }
@@ -184,7 +184,7 @@ impl<E: Spawner, S: Sender, R: Receiver<Name = S::Name>> Muxer<E, S, R> {
 
                 // Send the message to the subchannel using non-blocking try_send
                 // to avoid head-of-line blocking when one subchannel is slow.
-                if let Err(e) = sender.try_send((pk, bytes)) {
+                if let Err(e) = sender.try_send((name, bytes)) {
                     // Check if the channel is disconnected (receiver dropped)
                     if matches!(e, TrySendError::Closed(_)) {
                         // Remove the route for the subchannel.

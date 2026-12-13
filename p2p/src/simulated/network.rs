@@ -180,8 +180,8 @@ impl<N: Array> Tracker<N> {
         let TrackedPeers { primary, secondary } = peers;
 
         // Track primary peers.
-        for public_key in primary.iter() {
-            self.counts.entry(public_key.clone()).or_default().primary += 1;
+        for name in primary.iter() {
+            self.counts.entry(name.clone()).or_default().primary += 1;
         }
 
         // Track secondary peers, treating overlaps as primary.
@@ -191,8 +191,8 @@ impl<N: Array> Tracker<N> {
                 .filter(|s| primary.position(s).is_none())
                 .cloned(),
         );
-        for public_key in secondary.iter() {
-            self.counts.entry(public_key.clone()).or_default().secondary += 1;
+        for name in secondary.iter() {
+            self.counts.entry(name.clone()).or_default().secondary += 1;
         }
         self.sets.insert(id, PeerSetsAtIndex { primary, secondary });
 
@@ -201,39 +201,33 @@ impl<N: Array> Tracker<N> {
             let (removed_index, sets) = self.sets.pop_first().unwrap();
             debug!(index = removed_index, "removed oldest tracked peer sets");
 
-            for public_key in sets.primary.iter() {
+            for name in sets.primary.iter() {
                 let counts = self
                     .counts
-                    .get_mut(public_key)
+                    .get_mut(name)
                     .expect("reference map out of sync with peer sets");
                 counts.primary = counts
                     .primary
                     .checked_sub(1)
                     .expect("reference count underflow");
                 if counts.primary == 0 && counts.secondary == 0 {
-                    self.counts.remove(public_key);
-                    debug!(
-                        ?public_key,
-                        "removed peer no longer in any tracked peer set"
-                    );
+                    self.counts.remove(name);
+                    debug!(?name, "removed peer no longer in any tracked peer set");
                 }
             }
 
-            for public_key in sets.secondary.iter() {
+            for name in sets.secondary.iter() {
                 let counts = self
                     .counts
-                    .get_mut(public_key)
+                    .get_mut(name)
                     .expect("reference map out of sync with peer sets");
                 counts.secondary = counts
                     .secondary
                     .checked_sub(1)
                     .expect("reference count underflow");
                 if counts.primary == 0 && counts.secondary == 0 {
-                    self.counts.remove(public_key);
-                    debug!(
-                        ?public_key,
-                        "removed peer no longer in any tracked peer set"
-                    );
+                    self.counts.remove(name);
+                    debug!(?name, "removed peer no longer in any tracked peer set");
                 }
             }
         }
@@ -481,8 +475,8 @@ impl<E: RNetwork + Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
 
         // Validate the peer set and create its peers.
         self.assert_peer_set_size(owner, &peers);
-        for public_key in peers.primary.iter().chain(peers.secondary.iter()) {
-            self.ensure_peer_exists(public_key).await;
+        for name in peers.primary.iter().chain(peers.secondary.iter()) {
+            self.ensure_peer_exists(name).await;
         }
 
         // Track the set for its owner. Without an owner, track it through the network-wide

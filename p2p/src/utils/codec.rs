@@ -120,14 +120,14 @@ impl<R: Receiver, V: Decode> WrappedReceiver<R, V> {
 
     /// Receive a message from an arbitrary recipient.
     pub async fn recv(&mut self) -> Result<WrappedMessage<R::Name, V>, R::Error> {
-        let (pk, bytes) = self.receiver.recv().await?;
+        let (name, bytes) = self.receiver.recv().await?;
         let decoded = match V::decode_cfg(bytes, &self.config) {
             Ok(decoded) => decoded,
             Err(e) => {
-                return Ok((pk, Err(e)));
+                return Ok((name, Err(e)));
             }
         };
-        Ok((pk, Ok(decoded)))
+        Ok((name, Ok(decoded)))
     }
 }
 

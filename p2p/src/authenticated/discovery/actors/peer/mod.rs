@@ -50,6 +50,6 @@ pub enum Error<S, R> {
     MissingGreeting,
     #[error("duplicate greeting")]
     DuplicateGreeting,
-    #[error("greeting public key mismatch")]
+    #[error("greeting peer name mismatch")]
     GreetingMismatch,
 }
