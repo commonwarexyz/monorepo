@@ -1201,6 +1201,358 @@ fn assert_correct_voter_uniqueness(
     }
 }
 
+type CrossTally = Vec<(Participant, VoteBody<Digest>)>;
+
+struct CrossCase {
+    fixture: CrossLeader,
+    pattern: CrossPattern,
+    faulty: BTreeSet<Participant>,
+    branch: BTreeSet<Participant>,
+    pool: CrossTally,
+    first: CrossTally,
+    second: CrossTally,
+}
+
+/// Correct non-designated signers cannot join the leader's vote pool.
+fn cross_case(
+    rng: &mut TestRng,
+    participants: usize,
+    pool_size: usize,
+    actual_faults: usize,
+    designated_tally: usize,
+) -> Option<CrossCase> {
+    let config = config(participants);
+    let faults = N5f1::max_faults(participants) as usize;
+    let quorum = config.view_quorum();
+    let designation = config.designation_quorum();
+    let [first_messages, second_messages] =
+        paired_vqc_messages(rng, participants, quorum, designated_tally);
+    let non_designated = first_messages
+        .non_designated_set()
+        .union(&second_messages.non_designated_set())
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let mut preferred_faults = non_designated.iter().copied().collect::<Vec<_>>();
+    preferred_faults.shuffle(rng);
+    let mut remaining_faults = (0..participants)
+        .map(|signer| Participant::new(signer as u32))
+        .filter(|signer| !non_designated.contains(signer))
+        .collect::<Vec<_>>();
+    remaining_faults.shuffle(rng);
+    let faulty = preferred_faults
+        .into_iter()
+        .chain(remaining_faults)
+        .take(actual_faults)
+        .collect::<BTreeSet<_>>();
+    let allowed_pool = (0..participants)
+        .map(|signer| Participant::new(signer as u32))
+        .filter(|signer| faulty.contains(signer) || !non_designated.contains(signer))
+        .collect::<BTreeSet<_>>();
+    if allowed_pool.len() < pool_size {
+        return None;
+    }
+
+    let first_designated = first_messages.designated_set();
+    let second_designated = second_messages.designated_set();
+    let mut shared_designated = first_designated
+        .intersection(&second_designated)
+        .copied()
+        .collect::<Vec<_>>();
+    shared_designated.shuffle(rng);
+    let mut branch = if shared_designated.len() >= designation {
+        shared_designated[..designation]
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+    } else {
+        let mut branch = shared_designated.iter().copied().collect::<BTreeSet<_>>();
+        branch.extend(first_designated.difference(&second_designated).copied());
+        branch.extend(second_designated.difference(&first_designated).copied());
+        branch
+    };
+    let branch_tally = 3 * faults + 1;
+    let mut branch_fill = allowed_pool
+        .difference(&branch)
+        .copied()
+        .collect::<Vec<_>>();
+    branch_fill.shuffle(rng);
+    branch.extend(branch_fill.into_iter().take(branch_tally - branch.len()));
+    assert_eq!(branch.len(), branch_tally);
+    assert!(branch.is_subset(&allowed_pool));
+    assert!(first_designated.intersection(&branch).count() >= designation);
+    assert!(second_designated.intersection(&branch).count() >= designation);
+
+    let mut pool_signers = branch.iter().copied().collect::<Vec<_>>();
+    let mut pool_fill = allowed_pool
+        .difference(&branch)
+        .copied()
+        .collect::<Vec<_>>();
+    pool_fill.shuffle(rng);
+    pool_signers.extend(pool_fill.into_iter().take(pool_size - branch.len()));
+    pool_signers.shuffle(rng);
+    let pool_set = pool_signers.iter().copied().collect::<BTreeSet<_>>();
+    assert_correct_voter_uniqueness(
+        participants,
+        &pool_set,
+        &first_messages,
+        &second_messages,
+        &faulty,
+    );
+
+    assert_eq!(pool_set.len(), pool_size);
+    for messages in [&first_messages, &second_messages] {
+        assert_eq!(messages.messages.len(), quorum);
+        assert_eq!(messages.designated_votes.len(), designated_tally);
+    }
+    assert_ne!(first_messages.message_set(), second_messages.message_set());
+    Some(CrossCase::build(
+        config,
+        [first_messages, second_messages],
+        faulty,
+        branch,
+        pool_signers,
+    ))
+}
+
+impl CrossCase {
+    fn build(
+        config: CodecConfig,
+        [first_messages, second_messages]: [ReferenceVqcMessages; 2],
+        faulty: BTreeSet<Participant>,
+        branch: BTreeSet<Participant>,
+        pool_signers: Vec<Participant>,
+    ) -> Self {
+        let participants = config.participants();
+        let faults = N5f1::max_faults(participants) as usize;
+        let actual_faults = faulty.len();
+        let high_rank = first_messages
+            .designated_votes
+            .iter()
+            .filter(|signer| !faulty.contains(signer))
+            .take(faults + 1)
+            .copied()
+            .collect::<BTreeSet<_>>();
+        assert_eq!(high_rank.len(), faults + 1);
+        let certificate_chain = faulty
+            .iter()
+            .next()
+            .map_or(participants - 1, |signer| signer.get() as usize);
+        let fixture = cross_certificate_leader(participants, certificate_chain, actual_faults > 0);
+        let leader = &fixture.leader;
+        let pattern = cross_pattern(participants, fixture.certificate_chain, actual_faults > 0);
+        let votes = CrossVotes {
+            leader,
+            pattern,
+            config,
+            branch: &branch,
+            high_rank: &high_rank,
+        };
+        let pool_slots = pool_signers
+            .iter()
+            .enumerate()
+            .map(|(slot, signer)| (*signer, slot))
+            .collect::<BTreeMap<_, _>>();
+        let canonical = (0..participants)
+            .map(|index| {
+                let signer = Participant::new(index as u32);
+                (
+                    signer,
+                    votes.vote(signer, pool_slots.get(&signer).copied(), false),
+                )
+            })
+            .collect::<Vec<_>>();
+        let pool = pool_signers
+            .iter()
+            .map(|signer| (*signer, canonical[signer.get() as usize].1.clone()))
+            .collect::<Vec<_>>();
+        let notarization = |signers: &[Participant]| {
+            signers
+                .iter()
+                .map(|signer| {
+                    let vote = if faulty.contains(signer) {
+                        votes.vote(*signer, pool_slots.get(signer).copied(), true)
+                    } else {
+                        canonical[signer.get() as usize].1.clone()
+                    };
+                    (*signer, vote)
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = notarization(&first_messages.designated_votes);
+        let second = notarization(&second_messages.designated_votes);
+
+        Self {
+            fixture,
+            pattern,
+            faulty,
+            branch,
+            pool,
+            first,
+            second,
+        }
+    }
+
+    fn check(&self, config: CodecConfig) {
+        let Self {
+            fixture,
+            pattern,
+            faulty,
+            pool,
+            first,
+            second,
+            ..
+        } = self;
+        let participants = config.participants();
+        let faults = N5f1::max_faults(participants) as usize;
+        let leader = &fixture.leader;
+        let mut correct_votes = BTreeMap::<Participant, &VoteBody<Digest>>::new();
+        for (signer, vote) in pool.iter().chain(first).chain(second) {
+            if faulty.contains(signer) {
+                continue;
+            }
+            if let Some(previous) = correct_votes.insert(*signer, vote) {
+                assert_eq!(previous, vote);
+            }
+        }
+
+        let mut reference = ReferenceOrdering::new(leader, &fixture.parent_tips);
+        reference.insert_path(&fixture.certificate_history);
+        let reference_pool = reference.materialize(leader, pool);
+        let reference_first = reference.materialize(leader, first);
+        let reference_second = reference.materialize(leader, second);
+        let expected_final = reference.final_tips(&reference_pool, config);
+        let expected_first = reference.safe(&reference_first, config);
+        let expected_second = reference.safe(&reference_second, config);
+        let final_tips =
+            FinalTips::from_pool::<Sha256, Bls<MinSig>, _>(leader, attributed(pool), config)
+                .unwrap();
+        let first_tips =
+            Tips::from_votes::<Sha256, Bls<MinSig>, _>(leader, attributed(first), config).unwrap();
+        let second_tips =
+            Tips::from_votes::<Sha256, Bls<MinSig>, _>(leader, attributed(second), config).unwrap();
+
+        assert_eq!(final_tips.blocks(), expected_final.blocks);
+        assert_eq!(first_tips.blocks(), expected_first);
+        assert_eq!(second_tips.blocks(), expected_second);
+        for chain in 0..participants {
+            let chain_id = ChainId::new(chain as u32);
+            assert_eq!(
+                final_tips.position(chain_id),
+                Some(expected_final.positions[chain])
+            );
+            assert_eq!(
+                final_tips.settled(chain_id),
+                Some(expected_final.settled[chain])
+            );
+            for safe in [&expected_first, &expected_second] {
+                assert!(reference.extends(expected_final.blocks[chain], safe[chain]));
+                if expected_final.settled[chain] {
+                    assert_eq!(safe[chain], expected_final.blocks[chain]);
+                }
+            }
+        }
+
+        assert_eq!(
+            reference_pool
+                .iter()
+                .filter(|vote| { vote.positions[pattern.settled_chain] == Position::new(2) })
+                .count(),
+            3 * faults + 1
+        );
+        assert_eq!(
+            expected_final.positions[pattern.settled_chain],
+            Position::new(2)
+        );
+        assert!(expected_final.settled[pattern.settled_chain]);
+        assert_eq!(
+            reference_first
+                .iter()
+                .filter(|vote| vote.positions[pattern.rank_chain] == Position::new(2))
+                .count(),
+            faults + 1
+        );
+
+        self.check_forks(config, &reference, &reference_pool);
+    }
+
+    fn check_forks(
+        &self,
+        config: CodecConfig,
+        reference: &ReferenceOrdering,
+        reference_pool: &[ReferenceVote],
+    ) {
+        let Self {
+            pattern,
+            branch,
+            faulty,
+            ..
+        } = self;
+        let actual_faults = faulty.len();
+        let pool_size = reference_pool.len();
+        let faults = N5f1::max_faults(config.participants()) as usize;
+        let designation = config.designation_quorum();
+        let branch_tally = 3 * faults + 1;
+        let forked_producers = reference.forked_producers();
+        assert!(forked_producers.is_subset(faulty));
+        if let Some(fork_chain) = pattern.fork_chain {
+            assert_eq!(
+                forked_producers,
+                BTreeSet::from([Participant::new(fork_chain as u32)])
+            );
+            let member = *reference_pool
+                .iter()
+                .find(|vote| branch.contains(&vote.signer))
+                .unwrap()
+                .paths[fork_chain]
+                .last()
+                .unwrap();
+            assert_eq!(
+                reference_pool
+                    .iter()
+                    .filter(|vote| vote.paths[fork_chain].contains(&member))
+                    .count(),
+                branch_tally
+            );
+            let branch_support = reference_pool
+                .iter()
+                .map(|vote| *vote.paths[fork_chain].last().unwrap())
+                .fold(BTreeMap::<_, usize>::new(), |mut counts, block| {
+                    *counts.entry(block).or_default() += 1;
+                    counts
+                });
+            assert_eq!(
+                branch_support
+                    .values()
+                    .filter(|count| **count >= designation)
+                    .count(),
+                1 + usize::from(pool_size >= 5 * faults + 2)
+            );
+            let incompatible = reference_pool
+                .iter()
+                .flat_map(|vote| vote.paths[fork_chain].iter().copied())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .filter(|candidate| {
+                    !reference.extends(member, *candidate) && !reference.extends(*candidate, member)
+                })
+                .collect::<Vec<_>>();
+            assert!(!incompatible.is_empty());
+            for candidate in incompatible {
+                let correct_support = reference_pool
+                    .iter()
+                    .filter(|vote| {
+                        !faulty.contains(&vote.signer)
+                            && vote.paths[fork_chain].contains(&candidate)
+                    })
+                    .count();
+                assert!(correct_support + actual_faults < config.da_quorum());
+            }
+        } else {
+            assert!(forked_producers.is_empty());
+        }
+    }
+}
+
 #[test]
 fn cross_certificate_safe_tips_match_reference_across_designated_tallies() {
     let mut rng = TestRng::new(0x5afe_e17e);
@@ -1252,295 +1604,33 @@ fn cross_certificate_safe_and_final_tips_match_reference() {
         let quorum = config.view_quorum();
         let designation = config.designation_quorum();
 
+        let mut expected = BTreeSet::new();
+        let mut exercised = BTreeSet::new();
         for pool_size in quorum..=participants {
             for actual_faults in 0..=faults {
                 for designated_tally in designation..=quorum {
-                    let [first_messages, second_messages] =
-                        paired_vqc_messages(&mut rng, participants, quorum, designated_tally);
-                    let non_designated = first_messages
-                        .non_designated_set()
-                        .union(&second_messages.non_designated_set())
-                        .copied()
-                        .collect::<BTreeSet<_>>();
-                    let mut preferred_faults = non_designated.iter().copied().collect::<Vec<_>>();
-                    preferred_faults.shuffle(&mut rng);
-                    let mut remaining_faults = (0..participants)
-                        .map(|signer| Participant::new(signer as u32))
-                        .filter(|signer| !non_designated.contains(signer))
-                        .collect::<Vec<_>>();
-                    remaining_faults.shuffle(&mut rng);
-                    let faulty = preferred_faults
-                        .into_iter()
-                        .chain(remaining_faults)
-                        .take(actual_faults)
-                        .collect::<BTreeSet<_>>();
-                    let allowed_pool = (0..participants)
-                        .map(|signer| Participant::new(signer as u32))
-                        .filter(|signer| {
-                            faulty.contains(signer) || !non_designated.contains(signer)
-                        })
-                        .collect::<BTreeSet<_>>();
-                    if allowed_pool.len() < pool_size {
+                    // Both certificates share all non-designated signers. At most
+                    // actual_faults of them can also vote in the pool.
+                    let class = (pool_size, actual_faults, designated_tally);
+                    let excluded = (quorum - designated_tally).saturating_sub(actual_faults);
+                    if pool_size <= participants - excluded {
+                        expected.insert(class);
+                    }
+                    let Some(case) = cross_case(
+                        &mut rng,
+                        participants,
+                        pool_size,
+                        actual_faults,
+                        designated_tally,
+                    ) else {
                         continue;
-                    }
-
-                    let first_designated = first_messages.designated_set();
-                    let second_designated = second_messages.designated_set();
-                    let mut shared_designated = first_designated
-                        .intersection(&second_designated)
-                        .copied()
-                        .collect::<Vec<_>>();
-                    shared_designated.shuffle(&mut rng);
-                    let mut branch = if shared_designated.len() >= designation {
-                        shared_designated[..designation]
-                            .iter()
-                            .copied()
-                            .collect::<BTreeSet<_>>()
-                    } else {
-                        let mut branch = shared_designated.iter().copied().collect::<BTreeSet<_>>();
-                        branch.extend(first_designated.difference(&second_designated).copied());
-                        branch.extend(second_designated.difference(&first_designated).copied());
-                        branch
                     };
-                    let branch_tally = 3 * faults + 1;
-                    let mut branch_fill = allowed_pool
-                        .difference(&branch)
-                        .copied()
-                        .collect::<Vec<_>>();
-                    branch_fill.shuffle(&mut rng);
-                    branch.extend(branch_fill.into_iter().take(branch_tally - branch.len()));
-                    assert_eq!(branch.len(), branch_tally);
-                    assert!(branch.is_subset(&allowed_pool));
-                    assert!(first_designated.intersection(&branch).count() >= designation);
-                    assert!(second_designated.intersection(&branch).count() >= designation);
-
-                    let mut pool_signers = branch.iter().copied().collect::<Vec<_>>();
-                    let mut pool_fill = allowed_pool
-                        .difference(&branch)
-                        .copied()
-                        .collect::<Vec<_>>();
-                    pool_fill.shuffle(&mut rng);
-                    pool_signers.extend(pool_fill.into_iter().take(pool_size - branch.len()));
-                    pool_signers.shuffle(&mut rng);
-                    let pool_set = pool_signers.iter().copied().collect::<BTreeSet<_>>();
-                    assert_correct_voter_uniqueness(
-                        participants,
-                        &pool_set,
-                        &first_messages,
-                        &second_messages,
-                        &faulty,
-                    );
-
-                    let high_rank = first_messages
-                        .designated_votes
-                        .iter()
-                        .filter(|signer| !faulty.contains(signer))
-                        .take(faults + 1)
-                        .copied()
-                        .collect::<BTreeSet<_>>();
-                    assert_eq!(high_rank.len(), faults + 1);
-                    let certificate_chain = faulty
-                        .iter()
-                        .next()
-                        .map_or(participants - 1, |signer| signer.get() as usize);
-                    let fixture = cross_certificate_leader(
-                        participants,
-                        certificate_chain,
-                        actual_faults > 0,
-                    );
-                    let leader = &fixture.leader;
-                    let pattern =
-                        cross_pattern(participants, fixture.certificate_chain, actual_faults > 0);
-                    let votes = CrossVotes {
-                        leader,
-                        pattern,
-                        config,
-                        branch: &branch,
-                        high_rank: &high_rank,
-                    };
-                    let pool_slots = pool_signers
-                        .iter()
-                        .enumerate()
-                        .map(|(slot, signer)| (*signer, slot))
-                        .collect::<BTreeMap<_, _>>();
-                    let canonical = (0..participants)
-                        .map(|index| {
-                            let signer = Participant::new(index as u32);
-                            (
-                                signer,
-                                votes.vote(signer, pool_slots.get(&signer).copied(), false),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    let pool = pool_signers
-                        .iter()
-                        .map(|signer| (*signer, canonical[signer.get() as usize].1.clone()))
-                        .collect::<Vec<_>>();
-                    let notarization = |signers: &[Participant]| {
-                        signers
-                            .iter()
-                            .map(|signer| {
-                                let vote = if faulty.contains(signer) {
-                                    votes.vote(*signer, pool_slots.get(signer).copied(), true)
-                                } else {
-                                    canonical[signer.get() as usize].1.clone()
-                                };
-                                (*signer, vote)
-                            })
-                            .collect::<Vec<_>>()
-                    };
-                    let first = notarization(&first_messages.designated_votes);
-                    let second = notarization(&second_messages.designated_votes);
-
-                    let mut correct_votes = BTreeMap::<Participant, &VoteBody<Digest>>::new();
-                    for (signer, vote) in pool.iter().chain(&first).chain(&second) {
-                        if faulty.contains(signer) {
-                            continue;
-                        }
-                        if let Some(previous) = correct_votes.insert(*signer, vote) {
-                            assert_eq!(previous, vote);
-                        }
-                    }
-
-                    let mut reference = ReferenceOrdering::new(leader, &fixture.parent_tips);
-                    reference.insert_path(&fixture.certificate_history);
-                    let reference_pool = reference.materialize(leader, &pool);
-                    let reference_first = reference.materialize(leader, &first);
-                    let reference_second = reference.materialize(leader, &second);
-                    let expected_final = reference.final_tips(&reference_pool, config);
-                    let expected_first = reference.safe(&reference_first, config);
-                    let expected_second = reference.safe(&reference_second, config);
-                    let final_tips = FinalTips::from_pool::<Sha256, Bls<MinSig>, _>(
-                        leader,
-                        attributed(&pool),
-                        config,
-                    )
-                    .unwrap();
-                    let first_tips = Tips::from_votes::<Sha256, Bls<MinSig>, _>(
-                        leader,
-                        attributed(&first),
-                        config,
-                    )
-                    .unwrap();
-                    let second_tips = Tips::from_votes::<Sha256, Bls<MinSig>, _>(
-                        leader,
-                        attributed(&second),
-                        config,
-                    )
-                    .unwrap();
-
-                    assert_eq!(final_tips.blocks(), expected_final.blocks);
-                    assert_eq!(first_tips.blocks(), expected_first);
-                    assert_eq!(second_tips.blocks(), expected_second);
-                    for chain in 0..participants {
-                        let chain_id = ChainId::new(chain as u32);
-                        assert_eq!(
-                            final_tips.position(chain_id),
-                            Some(expected_final.positions[chain])
-                        );
-                        assert_eq!(
-                            final_tips.settled(chain_id),
-                            Some(expected_final.settled[chain])
-                        );
-                        for safe in [&expected_first, &expected_second] {
-                            assert!(reference.extends(expected_final.blocks[chain], safe[chain]));
-                            if expected_final.settled[chain] {
-                                assert_eq!(safe[chain], expected_final.blocks[chain]);
-                            }
-                        }
-                    }
-
-                    assert_eq!(
-                        reference_pool
-                            .iter()
-                            .filter(|vote| {
-                                vote.positions[pattern.settled_chain] == Position::new(2)
-                            })
-                            .count(),
-                        3 * faults + 1
-                    );
-                    assert_eq!(
-                        expected_final.positions[pattern.settled_chain],
-                        Position::new(2)
-                    );
-                    assert!(expected_final.settled[pattern.settled_chain]);
-                    assert_eq!(
-                        reference_first
-                            .iter()
-                            .filter(|vote| vote.positions[pattern.rank_chain] == Position::new(2))
-                            .count(),
-                        faults + 1
-                    );
-
-                    let forked_producers = reference.forked_producers();
-                    assert!(forked_producers.is_subset(&faulty));
-                    if let Some(fork_chain) = pattern.fork_chain {
-                        assert_eq!(
-                            forked_producers,
-                            BTreeSet::from([Participant::new(fork_chain as u32)])
-                        );
-                        let member = *reference_pool
-                            .iter()
-                            .find(|vote| branch.contains(&vote.signer))
-                            .unwrap()
-                            .paths[fork_chain]
-                            .last()
-                            .unwrap();
-                        assert_eq!(
-                            reference_pool
-                                .iter()
-                                .filter(|vote| vote.paths[fork_chain].contains(&member))
-                                .count(),
-                            branch_tally
-                        );
-                        let branch_support = reference_pool
-                            .iter()
-                            .map(|vote| *vote.paths[fork_chain].last().unwrap())
-                            .fold(BTreeMap::<_, usize>::new(), |mut counts, block| {
-                                *counts.entry(block).or_default() += 1;
-                                counts
-                            });
-                        assert_eq!(
-                            branch_support
-                                .values()
-                                .filter(|count| **count >= designation)
-                                .count(),
-                            1 + usize::from(pool_size >= 5 * faults + 2)
-                        );
-                        let incompatible = reference_pool
-                            .iter()
-                            .flat_map(|vote| vote.paths[fork_chain].iter().copied())
-                            .collect::<BTreeSet<_>>()
-                            .into_iter()
-                            .filter(|candidate| {
-                                !reference.extends(member, *candidate)
-                                    && !reference.extends(*candidate, member)
-                            })
-                            .collect::<Vec<_>>();
-                        assert!(!incompatible.is_empty());
-                        for candidate in incompatible {
-                            let correct_support = reference_pool
-                                .iter()
-                                .filter(|vote| {
-                                    !faulty.contains(&vote.signer)
-                                        && vote.paths[fork_chain].contains(&candidate)
-                                })
-                                .count();
-                            assert!(correct_support + actual_faults < config.da_quorum());
-                        }
-                    } else {
-                        assert!(forked_producers.is_empty());
-                    }
-
-                    assert_eq!(pool_set.len(), pool_size);
-                    assert_eq!(first_messages.messages.len(), quorum);
-                    assert_eq!(second_messages.messages.len(), quorum);
-                    assert_eq!(first_messages.designated_votes.len(), designated_tally);
-                    assert_eq!(second_messages.designated_votes.len(), designated_tally);
-                    assert_ne!(first_messages.message_set(), second_messages.message_set());
+                    case.check(config);
+                    assert!(exercised.insert(class));
                 }
             }
         }
+        assert_eq!(exercised, expected, "committee size {participants}");
     }
 }
 
