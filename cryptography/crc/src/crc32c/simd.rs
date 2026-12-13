@@ -128,14 +128,15 @@ pub(super) fn checksum_parts(parts: &[&[u8]]) -> u32 {
 pub(super) fn update(crc: u32, data: &[u8]) -> u32 {
     // Preserve fixed lengths for integer fields, digests, and 64-byte blocks.
     if let Ok(word) = <&[u8; 8]>::try_from(data) {
-        dispatch(seeded(crc, word))
-    } else if let Ok(block) = <&[u8; 32]>::try_from(data) {
-        dispatch(seeded(crc, block))
-    } else if let Ok(block) = <&[u8; 64]>::try_from(data) {
-        dispatch(seeded(crc, block))
-    } else {
-        dispatch(seeded(crc, data))
+        return dispatch(seeded(crc, word));
     }
+    if let Ok(block) = <&[u8; 32]>::try_from(data) {
+        return dispatch(seeded(crc, block));
+    }
+    if let Ok(block) = <&[u8; 64]>::try_from(data) {
+        return dispatch(seeded(crc, block));
+    }
+    dispatch(seeded(crc, data))
 }
 
 #[inline]
@@ -625,6 +626,34 @@ mod tests {
     }
 
     #[test]
+    fn shift_tables_match_zero_bytes() {
+        // The two halves of a vector start eight bytes apart.
+        let zeros = [0; 320];
+        let shift = |n| portable(1, &zeros[..n]);
+        for distance in [16, 32, 48, 128, 256] {
+            let [lo, hi] = factors(distance);
+            assert_eq!(lo, u64::from(shift(distance)));
+            assert_eq!(hi, u64::from(shift(distance - 8)));
+        }
+
+        // After A comes B and then the vector rows. The last CRC step consumes eight bytes.
+        //
+        //     [ A ][ B ][ 128 bytes ]           A skips 32 + 128, B skips 128
+        //     [ AA ][ BB ][ 256 bytes ]         A skips 64 + 256, B skips 256
+        let table = shifts::<2, 2>(32, 128, 8);
+        assert_eq!(table[0], [shift(160 - 8), shift(128 - 8)]);
+        assert_eq!(table[1], [shift(320 - 8), shift(256 - 8)]);
+
+        // Undo the padding on a short word or a masked final vector.
+        for (pad, seed) in rewind::<8>(u32::MAX, 0).into_iter().enumerate() {
+            assert_eq!(portable(seed, &zeros[..pad]), u32::MAX);
+        }
+        for (pad, seed) in rewind::<64>(1, 8).into_iter().enumerate() {
+            assert_eq!(portable(seed, &zeros[..pad + 8]), 1);
+        }
+    }
+
+    #[test]
     fn multipart_checksum() {
         // Mix an empty part, short fields, and a page at an unaligned offset.
         let data: [u8; 4304] = core::array::from_fn(|i| (i ^ (i >> 7)) as u8);
@@ -649,8 +678,8 @@ mod tests {
 
     #[test]
     fn folding_boundaries() {
-        // Reserve space for the largest group and a two-stripe remainder.
-        const LEN: usize = (MAX_STRIPES + 2) * X86::STRIPE;
+        // A second group needs four stripes on x86 and two on Arm.
+        const LEN: usize = (MAX_STRIPES + 4) * X86::STRIPE;
 
         // Align the buffer so both backends start their first group at byte zero.
         let data: [u8; LEN + 64] = core::array::from_fn(|i| (i ^ (i >> 7) ^ (i >> 13)) as u8);
@@ -676,6 +705,7 @@ mod tests {
                 group + 1,
                 group + row + width + 1,
                 group + 2 * stripe,
+                group + 4 * stripe,
             ] {
                 check(0x1234_abcd, &aligned[..len]);
             }
