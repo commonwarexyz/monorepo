@@ -7,6 +7,10 @@
 //! five eras ([Era](types::Era)). The README describes each era, the tracked peer sets, which
 //! nodes that are behind the others reach, and what a node registers when it restarts.
 //!
+//! The hash of a block changes too. The block type of a marshal fixes the hash of its blocks, so
+//! the hash changes where one marshal hands off to another: SHA-256 under the standard marshal
+//! and BLAKE3 under the coding marshal from `A` on ([CodingDigest](types::CodingDigest)).
+//!
 //! # One Validator
 //!
 //! ```text

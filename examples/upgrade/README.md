@@ -53,6 +53,10 @@ last standard block as its parent, so the chain stays linked across the change:
                                 of the last Block
 ```
 
+A marshal has one block type, and the block type fixes the hash of its blocks. So a network
+changes its block hash where one marshal hands off to another with a different block type, as
+here at `A`. The epochs of one marshal share a hash.
+
 The epoch of a certificate selects the committee that verifies it, and its bytes never do:
 
 ```text
