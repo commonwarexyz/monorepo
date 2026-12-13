@@ -27,6 +27,15 @@ use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::collections::BTreeSet;
 
+/// Re-exports used by `impl_certificate_individual!` so invoking crates need no extra imports.
+#[doc(hidden)]
+pub mod __private {
+    #[cfg(not(feature = "std"))]
+    pub use alloc::vec::Vec;
+    #[cfg(feature = "std")]
+    pub use std::vec::Vec;
+}
+
 /// Individual certificate scheme for a committee whose participant names `P` order and index its
 /// participants. Each participant signs with a key of type `K`, and its signing public key sits
 /// at the same index as its name.
@@ -528,8 +537,25 @@ macro_rules! impl_certificate_individual {
                 true
             }
 
-            fn is_batchable() -> bool {
-                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::is_batchable()
+            fn verify_certificates_bisect<'a, R, D>(
+                &self,
+                rng: &mut R,
+                certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
+                strategy: &impl commonware_parallel::Strategy,
+            ) -> $crate::certificate::individual::__private::Vec<bool>
+            where
+                R: rand_core::CryptoRng,
+                D: $crate::Digest,
+                Self::Subject<'a, D>: Copy,
+            {
+                // Each signature is verified on its own, so a batch gains nothing.
+                $crate::certificate::verify_each_certificate::<_, _, D>(
+                    self,
+                    rng,
+                    certificates,
+                    strategy,
+                    false,
+                )
             }
 
             fn max_certificate_size(participants: u32) -> usize {
@@ -640,6 +666,10 @@ macro_rules! impl_certificate_individual {
 
             fn is_attributable() -> bool {
                 $crate::certificate::individual::Generic::<N, $private_key, $namespace>::is_attributable()
+            }
+
+            fn is_batchable() -> bool {
+                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::is_batchable()
             }
         }
     };
@@ -1487,6 +1517,81 @@ macro_rules! certificate_tests {
                     );
                 }
             }
+        }
+
+        /// A batch with one invalid certificate verifies each certificate exactly once.
+        ///
+        /// ```text
+        ///   batch          [ c0, c1 (invalid), c2, c3 ]
+        ///   verifications     1   1             1   1     = 4
+        ///   result         [ true, false, true, true ]
+        /// ```
+        ///
+        /// The counting scheme built inside this test uses only its signer and verifier
+        /// constructors.
+        #[allow(dead_code)]
+        #[test]
+        fn test_verify_certificates_bisect_verifies_each_once() {
+            /// Counts message preparation, which one certificate verification does once.
+            static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+            #[derive(Clone, Copy, Debug)]
+            pub struct CountingSubject {
+                message: &'static [u8],
+            }
+
+            impl Subject for CountingSubject {
+                type Namespace = Vec<u8>;
+
+                fn namespace<'a>(&self, derived: &'a Self::Namespace) -> &'a [u8] {
+                    derived
+                }
+
+                fn message(&self) -> Bytes {
+                    CALLS.fetch_add(1, Ordering::Relaxed);
+                    Bytes::from_static(self.message)
+                }
+            }
+
+            crate::$impl_certificate!(CountingSubject, Vec<u8>, N3f1);
+
+            let mut rng = test_rng();
+            let (private_keys, participants) = setup_keys(&mut rng, 4);
+            let schemes: Vec<_> = private_keys
+                .into_iter()
+                .map(|sk| Scheme::signer(NAMESPACE, participants.clone(), sk).unwrap())
+                .collect();
+            let verifier = Scheme::verifier(NAMESPACE, participants);
+            let certify = |message: &'static [u8]| {
+                let attestations: Vec<_> = schemes
+                    .iter()
+                    .map(|scheme| {
+                        scheme
+                            .sign::<Sha256Digest>(CountingSubject { message })
+                            .unwrap()
+                    })
+                    .collect();
+                schemes[0]
+                    .assemble(non_empty![@attestations], &Sequential)
+                    .unwrap()
+            };
+
+            // Four certificates, the second one over another message than its subject.
+            let messages: [&'static [u8]; 4] = [b"one", b"two", b"three", b"four"];
+            let mut certificates: Vec<_> = messages.iter().map(|message| certify(message)).collect();
+            certificates[1] = certify(b"other");
+            let batch: Vec<_> = messages
+                .iter()
+                .zip(&certificates)
+                .map(|(message, certificate)| (CountingSubject { message }, certificate))
+                .collect();
+
+            // Each certificate is verified once and gets its own result.
+            CALLS.store(0, Ordering::Relaxed);
+            let verified =
+                verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &batch, &Sequential);
+            assert_eq!(verified, [true, false, true, true]);
+            assert_eq!(CALLS.load(Ordering::Relaxed), batch.len());
         }
 
         #[test]

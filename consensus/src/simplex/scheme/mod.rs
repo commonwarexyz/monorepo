@@ -452,12 +452,6 @@ mod indexed_tests {
     #[test]
     fn static_properties_and_non_signing_contract() {
         assert_eq!(
-            three_era::Verifier::is_batchable(),
-            ed25519::Scheme::is_batchable()
-                && bls12381_multisig::Scheme::<PublicKey, MinPk>::is_batchable()
-                && bls12381_threshold_vrf::Scheme::<PublicKey, MinPk>::is_batchable()
-        );
-        assert_eq!(
             three_era::Verifier::max_certificate_size(10),
             ed25519::Scheme::max_certificate_size(10)
                 .max(bls12381_multisig::Scheme::<PublicKey, MinPk>::max_certificate_size(10))
@@ -527,10 +521,6 @@ mod tests {
             D: Digest,
         {
             certificate.0 == subject.message()
-        }
-
-        fn is_batchable() -> bool {
-            false
         }
 
         fn max_certificate_size(_: u32) -> usize {

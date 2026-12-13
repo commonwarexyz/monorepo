@@ -616,10 +616,6 @@ macro_rules! impl_certificate_bls12381_multisig {
                     .verify_certificates::<Self, _, _, _>(rng, certificates)
             }
 
-            fn is_batchable() -> bool {
-                $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::is_batchable()
-            }
-
             fn max_certificate_size(participants: u32) -> usize {
                 $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::max_certificate_size(participants)
             }
@@ -728,6 +724,10 @@ macro_rules! impl_certificate_bls12381_multisig {
 
             fn is_attributable() -> bool {
                 $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::is_attributable()
+            }
+
+            fn is_batchable() -> bool {
+                $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::is_batchable()
             }
         }
     };

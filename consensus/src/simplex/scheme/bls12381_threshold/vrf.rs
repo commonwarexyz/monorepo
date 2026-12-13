@@ -875,10 +875,6 @@ impl<N: Array, V: Variant> certificate::Verifier for Scheme<N, V> {
         )
     }
 
-    fn is_batchable() -> bool {
-        true
-    }
-
     fn max_certificate_size(_participants: u32) -> usize {
         Certificate::<V>::SIZE
     }
@@ -928,10 +924,6 @@ impl<V: Variant> certificate::Verifier for CertificateVerifier<V> {
         I: Iterator<Item = (Subject<'a, D>, &'a Self::Certificate)>,
     {
         verify_certificates(&self.identity, &self.namespace, rng, certificates, strategy)
-    }
-
-    fn is_batchable() -> bool {
-        true
     }
 
     fn max_certificate_size(_participants: u32) -> usize {
@@ -1195,6 +1187,10 @@ impl<N: Array, V: Variant> certificate::Scheme for Scheme<N, V> {
 
     fn is_attributable() -> bool {
         false
+    }
+
+    fn is_batchable() -> bool {
+        true
     }
 }
 
@@ -2142,7 +2138,6 @@ mod tests {
             Verifier::<V>::max_certificate_size(4),
             Scheme::<V>::max_certificate_size(4)
         );
-        assert_eq!(Verifier::<V>::is_batchable(), Scheme::<V>::is_batchable());
         for cfg in [
             certificate_verifier.certificate_codec_config(),
             <Verifier<V> as certificate::UnboundedCodec>::certificate_codec_config_unbounded(),

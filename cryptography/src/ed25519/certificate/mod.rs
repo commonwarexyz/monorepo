@@ -577,10 +577,6 @@ macro_rules! impl_certificate_ed25519 {
                     .verify_certificates::<Self, _, _, _>(rng, certificates, strategy)
             }
 
-            fn is_batchable() -> bool {
-                $crate::ed25519::certificate::Generic::<$namespace>::is_batchable()
-            }
-
             fn max_certificate_size(participants: u32) -> usize {
                 $crate::ed25519::certificate::Generic::<$namespace>::max_certificate_size(participants)
             }
@@ -682,6 +678,10 @@ macro_rules! impl_certificate_ed25519 {
 
             fn is_attributable() -> bool {
                 $crate::ed25519::certificate::Generic::<$namespace>::is_attributable()
+            }
+
+            fn is_batchable() -> bool {
+                $crate::ed25519::certificate::Generic::<$namespace>::is_batchable()
             }
         }
     };

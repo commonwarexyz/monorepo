@@ -170,10 +170,6 @@ where
             .verify_certificate(rng, subject, certificate, strategy)
     }
 
-    fn is_batchable() -> bool {
-        S::is_batchable()
-    }
-
     fn max_certificate_size(participants: u32) -> usize {
         S::max_certificate_size(participants)
     }
@@ -319,6 +315,10 @@ where
 
     fn is_attributable() -> bool {
         S::is_attributable()
+    }
+
+    fn is_batchable() -> bool {
+        S::is_batchable()
     }
 }
 

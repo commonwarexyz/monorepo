@@ -654,14 +654,25 @@ macro_rules! impl_certificate_mock {
                 self.generic.verify_certificates(rng, certificates)
             }
 
-            fn is_batchable() -> bool {
-                $crate::certificate::mocks::Generic::<
-                    N,
-                    $namespace,
-                    ATTRIBUTABLE,
+            fn verify_certificates_bisect<'a, R, D>(
+                &self,
+                rng: &mut R,
+                certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
+                strategy: &impl commonware_parallel::Strategy,
+            ) -> ::std::vec::Vec<bool>
+            where
+                R: rand_core::CryptoRng,
+                D: $crate::Digest,
+                Self::Subject<'a, D>: Copy,
+            {
+                // A mock that is not batchable verifies each certificate once.
+                $crate::certificate::verify_each_certificate::<_, _, D>(
+                    self,
+                    rng,
+                    certificates,
+                    strategy,
                     BATCHABLE,
-                    ALLOW_INVALID,
-                >::is_batchable()
+                )
             }
 
             fn max_certificate_size(_participants: u32) -> usize {
@@ -778,6 +789,16 @@ macro_rules! impl_certificate_mock {
                     BATCHABLE,
                     ALLOW_INVALID,
                 >::is_attributable()
+            }
+
+            fn is_batchable() -> bool {
+                $crate::certificate::mocks::Generic::<
+                    N,
+                    $namespace,
+                    ATTRIBUTABLE,
+                    BATCHABLE,
+                    ALLOW_INVALID,
+                >::is_batchable()
             }
         }
     };

@@ -59,8 +59,7 @@
 //!   result                       [   r0,    r1,   false,   r2 ]
 //! ```
 //!
-//! A certificate of another variant is not valid in the scope. `is_batchable()` has no scope to
-//! look at, so it answers for the type: `true` only if every variant's scheme answers `true`.
+//! A certificate of another variant is not valid in the scope.
 
 use commonware_utils::sync::RwLock;
 use std::{collections::BTreeMap, fmt::Debug, sync::Arc};
@@ -513,12 +512,6 @@ macro_rules! impl_certificate_indexed {
                             .collect()
                     })+
                 }
-            }
-
-            /// Returns whether every era's scheme benefits from batch verification. An era
-            /// verifies with its own scheme whatever this returns.
-            fn is_batchable() -> bool {
-                $(<$scheme as $crate::certificate::indexed::__private::Verifier>::is_batchable())&&+
             }
 
             fn max_certificate_size(participants: u32) -> usize {
@@ -1102,8 +1095,25 @@ mod tests {
             self.inner.verify_certificates(rng, certificates, strategy)
         }
 
-        fn is_batchable() -> bool {
-            S::is_batchable()
+        fn verify_certificates_bisect<'a, R, D>(
+            &self,
+            rng: &mut R,
+            certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
+            strategy: &impl Strategy,
+        ) -> Vec<bool>
+        where
+            R: CryptoRng,
+            D: Digest,
+            Self::Subject<'a, D>: Copy,
+        {
+            // Verify as `S` does, through the counting methods of this wrapper.
+            crate::certificate::verify_each_certificate::<_, _, D>(
+                self,
+                rng,
+                certificates,
+                strategy,
+                S::is_batchable(),
+            )
         }
 
         fn max_certificate_size(participants: u32) -> usize {
@@ -1264,9 +1274,9 @@ mod tests {
         let batch = pairs(&digests, &certificates);
         let mut rng = test_rng();
 
-        // The indexed verifier is not batchable as a type, because secp256r1 is not.
-        assert!(!counted::Verifier::is_batchable());
+        // ed25519 verifies a batch at once, whatever the other variant of the index does.
         assert!(ed::Scheme::is_batchable());
+        assert!(!secp::Scheme::<PublicKey>::is_batchable());
 
         // Four valid certificates of the ed25519 era take one batch verification.
         let verifier = committee.ed_verifier();

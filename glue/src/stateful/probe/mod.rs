@@ -441,10 +441,6 @@ mod test {
             self.inner.verify_certificates(rng, certificates, strategy)
         }
 
-        fn is_batchable() -> bool {
-            Scheme::is_batchable()
-        }
-
         fn max_certificate_size(participants: u32) -> usize {
             Scheme::max_certificate_size(participants)
         }
@@ -565,6 +561,10 @@ mod test {
 
         fn is_attributable() -> bool {
             Scheme::is_attributable()
+        }
+
+        fn is_batchable() -> bool {
+            Scheme::is_batchable()
         }
     }
 

@@ -318,13 +318,13 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
 
     /// Batch-verifies certificates and returns a per-item result.
     ///
-    /// For batchable schemes, attempts batch verification first and bisects
-    /// on failure to efficiently identify invalid certificates. For
-    /// non-batchable schemes, verifies each certificate individually.
-    /// Empty input returns an empty result.
+    /// The default verifies the whole range with [`Self::verify_certificates`] and halves a range
+    /// that fails, to find the invalid certificates in few batch verifications. Empty input
+    /// returns an empty result.
     ///
-    /// A verifier that wraps another forwards this call, so the wrapped verifier decides how a
-    /// batch is verified.
+    /// A verifier that checks certificates one by one overrides this to verify each of them
+    /// once (see [`verify_each_certificate`]). A verifier that wraps another forwards this call,
+    /// so the wrapped verifier decides how a batch is verified.
     fn verify_certificates_bisect<'a, R, D>(
         &self,
         rng: &mut R,
@@ -336,58 +336,8 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
         D: Digest,
         Self::Subject<'a, D>: Copy,
     {
-        let len = certificates.len();
-        let mut verified = vec![false; len];
-        if len == 0 {
-            return verified;
-        }
-
-        // Non-batchable schemes (e.g. secp256r1) gain nothing from bisection
-        // since verify_certificates already checks one-by-one.
-        if !Self::is_batchable() {
-            for (i, (subject, certificate)) in certificates.iter().enumerate() {
-                verified[i] = self.verify_certificate(rng, *subject, certificate, strategy);
-            }
-            return verified;
-        }
-
-        // Iterative bisection: try the full range first. If batch verification
-        // passes, mark the entire range valid. If it fails, split in half and
-        // retry each half. Singletons that fail remain false.
-        //
-        //       [0..8) fail
-        //      /            \
-        //   [0..4) pass   [4..8) fail
-        //                /          \
-        //            [4..6) pass  [6..8) fail
-        //                        /        \
-        //                    [6..7) pass  [7..8) fail
-        let mut stack = vec![(0, len)];
-        while let Some((start, end)) = stack.pop() {
-            let (first, rest) = certificates[start..end]
-                .split_first()
-                .expect("bisection ranges are non-empty");
-            let certificates = NonEmpty::new(*first, rest.iter().copied());
-            if self.verify_certificates(rng, certificates, strategy) {
-                verified[start..end].fill(true);
-            } else if end - start > 1 {
-                let mid = start + (end - start) / 2;
-                stack.push((mid, end));
-                stack.push((start, mid));
-            }
-        }
-
-        verified
+        verify_each_certificate::<_, _, D>(self, rng, certificates, strategy, true)
     }
-
-    /// Returns whether this scheme benefits from batch verification.
-    ///
-    /// Schemes that benefit from batch verification should return `true`, allowing callers to
-    /// optimize by deferring verification until multiple signatures are available.
-    ///
-    /// Schemes that don't benefit from batch verification (like [`secp256r1`]) should
-    /// return `false`, indicating that eager per-signature verification is preferred.
-    fn is_batchable() -> bool;
 
     /// Returns an upper bound on the encoded size of a certificate that decodes under
     /// [`Self::certificate_codec_config`] for a verifier over at most `participants` participants.
@@ -395,6 +345,72 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
 
     /// Encoding configuration for bounded-size certificate decoding used in network payloads.
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg;
+}
+
+/// Verifies `certificates` with `verifier` and returns a per-item result.
+///
+/// ```text
+///   batch   verifies
+///   true    the whole range with `verify_certificates`, then the halves of a range that fails
+///   false   each certificate on its own, once
+/// ```
+///
+/// [`Verifier::verify_certificates_bisect`] defaults to `batch`. An implementation whose
+/// `verify_certificates` checks one by one passes `false`. Empty input returns an empty result.
+pub fn verify_each_certificate<'a, V, R, D>(
+    verifier: &V,
+    rng: &mut R,
+    certificates: &[(V::Subject<'a, D>, &'a V::Certificate)],
+    strategy: &impl Strategy,
+    batch: bool,
+) -> Vec<bool>
+where
+    V: Verifier,
+    R: CryptoRng,
+    D: Digest,
+    V::Subject<'a, D>: Copy,
+{
+    let len = certificates.len();
+    let mut verified = vec![false; len];
+    if len == 0 {
+        return verified;
+    }
+
+    // Bisection gains nothing when a batch is checked one by one anyway.
+    if !batch {
+        for (i, (subject, certificate)) in certificates.iter().enumerate() {
+            verified[i] = verifier.verify_certificate(rng, *subject, certificate, strategy);
+        }
+        return verified;
+    }
+
+    // Iterative bisection: try the full range first. If batch verification
+    // passes, mark the entire range valid. If it fails, split in half and
+    // retry each half. Singletons that fail remain false.
+    //
+    //       [0..8) fail
+    //      /            \
+    //   [0..4) pass   [4..8) fail
+    //                /          \
+    //            [4..6) pass  [6..8) fail
+    //                        /        \
+    //                    [6..7) pass  [7..8) fail
+    let mut stack = vec![(0, len)];
+    while let Some((start, end)) = stack.pop() {
+        let (first, rest) = certificates[start..end]
+            .split_first()
+            .expect("bisection ranges are non-empty");
+        let certificates = NonEmpty::new(*first, rest.iter().copied());
+        if verifier.verify_certificates(rng, certificates, strategy) {
+            verified[start..end].fill(true);
+        } else if end - start > 1 {
+            let mid = start + (end - start) / 2;
+            stack.push((mid, end));
+            stack.push((start, mid));
+        }
+    }
+
+    verified
 }
 
 /// A [`Verifier`] that decodes certificates from trusted local storage with one configuration
@@ -531,6 +547,14 @@ pub trait Scheme: Roster {
     /// Schemes where individual signatures can be safely reported as fault evidence should
     /// return `true`.
     fn is_attributable() -> bool;
+
+    /// Returns whether callers should defer the verification of votes until several signatures
+    /// are available.
+    ///
+    /// A scheme that verifies a batch of votes faster than one by one returns `true`. A scheme
+    /// that gains nothing from a batch (like [`secp256r1`]) returns `false`, and its votes are
+    /// verified as they arrive.
+    fn is_batchable() -> bool;
 }
 
 /// Verifies pending attestations before assembling them with verified attestations.
@@ -742,10 +766,6 @@ impl<S: Verifier> Verifier for Scoped<S> {
     {
         self.verifier
             .verify_certificates_bisect(rng, certificates, strategy)
-    }
-
-    fn is_batchable() -> bool {
-        S::is_batchable()
     }
 
     fn max_certificate_size(participants: u32) -> usize {
@@ -1457,10 +1477,6 @@ mod tests {
             &Sequential,
         ));
         assert_eq!(
-            <Scoped<Ed25519Scheme> as Verifier>::is_batchable(),
-            <Ed25519Scheme as Verifier>::is_batchable(),
-        );
-        assert_eq!(
             verify_only.certificate_codec_config(),
             schemes[0].certificate_codec_config(),
         );
@@ -1914,10 +1930,6 @@ mod tests {
                 .verify_certificate(rng, subject, certificate, strategy)
         }
 
-        fn is_batchable() -> bool {
-            S::is_batchable()
-        }
-
         fn max_certificate_size(participants: u32) -> usize {
             S::max_certificate_size(participants)
         }
@@ -2035,6 +2047,10 @@ mod tests {
 
         fn is_attributable() -> bool {
             S::is_attributable()
+        }
+
+        fn is_batchable() -> bool {
+            S::is_batchable()
         }
     }
 

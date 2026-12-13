@@ -829,10 +829,6 @@ macro_rules! impl_certificate_bls12381_threshold {
                     .verify_certificates(rng, certificates, strategy)
             }
 
-            fn is_batchable() -> bool {
-                true
-            }
-
             fn max_certificate_size(_participants: u32) -> usize {
                 <Self::Certificate as commonware_codec::FixedSize>::SIZE
             }
@@ -888,10 +884,6 @@ macro_rules! impl_certificate_bls12381_threshold {
             {
                 self.generic
                     .verify_certificates(rng, certificates, strategy)
-            }
-
-            fn is_batchable() -> bool {
-                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_batchable()
             }
 
             fn max_certificate_size(_participants: u32) -> usize {
@@ -1002,6 +994,10 @@ macro_rules! impl_certificate_bls12381_threshold {
 
             fn is_attributable() -> bool {
                 $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_attributable()
+            }
+
+            fn is_batchable() -> bool {
+                $crate::bls12381::certificate::threshold::Generic::<N, V, $namespace>::is_batchable()
             }
         }
     };
@@ -1734,10 +1730,6 @@ mod tests {
         assert_eq!(
             Verifier::<V>::max_certificate_size(4),
             Scheme::<ed25519::PublicKey, V>::max_certificate_size(4)
-        );
-        assert_eq!(
-            Verifier::<V>::is_batchable(),
-            Scheme::<ed25519::PublicKey, V>::is_batchable()
         );
         for cfg in [
             cert_verifier.certificate_codec_config(),
