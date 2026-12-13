@@ -652,7 +652,7 @@ where
 /// the scope was built with [`Scoped::full`]:
 ///
 /// ```text
-///   built with          verifies certificates   into_verifier(), as_verifier()
+///   built with          verifies certificates   into_full(), as_full()
 ///   Scoped::verifier    yes                     None
 ///   Scoped::full        yes                     the value, with its Roster and all else it implements
 /// ```
@@ -684,12 +684,12 @@ impl<S: Verifier> Scoped<S> {
     }
 
     /// Returns the value the scope holds, or `None` for a verify-only scope.
-    pub fn into_verifier(self) -> Option<Arc<S>> {
+    pub fn into_full(self) -> Option<Arc<S>> {
         self.full.then_some(self.verifier)
     }
 
     /// Borrows the value the scope holds, or returns `None` for a verify-only scope.
-    pub fn as_verifier(&self) -> Option<&S> {
+    pub fn as_full(&self) -> Option<&S> {
         self.full.then_some(&*self.verifier)
     }
 }
@@ -789,7 +789,7 @@ pub trait Provider: Clone + Send + Sync + 'static {
     /// verify-only scope produces `None`. Override this when the value is available even for
     /// scopes that [`Provider::scoped`] serves with a verify-only result.
     fn verifier(&self, scope: Self::Scope) -> Option<Arc<Self::Verifier>> {
-        self.scoped(scope).and_then(Scoped::into_verifier)
+        self.scoped(scope).and_then(Scoped::into_full)
     }
 
     /// Encoding configuration to decode certificates of every scope from trusted local storage.
@@ -1433,30 +1433,25 @@ mod tests {
     }
 
     #[test]
-    fn test_scoped_verifies_and_into_verifier() {
+    fn test_scoped_verifies_and_into_full() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(4);
         let cert = make_certificate(&schemes, MESSAGE);
         let subject = TestSubject { message: MESSAGE };
 
-        let as_verifier = Scoped::verifier(Arc::new(verifier));
-        let as_scheme = Scoped::full(Arc::new(schemes[0].clone()));
+        let verify_only = Scoped::verifier(Arc::new(verifier));
+        let full = Scoped::full(Arc::new(schemes[0].clone()));
 
         // Both scopes verify a valid certificate through the `Verifier` impl.
-        assert!(as_verifier.verify_certificate::<_, Sha256Digest>(
+        assert!(verify_only.verify_certificate::<_, Sha256Digest>(
             &mut rng,
             subject,
             &cert,
             &Sequential,
         ));
-        assert!(as_scheme.verify_certificate::<_, Sha256Digest>(
-            &mut rng,
-            subject,
-            &cert,
-            &Sequential,
-        ));
+        assert!(full.verify_certificate::<_, Sha256Digest>(&mut rng, subject, &cert, &Sequential,));
         let pairs = [(subject, &cert)];
-        assert!(as_verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert!(verify_only.verify_certificates::<_, Sha256Digest, _>(
             &mut rng,
             non_empty![@pairs.iter().copied()],
             &Sequential,
@@ -1466,7 +1461,7 @@ mod tests {
             <Ed25519Scheme as Verifier>::is_batchable(),
         );
         assert_eq!(
-            as_verifier.certificate_codec_config(),
+            verify_only.certificate_codec_config(),
             schemes[0].certificate_codec_config(),
         );
         for participants in [0, 4, 128] {
@@ -1481,10 +1476,10 @@ mod tests {
         );
 
         // A verify-only scope never yields its scheme; a full scope always does.
-        assert!(as_verifier.as_verifier().is_none());
-        assert_eq!(as_scheme.as_verifier().unwrap().me(), schemes[0].me());
-        assert!(as_verifier.into_verifier().is_none());
-        assert!(as_scheme.into_verifier().is_some());
+        assert!(verify_only.as_full().is_none());
+        assert_eq!(full.as_full().unwrap().me(), schemes[0].me());
+        assert!(verify_only.into_full().is_none());
+        assert!(full.into_full().is_some());
 
         let provider = ConstantProvider::<_, ()>::new(schemes[0].clone());
         assert!(provider.scoped(()).is_some());

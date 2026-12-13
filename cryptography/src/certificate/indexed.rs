@@ -540,7 +540,7 @@ macro_rules! impl_certificate_indexed {
             fn me(&self) -> ::core::option::Option<$crate::certificate::indexed::__private::Membership> {
                 match &self.0 {
                     $(Era::$variant(scoped) => {
-                        <$scheme as $crate::certificate::indexed::__private::Roster>::me(scoped.as_verifier().expect(FULL))
+                        <$scheme as $crate::certificate::indexed::__private::Roster>::me(scoped.as_full().expect(FULL))
                     })+
                 }
             }
@@ -548,7 +548,7 @@ macro_rules! impl_certificate_indexed {
             fn participants(&self) -> &$crate::certificate::indexed::__private::Set<<Self as $crate::certificate::indexed::__private::Roster>::Name> {
                 match &self.0 {
                     $(Era::$variant(scoped) => {
-                        <$scheme as $crate::certificate::indexed::__private::Roster>::participants(scoped.as_verifier().expect(FULL))
+                        <$scheme as $crate::certificate::indexed::__private::Roster>::participants(scoped.as_full().expect(FULL))
                     })+
                 }
             }
@@ -946,8 +946,8 @@ mod tests {
         );
 
         // A verify-only era gives out no value, from any entry point.
-        assert!(provider.scoped(0).unwrap().as_verifier().is_none());
-        assert!(provider.scoped(0).unwrap().into_verifier().is_none());
+        assert!(provider.scoped(0).unwrap().as_full().is_none());
+        assert!(provider.scoped(0).unwrap().into_full().is_none());
         assert!(provider.verifier(0).is_none());
 
         // Its scope still verifies the certificates of the era.
@@ -971,8 +971,8 @@ mod tests {
         // A full era yields an indexed verifier that reports the native membership, bare and
         // from its scope.
         let scoped = provider.scoped(1).unwrap();
-        assert_eq!(scoped.as_verifier().unwrap().me(), secp_signer.me());
-        assert_eq!(scoped.into_verifier().unwrap().me(), secp_signer.me());
+        assert_eq!(scoped.as_full().unwrap().me(), secp_signer.me());
+        assert_eq!(scoped.into_full().unwrap().me(), secp_signer.me());
         let verifier = provider.verifier(1).unwrap();
         assert_eq!(verifier.me(), secp_signer.me());
         assert!(verifier.me().is_some());
@@ -1024,8 +1024,8 @@ mod tests {
         );
 
         // The scope stays verify-only.
-        assert!(provider.scoped(0).unwrap().as_verifier().is_none());
-        assert!(provider.scoped(0).unwrap().into_verifier().is_none());
+        assert!(provider.scoped(0).unwrap().as_full().is_none());
+        assert!(provider.scoped(0).unwrap().into_full().is_none());
 
         // The verifier is the one the era supplies, not the value behind the scope.
         let verifier = provider.verifier(0).unwrap();
