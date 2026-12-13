@@ -96,6 +96,11 @@ pub struct Config<U: Upgrader> {
     pub dial_timeout: NonZeroDuration,
 
     /// Minimum time between connection reservations for a single peer.
+    ///
+    /// Must exceed the time the [Config::allowed_handshake_rate_per_ip] and
+    /// [Config::allowed_handshake_rate_per_subnet] of the peers take to replenish one
+    /// handshake, by more than two dials of a peer can differ in the time they take to reach
+    /// it. A peer has then admitted this node again by the time it redials.
     pub peer_connection_cooldown: Duration,
 
     /// Maximum number of concurrent handshake attempts allowed.

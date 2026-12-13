@@ -155,6 +155,19 @@
 //! registration that changes the pairs returns the next dial to the first, also when a dial that
 //! was running then fails.
 //!
+//! A listener drops a handshake over `allowed_handshake_rate_per_ip` or
+//! `allowed_handshake_rate_per_subnet` without an answer, and the dialer moves to the next pair
+//! as after any failed dial. A node that redials a peer sooner than the peer admits it again
+//! could have every dial of one pair dropped. So `peer_connection_cooldown` must exceed the
+//! replenish interval of the peers' quotas, by more than two dials of a peer can differ in the
+//! time they take to reach it:
+//!
+//! ```text
+//!   dials of one peer    |------------------ cooldown ------------------|
+//!   the peer's quota        |-- replenish --|......... margin ..........|
+//!                           ^ charged when the dial arrives             ^ admitted again
+//! ```
+//!
 //! ### A Claim Writes No Tracker State
 //!
 //! A listener decides before the handshake which pairs it admits. Without a link, it admits every
@@ -313,6 +326,9 @@
 //! - A listener reads a first frame of up to the size of a SAKE V2 claim before it refuses one of
 //!   any other length, even when it accepts only legacy suites. Valid V0 and V1 peers see no
 //!   difference.
+//! - Nothing checks that `peer_connection_cooldown` exceeds the replenish interval of the peers'
+//!   handshake quotas. Where it does not, a peer with several pairs can have every dial of one
+//!   pair dropped.
 //!
 //! ## Messages
 //!

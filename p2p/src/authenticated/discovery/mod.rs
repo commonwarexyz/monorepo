@@ -93,6 +93,19 @@
 //! registration that changes the pairs returns the next dial to the first, also when a dial that
 //! was running then fails.
 //!
+//! A listener drops a handshake over `allowed_handshake_rate_per_ip` or
+//! `allowed_handshake_rate_per_subnet` without an answer, and the dialer moves to the next pair
+//! as after any failed dial. A node that redials a peer sooner than the peer admits it again
+//! could have every dial of one pair dropped. So `peer_connection_cooldown` must exceed the
+//! replenish interval of the peers' quotas, by more than two dials of a peer can differ in the
+//! time they take to reach it:
+//!
+//! ```text
+//!   dials of one peer    |------------------ cooldown ------------------|
+//!   the peer's quota        |-- replenish --|......... margin ..........|
+//!                           ^ charged when the dial arrives             ^ admitted again
+//! ```
+//!
 //! ### A Claim Writes No Tracker State
 //!
 //! The first frame of a dialer claims a name and is not authenticated, so the tracker answers it
@@ -362,7 +375,8 @@
 //! ## Known Limits
 //!
 //! - The limits of [lookup](crate::authenticated::lookup#known-limits) on legacy entries a
-//!   listener cannot tell apart, and on the size of the first frame, apply here too.
+//!   listener cannot tell apart, on the size of the first frame, and on a cooldown that does
+//!   not exceed the replenish interval of the peers' handshake quotas apply here too.
 //! - A legacy entry whose key type is not the type of the names is a wrong registration that
 //!   is not detected. Handshakes complete and every connection is then dropped, because the
 //!   node cannot sign its legacy record.
