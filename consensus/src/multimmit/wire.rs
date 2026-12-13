@@ -582,18 +582,66 @@ pub(crate) mod fuzz {
     use super::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig};
     use crate::{
         multimmit::{
-            mocks::Bls,
-            types::{CodecConfig, PathLimits},
+            fuzz::ByteSchedule,
+            mocks::{Bls, Committee},
+            types::{ChainId, CodecConfig, PathLimits},
         },
-        types::Epoch,
+        types::{Epoch, Participant, View},
     };
+    use bytes::Bytes;
     use commonware_codec::{Codec, Copying, Decode as _, Encode as _};
     use commonware_cryptography::{
-        bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
+        Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
     };
     use core::fmt::Debug;
 
     const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+    // A raw fuzzer rarely guesses an epoch, nested counts and valid curve points.
+    // Start at every message family and mutate inside its actual encoded bytes.
+    thread_local! {
+        static FRAMES: Vec<Bytes> = signed_frames();
+    }
+
+    fn signed_frames() -> Vec<Bytes> {
+        let committee = Committee::<Bls<MinPk>>::builder(7, 6)
+            .producers(vec![Participant::new(0), Participant::new(1)])
+            .limits(PathLimits::new(2, 1))
+            .build();
+        let epoch = Epoch::new(7);
+        let view = View::new(1);
+        let signer = Participant::new(2);
+        let block = committee.signed_block(ChainId::new(0), Sha256::hash(&[b"body"]));
+        let header = block.header().clone();
+        let leader = committee.leader_block(view);
+        let mut frames = Vec::new();
+        for data in [
+            DataMessage::Block(block),
+            DataMessage::DaVote(committee.da_vote(signer, header.clone())),
+            DataMessage::DaCertificate(committee.da_certificate(header)),
+        ] {
+            frames.push(Envelope::new(epoch, data).encode());
+        }
+        for consensus in [
+            ConsensusMessage::Vote(committee.vote(signer, &leader)),
+            ConsensusMessage::Proposal {
+                block: Box::new(leader),
+                parent: None,
+            },
+            ConsensusMessage::NoVote(committee.novote(signer, view)),
+            ConsensusMessage::Nullify(committee.nullify(signer, view)),
+        ] {
+            frames.push(Envelope::new(epoch, consensus).encode());
+        }
+        for proof in [
+            CertificateMessage::Nullification(committee.nullification(view)),
+            CertificateMessage::Vqc(committee.vqc(view)),
+            CertificateMessage::Lqc(committee.lqc(view)),
+        ] {
+            frames.push(Envelope::new(epoch, proof).encode());
+        }
+        frames
+    }
 
     /// Decodes `input` as each plane's envelope and checks that accepted frames re-encode
     /// canonically.
@@ -603,18 +651,46 @@ pub(crate) mod fuzz {
             epoch: Epoch::new(7),
             payload: CodecConfig::new(6, 2, PathLimits::new(2, 1)).unwrap(),
         };
-        roundtrip::<DataMessage<Bls<MinPk>, Sha256Digest>>(input, &config);
-        roundtrip::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>(input, &config);
-        roundtrip::<CertificateMessage<Bls<MinPk>, Sha256Digest>>(input, &config);
+        decode(input, &config);
+        FRAMES.with(|frames| {
+            let mut schedule = ByteSchedule::cycling(input);
+            let template = &frames[schedule.index() % frames.len()];
+            let mut bytes = template.to_vec();
+            let operation = schedule.byte() % 4;
+            let at = usize::from(schedule.word()) % bytes.len();
+            match operation {
+                0 => bytes[at] ^= 1 << (schedule.byte() % 8),
+                1 => bytes.truncate(at),
+                2 => bytes.extend_from_slice(&schedule.take::<4>()),
+                _ => {}
+            }
+            let accepted = decode(&bytes, &config);
+            if operation == 3 {
+                assert!(accepted);
+            }
+            let tight = EnvelopeConfig {
+                max_frame_bytes: bytes.len().saturating_sub(1),
+                ..config
+            };
+            assert!(!decode(&bytes, &tight));
+        });
     }
 
-    fn roundtrip<M>(input: &[u8], config: &EnvelopeConfig<CodecConfig>)
+    fn decode(input: &[u8], config: &EnvelopeConfig<CodecConfig>) -> bool {
+        roundtrip::<DataMessage<Bls<MinPk>, Sha256Digest>>(input, config)
+            | roundtrip::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>(input, config)
+            | roundtrip::<CertificateMessage<Bls<MinPk>, Sha256Digest>>(input, config)
+    }
+
+    fn roundtrip<M>(input: &[u8], config: &EnvelopeConfig<CodecConfig>) -> bool
     where
         M: Codec<Cfg = CodecConfig> + PartialEq + Debug,
     {
         if let Ok(envelope) = Envelope::<M>::decode_cfg(Copying(input), config) {
             assert_eq!(envelope.encode().as_ref(), input);
+            return true;
         }
+        false
     }
 
     #[cfg(test)]
