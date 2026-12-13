@@ -4,12 +4,12 @@ use super::wire::Message;
 use commonware_codec::Read;
 use commonware_consensus::{
     BoundedBlock,
-    simplex::{marshal::core::Variant, scheme::Scheme},
+    simplex::{marshal::core::Variant, scheme::CertificateVerifier},
 };
 
 /// Returns an upper bound on the payloads the probe [`Actor`](super::Actor) sends for committees
 /// of at most `participants` members and blocks decoded under `block_codec_config`.
-pub fn max_payload_size<V: Variant, S: Scheme<V::Commitment>>(
+pub fn max_payload_size<V: Variant, S: CertificateVerifier<V::Commitment>>(
     participants: u32,
     block_codec_config: &<V::ApplicationBlock as Read>::Cfg,
 ) -> usize

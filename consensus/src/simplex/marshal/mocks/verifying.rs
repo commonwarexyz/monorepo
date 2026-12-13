@@ -107,7 +107,7 @@ where
 {
     type Block = B;
     type Context = B::Context;
-    type SigningScheme = S;
+    type Verifier = S;
     type Input = ();
 
     async fn prepare(
@@ -194,7 +194,7 @@ where
 {
     type Block = B;
     type Context = B::Context;
-    type SigningScheme = S;
+    type Verifier = S;
     type Input = ();
 
     async fn propose(
@@ -284,7 +284,7 @@ where
 {
     type Block = B;
     type Context = B::Context;
-    type SigningScheme = S;
+    type Verifier = S;
     type Input = ();
 
     async fn propose(
@@ -357,7 +357,7 @@ where
 {
     type Block = B;
     type Context = B::Context;
-    type SigningScheme = S;
+    type Verifier = S;
     type Input = ();
 
     async fn propose(

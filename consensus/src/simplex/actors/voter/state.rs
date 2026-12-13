@@ -17,12 +17,12 @@ use crate::{
     },
     types::{Epoch, Participant, Round as Rnd, TermLength, View, ViewDelta},
 };
-use commonware_cryptography::{Digest, PublicKey, certificate};
+use commonware_cryptography::{Digest, certificate};
 use commonware_runtime::{
     Clock, Metrics,
     telemetry::metrics::{Counter, CounterFamily, Gauge, GaugeExt, MetricsExt as _},
 };
-use commonware_utils::futures::Aborter;
+use commonware_utils::{Array, futures::Aborter};
 use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -87,36 +87,36 @@ impl ParentPayloadError {
 }
 
 /// A proposal opportunity selected by the consensus state machine.
-pub(super) enum ProposalRequest<D: Digest, P: PublicKey> {
+pub(super) enum ProposalRequest<D: Digest, N: Array> {
     /// A term-start proposal on the outgoing term's uncertified final view, requested through
     /// `prepare`.
-    Prepare(Context<D, P>),
+    Prepare(Context<D, N>),
     /// A proposal on certified or intra-term ancestry, requested through `propose`.
-    Propose(Context<D, P>),
+    Propose(Context<D, N>),
 }
 
-impl<D: Digest, P: PublicKey> ProposalRequest<D, P> {
+impl<D: Digest, N: Array> ProposalRequest<D, N> {
     /// Returns whether this request prepares a pipelined handoff.
     pub(super) const fn is_handoff(&self) -> bool {
         matches!(self, Self::Prepare(_))
     }
 
     /// Returns the proposal context.
-    pub(super) const fn context(&self) -> &Context<D, P> {
+    pub(super) const fn context(&self) -> &Context<D, N> {
         match self {
             Self::Prepare(context) | Self::Propose(context) => context,
         }
     }
 
     /// Consumes the request and returns its proposal context.
-    pub(super) fn into_context(self) -> Context<D, P> {
+    pub(super) fn into_context(self) -> Context<D, N> {
         match self {
             Self::Prepare(context) | Self::Propose(context) => context,
         }
     }
 }
 
-impl<D: Digest, P: PublicKey> Viewable for ProposalRequest<D, P> {
+impl<D: Digest, N: Array> Viewable for ProposalRequest<D, N> {
     fn view(&self) -> View {
         self.context().view()
     }
@@ -124,12 +124,12 @@ impl<D: Digest, P: PublicKey> Viewable for ProposalRequest<D, P> {
 
 /// Outcome of [State::try_verify].
 pub enum Verify<S: Scheme<D>, D: Digest> {
-    Ready(Context<D, S::PublicKey>, Proposal<D>),
+    Ready(Context<D, S::Name>, Proposal<D>),
     Resolve {
         proposal: View,
         view: View,
         kind: Kind,
-        target: S::PublicKey,
+        target: S::Name,
     },
     Wait,
 }
@@ -205,7 +205,7 @@ pub struct State<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D:
     tracked_views: Gauge,
     issuance_window_probes: Counter,
     timeouts: CounterFamily<Timeout>,
-    nullifications: CounterFamily<Leader<S::PublicKey>>,
+    nullifications: CounterFamily<Leader<S::Name>>,
 }
 
 impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> State<E, S, L, D> {
@@ -615,7 +615,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     pub fn add_notarization(
         &mut self,
         notarization: Notarization<S, D>,
-    ) -> (bool, Option<S::PublicKey>) {
+    ) -> (bool, Option<S::Name>) {
         let view = notarization.view();
         self.set_leader(view.next(), Some(&notarization.certificate));
         let result = self.create_round(view).add_notarization(notarization);
@@ -664,7 +664,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     pub fn add_finalization(
         &mut self,
         finalization: Finalization<S, D>,
-    ) -> (bool, Option<S::PublicKey>) {
+    ) -> (bool, Option<S::Name>) {
         let view = finalization.view();
         if view > self.last_finalized {
             self.last_finalized = view;
@@ -959,7 +959,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
 
     /// Returns a proposal request for the lowest admissible tracked view ready to propose.
     /// The request identifies a pipelined handoff when applicable.
-    pub(super) fn try_propose(&mut self) -> Option<ProposalRequest<D, S::PublicKey>> {
+    pub(super) fn try_propose(&mut self) -> Option<ProposalRequest<D, S::Name>> {
         // Nothing above the next term start is admissible (see
         // [`Self::admits_outbound`]), so bound the scan rather than walking every
         // tracked future round (certificates can land arbitrarily far ahead).
@@ -1049,7 +1049,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// and may proceed as an ordinary request. A candidate already held for its vote is kept.
     pub(super) fn pending_handoff_abandonment(
         &self,
-        context: &Context<D, S::PublicKey>,
+        context: &Context<D, S::Name>,
     ) -> Option<HandoffAbandonedReason> {
         if self.parent_certified(context.parent) {
             return None;
@@ -1067,7 +1067,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// Proposal construction is asynchronous, so parent evidence may change while the automaton
     /// runs. The captured parent is accepted if it remains preferred for the view or is still valid
     /// ancestry for the completed proposal. Conflicting or invalidated ancestry is rejected.
-    pub fn proposed(&mut self, context: &Context<D, S::PublicKey>, payload: D) -> bool {
+    pub fn proposed(&mut self, context: &Context<D, S::Name>, payload: D) -> bool {
         if !self.captured_parent_valid(context, self.find_parent(context.view())) {
             return false;
         }
@@ -1090,7 +1090,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// Releases a request's build latch when its captured parent is no longer
     /// valid and a replacement parent is selectable. Returns whether the caller
     /// should drop the pending request.
-    pub fn supersede_proposal_request(&mut self, context: &Context<D, S::PublicKey>) -> bool {
+    pub fn supersede_proposal_request(&mut self, context: &Context<D, S::Name>) -> bool {
         let preferred = self.find_parent(context.view());
         if preferred.is_err() || self.captured_parent_valid(context, preferred) {
             return false;
@@ -1112,7 +1112,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// view, or if it is still valid ancestry for the view.
     fn captured_parent_valid(
         &self,
-        context: &Context<D, S::PublicKey>,
+        context: &Context<D, S::Name>,
         preferred: Result<(View, D), View>,
     ) -> bool {
         preferred == Ok(context.parent)
@@ -1949,7 +1949,7 @@ mod tests {
     use commonware_codec::Encode as _;
     use commonware_cryptography::{
         Hasher as _,
-        certificate::{Scheme as _, mocks::Fixture},
+        certificate::{Roster as _, mocks::Fixture},
         sha256::{Digest as Sha256Digest, Sha256},
     };
     use commonware_macros::test_traced;

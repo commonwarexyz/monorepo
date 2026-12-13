@@ -46,7 +46,7 @@
 //!
 //! Marshal sends requests, responses, and errors through its resolver on the backfill network, and
 //! its buffer ([`commonware_broadcast::buffered`] or [`coding::shards::Engine`]) disseminates
-//! blocks or their shards. `V` and `S` are the variant and certificate scheme given to
+//! blocks or their shards. `V` and `S` are the variant and certificate verifier given to
 //! [`max_payload_size`]:
 //!
 //! ```text
@@ -178,6 +178,29 @@
 //! recommended for applications that support state sync and do not require full block history to
 //! participate in consensus._
 //!
+//! ## Scheme Changes
+//!
+//! Marshal uses one certificate verifier type. With [`commonware_cryptography::impl_certificate_indexed!`], an application
+//! generates a flat, zero-`dyn` multi-era verifier whose provider selects the active era by
+//! epoch. The wrapper preserves each scheme's native certificate encoding with no tag byte, so
+//! marshal can read certificates stored or served by peers running the original schemes. It
+//! never signs, so each era's engine runs on its own scheme and marshal takes the engine's
+//! certificates through `report_certificate`.
+//!
+//! ```text
+//!   epochs         0..5                5..9                9..
+//!   engine         on A                on B                on C
+//!                    |                   |                   |
+//!             Certificate::A      Certificate::B      Certificate::C
+//!                    +-------------------+-------------------+
+//!                                        v
+//!                         marshal on indexed Verifier
+//! ```
+//!
+//! One provider configuration decodes stored certificates from every epoch. The application
+//! opens its [`store::Certificates`] archive with `Provider::certificate_codec_config_unbounded`
+//! of the provider it gives marshal, as marshal does for its own caches.
+//!
 //! ## Durability
 //!
 //! Marshal stores finalized blocks in [`store::Blocks`] and their finalizations in
@@ -208,8 +231,10 @@
 //! above the block's height, so acknowledging a delivered block never moves the
 //! [processed height](core::Processed) above the highest stored finalization. Every stored block
 //! below a finalized block is one of its ancestors, so that finalization also covers a block that
-//! has none of its own. The block at height zero is delivered without one. The rule applies to
-//! every block [`store::Blocks`] serves, including a block that marshal did not write.
+//! has none of its own. The block at height zero is delivered without one, and a locally trusted
+//! anchor (`Start::Anchor` or `core::Mailbox::set_anchor`) advances the processed height without
+//! storing a certificate. The rule applies to every block [`store::Blocks`] serves, including a
+//! block that marshal did not write.
 //!
 //! The two syncs run concurrently, so a process that stops between them (span 3) can leave one
 //! store holding a height that the other lacks. The figure draws [`store::Blocks`] finishing

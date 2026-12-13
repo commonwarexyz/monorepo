@@ -547,11 +547,11 @@ macro_rules! impl_certificate_ed25519 {
             /// Builds a committee member that verifies like [`Self::verifier`] but also knows
             /// its own place in the participant set.
             ///
-            /// The instance cannot sign, and [`Scheme::me`] returns [`Membership::Member`] at
+            /// The instance cannot sign, and [`Roster::me`] returns [`Membership::Member`] at
             /// the position of `public_key` in the participant set. Returns `None` if
             /// `public_key` is not a participant.
             ///
-            /// [`Scheme::me`]: commonware_cryptography::certificate::Scheme::me
+            /// [`Roster::me`]: commonware_cryptography::certificate::Roster::me
             /// [`Membership::Member`]: commonware_cryptography::certificate::Membership::Member
             pub fn member(
                 namespace: &[u8],
@@ -567,12 +567,25 @@ macro_rules! impl_certificate_ed25519 {
                     member: Some(member),
                 })
             }
+
+            /// Encoding configuration that allows unbounded certificate decoding from trusted local
+            /// storage.
+            pub const fn certificate_codec_config_unbounded(
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
+                $crate::ed25519::certificate::Generic::<$namespace>::certificate_codec_config_unbounded()
+            }
+        }
+
+        impl $crate::certificate::UnboundedCodec for Scheme {
+            fn certificate_codec_config_unbounded(
+            ) -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg {
+                $crate::ed25519::certificate::Generic::<$namespace>::certificate_codec_config_unbounded()
+            }
         }
 
         impl $crate::certificate::Verifier for Scheme {
             type Subject<'a, D: $crate::Digest> = $subject;
             type Faults = $faults;
-            type PublicKey = $crate::ed25519::PublicKey;
             type Certificate = $crate::ed25519::certificate::Certificate;
 
             fn verify_certificate<R, D>(
@@ -590,23 +603,25 @@ macro_rules! impl_certificate_ed25519 {
                     .verify_certificate::<Self, _>(rng, subject, certificate, strategy)
             }
 
-            fn verify_certificates<'a, R, D, I>(
+            fn verify_certificates<'a, R, D>(
                 &self,
                 rng: &mut R,
-                certificates: commonware_utils::iter::NonEmpty<I>,
+                certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
                 strategy: &impl commonware_parallel::Strategy,
-            ) -> bool
+            ) -> $crate::certificate::__private::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
-                I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
+                Self::Subject<'a, D>: Copy,
             {
-                self.generic
-                    .verify_certificates::<Self, _, _, _>(rng, certificates, strategy)
-            }
-
-            fn is_batchable() -> bool {
-                $crate::ed25519::certificate::Generic::<$namespace>::is_batchable()
+                $crate::certificate::bisect(certificates, |range| {
+                    let (first, rest) = range
+                        .split_first()
+                        .expect("bisection ranges are non-empty");
+                    let range =
+                        commonware_utils::iter::NonEmpty::new(*first, rest.iter().copied());
+                    self.generic.verify_certificates::<Self, _, _, _>(rng, range, strategy)
+                })
             }
 
             fn max_certificate_size(participants: u32) -> usize {
@@ -618,15 +633,10 @@ macro_rules! impl_certificate_ed25519 {
             ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
                 self.generic.certificate_codec_config()
             }
-
-            fn certificate_codec_config_unbounded(
-            ) -> <Self::Certificate as commonware_codec::Read>::Cfg {
-                $crate::ed25519::certificate::Generic::<$namespace>::certificate_codec_config_unbounded()
-            }
         }
 
-        impl $crate::certificate::Scheme for Scheme {
-            type Signature = $crate::ed25519::Signature;
+        impl $crate::certificate::Roster for Scheme {
+            type Name = $crate::ed25519::PublicKey;
 
             fn me(&self) -> Option<$crate::certificate::Membership> {
                 self.generic
@@ -635,9 +645,13 @@ macro_rules! impl_certificate_ed25519 {
                     .or(self.member.map($crate::certificate::Membership::Member))
             }
 
-            fn participants(&self) -> &commonware_utils::ordered::Set<Self::PublicKey> {
+            fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
                 &self.generic.participants
             }
+        }
+
+        impl $crate::certificate::Scheme for Scheme {
+            type Signature = $crate::ed25519::Signature;
 
             fn sign<D: $crate::Digest>(
                 &self,
@@ -712,6 +726,10 @@ macro_rules! impl_certificate_ed25519 {
             fn is_attributable() -> bool {
                 $crate::ed25519::certificate::Generic::<$namespace>::is_attributable()
             }
+
+            fn is_batchable() -> bool {
+                $crate::ed25519::certificate::Generic::<$namespace>::is_batchable()
+            }
         }
     };
 }
@@ -720,7 +738,7 @@ macro_rules! impl_certificate_ed25519 {
 mod tests {
     use super::*;
     use crate::{
-        certificate::{Membership, Scheme as _, Verifier as _},
+        certificate::{Membership, Roster as _, Scheme as _, Verifier as _},
         sha256::Digest as Sha256Digest,
     };
     use bytes::Bytes;
@@ -780,6 +798,12 @@ mod tests {
         let verifier = Scheme::verifier(NAMESPACE, participants);
 
         (signers, verifier)
+    }
+
+    /// Returns the generic scheme of `verifier`, whose `verify_certificates` checks a batch at
+    /// once.
+    fn generic(verifier: &Scheme) -> Generic<Vec<u8>> {
+        Generic::verifier(NAMESPACE, verifier.participants().clone())
     }
 
     #[test]
@@ -1321,7 +1345,7 @@ mod tests {
         // A later malformed certificate must reject the combined batch before drawing randomness.
         let mut actual_rng = TestRng::new(0);
         let mut expected_rng = TestRng::new(0);
-        assert!(!verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert!(!generic(&verifier).verify_certificates::<Scheme, _, _, _>(
             &mut actual_rng,
             non_empty![(subject.clone(), &valid), (subject, &invalid)],
             &Sequential,
@@ -1456,7 +1480,7 @@ mod tests {
             &certificates[0],
             &Sequential,
         ));
-        assert!(verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert!(generic(&verifier).verify_certificates::<Scheme, _, _, _>(
             &mut actual_rng,
             non_empty![@certs_iter],
             &Sequential
@@ -1508,7 +1532,7 @@ mod tests {
             )
         });
 
-        assert!(!verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert!(!generic(&verifier).verify_certificates::<Scheme, _, _, _>(
             &mut rng,
             non_empty![@certs_iter],
             &Sequential

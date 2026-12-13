@@ -37,7 +37,7 @@
 //!              Gate(N) -> activate peers
 //!                         |
 //!                         v
-//!              Provider::scheme(N)
+//!              Provider::verifier(N)
 //!                         |
 //!                         v
 //!              Simplex engine for epoch N
@@ -178,7 +178,6 @@ mod tests {
     use commonware_cryptography::{
         Digested, Digestible as _, Hasher as _,
         bls12381::{dkg::feldman_desmedt::deal, primitives::sharing::Mode},
-        certificate::Verifier as _,
         sha256::Sha256,
     };
     use commonware_macros::select;
@@ -556,7 +555,7 @@ mod tests {
             deaf: bool,
         ) -> Self
         where
-            M: Manager<PublicKey = mocks::TestPublicKey, Directory = Unit>,
+            M: Manager<Name = mocks::TestPublicKey, Directory = Unit>,
         {
             let public_key = fixture.participants[index].clone();
             let control = oracle.control(public_key.clone());
@@ -575,7 +574,7 @@ mod tests {
             let resolver = marshal_resolver::init(
                 context.child("marshal_resolver"),
                 marshal_resolver::Config {
-                    public_key: public_key.clone(),
+                    name: public_key.clone(),
                     peer_provider: oracle.manager(),
                     blocker: control.clone(),
                     mailbox_size: NZUsize!(16),
@@ -731,6 +730,7 @@ mod tests {
                 max_participants: NZU32!(16),
                 max_supported_mode: max_supported_mode(),
                 block_codec_config: (),
+                certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(),
             },
             state_sync,
         )
@@ -1377,7 +1377,7 @@ mod tests {
             let resolver = marshal_resolver::init(
                 context.child("marshal_resolver"),
                 marshal_resolver::Config {
-                    public_key: public_key.clone(),
+                    name: public_key.clone(),
                     peer_provider: oracle.manager(),
                     blocker: control.clone(),
                     mailbox_size: NZUsize!(16),
@@ -1443,6 +1443,8 @@ mod tests {
                     max_participants: NZU32!(16),
                     max_supported_mode: max_supported_mode(),
                     block_codec_config: (),
+                    certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(
+                    ),
                 },
                 Some(StateSync {
                     info: info.clone(),
@@ -1668,6 +1670,8 @@ mod tests {
                     max_participants: NZU32!(16),
                     max_supported_mode: max_supported_mode(),
                     block_codec_config: (),
+                    certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(
+                    ),
                 },
                 None,
             )
@@ -1721,6 +1725,7 @@ mod tests {
                         max_participants: NZU32!(16),
                         max_supported_mode: max_supported_mode(),
                         block_codec_config: (),
+                        certificate_codec_config: mocks::TestScheme::certificate_codec_config_unbounded(),
                     },
                     None,
                 )

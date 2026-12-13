@@ -6,7 +6,7 @@ use crate::{
 use commonware_codec::Codec;
 use commonware_cryptography::{
     Digest, Digestible,
-    certificate::{Provider, Scheme},
+    certificate::{Provider, Verifier},
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::buffer::paged::CacheRef;
@@ -19,9 +19,18 @@ use std::num::{NonZeroU64, NonZeroUsize};
 /// finalization round seen for a processed block or an installed floor anchor, and every round of
 /// an epoch that ends at or below such a block. A later start neither verifies nor fetches a floor
 /// whose round the processed round floor covers.
-pub enum Start<S: Scheme, C: Digest, B> {
+pub enum Start<S: Verifier, C: Digest, B> {
     /// Start from the height-zero genesis block.
     Genesis(B),
+    /// Start from a locally trusted, already-processed anchor block.
+    ///
+    /// The anchor is stored as finalized and recorded as processed without a finalization
+    /// certificate or pruning. Installing it does not advance `Identifier::Latest`, which reads
+    /// the highest stored finalization. `Latest` trails the anchor when no finalization at or
+    /// above it is stored, and may already be above it when a successor is finalized. Delivery and
+    /// gap repair begin at the height above it, and the round floor covers every epoch ending at
+    /// or below the anchor. Durable progress above the anchor takes precedence on restart. The anchor height must be less than `u64::MAX`.
+    Anchor(B),
     /// Start from a finalized commitment.
     Floor(Finalization<S, C>),
 }
@@ -52,7 +61,7 @@ where
     ES: Epocher,
     T: Strategy,
 {
-    /// Provider for epoch-specific signing schemes.
+    /// Provider of the verifier of each epoch. A coding marshal also reads its roster.
     ///
     /// Must cover every epoch that contains heights the marshal will sync.
     pub provider: P,
@@ -63,7 +72,7 @@ where
     pub epocher: ES,
 
     /// Startup anchor for marshal's processed floor.
-    pub start: Start<P::Scheme, C, B>,
+    pub start: Start<P::Verifier, C, B>,
 
     /// The prefix to use for all partitions.
     ///

@@ -80,7 +80,7 @@ use commonware_cryptography::{
             variant::Variant,
         },
     },
-    certificate::{ConstantProvider, Verifier as _},
+    certificate::ConstantProvider,
     ed25519,
     sha256::{self, Digest as Sha256Digest},
 };
@@ -396,8 +396,8 @@ impl<E, V, M, X, SS, T, D> Engine<E, V, M, X, SS, T, D>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    M: Manager<PublicKey = ed25519::PublicKey, Directory = D>,
-    X: Blocker<PublicKey = ed25519::PublicKey>,
+    M: Manager<Name = ed25519::PublicKey, Directory = D>,
+    X: Blocker<Name = ed25519::PublicKey>,
     SS: SecretStore,
     T: Strategy,
     D: Directory<ed25519::PublicKey>,
@@ -411,28 +411,28 @@ where
     pub fn start(
         mut self,
         votes: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         certificates: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         resolver: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         backfill: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         broadcast: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         dkg: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
     ) -> (Handle<()>, oneshot::Receiver<Completion<V, D>>) {
         let (completion_tx, completion_rx) = oneshot::channel();
@@ -455,28 +455,28 @@ where
     async fn run(
         self,
         votes: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         certificates: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         resolver_network: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         backfill: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         broadcast: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         dkg: (
-            impl Sender<PublicKey = ed25519::PublicKey>,
-            impl Receiver<PublicKey = ed25519::PublicKey>,
+            impl Sender<Name = ed25519::PublicKey>,
+            impl Receiver<Name = ed25519::PublicKey>,
         ),
         completion: oneshot::Sender<Completion<V, D>>,
     ) {
@@ -515,7 +515,7 @@ where
         let (buffer, buffer_mailbox) = buffered::Engine::new(
             context.child("buffer"),
             buffered::Config {
-                public_key: public_key.clone(),
+                name: public_key.clone(),
                 mailbox_size: self.config.mailbox_size,
                 deque_size: 16,
                 priority: false,
@@ -530,7 +530,7 @@ where
         let (backfill_handler, backfill_resolver) = marshal_resolver::init(
             context.child("backfill"),
             marshal_resolver::Config {
-                public_key: public_key.clone(),
+                name: public_key.clone(),
                 peer_provider: self.config.manager.clone(),
                 blocker: self.config.blocker.clone(),
                 mailbox_size: self.config.mailbox_size,
@@ -729,7 +729,7 @@ where
     D: Directory<ed25519::PublicKey>,
     T: Strategy,
 {
-    type SigningScheme = ConsensusScheme;
+    type Verifier = ConsensusScheme;
     type Context = Context<sha256::Digest, ed25519::PublicKey>;
     type Block = Block<V, D>;
     type Input = reshare::Input<(), V, ed25519::PrivateKey, D>;

@@ -101,7 +101,7 @@ commonware_macros::stability_scope!(BETA {
     ///
     /// Participant indices are used to identify validators in attestations,
     /// votes, and certificates. The index corresponds to the position of the
-    /// validator's public key in the ordered participant set.
+    /// validator's name in the ordered participant set.
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
     #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
     pub struct Participant(u32);

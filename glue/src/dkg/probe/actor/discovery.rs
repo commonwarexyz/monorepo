@@ -4,6 +4,7 @@ use crate::{
         ReshareBlock,
         network::Manager,
         probe::{ActorArtifact, Artifact, Bootstrap, mailbox::Message, wire},
+        state_sync::Key,
         types::{EpochInfo, Payload},
     },
     stateful::probe::sample::Sample,
@@ -12,7 +13,7 @@ use commonware_actor::mailbox::Receiver as ActorReceiver;
 use commonware_codec::{Buf, Encode as _, Read};
 use commonware_consensus::{
     Epochable, Heightable,
-    simplex::{marshal::core::Variant, scheme::Scheme, types::Finalization},
+    simplex::{marshal::core::Variant, scheme::CertificateVerifier, types::Finalization},
     types::{Epoch, Epocher, FixedEpocher, Height},
 };
 use commonware_macros::select_loop;
@@ -33,33 +34,36 @@ use tracing::{debug, warn};
 
 struct Candidate<S, V>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
+    V::ApplicationBlock: ReshareBlock,
 {
-    peer: S::PublicKey,
+    peer: Key<V>,
     finalization: Finalization<S, V::Commitment>,
 }
 
 pub(super) struct Pending<S, V>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
+    V::ApplicationBlock: ReshareBlock,
 {
     height: Height,
     floor: Finalization<S, V::Commitment>,
     retry_at: SystemTime,
-    in_flight: Option<S::PublicKey>,
+    in_flight: Option<Key<V>>,
     candidates: VecDeque<Candidate<S, V>>,
     // A peer can enter the queue only once per pass.
-    seen: BTreeSet<S::PublicKey>,
+    seen: BTreeSet<Key<V>>,
     // Keep the certificates for requests from previous passes so late blocks still match.
-    requested: BTreeMap<S::PublicKey, Finalization<S, V::Commitment>>,
+    requested: BTreeMap<Key<V>, Finalization<S, V::Commitment>>,
 }
 
 impl<S, V> Pending<S, V>
 where
-    S: Scheme<V::Commitment>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
+    V::ApplicationBlock: ReshareBlock,
 {
     fn epoch(&self) -> Epoch {
         self.floor.epoch()
@@ -67,11 +71,7 @@ where
 
     /// Starts another pass if the current one has no remaining candidates.
     /// Returns whether it started a pass.
-    fn retry(
-        &mut self,
-        retry_at: SystemTime,
-        sender: &mut impl Sender<PublicKey = S::PublicKey>,
-    ) -> bool {
+    fn retry(&mut self, retry_at: SystemTime, sender: &mut impl Sender<Name = Key<V>>) -> bool {
         self.in_flight = None;
         if self.request_next_block(retry_at, sender) {
             return false;
@@ -82,11 +82,7 @@ where
         true
     }
 
-    fn request_boundary(
-        &mut self,
-        retry_at: SystemTime,
-        sender: &mut impl Sender<PublicKey = S::PublicKey>,
-    ) {
+    fn request_boundary(&mut self, retry_at: SystemTime, sender: &mut impl Sender<Name = Key<V>>) {
         let epoch = self.epoch();
         debug!(%epoch, "requesting boundary finalizations");
         sender.send(
@@ -100,7 +96,7 @@ where
     fn request_next_block(
         &mut self,
         retry_at: SystemTime,
-        sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        sender: &mut impl Sender<Name = Key<V>>,
     ) -> bool {
         let Some(Candidate { peer, finalization }) = self.candidates.pop_front() else {
             return false;
@@ -122,27 +118,25 @@ where
 
 /// Discovery phase of the probe actor (see the
 /// [module docs](crate::dkg::probe#protocol)).
-pub(super) struct Discovery<E, M, S, V, T, B>
+pub(super) struct Discovery<E, M, S, V, T, B, C>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<
-            PublicKey = S::PublicKey,
-            Directory = <V::ApplicationBlock as ReshareBlock>::Directory,
-        >,
-    S: Scheme<V::Commitment>,
+    M: Manager<Name = Key<V>, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock,
     T: Strategy,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = Key<V>>,
+    C: CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
 {
     pub(super) context: ContextCell<E>,
     pub(super) mailbox: ActorReceiver<Message<S, V>>,
     pub(super) manager: M,
-    pub(super) bootstrap: Bootstrap<S::PublicKey, <V::ApplicationBlock as ReshareBlock>::Directory>,
-    pub(super) verifier: S,
+    pub(super) bootstrap: Bootstrap<Key<V>, <V::ApplicationBlock as ReshareBlock>::Directory>,
+    pub(super) verifier: C,
     pub(super) genesis: EpochInfo<
         <V::ApplicationBlock as ReshareBlock>::Variant,
-        S::PublicKey,
+        Key<V>,
         <V::ApplicationBlock as ReshareBlock>::Directory,
     >,
     pub(super) strategy: T,
@@ -151,24 +145,22 @@ where
     pub(super) block_codec_config: <V::ApplicationBlock as Read>::Cfg,
     pub(super) retry_timeout: NonZeroDuration,
     pub(super) artifact: Option<ActorArtifact<S, V>>,
-    pub(super) sample: Sample<S, V::Commitment>,
+    pub(super) sample: Sample<S, V::Commitment, Key<V>>,
     pub(super) subscribers: Vec<oneshot::Sender<ActorArtifact<S, V>>>,
     pub(super) pending: Option<Pending<S, V>>,
     pub(super) fallback: Option<Pending<S, V>>,
 }
 
-impl<E, M, S, V, T, B> Discovery<E, M, S, V, T, B>
+impl<E, M, S, V, T, B, C> Discovery<E, M, S, V, T, B, C>
 where
     E: Spawner + CryptoRng + Clock + Metrics,
-    M: Manager<
-            PublicKey = S::PublicKey,
-            Directory = <V::ApplicationBlock as ReshareBlock>::Directory,
-        >,
-    S: Scheme<V::Commitment>,
+    M: Manager<Name = Key<V>, Directory = <V::ApplicationBlock as ReshareBlock>::Directory>,
+    S: CertificateVerifier<V::Commitment>,
     V: Variant,
-    V::ApplicationBlock: ReshareBlock<PublicKey = S::PublicKey>,
+    V::ApplicationBlock: ReshareBlock,
     T: Strategy,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = Key<V>>,
+    C: CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
 {
     /// Runs discovery until shutdown or until it can hand off to [`Service`].
     pub(super) async fn run<BSE, BRE>(
@@ -176,8 +168,8 @@ where
         mut boundary_sender: BSE,
         mut boundary_receiver: BRE,
     ) where
-        BSE: Sender<PublicKey = S::PublicKey>,
-        BRE: Receiver<PublicKey = S::PublicKey>,
+        BSE: Sender<Name = Key<V>>,
+        BRE: Receiver<Name = Key<V>>,
     {
         let mut attached = None;
         let mut sample_retry_at = self.context.current() + self.retry_timeout.get();
@@ -277,7 +269,7 @@ where
     fn subscribe(
         &mut self,
         response: oneshot::Sender<ActorArtifact<S, V>>,
-        boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        boundary_sender: &mut impl Sender<Name = Key<V>>,
     ) -> Result<bool, M::Error> {
         if let Some(artifact) = &self.artifact {
             response.send_lossy(artifact.clone());
@@ -302,7 +294,7 @@ where
 
     /// Clears collected replies and solicits the snapshot dealers' latest
     /// finalizations.
-    fn request_latest(&mut self, boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>) {
+    fn request_latest(&mut self, boundary_sender: &mut impl Sender<Name = Key<V>>) {
         self.sample.reset();
         boundary_sender.send(
             Recipients::Some(
@@ -321,9 +313,9 @@ where
     /// Handles a probe response.
     async fn handle_boundary_response(
         &mut self,
-        peer: S::PublicKey,
+        peer: Key<V>,
         message: impl Buf,
-        boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        boundary_sender: &mut impl Sender<Name = Key<V>>,
     ) {
         let response = match wire::read_response::<S, V, _>(
             message,
@@ -360,9 +352,9 @@ where
     /// the [module docs](crate::dkg::probe#protocol)).
     fn handle_latest(
         &mut self,
-        peer: S::PublicKey,
+        peer: Key<V>,
         finalization: Finalization<S, V::Commitment>,
-        boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        boundary_sender: &mut impl Sender<Name = Key<V>>,
     ) {
         // Once the floor is selected or the peer has contributed this request
         // round, further replies are ignored without verification.
@@ -401,7 +393,7 @@ where
 
     /// Selects the highest finalization once `f + 1` distinct dealers have
     /// replied and starts a boundary fetch if the epoch is new.
-    fn select(&mut self, boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>) {
+    fn select(&mut self, boundary_sender: &mut impl Sender<Name = Key<V>>) {
         // Every recorded reply was verified under the all-epoch verifier.
         let Some(floor) = self
             .sample
@@ -456,9 +448,9 @@ where
 
     fn handle_boundary_finalization(
         &mut self,
-        peer: S::PublicKey,
+        peer: Key<V>,
         finalization: Finalization<S, V::Commitment>,
-        boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        boundary_sender: &mut impl Sender<Name = Key<V>>,
     ) {
         let Some(primary) = &mut self.pending else {
             return;
@@ -503,10 +495,10 @@ where
 
     async fn handle_boundary_block(
         &mut self,
-        peer: S::PublicKey,
+        peer: Key<V>,
         epoch: Epoch,
         body: impl Buf,
-        boundary_sender: &mut impl Sender<PublicKey = S::PublicKey>,
+        boundary_sender: &mut impl Sender<Name = Key<V>>,
     ) {
         let Some(pending) = self
             .pending
@@ -596,7 +588,9 @@ mod tests {
                 Coding,
                 types::{CodedBlock, coding_config_for_participants},
             },
-            scheme::bls12381_threshold::vrf::Scheme as ThresholdScheme,
+            scheme::bls12381_threshold::vrf::{
+                CertificateVerifier as ThresholdVerifier, Scheme as ThresholdScheme,
+            },
             types::{Finalization, Finalize, Proposal},
         },
         types::{Epoch, Height, Round, View, coding::Commitment},
@@ -698,10 +692,10 @@ mod tests {
 
     fn decode_finalization_response<S, V>(
         message: Bytes,
-        verifier: &S,
+        verifier: &impl CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
     ) -> Finalization<S, V::Commitment>
     where
-        S: Scheme<V::Commitment>,
+        S: CertificateVerifier<V::Commitment>,
         V: Variant,
     {
         match wire::read_response::<S, V, _>(message, &verifier.certificate_codec_config())
@@ -715,9 +709,12 @@ mod tests {
         }
     }
 
-    fn split_block_response<S, V>(message: Bytes, verifier: &S) -> (Epoch, Bytes)
+    fn split_block_response<S, V>(
+        message: Bytes,
+        verifier: &impl CertificateVerifier<V::Commitment, Certificate = S::Certificate>,
+    ) -> (Epoch, Bytes)
     where
-        S: Scheme<V::Commitment>,
+        S: CertificateVerifier<V::Commitment>,
         V: Variant,
     {
         match wire::read_response::<S, V, _>(message, &verifier.certificate_codec_config())
@@ -775,7 +772,7 @@ mod tests {
         let runner = deterministic::Runner::timed(Duration::from_secs(5));
         runner.start(|mut context| async move {
             let fixture = threshold_fixture(&mut context);
-            let verifier = TestThresholdScheme::certificate_verifier(
+            let verifier = ThresholdVerifier::<MinPk>::new(
                 THRESHOLD_NAMESPACE,
                 *fixture.verifier.identity(),
             );
@@ -932,7 +929,7 @@ mod tests {
         let runner = deterministic::Runner::timed(Duration::from_secs(5));
         runner.start(|mut context| async move {
             let fixture = threshold_fixture(&mut context);
-            let verifier = TestThresholdScheme::certificate_verifier(
+            let verifier = ThresholdVerifier::<MinPk>::new(
                 THRESHOLD_NAMESPACE,
                 *fixture.verifier.identity(),
             );
