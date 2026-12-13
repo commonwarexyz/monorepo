@@ -6,8 +6,9 @@ use crate::{
     multimmit::{
         marshal::{Error, OutputIndex},
         testing::metric_total,
-        types::Activity,
+        types::{Activity, BlockRef},
     },
+    types::Height,
 };
 use commonware_cryptography::Sha256;
 use commonware_runtime::{Metrics as _, Runner as _, Spawner as _, Supervisor as _};
@@ -301,6 +302,25 @@ fn a_floor_with_a_forged_boundary_is_rejected() {
 
         let follower = harness.mailbox(1);
         let certified = harness.script.views[0].clone();
+        // Locally constructed floors bypass the wire decoder. Reject malformed
+        // frontiers before asking the verifier to authenticate the anchor.
+        let tips = &harness.script.tips[1];
+        let mut extra = tips.clone();
+        extra.push(tips[0]);
+        let mut reversed = tips.clone();
+        reversed.reverse();
+        let mut overflow = tips.clone();
+        overflow[0] = BlockRef::new(tips[0].chain(), Height::new(u64::MAX), tips[0].digest());
+        let verifier = &harness.nodes[1].as_ref().unwrap().verifier;
+        let started = verifier.started();
+        for boundary in [tips[..1].to_vec(), extra, reversed, overflow] {
+            assert!(matches!(
+                follower.install_floor(certified.floor(boundary)).await,
+                Err(Error::Rejected(_))
+            ));
+        }
+        assert_eq!(verifier.started(), started);
+
         // A boundary above the certificate's sweep.
         let mut high = harness.script.tips[1].clone();
         high[0] = harness.script.tips[2][0];
@@ -310,7 +330,7 @@ fn a_floor_with_a_forged_boundary_is_rejected() {
         ));
         // A boundary at the right heights but on another branch.
         let mut forged = harness.script.tips[1].clone();
-        forged[1] = crate::multimmit::types::BlockRef::new(
+        forged[1] = BlockRef::new(
             forged[1].chain(),
             forged[1].height(),
             <commonware_cryptography::Sha256 as commonware_cryptography::Hasher>::hash(&[
@@ -371,6 +391,53 @@ fn a_floor_whose_chain_emitted_nothing_installs() {
             stream(&delivered),
             numbered(first + 1, &expected[first as usize..])
         );
+    });
+}
+
+#[test]
+fn a_floor_overtaken_during_verification_cannot_rewind_delivery() {
+    runner(20).start(|context| async move {
+        let mut harness = Harness::new(context, 20, 1).await;
+        harness.start(0).await;
+        let first = harness.script.certify([2, 1]).clone();
+        harness.script.certify([1, 1]);
+        let node = harness.mailbox(0);
+        for view in 0..2 {
+            harness.script.stage(&node, view).await;
+        }
+
+        // The floor through index three is fresh when verification starts.
+        let gate = harness.nodes[0].as_ref().unwrap().verifier.clone();
+        let release = gate.pause();
+        let floor = first.floor(harness.script.tips[1].clone());
+        let mut install = Box::pin(node.install_floor(floor));
+        assert!(futures::poll!(&mut install).is_pending());
+        while gate.started() == 0 {
+            harness.settle(Duration::from_millis(5)).await;
+        }
+
+        // Normal delivery can advance until the install fences progress.
+        for view in 0..2 {
+            harness.script.prove(&node, view);
+        }
+        let through = OutputIndex::new(5);
+        harness
+            .wait_progress(0, |progress| progress.acknowledged == through)
+            .await;
+        release.send(Ok(())).unwrap();
+        assert!(matches!(
+            install.await,
+            Err(Error::Rejected(
+                "the floor is behind the acknowledged output"
+            ))
+        ));
+        assert_eq!(node.progress().await.unwrap().acknowledged, through);
+
+        harness.crash(0).await;
+        harness.start(0).await;
+        let progress = harness.mailbox(0).progress().await.unwrap();
+        assert_eq!(progress.acknowledged, through);
+        assert_eq!(progress.floor, None);
     });
 }
 

@@ -216,11 +216,7 @@ where
             return Err("the floor is not newer than the installed floor");
         }
         let ack = &durable.ack;
-        let index: u64 = floor
-            .emitted()
-            .iter()
-            .map(|block| block.height().get())
-            .sum();
+        let index = floor.checked_index(self.codec.chains())?;
         if index > ack.index() {
             for (ours, theirs) in ack.emitted.iter().zip(floor.emitted()) {
                 if theirs.height() < ours.height()
