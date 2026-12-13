@@ -17,6 +17,7 @@ use commonware_runtime::Clock;
 use commonware_utils::{Acknowledgement as _, SystemTimeExt as _, sync::Mutex};
 use futures::StreamExt as _;
 use std::{
+    fmt::Display,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -85,8 +86,8 @@ struct Delivered {
     /// Height of the first block.
     first: Height,
 
-    /// Height and digest of the latest block.
-    tip: (Height, Digest),
+    /// Height of the latest block.
+    tip: Height,
 }
 
 impl Application {
@@ -106,26 +107,31 @@ impl Application {
         self.delivered.lock().map(|delivered| delivered.first)
     }
 
-    /// Returns the height and digest of the latest finalized block marshal delivered since
-    /// the node started, if any.
-    pub fn tip(&self) -> Option<(Height, Digest)> {
+    /// Returns the height of the latest finalized block marshal delivered since the node
+    /// started, if any.
+    pub fn tip(&self) -> Option<Height> {
         self.delivered.lock().map(|delivered| delivered.tip)
     }
 
     /// Records a finalized block delivered by either marshal, asserting contiguous height order.
-    fn record_delivery(&self, height: Height, digest: Digest) {
-        let tip = (height, digest);
-        info!(%height, digest = %tip.1, "finalized block");
+    /// `digest` is SHA-256 from the standard marshal and BLAKE3 from the coding marshal.
+    fn record_delivery(&self, height: Height, digest: impl Display) {
+        info!(%height, %digest, "finalized block");
         let mut delivered = self.delivered.lock();
         match delivered.as_mut() {
-            None => *delivered = Some(Delivered { first: height, tip }),
+            None => {
+                *delivered = Some(Delivered {
+                    first: height,
+                    tip: height,
+                })
+            }
             Some(delivered) => {
                 assert_eq!(
                     height,
-                    delivered.tip.0.next(),
+                    delivered.tip.next(),
                     "marshal must deliver each block one height above the last"
                 );
-                delivered.tip = tip;
+                delivered.tip = height;
             }
         }
     }

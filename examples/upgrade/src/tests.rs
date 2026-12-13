@@ -20,7 +20,7 @@ use crate::{
     config::{Dissemination, Era, Plan},
     handshake::{Completed, Connections, Role},
     keys::{Identity, Keys, Network, Suite},
-    types::{Certificate, Committee, Digest, Provider, PublicKey, Verifier},
+    types::{Certificate, Committee, Provider, PublicKey, Verifier},
     validator::{self, Started},
 };
 use commonware_consensus::{
@@ -225,7 +225,7 @@ impl World {
         self.node(index)
             .application
             .tip()
-            .map_or(0, |(height, _)| height.get())
+            .map_or(0, |height| height.get())
     }
 
     /// Waits until the application of each of `nodes` has processed the block at `height`.
@@ -436,40 +436,41 @@ impl World {
         (committees, modes)
     }
 
-    /// Returns the finalized block digest at `height` on node `index`.
-    async fn block_digest(&self, index: u64, height: u64) -> Digest {
+    /// Returns the finalized block digest at `height` on node `index`, as text: SHA-256 from
+    /// the standard marshal and BLAKE3 from the coding marshal.
+    async fn block_digest(&self, index: u64, height: u64) -> String {
         let height = Height::new(height);
         let epoch = self.plan.epocher().containing(height).unwrap().epoch();
         match self.plan.dissemination(epoch) {
-            Dissemination::Standard => {
-                self.node(index)
-                    .standard
-                    .get_info(height)
-                    .await
-                    .expect("node must hold standard block at target height")
-                    .1
-            }
-            Dissemination::Coding => {
-                self.node(index)
-                    .coding
-                    .get_info(height)
-                    .await
-                    .expect("node must hold coding block at target height")
-                    .1
-            }
+            Dissemination::Standard => self
+                .node(index)
+                .standard
+                .get_info(height)
+                .await
+                .expect("node must hold standard block at target height")
+                .1
+                .to_string(),
+            Dissemination::Coding => self
+                .node(index)
+                .coding
+                .get_info(height)
+                .await
+                .expect("node must hold coding block at target height")
+                .1
+                .to_string(),
         }
     }
 
     /// Waits until each of `nodes` has processed the block at `height`, checks that they hold the
     /// same block there, and returns its digest.
-    async fn agree(&self, nodes: &[u64], height: u64) -> Digest {
+    async fn agree(&self, nodes: &[u64], height: u64) -> String {
         self.reach(nodes, height).await;
         let mut digests = Vec::new();
         for &index in nodes {
             digests.push(self.block_digest(index, height).await);
         }
         assert!(digests.iter().all(|digest| *digest == digests[0]));
-        digests[0]
+        digests.swap_remove(0)
     }
 
     /// Checks that the coding marshal of node `index` holds the blocks around the start of

@@ -16,6 +16,7 @@ ML-KEM-1024. The chain keeps finalizing through all five eras:
   records         CUPS V0       CUPS V1       CUPS V1       CUPS V1       CUPS V1
   certificates    BLS12-381     ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'
   marshal         standard      coding        coding        coding        coding
+  block hash      SHA-256       BLAKE3        BLAKE3        BLAKE3        BLAKE3
 ```
 
 `FN-DSA-512'` is a second FN-DSA-512 key of each node. The number after `SAKE V2` is the scheme
@@ -24,7 +25,8 @@ record protocol. It does not name a key. Each boundary changes something else:
 
 ```text
   at   changes                                                     stays
-  A    entry, key, records, certificate scheme and keys, marshal   names
+  A    entry, key, records, certificate scheme and keys, marshal,  names
+       block hash
   B    entry (key type, scheme byte), key, certificate scheme      key exchange, records, marshal
   C    key of every node, for handshakes and certificates          entry and its scheme byte
   D    entry (key exchange, scheme byte)                           keys, records, certificates
@@ -39,6 +41,17 @@ configured for every entry it will use (`Keys` and `Entries` in `src/keys.rs`).
 Two `marshal` actors (`standard` and `coding`), each backed by `impl_certificate_indexed!`, hold
 the certificates of all eras. The coding marshal takes over from the standard marshal at `A` via
 `set_anchor` and carries on through `B`, `C`, and `D`.
+
+The hash of a block changes with the marshal. The standard marshal's blocks are hashed with
+SHA-256 and the coding marshal's with BLAKE3. The anchor at `A` carries the SHA-256 digest of the
+last standard block as its parent, so the chain stays linked across the change:
+
+```text
+  epochs 0 .. A-1                              epochs A ..
+  ... <- Block <- Block  <----- anchor  <- CodingBlock <- CodingBlock <- ...
+         SHA-256 parents        parent: SHA-256 digest    BLAKE3 parents
+                                of the last Block
+```
 
 The epoch of a certificate selects the committee that verifies it, and its bytes never do:
 

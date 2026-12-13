@@ -67,7 +67,9 @@ use commonware_consensus::{
     },
     types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
 };
-use commonware_cryptography::{Blake3, Committable as _, Digest as DigestTrait, Digestible as _};
+use commonware_cryptography::{
+    Blake3, Committable as _, Digest as DigestTrait, Digestible as _, Sha256,
+};
 use commonware_macros::select_loop;
 use commonware_p2p::{
     AddressableManager as _, Channel, Message, Receiver, Sender,
@@ -151,7 +153,7 @@ impl Reporter for StandardMailbox {
         self.sender.enqueue(Finalized {
             boundary: Boundary {
                 height: block.height(),
-                digest: block.digest(),
+                standard: Some(block.digest()),
                 timestamp: block.inner().timestamp,
             },
             dissemination: Dissemination::Standard,
@@ -176,7 +178,7 @@ impl Reporter for CodingMailbox {
         self.sender.enqueue(Finalized {
             boundary: Boundary {
                 height: block.height(),
-                digest: block.digest(),
+                standard: None,
                 timestamp: block.inner().timestamp,
             },
             dissemination: Dissemination::Coding,
@@ -247,7 +249,10 @@ impl Drop for Active {
 /// Summary of an epoch boundary block needed to derive and anchor the next epoch.
 struct Boundary {
     height: Height,
-    digest: Digest,
+
+    /// Digest of the block if the standard marshal delivered it. A coding epoch starts from
+    /// the block the coding marshal holds at `height`.
+    standard: Option<Digest>,
     timestamp: u64,
 }
 
@@ -455,7 +460,7 @@ where
                 let block = self.standard_marshal.get_block(height).await?;
                 Some(Boundary {
                     height: block.height(),
-                    digest: block.digest(),
+                    standard: Some(block.digest()),
                     timestamp: block.inner().timestamp,
                 })
             }
@@ -463,7 +468,7 @@ where
                 let block = self.coding_marshal.get_block(height).await?;
                 Some(Boundary {
                     height: block.height(),
-                    digest: block.digest(),
+                    standard: None,
                     timestamp: block.inner().timestamp,
                 })
             }
@@ -578,7 +583,7 @@ where
                         Dissemination::Standard,
                         Boundary {
                             height: genesis.height,
-                            digest: genesis.digest(),
+                            standard: Some(genesis.digest()),
                             timestamp: genesis.timestamp,
                         },
                     )
@@ -611,9 +616,12 @@ where
                 unreachable!("the plan never returns to the standard marshal")
             }
             (Dissemination::Standard, Dissemination::Coding) => {
+                let parent = boundary
+                    .standard
+                    .expect("the standard marshal delivered the boundary");
                 let anchor = self
                     .network
-                    .coding_anchor(boundary.digest, boundary.height, boundary.timestamp)
+                    .coding_anchor(parent, boundary.height, boundary.timestamp)
                     .await;
                 let floor = anchor.commitment();
                 if !self.coding_marshal.set_anchor(anchor).await {
@@ -655,7 +663,9 @@ where
             (Committee::Classical, None) => {
                 self.engine(
                     epoch,
-                    boundary.digest,
+                    boundary
+                        .standard
+                        .expect("the standard marshal delivered the boundary"),
                     self.schemes.classical.clone(),
                     Certificate::Classical,
                     self.standard_application.clone(),
@@ -739,7 +749,7 @@ where
             self.context.child("engine").with_attribute("epoch", epoch),
             simplex::Config {
                 scheme,
-                elector: RoundRobin::<Blake3>::default(),
+                elector: RoundRobin::<Sha256>::default(),
                 blocker: self.oracle.clone(),
                 automaton: application.clone(),
                 relay: application.clone(),

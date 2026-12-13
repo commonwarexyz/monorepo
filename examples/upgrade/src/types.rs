@@ -23,15 +23,28 @@ use commonware_consensus::{
     types::{Epoch, Height, Round, View, coding::Commitment},
 };
 use commonware_cryptography::{
-    Blake3, Digest as _, Digested, Digestible, Hasher as _, blake3,
-    bls12381::primitives::variant::MinSig, certificate::ConstantProvider, ed25519,
+    Blake3, Digest as _, Digested, Digestible, Hasher as _, Sha256, blake3,
+    bls12381::primitives::variant::MinSig, certificate::ConstantProvider, ed25519, sha256,
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::BufMut;
 use std::sync::Arc;
 
-/// Digest of a block.
-pub type Digest = blake3::Digest;
+/// Digest of a block of a `marshal::standard` epoch, a SHA-256 hash.
+pub type Digest = sha256::Digest;
+
+/// Digest of a block of a `marshal::coding` epoch, a BLAKE3 hash.
+///
+/// The hash of a block changes with the marshal:
+///
+/// ```text
+///   epochs    0 .. A-1             A ..
+///   block     Block                CodingBlock
+///   digest    Digest (SHA-256)     CodingDigest (BLAKE3)
+///   parent    SHA-256 of a Block   BLAKE3 of a CodingBlock. The anchor at A carries the
+///                                  SHA-256 digest of the last Block
+/// ```
+pub type CodingDigest = blake3::Digest;
 
 /// Name of a node. It stays the same across every era, whatever key the node authenticates with.
 pub type PublicKey = ed25519::PublicKey;
@@ -279,7 +292,7 @@ impl Digestible for Block {
     type Digest = Digest;
 
     fn digest(&self) -> Digest {
-        Blake3::hash(&[
+        Sha256::hash(&[
             self.parent.as_ref(),
             &self.height.get().to_be_bytes(),
             &self.timestamp.to_be_bytes(),
@@ -306,7 +319,7 @@ pub struct CodingBlock {
     pub context: CodingContext,
 
     /// Digest of the block this one extends.
-    pub parent: Digest,
+    pub parent: CodingDigest,
 
     /// Height of the block.
     pub height: Height,
@@ -319,7 +332,7 @@ impl CodingBlock {
     /// Returns the coding block at `height` that extends `parent` in `context`.
     pub const fn new(
         context: CodingContext,
-        parent: Digest,
+        parent: CodingDigest,
         height: Height,
         timestamp: u64,
     ) -> Self {
@@ -333,6 +346,9 @@ impl CodingBlock {
 
     /// Returns a deterministic local anchor block for `marshal::coding` at `height`, committing
     /// to the finalized boundary `parent` digest and preserving `timestamp`.
+    ///
+    /// The boundary block is the last block of the standard marshal, so `parent` is a SHA-256
+    /// digest. The anchor carries its bytes as the parent of the first BLAKE3 block.
     pub async fn encode_anchor(
         parent: Digest,
         height: Height,
@@ -341,14 +357,18 @@ impl CodingBlock {
         participants: u16,
     ) -> Arc<EncodedCodingBlock> {
         let coding_config = coding_config_for_participants(participants);
-        let empty_commitment =
-            CodingCommitment::from((Digest::EMPTY, Digest::EMPTY, Digest::EMPTY, coding_config));
+        let empty_commitment = CodingCommitment::from((
+            CodingDigest::EMPTY,
+            CodingDigest::EMPTY,
+            CodingDigest::EMPTY,
+            coding_config,
+        ));
         let context = CodingContext {
             round: Round::zero(),
             leader,
             parent: (View::zero(), empty_commitment),
         };
-        let block = Self::new(context, parent, height, timestamp);
+        let block = Self::new(context, blake3::Digest(parent.0), height, timestamp);
         let digested = Digested::compute(block, &Sequential).await;
         Arc::new(EncodedCodingBlock::encode(digested, coding_config, &Sequential).await)
     }
@@ -378,7 +398,7 @@ impl Read for CodingBlock {
     fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, CodecError> {
         Ok(Self::new(
             CodingContext::read(buf)?,
-            Digest::read(buf)?,
+            CodingDigest::read(buf)?,
             Height::read(buf)?,
             u64::read(buf)?,
         ))
@@ -392,16 +412,16 @@ impl BoundedBlock for CodingBlock {
             + PublicKey::SIZE
             + View::MAX_ENCODE_SIZE
             + CodingCommitment::SIZE
-            + Digest::SIZE
+            + CodingDigest::SIZE
             + Height::MAX_ENCODE_SIZE
             + u64::SIZE
     }
 }
 
 impl Digestible for CodingBlock {
-    type Digest = Digest;
+    type Digest = CodingDigest;
 
-    fn digest(&self) -> Digest {
+    fn digest(&self) -> CodingDigest {
         let context = self.context.encode();
         Blake3::hash(&[
             context.as_ref(),
@@ -419,7 +439,7 @@ impl Heightable for CodingBlock {
 }
 
 impl ConsensusBlock for CodingBlock {
-    fn parent(&self) -> Digest {
+    fn parent(&self) -> CodingDigest {
         self.parent
     }
 }
