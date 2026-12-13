@@ -1624,7 +1624,8 @@ impl CryptoServiceProbe {
 fn crypto_strategy_keeps_async_executor_serviceable() {
     const EXPECTED_SERVICES: usize = 4;
 
-    let runner = tokio::Runner::new(tokio::Config::default().with_worker_threads(1));
+    let runner =
+        tokio::Runner::new(tokio::Config::default().with_worker_threads(NonZeroUsize::MIN));
     let serviced = runner.start(|context| async move {
         let probe = Arc::new(CryptoServiceProbe::default());
         let observer = {
