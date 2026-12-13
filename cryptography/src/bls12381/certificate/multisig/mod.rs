@@ -1357,7 +1357,7 @@ mod tests {
         test_verify_certificate_rejects_signers_size_mismatch::<MinSig>();
     }
 
-    fn test_verify_certificates_batch<V: Variant>() {
+    fn test_verify_several_certificates<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers::<V>(&mut rng, 4);
         let quorum = N3f1::quorum(schemes.len() as u32) as usize;
@@ -1406,12 +1406,12 @@ mod tests {
     }
 
     #[test]
-    fn test_verify_certificates_batch_variants() {
-        test_verify_certificates_batch::<MinPk>();
-        test_verify_certificates_batch::<MinSig>();
+    fn test_verify_several_certificates_variants() {
+        test_verify_several_certificates::<MinPk>();
+        test_verify_several_certificates::<MinSig>();
     }
 
-    fn test_verify_certificates_batch_detects_failure<V: Variant>() {
+    fn test_verify_several_certificates_detects_failure<V: Variant>() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers::<V>(&mut rng, 4);
         let quorum = N3f1::quorum(schemes.len() as u32) as usize;
@@ -1538,9 +1538,9 @@ mod tests {
     }
 
     #[test]
-    fn test_verify_certificates_batch_detects_failure_variants() {
-        test_verify_certificates_batch_detects_failure::<MinPk>();
-        test_verify_certificates_batch_detects_failure::<MinSig>();
+    fn test_verify_several_certificates_detects_failure_variants() {
+        test_verify_several_certificates_detects_failure::<MinPk>();
+        test_verify_several_certificates_detects_failure::<MinSig>();
     }
 
     fn test_assemble_certificate_rejects_duplicate_signers<V: Variant>() {

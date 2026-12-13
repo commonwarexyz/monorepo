@@ -1357,7 +1357,7 @@ macro_rules! certificate_tests {
         }
 
         #[test]
-        fn test_verify_certificates_batch() {
+        fn test_verify_several_certificates() {
             let mut rng = test_rng();
             let (schemes, verifier) = setup_signers(&mut rng, 4);
             let quorum = N3f1::quorum(schemes.len()) as usize;
@@ -1401,7 +1401,7 @@ macro_rules! certificate_tests {
         }
 
         #[test]
-        fn test_verify_certificates_batch_detects_failure() {
+        fn test_verify_several_certificates_detects_failure() {
             let mut rng = test_rng();
             let (schemes, verifier) = setup_signers(&mut rng, 4);
             let quorum = N3f1::quorum(schemes.len()) as usize;
