@@ -55,9 +55,9 @@ impl<E: Context, V: commonware_codec::CodecShared> Source<E, V> {
     }
 }
 
-/// Bytes a stored frame adds to its value: the kind tag of a part is part of the value, the
-/// checksum is not.
-const CHECKSUM: u64 = crc32::Digest::SIZE as u64;
+/// Each stored record has its own part tag and checksum. The wire response
+/// carries a single tag for the whole list.
+const RECORD_OVERHEAD: u64 = (u8::SIZE + crc32::Digest::SIZE) as u64;
 
 impl<E, H, S, B, P, R, V, A> Ledger<E, H, S, B, P, R, V, A>
 where
@@ -168,7 +168,7 @@ where
             let Some(entry) = self.proofs.index().record(&cursor).copied() else {
                 break;
             };
-            let size = u64::from(entry.stored.location.1).saturating_sub(CHECKSUM);
+            let size = u64::from(entry.stored.location.1).saturating_sub(RECORD_OVERHEAD);
             let prefix = 1 + (sources.len() + 1).encode_size() as u64;
             if bytes + size + prefix > budget {
                 if sources.is_empty() {
