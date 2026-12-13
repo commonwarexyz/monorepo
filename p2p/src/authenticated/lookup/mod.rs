@@ -50,7 +50,9 @@
 //! between two peers whose name bytes equal the encoding of their signing keys. A connection with
 //! a label on either side requires SAKE V2, which commits both names and the scheme byte
 //! ([`sake::Suite`](commonware_stream::sake::Suite)). Two peers connect only when the suites they
-//! hold for each other name the same configuration, SAKE version, and scheme byte.
+//! hold for each other name the same configuration, SAKE version, and scheme byte. The one
+//! exception is two legacy entries over one key whose signatures convert into each other, across
+//! a party on the path that converts them ([Limits](commonware_stream::sake::Sake#limits)).
 //!
 //! ## Discovery
 //!

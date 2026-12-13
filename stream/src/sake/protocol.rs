@@ -205,7 +205,9 @@ impl Id {
 /// peers named by their keys. [Version::V2] also commits both names and the scheme byte, and its
 /// suite always carries the key, also for a peer whose name encodes it. Two peers connect only
 /// when the suites they hold for each other select the same public key type, KEM, and SAKE
-/// version (and scheme byte under V2).
+/// version (and scheme byte under V2). The one exception is two legacy entries over one key
+/// whose signatures convert into each other, across a party on the path that converts them
+/// ([Limits](Sake#limits)).
 ///
 /// The scheme byte is an index into the application's registry of protocols, each a public key
 /// type, a KEM, and a record protocol. It does not identify a key, so suites that carry different
