@@ -456,8 +456,9 @@ fn uncached_peer_encodes_share_a_bound_without_blocking_cached_service() {
                     mailbox_size: NonZeroUsize::MIN,
                 },
             );
+            let voter_context = context.child("voter");
             let (voter, _inbox) = VoterMailbox::<Ed25519PublicKey, Bls<MinPk>, Digest>::new(
-                &context.child("voter"),
+                &voter_context,
                 &context,
                 NonZeroUsize::MIN,
             );
