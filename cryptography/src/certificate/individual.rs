@@ -301,7 +301,20 @@ pub struct Certificate<S: Signature> {
 
 impl<S: Signature> Certificate<S> {
     /// Creates a certificate from a signer bitmap and signatures.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are no signers or the number of signatures differs from the signer count.
     pub fn new(signers: Signers, signatures: Vec<Lazy<S>>) -> Self {
+        let count = signers.count();
+        assert!(
+            count > 0 && count == signatures.len(),
+            "expected at least one signer and one signature per signer"
+        );
+        Self::from_parts(signers, signatures)
+    }
+
+    fn from_parts(signers: Signers, signatures: Vec<Lazy<S>>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 signers,
@@ -337,7 +350,7 @@ impl<S: Signature + for<'a> arbitrary::Arbitrary<'a>> arbitrary::Arbitrary<'_> f
         let signatures = (0..signers.count())
             .map(|_| u.arbitrary::<S>().map(Lazy::from))
             .collect::<arbitrary::Result<Vec<_>>>()?;
-        Ok(Self::new(signers, signatures))
+        Ok(Self::from_parts(signers, signatures))
     }
 }
 
@@ -376,7 +389,7 @@ impl<S: Signature> Read for Certificate<S> {
             ));
         }
 
-        Ok(Self::new(signers, signatures))
+        Ok(Self::from_parts(signers, signatures))
     }
 }
 
@@ -1375,33 +1388,6 @@ macro_rules! certificate_tests {
         }
 
         #[test]
-        fn test_verify_certificate_rejects_mismatched_signature_count() {
-            let mut rng = test_rng();
-            let (schemes, verifier) = setup_signers(&mut rng, 4);
-
-            let attestations = sign_all(&schemes[..3]);
-            let certificate = schemes[0]
-                .assemble(non_empty![@attestations], &Sequential)
-                .unwrap();
-
-            // Keep the signer bitmap and drop the last signature or append a copy of the first.
-            let mut fewer_signatures = certificate.signatures().to_vec();
-            fewer_signatures.pop();
-            let fewer = Certificate::new(certificate.signers().clone(), fewer_signatures);
-            let mut more_signatures = certificate.signatures().to_vec();
-            more_signatures.push(certificate.signatures()[0].clone());
-            let more = Certificate::new(certificate.signers().clone(), more_signatures);
-            for mismatched in [fewer, more] {
-                assert!(!verifier.verify_certificate::<_, Sha256Digest>(
-                    &mut rng,
-                    subject(),
-                    &mismatched,
-                    &Sequential,
-                ));
-            }
-        }
-
-        #[test]
         fn test_verify_several_certificates() {
             let mut rng = test_rng();
             let (schemes, verifier) = setup_signers(&mut rng, 4);
@@ -1655,28 +1641,28 @@ macro_rules! certificate_tests {
                 .expect("decode certificate");
             assert_eq!(decoded, certificate);
 
-            // Certificate with no signers is rejected.
-            let empty = Certificate::new(
-                Signers::new(participant_count, std::iter::empty::<Participant>()).unwrap(),
-                Vec::new(),
-            );
-            assert!(Certificate::decode_cfg(empty.encode(), &participants_len).is_err());
+            // Encode the raw parts of a certificate with no signers.
+            let signers = Signers::new(participant_count, []).unwrap();
+            let empty = (signers, &certificate.signatures()[..0]).encode();
+            assert!(matches!(
+                Certificate::decode_cfg(empty, &participants_len),
+                Err(commonware_codec::Error::Invalid(
+                    "cryptography::certificate::individual::Certificate",
+                    "Certificate contains no signers",
+                ))
+            ));
 
-            // Certificate with mismatched signature count is rejected.
-            let signers = Signers::new(
-                participant_count,
-                [Participant::new(0), Participant::new(1)],
-            )
-            .unwrap();
+            // Encode a signature count that differs from the signer count.
+            let signers = Signers::new(participant_count, [0u32, 1].map(Participant::new)).unwrap();
             for count in [1, 3] {
-                let mismatched = Certificate::new(
-                    signers.clone(),
-                    certificate.signatures()[..count].to_vec(),
-                );
-                assert!(
-                    Certificate::decode_cfg(mismatched.encode(), &participants_len).is_err(),
-                    "a certificate with two signers and {count} signatures must not decode"
-                );
+                let mismatched = (signers.clone(), &certificate.signatures()[..count]).encode();
+                assert!(matches!(
+                    Certificate::decode_cfg(mismatched, &participants_len),
+                    Err(commonware_codec::Error::Invalid(
+                        "cryptography::certificate::individual::Certificate",
+                        "Signers and signatures counts differ",
+                    ))
+                ));
             }
 
             // Certificate containing more signers than the participant set is rejected.
@@ -1756,34 +1742,6 @@ macro_rules! certificate_tests {
         }
 
         #[test]
-        fn test_verify_certificate_rejects_signers_size_mismatch() {
-            let mut rng = test_rng();
-            let (schemes, verifier) = setup_signers(&mut rng, 4);
-            let participants_len = schemes.len();
-
-            let attestations = sign_all(&schemes[..3]);
-            let certificate = schemes[0]
-                .assemble(non_empty![@attestations], &Sequential)
-                .unwrap();
-
-            // Make the signers bitmap size larger than the participant set.
-            let signers: Vec<Participant> = certificate.signers().iter().collect();
-            let mut signatures = certificate.signatures().to_vec();
-            signatures.push(certificate.signatures()[0].clone());
-            let certificate = Certificate::new(
-                Signers::new((participants_len + 1).try_into().unwrap(), signers).unwrap(),
-                signatures,
-            );
-
-            assert!(!verifier.verify_certificate::<_, Sha256Digest>(
-                &mut rng,
-                subject(),
-                &certificate,
-                &Sequential,
-            ));
-        }
-
-        #[test]
         fn test_certificate_clone_equality_and_hash() {
             use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
@@ -1829,10 +1787,74 @@ pub use certificate_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::secp256r1::standard::{PrivateKey, Signature as Secp256r1Signature};
+    use crate::{
+        certificate::Verifier as _,
+        secp256r1::standard::{PrivateKey, Signature as Secp256r1Signature},
+        sha256::Digest as Sha256Digest,
+    };
+    use bytes::Bytes;
     use commonware_codec::{Decode, Encode};
     use commonware_math::algebra::Random;
+    use commonware_parallel::Sequential;
     use commonware_utils::test_rng;
+
+    #[derive(Clone, Debug)]
+    pub struct TestSubject;
+
+    impl Subject for TestSubject {
+        type Namespace = Vec<u8>;
+
+        fn namespace<'a>(&self, derived: &'a Self::Namespace) -> &'a [u8] {
+            derived
+        }
+
+        fn message(&self) -> Bytes {
+            Bytes::from_static(b"msg")
+        }
+    }
+
+    #[allow(dead_code)]
+    mod scheme {
+        use super::TestSubject;
+
+        crate::impl_certificate_secp256r1!(TestSubject, Vec<u8>, commonware_utils::N3f1);
+    }
+
+    #[rstest::rstest]
+    #[case::no_signers(vec![])]
+    #[case::missing_signature(vec![Participant::new(0)])]
+    #[should_panic(expected = "expected at least one signer and one signature per signer")]
+    fn test_certificate_new_rejects_invalid_parts(#[case] signers: Vec<Participant>) {
+        let signers = Signers::new(1, signers).unwrap();
+        Certificate::<Secp256r1Signature>::new(signers, Vec::new());
+    }
+
+    #[rstest::rstest]
+    #[case::fewer_signatures(1, 0)]
+    #[case::more_signatures(1, 2)]
+    #[case::oversized_bitmap_and_extra_signature(2, 2)]
+    fn test_verify_certificate_rejects_mismatched_signature_count(
+        #[case] participants: u32,
+        #[case] count: usize,
+    ) {
+        // The only participant signs the subject, so the signer alone meets quorum.
+        let mut rng = test_rng();
+        let signer = PrivateKey::random(&mut rng);
+        let key = signer.public_key();
+        let roster = BiMap::try_from([(key.clone(), key)]).unwrap();
+        let verifier = scheme::Scheme::verifier(b"ns", roster);
+        let signature = Lazy::from(signer.sign(b"ns", &TestSubject.message()));
+
+        // Supply too few or too many signatures for the single set bit.
+        let signers = Signers::new(participants, [Participant::new(0)]).unwrap();
+        let certificate = Certificate::from_parts(signers, vec![signature; count]);
+        assert!(!verifier.verify_certificate::<_, Sha256Digest>(
+            &mut rng,
+            TestSubject,
+            &certificate,
+            &Sequential,
+        ));
+    }
 
     #[test]
     fn test_certificate_clone_shares_arc() {

@@ -358,7 +358,20 @@ pub struct Certificate {
 
 impl Certificate {
     /// Creates a certificate from a signer bitmap and signatures.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are no signers or the number of signatures differs from the signer count.
     pub fn new(signers: Signers, signatures: Vec<Lazy<Ed25519Signature>>) -> Self {
+        let count = signers.count();
+        assert!(
+            count > 0 && count == signatures.len(),
+            "expected at least one signer and one signature per signer"
+        );
+        Self::from_parts(signers, signatures)
+    }
+
+    fn from_parts(signers: Signers, signatures: Vec<Lazy<Ed25519Signature>>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 signers,
@@ -395,7 +408,7 @@ impl arbitrary::Arbitrary<'_> for Certificate {
         let signatures = (0..signers.count())
             .map(|_| u.arbitrary::<Ed25519Signature>().map(Lazy::from))
             .collect::<arbitrary::Result<Vec<_>>>()?;
-        Ok(Self::new(signers, signatures))
+        Ok(Self::from_parts(signers, signatures))
     }
 }
 
@@ -432,7 +445,7 @@ impl Read for Certificate {
             ));
         }
 
-        Ok(Self::new(signers, signatures))
+        Ok(Self::from_parts(signers, signatures))
     }
 }
 
@@ -1417,7 +1430,7 @@ mod tests {
         // Remove one signature but keep signers bitmap unchanged
         let mut signatures = certificate.signatures().to_vec();
         signatures.pop();
-        let certificate = Certificate::new(certificate.signers().clone(), signatures);
+        let certificate = Certificate::from_parts(certificate.signers().clone(), signatures);
 
         assert!(!verifier.verify_certificate::<_, Sha256Digest>(
             &mut rng,
@@ -1595,6 +1608,15 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::no_signers(vec![])]
+    #[case::missing_signature(vec![Participant::new(0)])]
+    #[should_panic(expected = "expected at least one signer and one signature per signer")]
+    fn test_certificate_new_rejects_invalid_parts(#[case] signers: Vec<Participant>) {
+        let signers = Signers::new(1, signers).unwrap();
+        Certificate::new(signers, Vec::new());
+    }
+
     #[test]
     fn test_certificate_decode_validation() {
         let mut rng = test_rng();
@@ -1624,19 +1646,27 @@ mod tests {
             Certificate::decode_cfg(encoded, &participants_len).expect("decode certificate");
         assert_eq!(decoded, certificate);
 
-        // Certificate with no signers is rejected
-        let empty = Certificate::new(
-            Signers::new(participant_count, std::iter::empty::<Participant>()).unwrap(),
-            Vec::new(),
-        );
-        assert!(Certificate::decode_cfg(empty.encode(), &participants_len).is_err());
+        // Encode the raw parts of a certificate with no signers.
+        let signers = Signers::new(participant_count, []).unwrap();
+        let empty = (signers, &certificate.signatures()[..0]).encode();
+        assert!(matches!(
+            Certificate::decode_cfg(empty, &participants_len),
+            Err(Error::Invalid(
+                "cryptography::ed25519::certificate::Certificate",
+                "Certificate contains no signers",
+            ))
+        ));
 
-        // Certificate with mismatched signature count is rejected
-        let mismatched = Certificate::new(
-            Signers::new(participant_count, [0u32, 1].map(Participant::new)).unwrap(),
-            vec![certificate.signatures()[0].clone()],
-        );
-        assert!(Certificate::decode_cfg(mismatched.encode(), &participants_len).is_err());
+        // Encode a signature count that differs from the signer count.
+        let signers = Signers::new(participant_count, [0u32, 1].map(Participant::new)).unwrap();
+        let mismatched = (signers, &certificate.signatures()[..1]).encode();
+        assert!(matches!(
+            Certificate::decode_cfg(mismatched, &participants_len),
+            Err(Error::Invalid(
+                "cryptography::ed25519::certificate::Certificate",
+                "Signers and signatures counts differ",
+            ))
+        ));
 
         // Certificate containing more signers than the participant set is rejected
         let mut signers = certificate.signers().iter().collect::<Vec<_>>();
@@ -1763,7 +1793,7 @@ mod tests {
         let signers: Vec<Participant> = certificate.signers().iter().collect();
         let mut signatures = certificate.signatures().to_vec();
         signatures.push(certificate.signatures()[0].clone());
-        let certificate = Certificate::new(
+        let certificate = Certificate::from_parts(
             Signers::new((participants_len + 1).try_into().unwrap(), signers).unwrap(),
             signatures,
         );
