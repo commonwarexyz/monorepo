@@ -814,19 +814,25 @@ macro_rules! impl_certificate_bls12381_threshold {
                     .verify_certificate(rng, subject, certificate)
             }
 
-            fn verify_certificates<'a, R, D, I>(
+            fn verify_certificates<'a, R, D>(
                 &self,
                 rng: &mut R,
-                certificates: commonware_utils::iter::NonEmpty<I>,
+                certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
                 strategy: &impl commonware_parallel::Strategy,
-            ) -> bool
+            ) -> $crate::certificate::__private::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
-                I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
+                Self::Subject<'a, D>: Copy,
             {
-                self.generic
-                    .verify_certificates(rng, certificates, strategy)
+                $crate::certificate::bisect(certificates, |range| {
+                    let (first, rest) = range
+                        .split_first()
+                        .expect("bisection ranges are non-empty");
+                    let range =
+                        commonware_utils::iter::NonEmpty::new(*first, rest.iter().copied());
+                    self.generic.verify_certificates(rng, range, strategy)
+                })
             }
 
             fn max_certificate_size(_participants: u32) -> usize {
@@ -871,19 +877,25 @@ macro_rules! impl_certificate_bls12381_threshold {
                     .verify_certificate(rng, subject, certificate)
             }
 
-            fn verify_certificates<'a, R, D, I>(
+            fn verify_certificates<'a, R, D>(
                 &self,
                 rng: &mut R,
-                certificates: commonware_utils::iter::NonEmpty<I>,
+                certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
                 strategy: &impl commonware_parallel::Strategy,
-            ) -> bool
+            ) -> $crate::certificate::__private::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
-                I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
+                Self::Subject<'a, D>: Copy,
             {
-                self.generic
-                    .verify_certificates(rng, certificates, strategy)
+                $crate::certificate::bisect(certificates, |range| {
+                    let (first, rest) = range
+                        .split_first()
+                        .expect("bisection ranges are non-empty");
+                    let range =
+                        commonware_utils::iter::NonEmpty::new(*first, rest.iter().copied());
+                    self.generic.verify_certificates(rng, range, strategy)
+                })
             }
 
             fn max_certificate_size(_participants: u32) -> usize {
@@ -1058,6 +1070,11 @@ mod tests {
         use commonware_utils::N3f1;
 
         impl_certificate_bls12381_threshold!(TestSubject, Vec<u8>, N3f1);
+    }
+
+    /// Returns the generic verifier that checks a batch at once under the group key `identity`.
+    fn batch_verifier<V: Variant>(identity: &V::Public) -> GenericCertificateVerifier<V, Vec<u8>> {
+        GenericCertificateVerifier::new(NAMESPACE, *identity)
     }
 
     #[allow(clippy::type_complexity)]
@@ -1595,11 +1612,13 @@ mod tests {
             )
         });
 
-        assert!(verifier.verify_certificates::<_, Sha256Digest, _>(
-            &mut rng,
-            non_empty![@certs_iter],
-            &Sequential
-        ));
+        assert!(
+            batch_verifier::<V>(verifier.identity()).verify_certificates(
+                &mut rng,
+                non_empty![@certs_iter],
+                &Sequential
+            )
+        );
     }
 
     #[test]
@@ -1646,11 +1665,13 @@ mod tests {
             )
         });
 
-        assert!(!verifier.verify_certificates::<_, Sha256Digest, _>(
-            &mut rng,
-            non_empty![@certs_iter],
-            &Sequential
-        ));
+        assert!(
+            !batch_verifier::<V>(verifier.identity()).verify_certificates(
+                &mut rng,
+                non_empty![@certs_iter],
+                &Sequential
+            )
+        );
     }
 
     #[test]
@@ -1695,7 +1716,7 @@ mod tests {
             &certificate,
             &Sequential,
         ));
-        assert!(cert_verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert!(batch_verifier::<V>(identity).verify_certificates(
             &mut rng,
             non_empty![(subject.clone(), &certificate)],
             &Sequential,
@@ -1711,7 +1732,7 @@ mod tests {
             &certificate,
             &Sequential,
         ));
-        assert!(!cert_verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert!(!batch_verifier::<V>(identity).verify_certificates(
             &mut rng,
             non_empty![(subject.clone(), &certificate), (other, &certificate)],
             &Sequential,

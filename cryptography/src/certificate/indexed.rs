@@ -43,17 +43,17 @@
 //! # Verification
 //!
 //! The generated `Verifier` of a scope holds the native scheme of one variant, and every
-//! verification runs on that scheme. [`Verifier::verify_certificates_bisect`](crate::certificate::Verifier::verify_certificates_bisect)
+//! verification runs on that scheme. [`Verifier::verify_certificates`](crate::certificate::Verifier::verify_certificates)
 //! hands the certificates of the variant to the native scheme's own implementation, so a scope
 //! whose scheme verifies a batch at once does so whatever the other variants are:
 //!
 //! ```text
 //!   scope --> provider.scoped(scope) --> a Verifier that verifies with the scheme of era A
 //!
-//!   verify_certificates_bisect   [ A(a0), A(a1), B(b0), A(a2) ]
+//!   verify_certificates          [ A(a0), A(a1), B(b0), A(a2) ]
 //!                                    |      |              |
 //!                                    v      v              v
-//!   native bisect of A           [   a0,    a1,            a2 ]   one batch if A batches,
+//!   verify_certificates of A     [   a0,    a1,            a2 ]   one batch if A batches,
 //!                                    |      |              |      else one by one
 //!                                    v      v              v
 //!   result                       [   r0,    r1,   false,   r2 ]
@@ -442,35 +442,7 @@ macro_rules! impl_certificate_indexed {
                 }
             }
 
-            fn verify_certificates<'a, R, D, I>(
-                &self,
-                rng: &mut R,
-                certificates: $crate::certificate::indexed::__private::NonEmpty<I>,
-                strategy: &impl $crate::certificate::indexed::__private::Strategy,
-            ) -> bool
-            where
-                R: $crate::certificate::indexed::__private::CryptoRng,
-                D: $crate::certificate::indexed::__private::Digest,
-                I: ::core::iter::Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
-            {
-                match &self.0 {
-                    $(Era::$variant(scheme) => {
-                        let mut batch = $crate::certificate::indexed::__private::Vec::new();
-                        for (subject, certificate) in certificates {
-                            #[allow(irrefutable_let_patterns)]
-                            let Certificate::$variant(cert) = certificate else {
-                                return false;
-                            };
-                            batch.push((subject, cert));
-                        }
-                        let batch = $crate::certificate::indexed::__private::NonEmpty::try_new(batch.into_iter())
-                            .expect("certificate batch must not be empty");
-                        scheme.verify_certificates(rng, batch, strategy)
-                    })+
-                }
-            }
-
-            fn verify_certificates_bisect<'a, R, D>(
+            fn verify_certificates<'a, R, D>(
                 &self,
                 rng: &mut R,
                 certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
@@ -493,7 +465,7 @@ macro_rules! impl_certificate_indexed {
                         }
 
                         // The scheme of the era verifies them its own way.
-                        let verified = scheme.verify_certificates_bisect(rng, &native, strategy);
+                        let verified = scheme.verify_certificates(rng, &native, strategy);
                         if verified.len() == certificates.len() {
                             return verified;
                         }
@@ -678,9 +650,7 @@ mod tests {
     use commonware_codec::{Decode, Encode, Read};
     use commonware_parallel::{Sequential, Strategy};
     use commonware_utils::{
-        Faults as _, N3f1,
-        iter::NonEmpty,
-        non_empty,
+        Faults as _, N3f1, non_empty,
         ordered::{BiMap, Set},
         test_rng,
     };
@@ -1035,7 +1005,8 @@ mod tests {
         index.set(1u64, two_kind::Kind::Secp256r1);
     }
 
-    /// How often a [Counted] scheme was asked to verify one certificate, and how often a batch.
+    /// How often a [Counted] scheme was asked to verify one certificate, and how often a batch
+    /// of at least one.
     #[derive(Debug, Default)]
     struct Calls {
         single: AtomicUsize,
@@ -1080,22 +1051,7 @@ mod tests {
                 .verify_certificate(rng, subject, certificate, strategy)
         }
 
-        fn verify_certificates<'a, R, D, I>(
-            &self,
-            rng: &mut R,
-            certificates: NonEmpty<I>,
-            strategy: &impl Strategy,
-        ) -> bool
-        where
-            R: CryptoRng,
-            D: Digest,
-            I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
-        {
-            self.calls.batch.fetch_add(1, Ordering::Relaxed);
-            self.inner.verify_certificates(rng, certificates, strategy)
-        }
-
-        fn verify_certificates_bisect<'a, R, D>(
+        fn verify_certificates<'a, R, D>(
             &self,
             rng: &mut R,
             certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
@@ -1106,14 +1062,11 @@ mod tests {
             D: Digest,
             Self::Subject<'a, D>: Copy,
         {
-            // Verify as `S` does, through the counting methods of this wrapper.
-            crate::certificate::verify_each_certificate::<_, _, D>(
-                self,
-                rng,
-                certificates,
-                strategy,
-                S::is_batchable(),
-            )
+            // A call without certificates verifies nothing and is not counted.
+            if !certificates.is_empty() {
+                self.calls.batch.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.verify_certificates(rng, certificates, strategy)
         }
 
         fn max_certificate_size(participants: u32) -> usize {
@@ -1264,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn bisect_verifies_a_batch_with_the_scheme_of_the_scope() {
+    fn verify_certificates_hands_a_batch_to_the_scheme_of_the_scope() {
         let committee = Committee::new();
         let digests = digests(4);
         let certificates: Vec<_> = digests
@@ -1278,22 +1231,22 @@ mod tests {
         assert!(ed::Scheme::is_batchable());
         assert!(!secp::Scheme::<PublicKey>::is_batchable());
 
-        // Four valid certificates of the ed25519 era take one batch verification.
+        // Four certificates of the ed25519 era reach the scheme of the era together.
         let verifier = committee.ed_verifier();
-        let verified = verifier.verify_certificates_bisect(&mut rng, &batch, &Sequential);
+        let verified = verifier.verify_certificates(&mut rng, &batch, &Sequential);
         assert_eq!(verified, [true; 4]);
         assert_eq!(committee.ed_calls.get(), (0, 1));
 
         // A scope a provider hands out verifies the same way.
         let scoped = Scoped::verifier(verifier);
-        let verified = scoped.verify_certificates_bisect(&mut rng, &batch, &Sequential);
+        let verified = scoped.verify_certificates(&mut rng, &batch, &Sequential);
         assert_eq!(verified, [true; 4]);
         assert_eq!(committee.ed_calls.get(), (0, 2));
         assert_eq!(committee.secp_calls.get(), (0, 0));
     }
 
     #[test]
-    fn bisect_finds_the_invalid_certificate_of_a_batch() {
+    fn verify_certificates_finds_the_invalid_certificate_of_a_batch() {
         let committee = Committee::new();
         let digests = digests(4);
         let mut certificates: Vec<_> = digests
@@ -1305,15 +1258,15 @@ mod tests {
         certificates[2] = committee.ed_certificate(&Sha256::hash(&[b"other"]));
         let batch = pairs(&digests, &certificates);
 
-        // Bisection verifies batches only: the whole, both halves, and the two of the bad half.
+        // The scheme of the era gets the whole batch once and finds the invalid certificate.
         let scoped = Scoped::verifier(committee.ed_verifier());
-        let verified = scoped.verify_certificates_bisect(&mut test_rng(), &batch, &Sequential);
+        let verified = scoped.verify_certificates(&mut test_rng(), &batch, &Sequential);
         assert_eq!(verified, [true, true, false, true]);
-        assert_eq!(committee.ed_calls.get(), (0, 5));
+        assert_eq!(committee.ed_calls.get(), (0, 1));
     }
 
     #[test]
-    fn bisect_rejects_a_certificate_of_another_variant() {
+    fn verify_certificates_rejects_a_certificate_of_another_variant() {
         let committee = Committee::new();
         let digests = digests(3);
         let certificates = [
@@ -1326,20 +1279,19 @@ mod tests {
         // The secp256r1 certificate is not valid in an ed25519 scope. The other two still
         // verify, in one batch.
         let scoped = Scoped::verifier(committee.ed_verifier());
-        let verified = scoped.verify_certificates_bisect(&mut test_rng(), &batch, &Sequential);
+        let verified = scoped.verify_certificates(&mut test_rng(), &batch, &Sequential);
         assert_eq!(verified, [true, false, true]);
         assert_eq!(committee.ed_calls.get(), (0, 1));
         assert_eq!(committee.secp_calls.get(), (0, 0));
 
         // A batch of another variant only verifies nothing.
-        let verified =
-            scoped.verify_certificates_bisect(&mut test_rng(), &batch[1..2], &Sequential);
+        let verified = scoped.verify_certificates(&mut test_rng(), &batch[1..2], &Sequential);
         assert_eq!(verified, [false]);
         assert_eq!(committee.ed_calls.get(), (0, 1));
     }
 
     #[test]
-    fn bisect_verifies_one_by_one_without_batching() {
+    fn verify_certificates_hands_a_batch_to_a_scheme_that_checks_one_by_one() {
         let committee = Committee::new();
         let digests = digests(4);
         let mut certificates: Vec<_> = digests
@@ -1349,52 +1301,24 @@ mod tests {
         certificates[1] = committee.secp_certificate(&Sha256::hash(&[b"other"]));
         let batch = pairs(&digests, &certificates);
 
-        // secp256r1 gains nothing from a batch, so each certificate is verified alone.
+        // secp256r1 gets its certificates together too. How it verifies them is its own matter.
         let scoped = Scoped::verifier(committee.secp_verifier());
-        let verified = scoped.verify_certificates_bisect(&mut test_rng(), &batch, &Sequential);
+        let verified = scoped.verify_certificates(&mut test_rng(), &batch, &Sequential);
         assert_eq!(verified, [true, false, true, true]);
-        assert_eq!(committee.secp_calls.get(), (4, 0));
+        assert_eq!(committee.secp_calls.get(), (0, 1));
         assert_eq!(committee.ed_calls.get(), (0, 0));
     }
 
     #[test]
-    fn bisect_of_no_certificates_is_empty() {
+    fn verify_certificates_of_no_certificates_is_empty() {
         let committee = Committee::new();
         for verifier in [committee.ed_verifier(), committee.secp_verifier()] {
             let scoped = Scoped::verifier(verifier);
-            let verified = scoped.verify_certificates_bisect::<_, Sha256Digest>(
-                &mut test_rng(),
-                &[],
-                &Sequential,
-            );
+            let verified =
+                scoped.verify_certificates::<_, Sha256Digest>(&mut test_rng(), &[], &Sequential);
             assert!(verified.is_empty());
         }
         assert_eq!(committee.ed_calls.get(), (0, 0));
-        assert_eq!(committee.secp_calls.get(), (0, 0));
-    }
-
-    #[test]
-    fn verify_certificates_hands_one_batch_to_the_scheme_of_the_scope() {
-        let committee = Committee::new();
-        let digests = digests(3);
-        let certificates: Vec<_> = digests
-            .iter()
-            .map(|digest| committee.ed_certificate(digest))
-            .collect();
-        let mut rng = test_rng();
-
-        // Certificates of the era of the scope reach its native scheme as one batch.
-        let verifier = committee.ed_verifier();
-        let batch = pairs(&digests, &certificates);
-        assert!(verifier.verify_certificates(&mut rng, non_empty![@batch], &Sequential));
-        assert_eq!(committee.ed_calls.get(), (0, 1));
-
-        // A certificate of another era fails the batch before the native scheme sees it.
-        let mut mixed = certificates;
-        mixed[1] = committee.secp_certificate(&digests[1]);
-        let batch = pairs(&digests, &mixed);
-        assert!(!verifier.verify_certificates(&mut rng, non_empty![@batch], &Sequential));
-        assert_eq!(committee.ed_calls.get(), (0, 1));
         assert_eq!(committee.secp_calls.get(), (0, 0));
     }
 

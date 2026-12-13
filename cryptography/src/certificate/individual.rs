@@ -27,15 +27,6 @@ use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::collections::BTreeSet;
 
-/// Re-exports used by `impl_certificate_individual!` so invoking crates need no extra imports.
-#[doc(hidden)]
-pub mod __private {
-    #[cfg(not(feature = "std"))]
-    pub use alloc::vec::Vec;
-    #[cfg(feature = "std")]
-    pub use std::vec::Vec;
-}
-
 /// Individual certificate scheme for a committee whose participant names `P` order and index its
 /// participants. Each participant signs with a key of type `K`, and its signing public key sits
 /// at the same index as its name.
@@ -515,46 +506,6 @@ macro_rules! impl_certificate_individual {
                     rng,
                     subject,
                     certificate,
-                )
-            }
-
-            fn verify_certificates<'a, R, D, I>(
-                &self,
-                rng: &mut R,
-                certificates: commonware_utils::iter::NonEmpty<I>,
-                _strategy: &impl commonware_parallel::Strategy,
-            ) -> bool
-            where
-                R: rand_core::CryptoRng,
-                D: $crate::Digest,
-                I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
-            {
-                for (subject, certificate) in certificates {
-                    if !self.generic.verify_certificate::<Self, _>(rng, subject, certificate) {
-                        return false;
-                    }
-                }
-                true
-            }
-
-            fn verify_certificates_bisect<'a, R, D>(
-                &self,
-                rng: &mut R,
-                certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
-                strategy: &impl commonware_parallel::Strategy,
-            ) -> $crate::certificate::individual::__private::Vec<bool>
-            where
-                R: rand_core::CryptoRng,
-                D: $crate::Digest,
-                Self::Subject<'a, D>: Copy,
-            {
-                // Each signature is verified on its own, so a batch gains nothing.
-                $crate::certificate::verify_each_certificate::<_, _, D>(
-                    self,
-                    rng,
-                    certificates,
-                    strategy,
-                    false,
                 )
             }
 
@@ -1435,8 +1386,8 @@ macro_rules! certificate_tests {
                 );
             }
 
-            // Verify all certificates as a batch.
-            let certs_iter = messages.iter().zip(&certificates).map(|(msg, cert)| {
+            // Verify every certificate.
+            let mut certs_iter = messages.iter().zip(&certificates).map(|(msg, cert)| {
                 (
                     TestSubject {
                         message: msg.clone(),
@@ -1444,11 +1395,9 @@ macro_rules! certificate_tests {
                     cert,
                 )
             });
-            assert!(verifier.verify_certificates::<_, Sha256Digest, _>(
-                &mut rng,
-                non_empty![@certs_iter],
-                &Sequential
-            ));
+            assert!(certs_iter.all(|(subject, certificate)| {
+                verifier.verify_certificate::<_, Sha256Digest>(&mut rng, subject, certificate, &Sequential)
+            }));
         }
 
         #[test]
@@ -1498,7 +1447,7 @@ macro_rules! certificate_tests {
                 for (position, replacement) in replacements {
                     let mut corrupted = certificates.clone();
                     corrupted[corrupt].signatures[position] = replacement;
-                    let certs_iter = messages.iter().zip(&corrupted).map(|(msg, cert)| {
+                    let mut certs_iter = messages.iter().zip(&corrupted).map(|(msg, cert)| {
                         (
                             TestSubject {
                                 message: msg.clone(),
@@ -1507,11 +1456,14 @@ macro_rules! certificate_tests {
                         )
                     });
                     assert!(
-                        !verifier.verify_certificates::<_, Sha256Digest, _>(
-                            &mut rng,
-                            non_empty![@certs_iter],
-                            &Sequential
-                        ),
+                        !certs_iter.all(|(subject, certificate)| {
+                            verifier.verify_certificate::<_, Sha256Digest>(
+                                &mut rng,
+                                subject,
+                                certificate,
+                                &Sequential,
+                            )
+                        }),
                         "a pair with signature {position} of certificate {corrupt} replaced must \
                          fail verification"
                     );
@@ -1531,7 +1483,7 @@ macro_rules! certificate_tests {
         /// constructors.
         #[allow(dead_code)]
         #[test]
-        fn test_verify_certificates_bisect_verifies_each_once() {
+        fn test_verify_certificates_verifies_each_once() {
             /// Counts message preparation, which one certificate verification does once.
             static CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1589,7 +1541,7 @@ macro_rules! certificate_tests {
             // Each certificate is verified once and gets its own result.
             CALLS.store(0, Ordering::Relaxed);
             let verified =
-                verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &batch, &Sequential);
+                verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &batch, &Sequential);
             assert_eq!(verified, [true, false, true, true]);
             assert_eq!(CALLS.load(Ordering::Relaxed), batch.len());
         }

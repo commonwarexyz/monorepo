@@ -919,10 +919,10 @@ where
     }
 }
 
-/// Batch-verifies certificates and returns a per-item result.
+/// Verifies certificates and returns a per-item result.
 ///
-/// Uses bisection to efficiently identify invalid certificates when batch
-/// verification fails.
+/// The verifier decides how. One with a batch check verifies the batch at once and bisects a
+/// batch that fails.
 pub fn verify_certificates<'a, R, S, D>(
     rng: &mut R,
     scheme: &S,
@@ -934,7 +934,7 @@ where
     S: CertificateVerifier<D>,
     D: Digest,
 {
-    scheme.verify_certificates_bisect::<_, D>(rng, certificates, strategy)
+    scheme.verify_certificates::<_, D>(rng, certificates, strategy)
 }
 
 /// Aggregated notarization certificate recovered from notarize votes.

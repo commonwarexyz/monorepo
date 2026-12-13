@@ -601,21 +601,6 @@ macro_rules! impl_certificate_bls12381_multisig {
                     .verify_certificate::<Self, _>(rng, subject, certificate)
             }
 
-            fn verify_certificates<'a, R, D, I>(
-                &self,
-                rng: &mut R,
-                certificates: commonware_utils::iter::NonEmpty<I>,
-                _strategy: &impl commonware_parallel::Strategy,
-            ) -> bool
-            where
-                R: rand_core::CryptoRng,
-                D: $crate::Digest,
-                I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
-            {
-                self.generic
-                    .verify_certificates::<Self, _, _, _>(rng, certificates)
-            }
-
             fn max_certificate_size(participants: u32) -> usize {
                 $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::max_certificate_size(participants)
             }
@@ -757,6 +742,7 @@ mod tests {
         Faults, N3f1, Participant, TryCollect, ordered::BiMap, sequence::FixedBytes, test_rng,
     };
     use scheme::Scheme;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const NAMESPACE: &[u8] = b"test-bls12381-multisig";
     const MESSAGE: &[u8] = b"test message";
@@ -1420,7 +1406,7 @@ mod tests {
             );
         }
 
-        let certs_iter = messages.iter().zip(&certificates).map(|(msg, cert)| {
+        let mut certs_iter = messages.iter().zip(&certificates).map(|(msg, cert)| {
             (
                 TestSubject {
                     message: msg.clone(),
@@ -1429,11 +1415,14 @@ mod tests {
             )
         });
 
-        assert!(verifier.verify_certificates::<_, Sha256Digest, _>(
-            &mut rng,
-            non_empty![@certs_iter],
-            &Sequential
-        ));
+        assert!(certs_iter.all(|(subject, certificate)| {
+            verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject,
+                certificate,
+                &Sequential,
+            )
+        }));
     }
 
     #[test]
@@ -1474,7 +1463,7 @@ mod tests {
         // Corrupt second certificate
         certificates[1].signature = Lazy::from(aggregate::Signature::zero());
 
-        let certs_iter = messages.iter().zip(&certificates).map(|(msg, cert)| {
+        let mut certs_iter = messages.iter().zip(&certificates).map(|(msg, cert)| {
             (
                 TestSubject {
                     message: msg.clone(),
@@ -1483,11 +1472,89 @@ mod tests {
             )
         });
 
-        assert!(!verifier.verify_certificates::<_, Sha256Digest, _>(
-            &mut rng,
-            non_empty![@certs_iter],
-            &Sequential
-        ));
+        assert!(!certs_iter.all(|(subject, certificate)| {
+            verifier.verify_certificate::<_, Sha256Digest>(
+                &mut rng,
+                subject,
+                certificate,
+                &Sequential,
+            )
+        }));
+    }
+
+    /// A batch with one invalid certificate verifies each certificate exactly once.
+    ///
+    /// ```text
+    ///   batch          [ c0, c1 (invalid), c2, c3 ]
+    ///   verifications     1   1             1   1     = 4
+    ///   result         [ true, false, true, true ]
+    /// ```
+    ///
+    /// The counting scheme built inside this test uses only its signer and verifier
+    /// constructors.
+    #[allow(dead_code)]
+    #[test]
+    fn test_verify_certificates_verifies_each_once() {
+        /// Counts message preparation, which one certificate verification does once.
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Clone, Copy, Debug)]
+        pub struct CountingSubject {
+            message: &'static [u8],
+        }
+
+        impl Subject for CountingSubject {
+            type Namespace = Vec<u8>;
+
+            fn namespace<'a>(&self, derived: &'a Self::Namespace) -> &'a [u8] {
+                derived
+            }
+
+            fn message(&self) -> Bytes {
+                CALLS.fetch_add(1, Ordering::Relaxed);
+                Bytes::from_static(self.message)
+            }
+        }
+
+        impl_certificate_bls12381_multisig!(CountingSubject, Vec<u8>, N3f1);
+
+        let mut rng = test_rng();
+        let (consensus_keys, participants) = setup_keys::<MinSig>(&mut rng, 4);
+        let schemes: Vec<_> = consensus_keys
+            .into_iter()
+            .map(|sk| Scheme::<_, MinSig>::signer(NAMESPACE, participants.clone(), sk).unwrap())
+            .collect();
+        let verifier = Scheme::<_, MinSig>::verifier(NAMESPACE, participants);
+        let certify = |message: &'static [u8]| {
+            let attestations: Vec<_> = schemes
+                .iter()
+                .map(|scheme| {
+                    scheme
+                        .sign::<Sha256Digest>(CountingSubject { message })
+                        .unwrap()
+                })
+                .collect();
+            schemes[0]
+                .assemble(non_empty![@attestations], &Sequential)
+                .unwrap()
+        };
+
+        // Four certificates, the second one over another message than its subject.
+        let messages: [&'static [u8]; 4] = [b"one", b"two", b"three", b"four"];
+        let mut certificates: Vec<_> = messages.iter().map(|message| certify(message)).collect();
+        certificates[1] = certify(b"other");
+        let batch: Vec<_> = messages
+            .iter()
+            .zip(&certificates)
+            .map(|(message, certificate)| (CountingSubject { message }, certificate))
+            .collect();
+
+        // Each certificate is verified once and gets its own result.
+        CALLS.store(0, Ordering::Relaxed);
+        let verified =
+            verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &batch, &Sequential);
+        assert_eq!(verified, [true, false, true, true]);
+        assert_eq!(CALLS.load(Ordering::Relaxed), batch.len());
     }
 
     #[test]

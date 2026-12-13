@@ -170,6 +170,20 @@ where
             .verify_certificate(rng, subject, certificate, strategy)
     }
 
+    fn verify_certificates<'a, R, D>(
+        &self,
+        rng: &mut R,
+        certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
+        strategy: &impl commonware_parallel::Strategy,
+    ) -> Vec<bool>
+    where
+        R: rand_core::CryptoRng,
+        D: Digest,
+        Self::Subject<'a, D>: Copy,
+    {
+        self.inner.verify_certificates(rng, certificates, strategy)
+    }
+
     fn max_certificate_size(participants: u32) -> usize {
         S::max_certificate_size(participants)
     }

@@ -294,38 +294,12 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
         R: CryptoRng,
         D: Digest;
 
-    /// Verifies a non-empty stream of certificates, returning `false` at the first verification
-    /// failure.
-    fn verify_certificates<'a, R, D, I>(
-        &self,
-        rng: &mut R,
-        certificates: NonEmpty<I>,
-        strategy: &impl Strategy,
-    ) -> bool
-    where
-        R: CryptoRng,
-        D: Digest,
-        I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
-    {
-        for (subject, certificate) in certificates {
-            if !self.verify_certificate(rng, subject, certificate, strategy) {
-                return false;
-            }
-        }
-
-        true
-    }
-
-    /// Batch-verifies certificates and returns a per-item result.
+    /// Verifies certificates and returns a per-item result.
     ///
-    /// The default verifies the whole range with [`Self::verify_certificates`] and halves a range
-    /// that fails, to find the invalid certificates in few batch verifications. Empty input
-    /// returns an empty result.
-    ///
-    /// A verifier that checks certificates one by one overrides this to verify each of them
-    /// once (see [`verify_each_certificate`]). A verifier that wraps another forwards this call,
-    /// so the wrapped verifier decides how a batch is verified.
-    fn verify_certificates_bisect<'a, R, D>(
+    /// The default verifies each certificate once, in order, with [`Self::verify_certificate`].
+    /// A verifier with a batch check overrides it with [`bisect`]. A verifier that wraps another
+    /// forwards it, so the wrapped verifier decides how a batch is verified.
+    fn verify_certificates<'a, R, D>(
         &self,
         rng: &mut R,
         certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
@@ -336,7 +310,12 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
         D: Digest,
         Self::Subject<'a, D>: Copy,
     {
-        verify_each_certificate::<_, _, D>(self, rng, certificates, strategy, true)
+        certificates
+            .iter()
+            .map(|(subject, certificate)| {
+                self.verify_certificate(rng, *subject, certificate, strategy)
+            })
+            .collect()
     }
 
     /// Returns an upper bound on the encoded size of a certificate that decodes under
@@ -347,46 +326,21 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg;
 }
 
-/// Verifies `certificates` with `verifier` and returns a per-item result.
+/// Finds the valid items of a batch with a check that passes only if every item is valid.
 ///
-/// ```text
-///   batch   verifies
-///   true    the whole range with `verify_certificates`, then the halves of a range that fails
-///   false   each certificate on its own, once
-/// ```
-///
-/// [`Verifier::verify_certificates_bisect`] defaults to `batch`. An implementation whose
-/// `verify_certificates` checks one by one passes `false`. Empty input returns an empty result.
-pub fn verify_each_certificate<'a, V, R, D>(
-    verifier: &V,
-    rng: &mut R,
-    certificates: &[(V::Subject<'a, D>, &'a V::Certificate)],
-    strategy: &impl Strategy,
-    batch: bool,
-) -> Vec<bool>
-where
-    V: Verifier,
-    R: CryptoRng,
-    D: Digest,
-    V::Subject<'a, D>: Copy,
-{
-    let len = certificates.len();
-    let mut verified = vec![false; len];
+/// Checks the whole range first. A range that passes is valid. A range that fails is split in
+/// halves, left half first, down to single items. Empty input returns an empty result without
+/// a call of `all_valid`.
+pub fn bisect<T>(items: &[T], mut all_valid: impl FnMut(&[T]) -> bool) -> Vec<bool> {
+    let len = items.len();
+    let mut valid = vec![false; len];
     if len == 0 {
-        return verified;
+        return valid;
     }
 
-    // Bisection gains nothing when a batch is checked one by one anyway.
-    if !batch {
-        for (i, (subject, certificate)) in certificates.iter().enumerate() {
-            verified[i] = verifier.verify_certificate(rng, *subject, certificate, strategy);
-        }
-        return verified;
-    }
-
-    // Iterative bisection: try the full range first. If batch verification
-    // passes, mark the entire range valid. If it fails, split in half and
-    // retry each half. Singletons that fail remain false.
+    // Iterative bisection: try the full range first. If the check passes,
+    // mark the entire range valid. If it fails, split in half and retry
+    // each half. Singletons that fail remain false.
     //
     //       [0..8) fail
     //      /            \
@@ -397,12 +351,8 @@ where
     //                    [6..7) pass  [7..8) fail
     let mut stack = vec![(0, len)];
     while let Some((start, end)) = stack.pop() {
-        let (first, rest) = certificates[start..end]
-            .split_first()
-            .expect("bisection ranges are non-empty");
-        let certificates = NonEmpty::new(*first, rest.iter().copied());
-        if verifier.verify_certificates(rng, certificates, strategy) {
-            verified[start..end].fill(true);
+        if all_valid(&items[start..end]) {
+            valid[start..end].fill(true);
         } else if end - start > 1 {
             let mid = start + (end - start) / 2;
             stack.push((mid, end));
@@ -410,7 +360,7 @@ where
         }
     }
 
-    verified
+    valid
 }
 
 /// A [`Verifier`] that decodes certificates from trusted local storage with one configuration
@@ -738,22 +688,7 @@ impl<S: Verifier> Verifier for Scoped<S> {
             .verify_certificate(rng, subject, certificate, strategy)
     }
 
-    fn verify_certificates<'a, R, D, I>(
-        &self,
-        rng: &mut R,
-        certificates: NonEmpty<I>,
-        strategy: &impl Strategy,
-    ) -> bool
-    where
-        R: CryptoRng,
-        D: Digest,
-        I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
-    {
-        self.verifier
-            .verify_certificates(rng, certificates, strategy)
-    }
-
-    fn verify_certificates_bisect<'a, R, D>(
+    fn verify_certificates<'a, R, D>(
         &self,
         rng: &mut R,
         certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
@@ -765,7 +700,7 @@ impl<S: Verifier> Verifier for Scoped<S> {
         Self::Subject<'a, D>: Copy,
     {
         self.verifier
-            .verify_certificates_bisect(rng, certificates, strategy)
+            .verify_certificates(rng, certificates, strategy)
     }
 
     fn max_certificate_size(participants: u32) -> usize {
@@ -1092,6 +1027,15 @@ pub mod indexed;
 #[cfg(feature = "mocks")]
 pub mod mocks;
 
+/// Re-exports used by the certificate macros so invoking crates need no extra imports.
+#[doc(hidden)]
+pub mod __private {
+    #[cfg(not(feature = "std"))]
+    pub use alloc::vec::Vec;
+    #[cfg(feature = "std")]
+    pub use std::vec::Vec;
+}
+
 /// Emits the given items when this crate's `mocks` feature is enabled.
 ///
 /// A `cfg` in an exported macro is evaluated against the features of the crate that invokes the
@@ -1136,7 +1080,7 @@ mod tests {
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_utils::{
-        N3f1, TryCollect, Widen, non_empty,
+        N3f1, TestRng, TryCollect, Widen, non_empty,
         ordered::{Quorum as _, Set},
         test_rng,
     };
@@ -1145,6 +1089,7 @@ mod tests {
     #[cfg(feature = "bls12381")]
     use core::sync::atomic::{AtomicUsize, Ordering};
     use ed25519_fixture::{Scheme as Ed25519Scheme, TestSubject};
+    use rand_core::Rng as _;
 
     #[test]
     fn test_max_individual_certificate_size() {
@@ -1335,29 +1280,68 @@ mod tests {
         assert_eq!(verifier.me(), None);
     }
 
+    /// `bisect` checks the whole range, then the halves of a range that fails, left half first.
+    ///
+    /// ```text
+    ///   items    0 1 2 3 4 5 6 7        item 5 is invalid
+    ///   checks   [0..8) fail
+    ///            [0..4) pass
+    ///            [4..8) fail
+    ///            [4..6) fail
+    ///            [4..5) pass
+    ///            [5..6) fail
+    ///            [6..8) pass
+    /// ```
     #[test]
-    fn test_bisect_empty() {
+    fn test_bisect() {
+        /// Bisects `0..len` where `invalid` is the only invalid item, and returns the result
+        /// with each range the check was asked for.
+        fn run(len: usize, invalid: Option<usize>) -> (Vec<bool>, Vec<(usize, usize)>) {
+            let items: Vec<usize> = (0..len).collect();
+            let mut ranges = Vec::new();
+            let valid = bisect(&items, |range| {
+                ranges.push((range[0], range[range.len() - 1] + 1));
+                !invalid.is_some_and(|invalid| range.contains(&invalid))
+            });
+            (valid, ranges)
+        }
+
+        // No item: no check.
+        assert_eq!(run(0, None), (vec![], vec![]));
+
+        // Every item valid: one check of the whole range.
+        assert_eq!(run(8, None), (vec![true; 8], vec![(0, 8)]));
+
+        // One invalid item: the ranges that hold it fail and are split, left half first.
+        let (valid, ranges) = run(8, Some(5));
+        assert_eq!(valid, [true, true, true, true, true, false, true, true]);
+        assert_eq!(
+            ranges,
+            [(0, 8), (0, 4), (4, 8), (4, 6), (4, 5), (5, 6), (6, 8)]
+        );
+    }
+
+    #[test]
+    fn test_verify_certificates_empty() {
         let mut rng = test_rng();
         let (_, verifier) = setup_ed25519(4);
-        let result =
-            verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &[], &Sequential);
+        let result = verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &[], &Sequential);
         assert!(result.is_empty());
     }
 
     #[test]
-    fn test_bisect_all_valid() {
+    fn test_verify_certificates_all_valid() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(4);
         let cert = make_certificate(&schemes, MESSAGE);
         let good = TestSubject { message: MESSAGE };
         let pairs: Vec<_> = (0..5).map(|_| (good, &cert)).collect();
-        let result =
-            verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
+        let result = verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
         assert_eq!(result, vec![true; 5]);
     }
 
     #[test]
-    fn test_bisect_mixed() {
+    fn test_verify_certificates_mixed() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(4);
         let cert = make_certificate(&schemes, MESSAGE);
@@ -1376,13 +1360,12 @@ mod tests {
             (bad, &cert),
         ];
         let expected = vec![true, false, true, false, true, true, false, false];
-        let result =
-            verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
+        let result = verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
         assert_eq!(result, expected);
     }
 
     #[test]
-    fn test_bisect_all_invalid() {
+    fn test_verify_certificates_all_invalid() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(4);
         let cert = make_certificate(&schemes, MESSAGE);
@@ -1390,24 +1373,22 @@ mod tests {
             message: BAD_MESSAGE,
         };
         let pairs: Vec<_> = (0..4).map(|_| (bad, &cert)).collect();
-        let result =
-            verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
+        let result = verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
         assert_eq!(result, vec![false; 4]);
     }
 
     #[test]
-    fn test_bisect_single_valid() {
+    fn test_verify_certificates_single_valid() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(4);
         let cert = make_certificate(&schemes, MESSAGE);
         let pairs = vec![(TestSubject { message: MESSAGE }, &cert)];
-        let result =
-            verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
+        let result = verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
         assert_eq!(result, vec![true]);
     }
 
     #[test]
-    fn test_bisect_single_invalid() {
+    fn test_verify_certificates_single_invalid() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_ed25519(4);
         let cert = make_certificate(&schemes, MESSAGE);
@@ -1417,9 +1398,56 @@ mod tests {
             },
             &cert,
         )];
-        let result =
-            verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
+        let result = verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &pairs, &Sequential);
         assert_eq!(result, vec![false]);
+    }
+
+    /// A scheme with a batch check verifies valid certificates with one batch check.
+    ///
+    /// ed25519 draws one seed per check, so the randomness left tells how many checks ran:
+    ///
+    /// ```text
+    ///   verify_certificates of 4 valid certificates   1 seed, as one batch check
+    ///   verify_certificate 4 times                    4 seeds
+    /// ```
+    #[test]
+    fn test_verify_certificates_one_batch_check() {
+        let (schemes, verifier) = setup_ed25519(4);
+        let certificate = make_certificate(&schemes, MESSAGE);
+        let pairs = [(TestSubject { message: MESSAGE }, &certificate); 4];
+
+        // The method verifies the four certificates.
+        let mut actual = TestRng::new(0);
+        assert_eq!(
+            verifier.verify_certificates::<_, Sha256Digest>(&mut actual, &pairs, &Sequential),
+            [true; 4]
+        );
+        let left = actual.next_u64();
+
+        // One batch check of the generic scheme leaves the same randomness.
+        let generic = crate::ed25519::certificate::Generic::<Vec<u8>>::verifier(
+            NAMESPACE,
+            verifier.participants().clone(),
+        );
+        let mut batch = TestRng::new(0);
+        assert!(generic.verify_certificates::<Ed25519Scheme, _, _, _>(
+            &mut batch,
+            non_empty![@pairs.iter().copied()],
+            &Sequential,
+        ));
+        assert_eq!(left, batch.next_u64());
+
+        // One check per certificate leaves another.
+        let mut each = TestRng::new(0);
+        for (subject, certificate) in pairs {
+            assert!(verifier.verify_certificate::<_, Sha256Digest>(
+                &mut each,
+                subject,
+                certificate,
+                &Sequential,
+            ));
+        }
+        assert_ne!(left, each.next_u64());
     }
 
     /// Configuration that depends on the scope: it resolves to the scope, or fails for scope zero.
@@ -1471,11 +1499,10 @@ mod tests {
         ));
         assert!(full.verify_certificate::<_, Sha256Digest>(&mut rng, subject, &cert, &Sequential,));
         let pairs = [(subject, &cert)];
-        assert!(verify_only.verify_certificates::<_, Sha256Digest, _>(
-            &mut rng,
-            non_empty![@pairs.iter().copied()],
-            &Sequential,
-        ));
+        assert_eq!(
+            verify_only.verify_certificates::<_, Sha256Digest>(&mut rng, &pairs, &Sequential),
+            [true]
+        );
         assert_eq!(
             verify_only.certificate_codec_config(),
             schemes[0].certificate_codec_config(),
@@ -1612,6 +1639,41 @@ mod tests {
                     .expect("signer must be a participant")
             })
             .collect()
+    }
+
+    /// The threshold scheme and its group-key verifier give each certificate its own result.
+    #[cfg(feature = "bls12381")]
+    #[test]
+    fn test_verify_certificates_threshold() {
+        let mut rng = test_rng();
+        let schemes = threshold_signers::<MinSig>(&mut rng, 5);
+        let attestations: Vec<_> = schemes
+            .iter()
+            .map(|scheme| scheme.sign::<Sha256Digest>(SUBJECT).unwrap())
+            .collect();
+        let certificate = schemes[0]
+            .assemble(non_empty![@attestations], &Sequential)
+            .unwrap();
+
+        // The second certificate does not certify its subject.
+        let batch = [
+            (SUBJECT, &certificate),
+            (OTHER_SUBJECT, &certificate),
+            (SUBJECT, &certificate),
+        ];
+        let expected = [true, false, true];
+        assert_eq!(
+            schemes[0].verify_certificates::<_, Sha256Digest>(&mut rng, &batch, &Sequential),
+            expected
+        );
+        let group_key = threshold::CertificateVerifier::<MinSig>::new(
+            THRESHOLD_NAMESPACE,
+            *schemes[0].identity(),
+        );
+        assert_eq!(
+            group_key.verify_certificates::<_, Sha256Digest>(&mut rng, &batch, &Sequential),
+            expected
+        );
     }
 
     #[cfg(feature = "bls12381")]

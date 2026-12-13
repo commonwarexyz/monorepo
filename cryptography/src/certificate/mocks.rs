@@ -640,25 +640,11 @@ macro_rules! impl_certificate_mock {
                 self.generic.verify_certificate(rng, subject, certificate)
             }
 
-            fn verify_certificates<'a, R, D, I>(
-                &self,
-                rng: &mut R,
-                certificates: commonware_utils::iter::NonEmpty<I>,
-                _strategy: &impl commonware_parallel::Strategy,
-            ) -> bool
-            where
-                R: rand_core::CryptoRng,
-                D: $crate::Digest,
-                I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
-            {
-                self.generic.verify_certificates(rng, certificates)
-            }
-
-            fn verify_certificates_bisect<'a, R, D>(
+            fn verify_certificates<'a, R, D>(
                 &self,
                 rng: &mut R,
                 certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
-                strategy: &impl commonware_parallel::Strategy,
+                _strategy: &impl commonware_parallel::Strategy,
             ) -> ::std::vec::Vec<bool>
             where
                 R: rand_core::CryptoRng,
@@ -666,13 +652,21 @@ macro_rules! impl_certificate_mock {
                 Self::Subject<'a, D>: Copy,
             {
                 // A mock that is not batchable verifies each certificate once.
-                $crate::certificate::verify_each_certificate::<_, _, D>(
-                    self,
-                    rng,
-                    certificates,
-                    strategy,
-                    BATCHABLE,
-                )
+                if !BATCHABLE {
+                    return certificates
+                        .iter()
+                        .map(|(subject, certificate)| {
+                            self.generic.verify_certificate(rng, *subject, certificate)
+                        })
+                        .collect();
+                }
+
+                $crate::certificate::bisect(certificates, |range| {
+                    let (first, rest) =
+                        range.split_first().expect("bisection ranges are non-empty");
+                    let range = commonware_utils::iter::NonEmpty::new(*first, rest.iter().copied());
+                    self.generic.verify_certificates(rng, range)
+                })
             }
 
             fn max_certificate_size(_participants: u32) -> usize {
@@ -1335,16 +1329,22 @@ mod tests {
             &missing,
             &Sequential,
         ));
-        assert!(fixture.verifier.verify_certificates::<_, Sha256Digest, _>(
-            &mut rng,
-            non_empty![(subject_a, &certificate_a), (subject_b, &certificate_b)],
-            &Sequential,
-        ));
-        assert!(!fixture.verifier.verify_certificates::<_, Sha256Digest, _>(
-            &mut rng,
-            non_empty![(subject_a, &certificate_a), (subject_b, &missing)],
-            &Sequential,
-        ));
+        assert_eq!(
+            fixture.verifier.verify_certificates::<_, Sha256Digest>(
+                &mut rng,
+                &[(subject_a, &certificate_a), (subject_b, &certificate_b)],
+                &Sequential,
+            ),
+            [true, true]
+        );
+        assert_eq!(
+            fixture.verifier.verify_certificates::<_, Sha256Digest>(
+                &mut rng,
+                &[(subject_a, &certificate_a), (subject_b, &missing)],
+                &Sequential,
+            ),
+            [true, false]
+        );
     }
 
     #[test]

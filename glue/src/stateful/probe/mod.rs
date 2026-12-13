@@ -427,16 +427,16 @@ mod test {
                 .verify_certificate(rng, subject, certificate, strategy)
         }
 
-        fn verify_certificates<'a, R, D, I>(
+        fn verify_certificates<'a, R, D>(
             &self,
             rng: &mut R,
-            certificates: NonEmpty<I>,
+            certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
             strategy: &impl Strategy,
-        ) -> bool
+        ) -> Vec<bool>
         where
             R: rand_core::CryptoRng,
             D: commonware_cryptography::Digest,
-            I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
+            Self::Subject<'a, D>: Copy,
         {
             self.inner.verify_certificates(rng, certificates, strategy)
         }

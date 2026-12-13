@@ -562,19 +562,25 @@ macro_rules! impl_certificate_ed25519 {
                     .verify_certificate::<Self, _>(rng, subject, certificate, strategy)
             }
 
-            fn verify_certificates<'a, R, D, I>(
+            fn verify_certificates<'a, R, D>(
                 &self,
                 rng: &mut R,
-                certificates: commonware_utils::iter::NonEmpty<I>,
+                certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
                 strategy: &impl commonware_parallel::Strategy,
-            ) -> bool
+            ) -> $crate::certificate::__private::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
-                I: Iterator<Item = (Self::Subject<'a, D>, &'a Self::Certificate)>,
+                Self::Subject<'a, D>: Copy,
             {
-                self.generic
-                    .verify_certificates::<Self, _, _, _>(rng, certificates, strategy)
+                $crate::certificate::bisect(certificates, |range| {
+                    let (first, rest) = range
+                        .split_first()
+                        .expect("bisection ranges are non-empty");
+                    let range =
+                        commonware_utils::iter::NonEmpty::new(*first, rest.iter().copied());
+                    self.generic.verify_certificates::<Self, _, _, _>(rng, range, strategy)
+                })
             }
 
             fn max_certificate_size(participants: u32) -> usize {
@@ -751,6 +757,12 @@ mod tests {
         let verifier = Scheme::verifier(NAMESPACE, participants);
 
         (signers, verifier)
+    }
+
+    /// Returns the generic scheme of `verifier`, whose `verify_certificates` checks a batch at
+    /// once.
+    fn generic(verifier: &Scheme) -> Generic<Vec<u8>> {
+        Generic::verifier(NAMESPACE, verifier.participants().clone())
     }
 
     #[test]
@@ -1290,7 +1302,7 @@ mod tests {
         // A later malformed certificate must reject the combined batch before drawing randomness.
         let mut actual_rng = TestRng::new(0);
         let mut expected_rng = TestRng::new(0);
-        assert!(!verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert!(!generic(&verifier).verify_certificates::<Scheme, _, _, _>(
             &mut actual_rng,
             non_empty![(subject.clone(), &valid), (subject, &invalid)],
             &Sequential,
@@ -1419,7 +1431,7 @@ mod tests {
             &certificates[0],
             &Sequential,
         ));
-        assert!(verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert!(generic(&verifier).verify_certificates::<Scheme, _, _, _>(
             &mut actual_rng,
             non_empty![@certs_iter],
             &Sequential
@@ -1469,7 +1481,7 @@ mod tests {
             )
         });
 
-        assert!(!verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert!(!generic(&verifier).verify_certificates::<Scheme, _, _, _>(
             &mut rng,
             non_empty![@certs_iter],
             &Sequential

@@ -825,6 +825,28 @@ where
     .is_ok()
 }
 
+/// Verifies certificates with the group key `identity` and returns a per-item result.
+///
+/// A batch that fails [`verify_certificates`] is bisected.
+fn bisect_certificates<'a, V, R, D>(
+    identity: &V::Public,
+    namespace: &Namespace,
+    rng: &mut R,
+    certificates: &[(Subject<'a, D>, &'a Certificate<V>)],
+    strategy: &impl Strategy,
+) -> Vec<bool>
+where
+    V: Variant,
+    R: CryptoRng,
+    D: Digest,
+{
+    certificate::bisect(certificates, |range| {
+        let (first, rest) = range.split_first().expect("bisection ranges are non-empty");
+        let range = NonEmpty::new(*first, rest.iter().copied());
+        verify_certificates(identity, namespace, rng, range, strategy)
+    })
+}
+
 impl<N: Array, V: Variant> certificate::UnboundedCodec for Scheme<N, V> {
     fn certificate_codec_config_unbounded() -> <Certificate<V> as Read>::Cfg {}
 }
@@ -855,18 +877,18 @@ impl<N: Array, V: Variant> certificate::Verifier for Scheme<N, V> {
         )
     }
 
-    fn verify_certificates<'a, R, D, I>(
+    fn verify_certificates<'a, R, D>(
         &self,
         rng: &mut R,
-        certificates: NonEmpty<I>,
+        certificates: &[(Subject<'a, D>, &'a Self::Certificate)],
         strategy: &impl Strategy,
-    ) -> bool
+    ) -> Vec<bool>
     where
         R: CryptoRng,
         D: Digest,
-        I: Iterator<Item = (Subject<'a, D>, &'a Self::Certificate)>,
+        Subject<'a, D>: Copy,
     {
-        verify_certificates(
+        bisect_certificates(
             self.identity(),
             self.namespace(),
             rng,
@@ -912,18 +934,18 @@ impl<V: Variant> certificate::Verifier for CertificateVerifier<V> {
         )
     }
 
-    fn verify_certificates<'a, R, D, I>(
+    fn verify_certificates<'a, R, D>(
         &self,
         rng: &mut R,
-        certificates: NonEmpty<I>,
+        certificates: &[(Subject<'a, D>, &'a Self::Certificate)],
         strategy: &impl Strategy,
-    ) -> bool
+    ) -> Vec<bool>
     where
         R: CryptoRng,
         D: Digest,
-        I: Iterator<Item = (Subject<'a, D>, &'a Self::Certificate)>,
+        Subject<'a, D>: Copy,
     {
-        verify_certificates(&self.identity, &self.namespace, rng, certificates, strategy)
+        bisect_certificates(&self.identity, &self.namespace, rng, certificates, strategy)
     }
 
     fn max_certificate_size(_participants: u32) -> usize {
@@ -1230,6 +1252,25 @@ mod tests {
 
     type Scheme<V> = super::Scheme<ed25519::PublicKey, V>;
     type Signature<V> = super::Signature<V>;
+
+    /// Checks `certificates` in one batch with the group key of `scheme`.
+    fn verify_batch<'a, V: Variant, I>(
+        scheme: &Scheme<V>,
+        rng: &mut impl CryptoRng,
+        certificates: NonEmpty<I>,
+        strategy: &impl Strategy,
+    ) -> bool
+    where
+        I: Iterator<Item = (Subject<'a, Sha256Digest>, &'a Certificate<V>)>,
+    {
+        verify_certificates(
+            scheme.identity(),
+            scheme.namespace(),
+            rng,
+            certificates,
+            strategy,
+        )
+    }
 
     fn setup_signers<V: Variant>(n: u32, seed: u64) -> (Vec<Scheme<V>>, Scheme<V>) {
         let mut rng = StdRng::seed_from_u64(seed);
@@ -2088,12 +2129,13 @@ mod tests {
             &certificate,
             &Sequential,
         ));
-        assert!(
-            certificate_verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert_eq!(
+            certificate_verifier.verify_certificates::<_, Sha256Digest>(
                 &mut test_rng(),
-                non_empty![(subject, &certificate)],
+                &[(subject, &certificate)],
                 &Sequential,
-            )
+            ),
+            [true]
         );
 
         // It rejects a certificate for another subject, and one under another group key.
@@ -2106,12 +2148,13 @@ mod tests {
             &certificate,
             &Sequential,
         ));
-        assert!(
-            !certificate_verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert_eq!(
+            certificate_verifier.verify_certificates::<_, Sha256Digest>(
                 &mut test_rng(),
-                non_empty![(subject, &certificate), (other, &certificate)],
+                &[(subject, &certificate), (other, &certificate)],
                 &Sequential,
-            )
+            ),
+            [true, false]
         );
         let (unrelated, _) = setup_signers::<V>(4, 38);
         let stranger = super::CertificateVerifier::<V>::new(NAMESPACE, *unrelated[0].identity());
@@ -2731,7 +2774,8 @@ mod tests {
             .assemble(non_empty![@votes2], &Sequential)
             .expect("assemble certificate2");
 
-        assert!(verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert!(verify_batch(
+            &verifier,
             &mut rng,
             non_empty![
                 (
@@ -2775,7 +2819,8 @@ mod tests {
         );
 
         assert!(
-            !verifier.verify_certificates::<_, Sha256Digest, _>(
+            !verify_batch(
+                &verifier,
                 &mut rng,
                 non_empty![
                     (
@@ -2842,7 +2887,8 @@ mod tests {
         let notarization_certificate = assemble_notarization_certificate(&schemes, &proposal);
         let finalization_certificate = assemble_finalization_certificate(&schemes, &proposal);
 
-        assert!(verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert!(verify_batch(
+            &verifier,
             &mut rng,
             non_empty![
                 (
@@ -2877,7 +2923,8 @@ mod tests {
         let certificate1 = assemble_notarization_certificate(&schemes, &proposal1);
         let certificate2 = assemble_notarization_certificate(&schemes, &proposal2);
 
-        assert!(verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert!(verify_batch(
+            &verifier,
             &mut rng,
             non_empty![
                 (
@@ -2928,13 +2975,14 @@ mod tests {
             ),
         ];
 
-        assert!(!verifier.verify_certificates::<_, Sha256Digest, _>(
+        assert!(!verify_batch(
+            &verifier,
             &mut rng,
             non_empty![@batch.iter().copied()],
             &Sequential,
         ));
         assert_eq!(
-            verifier.verify_certificates_bisect::<_, Sha256Digest>(&mut rng, &batch, &Sequential,),
+            verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &batch, &Sequential),
             vec![true, false],
         );
     }
