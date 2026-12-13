@@ -1,14 +1,14 @@
 //! Journal stall and durability-cut exposure tests.
 
 use super::harness::{
-    Attachments, DurableLedger, ExposureLedger, Node, NodeBuilder, TestReporter, profile,
-    slot_publications, voter_limits, wait_for_live_publication, wait_for_slot_block,
+    Attachments, DurableLedger, ExposureLedger, Node, NodeBuilder, TestReporter, next_block,
+    profile, slot_publications, voter_limits, wait_for_live_publication, wait_for_slot_block,
 };
 use crate::{
     multimmit::{
         actors::voter::{
             VoterLimits,
-            actor::{TestDurableAttempt, TestHooks},
+            actor::{TestDurableAttempt, TestEvent, TestHooks},
             persistence::TestGates,
         },
         config::Role,
@@ -17,10 +17,13 @@ use crate::{
             SendRequest, SignRequest,
             testing::{EffectExt, fixtures::BarrierCut, signing::SigningCase},
         },
-        mocks::{Bls, Committee, MockApplication},
+        mocks::{Bls, Committee, MockApplication, RecordingReporter, cluster::start_network},
+        scheme::bls12381::Aggregate,
         storage::partitions,
-        testing::expect_within,
-        types::{Artifact, ChainId, Context, SignedTransactionBlock, ViewMessage},
+        testing::{expect_within, metric_total},
+        types::{
+            Activity, Artifact, ChainId, Context, PathLimits, SignedTransactionBlock, ViewMessage,
+        },
         wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope},
     },
     types::{Attributable as _, Participant, View},
@@ -864,5 +867,105 @@ fn durability_cut_matrix_reissues_and_retires_exact_obligations() {
         DurabilityCut::AfterSuccessfulPrune,
     ] {
         exercise_durability_cut(cut, scenario.clone(), seed);
+    }
+}
+
+#[test_traced]
+fn payment_receipt_waits_for_the_da_advance_after_signing() {
+    for crash in [true, false] {
+        DeterministicRunner::timed(Duration::from_secs(10)).start(|context| async move {
+            type Payments = Bls<MinPk, Aggregate>;
+            let mut limits = vec![PathLimits::new(2, 1); 6];
+            limits[0] = PathLimits::new(0, 0);
+            let committee = Committee::<Payments>::builder(89, 6)
+                .chain_limits(limits)
+                .payments(true)
+                .build();
+            let oracle = start_network(&context, committee.identities.clone(), 1024 * 1024).await;
+            let application = MockApplication::new();
+            application.pause_building();
+            let reporter = RecordingReporter::default();
+            let hooks = TestHooks::default();
+            let gates = TestGates::default();
+            let node = NodeBuilder::<Payments>::for_suite(
+                89,
+                Role::Validator(Participant::new(0)),
+                "payment",
+            )
+            .network(committee, oracle, 0)
+            .attachments(Attachments {
+                application: application.clone(),
+                reporter: reporter.clone(),
+                hooks: hooks.clone().with_gates(gates.clone()),
+                ..Attachments::default()
+            })
+            .start(&context)
+            .await;
+            let (_, mut data) = node.peer(5, 0).await;
+            application.permit_builds(1);
+            let header = next_block(&node, &mut data).await;
+            let (signed, _) = wait_for_live_publication(&context, &hooks, |effect| {
+                matches!(effect.send_one(), Some(request)
+                    if matches!(request.artifact().as_ref(), Artifact::DaVote(vote)
+                        if vote.header() == &header))
+            })
+            .await;
+            let votes = (0..node.committee.verifier.receipt_quorum())
+                .map(|signer| {
+                    node.committee
+                        .da_vote(Participant::from_usize(signer), header.clone())
+                })
+                .collect::<Vec<_>>();
+            let expected = node
+                .committee
+                .verifier
+                .assemble_receipt(&mut test_rng(), &votes, &Sequential)
+                .unwrap();
+            let receipts = || {
+                reporter
+                    .activities()
+                    .into_iter()
+                    .filter_map(|activity| match activity {
+                        Activity::Receipt { receipt } => Some(receipt),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+
+            // The producer already contributed its durable share. Stop at the smaller
+            // certificate quorum before supplying the final receipt share.
+            let mut advance = gates.arm_next_after_sync();
+            for (signer, vote) in votes.into_iter().enumerate().skip(1) {
+                let (mut peer, _) = node.peer(signer, 0).await;
+                peer.send(
+                    Recipients::One(node.me.clone()),
+                    node.envelope(DataMessage::DaVote(vote)).encode(),
+                    false,
+                );
+                if signer + 1 == node.committee.codec().da_quorum() {
+                    advance.wait_entered().await;
+                }
+            }
+            let point = *gates.appends().last().unwrap();
+            assert_eq!(point.previous.get(), signed.get());
+            while metric_total(&context.encode(), "voter_receipts_total") == 0 {
+                context.sleep(Duration::from_millis(1)).await;
+            }
+            assert!(receipts().is_empty());
+            if crash {
+                node.crash(&context).await;
+                drop(advance);
+                assert!(receipts().is_empty());
+                return;
+            }
+            advance.release();
+            while receipts().is_empty() {
+                context.sleep(Duration::from_millis(1)).await;
+            }
+            assert!(hooks.events().iter().any(|event| matches!(event,
+                TestEvent::Acknowledged { ack } if ack.cursor() == point.result)));
+            node.crash(&context).await;
+            assert_eq!(receipts(), [expected]);
+        });
     }
 }
