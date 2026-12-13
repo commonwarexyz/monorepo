@@ -10,7 +10,7 @@
 //! vector rows    V0       V1        V2
 //! ```
 
-use super::{TABLE, portable};
+use super::{POLYNOMIAL, TABLE, portable};
 use commonware_simd::{ClMul, Neon, Operation, Simd, X86V4C, dispatch};
 
 // Bytes per CRC stream in one stripe.
@@ -19,20 +19,35 @@ const CHUNK: usize = 32;
 // Each additional stripe needs one more row of shift factors.
 const MAX_STRIPES: usize = 256;
 
+// Four CRC streams of six words each amortize the cost of combining them.
+const NARROW_MIN: usize = 4 * 6 * 8;
+
 type Chunk = [u8; CHUNK];
 
+// A closure that returns the initial CRC captures nothing for a fresh checksum.
+// An array reference carries its length in the type. Both keep the arguments
+// small enough to pass in registers across the target-feature boundary.
 #[derive(Clone, Copy)]
-struct Update<'a>(u32, &'a [u8]);
+struct Update<F, D>(F, D);
 
-impl<S: Simd> Operation<S> for Update<'_> {
+#[inline]
+fn seeded<D>(crc: u32, data: D) -> Update<impl FnOnce() -> u32 + Copy, D> {
+    Update(move || crc, data)
+}
+
+impl<S: Simd, F: FnOnce() -> u32, D: AsRef<[u8]>> Operation<S> for Update<F, D> {
     type Output = u32;
 
     #[inline(always)]
     fn portable(self, simd: S) -> u32 {
+        let crc = (self.0)();
+        let data = self.1.as_ref();
         if S::U64_LANES == 1 {
-            portable(self.0, self.1)
+            portable(crc, data)
+        } else if data.len() < NARROW_MIN {
+            short(simd, crc, data)
         } else {
-            narrow(simd, self.0, self.1)
+            narrow(simd, crc, data)
         }
     }
 
@@ -41,13 +56,25 @@ impl<S: Simd> Operation<S> for Update<'_> {
     where
         S: X86V4C,
     {
-        // Whole KiB groups share one final reduction. On longer inputs the bulk loop
-        // combines streams less often.
-        let (groups, tail) = self.1.as_chunks::<1024>();
-        if tail.is_empty() && (1..=16).contains(&groups.len()) {
-            return X86::pages(simd, self.0, groups);
+        let crc = (self.0)();
+        let data = self.1.as_ref();
+
+        if data.len() < X86::ROW {
+            return short(simd, crc, data);
         }
-        X86::update(simd, self.0, self.1)
+
+        // Whole KiB groups share one final reduction. For pages up to 4 KiB,
+        // the last vector can be short by up to 63 bytes.
+        if (1024..=16384).contains(&data.len()) {
+            let (groups, tail) = data.as_chunks::<1024>();
+            if tail.is_empty() {
+                return X86::pages(simd, crc, groups, &[]);
+            }
+            if data.len() <= 4096 && tail.len() > 1024 - 64 {
+                return X86::pages(simd, crc, groups, tail);
+            }
+        }
+        X86::update(simd, crc, data)
     }
 
     #[inline(always)]
@@ -55,13 +82,65 @@ impl<S: Simd> Operation<S> for Update<'_> {
     where
         S: Neon,
     {
-        Arm::update(simd, self.0, self.1)
+        let crc = (self.0)();
+        let data = self.1.as_ref();
+        if data.len() < Arm::ROW {
+            return short(simd, crc, data);
+        }
+        Arm::update(simd, crc, data)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Parts<'a>(&'a [&'a [u8]]);
+
+impl<S: Simd> Operation<S> for Parts<'_> {
+    type Output = u32;
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> u32 {
+        // Reuse one backend for the whole message. Below the smallest vector row,
+        // handle the bytes here to avoid a call for every field.
+        let mut crc = u32::MAX;
+        for &part in self.0 {
+            crc = if S::U64_LANES == 1 {
+                portable(crc, part)
+            } else if let Ok(word) = part.try_into() {
+                simd.crc32c_u64(crc, u64::from_le_bytes(word))
+            } else if let Ok(block) = <&[u8; 32]>::try_from(part) {
+                words(simd, crc, block)
+            } else if part.len() < Arm::ROW {
+                words(simd, crc, part)
+            } else {
+                simd.execute(seeded(crc, part))
+            };
+        }
+        !crc
     }
 }
 
 #[inline]
+pub(super) fn checksum_parts(parts: &[&[u8]]) -> u32 {
+    dispatch(Parts(parts))
+}
+
+#[inline]
 pub(super) fn update(crc: u32, data: &[u8]) -> u32 {
-    dispatch(Update(crc, data))
+    // Preserve fixed lengths for integer fields, digests, and 64-byte blocks.
+    if let Ok(word) = <&[u8; 8]>::try_from(data) {
+        dispatch(seeded(crc, word))
+    } else if let Ok(block) = <&[u8; 32]>::try_from(data) {
+        dispatch(seeded(crc, block))
+    } else if let Ok(block) = <&[u8; 64]>::try_from(data) {
+        dispatch(seeded(crc, block))
+    } else {
+        dispatch(seeded(crc, data))
+    }
+}
+
+#[inline]
+pub(super) fn checksum(data: &[u8]) -> u32 {
+    !dispatch(Update(|| u32::MAX, data))
 }
 
 // The raw CRC of n zero bytes starting from 1 is the multiplier for an n-byte shift.
@@ -71,6 +150,26 @@ const fn advance(mut crc: u32, mut bytes: usize) -> u32 {
         bytes -= 1;
     }
     crc
+}
+
+// Entry i reverses the effect of appending (skip + i) zero bytes.
+// The top bit of the result identifies the low bit shifted out at each step.
+const fn rewind<const N: usize>(mut crc: u32, skip: usize) -> [u32; N] {
+    let mut table = [0; N];
+    let mut i = 0;
+    while i < skip + N {
+        if i >= skip {
+            table[i - skip] = crc;
+        }
+        let mut bit = 0;
+        while bit < 8 {
+            let low = crc >> 31;
+            crc = ((crc ^ (low.wrapping_neg() & POLYNOMIAL)) << 1) | low;
+            bit += 1;
+        }
+        i += 1;
+    }
+    table
 }
 
 // The last CRC instruction or vector fold advances each stream by `reduction` bytes.
@@ -127,7 +226,7 @@ impl X86 {
     //      4 x 128 bytes          4 x 64 bytes      4 x 64 bytes
     //     [ A ][ B ][ C ][ D ]  [ V0 V1 V2 V3 ]   [ V4 V5 V6 V7 ]
     #[inline(always)]
-    fn pages<S: X86V4C>(simd: S, mut crc: u32, groups: &[[u8; 1024]]) -> u32 {
+    fn pages<S: X86V4C>(simd: S, mut crc: u32, groups: &[[u8; 1024]], tail: &[u8]) -> u32 {
         // The four CRCs enter at the start of V7, 64 bytes from the end of the group.
         const K: [u32; 4] = shifts::<4, 1>(128, 512, 64)[0];
 
@@ -135,7 +234,8 @@ impl X86 {
         const BETWEEN_GROUPS: [u64; 2] = factors(512 + X86::ROW);
 
         let mut lanes = [simd.u64_splat(0); 4];
-        for group in groups {
+        let last = (!tail.is_empty()).then_some(tail);
+        for group in groups.iter().map(<[_; 1024]>::as_slice).chain(last) {
             // The incoming CRC belongs to stream A of the first group only.
             let (scalar, vector) = group.split_at(512);
             let chunks = scalar.as_chunks::<16>().0;
@@ -150,7 +250,18 @@ impl X86 {
             // Each column advances 768 bytes between groups and 256 bytes within a group.
             let rows = vector.as_chunks::<64>().0.as_chunks::<4>().0;
             Self::fold_row(simd, &mut lanes, &rows[0], BETWEEN_GROUPS);
-            Self::fold_row(simd, &mut lanes, &rows[1], Self::ROW_SHIFT);
+
+            // Only V7 can end past the input. A partial load supplies the missing zeros.
+            let k = splat(simd, Self::ROW_SHIFT);
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                let bytes = &vector[(4 + i) * 64..];
+                let block = if i == 3 {
+                    simd.u8_load_partial(bytes)
+                } else {
+                    simd.u8_load(bytes)
+                };
+                *lane = fold(simd, *lane, k, simd.u8_as_u64(block));
+            }
 
             // Merge the four streams into V7 so later folds advance their CRCs too.
             let mut carry = 0;
@@ -161,7 +272,15 @@ impl X86 {
             lanes[3] = simd.u64_xor(lanes[3], contribution);
         }
 
-        Self::finish(simd, lanes, &[], 0)
+        // A masked load appends zeros. Shift back by the padding plus the eight bytes
+        // that the final CRC instruction will advance.
+        let crc = Self::finish(simd, lanes, &[], 0);
+        if tail.is_empty() {
+            return crc;
+        }
+        const UNPAD: [u32; 64] = rewind(1, 8);
+        let product = simd.clmul_u32(crc, UNPAD[1024 - tail.len()]);
+        simd.crc32c_u64(0, product)
     }
 }
 
@@ -185,10 +304,6 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
         const {
             assert!(WIDTH == S::U8_LANES);
             assert!(matches!((WIDTH, STREAMS, VECTORS), (64, 4, 4) | (16, 2, 8)));
-        }
-
-        if data.len() < Self::ROW {
-            return words(simd, crc, data);
         }
 
         // Process the prefix with CRC instructions to align the remaining vector loads.
@@ -398,8 +513,8 @@ fn narrow<S: Simd>(simd: S, mut crc: u32, mut data: &[u8]) -> u32 {
         data = rest;
     }
 
-    // Split the tail only when each stream gets at least eight words.
-    if data.len() >= 256 {
+    // Split the largest multiple of 32 bytes over four independent streams.
+    if data.len() >= NARROW_MIN {
         // Row i gives the shifts for i + 1 words per stream.
         const SHIFTS: [[u32; 3]; GROUP / 32] = shifts(8, 8, 8);
 
@@ -429,10 +544,48 @@ fn narrow<S: Simd>(simd: S, mut crc: u32, mut data: &[u8]) -> u32 {
 }
 
 #[inline(always)]
-fn words<S: Simd>(simd: S, mut crc: u32, data: &[u8]) -> u32 {
-    let (words, mut tail) = data.as_chunks::<8>();
+fn short<S: Simd>(simd: S, mut crc: u32, mut data: &[u8]) -> u32 {
+    if data.len() < 8 {
+        return words(simd, crc, data);
+    }
+
+    // Start with a partial word so the rest needs no tail branches. Rewind a
+    // fresh seed at compile time or fold a resumed CRC into the first word.
+    //
+    //     11 bytes   [ abcdefgh ][ ijk ]
+    //     padded     [ 00000abc ][ defghijk ]
+    if !data.len().is_multiple_of(8) {
+        const SEEDS: [u32; 8] = rewind(u32::MAX, 0);
+        const SHIFTS: [u32; 8] = rewind(1, 0);
+
+        let pad = 8 - data.len() % 8;
+        let first = u64::from_le_bytes(*data.first_chunk::<8>().unwrap()) << (8 * pad);
+        crc = if crc == u32::MAX {
+            simd.crc32c_u64(SEEDS[pad], first)
+        } else {
+            simd.crc32c_u64(0, first ^ simd.clmul_u32(crc, SHIFTS[pad]))
+        };
+        data = &data[8 - pad..];
+    }
+
+    // The remaining bytes form whole words.
+    full_words(simd, crc, data.as_chunks::<8>().0)
+}
+
+#[inline(always)]
+fn full_words<S: Simd>(simd: S, mut crc: u32, words: &[[u8; 8]]) -> u32 {
     for &word in words {
         crc = simd.crc32c_u64(crc, u64::from_le_bytes(word));
+    }
+    crc
+}
+
+#[inline(always)]
+fn words<S: Simd>(simd: S, mut crc: u32, data: &[u8]) -> u32 {
+    let (words, mut tail) = data.as_chunks::<8>();
+    crc = full_words(simd, crc, words);
+    if tail.is_empty() {
+        return crc;
     }
 
     // Consume the remaining bytes in at most three instructions.
@@ -456,7 +609,7 @@ mod tests {
     use commonware_simd::{check_consistent, test_dispatch};
 
     fn check(seed: u32, data: &[u8]) {
-        let op = Update(!seed, data);
+        let op = seeded(!seed, data);
         check_consistent(|| op);
         assert_eq!(dispatch(op), test_dispatch(op));
     }
@@ -469,6 +622,29 @@ mod tests {
             check(seed, data);
             Ok(())
         });
+    }
+
+    #[test]
+    fn multipart_checksum() {
+        // Mix an empty part, short fields, and a page at an unaligned offset.
+        let data: [u8; 4304] = core::array::from_fn(|i| (i ^ (i >> 7)) as u8);
+        let mut rest = data.as_slice();
+        let parts = [8, 0, 32, 64, 1, 96, 4096, 7].map(|len| rest.split_off(..len).unwrap());
+
+        // All backends must agree with a single pass over the concatenated bytes.
+        let op = Parts(&parts);
+        check_consistent(|| op);
+        assert_eq!(dispatch(op), test_dispatch(op));
+        let expected = !portable(u32::MAX, &data);
+        assert_eq!(crate::checksum_parts(&parts), expected);
+        assert_eq!(crate::checksum_parts(&[&data]), expected);
+        assert_eq!(crate::checksum_parts(&[]), 0);
+
+        // Both pair paths must pass the first part's finalized checksum to the second.
+        for split in [0, 63, 64, 220, 4084, data.len()] {
+            let (a, b) = data.split_at(split);
+            assert_eq!(crate::checksum_parts(&[a, b]), expected);
+        }
     }
 
     #[test]
@@ -511,9 +687,21 @@ mod tests {
             check(0x1234_abcd, &aligned[1..1 + len]);
         }
 
-        // Check the 256-byte threshold both with and without a preceding 512-byte group.
+        // Cover every amount of leading padding with both kinds of seed.
+        for len in 8..16 {
+            check(0, &aligned[..len]);
+            check(0x1234_abcd, &aligned[..len]);
+        }
+
+        // Every partial vector must undo exactly the zeros supplied by the masked load.
+        for pad in 1..64 {
+            check(0x1234_abcd, &aligned[1..1 + 4096 - pad]);
+        }
+
+        // Check the six-word threshold with and without a preceding 512-byte group.
         for len in [
-            255, 256, 511, 512, 513, 767, 768, 1023, 1024, 1025, 8191, 8192, 8193, 16384,
+            191, 192, 255, 256, 511, 512, 513, 703, 704, 767, 768, 1023, 1024, 1025, 8191, 8192,
+            8193, 16384,
         ] {
             check(0x1234_abcd, &aligned[..len]);
         }

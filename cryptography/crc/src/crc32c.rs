@@ -2,10 +2,24 @@
 
 mod simd;
 
+const POLYNOMIAL: u32 = 0x82F6_3B78;
+
 /// Compute the CRC-32C checksum of `data`.
 #[inline]
 pub fn checksum(data: &[u8]) -> u32 {
-    extend(0, data)
+    simd::checksum(data)
+}
+
+/// Compute the CRC-32C of the concatenated parts without copying them.
+#[inline]
+pub fn checksum_parts(parts: &[&[u8]]) -> u32 {
+    match parts {
+        [] => 0,
+        [data] => checksum(data),
+        // A pair of buffers can enter both kernels directly, skipping the parts loop.
+        [first, second] if first.len() >= 64 => extend(checksum(first), second),
+        _ => simd::checksum_parts(parts),
+    }
 }
 
 /// Extend a finalized CRC-32C checksum with the bytes in `data`.
@@ -33,7 +47,7 @@ const TABLE: [u32; 256] = {
         let mut crc = i as u32;
         let mut bit = 0;
         while bit < 8 {
-            crc = (crc >> 1) ^ ((crc & 1).wrapping_neg() & 0x82F6_3B78);
+            crc = (crc >> 1) ^ ((crc & 1).wrapping_neg() & POLYNOMIAL);
             bit += 1;
         }
         table[i] = crc;

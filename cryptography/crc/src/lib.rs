@@ -7,5 +7,5 @@
 
 commonware_macros::stability_scope!(BETA {
     mod crc32c;
-    pub use crc32c::{checksum, extend};
+    pub use crc32c::{checksum, checksum_parts, extend};
 });
