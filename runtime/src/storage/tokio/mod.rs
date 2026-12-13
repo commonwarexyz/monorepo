@@ -1322,20 +1322,29 @@ mod tests {
         assert!(Arc::ptr_eq(&found, &replacement));
     }
 
-    /// A batch submitted by a task that has exhausted its cooperative budget still takes its
-    /// place ahead of operations submitted after it.
+    /// An uncontended batch goes straight to the blocking pool and precedes a later scan
+    /// even when the caller has exhausted its cooperative budget.
     #[tokio::test]
     async fn test_start_remove_many_with_exhausted_budget_precedes_scan() {
+        // The open delivers its result before releasing the partition's turn.
         let storage_directory =
             env::temp_dir().join(format!("storage_tokio_remove_budget_{}", random_suffix()));
         let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
         drop(storage.open("partition", b"a").await.unwrap());
+        storage.drain().await;
+
+        // On this single-threaded runtime a spawned waiter stays live until we yield.
         while tokio::task::coop::has_budget_remaining() {
             tokio::task::consume_budget().await;
         }
         let removed = storage
             .start_remove_many(vec![("partition".into(), b"a".to_vec())], None)
-            .await;
+            .now_or_never()
+            .expect("an uncontended batch must submit on the first poll");
+        let metrics = tokio::runtime::Handle::current().metrics();
+        assert_eq!(metrics.num_alive_tasks(), 0, "spawned a partition waiter");
+
+        // The scan must observe the removal even before we poll its completion.
         let names = tokio::task::unconstrained(storage.scan("partition"))
             .await
             .unwrap();
