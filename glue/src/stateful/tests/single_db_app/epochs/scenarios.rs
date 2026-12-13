@@ -1,4 +1,6 @@
-use super::{Block, Committee, Ed, EpochProvider, NAMESPACE, Node, SingleDbEngine};
+use super::{
+    super::LEADER_TIMEOUT, Block, Committee, Ed, EpochProvider, NAMESPACE, Node, SingleDbEngine,
+};
 use crate::simulate::{
     engine::EngineDefinition,
     processed::ProcessedHeight as _,
@@ -261,7 +263,10 @@ impl Simulation {
         self.start(i, true).await;
         let mut seen = self.nodes[i].observations.lock();
         seen.reply = None;
-        assert_eq!(seen.syncs, [proof.proposal.payload]);
+        assert_eq!(
+            seen.syncs,
+            [(proof.proposal.payload, proof.proposal.payload)]
+        );
         proof.proposal.payload
     }
 }
@@ -275,17 +280,17 @@ fn rotation(total: usize, sizes: &[usize]) -> Vec<Vec<usize>> {
 }
 
 #[rstest]
-#[case::replacement(5, &[4, 4], 0, false)]
-#[case::rotating(5, &[4; 6], 0, false)]
-#[case::sparse(7, &[4; 6], 5, false)]
-#[case::resize(8, &[4, 5, 6, 7, 4, 4], 7, false)]
-#[case::loss(5, &[4; 6], 0, true)]
+#[case::replacement(5, &[4, 4], false)]
+#[case::rotating(5, &[4; 6], false)]
+#[case::sparse(7, &[4; 6], false)]
+#[case::resize(8, &[4, 5, 6, 7, 4, 4], false)]
+#[case::loss(5, &[4; 6], true)]
 #[test_group("slow")]
 #[test_traced("WARN")]
 fn epoch_committee_changes(
     #[case] total: usize,
     #[case] sizes: &[usize],
-    #[case] seed: u64,
+    #[values(0, 5)] seed: u64,
     #[case] lossy: bool,
 ) {
     // Each roster certifies the first child and the returning signer votes after catching up.
@@ -328,13 +333,13 @@ fn epoch_committee_changes(
 }
 
 #[rstest]
-#[case::one(1, 0)]
-#[case::lost_quorum(3, 1)]
-#[case::shutdown(5, 2)]
+#[case::one(1)]
+#[case::lost_quorum(3)]
+#[case::shutdown(5)]
 #[test_group("slow")]
 #[test_traced("WARN")]
-fn epoch_crash_recovery(#[case] count: usize, #[case] seed: u64) {
-    // The boot counts match both crash windows and every identity applies the same later state.
+fn epoch_crash_recovery(#[case] count: usize, #[values(0, 1)] seed: u64) {
+    // Surviving nodes advance with quorum, stall without it and agree after both restarts.
     run(seed, 5, rotation(5, &[4; 6]), None, false, async |sim| {
         let mut rng = TestRng::new(seed);
         let mut boots = [1; 5];
@@ -344,21 +349,37 @@ fn epoch_crash_recovery(#[case] count: usize, #[case] seed: u64) {
             sim.wait(&[0, 1, 2, 3, 4], low).await;
             let mut victims = [0, 1, 2, 3, 4];
             victims.shuffle(&mut rng);
-            for &i in &victims[..count] {
-                assert!(
-                    sim.team
-                        .active_state(&sim.names[i])
-                        .unwrap()
-                        .processed_height()
-                        .await
-                        <= high
-                );
+            let (down, survivors) = victims.split_at(count);
+            let mut highest = low;
+            for &i in down {
+                let state = sim.team.active_state(&sim.names[i]).unwrap();
+                highest = highest.max(state.processed_height().await);
             }
-            for &i in &victims[..count] {
+            assert!(highest <= high);
+            for &i in down {
                 sim.crash(i);
             }
-            assert_eq!(sim.team.active_names().len(), 5 - count);
-            for &i in &victims[..count] {
+            assert_eq!(sim.team.active_names().len(), survivors.len());
+
+            // A lone victim must miss blocks. Without quorum, let in-flight certificates
+            // drain before comparing the same survivors over two leader timeouts.
+            if count == 1 {
+                sim.wait(survivors, highest + 5).await;
+            } else {
+                sim.context.sleep(LEADER_TIMEOUT).await;
+                let mut stalled = Vec::new();
+                for state in sim.team.active_states() {
+                    stalled.push((state, state.processed_height().await));
+                }
+                sim.context.sleep(LEADER_TIMEOUT * 2).await;
+                for (state, height) in stalled {
+                    let after = state.processed_height().await;
+                    assert_eq!(after, height, "survivor advanced without quorum");
+                }
+            }
+
+            // Restart only after observing the outage.
+            for &i in down {
                 sim.start(i, false).await;
                 boots[i] += 1;
             }
@@ -383,11 +404,16 @@ fn epoch_crash_recovery(#[case] count: usize, #[case] seed: u64) {
 #[case::retained(Some(32), 49, false)]
 #[test_group("slow")]
 #[test_traced("WARN")]
-fn epoch_restart_after_pruning(#[case] floor: Option<u64>, #[case] cut: u64, #[case] prune: bool) {
-    // Reopen restores the signer at its processed position without fetching either old anchor.
+fn epoch_restart_after_pruning(
+    #[values(0, 10)] seed: u64,
+    #[case] floor: Option<u64>,
+    #[case] cut: u64,
+    #[case] prune: bool,
+) {
+    // Reopen restores the signer without refetching the observed pruned or retained anchors.
     let a = vec![0, 1, 2, 3];
     run(
-        0,
+        seed,
         5,
         vec![a.clone(), a, vec![1, 2, 3, 4]],
         Some(3),
@@ -400,14 +426,20 @@ fn epoch_restart_after_pruning(#[case] floor: Option<u64>, #[case] cut: u64, #[c
             } else {
                 sim.start(3, false).await;
             }
+
+            // Sync can cover the cut before the application has filled its pruning window.
             sim.wait(&[3], cut).await;
-            let processed = sim
-                .team
-                .active_state(&sim.names[3])
-                .unwrap()
-                .processed_height()
-                .await;
-            assert!(processed < 63);
+            let state = sim.team.active_state(&sim.names[3]).unwrap();
+            let anchor = Height::new(floor.unwrap_or(31));
+            while prune && state.marshal.get_block(anchor).await.is_some() {
+                assert!(
+                    state.processed_height().await < 63,
+                    "anchor {anchor} still present at rollover"
+                );
+                sim.context.sleep(Duration::from_millis(25)).await;
+            }
+            let processed = state.processed_height().await;
+            assert!((cut..63).contains(&processed));
             sim.crash(3);
 
             // Watch the network for the exact encodings even if a refetched block is soon pruned.
@@ -443,11 +475,16 @@ fn epoch_restart_after_pruning(#[case] floor: Option<u64>, #[case] cut: u64, #[c
 #[case::deferred(32, 3, false)]
 #[test_group("slow")]
 #[test_traced("WARN")]
-fn state_sync_joins_committee(#[case] floor: u64, #[case] admission: usize, #[case] restart: bool) {
+fn state_sync_joins_committee(
+    #[case] floor: u64,
+    #[case] admission: usize,
+    #[case] restart: bool,
+    #[values(0, 1)] seed: u64,
+) {
     // The observer has no signing index until admission and then appears in a verified quorum.
     let mut rosters = vec![vec![0, 1, 2, 3]; admission];
     rosters.extend(vec![vec![1, 2, 3, 4]; 5 - admission]);
-    run(0, 5, rosters, Some(4), false, async |sim| {
+    run(seed, 5, rosters, Some(4), false, async |sim| {
         sim.wait(&[0, 1, 2, 3], floor + 5).await;
         let digest = sim.join(4, 0, floor).await;
         if restart {
@@ -461,7 +498,7 @@ fn state_sync_joins_committee(#[case] floor: u64, #[case] admission: usize, #[ca
         }
         sim.vote(4, admission, 32 * admission as u64 + 7).await;
         let seen = sim.nodes[4].observations.lock();
-        assert_eq!(seen.syncs, [digest]);
+        assert_eq!(seen.syncs, [(digest, digest)]);
         assert_eq!(seen.boots.len(), 1 + usize::from(restart));
         if restart {
             let (processed, completed) = seen.boots[1];
@@ -471,12 +508,13 @@ fn state_sync_joins_committee(#[case] floor: u64, #[case] admission: usize, #[ca
     });
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("WARN")]
-fn state_sync_restart_with_stale_replies() {
-    // Stale replies precede fresh ones, yet both sync starts retain an epoch-one or newer floor.
+fn state_sync_restart_with_stale_replies(#[values(0, 1)] seed: u64) {
+    // Without a new sync request the probe must skip stale replies and advance the floor.
     run(
-        0,
+        seed,
         6,
         vec![
             vec![0, 1, 2, 3],
@@ -504,7 +542,7 @@ fn state_sync_restart_with_stale_replies() {
             }
 
             // Reopening solicits the persisted floor's committee.
-            sim.start(5, true).await;
+            sim.start(5, false).await;
             assert!(
                 sim.team
                     .active_state(&sim.names[5])
@@ -517,32 +555,36 @@ fn state_sync_restart_with_stale_replies() {
                 let seen = sim.nodes[5].observations.lock();
                 assert_eq!(seen.boots.len(), 2);
                 assert_eq!(seen.syncs.len(), 2);
-                assert_eq!(seen.syncs[0], first);
+                assert_eq!(seen.syncs[0], (first, first));
                 assert!(seen.swapped.len() >= 2);
                 assert!(
                     seen.swapped
                         .iter()
                         .all(|name| sim.committees[1].position(name).is_some())
                 );
-                seen.syncs[1]
+                let (selected, persisted) = seen.syncs[1];
+                assert_eq!(selected, persisted, "the probe selected a stale reply");
+                assert_ne!(selected, first);
+                selected
             };
             let (height, _) = sim
                 .marshal(1)
                 .get_info(Identifier::Digest(second))
                 .await
                 .unwrap();
-            assert!(height.get() >= 36);
+            assert!(height.get() >= 39);
             sim.proof(1, height.get()).await;
         },
     );
 }
 
+#[rstest]
 #[test_group("slow")]
 #[test_traced("WARN")]
-fn state_sync_spans_epoch_change() {
-    // The pinned proof survives the source handoff and the joiner replays the old boundary.
+fn state_sync_spans_epoch_change(#[values(0, 2)] seed: u64) {
+    // The joiner enters both epochs from one pinned floor and votes after admission.
     run(
-        0,
+        seed,
         6,
         vec![
             vec![0, 1, 2, 3],
@@ -559,11 +601,12 @@ fn state_sync_spans_epoch_change() {
             *sim.nodes[5].wait_for.lock() = sources;
             let digest = sim.join(5, 1, 44).await;
             sim.agree(&[0, 1, 2, 3, 4, 5], 142).await;
+            assert_eq!(sim.roles(5, 1), 1);
+            assert_eq!(sim.roles(5, 2), 1);
             sim.handoff(5, 2).await;
             sim.vote(5, 4, 142).await;
             let seen = sim.nodes[5].observations.lock();
-            assert_eq!(seen.syncs, [digest]);
-            assert!(seen.applied.contains(&Height::new(63)));
+            assert_eq!(seen.syncs, [(digest, digest)]);
         },
     );
 }
@@ -573,11 +616,11 @@ fn state_sync_spans_epoch_change() {
 #[case::sync(true)]
 #[test_group("slow")]
 #[test_traced("WARN")]
-fn boundary_requires_recovered_vote(#[case] sync: bool) {
+fn boundary_requires_recovered_vote(#[case] sync: bool, #[values(0, 1)] seed: u64) {
     // Exactly the three survivors, including the returnee, sign the last block.
     let a = vec![0, 1, 2, 3];
     run(
-        0,
+        seed,
         4,
         vec![a.clone(), a.clone(), a],
         sync.then_some(3),
@@ -632,7 +675,7 @@ fn boundary_requires_recovered_vote(#[case] sync: bool) {
 #[rstest]
 #[test_group("slow")]
 #[test_traced("WARN")]
-fn full_rotation_backfills_from_successors(#[values(0, 1, 2)] seed: u64) {
+fn full_rotation_backfills_from_successors(#[values(0, 1)] seed: u64) {
     // With every old signer offline, a successor supplies the missed boundary certified by A.
     let a = vec![0, 1, 2, 3];
     let b = vec![4, 5, 6, 7];

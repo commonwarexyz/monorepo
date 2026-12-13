@@ -314,7 +314,8 @@ pub(super) struct Observations {
     pub(super) prune: bool,
     pub(super) boots: Vec<(Option<Height>, Option<Height>)>,
     pub(super) archive: BTreeMap<u64, bool>,
-    pub(super) syncs: Vec<Digest>,
+    // Each sync records the probe selection and the floor the plan keeps.
+    pub(super) syncs: Vec<(Digest, Digest)>,
     pub(super) applied: BTreeSet<Height>,
     reply: Option<IoBuf>,
     stale: bool,

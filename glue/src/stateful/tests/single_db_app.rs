@@ -62,6 +62,8 @@ use std::{marker::PhantomData, sync::Arc, time::Duration};
 
 mod epochs;
 
+const LEADER_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// The QMDB database type used by the single-db e2e tests.
 pub(super) type Qmdb<E> =
     fixed::Db<mmr::Family, E, sha256::Digest, sha256::Digest, Sha256, TwoCap, Sequential>;
@@ -553,12 +555,13 @@ where
             if let Some(node) = &node {
                 node.wait_for_crossing(&context).await;
             }
+            let selected = finalization.proposal.payload;
             plan = plan.set_floor(finalization).await;
             if let Some(node) = &node {
                 node.observations
                     .lock()
                     .syncs
-                    .push(plan.floor().unwrap().proposal.payload);
+                    .push((selected, plan.floor().unwrap().proposal.payload));
             }
             None
         } else if requested {
@@ -731,7 +734,7 @@ where
                 replay_buffer: IO_BUFFER_SIZE,
                 write_buffer: IO_BUFFER_SIZE,
                 page_cache: page_cache.clone(),
-                leader_timeout: NZDuration!(Duration::from_secs(1)),
+                leader_timeout: NZDuration!(LEADER_TIMEOUT),
                 certification_timeout: Duration::from_secs(2),
                 timeout_retry: NZDuration!(Duration::from_millis(500)),
                 view_retention: ViewDelta::new(10),
