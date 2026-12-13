@@ -1,23 +1,18 @@
 //! An upgrader that logs every dial, bouncer answer, connection, close and failure of the peers
 //! that share its log, with the suites of both ends, in the order they happened. Run under
 //! discovery, it also logs every address record it signs or verifies. A test may hold a dial
-//! before its handshake starts ([Gates]), or delay a dial on its way to the listener ([relay]).
+//! before its handshake starts ([Gates]).
 //!
 //! A test includes it with `#[path = "common/logged.rs"] mod logged;`, apart from the helpers
 //! in `common/mod.rs`, as every test that includes a module must use all of it.
 
-use commonware_macros::select;
 use commonware_p2p::authenticated::discovery::Records;
-use commonware_runtime::{
-    Clock, Handle, IoBuf, IoBufs, Listener as _, Network as _, Sink, Spawner as _, Stream,
-    Supervisor as _, deterministic,
-};
+use commonware_runtime::{Clock, IoBuf, IoBufs, Sink, Stream};
 use commonware_stream::{Admission, Sender as StreamSender, Upgrader};
 use commonware_utils::{Array, sync::Mutex};
 use rand_core::CryptoRng;
 use std::{
     future::Future,
-    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -443,54 +438,4 @@ where
         });
         valid
     }
-}
-
-/// Copies bytes from `from` to `to` until either end closes.
-async fn pump(mut from: impl Stream, mut to: impl Sink) {
-    loop {
-        // Take what is buffered at once, or wait for one byte.
-        let len = from.peek(usize::MAX).len().max(1);
-        let Ok(bytes) = from.recv(len).await else {
-            return;
-        };
-        if to.send(bytes).await.is_err() {
-            return;
-        }
-    }
-}
-
-/// Listens on `listen` and relays each connection to `target`. The relay opens its connection
-/// to `target` only after a delay, taken from `delays` in turn, so a listener at `target` sees
-/// a dial that long after its dialer opened it:
-///
-/// ```text
-///   dialer  --- opens --->  relay  --- waits, then opens --->  target
-///           <-------------- bytes both ways ---------------->
-/// ```
-///
-/// A connection that closes at one end closes at the other.
-pub fn relay(
-    context: deterministic::Context,
-    listen: SocketAddr,
-    target: SocketAddr,
-    delays: Vec<Duration>,
-) -> Handle<()> {
-    context.spawn(move |context| async move {
-        let mut listener = context.bind(listen).await.expect("relay must bind");
-        for delay in delays.into_iter().cycle() {
-            let Ok((_, sink, stream)) = listener.accept().await else {
-                return;
-            };
-            context.child("relayed").spawn(move |context| async move {
-                context.sleep(delay).await;
-                let Ok((far_sink, far_stream)) = context.dial(target).await else {
-                    return;
-                };
-                select! {
-                    _ = pump(stream, far_sink) => {},
-                    _ = pump(far_stream, sink) => {},
-                }
-            });
-        }
-    })
 }

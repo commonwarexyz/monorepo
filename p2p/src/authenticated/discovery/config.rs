@@ -127,12 +127,9 @@ where
     /// To cap the number of handshakes concurrently attempted for a single
     /// IP, set this to [Config::handshake_timeout].
     ///
-    /// This quota also spaces dials. After a dial of a peer that may be dialed under several
-    /// key pairs fails, the next dial of that peer comes no sooner than one refill interval of
-    /// this quota and of [Config::allowed_handshake_rate_per_subnet] after the failed dial
-    /// ended. A peer that charged the same quotas for the failed dial has refilled them by
-    /// then. A dial that ends at [Config::dial_timeout] is the exception: its peer may charge
-    /// the quotas later.
+    /// This quota also spaces dials. A peer that may be dialed under several key pairs is not
+    /// dialed again before this quota and [Config::allowed_handshake_rate_per_subnet] would
+    /// each admit another handshake, so a peer with the same quotas admits every such dial.
     pub allowed_handshake_rate_per_ip: Quota,
 
     /// Quota for handshake attempts originating from a single IP subnet.

@@ -23,8 +23,7 @@ mod logged;
 use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
 use commonware_macros::test_traced;
 use commonware_p2p::{
-    Address, AddressableManager as _, Ingress, Receiver as _, Recipients, Sender as _,
-    TrackedPeers,
+    Address, AddressableManager as _, Receiver as _, Recipients, Sender as _, TrackedPeers,
     authenticated::lookup::{Config, Network, Oracle},
 };
 use commonware_runtime::{
@@ -42,7 +41,7 @@ use commonware_utils::{
 use logged::{Event, Gates, Journal, Link, Logged, Role, Session};
 use rstest::rstest;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     num::NonZeroUsize,
@@ -231,16 +230,9 @@ impl Pace {
     /// Returns the pace of a node that admits one handshake a second from an address, dials
     /// on a 700ms tick, and may reserve a peer again after 100ms.
     fn tight() -> Self {
-        Self::slow(700, 100)
-    }
-
-    /// Returns the pace of a node that admits one handshake a second from an address, dials
-    /// on a tick of `tick` milliseconds, and may reserve a peer again after `cooldown`
-    /// milliseconds.
-    fn slow(tick: u64, cooldown: u64) -> Self {
         Self {
-            dial_frequency: NZDuration!(Duration::from_millis(tick)),
-            cooldown: Duration::from_millis(cooldown),
+            dial_frequency: NZDuration!(Duration::from_millis(700)),
+            cooldown: Duration::from_millis(100),
             per_ip: Quota::with_period(Duration::from_secs(1)).unwrap(),
         }
     }
@@ -261,9 +253,6 @@ struct Net {
     delivered: Arc<Mutex<HashSet<(u8, Name, Name)>>>,
     /// Pace of each node started from now on.
     pace: Pace,
-    /// Address a node dials a peer at when it is not the address of the peer, as (node, peer),
-    /// with the relay that listens there ([Self::relay]).
-    relays: HashMap<(usize, usize), (SocketAddr, Handle<()>)>,
     /// Number of peer sets each node tracks.
     tracked: NonZeroUsize,
     /// Indices of the keys each node holds.
@@ -287,7 +276,6 @@ impl Net {
                 cooldown: COOLDOWN,
                 per_ip: Quota::per_second(NZU32!(128)),
             },
-            relays: HashMap::new(),
             tracked: NonZeroUsize::new(tracked).unwrap(),
             held: vec![(0..KEYS).collect(); count],
             nodes: (0..count).map(|_| None).collect(),
@@ -357,19 +345,6 @@ impl Net {
         });
     }
 
-    /// Makes node `local` dial node `peer` through a relay in every set registered from now
-    /// on. The dials reach `peer` after each of `delays` in turn ([logged::relay]).
-    fn relay(&mut self, local: usize, peer: usize, delays: &[Duration]) {
-        let listen = socket(100 + peer);
-        let relay = logged::relay(
-            self.context.child("relay"),
-            listen,
-            socket(peer),
-            delays.to_vec(),
-        );
-        self.relays.insert((local, peer), (listen, relay));
-    }
-
     /// Starts every node.
     fn start_all(&mut self) {
         for index in 0..self.nodes.len() {
@@ -389,14 +364,7 @@ impl Net {
                 .collect::<Vec<_>>()
         };
         let (primary, other) = (split(false), split(true));
-        let relays = &self.relays;
-        let address = |member: usize| match relays.get(&(index, member)) {
-            Some((relay, _)) => Address::Asymmetric {
-                ingress: Ingress::Socket(*relay),
-                egress: socket(member),
-            },
-            None => Address::Symmetric(socket(member)),
-        };
+        let address = |member: usize| Address::Symmetric(socket(member));
         match set.kind {
             Kind::Named(scheme) => {
                 let entry = node
@@ -1365,67 +1333,6 @@ fn node_reaches_a_peer_that_admits_few_handshakes(#[case] ahead: bool) {
             &dials[0]
         };
         assert!(old.dialed(0, 1, &linked.0, &linked.1), "{dials:?}");
-        assert_eq!(net.dials(0, 1, 0), [], "node 1 never dials");
-    });
-}
-
-/// Checks that a node reaches a peer that admits few handshakes when its dials take uneven
-/// time to arrive. Node 1 tracks set 0 alone and names node 0 as secondary, so it never dials
-/// node 0. Node 0 tracks sets 0 and 1, dials node 1 through a relay, and links under the pair of
-/// set 0 ([Pace::slow]).
-///
-/// A node measures the time to its next dial of a peer with several pairs from the end of its
-/// last failed dial. The listener charged its quota before that dial ended, however long the
-/// dial took to arrive. The figure names node 0 A and node 1 B, and the pairs of sets 1 and 0
-/// new and old:
-///
-/// ```text
-///   the first case: B admits one handshake a second, A dials on a 340ms tick with a
-///   cooldown of 10ms, and the dials of A reach B after 45ms and 5ms in turn
-///
-///   next dial a second after the last dial ended: B has refilled when it arrives
-///   A dials     pair         B checks    result
-///   0 ms        (new, new)   45 ms       admitted, refused: A sees its dial end after 45ms
-///   1360 ms     (old, old)   1365 ms     admitted, connects
-///
-///   next dial a second after the last dial was reserved: B drops the old pair every time
-///   0 ms        (new, new)   45 ms       admitted, refused: B admits again from 1045 ms
-///   1020 ms     (old, old)   1025 ms     dropped, 20ms early
-///   2040 ms     (new, new)   2085 ms     admitted, refused: B admits again from 3085 ms
-///   3060 ms     (old, old)   3065 ms     dropped, and so on
-/// ```
-#[rstest]
-// Three ticks take 20ms more than the second in which node 1 admits no other handshake.
-#[case::short_margin(340, 10, [45, 5])]
-// One tick takes 120ms more than that second, and every other dial takes 190ms longer to
-// arrive. A dial of the old pair made one tick after the new pair was reserved arrives 930ms
-// after node 1 admitted the new pair.
-#[case::long_delay(1_120, 100, [200, 10])]
-#[test_traced]
-fn node_reaches_a_peer_its_dials_reach_after_uneven_delays(
-    #[case] tick: u64,
-    #[case] cooldown: u64,
-    #[case] delays: [u64; 2],
-) {
-    run(move |context| async move {
-        let mut net = Net::new(&context, 2, 4);
-        net.pace = Pace::slow(tick, cooldown);
-        let delays = delays.map(Duration::from_millis);
-        net.start_all();
-        net.relay(0, 1, &delays);
-        let ([older, newer], [old, new]) = Change::Key.sets();
-
-        // Node 1 tracks set 0 with node 0 as secondary. Node 0 tracks both sets and dials.
-        net.register(1, &older, &[0]);
-        net.register(0, &older, &[]);
-        net.register(0, &newer, &[]);
-        net.link(&old).await;
-        net.exchange(0, &[0, 1]).await;
-
-        // Node 0 dialed its newest pair first and linked at its next dial. Node 1 never dialed.
-        let dials = net.dials(0, 0, 1);
-        assert!(new.dialed(0, 1, &dials[0].0, &dials[0].1), "{dials:?}");
-        assert!(old.dialed(0, 1, &dials[1].0, &dials[1].1), "{dials:?}");
         assert_eq!(net.dials(0, 1, 0), [], "node 1 never dials");
     });
 }

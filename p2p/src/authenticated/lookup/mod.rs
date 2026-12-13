@@ -169,25 +169,15 @@
 //!   2100 ms    (a0, b0)   dropped by the quota
 //! ```
 //!
-//! So after a dial of a peer that may be dialed under more than one pair fails, the node dials
-//! that peer again no sooner than one refill interval of its own two quotas after the failed
-//! dial ended. A peer that charged its quotas for that dial did so before the dial ended,
-//! however long the dial took to arrive, and has refilled them by then:
+//! So a node waits longer to dial a peer again when it may dial the peer under more than one
+//! pair: until a listener with the node's own two quotas would admit another handshake from one
+//! address, where that is longer than `peer_connection_cooldown`.
 //!
 //! ```text
-//!   dial reserved      the peer charges      dial ends                        next dial
-//!   |------------------|---------------------|-------- refill interval -------|- jitter -|
-//!
-//!   pairs the peer may be dialed under     next dial of the peer
-//!   one                                    last reservation + cooldown + jitter
-//!   several                                the later of last reservation + cooldown and
-//!                                          last failed dial ended + refill interval,
-//!                                          then + jitter
+//!   pairs the peer may be dialed under     time between two dials of the peer
+//!   one                                    cooldown + jitter
+//!   several                                max(cooldown, time to admit a handshake) + jitter
 //! ```
-//!
-//! The wait holds when the peers to dial are listed and again when a dial is made, so a dial
-//! from a list that is no longer current waits too. It reserves nothing and leaves the next
-//! pair in place.
 //!
 //! ### A Claim Writes No Tracker State
 //!
@@ -347,12 +337,10 @@
 //! - A listener reads a first frame of up to the size of a SAKE V2 claim before it refuses one of
 //!   any other length, even when it accepts only legacy suites. Valid V0 and V1 peers see no
 //!   difference.
-//! - A node spaces the dials of a peer with several pairs by its own handshake quotas, from the
-//!   end of each failed dial. A peer that admits fewer handshakes, or that receives the dials of
-//!   other nodes from the same address or subnet, may drop the dial of the pair it would accept
-//!   every time. So may a peer that charges its quotas for a dial only after the node gave that
-//!   dial up at `dial_timeout`. The node then reaches the peer only once the peer has learned
-//!   the newer set or dials the node.
+//! - A node spaces the dials of a peer with several pairs by its own handshake quotas. A peer
+//!   that admits fewer handshakes, or that receives the dials of other nodes from the same
+//!   address or subnet, may drop the dial of the pair it would accept every time. The node then
+//!   reaches it only once the peer has learned the newer set or dials the node.
 //!
 //! ## Messages
 //!

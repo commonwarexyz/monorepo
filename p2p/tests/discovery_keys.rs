@@ -49,7 +49,6 @@ use commonware_utils::{
 use logged::{Gates, Journal, Logged, Role, Session};
 use rstest::rstest;
 use std::{
-    collections::HashMap,
     future::Future,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
@@ -157,16 +156,9 @@ impl Pace {
     /// Returns the pace of a node that admits one handshake a second from an address, dials
     /// on a 700ms tick, and may reserve a peer again after 100ms.
     fn tight() -> Self {
-        Self::slow(700, 100)
-    }
-
-    /// Returns the pace of a node that admits one handshake a second from an address, dials
-    /// on a tick of `tick` milliseconds, and may reserve a peer again after `cooldown`
-    /// milliseconds.
-    fn slow(tick: u64, cooldown: u64) -> Self {
         Self {
-            dial_frequency: NZDuration!(Duration::from_millis(tick)),
-            cooldown: Duration::from_millis(cooldown),
+            dial_frequency: NZDuration!(Duration::from_millis(700)),
+            cooldown: Duration::from_millis(100),
             per_ip: Quota::with_period(Duration::from_secs(1)).unwrap(),
         }
     }
@@ -184,9 +176,6 @@ struct Net {
     delivered: Arc<Mutex<Vec<(SystemTime, Name, Name)>>>,
     /// Pace of each node started from now on.
     pace: Pace,
-    /// Address nodes started from now on dial a bootstrapper at when it is not the address of
-    /// that node, with the relay that listens there ([Self::relay]).
-    relays: HashMap<usize, (SocketAddr, Handle<()>)>,
     peers: Vec<Peer>,
 }
 
@@ -247,7 +236,6 @@ impl Net {
                 cooldown: COOLDOWN,
                 per_ip: Quota::per_second(NZU32!(1_024)),
             },
-            relays: HashMap::new(),
             peers,
         }
     }
@@ -262,13 +250,9 @@ impl Net {
     fn start(&mut self, node: usize, bootstrappers: &[(usize, Suite)], tracked: usize) {
         let bootstrappers = bootstrappers
             .iter()
-            .map(|(index, suite)| {
-                let peer = &self.peers[*index];
-                let address = self
-                    .relays
-                    .get(index)
-                    .map_or(peer.address, |(relay, _)| *relay);
-                (peer.name.clone(), address.into(), suite.clone())
+            .map(|(peer, suite)| {
+                let peer = &self.peers[*peer];
+                (peer.name.clone(), peer.address.into(), suite.clone())
             })
             .collect();
         let peer = &self.peers[node];
@@ -321,16 +305,6 @@ impl Net {
             }
         });
         self.peers[node].running = Some((oracle, vec![network, broadcaster, recorder]));
-    }
-
-    /// Makes nodes started from now on dial the bootstrapper `node` through a relay. The dials
-    /// reach `node` after each of `delays` in turn ([logged::relay]).
-    fn relay(&mut self, node: usize, delays: &[Duration]) {
-        let target = self.peers[node].address;
-        let mut listen = target;
-        listen.set_port(target.port() + 1_000);
-        let relay = logged::relay(self.context.child("relay"), listen, target, delays.to_vec());
-        self.relays.insert(node, (listen, relay));
     }
 
     /// Stops node `node` and starts it again at a new address, as [Self::start] does. The node
@@ -1333,69 +1307,6 @@ fn node_reaches_a_peer_that_admits_few_handshakes(#[case] ahead: bool, #[case] s
         } else {
             assert_eq!(dialed, [old]);
         }
-        assert_eq!(net.dials(0, B, A), 0, "B must not dial A");
-    });
-}
-
-/// Node A reaches node B, which admits few handshakes, when its dials take uneven time to
-/// arrive. B tracks the old set alone and never dials A, a secondary peer. A tracks both sets,
-/// bootstraps from B through a relay, and links under the old pair ([Pace::slow]).
-///
-/// A node measures the time to its next dial of a peer with several pairs from the end of its
-/// last failed dial. The listener charged its quota before that dial ended, however long the
-/// dial took to arrive:
-///
-/// ```text
-///   the first case: B admits one handshake a second, A dials on a 340ms tick with a
-///   cooldown of 10ms, and the dials of A reach B after 45ms and 5ms in turn
-///
-///   next dial a second after the last dial ended: B has refilled when it arrives
-///   A dials     pair         B checks    result
-///   0 ms        (new, new)   45 ms       admitted, refused: A sees its dial end after 45ms
-///   1360 ms     (old, old)   1365 ms     admitted, connects
-///
-///   next dial a second after the last dial was reserved: B drops the old pair every time
-///   0 ms        (new, new)   45 ms       admitted, refused: B admits again from 1045 ms
-///   1020 ms     (old, old)   1025 ms     dropped, 20ms early
-///   2040 ms     (new, new)   2085 ms     admitted, refused: B admits again from 3085 ms
-///   3060 ms     (old, old)   3065 ms     dropped, and so on
-/// ```
-#[rstest]
-// Three ticks take 20ms more than the second in which B admits no other handshake.
-#[case::short_margin(340, 10, [45, 5])]
-// One tick takes 120ms more than that second, and every other dial takes 190ms longer to
-// arrive. A dial of the old pair made one tick after the new pair was reserved arrives 930ms
-// after B admitted the new pair.
-#[case::long_delay(1_120, 100, [200, 10])]
-#[test_traced]
-fn node_reaches_a_peer_its_dials_reach_after_uneven_delays(
-    #[case] tick: u64,
-    #[case] cooldown: u64,
-    #[case] delays: [u64; 2],
-) {
-    run(40, move |context| async move {
-        let mut net = Net::new(
-            context.child("net"),
-            vec![labeled(100, &[10, 11]), labeled(101, &[20, 21])],
-        );
-        net.pace = Pace::slow(tick, cooldown);
-        let delays = delays.map(Duration::from_millis);
-        net.relay(B, &delays);
-
-        // B tracks the old set alone. A tracks both sets and bootstraps from B.
-        net.start(B, &[], 2);
-        net.track(B, 0, Entry::X(1), &[(B, 20)], &[(A, 10)]);
-        net.start(A, &[(B, x(20))], 2);
-        net.track(A, 0, Entry::X(1), &[(B, 20)], &[(A, 10)]);
-        net.track(A, 1, Entry::X(1), &[(B, 21)], &[(A, 11)]);
-        net.linked(A, B, &x(10), &x(20)).await;
-        let start = context.current();
-        context.sleep(Duration::from_secs(2)).await;
-        net.flowing(A, B, start);
-
-        // A dialed its newest pair first and linked at its next dial. B never dialed.
-        let dialed = net.dialed(0, A, B);
-        assert_eq!(dialed[..2], [(Some(x(11)), x(21)), (Some(x(10)), x(20))]);
         assert_eq!(net.dials(0, B, A), 0, "B must not dial A");
     });
 }
