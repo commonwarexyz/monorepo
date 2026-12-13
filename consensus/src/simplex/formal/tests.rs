@@ -261,7 +261,7 @@ fn arbitrary_inputs_drive_claims() {
             assert!(check(claim), "claim failed for seed {seed}");
         }
     }
-    assert_eq!(decoded.len(), 21);
+    assert_eq!(decoded.len(), 22);
 }
 
 #[test]

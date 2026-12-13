@@ -16,6 +16,7 @@ pub enum Claim {
     DurableAnchorSurvivesFloor(inputs::DurableAnchorSurvivesFloor),
     ReplayPreservesSigningReservations(inputs::ReplayPreservesSigningReservations),
     CrashPreservesVoteDiscipline(inputs::CrashPreservesVoteDiscipline),
+    FixedEpochContainsHeight(u64, u64),
     CertifiedQuorumExclusion(inputs::CertifiedQuorumExclusion),
     FinalizationHasMatchingNotarization(inputs::FinalizationHasMatchingNotarization),
     FinalizedRotatingPrefix(inputs::FinalizedRotatingPrefix),
@@ -50,6 +51,9 @@ pub fn check(claim: Claim) -> bool {
         }
         Claim::CrashPreservesVoteDiscipline(input) => {
             claims::crash_preserves_vote_discipline(&input)
+        }
+        Claim::FixedEpochContainsHeight(length, height) => {
+            claims::fixed_epoch_contains_height(length, height)
         }
         Claim::CertifiedQuorumExclusion(input) => claims::certified_quorum_exclusion(&input),
         Claim::FinalizationHasMatchingNotarization(input) => {

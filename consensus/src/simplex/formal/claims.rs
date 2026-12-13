@@ -6,7 +6,7 @@ use super::environment::{
     model::{ancestry, collector, history, quorum, replay, stable_term},
 };
 use crate::{
-    finality,
+    finality, fixed_epoch,
     recovery::JournalWrites,
     signing::Signing,
     threshold::{max_faults_3f1, quorum_size},
@@ -79,6 +79,23 @@ pub fn finalized_rotating_prefix(input: &inputs::FinalizedRotatingPrefix) -> boo
     }
     let final_state = ancestry::compare(n, state, tip);
     !final_state.admitted || final_state.equal_prefix
+}
+
+/// **Fixed epoch bounds contain their height.** (Safety.) For a configured
+/// length, a successful fixed epoch lookup returns the interval for its epoch
+/// and the queried height falls in that interval. A certificate consumer can
+/// bind the signed epoch to the actual height without accepting an adjacent epoch.
+pub fn fixed_epoch_contains_height(length: u64, height: u64) -> bool {
+    if length <= 1 {
+        return true;
+    }
+    let Some((epoch, first, last)) = fixed_epoch::containing(length, height) else {
+        return true;
+    };
+    let Some(expected_first) = epoch.checked_mul(length) else {
+        return false;
+    };
+    expected_first == first && first <= height && height <= last && last - first == length - 1
 }
 
 /// **Certified quorum exclusion.** (Safety.) Quorum certificates for

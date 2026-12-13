@@ -4,6 +4,8 @@
 pub mod collector_rules;
 #[path = "finality.rs"]
 pub mod finality;
+#[path = "../types/fixed_epoch.rs"]
+pub(crate) mod fixed_epoch;
 #[path = "formal.rs"]
 pub mod formal;
 #[path = "parent_span.rs"]

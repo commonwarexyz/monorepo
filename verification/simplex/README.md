@@ -29,25 +29,39 @@ The claims appear in this order in the Rust source.
 | --- | --- | --- | --- |
 | 1 | [`causal_rotating_prefix`](../../consensus/src/simplex/formal/claims.rs#L35) | Independently observed rotating-epoch output logs agree by prefix. | Safety |
 | 2 | [`finalized_rotating_prefix`](../../consensus/src/simplex/formal/claims.rs#L60) | Finalized paths in a rotating epoch agree through the earlier tip. | Safety |
-| 3 | [`certified_quorum_exclusion`](../../consensus/src/simplex/formal/claims.rs#L89) | Incompatible statements in one round cannot both have quorum certificates. | Safety |
-| 4 | [`finalization_has_matching_notarization`](../../consensus/src/simplex/formal/claims.rs#L102) | Finalization has a matching notarization received by an honest finalizer. | Safety |
-| 5 | [`signer_discipline`](../../consensus/src/simplex/formal/claims.rs#L114) | Incompatible round-local signing reservations are excluded. | Safety |
-| 6 | [`crash_preserves_vote_discipline`](../../consensus/src/simplex/formal/claims.rs#L172) | A published vote still constrains same-round signing after a crash and replay. | Safety |
-| 7 | [`replay_preserves_signing_reservations`](../../consensus/src/simplex/formal/claims.rs#L188) | Replaying a local vote restores its signing reservations. | Safety |
-| 8 | [`durable_anchor_survives_floor`](../../consensus/src/simplex/formal/claims.rs#L229) | The recovered frontier and durable anchor both cover the startup floor and prior anchor. | Safety |
-| 9 | [`publication_waits_for_sync`](../../consensus/src/simplex/formal/claims.rs#L249) | Freshly appended votes wait for journal sync before publication. | Safety |
-| 10 | [`pruning_preserves_anchor`](../../consensus/src/simplex/formal/claims.rs#L260) | Pruning preserves a durable finalization anchor. | Safety |
-| 11 | [`skipped_vote_stays_retired`](../../consensus/src/simplex/formal/claims.rs#L273) | The signing fence covers the view of a vote skipped beneath the startup floor. | Safety |
-| 12 | [`vote_subjects_follow_round_evidence`](../../consensus/src/simplex/formal/claims.rs#L290) | Live and replayed votes select the proposal bound by their evidence. | Safety and liveness |
-| 13 | [`withhold_finalize_on_equivocation`](../../consensus/src/simplex/formal/claims.rs#L329) | The voter withholds finalization of a conflicting replacement proposal. | Safety |
-| 14 | [`stable_cover_exclusion`](../../consensus/src/simplex/formal/claims.rs#L356) | Stable-term finalization excludes a covering nullification. | Safety |
-| 15 | [`stable_term_finalize_heals`](../../consensus/src/simplex/formal/claims.rs#L376) | A covering finalization lifts a same-term nullify block. | Safety and liveness |
-| 16 | [`handoff_finality_requires_parent`](../../consensus/src/simplex/formal/claims.rs#L413) | An early leader still needs explicit predecessor evidence to finalize after replay. | Safety |
-| 17 | [`handoff_finality_has_anchored_signer`](../../consensus/src/simplex/formal/claims.rs#L479) | The child's notarization and finalization quorums share an honest signer with authenticated parent evidence. | Safety |
-| 18 | [`conditional_collector_progress`](../../consensus/src/simplex/formal/claims.rs#L518) | A scheduled collector with enough valid votes issues a certificate under the assembly contract. | Liveness |
-| 19 | [`permissive_signing`](../../consensus/src/simplex/formal/claims.rs#L552) | Compatible vote orders allow nullify retries and finalization without a prior local notarize. | Liveness |
-| 20 | [`finalize_other_notarized_subject`](../../consensus/src/simplex/formal/claims.rs#L573) | Certificate-first replay allows finalization of the certified proposal despite a local notarize for another subject. | Liveness |
-| 21 | [`sync_releases_publication`](../../consensus/src/simplex/formal/claims.rs#L595) | Successful sync releases the publication guard. | Liveness |
+| 3 | [`fixed_epoch_contains_height`](../../consensus/src/simplex/formal/claims.rs#L88) | A successful fixed epoch lookup returns the interval containing the height. | Safety |
+| 4 | [`certified_quorum_exclusion`](../../consensus/src/simplex/formal/claims.rs#L106) | Incompatible statements in one round cannot both have quorum certificates. | Safety |
+| 5 | [`finalization_has_matching_notarization`](../../consensus/src/simplex/formal/claims.rs#L119) | Finalization has a matching notarization received by an honest finalizer. | Safety |
+| 6 | [`signer_discipline`](../../consensus/src/simplex/formal/claims.rs#L131) | Incompatible round-local signing reservations are excluded. | Safety |
+| 7 | [`crash_preserves_vote_discipline`](../../consensus/src/simplex/formal/claims.rs#L189) | A published vote still constrains same-round signing after a crash and replay. | Safety |
+| 8 | [`replay_preserves_signing_reservations`](../../consensus/src/simplex/formal/claims.rs#L205) | Replaying a local vote restores its signing reservations. | Safety |
+| 9 | [`durable_anchor_survives_floor`](../../consensus/src/simplex/formal/claims.rs#L246) | The recovered frontier and durable anchor both cover the startup floor and prior anchor. | Safety |
+| 10 | [`publication_waits_for_sync`](../../consensus/src/simplex/formal/claims.rs#L266) | Freshly appended votes wait for journal sync before publication. | Safety |
+| 11 | [`pruning_preserves_anchor`](../../consensus/src/simplex/formal/claims.rs#L277) | Pruning preserves a durable finalization anchor. | Safety |
+| 12 | [`skipped_vote_stays_retired`](../../consensus/src/simplex/formal/claims.rs#L290) | The signing fence covers the view of a vote skipped beneath the startup floor. | Safety |
+| 13 | [`vote_subjects_follow_round_evidence`](../../consensus/src/simplex/formal/claims.rs#L307) | Live and replayed votes select the proposal bound by their evidence. | Safety and liveness |
+| 14 | [`withhold_finalize_on_equivocation`](../../consensus/src/simplex/formal/claims.rs#L346) | The voter withholds finalization of a conflicting replacement proposal. | Safety |
+| 15 | [`stable_cover_exclusion`](../../consensus/src/simplex/formal/claims.rs#L373) | Stable-term finalization excludes a covering nullification. | Safety |
+| 16 | [`stable_term_finalize_heals`](../../consensus/src/simplex/formal/claims.rs#L393) | A covering finalization lifts a same-term nullify block. | Safety and liveness |
+| 17 | [`handoff_finality_requires_parent`](../../consensus/src/simplex/formal/claims.rs#L430) | An early leader still needs explicit predecessor evidence to finalize after replay. | Safety |
+| 18 | [`handoff_finality_has_anchored_signer`](../../consensus/src/simplex/formal/claims.rs#L496) | The child's notarization and finalization quorums share an honest signer with authenticated parent evidence. | Safety |
+| 19 | [`conditional_collector_progress`](../../consensus/src/simplex/formal/claims.rs#L535) | A scheduled collector with enough valid votes issues a certificate under the assembly contract. | Liveness |
+| 20 | [`permissive_signing`](../../consensus/src/simplex/formal/claims.rs#L569) | Compatible vote orders allow nullify retries and finalization without a prior local notarize. | Liveness |
+| 21 | [`finalize_other_notarized_subject`](../../consensus/src/simplex/formal/claims.rs#L590) | Certificate-first replay allows finalization of the certified proposal despite a local notarize for another subject. | Liveness |
+| 22 | [`sync_releases_publication`](../../consensus/src/simplex/formal/claims.rs#L612) | Successful sync releases the publication guard. | Liveness |
+
+## Certificate ingestion across fixed epochs
+
+[FixedEpocher::containing](../../consensus/src/types.rs) calls the
+[extracted epoch lookup](../../consensus/src/types/fixed_epoch.rs).
+The [Lean corollary](lean/CommonwareSimplex/EpochBinding.lean) composes that
+lookup with an implementor's proof that successful ingestion requires its
+result to contain the signed certificate epoch. The implementation must feed
+the configured epoch length, the ingested block's height, and the same
+certificate's signed epoch to the check. Successful ingestion then implies
+that the certificate epoch is the height divided by the configured epoch
+length, rounded down. An epoch whose inclusive upper height overflows
+cannot supply a successful lookup.
 
 ## Evidence supplied to the claims
 

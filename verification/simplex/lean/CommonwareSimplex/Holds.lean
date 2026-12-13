@@ -1,3 +1,4 @@
+import CommonwareSimplex.EpochBinding
 import CommonwareSimplex.Signer
 import CommonwareSimplex.Replay
 import CommonwareSimplex.Quorum

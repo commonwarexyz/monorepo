@@ -50,6 +50,8 @@ use core::{
     ops::RangeInclusive,
 };
 
+mod fixed_epoch;
+
 /// Represents a distinct segment of a contiguous sequence of views.
 ///
 /// An epoch increments when the validator set changes, providing a reconfiguration boundary.
@@ -805,8 +807,7 @@ impl FixedEpocher {
     /// Computes the first and last block height for an epoch, returning `None` if
     /// either would overflow.
     fn bounds(&self, epoch: Epoch) -> Option<(Height, Height)> {
-        let first = epoch.get().checked_mul(self.0)?;
-        let last = first.checked_add(self.0 - 1)?;
+        let (first, last) = fixed_epoch::bounds(self.0, epoch.get())?;
         Some((Height::new(first), Height::new(last)))
     }
 
@@ -821,9 +822,13 @@ impl FixedEpocher {
 
 impl Epocher for FixedEpocher {
     fn containing(&self, height: Height) -> Option<EpochInfo> {
-        let epoch = Epoch::new(height.get() / self.0);
-        let (first, last) = self.bounds(epoch)?;
-        Some(EpochInfo::new(epoch, height, first, last))
+        let (epoch, first, last) = fixed_epoch::containing(self.0, height.get())?;
+        Some(EpochInfo::new(
+            Epoch::new(epoch),
+            height,
+            Height::new(first),
+            Height::new(last),
+        ))
     }
 
     fn first(&self, epoch: Epoch) -> Option<Height> {

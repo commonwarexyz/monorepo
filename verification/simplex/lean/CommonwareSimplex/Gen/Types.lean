@@ -504,15 +504,15 @@ structure formal.environment.model.quorum.StableTerm where
 def formal.environment.harness.blocking_timeout.closure := Option Std.U64
 
 /-- [commonware_verification_simplex::formal::claims::handoff_finality_requires_parent::{closure#2}]
-    Source: '../../consensus/src/simplex/formal/claims.rs', lines 459:58-461:5 -/
+    Source: '../../consensus/src/simplex/formal/claims.rs', lines 476:58-478:5 -/
 def formal.claims.handoff_finality_requires_parent.closure_2 := Std.U64 × Bool
 
 /-- [commonware_verification_simplex::formal::claims::handoff_finality_requires_parent::{closure#1}]
-    Source: '../../consensus/src/simplex/formal/claims.rs', lines 456:75-458:5 -/
+    Source: '../../consensus/src/simplex/formal/claims.rs', lines 473:75-475:5 -/
 def formal.claims.handoff_finality_requires_parent.closure_1 := Bool × Bool
 
 /-- [commonware_verification_simplex::formal::claims::handoff_finality_requires_parent::{closure}]
-    Source: '../../consensus/src/simplex/formal/claims.rs', lines 431:90-433:9 -/
+    Source: '../../consensus/src/simplex/formal/claims.rs', lines 448:90-450:9 -/
 @[reducible]
 def formal.claims.handoff_finality_requires_parent.closure := Option Std.U64
 
