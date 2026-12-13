@@ -31,10 +31,11 @@ use crate::{
         },
         config::{Profile, Role, Tuning},
         machine::{
-            Capability, ChainCommand, CoreState, CoreTurn, Cursor, DaVotesOffer, DurableEffect,
-            DurableJob, EffectId, Generation, Input, Issued, JobId, Lane, Observation, PersistJob,
-            Publication, ResolutionCompletion, ResolutionJob, SendRequest, SigningCompletion,
-            TimerCommand, VerificationItem, VerificationTicket, VerifyJob,
+            Capability, CertificateCompletion, CertificateJob, ChainCommand, CoreState, CoreTurn,
+            Cursor, DaVotesOffer, DurableEffect, DurableJob, EffectId, Generation, Input, Issued,
+            JobId, Lane, Observation, PersistJob, Publication, ResolutionCompletion, ResolutionJob,
+            ResolverCommand, SendRequest, SigningCompletion, TimerCommand, VerificationItem,
+            VerificationTicket, VerifyJob,
         },
         mocks::{Bls, Committee, Fixture, MockApplication, RecordingRelay, RecordingReporter},
         scheme::{Error as SchemeError, bls12381::Aggregate},
@@ -584,18 +585,7 @@ fn blocking_wait_admits_ready_inputs_in_priority_order() {
             );
         }
         driver.timers.set_heartbeat(now);
-        let artifact = Artifact::Nullification(committee.nullification(View::new(4)));
-        let job_id = JobId::new(4321);
-        let ticket =
-            VerificationTicket::new(job_id, artifact.id::<Sha256>(), Observation::new(4321, 0));
-        let job = VerifyJob::new(
-            Issued::new(job_id, driver.tasks.generation()),
-            vec![VerificationItem::new(
-                ticket,
-                Arc::new(artifact),
-                Vec::new(),
-            )],
-        );
+        let job = verification_job(&committee, driver.tasks.generation(), 4321);
         let completion =
             verify::<Sha256, _, _>(&job, &mut test_rng(), &committee.verifier, &Sequential);
         assert!(
@@ -654,6 +644,178 @@ fn blocking_wait_admits_ready_inputs_in_priority_order() {
 }
 
 #[test]
+fn certificate_control_preserves_job_identity_and_discards_late_replies() {
+    with_ready_journal(false, async |fixture| {
+        let ReadyFixture {
+            mut driver,
+            committee,
+            endpoints,
+            mut resolver_rx,
+            mut verifier_rx,
+            ..
+        } = fixture.admit_first();
+        settle(&mut driver).await;
+        let chain = ChainId::new(0);
+        let generation = driver.tasks.generation();
+        let job = CertificateJob::issue(1, generation, chain, Height::zero());
+        let replacement = CertificateJob::issue(2, generation, chain, Height::zero());
+        let commands = [
+            ResolverCommand::ResolveCertificate(job),
+            ResolverCommand::RejectCertificate(job),
+            ResolverCommand::ResolveCertificate(replacement),
+            ResolverCommand::CancelCertificate(replacement),
+        ];
+        driver
+            .execute_capabilities(
+                commands.into_iter().map(Capability::Resolver).collect(),
+                &Span::none(),
+            )
+            .unwrap();
+        assert!(
+            matches!(resolver_rx.try_recv(), Ok(resolver::Message::ResolveCertificate(request)) if request.job == job)
+        );
+        assert!(
+            matches!(resolver_rx.try_recv(), Ok(resolver::Message::RejectCertificate { job: rejected }) if rejected == job)
+        );
+        assert!(
+            matches!(resolver_rx.try_recv(), Ok(resolver::Message::ResolveCertificate(request)) if request.job == replacement)
+        );
+        assert!(
+            matches!(resolver_rx.try_recv(), Ok(resolver::Message::CancelCertificate { job: cancelled }) if cancelled == replacement)
+        );
+        assert!(resolver_rx.try_recv().is_err());
+
+        // A response already in transit can arrive after the machine stopped requesting it.
+        let stale = driver.telemetry.metrics.stale.get();
+        let header = committee.transaction_header(chain, Sha256::hash(&[b"late certificate"]));
+        let completion = CertificateCompletion::new(replacement, committee.da_certificate(header));
+        assert!(
+            endpoints
+                .resolutions
+                .certified(Span::none(), Span::none(), completion)
+                .accepted()
+        );
+        let message = driver.inbox.resolutions.try_recv().unwrap();
+        driver
+            .handle_runtime_event(RuntimeEvent::Resolution(message))
+            .unwrap();
+        settle(&mut driver).await;
+        assert_eq!(driver.telemetry.metrics.stale.get(), stale + 1);
+        assert!(verifier_rx.try_recv().is_err());
+        driver.shutdown_tasks();
+    });
+}
+
+fn verification_job(
+    committee: &Committee<Bls<MinPk>>,
+    generation: Generation,
+    sequence: u64,
+) -> VerifyJob<Bls<MinPk>, Sha256Digest> {
+    let artifact = Artifact::Nullification(committee.nullification(View::new(4)));
+    let job_id = JobId::new(sequence);
+    let ticket = VerificationTicket::new(
+        job_id,
+        artifact.id::<Sha256>(),
+        Observation::new(sequence, 0),
+    );
+    VerifyJob::new(
+        Issued::new(job_id, generation),
+        vec![VerificationItem::new(
+            ticket,
+            Arc::new(artifact),
+            Vec::new(),
+        )],
+    )
+}
+
+#[test]
+fn critical_verification_resumes_in_order_and_stale_completions_keep_live_permits() {
+    with_ready_journal(false, async |fixture| {
+        let ReadyFixture {
+            mut driver,
+            committee,
+            mut verifier_rx,
+            ..
+        } = fixture.admit_first();
+        let generation = driver.tasks.generation();
+        let capacity = driver
+            .machine
+            .machine()
+            .profile()
+            .resources()
+            .max_verification_batch();
+        let held = driver
+            .tasks
+            .reserve_units(TaskClass::CriticalVerification, capacity)
+            .unwrap();
+        let jobs =
+            [1, 2].map(|id| Capability::Verify(verification_job(&committee, generation, id)));
+        driver
+            .execute_capabilities(jobs.into(), &Span::none())
+            .unwrap();
+        assert_eq!(driver.verification.depth().0, 2);
+        assert!(verifier_rx.try_recv().is_err());
+
+        assert!(driver.finish_task(held).unwrap());
+        driver.schedule_pending_verifications().unwrap();
+        for id in [1, 2] {
+            let verifier::Message::Verify { job, .. } = verifier_rx.try_recv().unwrap();
+            assert_eq!(job.issued().id(), JobId::new(id));
+        }
+        assert!(verifier_rx.try_recv().is_err());
+        assert!(driver.verification.is_empty());
+
+        // Neither a reused ID from a different generation nor an unknown ID owns a permit.
+        let stale = driver.telemetry.metrics.stale.get();
+        for (issuer, id) in [(Generation::new(generation.get() + 1), 1), (generation, 3)] {
+            let job = verification_job(&committee, issuer, id);
+            let completion =
+                verify::<Sha256, _, _>(&job, &mut test_rng(), &committee.verifier, &Sequential);
+            driver
+                .handle_runtime_event(RuntimeEvent::Verification(Completed {
+                    span: Span::none(),
+                    completion,
+                }))
+                .unwrap();
+        }
+        assert_eq!(driver.telemetry.metrics.stale.get(), stale + 2);
+        assert_eq!(driver.verification_tasks.len(), 2);
+        driver.shutdown_tasks();
+    });
+}
+
+#[test]
+fn closed_verifier_returns_the_dispatch_permit() {
+    with_ready_journal(false, async |fixture| {
+        let ReadyFixture {
+            mut driver,
+            committee,
+            verifier_rx,
+            ..
+        } = fixture.admit_first();
+        drop(verifier_rx);
+        let job = verification_job(&committee, driver.tasks.generation(), 1);
+        assert!(matches!(
+            driver.execute_capabilities(vec![Capability::Verify(job)], &Span::none()),
+            Err((_, Fatal::VerificationClosed))
+        ));
+        assert!(driver.verification_tasks.is_empty());
+        let capacity = driver
+            .machine
+            .machine()
+            .profile()
+            .resources()
+            .max_verification_batch();
+        let permit = driver
+            .tasks
+            .reserve_units(TaskClass::CriticalVerification, capacity)
+            .unwrap();
+        assert!(driver.finish_task(permit).unwrap());
+        driver.shutdown_tasks();
+    });
+}
+
+#[test]
 fn critical_verification_dispatches_under_bulk_permit_saturation() {
     with_ready_journal(false, async |fixture| {
         let ReadyFixture {
@@ -668,18 +830,7 @@ fn critical_verification_dispatches_under_bulk_permit_saturation() {
             .tasks
             .reserve_units(TaskClass::BulkCrypto, bulk_units)
             .unwrap();
-        let artifact = Artifact::Nullification(committee.nullification(View::new(4)));
-        let job_id = JobId::new(1234);
-        let ticket =
-            VerificationTicket::new(job_id, artifact.id::<Sha256>(), Observation::new(1234, 0));
-        let job = VerifyJob::new(
-            Issued::new(job_id, driver.tasks.generation()),
-            vec![VerificationItem::new(
-                ticket,
-                Arc::new(artifact),
-                Vec::new(),
-            )],
-        );
+        let job = verification_job(&committee, driver.tasks.generation(), 1234);
         let root = info_span!(parent: None, "test.verification_round");
         debug_span!("test.observation")
             .in_scope(|| driver.execute_capabilities(vec![Capability::Verify(job)], &root))
@@ -795,6 +946,7 @@ struct ReadyFixture<F = persistence::Durable<Bls<MinPk>, Sha256Digest>> {
     committee: Committee<Bls<MinPk>>,
     persistence_task: Handle<()>,
     endpoints: Endpoints<ed25519::PublicKey, Bls<MinPk>, Sha256Digest>,
+    resolver_rx: mailbox::Receiver<resolver::Message<Bls<MinPk>, Sha256Digest>>,
     verifier_rx: mailbox::Receiver<verifier::Message<Bls<MinPk>, Sha256Digest>>,
     held_signing: Option<DurableJob<Bls<MinPk>, Sha256Digest>>,
 }
@@ -811,6 +963,7 @@ impl ReadyFixture {
             committee: self.committee,
             persistence_task: self.persistence_task,
             endpoints: self.endpoints,
+            resolver_rx: self.resolver_rx,
             verifier_rx: self.verifier_rx,
             held_signing: self.held_signing,
         }
@@ -986,7 +1139,7 @@ fn with_ready_journal(hold_signing: bool, check: impl AsyncFnOnce(ReadyFixture))
             mailbox::new(context.child("ingress"), NonZeroUsize::new(64).unwrap());
         let (verifier, verifier_rx) =
             mailbox::new(context.child("verifier"), NonZeroUsize::new(64).unwrap());
-        let (resolver, _resolver_rx) =
+        let (resolver, resolver_rx) =
             mailbox::new(context.child("resolver"), NonZeroUsize::new(64).unwrap());
         let (queries, _queries_rx) =
             mailbox::new_unreliable(context.child("queries"), NonZeroUsize::new(64).unwrap());
@@ -1088,6 +1241,7 @@ fn with_ready_journal(hold_signing: bool, check: impl AsyncFnOnce(ReadyFixture))
             first,
             persistence_task,
             endpoints,
+            resolver_rx,
             verifier_rx,
             held_signing,
         })
