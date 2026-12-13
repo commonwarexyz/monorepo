@@ -93,9 +93,8 @@ enum PooledSync {
 /// finalization for a block that is ahead of its current view, it will request the missing blocks
 /// from its peers. This lets the actor catch up to the rest of the network if it falls behind.
 ///
-/// `N` names the peers of the buffer and the resolver the actor starts with. It is the name of
-/// the participants when the provider serves a roster, and is stated otherwise (see
-/// [`Mailbox`]).
+/// `N` names the peers of the buffer and the resolver the actor starts with. It defaults to the
+/// participant name of a roster and is stated as on [`Mailbox`].
 pub struct Actor<E, V, P, FC, FB, ES, T, A = Exact, N = <<P as Provider>::Verifier as Roster>::Name>
 where
     E: CryptoRng + Spawner + Metrics + Clock + Storage,

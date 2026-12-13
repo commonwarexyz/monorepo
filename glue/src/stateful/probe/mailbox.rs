@@ -38,8 +38,8 @@ where
 
 /// Handle to the mailbox of the [`Probe`](super::Probe).
 ///
-/// `N` is the peer type of the marshal mailbox the probe serves from. It is the participant name
-/// of `S` when `S` is a roster, and is stated otherwise.
+/// `N` is the peer type of the marshal mailbox the probe serves from. It defaults to the
+/// participant name of a roster and is stated as on that [mailbox](MarshalMailbox).
 #[derive(Clone)]
 pub struct Mailbox<S, V, N = <S as Roster>::Name>
 where

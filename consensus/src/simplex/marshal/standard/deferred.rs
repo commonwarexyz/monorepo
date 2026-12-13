@@ -178,8 +178,8 @@ use tracing::{Instrument as _, debug, info_span};
 /// # Peers
 ///
 /// `N` is the peer type of the marshal [`Mailbox`] it holds, which names the leader in the
-/// consensus context and the recipients of a broadcast. It is the participant name of `S` when
-/// `S` is a roster, and is stated otherwise.
+/// consensus context and the recipients of a broadcast. It defaults to the participant name of
+/// a roster and is stated as on the mailbox.
 pub struct Deferred<E, S, A, B, ES, N = <S as Roster>::Name>
 where
     S: Verifier,

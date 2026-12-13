@@ -95,8 +95,8 @@ pub struct Config<B, C> {
 /// panics otherwise. See [State Sync](crate::dkg#state-sync) for how startup
 /// pairs a probe artifact with a persisted floor.
 ///
-/// `P` is the key that names the participants in the epoch info. It is the participant name of
-/// `S` when `S` is a roster, and is stated otherwise.
+/// `P` is the key that names the participants in the epoch info. It defaults to the participant
+/// name of a roster, and a caller states another key by naming the last type argument.
 pub struct StateSync<S, D, V, Dir = Unit, P = <S as Roster>::Name>
 where
     S: CertificateVerifier<D>,

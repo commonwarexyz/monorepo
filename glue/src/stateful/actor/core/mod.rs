@@ -82,8 +82,8 @@ impl PruneConfig {
 
 /// Configuration for constructing a [`Stateful`] application.
 ///
-/// `N` is the peer type of the marshal mailbox in [`Config::marshal`]. It is the participant name
-/// of the application's verifier when that is a roster, and is stated otherwise.
+/// `N` is the peer type of the marshal mailbox in [`Config::marshal`]. It defaults to the
+/// participant name of a roster and is stated as on that [mailbox](MarshalMailbox).
 pub struct Config<E, A, V, R, T, N = <<A as Application<E>>::Verifier as Roster>::Name>
 where
     E: Context,

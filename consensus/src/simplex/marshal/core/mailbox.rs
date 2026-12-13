@@ -689,13 +689,14 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
 ///
 /// # Peers
 ///
-/// `N` names the peers of marshal's network, as its [`Buffer`](super::Buffer) and resolver do. A
-/// verifier that is a [`Roster`] names the participants of its committee, and a mailbox on it
-/// takes `N` from there. A verifier that only verifies names no one, so a mailbox on it states
-/// `N`:
+/// `N` names the peers of marshal's network, as its [`Buffer`](super::Buffer) and resolver do. It
+/// defaults to the participant name of a [`Roster`], and a caller states another peer type by
+/// naming the last type argument. A verifier that only verifies names no one, so a mailbox on
+/// it always states `N`:
 ///
 /// ```text
 ///   Mailbox<Scheme, V>                            N = <Scheme as Roster>::Name
+///   Mailbox<Scheme, V, PeerKey>                   N = PeerKey
 ///   Mailbox<CertificateVerifier, V, PublicKey>    N = PublicKey
 /// ```
 ///
@@ -708,8 +709,16 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
 /// #     },
 /// # };
 /// # use commonware_codec::Codec;
-/// # use commonware_cryptography::{bls12381::primitives::variant::MinSig, ed25519::PublicKey};
+/// # use commonware_cryptography::{
+/// #     bls12381::{self, primitives::variant::MinSig},
+/// #     ed25519::PublicKey,
+/// # };
+/// # type PeerKey = bls12381::PublicKey;
 /// fn on_scheme<B: Block + Codec>(_: Mailbox<Scheme<PublicKey, MinSig>, Standard<B>>) {}
+/// fn on_scheme_with_other_peers<B: Block + Codec>(
+///     _: Mailbox<Scheme<PublicKey, MinSig>, Standard<B>, PeerKey>,
+/// ) {
+/// }
 /// fn on_group_key<B: Block + Codec>(
 ///     _: Mailbox<CertificateVerifier<MinSig>, Standard<B>, PublicKey>,
 /// ) {

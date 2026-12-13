@@ -238,8 +238,8 @@ pub(crate) type ActorArtifact<S, V> = Artifact<
 
 /// Public epoch material discovered during bootstrap.
 ///
-/// `P` is the key that names the participants in the epoch info. It is the participant name of
-/// `S` when `S` is a roster, and is stated otherwise.
+/// `P` is the key that names the participants in the epoch info. It defaults to the participant
+/// name of a roster, and a caller states another key by naming the last type argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Artifact<S, D, V, Dir = Unit, P = <S as Roster>::Name>
 where
