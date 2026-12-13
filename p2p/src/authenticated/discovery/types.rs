@@ -342,7 +342,7 @@ impl Read for BitVec {
 /// named suite.
 ///
 /// Unlike legacy [Info], the wire record carries the suite's scheme byte and a length-prefixed
-/// signature, and the signature covers `(public_key, ingress, timestamp, scheme)` in the named
+/// signature, and the signature covers `(name, ingress, timestamp, scheme)` in the named
 /// discovery namespace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NamedInfo<N: Array> {
@@ -353,14 +353,14 @@ pub struct NamedInfo<N: Array> {
     pub timestamp: u64,
 
     /// The name of the peer.
-    pub public_key: N,
+    pub name: N,
 
     /// Application-chosen scheme byte naming the registry entry (key type, KEM, and record
     /// protocol) of the suite this record was signed under. The signature binds it. It does not
     /// identify a key.
     pub scheme: u8,
 
-    /// Length-prefixed encoded signature over `(public_key, ingress, timestamp, scheme)`.
+    /// Length-prefixed encoded signature over `(name, ingress, timestamp, scheme)`.
     pub signature: IoBuf,
 }
 
@@ -385,8 +385,8 @@ impl<N: Array> NamedInfo<N> {
     }
 
     /// Returns the encoded payload signed by a [NamedInfo].
-    pub fn payload(public_key: &N, ingress: &Ingress, timestamp: u64, scheme: u8) -> IoBuf {
-        (public_key.clone(), ingress.clone(), timestamp, scheme)
+    pub fn payload(name: &N, ingress: &Ingress, timestamp: u64, scheme: u8) -> IoBuf {
+        (name.clone(), ingress.clone(), timestamp, scheme)
             .encode()
             .into()
     }
@@ -395,7 +395,7 @@ impl<N: Array> NamedInfo<N> {
     /// from `ip_namespace`.
     #[cfg(test)]
     pub fn sign<G: Encode>(
-        public_key: N,
+        name: N,
         ip_namespace: &[u8],
         ingress: impl Into<Ingress>,
         timestamp: u64,
@@ -403,14 +403,14 @@ impl<N: Array> NamedInfo<N> {
         sign: impl FnOnce(&[u8], &[u8]) -> G,
     ) -> Self {
         let ingress = ingress.into();
-        let message = Self::payload(&public_key, &ingress, timestamp, scheme);
+        let message = Self::payload(&name, &ingress, timestamp, scheme);
         let signature = sign(&named_namespace(ip_namespace), message.as_ref())
             .encode()
             .into();
         Self {
             ingress,
             timestamp,
-            public_key,
+            name,
             scheme,
             signature,
         }
@@ -421,7 +421,7 @@ impl<N: Array> EncodeSize for NamedInfo<N> {
     fn encode_size(&self) -> usize {
         self.ingress.encode_size()
             + UInt(self.timestamp).encode_size()
-            + self.public_key.encode_size()
+            + self.name.encode_size()
             + u8::SIZE
             + self.signature.encode_size()
     }
@@ -431,7 +431,7 @@ impl<N: Array> Write for NamedInfo<N> {
     fn write(&self, buf: &mut impl BufMut) {
         self.ingress.write(buf);
         UInt(self.timestamp).write(buf);
-        self.public_key.write(buf);
+        self.name.write(buf);
         self.scheme.write(buf);
         self.signature.write(buf);
     }
@@ -444,13 +444,13 @@ impl<N: Array> Read for NamedInfo<N> {
     fn read_cfg(buf: &mut impl Buf, max_signature_size: &usize) -> Result<Self, CodecError> {
         let ingress = Ingress::read(buf)?;
         let timestamp = UInt::read(buf)?.into();
-        let public_key = N::read(buf)?;
+        let name = N::read(buf)?;
         let scheme = u8::read(buf)?;
         let signature = IoBuf::read_cfg(buf, &(..=*max_signature_size).into())?;
         Ok(Self {
             ingress,
             timestamp,
-            public_key,
+            name,
             scheme,
             signature,
         })
@@ -465,13 +465,13 @@ where
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         let ingress = u.arbitrary()?;
         let timestamp = u.arbitrary()?;
-        let public_key = u.arbitrary()?;
+        let name = u.arbitrary()?;
         let scheme = u.arbitrary()?;
         let signature = u.arbitrary()?;
         Ok(Self {
             ingress,
             timestamp,
-            public_key,
+            name,
             scheme,
             signature,
         })
@@ -552,10 +552,10 @@ impl<N: Array> Signed<N> {
     }
 
     /// Returns the peer's name.
-    pub const fn public_key(&self) -> &N {
+    pub const fn name(&self) -> &N {
         match self {
-            Self::Keyed(info) => &info.public_key,
-            Self::Named(info) => &info.public_key,
+            Self::Keyed(info) => &info.name,
+            Self::Named(info) => &info.name,
         }
     }
 
@@ -577,7 +577,7 @@ impl<N: Array> Signed<N> {
 ///
 /// This is used to share the peer's ingress address with other peers in a verified manner. The
 /// signature covers the address and the time. The name travels beside them. The signature must
-/// verify under the key `public_key` itself is. `G` is the signature.
+/// verify under the key the name encodes. `G` is the signature.
 #[derive(Clone, Debug)]
 pub struct Info<N: Array, G = RawSignature> {
     /// The ingress address of the peer (how to dial them).
@@ -587,7 +587,7 @@ pub struct Info<N: Array, G = RawSignature> {
     pub timestamp: u64,
 
     /// The name of the peer.
-    pub public_key: N,
+    pub name: N,
 
     /// The peer's signature over the ingress and timestamp.
     pub signature: G,
@@ -615,7 +615,7 @@ impl<N: Array> Info<N> {
     /// Sign the [Info] message with the supplied identity and signing function.
     #[cfg(test)]
     pub fn sign<G: Encode>(
-        public_key: N,
+        name: N,
         namespace: &[u8],
         ingress: impl Into<Ingress>,
         timestamp: u64,
@@ -630,7 +630,7 @@ impl<N: Array> Info<N> {
         Self {
             ingress,
             timestamp,
-            public_key,
+            name,
             signature,
         }
     }
@@ -640,7 +640,7 @@ impl<N: Array, G: EncodeSize> EncodeSize for Info<N, G> {
     fn encode_size(&self) -> usize {
         self.ingress.encode_size()
             + UInt(self.timestamp).encode_size()
-            + self.public_key.encode_size()
+            + self.name.encode_size()
             + self.signature.encode_size()
     }
 }
@@ -649,7 +649,7 @@ impl<N: Array, G: Write> Write for Info<N, G> {
     fn write(&self, buf: &mut impl BufMut) {
         self.ingress.write(buf);
         UInt(self.timestamp).write(buf);
-        self.public_key.write(buf);
+        self.name.write(buf);
         self.signature.write(buf);
     }
 }
@@ -660,12 +660,12 @@ impl<N: Array, G: Read> Read for Info<N, G> {
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
         let ingress = Ingress::read(buf)?;
         let timestamp = UInt::read(buf)?.into();
-        let public_key = N::read(buf)?;
+        let name = N::read(buf)?;
         let signature = G::read_cfg(buf, cfg)?;
         Ok(Self {
             ingress,
             timestamp,
-            public_key,
+            name,
             signature,
         })
     }
@@ -680,13 +680,13 @@ where
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         let ingress = u.arbitrary()?;
         let timestamp = u.arbitrary()?;
-        let public_key = u.arbitrary()?;
+        let name = u.arbitrary()?;
         let signature = u.arbitrary()?;
 
         Ok(Self {
             ingress,
             timestamp,
-            public_key,
+            name,
             signature,
         })
     }
@@ -718,7 +718,7 @@ impl<N: Array, S: 'static> Myself<N, S> {
         Some(Info {
             ingress: self.ingress.clone(),
             timestamp: self.timestamp,
-            public_key: self.name.clone(),
+            name: self.name.clone(),
             signature,
         })
     }
@@ -731,7 +731,7 @@ impl<N: Array, S: 'static> Myself<N, S> {
         Some(NamedInfo {
             ingress: self.ingress.clone(),
             timestamp: self.timestamp,
-            public_key: self.name.clone(),
+            name: self.name.clone(),
             scheme,
             signature,
         })
@@ -970,7 +970,7 @@ impl<U: Upgrader> InfoVerifier<U> {
         // for selecting a random subset of peers when there are too many) and allow
         // for duplicates (no need to create an additional set to check this)
         for info in infos {
-            self.check(clock, &info.public_key, info.timestamp)?;
+            self.check(clock, &info.name, info.timestamp)?;
             self.verify_keyed_info(info)?;
         }
         Ok(())
@@ -1023,20 +1023,20 @@ impl<U: Upgrader> InfoVerifier<U> {
 
         let mut verified = Vec::new();
         for info in peers.named {
-            self.check(clock, &info.public_key, info.timestamp)?;
+            self.check(clock, &info.name, info.timestamp)?;
 
             // The set covers a record only if it names its peer under a suite of the record's
             // scheme byte.
-            let Some(suite) = set.get(&info.public_key) else {
+            let Some(suite) = set.get(&info.name) else {
                 return Err(Error::Uncovered);
             };
             if self.handshake.scheme(suite) != Some(info.scheme) {
                 return Err(Error::InvalidSignature);
             }
             let message =
-                NamedInfo::payload(&info.public_key, &info.ingress, info.timestamp, info.scheme);
+                NamedInfo::payload(&info.name, &info.ingress, info.timestamp, info.scheme);
             if !self.handshake.verify(
-                &info.public_key,
+                &info.name,
                 suite,
                 &self.named_namespace,
                 message.as_ref(),
@@ -1052,14 +1052,14 @@ impl<U: Upgrader> InfoVerifier<U> {
     /// Validate a legacy `Greeting` under the connection's `suite`.
     ///
     /// Rejects the greeting unless `suite` uses legacy keyed records and the signature verifies
-    /// under the key `info.public_key` itself is.
+    /// under the key `info.name` encodes.
     pub fn validate_keyed_greeting(
         &self,
         clock: &impl Clock,
         info: &Info<U::Name>,
         suite: &U::Suite,
     ) -> Result<(), Error> {
-        self.check(clock, &info.public_key, info.timestamp)?;
+        self.check(clock, &info.name, info.timestamp)?;
         if self.handshake.scheme(suite).is_some() {
             return Err(Error::InvalidSignature);
         }
@@ -1070,7 +1070,7 @@ impl<U: Upgrader> InfoVerifier<U> {
     fn verify_keyed_info(&self, info: &Info<U::Name>) -> Result<(), Error> {
         let message = (info.ingress.clone(), info.timestamp).encode();
         if !self.handshake.verify_keyed(
-            &info.public_key,
+            &info.name,
             &self.ip_namespace,
             &message,
             info.signature.0.as_ref(),
@@ -1090,14 +1090,13 @@ impl<U: Upgrader> InfoVerifier<U> {
         info: &NamedInfo<U::Name>,
         suite: &U::Suite,
     ) -> Result<(), Error> {
-        self.check(clock, &info.public_key, info.timestamp)?;
+        self.check(clock, &info.name, info.timestamp)?;
         if self.handshake.scheme(suite) != Some(info.scheme) {
             return Err(Error::InvalidSignature);
         }
-        let message =
-            NamedInfo::payload(&info.public_key, &info.ingress, info.timestamp, info.scheme);
+        let message = NamedInfo::payload(&info.name, &info.ingress, info.timestamp, info.scheme);
         if !self.handshake.verify(
-            &info.public_key,
+            &info.name,
             suite,
             &self.named_namespace,
             message.as_ref(),
@@ -1109,9 +1108,9 @@ impl<U: Upgrader> InfoVerifier<U> {
     }
 
     /// Checks that the information is not about the verifier and is not from the future.
-    fn check(&self, clock: &impl Clock, public_key: &U::Name, timestamp: u64) -> Result<(), Error> {
+    fn check(&self, clock: &impl Clock, name: &U::Name, timestamp: u64) -> Result<(), Error> {
         // Check if peer is us
-        if *public_key == self.me {
+        if *name == self.me {
             return Err(Error::ReceivedSelf);
         }
 
@@ -1184,7 +1183,7 @@ mod tests {
         let message = (info.ingress.clone(), info.timestamp).encode();
         Records::verify_keyed(
             upgrader,
-            &info.public_key,
+            &info.name,
             NAMESPACE,
             &message,
             info.signature.0.as_ref(),
@@ -1196,7 +1195,7 @@ mod tests {
         Info {
             ingress: Ingress::Socket(SocketAddr::from(([127, 0, 0, 1], 8080))),
             timestamp: 1234567890,
-            public_key: signer.public_key(),
+            name: signer.public_key(),
             signature: signer.sign(NAMESPACE, &[1, 2, 3, 4, 5]),
         }
     }
@@ -1246,7 +1245,7 @@ mod tests {
         for (original, decoded) in original.iter().zip(decoded.iter()) {
             assert_eq!(original.ingress, decoded.ingress);
             assert_eq!(original.timestamp, decoded.timestamp);
-            assert_eq!(original.public_key, decoded.public_key);
+            assert_eq!(original.name, decoded.name);
             assert_eq!(original.signature, decoded.signature);
         }
 
@@ -1285,7 +1284,7 @@ mod tests {
         };
         assert_eq!(original.ingress, decoded.ingress);
         assert_eq!(original.timestamp, decoded.timestamp);
-        assert_eq!(original.public_key, decoded.public_key);
+        assert_eq!(original.name, decoded.name);
         assert_eq!(original.signature, decoded.signature);
 
         // Test NamedGreeting
@@ -1321,7 +1320,7 @@ mod tests {
         for (a, b) in original.iter().zip(decoded.iter()) {
             assert_eq!(a.ingress, b.ingress);
             assert_eq!(a.timestamp, b.timestamp);
-            assert_eq!(a.public_key, b.public_key);
+            assert_eq!(a.name, b.name);
             assert_eq!(a.signature, b.signature);
         }
 
@@ -1809,7 +1808,7 @@ mod tests {
 
             assert_eq!(peer.ingress, dns_ingress);
             assert_eq!(peer.timestamp, timestamp);
-            assert_eq!(peer.public_key, signer.public_key());
+            assert_eq!(peer.name, signer.public_key());
             assert!(verify_keyed(&upgrader(signer), &peer));
         });
     }
@@ -1836,7 +1835,7 @@ mod tests {
 
             assert_eq!(decoded.ingress, dns_ingress);
             assert_eq!(decoded.timestamp, timestamp);
-            assert_eq!(decoded.public_key, original.public_key);
+            assert_eq!(decoded.name, original.name);
             assert_eq!(decoded.signature, original.signature);
             assert!(verify_keyed(&upgrader(signer), &decoded));
         });
@@ -2131,13 +2130,13 @@ mod tests {
             assert!(matches!(err, Error::Uncovered));
 
             // Transplanting second's signature onto name_1 (even with the same key registered!)
-            // fails because the signature binds public_key.
+            // fails because the signature binds the name.
             track(vec![
                 (name_1.clone(), named_suite(&ml_dsa_2, 1)),
                 (name_2.clone(), named_suite(&ml_dsa_2, 1)),
             ]);
             let mut transplanted = second.clone();
-            transplanted.public_key = name_1;
+            transplanted.name = name_1;
             let err = verifier
                 .validate_named_peers(
                     &context,

@@ -481,7 +481,7 @@ mod tests {
         Info {
             ingress,
             timestamp,
-            public_key: peer_info_pk,
+            name: peer_info_pk,
             signature: types::RawSignature(signature.encode().into()),
         }
     }
@@ -595,10 +595,10 @@ mod tests {
             let types::Signed::Keyed(tracker_info) = tracker_info else {
                 panic!("expected keyed greeting");
             };
-            assert_eq!(tracker_info.public_key, tracker_pk);
+            assert_eq!(tracker_info.name, tracker_pk);
             assert_eq!(tracker_info.ingress, cfg.myself.ingress);
             assert!(cfg.myself.keys.verify_keyed(
-                &tracker_info.public_key,
+                &tracker_info.name,
                 &ip_namespace,
                 &(tracker_info.ingress.clone(), tracker_info.timestamp).encode(),
                 tracker_info.signature.0.as_ref(),
@@ -1075,7 +1075,7 @@ mod tests {
                 Some(peer::Message::Peers(received_peers_info)) => {
                     assert_eq!(received_peers_info.len(), 1);
                     let received_pk2_info = &received_peers_info[0];
-                    assert_eq!(received_pk2_info.public_key, pk2);
+                    assert_eq!(received_pk2_info.name, pk2);
                     assert_eq!(received_pk2_info.ingress, Ingress::Socket(pk2_addr));
                     assert_eq!(received_pk2_info.timestamp, pk2_timestamp);
                 }
@@ -1156,7 +1156,7 @@ mod tests {
                 Some(peer::Message::Peers(received_peers_info)) => {
                     assert_eq!(received_peers_info.len(), 1);
                     let received_pk2_info = &received_peers_info[0];
-                    assert_eq!(received_pk2_info.public_key, pk2);
+                    assert_eq!(received_pk2_info.name, pk2);
                     assert_eq!(received_pk2_info.timestamp, ts_new);
                 }
                 _ => panic!("pk1 did not receive Info as expected"),
@@ -1525,7 +1525,7 @@ mod tests {
             match peer_receiver1.recv().await {
                 Some(peer::Message::Peers(infos)) => {
                     assert_eq!(infos.len(), 1, "Expected 1 Info (for peer1)");
-                    assert_eq!(infos[0].public_key, peer1_pk);
+                    assert_eq!(infos[0].name, peer1_pk);
                     assert_eq!(infos[0].ingress, peer1_addr.into());
                 }
                 _ => panic!("Expected Peers message from tracker"),
@@ -1636,7 +1636,7 @@ mod tests {
                     panic!("expected Peers reply");
                 };
                 assert_eq!(reply.len(), 1);
-                seen.insert(reply[0].public_key.clone());
+                seen.insert(reply[0].name.clone());
             }
             for expected in [&tracker_pk, &peer2_pk, &peer3_pk] {
                 assert!(seen.contains(expected), "{expected:?} was never sampled");
@@ -2489,7 +2489,7 @@ mod tests {
                 let theirs: Vec<_> = peers
                     .named
                     .iter()
-                    .filter(|named| named.public_key == pk)
+                    .filter(|named| named.name == pk)
                     .collect();
                 assert_eq!(theirs, [&info]);
                 assert!(peers.named.iter().all(|named| named.scheme == scheme));

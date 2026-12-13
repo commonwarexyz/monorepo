@@ -125,7 +125,7 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
             return false;
         }
         if !self.accepts(&suite) {
-            let peer = info.public_key();
+            let peer = info.name();
             trace!(?peer, "peer discovery under a suite no longer accepted");
             return false;
         }
@@ -136,7 +136,7 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
             let existing_ts = prev.timestamp();
             let incoming_ts = info.timestamp();
             if existing_ts >= incoming_ts {
-                let peer = info.public_key();
+                let peer = info.name();
                 trace!(
                     ?peer,
                     ?existing_ts,
@@ -640,7 +640,7 @@ mod tests {
             (Signed::Keyed(a), Signed::Keyed(b)) => {
                 a.ingress == b.ingress
                     && a.timestamp == b.timestamp
-                    && a.public_key == b.public_key
+                    && a.name == b.name
                     && a.signature == b.signature
             }
             (Signed::Named(a), Signed::Named(b)) => a == b,

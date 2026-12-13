@@ -248,8 +248,8 @@ where
                             greeting_received = true;
 
                             // Verify the greeting is from the expected peer
-                            if info.public_key != peer {
-                                debug!(?peer, greeting_name = ?info.public_key, "greeting peer name mismatch");
+                            if info.name != peer {
+                                debug!(?peer, greeting_name = ?info.name, "greeting peer name mismatch");
                                 return Err(Error::GreetingMismatch);
                             }
 
@@ -270,8 +270,8 @@ where
                             greeting_received = true;
 
                             // Verify the greeting is from the expected peer
-                            if info.public_key != peer {
-                                debug!(?peer, greeting_name = ?info.public_key, "greeting peer name mismatch");
+                            if info.name != peer {
+                                debug!(?peer, greeting_name = ?info.name, "greeting peer name mismatch");
                                 return Err(Error::GreetingMismatch);
                             }
 
@@ -815,7 +815,7 @@ mod tests {
     /// Checks that a greeting that names another key, or whose signature does not verify, ends
     /// the connection with its error.
     #[rstest]
-    #[case::public_key_mismatch(true)]
+    #[case::name_mismatch(true)]
     #[case::invalid_signature(false)]
     fn test_invalid_greeting_returns_error(#[case] mismatch: bool) {
         let executor = deterministic::Runner::default();
@@ -912,7 +912,7 @@ mod tests {
                 |namespace, message| sign(&signer, namespace, message),
             );
             if mismatch {
-                wrong_greeting.public_key = wrong_pk;
+                wrong_greeting.name = wrong_pk;
             } else {
                 wrong_greeting.timestamp += 1;
             }
@@ -1468,7 +1468,7 @@ mod tests {
         let [keyed] = keyed else {
             panic!("expected one record, got {}", keyed.len());
         };
-        assert_eq!(keyed.public_key, info.public_key);
+        assert_eq!(keyed.name, info.name);
         assert_eq!(keyed.timestamp, info.timestamp);
         assert_eq!(keyed.signature, info.signature);
     }

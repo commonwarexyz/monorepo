@@ -280,11 +280,11 @@
 //! Each legacy `Info` contains:
 //! - `ingress`: The [`Ingress`](crate::Ingress) of the peer, a socket address or a DNS name.
 //! - `timestamp`: A `u64` timestamp indicating when the address was attested.
-//! - `public_key`: The peer's name.
+//! - `name`: The peer's name.
 //! - `signature`: Fixed-width signature over `(ingress, timestamp)` read from the name's key type.
 //!
 //! Each named `NamedInfo` adds a 1-byte `scheme` tag and a length-prefixed `signature` over
-//! `(public_key, ingress, timestamp, scheme)` in a domain-separated namespace.
+//! `(name, ingress, timestamp, scheme)` in a domain-separated namespace.
 //!
 //! If the receiver doesn't know any addresses the sender is unaware of, it sends no response. The
 //! received `BitVec` implicitly acts as a "pong".
@@ -3697,7 +3697,7 @@ mod tests {
             let message = (info.ingress.clone(), info.timestamp).encode();
             Records::verify(
                 handshake,
-                &info.public_key,
+                &info.name,
                 &suite,
                 GOSSIP_NAMESPACE,
                 &message,

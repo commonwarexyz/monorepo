@@ -381,7 +381,7 @@ mod tests {
             let peer_info = Info {
                 ingress: address.into(),
                 timestamp,
-                public_key: peer.clone(),
+                name: peer.clone(),
                 signature: peer_sig,
             };
             assert!(
@@ -413,7 +413,7 @@ mod tests {
             let crate::authenticated::discovery::types::Signed::Keyed(greeting) = greeting else {
                 panic!("expected keyed greeting");
             };
-            assert_eq!(greeting.public_key, local);
+            assert_eq!(greeting.name, local);
             assert_eq!(greeting.ingress, address.into());
             assert_eq!(greeting.timestamp, timestamp);
             assert_eq!(

@@ -280,7 +280,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
             // It is not safe to rate limit how many times this can happen
             // over some interval because a malicious peer may just replay
             // old IPs to prevent us from propagating a new one.
-            let peer = info.public_key().clone();
+            let peer = info.name().clone();
             let Some(record) = self.peers.get_mut(&peer) else {
                 continue;
             };
@@ -303,7 +303,7 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
     /// with no such suite is dropped.
     pub fn update_keyed(&mut self, infos: Vec<types::Info<N>>) {
         for info in infos {
-            let peer = info.public_key.clone();
+            let peer = info.name.clone();
             let Some(record) = self.peers.get_mut(&peer) else {
                 continue;
             };
@@ -2334,7 +2334,7 @@ mod tests {
                 "Should only have info for unblocked connected peer"
             );
             assert_eq!(
-                *infos[0].public_key(),
+                *infos[0].name(),
                 peer_pk_2,
                 "Returned info should be for peer 2"
             );
@@ -3850,13 +3850,13 @@ mod tests {
                     return false;
                 }
                 let msg = types::NamedInfo::payload(
-                    &info.public_key,
+                    &info.name,
                     &info.ingress,
                     info.timestamp,
                     info.scheme,
                 );
                 keys.verify(
-                    &info.public_key,
+                    &info.name,
                     &suite,
                     &types::named_namespace(NAMESPACE),
                     msg.as_ref(),
