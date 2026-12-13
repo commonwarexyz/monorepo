@@ -2,7 +2,7 @@
 
 use super::*;
 use bytes::BufMut;
-use commonware_actor::Feedback;
+use commonware_actor::{Feedback, mailbox::new as channel};
 use commonware_codec::{
     Buf, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt as _, Write,
 };
@@ -709,6 +709,105 @@ fn certificate(
         .map(|scheme| Ack::sign(scheme, Epoch::zero(), item.clone()).unwrap())
         .collect::<Vec<_>>();
     Certificate::from_acks(&schemes[0], non_empty![@acks.iter()], &Sequential).unwrap()
+}
+
+#[test]
+fn overflow_preserves_input_order_and_skips_abandoned_reads() {
+    deterministic::Runner::default().start(|context| async move {
+        let (inputs, mut pending) = channel(context.child("inputs"), NZUsize!(1));
+        for index in 1..=3 {
+            let (finalized, _) = input(index, index);
+            let feedback = inputs.enqueue(mailbox::Input(finalized));
+            let expected = if index == 1 {
+                Feedback::Ok
+            } else {
+                Feedback::Backoff
+            };
+            assert_eq!(feedback, expected);
+        }
+        for index in 1..=3 {
+            let mailbox::Input(next) = pending.try_recv().unwrap();
+            assert_eq!(next.index, OutputIndex::new(index));
+        }
+        assert!(pending.try_recv().is_err());
+
+        let (requests, mut queued) = channel(context.child("requests"), NZUsize!(1));
+        let chain = TestMailbox::new(requests.clone(), NZUsize!(1), Epoch::zero());
+        chain.prune(OutputIndex::new(1)).await.unwrap();
+        let (response, abandoned) = commonware_utils::channel::oneshot::channel();
+        drop(abandoned);
+        let cancelled = mailbox::Message::Block {
+            height: Height::zero(),
+            response,
+        };
+        assert_eq!(requests.enqueue(cancelled), Feedback::Backoff);
+        let mut live = std::pin::pin!(chain.block_at(Height::new(2)));
+        assert!(live.as_mut().now_or_never().is_none());
+        chain.prune(OutputIndex::new(3)).await.unwrap();
+        assert!(matches!(
+            queued.try_recv(),
+            Ok(mailbox::Message::Prune { below }) if below == Height::new(1)
+        ));
+        let mailbox::Message::Block { height, response } = queued.try_recv().unwrap() else {
+            panic!("the live read follows the first prune");
+        };
+        assert_eq!(height, Height::new(2));
+        assert!(response.send(None).is_ok());
+        assert!(live.await.is_none());
+        assert!(matches!(
+            queued.try_recv(),
+            Ok(mailbox::Message::Prune { below }) if below == Height::new(3)
+        ));
+        assert!(queued.try_recv().is_err());
+        drop(queued);
+        assert!(matches!(
+            chain.prune(OutputIndex::new(4)).await,
+            Err(Stopped)
+        ));
+    });
+}
+
+#[test]
+fn checkpoint_clones_share_the_newest_certificate_and_ignore_unrepresentable_heights() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let parts = Parts::default();
+        let (_executor, mut inbox, mailbox) = parts.start(&context).await;
+        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
+        let mut reporter = checkpoints.clone();
+        let mut first = inbox.clone();
+        report(&mut first, &[(1, 1), (2, 1)]);
+        report(&mut inbox, &[(3, 1)]);
+        until(&context, || parts.consumer.heights().len() == 3).await;
+        let newest = certificate(&mut context, 1, parts.consumer.block(3).digest());
+        let older = certificate(&mut context, 0, parts.consumer.block(1).digest());
+        assert_eq!(
+            reporter.report(Activity::Certified(newest.clone())),
+            Feedback::Ok
+        );
+        assert_eq!(checkpoints.latest().unwrap().item, newest.item);
+        assert_eq!(checkpoints.report(Activity::Certified(older)), Feedback::Ok);
+        assert_eq!(reporter.latest().unwrap().item, newest.item);
+
+        // (checkpoint + 1) fits, but multiplying it by the interval overflows.
+        let out_of_range = u64::MAX / 2;
+        let height = Height::new(out_of_range);
+        let digest = parts.consumer.block(3).digest();
+        assert!(checkpoints.propose(height).await.await.is_err());
+        assert!(checkpoints.verify(height, digest).await.await.is_err());
+        let invalid = certificate(&mut context, out_of_range, digest);
+        assert_eq!(reporter.report(Activity::Tip(height)), Feedback::Ok);
+        assert_eq!(
+            reporter.report(Activity::Diverged(invalid.item.clone())),
+            Feedback::Ok
+        );
+        assert_eq!(reporter.report(Activity::Certified(invalid)), Feedback::Ok);
+        assert_eq!(checkpoints.latest().unwrap().item, newest.item);
+        // This read follows all reports and confirms that no divergence stopped the executor.
+        assert_eq!(
+            mailbox.block_at(Height::new(3)).await.unwrap().digest(),
+            digest
+        );
+    });
 }
 
 #[test]
