@@ -896,6 +896,22 @@ fn control_overflow_drains_trailing_retention_and_resumes_after_backpressure() {
             proof: floor.clone(),
         },
     );
+    // Only the highest certificate per chain should survive a blocked drain.
+    let first_chain = ChainId::new(0);
+    let second_chain = ChainId::new(1);
+    for (chain, height) in [
+        (first_chain, 3),
+        (second_chain, 4),
+        (first_chain, 5),
+        (first_chain, 4),
+    ] {
+        Message::handle(
+            &mut overflow,
+            Message::RetainCertificate {
+                certificate: committee.da_certificate(header_at(&committee, chain, height)),
+            },
+        );
+    }
     assert!(!overflow.is_empty());
 
     // Accept one message per drain, so every chunk resumes where the last drain stopped and the
@@ -921,11 +937,15 @@ fn control_overflow_drains_trailing_retention_and_resumes_after_backpressure() {
             Message::Prune { through },
             Message::Retain { proof: retained_floor },
             Message::Retain { proof: second },
+            Message::RetainCertificate { certificate: a },
+            Message::RetainCertificate { certificate: b },
         ] if *first == early
             && *cancelled == job
             && *through == View::new(9)
             && *retained_floor == floor
             && *second == late
+            && *a.header() == header_at(&committee, first_chain, 5)
+            && *b.header() == header_at(&committee, second_chain, 4)
     ));
 }
 
