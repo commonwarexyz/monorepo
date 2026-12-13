@@ -1,3 +1,6 @@
+//! Measures the cost of cloning a certificate to forward it while retaining the original.
+//! Varying the committee size shows how that cost scales with the number of signatures.
+
 use bytes::Bytes;
 use commonware_bench::Inputs;
 use commonware_cryptography::{
@@ -12,7 +15,10 @@ use commonware_utils::{Faults, N3f1, TryCollect, non_empty, ordered::Set};
 use criterion::{Criterion, criterion_group};
 use std::hint::black_box;
 
+/// Signing domain reserved for the certificate clone benchmark.
 const NAMESPACE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_ED25519_CERTIFICATE_CLONE";
+
+/// The quorum signs one fixed message so all votes attest to the same subject.
 const MESSAGE: &[u8] = b"hello";
 
 #[derive(Clone, Debug)]
@@ -32,6 +38,8 @@ impl Subject for BenchSubject {
 
 impl_certificate_ed25519!(BenchSubject, Vec<u8>, N3f1);
 
+/// For each committee of `3f + 1` participants, use the minimum quorum of `2f + 1` votes.
+/// Smoke uses the smallest committee that tolerates one fault to limit key generation.
 fn sizes() -> &'static [u32] {
     match Inputs::current() {
         Inputs::Smoke => &[4],
@@ -42,6 +50,7 @@ fn sizes() -> &'static [u32] {
 
 fn bench_certificate_clone(c: &mut Criterion) {
     for &n in sizes() {
+        // Assemble once at the quorum threshold for this committee size.
         let private_keys: Vec<_> = (0..n)
             .map(|i| PrivateKey::from_seed(u64::from(i)))
             .collect();
@@ -66,6 +75,8 @@ fn bench_certificate_clone(c: &mut Criterion) {
             .assemble(non_empty![@attestations], &Sequential)
             .unwrap();
 
+        // Each iteration times cloning and dropping one handle. The original keeps the
+        // payload alive throughout the run.
         c.bench_function(&format!("{}/n={n}", module_path!()), |b| {
             b.iter(|| black_box(black_box(&certificate).clone()));
         });
