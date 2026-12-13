@@ -4,6 +4,8 @@ use criterion::criterion_main;
 mod batch_verify;
 mod batch_verify_same_message;
 mod batch_verify_same_signer;
+mod certificate_assemble;
+mod certificate_clone;
 mod signature_generation;
 mod signature_verification;
 
@@ -16,4 +18,6 @@ criterion_main!(
     batch_verify_same_message::benches,
     batch_verify_same_signer::benches,
     batch_verify::benches,
+    certificate_clone::benches,
+    certificate_assemble::benches,
 );

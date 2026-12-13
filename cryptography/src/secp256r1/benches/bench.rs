@@ -1,6 +1,8 @@
 use commonware_allocator::mimalloc;
 use criterion::criterion_main;
 
+mod certificate_assemble;
+mod certificate_clone;
 mod signature_generation;
 mod signature_verification;
 
@@ -9,5 +11,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DE
 
 criterion_main!(
     signature_generation::benches,
-    signature_verification::benches
+    signature_verification::benches,
+    certificate_clone::benches,
+    certificate_assemble::benches,
 );
