@@ -582,4 +582,142 @@ structure formal.environment.model.quorum.MatchingWitness where
   admitted_at : Std.U64
   finalize_at : Std.U64
 
+/-- [commonware_verification_simplex::impl_spec::Position]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 15:0-19:1 -/
+@[discriminant isize]
+inductive impl_spec.Position where
+| Missing : impl_spec.Position
+| Found : Std.U64 → Std.U64 → impl_spec.Position
+| Next : Std.Usize → Std.U64 → impl_spec.Position
+
+/-- [commonware_verification_simplex::impl_spec::Parameters]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 76:0-83:1
+    Visibility: public -/
+structure impl_spec.Parameters where
+  floor : Std.U64
+  participants : Std.U64
+  polynomial : Std.U64
+  «namespace» : Std.U64
+  elector_v1 : Bool
+  deferred : Bool
+
+/-- [commonware_verification_simplex::impl_spec::Entry]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 87:0-96:1
+    Visibility: public -/
+structure impl_spec.Entry where
+  floor : Std.U64
+  participants : Std.U64
+  polynomial : Std.U64
+  «namespace» : Std.U64
+  timestamp : Std.U64
+  elector_activation : Std.U64
+  deferred_activation : Std.U64
+  deferred_override : Option Bool
+
+/-- [commonware_verification_simplex::impl_spec::Authority]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 119:0-123:1
+    Visibility: public -/
+structure impl_spec.Authority where
+  epoch : Std.U64
+  key : Std.U64
+  capability : Std.U8
+
+/-- [commonware_verification_simplex::impl_spec::Authorization]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 127:0-131:1
+    Visibility: public -/
+structure impl_spec.Authorization where
+  issuer : Std.U64
+  epoch : Std.U64
+  next_key : Std.U64
+
+/-- [commonware_verification_simplex::impl_spec::Checkpoint]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 158:0-163:1
+    Visibility: public -/
+structure impl_spec.Checkpoint where
+  anchor_epoch : Std.U64
+  anchor_key : Std.U64
+  tip_epoch : Std.U64
+  tip_key : Std.U64
+
+/-- [commonware_verification_simplex::impl_spec::Verification]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 179:0-182:1
+    Visibility: public -/
+structure impl_spec.Verification where
+  transcript : Std.U64
+  accepted : Bool
+
+/-- Trait declaration: [commonware_verification_simplex::impl_spec::CertificateCheck]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 186:0-188:1
+    Visibility: public -/
+structure impl_spec.CertificateCheck (Self : Type _) where
+  verifies : Self → Std.U64 → RustM Bool
+
+/-- [commonware_verification_simplex::impl_spec::VoteWitness]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 198:0-202:1
+    Visibility: public -/
+structure impl_spec.VoteWitness where
+  subject : Std.U64
+  finalized : Bool
+  «at» : Std.U64
+
+/-- [commonware_verification_simplex::impl_spec::Completion]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 205:0-209:1
+    Visibility: public -/
+structure impl_spec.Completion where
+  subject : Std.U64
+  accepted : Bool
+  «at» : Std.U64
+
+/-- [commonware_verification_simplex::impl_spec::Persistence]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 261:0-268:1
+    Visibility: public -/
+structure impl_spec.Persistence where
+  height : Std.U64
+  hash : Std.U64
+  durable_height : Std.U64
+  canonical_hash : Std.U64
+  persisted_at : Std.U64
+  acknowledged_at : Std.U64
+
+/-- [commonware_verification_simplex::impl_spec::ReopenedFloor]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 279:0-286:1
+    Visibility: public -/
+structure impl_spec.ReopenedFloor where
+  height : Std.U64
+  hash : Std.U64
+  floor_at : Std.U64
+  crash_at : Std.U64
+  durable_height : Std.U64
+  canonical_hash : Std.U64
+
+/-- [commonware_verification_simplex::impl_spec::CertifiedBlock]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 301:0-308:1
+    Visibility: public -/
+structure impl_spec.CertifiedBlock where
+  verified : Bool
+  certificate_epoch : Std.U64
+  block_epoch : Option Std.U64
+  commitment : Std.U64
+  body_commitment : Std.U64
+  hash : Std.U64
+
+/-- [commonware_verification_simplex::impl_spec::SyncedPair]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 312:0-317:1
+    Visibility: public -/
+structure impl_spec.SyncedPair where
+  commitment : Std.U64
+  block_hash : Std.U64
+  block_at : Std.U64
+  certificate_at : Std.U64
+
+/-- [commonware_verification_simplex::impl_spec::Timing]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 369:0-375:1
+    Visibility: public -/
+structure impl_spec.Timing where
+  leader : Std.U64
+  certify : Std.U64
+  retry : Std.U64
+  skip : Std.U64
+  retention : Std.U64
+
 end commonware_verification_simplex

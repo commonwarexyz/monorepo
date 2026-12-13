@@ -1,4 +1,5 @@
 import CommonwareSimplex.Holds
+import CommonwareSimplex.Interfaces
 
 /-! # Simplex verification
 
@@ -39,3 +40,28 @@ info: 'CommonwareSimplex.accepted_certificate_epoch' depends on axioms: [propext
 -/
 #guard_msgs (whitespace := lax) in
 #print axioms CommonwareSimplex.accepted_certificate_epoch
+
+/--
+info: checked the claims [catch_up_deadline,
+ crash_frontier_safety,
+ epoch_parameter_agreement,
+ follower_forkchoice,
+ frame_admissibility,
+ mode_validity,
+ multi_epoch_consistency,
+ restart_authority,
+ retention_covers_lag,
+ scheme_upgrade_integrity,
+ sign_verify_agreement,
+ timing_admissibility,
+ verification_verdicts]
+of commonware_verification_simplex.impl_spec.guarantees
+-/
+#guard_msgs (whitespace := lax) in
+#check_claims commonware_verification_simplex.impl_spec.guarantees
+
+/--
+info: 'CommonwareSimplex.InterfaceProof.serviced_rounds_reach_target' depends on axioms: [propext, Classical.choice, Quot.sound]
+-/
+#guard_msgs (whitespace := lax) in
+#print axioms CommonwareSimplex.InterfaceProof.serviced_rounds_reach_target

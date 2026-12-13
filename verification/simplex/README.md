@@ -50,6 +50,27 @@ The claims appear in this order in the Rust source.
 | 21 | [`finalize_other_notarized_subject`](../../consensus/src/simplex/formal/claims.rs#L590) | Certificate-first replay allows finalization of the certified proposal despite a local notarize for another subject. | Liveness |
 | 22 | [`sync_releases_publication`](../../consensus/src/simplex/formal/claims.rs#L612) | Successful sync releases the publication guard. | Liveness |
 
+## Implementor interface
+
+[impl-spec.rs](../../consensus/src/simplex/formal/impl-spec.rs) defines executable
+assume-guarantee contracts. A client extracts a claim over its **actual inputs and
+successful events** that discharges the relevant premise. Calling an implication
+that returns true on an inapplicable input is insufficient. Bind equality labels
+to the full concrete values; compare times only within the corresponding causal
+history. [Interfaces.lean](lean/CommonwareSimplex/Interfaces.lean) proves the
+consequences for the extracted functions.
+
+| Goal | Commonware guarantee | Evidence the implementor supplies |
+| --- | --- | --- |
+| Multi-epoch consistency | At any shared output index above genesis, `epoch_outputs_at` returns equal payloads when it returns a pair. The lookup walks ordinary rotating histories and reuses single-epoch output agreement. | Bind each real observation to a returned element. Supply consecutive authenticated epochs, their committees and trusted genesis, full closed segments including the authenticated boundary, and a common payload-to-execution interpretation. The single-epoch evaluator stops at each observer’s first represented finalization. Real publication, replay and execution ancestry must refine these segments. Independently timed prefixes may have different lengths in the final segment. |
+| Epoch parameter agreement | Two engines satisfying `Entry::binds_engine` on the same boundary and policy agree on all six parameters. | Bind the full floor, ordered participants, polynomial and timestamp to the authenticated boundary. Use the same namespace, activation schedule and effective override, and check the actual installed configuration. The application selector describes standard inline/deferred mode. |
+| Scheme upgrades and startup | `Authority::allows` preserves a key on same-epoch upgrades or advances exactly one authenticated rotation. `Checkpoint::permits_restart` constrains reinstalling a trusted key. | Establish provenance from the configured anchor, including all authenticated DKG transitions to any checkpoint. A fallback hit or historical bootstrap exception supplies no fresh authority. Prove capability monotonicity if required of the provider. |
+| Sign/verify and application modes | Full and identity-only verifiers that refine the same honest reference certificate accept the same transcript. Inline and deferred witness gates bind fresh finality to an earlier positive application verdict. An unavailable verifier abstains. | Prove honest threshold assembly, crypto round trip, complete transcript and vote attribution. Bind proposal/parent/state, clock and DKG context to the same deterministic verdict. Show honest build validity and eventual availability separately. |
+| Epoch-height binding | The admitted certificate's epoch is the fixed-height quotient with a representable last height. | [Existing Tempo implementation](#certificate-ingestion-across-fixed-epochs) discharges the Rust guard for live RPC and archive-tip admission. Other ingress paths need their own evidence. |
+| Crash and persistence | An acknowledged floor bound to a matching canonical receipt remains covered and has the same hash on successful reopen. | Establish event ordering, the real masked durable frontier, ancestry at the queried height, WAL replay and recovery of acknowledged writes. Check restart at partial-write cuts. |
+| Follower forkchoice | A target authorized by the epoch verifier and a matched pair of completed syncs is submitted only after both syncs. | Check those witnesses at every actual submission. Ordinary Marshal Tip delivery may precede both syncs; the stronger premise is open for that path. |
+| Catch-up and configuration | Completed service rounds reach a fixed target within the initial epoch gap. Finite checks cover retention cutoffs, timeout inequalities, and sender/receiver/transport frame bounds including the mux prefix. | Establish fair and authenticated successor fetch/installation, pending-ack service and repair beyond retention. Prove actual codec bounds and positivity of the configured leader/retry durations. Safety of admission alone implies no fair round occurs. |
+
 ## Certificate ingestion across fixed epochs
 
 [FixedEpocher::containing](../../consensus/src/types.rs) calls the

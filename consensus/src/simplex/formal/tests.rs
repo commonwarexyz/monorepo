@@ -414,3 +414,188 @@ fn implementor_contract_rejects_unbound_acceptance() {
     assert!(!admission_binds_epoch(true, None, 0));
     assert!(admission_binds_epoch(false, None, 0));
 }
+
+#[test]
+fn epoch_outputs_cross_only_a_matching_closed_boundary() {
+    use crate::impl_spec::epoch_outputs_at;
+    let segment = |floor, payload| {
+        let build = proposal(0, floor, payload, 10, true, true);
+        let observation = || Observation {
+            at: 15,
+            entries: vec![Output {
+                view: 1,
+                parent: 0,
+                payload,
+            }],
+        };
+        inputs::CausalRotatingPrefix {
+            n: 4,
+            rows: vec![round(Some(build), Some(build), 10)],
+            floor: 0,
+            payload: floor,
+            left: observation(),
+            right: observation(),
+        }
+    };
+    let mut epochs = [segment(99, 7), segment(7, 11)];
+    assert_eq!(epoch_outputs_at(99, &epochs, 0), Some((7, 7)));
+    assert_eq!(epoch_outputs_at(99, &epochs, 1), Some((11, 11)));
+    assert_eq!(epoch_outputs_at(99, &epochs, 2), None);
+    epochs[1].payload = 42;
+    assert_eq!(epoch_outputs_at(99, &epochs, 1), None);
+    epochs[1].payload = 7;
+    epochs[0].right.entries.clear();
+    assert_eq!(epoch_outputs_at(99, &epochs, 1), None);
+}
+
+#[test]
+fn interface_evidence_rejects_mismatched_inputs() {
+    use crate::impl_spec::*;
+    let mut boundary = Entry {
+        floor: 1,
+        participants: 2,
+        polynomial: 3,
+        namespace: 4,
+        timestamp: 9,
+        elector_activation: 10,
+        deferred_activation: 9,
+        deferred_override: None,
+    };
+    let installed = boundary.parameters();
+    assert!(boundary.binds_engine(&installed));
+    assert!(installed.deferred && !installed.elector_v1);
+    boundary.deferred_override = Some(false);
+    assert!(!boundary.binds_engine(&installed));
+    boundary.deferred_override = None;
+    boundary.polynomial = 0;
+    assert!(!boundary.binds_engine(&installed));
+
+    let old = Authority {
+        epoch: 3,
+        key: 10,
+        capability: 1,
+    };
+    let mut new = Authority {
+        epoch: 3,
+        key: 10,
+        capability: 2,
+    };
+    assert!(old.allows(&new, None));
+    new.key = 11;
+    assert!(!old.allows(&new, None));
+    let proof = Authorization {
+        issuer: 10,
+        epoch: 3,
+        next_key: 11,
+    };
+    new.epoch = 4;
+    assert!(old.allows(&new, Some(&proof)));
+    new.epoch = 5;
+    assert!(!old.allows(&new, Some(&proof)));
+    let saved = Checkpoint {
+        anchor_epoch: 3,
+        anchor_key: 10,
+        tip_epoch: 4,
+        tip_key: 11,
+    };
+    assert!(!saved.permits_restart(&old, &new));
+    new.epoch = 4;
+    assert!(saved.permits_restart(&old, &new));
+
+    let check = Verification {
+        transcript: 12,
+        accepted: true,
+    };
+    struct Verify;
+    impl CertificateCheck for Verify {
+        fn verifies(&self, transcript: u64) -> bool {
+            transcript == 12
+        }
+    }
+    assert!(check.refines(&Verify));
+    assert!(
+        !Verification {
+            transcript: 13,
+            accepted: true
+        }
+        .refines(&Verify)
+    );
+    let vote = VoteWitness {
+        subject: 12,
+        finalized: true,
+        at: 10,
+    };
+    let mut completion = Completion {
+        subject: 12,
+        accepted: true,
+        at: 9,
+    };
+    assert!(vote.binds_completion(true, &completion));
+    assert!(!vote.binds_completion(false, &completion));
+    completion.at = 11;
+    assert!(!vote.binds_completion(true, &completion));
+    assert!(verdict_refines(false, true, None));
+    assert!(!verdict_refines(false, true, Some(false)));
+
+    let mut ack = Persistence {
+        height: 8,
+        hash: 1,
+        durable_height: 8,
+        canonical_hash: 1,
+        persisted_at: 4,
+        acknowledged_at: 5,
+    };
+    assert!(ack.permits_ack());
+    let mut restored = ReopenedFloor {
+        height: 8,
+        hash: 1,
+        floor_at: 5,
+        crash_at: 6,
+        durable_height: 8,
+        canonical_hash: 1,
+    };
+    assert!(restored.binds_receipt(&ack));
+    restored.canonical_hash = 2;
+    assert!(!restored.binds_receipt(&ack));
+    ack.durable_height = 7;
+    assert!(!ack.permits_ack());
+    let block = CertifiedBlock {
+        verified: true,
+        certificate_epoch: 2,
+        block_epoch: Some(2),
+        commitment: 10,
+        body_commitment: 10,
+        hash: 11,
+    };
+    let pair = SyncedPair {
+        commitment: 10,
+        block_hash: 11,
+        block_at: 3,
+        certificate_at: 5,
+    };
+    assert!(block.authorizes(11));
+    assert!(!block.authorizes(10));
+    assert!(!pair.available(&block, 4));
+    assert!(pair.available(&block, 5));
+    assert!(frame_bounds(
+        u32::MAX - 1,
+        1,
+        u32::MAX - 1,
+        u32::MAX,
+        u32::MAX,
+        u32::MAX
+    ));
+    assert!(!frame_bounds(
+        u32::MAX,
+        1,
+        u32::MAX,
+        u32::MAX,
+        u32::MAX,
+        u32::MAX
+    ));
+    assert!(!frame_bounds(8, 1, 8, 9, 8, 9));
+    assert!(services_boundary(u64::MAX - 1, u64::MAX, u64::MAX));
+    assert!(!services_boundary(5, 8, 5));
+    assert!(!services_boundary(5, 8, 7));
+    assert!(services_boundary(8, 8, 8));
+}

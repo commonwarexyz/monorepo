@@ -7561,8 +7561,314 @@ def formal.environment.model.quorum.matching_witness
           core.option.Option.Insts.CoreOpsTry_traitFromResidualOptionNever.from_residual
             formal.environment.model.quorum.MatchingWitness residual
 
+/-- [commonware_verification_simplex::impl_spec::position]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 21:0-45:1 -/
+def impl_spec.position
+  (epoch : formal.claims.inputs.CausalRotatingPrefix) (floor : Std.U64)
+  (offset : Std.Usize) :
+  RustM impl_spec.Position
+  := do
+  if epoch.payload != floor
+  then ok impl_spec.Position.Missing
+  else
+    if epoch.floor != 0#u64
+    then ok impl_spec.Position.Missing
+    else
+      let s := alloc.vec.Vec.deref epoch.rows
+      let b ←
+        formal.environment.model.history.outputs_admitted epoch.n s epoch.floor
+          epoch.payload epoch.left epoch.right
+      if b
+      then
+        let left := alloc.vec.Vec.deref epoch.left.entries
+        let right := alloc.vec.Vec.deref epoch.right.entries
+        let i := Slice.len left
+        if offset < i
+        then
+          let i1 := Slice.len right
+          if offset < i1
+          then
+            let o ← Slice.index_usize left offset
+            let o1 ← Slice.index_usize right offset
+            ok (impl_spec.Position.Found o.payload o1.payload)
+          else
+            let i2 := Slice.len left
+            let i3 := Slice.len right
+            if i2 != i3
+            then ok impl_spec.Position.Missing
+            else
+              let i4 := Slice.len left
+              if i4 = 0#usize
+              then ok impl_spec.Position.Missing
+              else
+                let i5 := Slice.len left
+                if offset < i5
+                then ok impl_spec.Position.Missing
+                else
+                  let i6 := Slice.len left
+                  let last ← i6 - 1#usize
+                  let i7 := Slice.len left
+                  let i8 ← offset - i7
+                  let o ← Slice.index_usize left last
+                  ok (impl_spec.Position.Next i8 o.payload)
+        else
+          let i1 := Slice.len left
+          let i2 := Slice.len right
+          if i1 != i2
+          then ok impl_spec.Position.Missing
+          else
+            let i3 := Slice.len left
+            if i3 = 0#usize
+            then ok impl_spec.Position.Missing
+            else
+              let i4 := Slice.len left
+              if offset < i4
+              then ok impl_spec.Position.Missing
+              else
+                let i5 := Slice.len left
+                let last ← i5 - 1#usize
+                let i6 := Slice.len left
+                let i7 ← offset - i6
+                let o ← Slice.index_usize left last
+                ok (impl_spec.Position.Next i7 o.payload)
+      else ok impl_spec.Position.Missing
+
+/-- [commonware_verification_simplex::impl_spec::epoch_outputs_at]: loop 0:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 60:4-72:1
+    Visibility: public -/
+@[rust_loop]
+def impl_spec.epoch_outputs_at_loop
+  (epochs : Slice formal.claims.inputs.CausalRotatingPrefix)
+  (offset : Std.Usize) (floor : Std.U64) (i : Std.Usize) :
+  RustM (Option (Std.U64 × Std.U64))
+  := do
+  let i1 := Slice.len epochs
+  if i < i1
+  then
+    let crp ← Slice.index_usize epochs i
+    let p ← impl_spec.position crp floor offset
+    match p with
+    | impl_spec.Position.Missing => ok none
+    | impl_spec.Position.Found left right => ok (some (left, right))
+    | impl_spec.Position.Next next boundary =>
+      let i2 ← i + 1#usize
+      impl_spec.epoch_outputs_at_loop epochs next boundary i2
+  else ok none
+partial_fixpoint
+
+/-- [commonware_verification_simplex::impl_spec::epoch_outputs_at]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 53:0-72:1
+    Visibility: public -/
+@[reducible]
+def impl_spec.epoch_outputs_at
+  (genesis : Std.U64)
+  (epochs : Slice formal.claims.inputs.CausalRotatingPrefix)
+  (offset : Std.Usize) :
+  RustM (Option (Std.U64 × Std.U64))
+  := do
+  impl_spec.epoch_outputs_at_loop epochs offset genesis 0#usize
+
+/-- Trait implementation: [commonware_verification_simplex::impl_spec::{impl core::marker::StructuralPartialEq for commonware_verification_simplex::impl_spec::Parameters}]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 75:9-75:18 -/
+@[reducible]
+def impl_spec.Parameters.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq impl_spec.Parameters := {
+}
+
+/-- [commonware_verification_simplex::impl_spec::{impl core::cmp::PartialEq<commonware_verification_simplex::impl_spec::Parameters> for commonware_verification_simplex::impl_spec::Parameters}::eq]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 75:9-75:18
+    Visibility: public -/
+def impl_spec.Parameters.Insts.CoreCmpPartialEqParameters.eq
+  (self : impl_spec.Parameters) (other : impl_spec.Parameters) :
+  RustM Bool
+  := do
+  if self.floor = other.floor
+  then
+    if self.participants = other.participants
+    then
+      if self.polynomial = other.polynomial
+      then
+        if self.namespace = other.namespace
+        then
+          if self.elector_v1 = other.elector_v1
+          then ok (self.deferred = other.deferred)
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- Trait implementation: [commonware_verification_simplex::impl_spec::{impl core::cmp::PartialEq<commonware_verification_simplex::impl_spec::Parameters> for commonware_verification_simplex::impl_spec::Parameters}]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 75:9-75:18 -/
+@[reducible]
+impl_def impl_spec.Parameters.Insts.CoreCmpPartialEqParameters :
+  core.cmp.PartialEq impl_spec.Parameters impl_spec.Parameters := {
+  eq := impl_spec.Parameters.Insts.CoreCmpPartialEqParameters.eq
+  ne := core.cmp.PartialEq.ne.trait_default
+    impl_spec.Parameters.Insts.CoreCmpPartialEqParameters
+}
+
+/-- [commonware_verification_simplex::impl_spec::{impl core::cmp::Eq for commonware_verification_simplex::impl_spec::Parameters}::assert_fields_are_eq]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 75:20-75:22
+    Visibility: public -/
+def impl_spec.Parameters.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : impl_spec.Parameters) : RustM Unit := do
+  ok ()
+
+/-- Trait implementation: [commonware_verification_simplex::impl_spec::{impl core::cmp::Eq for commonware_verification_simplex::impl_spec::Parameters}]
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 75:20-75:22 -/
+@[reducible]
+def impl_spec.Parameters.Insts.CoreCmpEq : core.cmp.Eq impl_spec.Parameters
+  := {
+  partialEqInst := impl_spec.Parameters.Insts.CoreCmpPartialEqParameters
+  assert_fields_are_eq :=
+    impl_spec.Parameters.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Entry}::parameters]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 99:4-111:5
+    Visibility: public -/
+def impl_spec.Entry.parameters
+  (self : impl_spec.Entry) : RustM impl_spec.Parameters := do
+  match self.deferred_override with
+  | none =>
+    ok
+      {
+        floor := self.floor,
+        participants := self.participants,
+        polynomial := self.polynomial,
+        «namespace» := self.namespace,
+        elector_v1 := (self.timestamp >= self.elector_activation),
+        deferred := (self.timestamp >= self.deferred_activation)
+      }
+  | some value =>
+    ok
+      {
+        floor := self.floor,
+        participants := self.participants,
+        polynomial := self.polynomial,
+        «namespace» := self.namespace,
+        elector_v1 := (self.timestamp >= self.elector_activation),
+        deferred := value
+      }
+
+/-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Entry}::binds_engine]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 113:4-115:5
+    Visibility: public -/
+def impl_spec.Entry.binds_engine
+  (self : impl_spec.Entry) (installed : impl_spec.Parameters) :
+  RustM Bool
+  := do
+  let p ← impl_spec.Entry.parameters self
+  impl_spec.Parameters.Insts.CoreCmpPartialEqParameters.eq p installed
+
+/-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Authority}::allows]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 135:4-152:5
+    Visibility: public -/
+def impl_spec.Authority.allows
+  (self : impl_spec.Authority) (next : impl_spec.Authority)
+  (rotation : Option impl_spec.Authorization) :
+  RustM Bool
+  := do
+  if self.capability > 2#u8
+  then ok false
+  else
+    if next.capability > 2#u8
+    then ok false
+    else
+      match rotation with
+      | none =>
+        if next.epoch = self.epoch
+        then
+          if next.key = self.key
+          then ok (next.capability >= self.capability)
+          else ok false
+        else ok false
+      | some proof =>
+        if proof.issuer = self.key
+        then
+          if proof.epoch = self.epoch
+          then
+            let o ← lift (U64.checked_add self.epoch 1#u64)
+            let b ←
+              core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                core.cmp.PartialEqU64 o (some next.epoch)
+            if b
+            then ok (next.key = proof.next_key)
+            else ok false
+          else ok false
+        else ok false
+
+/-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Checkpoint}::permits_restart]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 166:4-173:5
+    Visibility: public -/
+def impl_spec.Checkpoint.permits_restart
+  (self : impl_spec.Checkpoint) (anchor : impl_spec.Authority)
+  (installed : impl_spec.Authority) :
+  RustM Bool
+  := do
+  if self.anchor_epoch = anchor.epoch
+  then
+    if self.anchor_key = anchor.key
+    then
+      if self.tip_epoch = installed.epoch
+      then
+        if self.tip_key = installed.key
+        then
+          if self.tip_epoch > self.anchor_epoch
+          then ok true
+          else
+            if self.tip_epoch = self.anchor_epoch
+            then ok (self.tip_key = self.anchor_key)
+            else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Verification}::refines]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 191:4-193:5
+    Visibility: public -/
+def impl_spec.Verification.refines
+  {T0 : Type _} (CertificateCheckInst : impl_spec.CertificateCheck T0)
+  (self : impl_spec.Verification) (primitive : T0) :
+  RustM Bool
+  := do
+  let b ← CertificateCheckInst.verifies primitive self.transcript
+  ok (self.accepted = b)
+
+/-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::VoteWitness}::binds_completion]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 212:4-217:5
+    Visibility: public -/
+def impl_spec.VoteWitness.binds_completion
+  (self : impl_spec.VoteWitness) (deferred : Bool)
+  (check : impl_spec.Completion) :
+  RustM Bool
+  := do
+  if self.finalized = deferred
+  then
+    if self.subject = check.subject
+    then if check.accepted
+         then ok (check.at < self.at)
+         else ok false
+    else ok false
+  else ok false
+
+/-- [commonware_verification_simplex::impl_spec::verdict_refines]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 222:0-227:1
+    Visibility: public -/
+def impl_spec.verdict_refines
+  (available : Bool) (semantic : Bool) (observed : Option Bool) :
+  RustM Bool
+  := do
+  match observed with
+  | none => ok (¬ available)
+  | some verdict => if available
+                    then ok (verdict = semantic)
+                    else ok false
+
 /-- [commonware_verification_simplex::impl_spec::admission_binds_epoch]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 5:0-11:1
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 231:0-237:1
     Visibility: public -/
 def impl_spec.admission_binds_epoch
   (accepted : Bool) (block_epoch : Option Std.U64)
@@ -7579,7 +7885,7 @@ def impl_spec.admission_binds_epoch
   else ok true
 
 /-- [commonware_verification_simplex::impl_spec::accepted_certificate_epoch]:
-    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 15:0-31:1
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 241:0-257:1
     Visibility: public -/
 def impl_spec.accepted_certificate_epoch
   (length : Std.U64) (height : Std.U64) (certificate_epoch : Std.U64)
@@ -7603,5 +7909,525 @@ def impl_spec.accepted_certificate_epoch
            ok (certificate_epoch = i)
       else ok true
     else ok true
+
+/-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Persistence}::permits_ack]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 271:4-275:5
+    Visibility: public -/
+def impl_spec.Persistence.permits_ack
+  (self : impl_spec.Persistence) : RustM Bool := do
+  if self.height <= self.durable_height
+  then
+    if self.hash = self.canonical_hash
+    then ok (self.persisted_at <= self.acknowledged_at)
+    else ok false
+  else ok false
+
+/-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::ReopenedFloor}::binds_receipt]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 289:4-296:5
+    Visibility: public -/
+def impl_spec.ReopenedFloor.binds_receipt
+  (self : impl_spec.ReopenedFloor) (receipt : impl_spec.Persistence) :
+  RustM Bool
+  := do
+  if self.height = receipt.height
+  then
+    if self.hash = receipt.hash
+    then
+      if receipt.acknowledged_at <= self.floor_at
+      then
+        if self.floor_at <= self.crash_at
+        then
+          if self.durable_height >= receipt.durable_height
+          then ok (self.canonical_hash = receipt.canonical_hash)
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::CertifiedBlock}::authorizes]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 320:4-325:5
+    Visibility: public -/
+def impl_spec.CertifiedBlock.authorizes
+  (self : impl_spec.CertifiedBlock) (target : Std.U64) : RustM Bool := do
+  if self.verified
+  then
+    let b ←
+      impl_spec.admission_binds_epoch true self.block_epoch
+        self.certificate_epoch
+    if b
+    then
+      if self.commitment = self.body_commitment
+      then ok (self.hash = target)
+      else ok false
+    else ok false
+  else ok false
+
+/-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::SyncedPair}::available]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 329:4-334:5
+    Visibility: public -/
+def impl_spec.SyncedPair.available
+  (self : impl_spec.SyncedPair) (block : impl_spec.CertifiedBlock)
+  («at» : Std.U64) :
+  RustM Bool
+  := do
+  if self.commitment = block.commitment
+  then
+    if self.block_hash = block.hash
+    then
+      if self.block_at <= «at»
+      then ok (self.certificate_at <= «at»)
+      else ok false
+    else ok false
+  else ok false
+
+/-- [commonware_verification_simplex::impl_spec::services_boundary]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 341:0-347:1
+    Visibility: public -/
+def impl_spec.services_boundary
+  (before : Std.U64) (target : Std.U64) (after : Std.U64) : RustM Bool := do
+  if before < target
+  then
+    let o ← lift (U64.checked_add before 1#u64)
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq core.cmp.PartialEqU64 o
+      (some after)
+  else ok (after = before)
+
+/-- [commonware_verification_simplex::impl_spec::frame_bounds]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 350:0-366:1
+    Visibility: public -/
+def impl_spec.frame_bounds
+  (payload : Std.U32) («prefix» : Std.U32) (family_bound : Std.U32)
+  (sender : Std.U32) (receiver : Std.U32) (transport : Std.U32) :
+  RustM Bool
+  := do
+  let o ← lift (U32.checked_add family_bound «prefix»)
+  match o with
+  | none => ok false
+  | some bound =>
+    if payload <= family_bound
+    then
+      if bound <= sender
+      then
+        if bound <= receiver
+        then
+          if sender <= transport
+          then ok (receiver <= transport)
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+
+/-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Timing}::validated]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 378:4-385:5
+    Visibility: public -/
+def impl_spec.Timing.validated (self : impl_spec.Timing) : RustM Bool := do
+  if self.leader > 0#u64
+  then
+    if self.retry > 0#u64
+    then
+      if self.certify > self.leader
+      then
+        if self.skip > self.certify
+        then
+          if self.skip > self.retry
+          then ok (self.retention > 0#u64)
+          else ok false
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [commonware_verification_simplex::impl_spec::{commonware_verification_simplex::impl_spec::Timing}::installed_as]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 387:4-393:5
+    Visibility: public -/
+def impl_spec.Timing.installed_as
+  (self : impl_spec.Timing) (engine : impl_spec.Timing) : RustM Bool := do
+  if self.leader = engine.leader
+  then
+    if self.certify = engine.certify
+    then
+      if self.retry = engine.retry
+      then
+        if self.skip = engine.skip
+        then ok (self.retention = engine.retention)
+        else ok false
+      else ok false
+    else ok false
+  else ok false
+
+/-- [commonware_verification_simplex::impl_spec::guarantees::multi_epoch_consistency]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 403:4-412:5
+    Visibility: public -/
+def impl_spec.guarantees.multi_epoch_consistency
+  (genesis : Std.U64)
+  (epochs : Slice formal.claims.inputs.CausalRotatingPrefix)
+  (offset : Std.Usize) :
+  RustM Bool
+  := do
+  let o ← impl_spec.epoch_outputs_at genesis epochs offset
+  match o with
+  | none => ok true
+  | some p => let (left, right) := p
+              ok (left = right)
+
+/-- [commonware_verification_simplex::impl_spec::guarantees::epoch_parameter_agreement]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 415:4-417:5
+    Visibility: public -/
+def impl_spec.guarantees.epoch_parameter_agreement
+  (entry : impl_spec.Entry) (left : impl_spec.Parameters)
+  (right : impl_spec.Parameters) :
+  RustM Bool
+  := do
+  let b ← impl_spec.Entry.binds_engine entry left
+  if b
+  then
+    let b1 ← impl_spec.Entry.binds_engine entry right
+    if b1
+    then impl_spec.Parameters.Insts.CoreCmpPartialEqParameters.eq left right
+    else ok true
+  else ok true
+
+/-- [commonware_verification_simplex::impl_spec::guarantees::scheme_upgrade_integrity]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 421:4-436:5
+    Visibility: public -/
+def impl_spec.guarantees.scheme_upgrade_integrity
+  (old : impl_spec.Authority) (new : impl_spec.Authority)
+  (proof : Option impl_spec.Authorization) :
+  RustM Bool
+  := do
+  let b ← impl_spec.Authority.allows old new proof
+  if b
+  then
+    if old.epoch = new.epoch
+    then
+      if old.key = new.key
+      then ok (old.capability <= new.capability)
+      else ok false
+    else
+      let b1 ←
+        match proof with
+        | none => ok false
+        | some p =>
+          if p.next_key = new.key
+          then if p.issuer = old.key
+               then ok true
+               else ok false
+          else ok false
+      if b1
+      then
+        if new.epoch > old.epoch
+        then let i ← new.epoch - old.epoch
+             ok (i = 1#u64)
+        else ok false
+      else ok false
+  else ok true
+
+/-- [commonware_verification_simplex::impl_spec::guarantees::restart_authority]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 440:4-449:5
+    Visibility: public -/
+def impl_spec.guarantees.restart_authority
+  (anchor : impl_spec.Authority) (installed : impl_spec.Authority)
+  (checkpoint : impl_spec.Checkpoint) :
+  RustM Bool
+  := do
+  let b ← impl_spec.Checkpoint.permits_restart checkpoint anchor installed
+  if b
+  then
+    if installed.epoch >= anchor.epoch
+    then
+      if installed.key = anchor.key
+      then ok (installed.key = checkpoint.tip_key)
+      else
+        if installed.epoch > anchor.epoch
+        then ok (installed.key = checkpoint.tip_key)
+        else ok false
+    else ok false
+  else ok true
+
+/-- [commonware_verification_simplex::impl_spec::guarantees::sign_verify_agreement]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 452:4-464:5
+    Visibility: public -/
+def impl_spec.guarantees.sign_verify_agreement
+  {T0 : Type _} (CertificateCheckInst : impl_spec.CertificateCheck T0)
+  (primitive : T0) (signed : Std.U64) (full : impl_spec.Verification)
+  (identity : impl_spec.Verification) :
+  RustM Bool
+  := do
+  let b ← CertificateCheckInst.verifies primitive signed
+  if b
+  then
+    if full.transcript != signed
+    then ok true
+    else
+      if identity.transcript != signed
+      then ok true
+      else
+        let b1 ←
+          impl_spec.Verification.refines CertificateCheckInst full primitive
+        if b1
+        then
+          let b2 ←
+            impl_spec.Verification.refines CertificateCheckInst identity
+              primitive
+          if b2
+          then if full.accepted
+               then ok identity.accepted
+               else ok false
+          else ok true
+        else ok true
+  else ok true
+
+/-- [commonware_verification_simplex::impl_spec::guarantees::mode_validity]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 468:4-477:5
+    Visibility: public -/
+def impl_spec.guarantees.mode_validity
+  (subject : Std.U64) (deferred : Bool) (vote : impl_spec.VoteWitness)
+  (check : impl_spec.Completion) :
+  RustM Bool
+  := do
+  if subject != vote.subject
+  then ok true
+  else
+    let b ← impl_spec.VoteWitness.binds_completion vote deferred check
+    if b
+    then
+      if check.subject = subject
+      then if check.accepted
+           then ok (check.at < vote.at)
+           else ok false
+      else ok false
+    else ok true
+
+/-- [commonware_verification_simplex::impl_spec::guarantees::verification_verdicts]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 481:4-494:5
+    Visibility: public -/
+def impl_spec.guarantees.verification_verdicts
+  (semantic : Bool) (a_ready : Bool) (b_ready : Bool) (a : Option Bool)
+  (b : Option Bool) :
+  RustM Bool
+  := do
+  let b1 ← impl_spec.verdict_refines a_ready semantic a
+  if b1
+  then
+    let b2 ← impl_spec.verdict_refines b_ready semantic b
+    if b2
+    then
+      if a_ready
+      then
+        if b_ready
+        then
+          let b3 ←
+            match a with
+            | none => ok false
+            | some left =>
+              match b with
+              | none => ok false
+              | some right => if left = right
+                              then ok true
+                              else ok false
+          if b3
+          then
+            if semantic
+            then
+              let b4 ←
+                match a with
+                | none => ok false
+                | some b5 => if b5
+                             then ok false
+                             else ok true
+              if b4
+              then ok false
+              else
+                let b5 ←
+                  match b with
+                  | none => ok false
+                  | some b6 => if b6
+                               then ok false
+                               else ok true
+                ok (¬ b5)
+            else ok true
+          else ok false
+        else
+          if semantic
+          then
+            let b3 ←
+              match a with
+              | none => ok false
+              | some b4 => if b4
+                           then ok false
+                           else ok true
+            if b3
+            then ok false
+            else
+              let b4 ←
+                match b with
+                | none => ok false
+                | some b5 => if b5
+                             then ok false
+                             else ok true
+              ok (¬ b4)
+          else ok true
+      else
+        if semantic
+        then
+          let b3 ←
+            match a with
+            | none => ok false
+            | some b4 => if b4
+                         then ok false
+                         else ok true
+          if b3
+          then ok false
+          else
+            let b4 ←
+              match b with
+              | none => ok false
+              | some b5 => if b5
+                           then ok false
+                           else ok true
+            ok (¬ b4)
+        else ok true
+    else ok true
+  else ok true
+
+/-- [commonware_verification_simplex::impl_spec::guarantees::crash_frontier_safety]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 499:4-505:5
+    Visibility: public -/
+def impl_spec.guarantees.crash_frontier_safety
+  (receipt : impl_spec.Persistence) (floor : impl_spec.ReopenedFloor) :
+  RustM Bool
+  := do
+  let b ← impl_spec.Persistence.permits_ack receipt
+  if b
+  then
+    let b1 ← impl_spec.ReopenedFloor.binds_receipt floor receipt
+    if b1
+    then
+      if floor.height <= floor.durable_height
+      then
+        if floor.hash = floor.canonical_hash
+        then ok (receipt.persisted_at <= floor.crash_at)
+        else ok false
+      else ok false
+    else ok true
+  else ok true
+
+/-- [commonware_verification_simplex::impl_spec::guarantees::follower_forkchoice]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 509:4-523:5
+    Visibility: public -/
+def impl_spec.guarantees.follower_forkchoice
+  (target : Std.U64) («at» : Std.U64) (block : impl_spec.CertifiedBlock)
+  (pair : impl_spec.SyncedPair) :
+  RustM Bool
+  := do
+  let b ← impl_spec.CertifiedBlock.authorizes block target
+  if b
+  then
+    let b1 ← impl_spec.SyncedPair.available pair block «at»
+    if b1
+    then
+      if block.verified
+      then
+        if pair.block_hash = target
+        then
+          if pair.commitment = block.body_commitment
+          then
+            let b2 ←
+              core.option.Option.Insts.CoreCmpPartialEqOption.eq
+                core.cmp.PartialEqU64 block.block_epoch (some
+                block.certificate_epoch)
+            if b2
+            then
+              if pair.block_at <= «at»
+              then ok (pair.certificate_at <= «at»)
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      else ok false
+    else ok true
+  else ok true
+
+/-- [commonware_verification_simplex::impl_spec::guarantees::catch_up_deadline]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 528:4-533:5
+    Visibility: public -/
+def impl_spec.guarantees.catch_up_deadline
+  (before : Std.U64) (target : Std.U64) (after : Std.U64) (rounds : Std.U64) :
+  RustM Bool
+  := do
+  if rounds = 0#u64
+  then ok true
+  else
+    let b ← impl_spec.services_boundary before target after
+    if b
+    then
+      let i ← lift (core.num.U64.saturating_sub target before)
+      if i > rounds
+      then ok true
+      else
+        let i1 ← lift (core.num.U64.saturating_sub target after)
+        ok (i1 < rounds)
+    else ok true
+
+/-- [commonware_verification_simplex::impl_spec::guarantees::frame_admissibility]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 538:4-550:5
+    Visibility: public -/
+def impl_spec.guarantees.frame_admissibility
+  (payload : Std.U32) («prefix» : Std.U32) (family_bound : Std.U32)
+  (sender : Std.U32) (receiver : Std.U32) (transport : Std.U32) :
+  RustM Bool
+  := do
+  let b ←
+    impl_spec.frame_bounds payload «prefix» family_bound sender receiver
+      transport
+  if b
+  then
+    let o ← lift (U32.checked_add payload «prefix»)
+    match o with
+    | none => ok false
+    | some size =>
+      if size <= sender
+      then
+        if size <= receiver
+        then if size <= transport
+             then ok true
+             else ok false
+        else ok false
+      else ok false
+  else ok true
+
+/-- [commonware_verification_simplex::impl_spec::guarantees::timing_admissibility]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 554:4-556:5
+    Visibility: public -/
+def impl_spec.guarantees.timing_admissibility
+  (configured : impl_spec.Timing) (engine : impl_spec.Timing) :
+  RustM Bool
+  := do
+  let b ← impl_spec.Timing.validated configured
+  if b
+  then
+    let b1 ← impl_spec.Timing.installed_as configured engine
+    if b1
+    then impl_spec.Timing.validated engine
+    else ok true
+  else ok true
+
+/-- [commonware_verification_simplex::impl_spec::guarantees::retention_covers_lag]:
+    Source: '../../consensus/src/simplex/formal/impl-spec.rs', lines 560:4-564:5
+    Visibility: public -/
+def impl_spec.guarantees.retention_covers_lag
+  (current : Std.U64) (requested : Std.U64) (retained : Std.U64) :
+  RustM Bool
+  := do
+  if requested > current
+  then ok true
+  else
+    let i ← current - requested
+    if i > retained
+    then ok true
+    else
+      let i1 ← lift (core.num.U64.saturating_sub current retained)
+      ok (requested >= i1)
 
 end commonware_verification_simplex
