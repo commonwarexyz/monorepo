@@ -17,7 +17,8 @@ use crate::{
         engine::{ActorLimits, Overrides, derive_profile, wire_actors},
         machine::{DurableEffect, EffectId, Inspection, testing::EffectExt},
         mocks::{
-            Bls, Committee, MockApplication, RecordingBlocker, RecordingRelay, RecordingReporter,
+            Bls, Committee, Fixture, MockApplication, RecordingBlocker, RecordingRelay,
+            RecordingReporter,
             cluster::{QUOTA, start_network},
         },
         storage::{RecoveryConfig, recover},
@@ -83,27 +84,27 @@ pub(super) fn assert_test_roots(recorder: &SpanRecorder) {
 }
 
 /// The application doubles, voter hooks, and storage syncs one test node runs with.
-pub(super) struct Attachments {
+pub(super) struct Attachments<S: Fixture = Bls<MinPk>> {
     /// The automaton the voter builds and verifies with.
     pub(super) application: MockApplication,
     /// The relay the voter announces staged blocks to.
     pub(super) relay: TestRelay,
     /// The reporter the voter sends activity to.
-    pub(super) reporter: TestReporter,
+    pub(super) reporter: RecordingReporter<S, Sha256Digest>,
     /// Hooks that observe the voter's typed boundaries and gate its journal.
-    pub(super) hooks: TestHooks<Bls<MinPk>, Sha256Digest>,
+    pub(super) hooks: TestHooks<S, Sha256Digest>,
     /// Durability syncs of the node's storage; released at once unless a test holds them.
     pub(super) checkpoint_syncs: PendingSyncs,
 }
 
-impl Default for Attachments {
+impl<S: Fixture> Default for Attachments<S> {
     fn default() -> Self {
         let checkpoint_syncs = PendingSyncs::default();
         checkpoint_syncs.unblock();
         Self {
             application: MockApplication::default(),
             relay: TestRelay::default(),
-            reporter: TestReporter::default(),
+            reporter: RecordingReporter::default(),
             hooks: TestHooks::default(),
             checkpoint_syncs,
         }
@@ -148,8 +149,8 @@ pub(super) fn voter_limits() -> VoterLimits {
 }
 
 /// The committee, network, and identity a node joins.
-struct Network {
-    committee: Committee<Bls<MinPk>>,
+struct Network<S: Fixture> {
+    committee: Committee<S>,
     oracle: Oracle<Ed25519PublicKey, DeterministicContext>,
     index: usize,
 }
@@ -162,12 +163,12 @@ type LimitsOverride = Box<dyn FnOnce(&mut ActorLimits)>;
 /// A node runs the ingress, verifier, and voter actors of an engine with the test's hooks. Its
 /// resolver is scripted unless [`Self::production_resolver`] is set: the scripted resolver
 /// forwards every resolve request to [`Node::resolver`] and serves nothing.
-pub(super) struct NodeBuilder {
+pub(super) struct NodeBuilder<S: Fixture = Bls<MinPk>> {
     seed: u64,
     role: Role,
     instance: &'static str,
-    attachments: Attachments,
-    network: Option<Network>,
+    attachments: Attachments<S>,
+    network: Option<Network<S>>,
     production_resolver: bool,
     limits: Vec<LimitsOverride>,
 }
@@ -176,6 +177,12 @@ impl NodeBuilder {
     /// Builds a node that runs as `role` with participant zero's identity in a fresh six-node
     /// committee derived from `seed`, storing under `node_{seed}` and labelled `instance`.
     pub(super) fn new(seed: u64, role: Role, instance: &'static str) -> Self {
+        Self::for_suite(seed, role, instance)
+    }
+}
+
+impl<S: Fixture> NodeBuilder<S> {
+    pub(super) fn for_suite(seed: u64, role: Role, instance: &'static str) -> Self {
         Self {
             seed,
             role,
@@ -188,7 +195,7 @@ impl NodeBuilder {
     }
 
     /// Runs the node with `attachments`.
-    pub(super) fn attachments(mut self, attachments: Attachments) -> Self {
+    pub(super) fn attachments(mut self, attachments: Attachments<S>) -> Self {
         self.attachments = attachments;
         self
     }
@@ -203,7 +210,7 @@ impl NodeBuilder {
     /// Joins `committee`'s existing network as the participant at `index`.
     pub(super) fn network(
         mut self,
-        committee: Committee<Bls<MinPk>>,
+        committee: Committee<S>,
         oracle: Oracle<Ed25519PublicKey, DeterministicContext>,
         index: usize,
     ) -> Self {
@@ -222,7 +229,7 @@ impl NodeBuilder {
     }
 
     /// Starts the node and waits until its voter is ready.
-    pub(super) async fn start(self, context: &DeterministicContext) -> Node {
+    pub(super) async fn start(self, context: &DeterministicContext) -> Node<S> {
         let (node, ready) = self.start_pending(context).await;
         ready.await.expect("voter becomes ready");
         node
@@ -232,11 +239,11 @@ impl NodeBuilder {
     pub(super) async fn start_pending(
         self,
         context: &DeterministicContext,
-    ) -> (Node, oneshot::Receiver<()>) {
+    ) -> (Node<S>, oneshot::Receiver<()>) {
         Box::pin(self.launch(context)).await
     }
 
-    async fn launch(self, context: &DeterministicContext) -> (Node, oneshot::Receiver<()>) {
+    async fn launch(self, context: &DeterministicContext) -> (Node<S>, oneshot::Receiver<()>) {
         let Self {
             seed,
             role,
@@ -253,7 +260,7 @@ impl NodeBuilder {
         } = match network {
             Some(network) => network,
             None => {
-                let committee = Committee::<Bls<MinPk>>::builder(seed, 6).build();
+                let committee = Committee::<S>::builder(seed, 6).build();
                 let oracle =
                     start_network(context, committee.identities.clone(), 1024 * 1024).await;
                 Network {
@@ -316,7 +323,7 @@ impl NodeBuilder {
         };
         let profile: Profile<Sha256Digest> =
             derive_profile(&config).expect("test configuration is valid");
-        let mut limits = ActorLimits::from_profile::<Bls<MinPk>, _>(&profile, Overrides::default());
+        let mut limits = ActorLimits::from_profile::<S, _>(&profile, Overrides::default());
         limits.voter = voter_limits();
         for override_limits in overrides {
             override_limits(&mut limits);
@@ -431,10 +438,10 @@ impl NodeBuilder {
 }
 
 /// One attached node: its committee, network identity, and running actors.
-pub(super) struct Node {
-    pub(super) committee: Committee<Bls<MinPk>>,
+pub(super) struct Node<S: Fixture = Bls<MinPk>> {
+    pub(super) committee: Committee<S>,
     pub(super) blocker: RecordingBlocker,
-    voter: Mailbox<Ed25519PublicKey, Bls<MinPk>, Sha256Digest>,
+    voter: Mailbox<Ed25519PublicKey, S, Sha256Digest>,
     /// Demands durability for every append the voter's persistence actor admitted.
     pub(super) flusher: Flusher,
     /// Resolve requests the scripted resolver forwarded; never receives with the production
@@ -446,15 +453,15 @@ pub(super) struct Node {
     pub(super) tasks: Vec<Handle<()>>,
 }
 
-impl Node {
+impl<S: Fixture> Node<S> {
     /// Registers `peer` on `channel`, linked in both directions with the node.
     pub(super) async fn peer(
         &self,
         peer: usize,
         channel: u64,
     ) -> (
-        impl P2pSender<PublicKey = Ed25519PublicKey> + use<>,
-        impl P2pReceiver<PublicKey = Ed25519PublicKey> + use<>,
+        impl P2pSender<PublicKey = Ed25519PublicKey> + use<S>,
+        impl P2pReceiver<PublicKey = Ed25519PublicKey> + use<S>,
     ) {
         let peer = self.committee.identities[peer].clone();
         let (sender, receiver) = self
@@ -519,13 +526,13 @@ impl Node {
 }
 
 /// Receives data-plane messages until one decodes to a transaction block.
-pub(super) async fn next_block(
-    node: &Node,
+pub(super) async fn next_block<S: Fixture>(
+    node: &Node<S>,
     receiver: &mut impl P2pReceiver<PublicKey = Ed25519PublicKey>,
 ) -> TransactionBlockHeader<Sha256Digest> {
     loop {
         let (_, bytes) = receiver.recv().await.expect("network stays up");
-        let envelope = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+        let envelope = Envelope::<DataMessage<S, Sha256Digest>>::decode_cfg(
             bytes,
             &node.envelope_cfg(node.committee.codec()),
         )
@@ -697,11 +704,11 @@ pub(super) async fn wait_for_da_certificate(
     }
 }
 
-pub(super) async fn wait_for_live_publication(
+pub(super) async fn wait_for_live_publication<S: Fixture>(
     context: &DeterministicContext,
-    hooks: &TestHooks<Bls<MinPk>, Sha256Digest>,
-    mut matches: impl FnMut(&DurableEffect<Bls<MinPk>, Sha256Digest>) -> bool,
-) -> (EffectId, TestDurableAttempt<Bls<MinPk>, Sha256Digest>) {
+    hooks: &TestHooks<S, Sha256Digest>,
+    mut matches: impl FnMut(&DurableEffect<S, Sha256Digest>) -> bool,
+) -> (EffectId, TestDurableAttempt<S, Sha256Digest>) {
     let deadline = context.current() + Duration::from_secs(2);
     loop {
         let live = hooks.live_publications();
