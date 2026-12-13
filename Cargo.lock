@@ -2229,6 +2229,7 @@ dependencies = [
  "commonware-conformance",
  "commonware-cryptography",
  "commonware-formatting",
+ "commonware-invariants",
  "commonware-macros",
  "commonware-math",
  "commonware-parallel",

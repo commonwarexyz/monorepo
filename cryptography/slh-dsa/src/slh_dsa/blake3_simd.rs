@@ -195,7 +195,11 @@ fn load_block<S: Simd>(
             ]);
         }
     }
-    core::array::from_fn(|w| simd.u32_load(&mw[w]))
+    let mut m = [simd.u32_splat(0); 16];
+    for w in 0..16 {
+        m[w] = simd.u32_load(&mw[w]);
+    }
+    m
 }
 
 #[inline(always)]
@@ -230,7 +234,10 @@ impl<S: Simd> Operation<S> for HashManyOp<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        let iv = core::array::from_fn(|i| simd.u32_splat(BLAKE3_IV[i]));
+        let mut iv = [simd.u32_splat(0); 8];
+        for i in 0..8 {
+            iv[i] = simd.u32_splat(BLAKE3_IV[i]);
+        }
         let num_blocks = if self.in_len <= 64 { 1 } else { 2 };
         let lanes = S::U32_LANES;
 
@@ -261,7 +268,10 @@ impl<S: Simd> Operation<S> for HashManyOp<'_> {
     where
         S: ArmV9,
     {
-        let iv = core::array::from_fn(|i| simd.u32_splat(BLAKE3_IV[i]));
+        let mut iv = [simd.u32_splat(0); 8];
+        for i in 0..8 {
+            iv[i] = simd.u32_splat(BLAKE3_IV[i]);
+        }
         let num_blocks = if self.in_len <= 64 { 1 } else { 2 };
         let lanes = S::U32_LANES;
 
@@ -307,13 +317,17 @@ impl<S: Simd> Operation<S> for Chain16Op<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        let iv = core::array::from_fn(|i| simd.u32_splat(BLAKE3_IV[i]));
+        let mut iv = [simd.u32_splat(0); 8];
+        for i in 0..8 {
+            iv[i] = simd.u32_splat(BLAKE3_IV[i]);
+        }
         let flags = FLAG_CHUNK_START | FLAG_CHUNK_END | FLAG_ROOT;
-        let pk_words: [S::U32; 4] = core::array::from_fn(|w| {
-            simd.u32_splat(u32::from_le_bytes(
+        let mut pk_words = [simd.u32_splat(0); 4];
+        for w in 0..4 {
+            pk_words[w] = simd.u32_splat(u32::from_le_bytes(
                 self.pk_seed[w * 4..w * 4 + 4].try_into().unwrap(),
-            ))
-        });
+            ));
+        }
         let lanes = S::U32_LANES;
 
         let mut base = 0;
@@ -371,13 +385,17 @@ impl<S: Simd> Operation<S> for Chain16Op<'_> {
     where
         S: ArmV9,
     {
-        let iv = core::array::from_fn(|i| simd.u32_splat(BLAKE3_IV[i]));
+        let mut iv = [simd.u32_splat(0); 8];
+        for i in 0..8 {
+            iv[i] = simd.u32_splat(BLAKE3_IV[i]);
+        }
         let flags = FLAG_CHUNK_START | FLAG_CHUNK_END | FLAG_ROOT;
-        let pk_words: [S::U32; 4] = core::array::from_fn(|w| {
-            simd.u32_splat(u32::from_le_bytes(
+        let mut pk_words = [simd.u32_splat(0); 4];
+        for w in 0..4 {
+            pk_words[w] = simd.u32_splat(u32::from_le_bytes(
                 self.pk_seed[w * 4..w * 4 + 4].try_into().unwrap(),
-            ))
-        });
+            ));
+        }
         let lanes = S::U32_LANES;
 
         let mut base = 0;
@@ -512,7 +530,55 @@ pub(super) fn f_chain_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::check_consistent;
+    use crate::backends;
+    use commonware_invariants::minifuzz;
+
+    struct RunHashMany<'a> {
+        inputs: &'a [[u8; MAX_SIMD_INPUT]; 16],
+        count: usize,
+        in_len: usize,
+    }
+
+    impl<S: Simd> Operation<S> for &RunHashMany<'_> {
+        type Output = [[u8; 32]; 16];
+
+        fn portable(self, simd: S) -> Self::Output {
+            let mut outputs = [[0u8; 32]; 16];
+            simd.execute(HashManyOp {
+                inputs: self.inputs,
+                count: self.count,
+                in_len: self.in_len,
+                outputs: &mut outputs,
+            });
+            outputs
+        }
+    }
+
+    struct RunChain16<'a> {
+        pk_seed: &'a [u8; 16],
+        adrs_list: &'a [Adrs; 16],
+        count: usize,
+        vals: &'a [[u8; MAX_N]; 16],
+        start_step: u32,
+        steps: u32,
+    }
+
+    impl<S: Simd> Operation<S> for &RunChain16<'_> {
+        type Output = [[u8; MAX_N]; 16];
+
+        fn portable(self, simd: S) -> Self::Output {
+            let mut vals = *self.vals;
+            simd.execute(Chain16Op {
+                pk_seed: self.pk_seed,
+                adrs_list: self.adrs_list,
+                count: self.count,
+                vals: &mut vals,
+                start_step: self.start_step,
+                steps: self.steps,
+            });
+            vals
+        }
+    }
 
     #[test]
     fn hash_many_matches_blake3_and_all_simd_profiles() {
@@ -524,49 +590,15 @@ mod tests {
                 }
             }
 
-            let mut outputs = [[0u8; 32]; 16];
-            hash_many_equal(&inputs, 16, in_len, &mut outputs);
+            let outputs = backends::run!(&RunHashMany {
+                inputs: &inputs,
+                count: 16,
+                in_len,
+            });
             for lane in 0..16 {
                 let expected = blake3::hash(&inputs[lane][..in_len]);
                 assert_eq!(&outputs[lane], expected.as_bytes());
             }
-
-            check_consistent(|| {
-                // Return output inside a small owning wrapper so check_consistent compares it.
-                struct OwnedHashMany {
-                    inputs: [[u8; MAX_SIMD_INPUT]; 16],
-                    in_len: usize,
-                }
-                impl<S: Simd> Operation<S> for OwnedHashMany {
-                    type Output = [[u8; 32]; 16];
-                    fn portable(self, simd: S) -> Self::Output {
-                        let mut outputs = [[0u8; 32]; 16];
-                        HashManyOp {
-                            inputs: &self.inputs,
-                            count: 16,
-                            in_len: self.in_len,
-                            outputs: &mut outputs,
-                        }
-                        .portable(simd);
-                        outputs
-                    }
-                    fn arm_v9(self, simd: S) -> Self::Output
-                    where
-                        S: ArmV9,
-                    {
-                        let mut outputs = [[0u8; 32]; 16];
-                        HashManyOp {
-                            inputs: &self.inputs,
-                            count: 16,
-                            in_len: self.in_len,
-                            outputs: &mut outputs,
-                        }
-                        .arm_v9(simd);
-                        outputs
-                    }
-                }
-                OwnedHashMany { inputs, in_len }
-            });
         }
     }
 
@@ -583,9 +615,19 @@ mod tests {
             }
         }
 
+        let got = backends::run!(&RunChain16 {
+            pk_seed: &pk_seed,
+            adrs_list: &adrs_list,
+            count: 16,
+            vals: &init_vals,
+            start_step: 2,
+            steps: 13,
+        });
+
         let mut simd_vals = init_vals;
         let mut simd_adrs = adrs_list;
         f_chain_batch(&pk_seed, &mut simd_adrs, 16, &mut simd_vals, 2, 13, 16);
+        assert_eq!(got, simd_vals);
 
         for lane in 0..16 {
             let mut cur = [0u8; 16];
@@ -599,51 +641,66 @@ mod tests {
                 h.update(&cur);
                 cur.copy_from_slice(&h.finalize().as_bytes()[..16]);
             }
-            assert_eq!(&simd_vals[lane][..16], &cur);
+            assert_eq!(&got[lane][..16], &cur);
             assert_eq!(simd_adrs[lane], a);
         }
+    }
 
-        check_consistent(|| {
-            struct OwnedChain16 {
-                pk_seed: [u8; 16],
-                adrs_list: [Adrs; 16],
-                vals: [[u8; MAX_N]; 16],
-            }
-            impl<S: Simd> Operation<S> for OwnedChain16 {
-                type Output = [[u8; MAX_N]; 16];
-                fn portable(mut self, simd: S) -> Self::Output {
-                    Chain16Op {
-                        pk_seed: &self.pk_seed,
-                        adrs_list: &self.adrs_list,
-                        count: 16,
-                        vals: &mut self.vals,
-                        start_step: 2,
-                        steps: 13,
-                    }
-                    .portable(simd);
-                    self.vals
+    #[test]
+    fn minifuzz_blake3_simd() {
+        minifuzz::Builder::default()
+            .with_seed(0)
+            .with_search_limit(64)
+            .test(|u| {
+                let count = u.int_in_range(1usize..=16)?;
+                let in_len = u.int_in_range(1usize..=MAX_SIMD_INPUT)?;
+                let mut inputs = [[0u8; MAX_SIMD_INPUT]; 16];
+                for row in inputs.iter_mut().take(count) {
+                    u.fill_buffer(&mut row[..in_len])?;
                 }
-                fn arm_v9(mut self, simd: S) -> Self::Output
-                where
-                    S: ArmV9,
-                {
-                    Chain16Op {
-                        pk_seed: &self.pk_seed,
-                        adrs_list: &self.adrs_list,
-                        count: 16,
-                        vals: &mut self.vals,
-                        start_step: 2,
-                        steps: 13,
-                    }
-                    .arm_v9(simd);
-                    self.vals
+                let got = backends::run!(&RunHashMany {
+                    inputs: &inputs,
+                    count,
+                    in_len,
+                });
+                for lane in 0..count {
+                    assert_eq!(&got[lane], blake3::hash(&inputs[lane][..in_len]).as_bytes());
                 }
-            }
-            OwnedChain16 {
-                pk_seed,
-                adrs_list,
-                vals: init_vals,
-            }
-        });
+
+                let mut pk_seed = [0u8; 16];
+                u.fill_buffer(&mut pk_seed)?;
+                let mut adrs_list = [Adrs::default(); 16];
+                let mut vals = [[0u8; MAX_N]; 16];
+                for lane in 0..count {
+                    adrs_list[lane].set_chain_address(u.int_in_range(0u32..=63)?);
+                    adrs_list[lane].set_key_pair_address(u.int_in_range(0u32..=15)?);
+                    u.fill_buffer(&mut vals[lane][..16])?;
+                }
+                let start_step = u.int_in_range(0u32..=15)?;
+                let steps = u.int_in_range(0u32..=8)?;
+                let got_chain = backends::run!(&RunChain16 {
+                    pk_seed: &pk_seed,
+                    adrs_list: &adrs_list,
+                    count,
+                    vals: &vals,
+                    start_step,
+                    steps,
+                });
+                for lane in 0..count {
+                    let mut cur = [0u8; 16];
+                    cur.copy_from_slice(&vals[lane][..16]);
+                    let mut a = adrs_list[lane];
+                    for s in start_step..start_step + steps {
+                        a.set_hash_address(s);
+                        let mut h = blake3::Hasher::new();
+                        h.update(&pk_seed);
+                        h.update(a.as_bytes());
+                        h.update(&cur);
+                        cur.copy_from_slice(&h.finalize().as_bytes()[..16]);
+                    }
+                    assert_eq!(&got_chain[lane][..16], &cur);
+                }
+                Ok(())
+            });
     }
 }

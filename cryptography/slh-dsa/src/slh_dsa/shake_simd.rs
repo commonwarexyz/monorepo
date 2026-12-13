@@ -269,11 +269,33 @@ pub(super) fn hash_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::check_consistent;
+    use crate::backends;
+    use commonware_invariants::minifuzz;
     use sha3::{
         Shake256,
         digest::{ExtendableOutput as _, Update as _, XofReader as _},
     };
+
+    struct RunShake256Batch<'a> {
+        blocks: &'a [[u8; RATE_BYTES]; 16],
+        count: usize,
+        n: usize,
+    }
+
+    impl<S: Simd> Operation<S> for &RunShake256Batch<'_> {
+        type Output = [[u8; MAX_N]; 16];
+
+        fn portable(self, simd: S) -> Self::Output {
+            let mut outputs = [[0u8; MAX_N]; 16];
+            simd.execute(Shake256BatchOp {
+                blocks: self.blocks,
+                count: self.count,
+                n: self.n,
+                outputs: &mut outputs,
+            });
+            outputs
+        }
+    }
 
     #[test]
     fn shake256_batch_matches_scalar_and_all_simd_profiles() {
@@ -289,19 +311,6 @@ mod tests {
                 }
             }
 
-            let mut outputs = [[0u8; MAX_N]; 16];
-            hash_batch(&pk_seed, &adrs_list, 16, &inputs, n, &mut outputs);
-
-            for lane in 0..16 {
-                let mut h = Shake256::default();
-                h.update(&pk_seed[..n]);
-                h.update(adrs_list[lane].as_bytes());
-                h.update(&inputs[lane][..n]);
-                let mut expected = [0u8; MAX_N];
-                h.finalize_xof().read(&mut expected[..n]);
-                assert_eq!(&outputs[lane][..n], &expected[..n]);
-            }
-
             let in_len = n + ADRS_LEN + n;
             let mut blocks = [[0u8; RATE_BYTES]; 16];
             for lane in 0..16 {
@@ -312,55 +321,67 @@ mod tests {
                 blocks[lane][RATE_BYTES - 1] |= 0x80;
             }
 
-            check_consistent(|| {
-                struct Owned {
-                    blocks: [[u8; RATE_BYTES]; 16],
-                    n: usize,
-                }
-                impl<S: Simd> Operation<S> for Owned {
-                    type Output = [[u8; MAX_N]; 16];
-                    fn portable(self, simd: S) -> Self::Output {
-                        let mut outputs = [[0u8; MAX_N]; 16];
-                        Shake256BatchOp {
-                            blocks: &self.blocks,
-                            count: 16,
-                            n: self.n,
-                            outputs: &mut outputs,
-                        }
-                        .portable(simd);
-                        outputs
-                    }
-                    fn x86_v4c(self, simd: S) -> Self::Output
-                    where
-                        S: X86V4C,
-                    {
-                        let mut outputs = [[0u8; MAX_N]; 16];
-                        Shake256BatchOp {
-                            blocks: &self.blocks,
-                            count: 16,
-                            n: self.n,
-                            outputs: &mut outputs,
-                        }
-                        .x86_v4c(simd);
-                        outputs
-                    }
-                    fn arm_v9(self, simd: S) -> Self::Output
-                    where
-                        S: ArmV9,
-                    {
-                        let mut outputs = [[0u8; MAX_N]; 16];
-                        Shake256BatchOp {
-                            blocks: &self.blocks,
-                            count: 16,
-                            n: self.n,
-                            outputs: &mut outputs,
-                        }
-                        .arm_v9(simd);
-                        outputs
-                    }
-                }
-                Owned { blocks, n }
+            let outputs = backends::run!(&RunShake256Batch {
+                blocks: &blocks,
+                count: 16,
+                n,
             });
+
+            let mut api_out = [[0u8; MAX_N]; 16];
+            hash_batch(&pk_seed, &adrs_list, 16, &inputs, n, &mut api_out);
+            assert_eq!(outputs, api_out);
+
+            for lane in 0..16 {
+                let mut h = Shake256::default();
+                h.update(&pk_seed[..n]);
+                h.update(adrs_list[lane].as_bytes());
+                h.update(&inputs[lane][..n]);
+                let mut expected = [0u8; MAX_N];
+                h.finalize_xof().read(&mut expected[..n]);
+                assert_eq!(&outputs[lane][..n], &expected[..n]);
+            }
         }
+    }
+
+    #[test]
+    fn minifuzz_shake256_batch() {
+        minifuzz::Builder::default()
+            .with_seed(0)
+            .with_search_limit(64)
+            .test(|u| {
+                let n = *u.choose(&[16usize, 24, 32])?;
+                let count = u.int_in_range(1usize..=16)?;
+                let mut pk_seed = [0u8; 32];
+                u.fill_buffer(&mut pk_seed[..n])?;
+                let mut adrs_list = [Adrs::default(); 16];
+                let mut inputs = [[0u8; MAX_N]; 16];
+                let in_len = n + ADRS_LEN + n;
+                let mut blocks = [[0u8; RATE_BYTES]; 16];
+                for lane in 0..count {
+                    adrs_list[lane].set_chain_address(u.int_in_range(0u32..=63)?);
+                    adrs_list[lane].set_hash_address(u.int_in_range(0u32..=15)?);
+                    u.fill_buffer(&mut inputs[lane][..n])?;
+                    blocks[lane][..n].copy_from_slice(&pk_seed[..n]);
+                    blocks[lane][n..n + ADRS_LEN].copy_from_slice(adrs_list[lane].as_bytes());
+                    blocks[lane][n + ADRS_LEN..in_len].copy_from_slice(&inputs[lane][..n]);
+                    blocks[lane][in_len] = 0x1f;
+                    blocks[lane][RATE_BYTES - 1] |= 0x80;
+                }
+                let got = backends::run!(&RunShake256Batch {
+                    blocks: &blocks,
+                    count,
+                    n,
+                });
+                for lane in 0..count {
+                    let mut h = Shake256::default();
+                    h.update(&pk_seed[..n]);
+                    h.update(adrs_list[lane].as_bytes());
+                    h.update(&inputs[lane][..n]);
+                    let mut expected = [0u8; MAX_N];
+                    h.finalize_xof().read(&mut expected[..n]);
+                    assert_eq!(&got[lane][..n], &expected[..n]);
+                }
+                Ok(())
+            });
     }
 }

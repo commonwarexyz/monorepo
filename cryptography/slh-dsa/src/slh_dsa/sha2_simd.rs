@@ -245,7 +245,10 @@ impl<S: Simd> Operation<S> for Sha256BatchOp<'_> {
                     mw[w][lane] = u32::from_be_bytes(blk[w * 4..w * 4 + 4].try_into().unwrap());
                 }
             }
-            let w_vec: [S::U32; 16] = core::array::from_fn(|w| simd.u32_load(&mw[w]));
+            let mut w_vec = [simd.u32_splat(0); 16];
+            for w in 0..16 {
+                w_vec[w] = simd.u32_load(&mw[w]);
+            }
             let state = compress_lanes(simd, self.mid, &w_vec);
 
             let mut ow = [[0u32; MAX_LANES]; 8];
@@ -300,8 +303,32 @@ pub(super) fn hash_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::check_consistent;
+    use crate::backends;
+    use commonware_invariants::minifuzz;
     use sha2::{Digest as _, Sha256};
+
+    struct RunSha256Batch<'a> {
+        mid: &'a [u32; 8],
+        blocks: &'a [[u8; 64]; 16],
+        count: usize,
+        n: usize,
+    }
+
+    impl<S: Simd> Operation<S> for &RunSha256Batch<'_> {
+        type Output = [[u8; MAX_N]; 16];
+
+        fn portable(self, simd: S) -> Self::Output {
+            let mut outputs = [[0u8; MAX_N]; 16];
+            simd.execute(Sha256BatchOp {
+                mid: self.mid,
+                blocks: self.blocks,
+                count: self.count,
+                n: self.n,
+                outputs: &mut outputs,
+            });
+            outputs
+        }
+    }
 
     #[test]
     fn sha256_batch_matches_scalar_and_all_simd_profiles() {
@@ -318,8 +345,26 @@ mod tests {
                 }
             }
 
-            let mut outputs = [[0u8; MAX_N]; 16];
-            hash_batch(&mid, &adrs_list, 16, &inputs, n, &mut outputs);
+            let msg_len = ADRS_COMPRESSED_LEN + n;
+            let len_be = (((64 + msg_len) as u64) * 8).to_be_bytes();
+            let mut blocks = [[0u8; 64]; 16];
+            for lane in 0..16 {
+                blocks[lane][..ADRS_COMPRESSED_LEN].copy_from_slice(&adrs_list[lane].compressed());
+                blocks[lane][ADRS_COMPRESSED_LEN..msg_len].copy_from_slice(&inputs[lane][..n]);
+                blocks[lane][msg_len] = 0x80;
+                blocks[lane][56..64].copy_from_slice(&len_be);
+            }
+
+            let outputs = backends::run!(&RunSha256Batch {
+                mid: &mid,
+                blocks: &blocks,
+                count: 16,
+                n,
+            });
+
+            let mut api_out = [[0u8; MAX_N]; 16];
+            hash_batch(&mid, &adrs_list, 16, &inputs, n, &mut api_out);
+            assert_eq!(outputs, api_out);
 
             for lane in 0..16 {
                 let mut h = Sha256::new();
@@ -331,40 +376,51 @@ mod tests {
                 let expected = h.finalize();
                 assert_eq!(&outputs[lane][..n], &expected[..n]);
             }
-
-            let msg_len = ADRS_COMPRESSED_LEN + n;
-            let len_be = (((64 + msg_len) as u64) * 8).to_be_bytes();
-            let mut blocks = [[0u8; 64]; 16];
-            for lane in 0..16 {
-                blocks[lane][..ADRS_COMPRESSED_LEN].copy_from_slice(&adrs_list[lane].compressed());
-                blocks[lane][ADRS_COMPRESSED_LEN..msg_len].copy_from_slice(&inputs[lane][..n]);
-                blocks[lane][msg_len] = 0x80;
-                blocks[lane][56..64].copy_from_slice(&len_be);
-            }
-
-            check_consistent(|| {
-                struct Owned {
-                    mid: [u32; 8],
-                    blocks: [[u8; 64]; 16],
-                    n: usize,
-                }
-                impl<S: Simd> Operation<S> for Owned {
-                    type Output = [[u8; MAX_N]; 16];
-                    fn portable(self, simd: S) -> Self::Output {
-                        let mut outputs = [[0u8; MAX_N]; 16];
-                        Sha256BatchOp {
-                            mid: &self.mid,
-                            blocks: &self.blocks,
-                            count: 16,
-                            n: self.n,
-                            outputs: &mut outputs,
-                        }
-                        .portable(simd);
-                        outputs
-                    }
-                }
-                Owned { mid, blocks, n }
-            });
         }
+    }
+
+    #[test]
+    fn minifuzz_sha256_batch() {
+        minifuzz::Builder::default()
+            .with_seed(0)
+            .with_search_limit(64)
+            .test(|u| {
+                let n = *u.choose(&[16usize, 24, 32])?;
+                let count = u.int_in_range(1usize..=16)?;
+                let mut pk_seed = [0u8; 32];
+                u.fill_buffer(&mut pk_seed[..n])?;
+                let mid = sha256_midstate(&pk_seed, n);
+                let mut adrs_list = [Adrs::default(); 16];
+                let mut inputs = [[0u8; MAX_N]; 16];
+                let msg_len = ADRS_COMPRESSED_LEN + n;
+                let len_be = (((64 + msg_len) as u64) * 8).to_be_bytes();
+                let mut blocks = [[0u8; 64]; 16];
+                for lane in 0..count {
+                    adrs_list[lane].set_chain_address(u.int_in_range(0u32..=63)?);
+                    adrs_list[lane].set_hash_address(u.int_in_range(0u32..=15)?);
+                    u.fill_buffer(&mut inputs[lane][..n])?;
+                    blocks[lane][..ADRS_COMPRESSED_LEN]
+                        .copy_from_slice(&adrs_list[lane].compressed());
+                    blocks[lane][ADRS_COMPRESSED_LEN..msg_len].copy_from_slice(&inputs[lane][..n]);
+                    blocks[lane][msg_len] = 0x80;
+                    blocks[lane][56..64].copy_from_slice(&len_be);
+                }
+                let got = backends::run!(&RunSha256Batch {
+                    mid: &mid,
+                    blocks: &blocks,
+                    count,
+                    n,
+                });
+                for lane in 0..count {
+                    let mut h = Sha256::new();
+                    let mut pad = [0u8; 64];
+                    pad[..n].copy_from_slice(&pk_seed[..n]);
+                    h.update(pad);
+                    h.update(adrs_list[lane].compressed());
+                    h.update(&inputs[lane][..n]);
+                    assert_eq!(&got[lane][..n], &h.finalize()[..n]);
+                }
+                Ok(())
+            });
     }
 }
