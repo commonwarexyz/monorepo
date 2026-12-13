@@ -1192,6 +1192,55 @@ fn reshare_e2e_boundary_lagging_validator(#[case] network: Network) {
     }
 }
 
+/// Rotates the committee away from the validators that finalize epoch 1 and
+/// runs until the committee that replaces them has processed blocks well past
+/// the boundary.
+///
+/// A member of the replacing committee crashes mid-epoch and is down for three
+/// seconds. Each departed validator stops for the rest of the run once it has
+/// processed `departed_stop`.
+fn run_full_rotation(network: Network, elector: RoundRobin, seed: u64, departed_stop: Height) {
+    let epoch = Epoch::new(1);
+    let midpoint = FixedEpocher::new(EPOCH_LENGTH)
+        .midpoint(epoch)
+        .expect("epocher must know the test epoch");
+    let boundary = final_height(epoch.get());
+
+    // With eight participants and committees of four rotating by four, epoch 1
+    // is finalized by the first four participants and epoch 2 by the last four.
+    // The ceremony of epoch 2 reshares to the first four, who stop while it
+    // runs. It succeeds if enough of them acknowledge its dealings before they
+    // stop, which hands the next epoch to validators that are down. That
+    // ceremony is made to fail, so the last four finalize every later epoch.
+    let engine = ReshareEngine::with_committees(network, 8, vec![4], 4)
+        .with_elector(elector)
+        .with_failures([epoch.next().get()]);
+    let lagging = engine.participants[4].clone();
+    let departed = engine.participants[..4].to_vec();
+
+    let mut plan = PlanBuilder::new(engine)
+        .seed(seed)
+        .crash(Crash::ProcessedHeight {
+            participants: NonEmptyVec::new(lagging),
+            heights: midpoint.get() + 2..=midpoint.get() + 6,
+            downtime: Duration::from_secs(3),
+        });
+    for participant in departed {
+        plan = plan.crash(Crash::ProcessedHeight {
+            participants: NonEmptyVec::new(participant),
+            heights: departed_stop.get()..=boundary.get() + 4 * EPOCH_LENGTH.get(),
+            downtime: Duration::from_secs(3600),
+        });
+    }
+    plan.exit_condition(AllActiveProcessedHeight::new(
+        Height::new(boundary.get() + 2 * EPOCH_LENGTH.get()),
+        4,
+    ))
+    .timeout(Duration::from_secs(60))
+    .run()
+    .unwrap();
+}
+
 /// A validator crashes mid-epoch and restarts after the epoch's final block,
 /// by which time every member of the committee that finalized that epoch has
 /// stopped. The validator belongs only to the next committee, so the remaining
@@ -1207,47 +1256,34 @@ fn reshare_e2e_full_rotation_departed_committee_catch_up(
     #[case] network: Network,
     #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
 ) {
-    let epoch = Epoch::new(1);
-    let epocher = FixedEpocher::new(EPOCH_LENGTH);
-    let midpoint = epocher
-        .midpoint(epoch)
-        .expect("epocher must know the test epoch");
-    let boundary = final_height(epoch.get());
-
+    // The lagging validator returns while the departed committee is down.
+    // A departed validator stops only after processing a block of the next
+    // epoch, so the next committee already holds the boundary block.
+    let departed_stop = final_height(1).next();
     for seed in 0..3 {
-        // With eight participants and committees of four rotating by four,
-        // epoch 1 is finalized by the first four participants and every later
-        // epoch by the last four.
-        let engine =
-            ReshareEngine::with_committees(network, 8, vec![4], 4).with_elector(elector.clone());
-        let lagging = engine.participants[4].clone();
-        let departed = engine.participants[..4].to_vec();
-
-        // The lagging validator returns while the departed committee is down.
-        // A departed validator stops only after processing a block of the next
-        // epoch, so the next committee already holds the boundary block.
-        let mut plan = PlanBuilder::new(engine)
-            .seed(seed)
-            .crash(Crash::ProcessedHeight {
-                participants: NonEmptyVec::new(lagging),
-                heights: midpoint.get() + 2..=midpoint.get() + 6,
-                downtime: Duration::from_secs(3),
-            });
-        for participant in departed {
-            plan = plan.crash(Crash::ProcessedHeight {
-                participants: NonEmptyVec::new(participant),
-                heights: boundary.get() + 1..=boundary.get() + 4 * EPOCH_LENGTH.get(),
-                downtime: Duration::from_secs(3600),
-            });
-        }
-        plan.exit_condition(AllActiveProcessedHeight::new(
-            Height::new(boundary.get() + 2 * EPOCH_LENGTH.get()),
-            4,
-        ))
-        .timeout(Duration::from_secs(60))
-        .run()
-        .unwrap();
+        run_full_rotation(network, elector.clone(), seed, departed_stop);
     }
+}
+
+/// The committee that finalized epoch 1 stays up through the dealing phase of
+/// the next epoch, whose ceremony reshares to it, and stops before that epoch
+/// ends. The committee that replaced it still finalizes the epochs that follow.
+#[rstest]
+#[case::discovery(Network::Discovery)]
+#[case::lookup(Network::Lookup)]
+#[test_group("slow")]
+#[test_traced("INFO")]
+fn reshare_e2e_full_rotation_departed_committee_stops_after_dealing(
+    #[case] network: Network,
+    #[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin,
+) {
+    // Dealings are acknowledged before the midpoint, so every departed
+    // validator is up while the dealers of the next epoch collect
+    // acknowledgements.
+    let departed_stop = FixedEpocher::new(EPOCH_LENGTH)
+        .midpoint(Epoch::new(2))
+        .expect("epocher must know the test epoch");
+    run_full_rotation(network, elector, 0, departed_stop);
 }
 
 /// A validator state synced before the midpoint holds a share of its synced
