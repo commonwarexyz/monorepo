@@ -277,6 +277,11 @@ impl<N: Array, V: Variant> Scheme<N, V> {
         }
     }
 
+    /// Verifies the threshold signature of `seed` with the group key of the committee.
+    pub fn verify_seed(&self, seed: &Seed<V>) -> bool {
+        verify_seed(self.identity(), self.namespace(), seed)
+    }
+
     /// Returns the local share if this instance can generate partial signatures.
     pub const fn share(&self) -> Option<&Share> {
         match &self.role {
@@ -421,7 +426,8 @@ impl<V: Variant> CertificateVerifier<V> {
         &self.identity
     }
 
-    /// Verifies the threshold signature of `seed`, as [`Seed::verify`] does with a scheme.
+    /// Verifies the threshold signature of `seed` with the group key, as
+    /// [`Scheme::verify_seed`] does.
     pub fn verify_seed(&self, seed: &Seed<V>) -> bool {
         verify_seed(&self.identity, &self.namespace, seed)
     }
@@ -578,6 +584,9 @@ where
 }
 
 /// Seed represents a threshold signature over the current view.
+///
+/// A holder of the group key verifies it with `verify_seed`, on a [`Scheme`] or on a
+/// [`CertificateVerifier`].
 #[derive(Clone, Debug, PartialEq, Hash, Eq)]
 pub struct Seed<V: Variant> {
     /// The round for which this seed is generated
@@ -590,11 +599,6 @@ impl<V: Variant> Seed<V> {
     /// Creates a new seed with the given view and signature.
     pub const fn new(round: Round, signature: V::Signature) -> Self {
         Self { round, signature }
-    }
-
-    /// Verifies the threshold signature on this [Seed].
-    pub fn verify<N: Array>(&self, scheme: &Scheme<N, V>) -> bool {
-        verify_seed(scheme.identity(), scheme.namespace(), self)
     }
 
     /// Returns the round associated with this seed.
@@ -1971,7 +1975,7 @@ mod tests {
 
         let seed = Seed::new(proposal.round, cert.seed_signature);
 
-        assert!(seed.verify(&schemes[0]));
+        assert!(schemes[0].verify_seed(&seed));
 
         // Create an invalid seed with a mismatched round
         let invalid_seed = Seed::new(
@@ -1979,7 +1983,7 @@ mod tests {
             cert.seed_signature,
         );
 
-        assert!(!invalid_seed.verify(&schemes[0]));
+        assert!(!schemes[0].verify_seed(&invalid_seed));
     }
 
     #[test]
@@ -2014,7 +2018,7 @@ mod tests {
                 .unwrap();
 
         assert_eq!(notarization.seed(), finalization.seed());
-        assert!(notarization.seed().verify(&schemes[0]));
+        assert!(schemes[0].verify_seed(&notarization.seed()));
     }
 
     #[test]
@@ -2129,7 +2133,7 @@ mod tests {
         };
         let seed = finalization.seed();
         assert!(certificate_verifier.verify_seed(&seed));
-        assert!(seed.verify(&schemes[0]));
+        assert!(schemes[0].verify_seed(&seed));
         assert!(!stranger.verify_seed(&seed));
 
         // It decodes and bounds certificates as the scheme does.
