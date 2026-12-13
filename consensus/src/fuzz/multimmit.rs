@@ -62,6 +62,15 @@ pub fn fuzz<S: Fixture>(input: &[u8]) {
         }
 
         harness.finish().await;
+        // A short prefix can request interruption before the node owns any
+        // recovery custody. Exercise another cut after every chain has advanced.
+        if let Some(&action) = actions.first().filter(|byte| **byte & 0x80 != 0) {
+            let (node, _) = decode_action(action);
+            harness.cluster.app(node).pause_building();
+            harness.stop(node).await;
+            harness.start(node, true).await;
+            harness.finish().await;
+        }
         harness.stop_all().await;
     });
 }
