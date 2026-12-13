@@ -573,7 +573,6 @@ impl<S: Fixture> Cluster<S> {
     }
 
     /// Selects real journal capacity demand for deterministic crash-cut tests.
-    #[cfg(test)]
     pub(crate) fn set_journal_capacity(&mut self, capacity: NonZeroUsize) {
         assert!(self.nodes.iter().all(|node| node.engine.is_none()));
         self.overrides.journal_capacity = Some(capacity);
@@ -953,6 +952,11 @@ impl<S: Fixture> Cluster<S> {
     /// of the engine is final even though its tasks may run until the runtime reaps them.
     /// Finality of the engines still running is recorded while this waits for that.
     pub async fn crash(&mut self, index: usize) {
+        self.crash_observing(index, None).await;
+    }
+
+    /// Twins only require the surviving honest engines to remain responsive.
+    pub(crate) async fn crash_observing(&mut self, index: usize, honest: Option<&[usize]>) {
         let engine = self.nodes[index].engine.take().expect("engine is running");
 
         #[cfg(test)]
@@ -968,7 +972,16 @@ impl<S: Fixture> Cluster<S> {
         );
 
         engine.abort();
-        self.observe_running_finality().await;
+        if let Some(honest) = honest {
+            let survivors = honest
+                .iter()
+                .copied()
+                .filter(|&i| i != index)
+                .collect::<Vec<_>>();
+            self.observe_finality(&survivors).await;
+        } else {
+            self.observe_running_finality().await;
+        }
         engine.join().await;
 
         #[cfg(test)]

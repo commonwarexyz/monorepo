@@ -10,7 +10,6 @@ use crate::{
             input::{Delivered, Feed, Message},
             wire,
         },
-        testing::TestBody,
     },
 };
 use commonware_actor::Feedback;

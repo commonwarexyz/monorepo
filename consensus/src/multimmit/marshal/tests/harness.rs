@@ -14,7 +14,6 @@ use crate::{
             cluster::{BOUNDED_QUOTA, link_all, start_network},
         },
         scheme::{Generic, bls12381},
-        testing::TestBody,
         types::{
             Activity, Anchor, Artifact, BlockRef, ChainId, ChainProposal, DigestedLeader,
             Extension, FinalityId, LeaderBlock, Lqc, LqcProof, PathLimits, Position, TipRecord,
@@ -27,7 +26,7 @@ use bytes::Bytes;
 use commonware_actor::Feedback;
 use commonware_broadcast::buffered;
 use commonware_cryptography::{
-    Digestible as _, Hasher as _, Sha256, bls12381::primitives::variant::MinPk, ed25519,
+    Digestible as _, Sha256, bls12381::primitives::variant::MinPk, ed25519,
     sha256::Digest as Sha256Digest,
 };
 use commonware_p2p::simulated;
@@ -53,6 +52,7 @@ const WAIT_STEPS: usize = 4_000;
 const WAIT_STEP: Duration = Duration::from_millis(5);
 const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MARSHAL_V2_TEST";
 
+pub(super) use crate::multimmit::mocks::MockBody as TestBody;
 pub(super) type D = Sha256Digest;
 pub(super) type S = Bls<MinPk, bls12381::Aggregate>;
 pub(super) type TestBlock = TransactionBlock<Sha256, TestBody>;
@@ -173,11 +173,13 @@ impl Application {
     }
 
     /// Holds the acknowledgement of every later boundary until [`Self::release_boundary`].
+    #[cfg(test)]
     pub(super) fn hold_boundaries(&self, hold: bool) {
         *self.hold.lock() = hold;
     }
 
     /// Acknowledges the oldest held boundary, returning whether one was held.
+    #[cfg(test)]
     pub(super) fn release_boundary(&self) -> bool {
         let Some(acknowledgement) = self.state.lock().held.pop_front() else {
             return false;
@@ -210,8 +212,8 @@ impl Application {
     /// Forgets pending acknowledgements without acknowledging them (a crashed application).
     pub(super) fn forget_pending(&self) {
         let mut state = self.state.lock();
-        std::mem::forget(std::mem::take(&mut state.pending));
-        std::mem::forget(std::mem::take(&mut state.held));
+        state.pending.clear();
+        state.held.clear();
     }
 
     pub(super) fn clear(&self) {
@@ -301,6 +303,7 @@ impl Producer for Serving {
 pub(super) struct Node {
     pub(super) mailbox: TestMailbox,
     pub(super) bridge: Bridge<Sha256, S, TestBody>,
+    #[cfg(test)]
     pub(super) buffer: buffered::Mailbox<ed25519::PublicKey, TestBlock>,
     pub(super) marshal: ServiceHandle,
     pub(super) opens: Gates,
@@ -424,7 +427,7 @@ impl Script {
             .collect()
     }
 
-    pub(super) fn codec(&self) -> crate::multimmit::types::CodecConfig {
+    pub(super) const fn codec(&self) -> crate::multimmit::types::CodecConfig {
         self.committee.codec()
     }
 
@@ -452,6 +455,7 @@ impl Script {
 
     /// Returns view `view`'s leader certified again by votes supporting only `positions` of
     /// each chain's proposal: a weaker L-QC for the same leader.
+    #[cfg(test)]
     pub(super) fn weaker(&self, view: usize, positions: [u32; CHAINS]) -> Certified {
         let certified = &self.views[view];
         let leader = certified.lqc.leader().clone();
@@ -487,6 +491,7 @@ impl Script {
 
     /// Returns view `view`'s proof with one byte of its certificate changed so that it still
     /// decodes but its signature no longer verifies.
+    #[cfg(test)]
     pub(super) fn forged(&self, view: usize) -> Certified {
         use commonware_codec::{Decode as _, Encode as _};
         let certified = &self.views[view];
@@ -516,6 +521,7 @@ impl Script {
     }
 
     /// Reports `certified`'s proof to `mailbox` with its own history record.
+    #[cfg(test)]
     pub(super) fn prove_certified(&self, mailbox: &TestMailbox, certified: &Certified) {
         let mut reporter = mailbox.clone();
         assert_eq!(
@@ -557,14 +563,6 @@ impl Script {
     }
 }
 
-fn body(marker: u64) -> TestBody {
-    TestBody::new(
-        Sha256::hash(&[b"application", &marker.to_be_bytes()]),
-        Height::new(marker + 1),
-        marker,
-    )
-}
-
 /// Certifies view `view`: `counts` new blocks above `bases`, every vote supporting all of them.
 ///
 /// A payment chain (`d = 0`) proposes no blocks: its proposal anchors at a DA certificate of its
@@ -587,7 +585,7 @@ fn certify(
         let mut payloads = Vec::with_capacity(count);
         for offset in 0..count {
             let height = base.height().get() + offset as u64 + 1;
-            let body = body(view * 1_000 + chain as u64 * 100 + height);
+            let body = TestBody(view * 1_000 + chain as u64 * 100 + height);
             payloads.push(body.digest());
             let header =
                 TransactionBlockHeader::new(epoch, id, Height::new(height), parent, body.digest())
@@ -793,6 +791,7 @@ impl Harness {
             verifier,
             opens,
             mailbox,
+            #[cfg(test)]
             buffer,
             marshal,
             resolver: resolver_handle,
@@ -803,21 +802,25 @@ impl Harness {
 
     /// Makes node `index` order without the payment chains from its next start, as a node
     /// configured unlike its peers would.
+    #[cfg(test)]
     pub(super) fn order_without_payments(&mut self, index: usize) {
         self.ordinary[index] = true;
     }
 
     /// Makes node `index` corrupt every response it serves from its next start.
+    #[cfg(test)]
     pub(super) fn corrupt(&mut self, index: usize) {
         self.corrupt[index] = true;
     }
 
     /// Returns the (blocker, blocked) pairs of peers blocked so far.
+    #[cfg(test)]
     pub(super) async fn blocked(&self) -> Vec<(ed25519::PublicKey, ed25519::PublicKey)> {
         self.oracle.blocked().await.unwrap()
     }
 
     /// Returns node `index`'s identity.
+    #[cfg(test)]
     pub(super) fn identity(&self, index: usize) -> ed25519::PublicKey {
         self.script.committee.identities[index].clone()
     }
@@ -877,6 +880,7 @@ impl Harness {
     }
 
     /// Broadcasts `block` from node `index` to every peer.
+    #[cfg(test)]
     pub(super) fn broadcast(&self, index: usize, block: &Arc<TestBlock>) {
         use commonware_broadcast::Broadcaster as _;
         let buffer = self.nodes[index]

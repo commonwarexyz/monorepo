@@ -1,33 +1,19 @@
 //! Real engine proofs, application bodies, and durable ordered delivery.
 
-use super::harness::*;
+use super::{
+    delivery::{body, built},
+    harness::*,
+};
 use crate::{
-    Heightable as _,
     multimmit::{
         mocks::cluster::{Cluster, ClusterOptions, LaunchSpec},
-        testing::TestBody,
-        types::{Context, PathLimits},
+        types::PathLimits,
     },
     types::Participant,
 };
 use commonware_cryptography::Digestible as _;
 use commonware_runtime::{Runner as _, Supervisor as _};
 use std::{sync::Arc, time::Duration};
-
-fn body(context: Context<D>) -> TestBody {
-    TestBody::new(
-        context.parent(),
-        context.height(),
-        u64::from(context.chain().get()),
-    )
-}
-
-fn built(cluster: &Cluster<S>, index: usize, position: usize) -> Arc<TestBlock> {
-    let (context, commitment) = cluster.app(index).log().lock().builds[position];
-    let block = TestBlock::from_context(context, body(context));
-    assert_eq!(block.header().body_digest(), commitment);
-    Arc::new(block)
-}
 
 #[test]
 fn payment_pass_survives_delayed_body_and_restart_at_an_open_boundary() {
