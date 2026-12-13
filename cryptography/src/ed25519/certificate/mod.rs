@@ -31,8 +31,8 @@ use std::{collections::BTreeSet, sync::Arc};
 /// Generic Ed25519 signing scheme implementation.
 ///
 /// This struct contains the core cryptographic operations without protocol-specific
-/// context types. It can be reused across different protocols (simplex, aggregation, etc.)
-/// by wrapping it with protocol-specific trait implementations via the macro.
+/// context types. It can be reused across different protocols by wrapping it with
+/// protocol-specific trait implementations via the macro.
 #[derive(Clone, Debug)]
 pub struct Generic<N: Namespace> {
     /// Participants in the committee.
