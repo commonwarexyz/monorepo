@@ -99,9 +99,9 @@ pub struct Config<U: Upgrader> {
     ///
     /// Must be longer than the handshake rate limits of the peers
     /// ([Config::allowed_handshake_rate_per_ip] and [Config::allowed_handshake_rate_per_subnet])
-    /// take to admit the same address again, with slack on top. A dial that travels slowly
-    /// and the next one that travels fast arrive closer together than they were sent, and
-    /// the gap that is left must still be longer than the rate limit takes:
+    /// take to admit the same address again. Take into account that dials vary in the time
+    /// they take to arrive. A slow dial followed by a fast one reaches the peer closer
+    /// together than they were sent:
     ///
     /// ```text
     ///   sent       dial 1 |<--------------- cooldown --------------->| dial 2

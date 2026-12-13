@@ -97,10 +97,9 @@
 //! `allowed_handshake_rate_per_subnet` without an answer, and the dialer moves to the next pair
 //! as after any failed dial. A node whose dials reach a peer sooner than the peer admits its
 //! address again could have every dial of one pair dropped. So `peer_connection_cooldown`
-//! must be longer than the quotas of the peers take to replenish one handshake, with slack on
-//! top. A dial that travels slowly and the next one that travels fast arrive closer together
-//! than they were sent, and the gap that is left must still be longer than the replenish
-//! interval:
+//! must be longer than the quotas of the peers take to replenish one handshake. Take into
+//! account that dials vary in the time they take to arrive. A slow dial followed by a fast one
+//! reaches the peer closer together than they were sent:
 //!
 //! ```text
 //!   sent       dial 1 |<--------------- cooldown --------------->| dial 2
