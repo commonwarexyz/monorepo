@@ -10,7 +10,7 @@ use super::fixtures::{
 use crate::{
     Epochable as _, Viewable as _,
     multimmit::{
-        config::{LeaderSchedule, Profile, ResourceLimits, Role},
+        config::{LeaderSchedule, Profile, ResourceLimits, Role, Tuning},
         machine::{
             MAX_BATCH_BYTES, MAX_STAGED_BARRIERS, ProposalParent,
             capability::{Capability, CryptoJob, TimerCommand},
@@ -19,8 +19,8 @@ use crate::{
                 BarrierAck, BatchId, Change, ChangeKind, Cursor, Discharge, DischargeKind,
                 DomainEvent, DurableEffect, DurableJob, DurableState, EffectId, OutboxEntry,
                 PersistDirective, PersistJob, ProposalPublication, Publication, SendRequest,
-                SignEffect, SignRequest, SigningCompletion, Snapshot, SnapshotReason,
-                TransitionReason,
+                SignEffect, SignRequest, SigningCompletion, Snapshot, SnapshotCodecConfig,
+                SnapshotReason, TransitionReason,
             },
             input::{Input, StepError, StepStatus},
             job::Generation,
@@ -33,7 +33,7 @@ use crate::{
             },
             view::ViewTimer,
         },
-        mocks::Bls,
+        mocks::{Bls, Committee},
         storage::{JournalConfig, JournalRecord},
         types::{
             Activity, Anchor, Artifact, BlockRef, ChainId, ChainProposal, LeaderBlock,
@@ -43,10 +43,11 @@ use crate::{
     },
     types::{Height, Participant, Round, View, ViewDelta},
 };
-use commonware_codec::EncodeSize as _;
+use commonware_codec::{Decode as _, Encode as _, EncodeSize as _};
 use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_parallel::Sequential;
 use commonware_runtime::buffer::paged::{self, CacheRef};
-use commonware_utils::NZUsize;
+use commonware_utils::{NZUsize, test_rng};
 use core::num::NonZeroUsize;
 use std::{
     collections::{HashSet, VecDeque},
@@ -2134,6 +2135,69 @@ fn snapshot_rejects_a_proposal_anchor_that_is_not_a_vqc() {
     state.proposal_anchor = Some(proof);
     assert_eq!(
         observer_restore_reason(profile, state),
+        SnapshotReason::ProposalAnchor
+    );
+}
+
+#[test]
+fn snapshot_checks_the_signing_floor_against_the_proposal_anchor() {
+    let committee = Committee::<Bls<MinPk>>::builder(7, 6).build();
+    let profile =
+        Profile::new::<Bls<MinPk>>(committee.config.clone(), Role::Observer, Tuning::default())
+            .unwrap();
+    let certificate = committee.lqc(View::new(1));
+    let mut state = TestMachine::new(profile.clone()).durable.state;
+    state.view = View::new(3);
+    state.retired_view = View::new(2);
+    state.proposal_nullified_through = View::new(2);
+    state.proposal_anchor = Some(Arc::new(Artifact::Vqc(
+        certificate.derive_vqc(profile.codec()).unwrap(),
+    )));
+    state.signing_floor = Some(Arc::new(Artifact::Lqc(certificate.clone())));
+    let restore = |state| {
+        let snapshot = Snapshot::new(profile.protocol().epoch(), Role::Observer, state);
+        let config = SnapshotCodecConfig::from_profile(&profile);
+        let decoded =
+            Snapshot::<Bls<MinPk>, Digest>::decode_cfg(snapshot.encode(), &config).unwrap();
+        assert_eq!(snapshot, decoded);
+        Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), decoded)
+    };
+    restore(state.clone()).unwrap();
+
+    let mut newer_floor = state.clone();
+    newer_floor.signing_floor = Some(Arc::new(Artifact::Lqc(committee.lqc(View::new(2)))));
+    assert_eq!(
+        snapshot_reason(restore(newer_floor)),
+        SnapshotReason::ProposalAnchor
+    );
+    for through in [0, 3, 4] {
+        let mut inconsistent = state.clone();
+        inconsistent.proposal_nullified_through = View::new(through);
+        assert_eq!(
+            snapshot_reason(restore(inconsistent)),
+            SnapshotReason::ProposalAnchor
+        );
+    }
+
+    // Same leader and view, but a different quorum signed the anchor.
+    let leader = committee.leader_block(View::new(1));
+    let alternate = [0, 1, 2, 3, 5]
+        .into_iter()
+        .map(|signer| ViewMessage::Vote(committee.vote(Participant::new(signer), &leader)))
+        .collect::<Vec<_>>();
+    let anchor = committee
+        .verifier
+        .assemble_vqc::<_, Sha256, _>(
+            &mut test_rng(),
+            leader.block().clone(),
+            &alternate,
+            &Sequential,
+        )
+        .unwrap();
+    assert!(!certificate.equivalent_vqc(&anchor));
+    state.proposal_anchor = Some(Arc::new(Artifact::Vqc(anchor)));
+    assert_eq!(
+        snapshot_reason(restore(state)),
         SnapshotReason::ProposalAnchor
     );
 }
