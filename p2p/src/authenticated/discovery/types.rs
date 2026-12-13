@@ -1144,7 +1144,7 @@ mod tests {
         cups::{self, Cups},
         sake::{self, Sake, X25519},
     };
-    use commonware_utils::{hostname, test_rng};
+    use commonware_utils::{hostname, sequence::FixedBytes, test_rng};
     use std::{net::SocketAddr, time::Duration};
 
     const NAMESPACE: &[u8] = b"test";
@@ -2370,6 +2370,169 @@ mod tests {
             CodecConformance<NamedInfo<PublicKey>> => 1024,
             CodecConformance<NamedPeers<PublicKey>> => 1024,
         }
+    }
+
+    /// Namespace of address records in the tests of the signed bytes.
+    const ADDRESS_NAMESPACE: &[u8] = b"app_TRACKER_IP";
+
+    /// Encoding of the address 1.2.3.4:5678 in an address record: the tags of a socket and of
+    /// an IPv4 address, the address, and the port.
+    const SIGNED_INGRESS: [u8; 8] = [0x00, 0x04, 1, 2, 3, 4, 0x16, 0x2e];
+
+    /// Encoding of the timestamp 0x01020304 in an address record.
+    const SIGNED_TIMESTAMP: [u8; 8] = [0, 0, 0, 0, 1, 2, 3, 4];
+
+    /// Checks, against literal bytes, what a named address record signs and under which
+    /// namespace. The codec conformance fixtures fix how a record is encoded on the wire. This
+    /// fixes what its signature covers, so the suffix of the namespace and the order and
+    /// encoding of the signed fields cannot change unnoticed.
+    ///
+    /// ```text
+    ///   namespace   address namespace | "_NAMED"
+    ///   signed      name | ingress | timestamp | scheme byte
+    /// ```
+    ///
+    /// The record a node signs for itself verifies over those bytes, and a record signed over
+    /// those bytes is accepted.
+    #[test]
+    fn test_named_record_signs_fixed_bytes() {
+        type Name = FixedBytes<4>;
+        type Labeled = SakeCups<Name, ChaCha20Poly1305>;
+        const SIGNED_NAMESPACE: &[u8] = b"app_TRACKER_IP_NAMED";
+        const SCHEME: u8 = 7;
+
+        deterministic::Runner::default().start(|context| async move {
+            // The signed bytes of the record of the peer named "peer" at 1.2.3.4:5678.
+            let name = Name::new(*b"peer");
+            let ingress = Ingress::from(SocketAddr::from(([1, 2, 3, 4], 5678)));
+            let timestamp = 0x0102_0304;
+            let signed = [
+                b"peer".as_slice(),
+                &SIGNED_INGRESS,
+                &SIGNED_TIMESTAMP,
+                &[SCHEME],
+            ]
+            .concat();
+            assert_eq!(named_namespace(ADDRESS_NAMESPACE), SIGNED_NAMESPACE);
+            assert_eq!(
+                NamedInfo::payload(&name, &ingress, timestamp, SCHEME).as_ref(),
+                signed
+            );
+
+            // The record the peer signs for itself verifies over those bytes.
+            let key = ed25519::PrivateKey::from_seed(1);
+            let suite = SakeCupsSuite::named(key.public_key(), X25519, SCHEME, cups::Version::V1);
+            let handshake = |name: Name| -> Labeled {
+                Cups::new(
+                    Sake::new(name, Duration::from_secs(5), Duration::from_secs(10))
+                        .with(key.clone(), X25519),
+                )
+            };
+            let record = Myself {
+                name: name.clone(),
+                ingress: ingress.clone(),
+                timestamp,
+                namespace: ADDRESS_NAMESPACE.to_vec(),
+                keys: Arc::new(handshake(name.clone())),
+            }
+            .sign(&suite);
+            let Some(Signed::Named(record)) = record else {
+                panic!("expected a named record");
+            };
+            let signature = ed25519::Signature::decode(record.signature).unwrap();
+            assert!(
+                key.public_key()
+                    .verify(SIGNED_NAMESPACE, &signed, &signature)
+            );
+
+            // A record signed over those bytes is accepted.
+            let literal = NamedInfo {
+                ingress,
+                timestamp,
+                name,
+                scheme: SCHEME,
+                signature: key.sign(SIGNED_NAMESPACE, &signed).encode().into(),
+            };
+            let verifier = InfoVerifier::new(
+                handshake(Name::new(*b"self")),
+                4,
+                Duration::from_secs(24 * 60 * 60),
+                ADDRESS_NAMESPACE.to_vec(),
+            );
+            verifier
+                .validate_named_greeting(&context, &literal, &suite)
+                .expect("a record signed over the fixed bytes must verify");
+        });
+    }
+
+    /// Checks, against literal bytes, that a legacy address record signs the address and the
+    /// timestamp under the address namespace itself, with no suffix and without the name.
+    ///
+    /// ```text
+    ///   namespace   address namespace
+    ///   signed      ingress | timestamp
+    /// ```
+    #[test]
+    fn test_legacy_record_signs_fixed_bytes() {
+        type Legacy = SakeCups<ed25519::PublicKey, ChaCha20Poly1305>;
+
+        deterministic::Runner::default().start(|context| async move {
+            // The signed bytes of the record of a peer at 1.2.3.4:5678.
+            let ingress = Ingress::from(SocketAddr::from(([1, 2, 3, 4], 5678)));
+            let timestamp = 0x0102_0304;
+            let signed = [SIGNED_INGRESS, SIGNED_TIMESTAMP].concat();
+
+            // The record the peer signs for itself verifies over those bytes.
+            let key = ed25519::PrivateKey::from_seed(1);
+            let suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+                X25519,
+                sake::Legacy::V1,
+                cups::Version::V1,
+            );
+            let handshake = |key: ed25519::PrivateKey| -> Legacy {
+                Cups::new(
+                    Sake::new(
+                        key.public_key(),
+                        Duration::from_secs(5),
+                        Duration::from_secs(10),
+                    )
+                    .with(key, X25519),
+                )
+            };
+            let record = Myself {
+                name: key.public_key(),
+                ingress: ingress.clone(),
+                timestamp,
+                namespace: ADDRESS_NAMESPACE.to_vec(),
+                keys: Arc::new(handshake(key.clone())),
+            }
+            .sign(&suite);
+            let Some(Signed::Keyed(record)) = record else {
+                panic!("expected a legacy record");
+            };
+            let signature = ed25519::Signature::decode(record.signature.0).unwrap();
+            assert!(
+                key.public_key()
+                    .verify(ADDRESS_NAMESPACE, &signed, &signature)
+            );
+
+            // A record signed over those bytes is accepted.
+            let literal = Info {
+                ingress,
+                timestamp,
+                name: key.public_key(),
+                signature: RawSignature(key.sign(ADDRESS_NAMESPACE, &signed).encode().into()),
+            };
+            let verifier = InfoVerifier::new(
+                handshake(ed25519::PrivateKey::from_seed(9)),
+                4,
+                Duration::from_secs(24 * 60 * 60),
+                ADDRESS_NAMESPACE.to_vec(),
+            );
+            verifier
+                .validate_peers(&context, &[literal])
+                .expect("a record signed over the fixed bytes must verify");
+        });
     }
 
     /// Decoding a data frame through the payload type the peer actor uses neither copies the
