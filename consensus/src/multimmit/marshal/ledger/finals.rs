@@ -362,6 +362,46 @@ mod tests {
     }
 
     #[test]
+    fn a_conflicting_newer_tip_replaces_unreported_blocks_by_identity() {
+        let mut held = Held::default();
+        held.hold(0, 0, 1..=3);
+        held.hold(1, 2, 2..=4);
+        let mut finals = finals(3);
+        assert!(finals.final_tip(block(0, 3, 0)));
+        finals.advance(held.parent());
+        finals.delivered(block(0, 1, 0));
+        assert_eq!(finals.ready(0).next(), Some(block(0, 2, 0)));
+
+        // Even with conflicting finality, never splice the old queue onto the new branch.
+        assert!(finals.final_tip(block(0, 4, 1)));
+        finals.advance(held.parent());
+        assert_eq!(
+            finals.ready(0).collect::<Vec<_>>(),
+            [block(0, 2, 1), block(0, 3, 1), block(0, 4, 1)]
+        );
+    }
+
+    #[test]
+    fn losing_a_header_between_windows_defers_the_entire_next_window() {
+        let mut held = Held::default();
+        held.hold(0, 0, 1..=6);
+        let mut finals = finals(2);
+        assert!(finals.final_tip(block(0, 6, 0)));
+        finals.advance(held.parent());
+        assert_eq!(report(&mut finals), [1, 2]);
+
+        // The first walk reached height one, but refilling from the next mark needs four again.
+        held.0.remove(&block(0, 4, 0));
+        finals.advance(held.parent());
+        assert!(heights(&finals).is_empty());
+        held.hold(0, 0, 4..=4);
+        finals.advance(held.parent());
+        assert_eq!(report(&mut finals), [3, 4]);
+        finals.advance(held.parent());
+        assert_eq!(report(&mut finals), [5, 6]);
+    }
+
+    #[test]
     fn delivery_passes_reports_and_slides_the_window() {
         let mut held = Held::default();
         held.hold(0, 0, 1..=6);
