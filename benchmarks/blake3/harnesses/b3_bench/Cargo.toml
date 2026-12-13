@@ -1,0 +1,18 @@
+[package]
+name = "b3_bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+blake3 = { version = "1.8.9", features = ["std", "rayon"] }
+# Clone https://github.com/servil-software-factory/BLAKE3.git at tag
+# v0.19.0+blake3-5e110f0a6d40539a0f2cbf61001a8628ff8601ce5030e969994147917bf2fa70
+# next to the monorepo, or update the paths below.
+blake3-servil-core = { path = "../../../../../blake3-servil" }
+blake3-servil = { path = "../../../../../blake3-servil/threads" }
+commonware-cryptography = { path = "../../../../cryptography" }
+commonware-cryptography-blake3 = { path = "../../../../cryptography/blake3" }
+commonware-parallel = { path = "../../../../parallel" }
+commonware-utils = { path = "../../../../utils" }
+rayon = "1"
+serde_json = "1"
