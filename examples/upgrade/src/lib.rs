@@ -9,7 +9,8 @@
 //!
 //! The hash of a block changes too. The block type of a marshal fixes the hash of its blocks, so
 //! the hash changes where one marshal hands off to another: SHA-256 under the standard marshal
-//! and BLAKE3 under the coding marshal from `A` on ([CodingDigest](types::CodingDigest)).
+//! and BLAKE3 under the coding marshal from `A` on ([CodingDigest](types::CodingDigest)). The
+//! leader order of an epoch is a shuffle of its committee by the same hash.
 //!
 //! # One Validator
 //!

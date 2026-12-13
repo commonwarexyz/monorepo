@@ -68,7 +68,7 @@ use commonware_consensus::{
     types::{Epoch, Epocher as _, FixedEpocher, Height, ViewDelta},
 };
 use commonware_cryptography::{
-    Blake3, Committable as _, Digest as DigestTrait, Digestible as _, Sha256,
+    Blake3, Committable as _, Digest as DigestTrait, Digestible as _, Hasher, Sha256,
 };
 use commonware_macros::select_loop;
 use commonware_p2p::{
@@ -659,9 +659,12 @@ where
         // Start the engine. The committee of the era selects the scheme and the certificate
         // variant. The plan runs the classical committee on the standard marshal and every later
         // committee on the coding marshal.
+        //
+        // The hash that shuffles the leader order of the epoch is that of the marshal's blocks:
+        // SHA-256 under the standard marshal and BLAKE3 under the coding marshal.
         let started = match (era.committee(), coding_floor) {
             (Committee::Classical, None) => {
-                self.engine(
+                self.engine::<Sha256, _, _, _, _>(
                     epoch,
                     boundary
                         .standard
@@ -674,7 +677,7 @@ where
                 .await
             }
             (Committee::MlDsa, Some(floor)) => {
-                self.engine(
+                self.engine::<Blake3, _, _, _, _>(
                     epoch,
                     floor,
                     self.schemes.ml_dsa.clone(),
@@ -685,7 +688,7 @@ where
                 .await
             }
             (Committee::FnDsa, Some(floor)) => {
-                self.engine(
+                self.engine::<Blake3, _, _, _, _>(
                     epoch,
                     floor,
                     self.schemes.fn_dsa.clone(),
@@ -696,7 +699,7 @@ where
                 .await
             }
             (Committee::Rekeyed, Some(floor)) => {
-                self.engine(
+                self.engine::<Blake3, _, _, _, _>(
                     epoch,
                     floor,
                     self.schemes.rekeyed.clone(),
@@ -724,7 +727,10 @@ where
     }
 
     /// Starts the engine of `epoch` on `scheme` and payload `D`, from `floor`.
-    async fn engine<C, D, A, S>(
+    ///
+    /// The leader order of the epoch is a shuffle of the committee by the hash `H` of the epoch
+    /// number, which every node derives alike.
+    async fn engine<H, C, D, A, S>(
         &self,
         epoch: Epoch,
         floor: D,
@@ -734,6 +740,7 @@ where
         channels: &mut Channels<S>,
     ) -> Result<Handle<()>, mux::Error>
     where
+        H: Hasher,
         D: DigestTrait,
         C: simplex::scheme::Scheme<D, Name = PublicKey>,
         A: CertifiableAutomaton<Digest = D, Context = simplex::types::Context<D, PublicKey>>
@@ -749,7 +756,7 @@ where
             self.context.child("engine").with_attribute("epoch", epoch),
             simplex::Config {
                 scheme,
-                elector: RoundRobin::<Sha256>::default(),
+                elector: RoundRobin::<H>::shuffled(&epoch.get().to_be_bytes()),
                 blocker: self.oracle.clone(),
                 automaton: application.clone(),
                 relay: application.clone(),

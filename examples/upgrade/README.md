@@ -17,6 +17,7 @@ ML-KEM-1024. The chain keeps finalizing through all five eras:
   certificates    BLS12-381     ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'
   marshal         standard      coding        coding        coding        coding
   block hash      SHA-256       BLAKE3        BLAKE3        BLAKE3        BLAKE3
+  leader order    SHA-256       BLAKE3        BLAKE3        BLAKE3        BLAKE3
 ```
 
 `FN-DSA-512'` is a second FN-DSA-512 key of each node. The number after `SAKE V2` is the scheme
@@ -26,7 +27,7 @@ record protocol. It does not name a key. Each boundary changes something else:
 ```text
   at   changes                                                     stays
   A    entry, key, records, certificate scheme and keys, marshal,  names
-       block hash
+       hash of blocks and of the leader order
   B    entry (key type, scheme byte), key, certificate scheme      key exchange, records, marshal
   C    key of every node, for handshakes and certificates          entry and its scheme byte
   D    entry (key exchange, scheme byte)                           keys, records, certificates
@@ -56,6 +57,9 @@ last standard block as its parent, so the chain stays linked across the change:
 A marshal has one block type, and the block type fixes the hash of its blocks. So a network
 changes its block hash where one marshal hands off to another with a different block type, as
 here at `A`. The epochs of one marshal share a hash.
+
+The leader order changes hash at the same boundary. Each epoch shuffles its committee by a hash
+of the epoch number, which every node derives alike: SHA-256 before `A` and BLAKE3 from `A` on.
 
 The epoch of a certificate selects the committee that verifies it, and its bytes never do:
 
