@@ -1,3 +1,7 @@
+//! Measures the cost of cloning a certificate to forward it while retaining the original.
+//! Varying the committee size shows how that cost scales with the number of signatures.
+//! Each ML-DSA parameter set is measured because its signatures differ in size.
+
 use bytes::Bytes;
 use commonware_bench::Inputs;
 use commonware_cryptography::{
@@ -19,7 +23,10 @@ commonware_macros::stability_scope!(ALPHA, cfg(any(
     use commonware_cryptography_ml_dsa::{MlDsa44, MlDsa65, MlDsa87};
 });
 
+/// Signing domain reserved for the certificate clone benchmark.
 const NAMESPACE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_ML_DSA_CERTIFICATE_CLONE";
+
+/// The quorum signs one fixed message so all votes attest to the same subject.
 const MESSAGE: &[u8] = b"hello";
 
 #[derive(Clone, Debug)]
@@ -39,6 +46,8 @@ impl Subject for BenchSubject {
 
 impl_certificate_ml_dsa!(BenchSubject, Vec<u8>, N3f1);
 
+/// For each committee of `3f + 1` participants, use the minimum quorum of `2f + 1` votes.
+/// Smoke uses the smallest committee that tolerates one fault to limit key generation.
 fn sizes() -> &'static [u32] {
     match Inputs::current() {
         Inputs::Smoke => &[4],
@@ -49,6 +58,7 @@ fn sizes() -> &'static [u32] {
 
 fn bench_variant<V: Variant>(variant: &str, c: &mut Criterion) {
     for &n in sizes() {
+        // Assemble once at the quorum threshold for this committee size.
         let identity_keys: Vec<_> = (0..n)
             .map(|i| ed25519::PrivateKey::from_seed(u64::from(i)))
             .collect();
@@ -77,6 +87,8 @@ fn bench_variant<V: Variant>(variant: &str, c: &mut Criterion) {
             .assemble(non_empty![@attestations], &Sequential)
             .unwrap();
 
+        // Each iteration times cloning and dropping one handle. The original keeps the
+        // payload alive throughout the run.
         c.bench_function(
             &format!("{}/variant={variant} n={n}", module_path!()),
             |b| {

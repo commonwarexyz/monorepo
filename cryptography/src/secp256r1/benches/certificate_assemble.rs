@@ -1,3 +1,6 @@
+//! Measures assembly from a shuffled quorum of votes. Votes can arrive in any order,
+//! but the certificate must pair signatures with signers in index order.
+
 use bytes::Bytes;
 use commonware_bench::Inputs;
 use commonware_cryptography::{
@@ -13,7 +16,10 @@ use criterion::{BatchSize, Criterion, criterion_group};
 use rand::seq::SliceRandom as _;
 use std::hint::black_box;
 
+/// Signing domain reserved for the certificate assembly benchmark.
 const NAMESPACE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_SECP256R1_CERTIFICATE_ASSEMBLE";
+
+/// The quorum signs one fixed message so all votes attest to the same subject.
 const MESSAGE: &[u8] = b"hello";
 
 #[derive(Clone, Debug)]
@@ -33,6 +39,8 @@ impl Subject for BenchSubject {
 
 impl_certificate_secp256r1!(BenchSubject, Vec<u8>, N3f1);
 
+/// For each committee of `3f + 1` participants, use the minimum quorum of `2f + 1` votes.
+/// Smoke uses the smallest committee that tolerates one fault to limit key generation.
 fn sizes() -> &'static [u32] {
     match Inputs::current() {
         Inputs::Smoke => &[4],
@@ -43,6 +51,7 @@ fn sizes() -> &'static [u32] {
 
 fn bench_certificate_assemble(c: &mut Criterion) {
     for &n in sizes() {
+        // Collect a quorum once and seed the shuffle by committee size for reproducibility.
         let identity_keys: Vec<_> = (0..n)
             .map(|i| ed25519::PrivateKey::from_seed(u64::from(i)))
             .collect();
@@ -70,6 +79,8 @@ fn bench_certificate_assemble(c: &mut Criterion) {
         attestations.shuffle(&mut rng);
         let verifier = Scheme::verifier(NAMESPACE, participants);
 
+        // Time assembly on the same shuffled input each time. Criterion clones the votes
+        // before timing and drops the resulting certificate afterward.
         c.bench_function(&format!("{}/n={n}", module_path!()), |b| {
             b.iter_batched(
                 || attestations.clone(),
