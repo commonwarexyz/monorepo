@@ -61,6 +61,11 @@ SSE4.2, and PCLMULQDQ are available. This backend runs `Operation::portable`
 with 256-bit vectors. It covers Intel Haswell, Skylake-SP, and Cascade Lake,
 as well as AMD Zen 1 through Zen 3.
 
+For a `no_std` build on a baseline x86-64 target, `-C target-feature=+avx2`
+alone selects the scalar backend. If the CPU also supports PCLMULQDQ, pass
+`-C target-feature=+avx2,+pclmulqdq` to select the 256-bit backend.
+Rust enables SSE4.2 with AVX2.
+
 ## Usage
 
 Algorithms are written against the `Simd` trait, which defines vector types and
