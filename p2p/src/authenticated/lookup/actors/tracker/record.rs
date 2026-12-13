@@ -216,6 +216,19 @@ impl<S: Clone + PartialEq> Record<S> {
         self.dialing.release(id)
     }
 
+    /// Records that the dial that holds reservation `id` ends at `now` ([Dialing::ended]).
+    pub fn dial_ended(&mut self, id: u64, now: SystemTime) {
+        self.dialing.ended(id, now);
+    }
+
+    /// Returns `true` if a dial of the peer waits at `now` because the peer may be dialed
+    /// under several pairs ([Dialing::held]).
+    pub fn held(&self, now: SystemTime, interval: Duration, local: &Local<'_, S>) -> bool {
+        self.dialing
+            .held(now, interval, &self.suites, self.suite(), local)
+            .is_some()
+    }
+
     /// Returns which connection reservation `id` holds ([Dialing::slot]).
     pub fn slot(&self, id: u64) -> Option<Slot> {
         self.dialing.slot(id)
@@ -287,11 +300,11 @@ impl<S: Clone + PartialEq> Record<S> {
     /// Returns [DialStatus::Now] if the peer can be dialed immediately,
     /// [DialStatus::After] if it will become dialable at a future time,
     /// or [DialStatus::Unavailable] if it is not dialable at all. A peer with several pairs to
-    /// dial waits `extra` beyond its cooldown ([Dialing::dialable]).
+    /// dial also waits `interval` from the end of its last failed dial ([Dialing::dialable]).
     pub fn dialable(
         &self,
         now: SystemTime,
-        extra: Duration,
+        interval: Duration,
         allow_private_ips: bool,
         allow_dns: bool,
         local: &Local<'_, S>,
@@ -300,7 +313,7 @@ impl<S: Clone + PartialEq> Record<S> {
             return DialStatus::Unavailable;
         }
         self.dialing
-            .dialable(now, extra, &self.suites, self.suite(), local)
+            .dialable(now, interval, &self.suites, self.suite(), local)
     }
 
     /// Returns `true` if the peer is eligible and `source_ip` matches its egress IP (unless

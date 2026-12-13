@@ -48,7 +48,7 @@ pub struct Config {
 
     /// The time a listener with the handshake quotas of the local node takes to admit another
     /// handshake from one address. A peer with several pairs to dial is not dialed again
-    /// sooner ([Directory::dialable]).
+    /// sooner after a dial of it failed ([Directory::dial]).
     pub handshake_interval: Duration,
 
     /// Duration after which a blocked peer is allowed to reconnect.
@@ -88,7 +88,8 @@ pub struct Directory<E: Rng + Clock + RuntimeMetrics, N: Array, S> {
     /// Minimum duration between reservations for a given peer.
     peer_connection_cooldown: Duration,
 
-    /// Minimum duration between dials of a peer with several pairs to dial.
+    /// Minimum duration between the end of a failed dial of a peer with several pairs to dial
+    /// and its next dial.
     handshake_interval: Duration,
 
     /// The records of all peers.
@@ -157,6 +158,11 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
         let Some(record) = self.peers.get_mut(peer) else {
             return false;
         };
+
+        // A dial ends when its reservation is released, whatever made it end.
+        if matches!(metadata, Metadata::Dialer(..)) {
+            record.dial_ended(id, self.context.current());
+        }
         self.metrics.reserved.dec();
         if !record.release(id) {
             // A replacement taken by the dialer did not become the peer's connection.
@@ -399,11 +405,18 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
     /// only a pair ahead of the one it is connected under, to replace that connection.
     ///
     /// Returns `None` if the peer is not dialable or cannot be reserved. The dialer works from a
-    /// [Self::dialable] snapshot that may predate changes to the peer's record.
+    /// [Self::dialable] snapshot that may predate changes to the peer's record. So a peer with
+    /// several pairs to dial is checked again here: its dial waits for the handshake interval
+    /// from the end of its last failed dial ([Record::held]). A dial that waits reserves
+    /// nothing and leaves the pair that is next in place.
     pub fn dial(&mut self, peer: &N) -> Option<(Reservation<N, S>, Ingress, Pair<S>)> {
-        // Only an unavailable peer is refused here because the reservation enforces the cooldown.
+        // The reservation enforces the cooldown.
         let record = self.peers.get(peer)?;
-        let pair = record.outbound(self.allow_private_ips, self.allow_dns, &self.local())?;
+        let local = self.local();
+        let pair = record.outbound(self.allow_private_ips, self.allow_dns, &local)?;
+        if record.held(self.context.current(), self.handshake_interval, &local) {
+            return None;
+        }
         let ingress = record.ingress()?;
         let reservation = self.reserve(Metadata::Dialer(peer.clone()), pair.clone(), None)?;
         Some((reservation, ingress, pair))
@@ -515,14 +528,11 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
 
     /// Returns dialable peers and the next time another peer may become dialable.
     ///
-    /// A peer with several pairs to dial waits for the handshake interval where that is longer
-    /// than the cooldown ([Record::dialable]).
+    /// A peer with several pairs to dial also waits for the handshake interval from the end of
+    /// its last failed dial ([Record::dialable]).
     pub fn dialable(&self) -> Dialable<N> {
         let now = self.context.current();
         let local = self.local();
-        let extra = self
-            .handshake_interval
-            .saturating_sub(self.peer_connection_cooldown);
         let mut next_query_at: Option<SystemTime> = None;
         let mut peers = Vec::new();
         for (peer, record) in &self.peers {
@@ -530,7 +540,13 @@ impl<E: Spawner + Rng + Clock + RuntimeMetrics, N: Array, S: Suite> Directory<E,
                 next_query_at = earliest(next_query_at, blocked_until);
                 continue;
             }
-            match record.dialable(now, extra, self.allow_private_ips, self.allow_dns, &local) {
+            match record.dialable(
+                now,
+                self.handshake_interval,
+                self.allow_private_ips,
+                self.allow_dns,
+                &local,
+            ) {
                 DialStatus::Now => peers.push(peer.clone()),
                 DialStatus::After(t) => {
                     next_query_at = earliest(next_query_at, t);
@@ -3535,6 +3551,147 @@ mod tests {
             );
             context.sleep(wait).await;
             assert_eq!(directory.dialable().peers, vec![peer]);
+        });
+    }
+
+    /// Checks that the wait of a peer with several pairs runs from the end of its last failed
+    /// dial, and that a peer with one pair waits for its cooldown alone. The cooldown is 100ms
+    /// with a jitter of up to 100ms, the handshake interval is 1000ms, and the dial fails 400ms
+    /// after it was reserved.
+    ///
+    /// ```text
+    ///   tracked sets     pairs to dial     next dial after the dial was reserved
+    ///   0                (1, 1)            100ms to 200ms: at once when the dial fails
+    ///   0, 1             (2, 2) (1, 1)     1400ms to 1500ms
+    /// ```
+    #[rstest]
+    #[case::one_pair(1)]
+    #[case::two_pairs(2)]
+    fn test_peer_with_several_pairs_waits_from_the_end_of_its_failed_dial(#[case] sets: u8) {
+        deterministic::Runner::default().start(|context| async move {
+            let mut directory = suited_directory(&context, 2);
+            directory.handshake_interval = Duration::from_millis(1000);
+            let (peer, _) = suited_peer();
+            for set in 1..=sets {
+                let index = u64::from(set) - 1;
+                directory
+                    .track(index, pairing(Some(set), Some(set)))
+                    .unwrap();
+            }
+
+            // A dial of the peer fails after 400ms.
+            let start = context.current();
+            let (failed, _, _) = directory.dial(&peer).expect("peer must reserve");
+            context.sleep(Duration::from_millis(400)).await;
+            assert!(directory.release(failed.metadata().clone(), failed.id()));
+
+            // A peer with one pair may be dialed at once.
+            let dialable = directory.dialable();
+            if sets == 1 {
+                assert_eq!(dialable.peers, vec![peer]);
+                return;
+            }
+
+            // A peer with two pairs waits for the handshake interval and the jitter from now.
+            assert!(dialable.peers.is_empty());
+            let next = dialable.next_query_at.expect("peer must become dialable");
+            let wait = next.duration_since(start).unwrap();
+            assert!(
+                (Duration::from_millis(1400)..=Duration::from_millis(1500)).contains(&wait),
+                "{wait:?}"
+            );
+            context.sleep_until(next).await;
+            assert_eq!(directory.dialable().peers, vec![peer]);
+        });
+    }
+
+    /// Checks that a dial that connected does not hold back the next dial of a peer with
+    /// several pairs. Its connection closes 400ms after it was reserved, which is past the
+    /// cooldown and its jitter, and the peer may be dialed at once.
+    #[test]
+    fn test_dial_that_connected_does_not_hold_back_the_next_dial() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut directory = suited_directory(&context, 2);
+            directory.handshake_interval = Duration::from_millis(1000);
+            let (peer, _) = suited_peer();
+            directory.track(0, pairing(Some(1), Some(1))).unwrap();
+            directory.track(1, pairing(Some(2), Some(2))).unwrap();
+
+            // The dial of the newer pair connects, and the connection closes after 400ms.
+            let (failed, _, _) = directory.dial(&peer).expect("peer must reserve");
+            assert_eq!(directory.connect(&peer, 2), super::ConnectResult::Session);
+            context.sleep(Duration::from_millis(400)).await;
+            assert!(directory.release(failed.metadata().clone(), failed.id()));
+            assert_eq!(directory.dialable().peers, vec![peer]);
+        });
+    }
+
+    /// Checks that a dial made from a listing that is no longer current waits for the
+    /// handshake interval too, reserves nothing and leaves the next pair in place. The
+    /// cooldown is 100ms and the handshake interval is 1000ms. The peer has a link under
+    /// (1, 1) when the dial of (2, 2) fails:
+    ///
+    /// ```text
+    ///   0 ms       the dial of (2, 2) fails          one pair is ahead of the link
+    ///   250 ms     the peer is listed                its cooldown has passed
+    ///   300 ms     the link closes                   two pairs to dial, (1, 1) is next
+    ///   500 ms     a dial from that listing waits    (1, 1) is still next
+    ///   1200 ms    the dial of (1, 1) is made
+    /// ```
+    #[test]
+    fn test_dial_from_an_old_listing_waits_for_the_handshake_interval() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut directory = suited_directory(&context, 2);
+            directory.handshake_interval = Duration::from_millis(1000);
+            let (peer, _) = suited_peer();
+            directory.track(0, pairing(Some(1), Some(1))).unwrap();
+            directory.track(1, pairing(Some(2), Some(2))).unwrap();
+
+            // The peer links under the older pair, and the dial of the newer pair fails.
+            let link = listened(&mut directory, 1, 1);
+            context.sleep(Duration::from_millis(100)).await;
+            let (failed, _, _) = directory.dial(&peer).expect("peer must reserve");
+            assert!(!directory.release(failed.metadata().clone(), failed.id()));
+
+            // The peer is listed once its cooldown has passed. One pair is ahead of the link.
+            context.sleep(Duration::from_millis(250)).await;
+            assert_eq!(directory.dialable().peers, vec![peer.clone()]);
+
+            // The link closes. A dial from that listing waits.
+            context.sleep(Duration::from_millis(50)).await;
+            assert!(directory.release(link.metadata().clone(), link.id()));
+            context.sleep(Duration::from_millis(200)).await;
+            assert!(
+                directory.dial(&peer).is_none(),
+                "the dial must wait for the handshake interval"
+            );
+            assert!(directory.dialable().peers.is_empty());
+
+            // The dial is made after the interval and its jitter, under the older pair.
+            context.sleep(Duration::from_millis(700)).await;
+            let (_dial, _, pair) = directory.dial(&peer).expect("peer must reserve");
+            assert_eq!(
+                pair,
+                Pair {
+                    own: Some(1),
+                    peer: 1
+                }
+            );
+        });
+    }
+
+    /// Checks that a peer with several pairs that was never dialed is listed and dialed at
+    /// once, at the first instant of the clock. The handshake interval is 1000ms.
+    #[test]
+    fn test_peer_never_dialed_is_dialed_at_once() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut directory = suited_directory(&context, 2);
+            directory.handshake_interval = Duration::from_millis(1000);
+            let (peer, _) = suited_peer();
+            directory.track(0, pairing(Some(1), Some(1))).unwrap();
+            directory.track(1, pairing(Some(2), Some(2))).unwrap();
+            assert_eq!(directory.dialable().peers, vec![peer.clone()]);
+            assert!(directory.dial(&peer).is_some());
         });
     }
 

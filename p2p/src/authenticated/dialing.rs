@@ -570,7 +570,6 @@ impl<S: Clone + PartialEq> Sessions<S> {
     }
 
     /// Returns `true` if the connection reservation `id` holds has connected.
-    #[cfg(test)]
     pub fn connected(&self, id: u64) -> bool {
         self.session
             .iter()
@@ -686,6 +685,22 @@ pub struct Dialing<S> {
 
     /// The earliest time we are willing to dial this peer.
     next_dial_at: SystemTime,
+
+    /// When the last dial of the peer that never connected ended, if one did. The next dial of
+    /// a peer with several pairs waits from then ([Self::held]).
+    ///
+    /// ```text
+    ///   a dial is released before it connected       the time of the release
+    ///   a dial connects, or its connection closes    unchanged
+    ///   the listener reserves a connection           unchanged
+    ///   a registration changes the dialed pairs      unchanged
+    /// ```
+    ///
+    /// It is never cleared, as it only matters for one interval and its jitter. The time of
+    /// the next dial cannot hold it: that one is set when a connection is reserved, for a
+    /// handshake the listener answered too, and a peer with one pair is dialed by it alone.
+    /// Whether the peer has several pairs is known only when the next dial is due.
+    dial_ended_at: Option<SystemTime>,
 }
 
 impl<S: Clone + PartialEq> Dialing<S> {
@@ -697,6 +712,7 @@ impl<S: Clone + PartialEq> Dialing<S> {
             order: Vec::new(),
             next_reservable_at: SystemTime::UNIX_EPOCH,
             next_dial_at: SystemTime::UNIX_EPOCH,
+            dial_ended_at: None,
         }
     }
 
@@ -934,6 +950,23 @@ impl<S: Clone + PartialEq> Dialing<S> {
         self.sessions.release(id)
     }
 
+    /// Records that the dial that holds reservation `id` ends at `now`, just before that
+    /// reservation is released. A dial that never connected moves the wait of a peer with
+    /// several pairs ([Self::held]). A dial that connected changes nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the peer does not hold reservation `id`.
+    pub fn ended(&mut self, id: u64, now: SystemTime) {
+        assert!(
+            self.sessions.slot(id).is_some(),
+            "peer must hold the reservation of the dial that ended"
+        );
+        if !self.sessions.connected(id) {
+            self.dial_ended_at = Some(now);
+        }
+    }
+
     /// Returns which connection reservation `id` holds, or `None` if the peer does not hold it.
     pub fn slot(&self, id: u64) -> Option<Slot> {
         self.sessions.slot(id)
@@ -955,20 +988,8 @@ impl<S: Clone + PartialEq> Dialing<S> {
         self.sessions.teardown(eligible)
     }
 
-    /// Returns [DialStatus::After] with the time the peer may be dialed again if that is after
-    /// `now`, and [DialStatus::Now] otherwise.
-    ///
-    /// A peer may be dialed again one cooldown and a jitter after its last reservation. A peer
-    /// that may be dialed under more than one pair waits `extra` longer. `extra` is the time by
-    /// which a listener with the handshake quotas of the local node takes longer than the
-    /// cooldown to admit another handshake from one address, so such a listener admits every
-    /// dial of the peer:
-    ///
-    /// ```text
-    ///   pairs that may be dialed     next dial after the last reservation
-    ///   one                          cooldown + jitter
-    ///   several                      max(cooldown, time to admit another handshake) + jitter
-    /// ```
+    /// Returns the time until which a dial of the peer waits because the peer may be dialed
+    /// under several pairs, if that time is after `now`.
     ///
     /// A listener drops a handshake over its quota without an answer, which a dialer cannot
     /// tell from a refusal, and every failed dial moves to the next pair. Dials that come
@@ -983,23 +1004,68 @@ impl<S: Clone + PartialEq> Dialing<S> {
     ///   2100 ms    (a0, b0)   dropped by the quota
     /// ```
     ///
-    /// A peer with one pair has no other pair to alternate with and keeps the cooldown.
+    /// So the next dial of such a peer comes no sooner than `interval` after its last failed
+    /// dial ended ([Self::ended]). `interval` is the time in which a listener with the
+    /// handshake quotas of the local node admits another handshake from one address. A
+    /// listener that charged its quota for the failed dial did so before the dial ended,
+    /// however long the dial took to reach it, and has refilled when the next one arrives:
+    ///
+    /// ```text
+    ///   dial reserved      the listener charges      dial ends                    next dial
+    ///   |------------------|-------------------------|--------- interval ---------|- jitter -|
+    /// ```
+    ///
+    /// The jitter is the one drawn for the last reservation. A dial that ends by its own
+    /// timeout tells nothing about its listener, which may charge its quota after that.
+    ///
+    /// A peer with one pair has no other pair to alternate with and never waits here.
+    pub fn held(
+        &self,
+        now: SystemTime,
+        interval: Duration,
+        registered: &[(u64, S)],
+        latest: Option<&S>,
+        local: &Local<'_, S>,
+    ) -> Option<SystemTime> {
+        let jitter = self
+            .next_dial_at
+            .duration_since(self.next_reservable_at)
+            .unwrap_or_default();
+        let until = self
+            .dial_ended_at?
+            .saturating_add_ext(interval)
+            .saturating_add_ext(jitter);
+
+        // The pairs are counted only while that time has not passed.
+        if until <= now {
+            return None;
+        }
+        let candidates = local.candidates(registered, latest);
+        (self.sessions.ahead(&candidates).len() > 1).then_some(until)
+    }
+
+    /// Returns [DialStatus::After] with the time the peer may be dialed again if that is after
+    /// `now`, and [DialStatus::Now] otherwise.
+    ///
+    /// ```text
+    ///   pairs that may be dialed     next dial
+    ///   one                          last reservation + cooldown + jitter
+    ///   several                      the later of last reservation + cooldown and
+    ///                                last failed dial ended + interval, then + jitter
+    /// ```
+    ///
+    /// The second row is the wait of [Self::held].
     pub fn dialable(
         &self,
         now: SystemTime,
-        extra: Duration,
+        interval: Duration,
         registered: &[(u64, S)],
         latest: Option<&S>,
         local: &Local<'_, S>,
     ) -> DialStatus {
-        // The pairs are counted only when there is extra time to wait.
-        let mut next = self.next_dial_at;
-        if !extra.is_zero() {
-            let candidates = local.candidates(registered, latest);
-            if self.sessions.ahead(&candidates).len() > 1 {
-                next = next.saturating_add_ext(extra);
-            }
-        }
+        let next = self
+            .held(now, interval, registered, latest, local)
+            .map_or(self.next_dial_at, |until| until.max(self.next_dial_at));
         if next > now {
             DialStatus::After(next)
         } else {
@@ -1416,18 +1482,20 @@ mod tests {
         });
     }
 
-    /// Checks when a peer may be dialed again after its last reservation. A peer that may be
-    /// dialed under several pairs waits the extra time, and a peer that may be dialed under
-    /// one pair does not. A reservation waits for the cooldown alone in every case.
+    /// Checks when a peer may be dialed again after a dial that failed. A peer that may be
+    /// dialed under several pairs waits for the interval from the end of that dial, and a peer
+    /// that may be dialed under one pair waits for its cooldown alone. A reservation waits for
+    /// the cooldown alone in every case.
     ///
     /// ```text
-    ///   cooldown 1200ms with a jitter of up to 1200ms, extra 2300ms
+    ///   cooldown 1200ms with a jitter of up to 1200ms, interval 3500ms
+    ///   the dial fails 400ms after it was reserved
     ///
-    ///   suites of both ends     connection     pairs to dial     next dial after
+    ///   suites of both ends     connection     pairs to dial     next dial after that reservation
     ///   1                       none           (1, 1)            1200ms to 2400ms
-    ///   1 2                     none           (2, 2) (1, 1)     3500ms to 4700ms
+    ///   1 2                     none           (2, 2) (1, 1)     3900ms to 5100ms
     ///   1 2                     (1, 1)         (2, 2)            1200ms to 2400ms
-    ///   1 2 3                   (1, 1)         (3, 3) (2, 2)     3500ms to 4700ms
+    ///   1 2 3                   (1, 1)         (3, 3) (2, 2)     3900ms to 5100ms
     /// ```
     #[rstest]
     #[case::one_pair(&[1], false, false)]
@@ -1441,49 +1509,119 @@ mod tests {
         #[values(0, 1, 2)] seed: u64,
     ) {
         const COOLDOWN: Duration = Duration::from_millis(1200);
-        const EXTRA: Duration = Duration::from_millis(2300);
+        const INTERVAL: Duration = Duration::from_millis(3500);
+        const TOOK: Duration = Duration::from_millis(400);
         deterministic::Runner::seeded(seed).start(|mut context| async move {
             let registered: Vec<_> = (0..).zip(suites.iter().copied()).collect();
             let latest = suites.last();
             let local = Local::new(&registered, &[], |_, _| true);
             let mut dialing = Dialing::new();
-
-            // The peer is reserved once: for its connection under the oldest pair, or for a
-            // dial of the newest pair that fails.
-            let start = context.current();
-            let suite = if connected {
-                suites[0]
-            } else {
-                *latest.unwrap()
+            let reserve = |context: &mut deterministic::Context,
+                           dialing: &mut Dialing<u8>,
+                           id: u64,
+                           suite: u8| {
+                let reserved =
+                    dialing.reserve(context, COOLDOWN, id, pair(suite, suite), None, suites);
+                assert_eq!(reserved, ReserveResult::Reserved);
+                context.current()
             };
-            assert_eq!(
-                dialing.reserve(&mut context, COOLDOWN, 0, pair(suite, suite), None, suites),
-                ReserveResult::Reserved
-            );
+
+            // The peer has a connection under the oldest pair, or none.
             if connected {
-                assert_eq!(dialing.connect(suites, suite), ConnectResult::Session);
-            } else {
-                assert!(dialing.release(0));
+                reserve(&mut context, &mut dialing, 0, suites[0]);
+                assert_eq!(dialing.connect(suites, suites[0]), ConnectResult::Session);
+                context.sleep(COOLDOWN).await;
             }
 
-            // Without extra time, the next dial comes one cooldown and its jitter later.
-            let status = |now, extra| dialing.dialable(now, extra, &registered, latest, &local);
-            let after = |extra| match status(start, extra) {
+            // A dial of the newest pair is reserved and fails after some time.
+            let start = reserve(&mut context, &mut dialing, 1, *latest.unwrap());
+            context.sleep(TOOK).await;
+            dialing.ended(1, context.current());
+            assert_eq!(dialing.release(1), !connected);
+
+            // With no interval, the next dial comes one cooldown and its jitter after the
+            // reservation.
+            let status =
+                |now, interval| dialing.dialable(now, interval, &registered, latest, &local);
+            let after = |interval| match status(start, interval) {
                 DialStatus::After(at) => at.duration_since(start).unwrap(),
                 status => panic!("peer must wait: {status:?}"),
             };
             let base = after(Duration::ZERO);
             assert!((COOLDOWN..=COOLDOWN * 2).contains(&base), "{base:?}");
 
-            // Only a peer with several pairs to dial waits the extra time as well.
-            let wait = if waits { base + EXTRA } else { base };
-            assert_eq!(after(EXTRA), wait);
-            assert_eq!(status(start + wait, EXTRA), DialStatus::Now);
+            // Only a peer with several pairs to dial waits for the interval from the end of
+            // the dial, with the same jitter.
+            let wait = if waits {
+                TOOK + INTERVAL + (base - COOLDOWN)
+            } else {
+                base
+            };
+            assert_eq!(after(INTERVAL), wait);
+            assert_eq!(status(start + wait, INTERVAL), DialStatus::Now);
 
             // A reservation waits for the cooldown.
             assert!(dialing.cooling(start + COOLDOWN - Duration::from_millis(1)));
             assert!(!dialing.cooling(start + COOLDOWN));
         });
+    }
+
+    /// Checks that a dial that connected does not make a peer with several pairs wait. Its
+    /// connection closes later, and the peer may be dialed as if no interval were given.
+    #[test]
+    fn test_dial_that_connected_sets_no_wait() {
+        const COOLDOWN: Duration = Duration::from_millis(1200);
+        const INTERVAL: Duration = Duration::from_millis(3500);
+        deterministic::Runner::default().start(|mut context| async move {
+            let (registered, suites) = ([(0, 1), (1, 2)], [2, 1]);
+            let local = Local::new(&registered, &[], |_, _| true);
+            let mut dialing = Dialing::new();
+
+            // The dial of the newer pair connects, and the connection closes.
+            assert_eq!(
+                dialing.reserve(&mut context, COOLDOWN, 0, pair(2, 2), None, &suites),
+                ReserveResult::Reserved
+            );
+            assert_eq!(dialing.connect(&suites, 2), ConnectResult::Session);
+            context.sleep(Duration::from_millis(400)).await;
+            let now = context.current();
+            dialing.ended(0, now);
+            assert!(dialing.release(0));
+
+            // Two pairs may be dialed, and the interval changes nothing.
+            assert_eq!(
+                local.candidates(&registered, Some(&2)),
+                vec![pair(2, 2), pair(1, 1)]
+            );
+            let status = |interval| dialing.dialable(now, interval, &registered, Some(&2), &local);
+            assert!(matches!(status(INTERVAL), DialStatus::After(_)));
+            assert_eq!(status(INTERVAL), status(Duration::ZERO));
+            assert_eq!(
+                dialing.held(now, INTERVAL, &registered, Some(&2), &local),
+                None
+            );
+        });
+    }
+
+    /// Checks that a peer that was never dialed may be dialed at once, also under several pairs
+    /// and at the first instant of the clock.
+    #[test]
+    fn test_peer_never_dialed_does_not_wait() {
+        let registered = [(0, 1), (1, 2)];
+        let local = Local::new(&registered, &[], |_, _| true);
+        let dialing = Dialing::<u8>::new();
+        assert_eq!(
+            local.candidates(&registered, Some(&2)),
+            vec![pair(2, 2), pair(1, 1)]
+        );
+        let status = dialing.dialable(
+            SystemTime::UNIX_EPOCH,
+            Duration::from_secs(1),
+            &registered,
+            Some(&2),
+            &local,
+        );
+        assert_eq!(status, DialStatus::Now);
     }
 
     /// Checks that a dial that was running when a registration changed the dialed pairs does
