@@ -72,7 +72,9 @@ use tracing::Span;
 /// are not authenticated one by one; recovery authenticates the quorum it assembles.
 enum DaCommand<S: Scheme, D: Digest> {
     /// A command the machine issued for the chain.
-    Chain(ChainCommand<S, D>),
+    Observe(Arc<DaVote<S, D>>),
+    /// The new certificate and the last height outside the receipt window.
+    Anchor { height: Height, settled: Height },
     /// A new process generation began; drop volatile pools and stamp later results with it.
     Reconfigure(Reconfiguration),
     /// A share at or below the latest certified height sent, which the task drops on arrival.
@@ -99,31 +101,15 @@ impl<S: Scheme, D: Digest> Policy for DaCommand<S, D> {
 
 /// The commands waiting behind a full task queue, reduced to what the task would still act on.
 ///
-/// The task drops every share at or below its certified height, ignores an anchor that does not
-/// advance it, and drops all volatile state on a reconfiguration. The overflow applies the same
-/// rules as commands arrive: a reconfiguration discards every command queued before it, an anchor
-/// at or below the highest queued height is dropped, a higher one replaces it and drops the shares
-/// it settles, and a share at or below the highest queued height is dropped.
-///
-/// It delivers the reconfiguration, the anchor, and then the shares in arrival order. Every
-/// retained share sits above every queued height, so delivering it after the anchor changes
-/// nothing, and draining the overflow leaves the task with the pools the full command sequence
-/// would have.
-///
-/// # Bound
-///
-/// The overflow holds at most two control commands (a reconfiguration and an anchor) plus shares
-/// above the mailbox watermark and every queued anchor: the mailbox's watermark marks a share at or
-/// below the latest height sent before it as settled and the overflow drops it, which excludes
-/// settled shares the machine replays or a peer forges, and a later queued anchor drops the shares
-/// it settles. The machine forwards a share of the chain once while it retains it and retains it
-/// until the certified anchor passes it, so the retained shares are shares the machine still holds,
-/// which its artifact cache bounds however long the task stalls.
+/// Drains the latest reconfiguration and anchor before the shares in arrival order. A new
+/// anchor keeps shares inside its receipt window. Above the anchor, Core's live artifact cache
+/// bounds the shares. Once certified, only one additional share per signer and locally recovered
+/// header passes the mailbox, for at most one receipt window. Reconfiguration clears both sets.
 pub(crate) struct DaOverflow<S: Scheme, D: Digest> {
     reconfiguration: Option<Reconfiguration>,
     /// The highest queued certified height.
-    anchor: Option<Height>,
-    /// Shares above every queued height, in arrival order.
+    anchor: Option<(Height, Height)>,
+    /// Shares above the settled watermark, in arrival order.
     shares: VecDeque<Arc<DaVote<S, D>>>,
 }
 
@@ -145,14 +131,16 @@ impl<S: Scheme, D: Digest> DaOverflow<S, D> {
                 *self = Self::default();
                 self.reconfiguration = Some(reconfiguration);
             }
-            DaCommand::Chain(ChainCommand::AnchorAdvanced(height)) => {
-                if self.settles(height) {
+            DaCommand::Anchor { height, settled } => {
+                if self.anchor.is_some_and(|(current, _)| height <= current) || self.settles(height)
+                {
                     return;
                 }
-                self.shares.retain(|share| share.header().height() > height);
-                self.anchor = Some(height);
+                self.shares
+                    .retain(|share| share.header().height() > settled);
+                self.anchor = Some((height, settled));
             }
-            DaCommand::Chain(ChainCommand::Observe(share)) => {
+            DaCommand::Observe(share) => {
                 if self.settles(share.header().height()) {
                     return;
                 }
@@ -167,7 +155,7 @@ impl<S: Scheme, D: Digest> DaOverflow<S, D> {
         [
             self.reconfiguration
                 .map(|reconfiguration| reconfiguration.certified),
-            self.anchor,
+            self.anchor.map(|(_, settled)| settled),
         ]
         .into_iter()
         .flatten()
@@ -179,12 +167,10 @@ impl<S: Scheme, D: Digest> DaOverflow<S, D> {
         if let Some(reconfiguration) = self.reconfiguration.take() {
             return Some(DaCommand::Reconfigure(reconfiguration));
         }
-        if let Some(height) = self.anchor.take() {
-            return Some(DaCommand::Chain(ChainCommand::AnchorAdvanced(height)));
+        if let Some((height, settled)) = self.anchor.take() {
+            return Some(DaCommand::Anchor { height, settled });
         }
-        self.shares
-            .pop_front()
-            .map(|share| DaCommand::Chain(ChainCommand::Observe(share)))
+        self.shares.pop_front().map(DaCommand::Observe)
     }
 
     /// Returns a command the queue could not take to the front of the delivery order.
@@ -193,8 +179,8 @@ impl<S: Scheme, D: Digest> DaOverflow<S, D> {
             DaCommand::Reconfigure(reconfiguration) => {
                 self.reconfiguration = Some(reconfiguration);
             }
-            DaCommand::Chain(ChainCommand::AnchorAdvanced(height)) => self.anchor = Some(height),
-            DaCommand::Chain(ChainCommand::Observe(share)) => self.shares.push_front(share),
+            DaCommand::Anchor { height, settled } => self.anchor = Some((height, settled)),
+            DaCommand::Observe(share) => self.shares.push_front(share),
             // The overflow never retains one, so none comes back.
             DaCommand::Settled => {}
         }
@@ -279,6 +265,13 @@ pub(crate) struct Mailbox<S: Scheme, D: Digest> {
     chain: ChainId,
     commands: mailbox::Sender<DaCommand<S, D>>,
     sent: SentHeight,
+    /// Each late contribution is admitted once, even when the anchor is still queued.
+    receipts: BTreeMap<Height, LateShares<D>>,
+}
+
+struct LateShares<D: Digest> {
+    header: Box<TransactionBlockHeader<D>>,
+    signers: BTreeSet<Participant>,
 }
 
 impl<S: Scheme, D: Digest> Mailbox<S, D> {
@@ -296,11 +289,44 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
     /// Delivers one command the machine issued for the chain; a share the task would drop on
     /// arrival goes as [`DaCommand::Settled`].
     pub(crate) fn command(&mut self, command: ChainCommand<S, D>) -> Feedback {
-        self.send(DaCommand::Chain(command))
+        let command = match command {
+            ChainCommand::Observe(share) => {
+                let header = share.header();
+                if header.height() <= self.sent.certified
+                    && !self.receipts.get_mut(&header.height()).is_some_and(|pool| {
+                        *pool.header == *header && pool.signers.insert(share.signer())
+                    })
+                {
+                    return self.commands.enqueue(DaCommand::Settled);
+                }
+                DaCommand::Observe(share)
+            }
+            ChainCommand::AnchorAdvanced { height, receipt } => {
+                if height <= self.sent.certified {
+                    return self.commands.enqueue(DaCommand::Settled);
+                }
+                let settled = Height::new(height.get().saturating_sub(self.sent.receipt_window));
+                self.receipts.retain(|h, _| *h > settled);
+                if let Some(header) = receipt
+                    && height > settled
+                {
+                    self.receipts.insert(
+                        height,
+                        LateShares {
+                            header,
+                            signers: BTreeSet::new(),
+                        },
+                    );
+                }
+                DaCommand::Anchor { height, settled }
+            }
+        };
+        self.send(command)
     }
 
     /// Moves the task to process generation `generation` with certified anchor `certified`.
     pub(crate) fn reconfigure(&mut self, generation: Generation, certified: Height) -> Feedback {
+        self.receipts.clear();
         self.send(DaCommand::Reconfigure(Reconfiguration {
             generation,
             certified,
@@ -328,19 +354,19 @@ impl SentHeight {
     /// recording the height the command sets.
     fn mark<S: Scheme, D: Digest>(&mut self, command: DaCommand<S, D>) -> DaCommand<S, D> {
         match &command {
-            DaCommand::Chain(ChainCommand::Observe(share))
+            DaCommand::Observe(share)
                 if share.header().height().get()
                     <= self.certified.get().saturating_sub(self.receipt_window) =>
             {
                 return DaCommand::Settled;
             }
-            DaCommand::Chain(ChainCommand::AnchorAdvanced(height)) => {
+            DaCommand::Anchor { height, .. } => {
                 self.certified = self.certified.max(*height);
             }
             DaCommand::Reconfigure(reconfiguration) => {
                 self.certified = reconfiguration.certified;
             }
-            DaCommand::Chain(ChainCommand::Observe(_)) | DaCommand::Settled => {}
+            DaCommand::Observe(_) | DaCommand::Settled => {}
         }
         command
     }
@@ -653,6 +679,7 @@ where
             Mailbox {
                 chain,
                 commands,
+                receipts: BTreeMap::new(),
                 sent: SentHeight {
                     certified: Height::zero(),
                     receipt_window,
@@ -729,11 +756,9 @@ where
         command: DaCommand<S, H::Digest>,
     ) {
         match command {
-            DaCommand::Chain(ChainCommand::Observe(share)) => self.observe(recoveries, &share),
+            DaCommand::Observe(share) => self.observe(recoveries, &share),
             DaCommand::Settled => {}
-            DaCommand::Chain(ChainCommand::AnchorAdvanced(height)) => {
-                self.advance_anchor(recoveries, height)
-            }
+            DaCommand::Anchor { height, .. } => self.advance_anchor(recoveries, height),
             DaCommand::Reconfigure(Reconfiguration {
                 generation,
                 certified,
@@ -1123,8 +1148,11 @@ mod tests {
             // The machine records the certificate and advances the anchor past the header; the
             // remaining shares arrive late and complete a receipt.
             assert!(
-                da.command(ChainCommand::AnchorAdvanced(header.height()))
-                    .accepted()
+                da.command(ChainCommand::AnchorAdvanced {
+                    height: header.height(),
+                    receipt: Some(Box::new(header.clone()))
+                })
+                .accepted()
             );
             for vote in &votes[da_quorum..receipt_quorum] {
                 assert!(
@@ -1206,7 +1234,7 @@ mod tests {
                 certified: Height::zero(),
                 receipt_window: window,
             };
-            assert!(matches!(sent.mark(anchor(1)), DaCommand::Chain(_)));
+            assert!(matches!(sent.mark(anchor(1)), DaCommand::Anchor { .. }));
             let marked = sent.mark(late());
             assert_eq!(
                 !matches!(marked, DaCommand::Settled),
@@ -1311,17 +1339,20 @@ mod tests {
             digest(&[&height.to_be_bytes()[..], &[fork]].concat()),
         )
         .unwrap();
-        DaCommand::Chain(ChainCommand::Observe(Arc::new(DaVote::new(
+        DaCommand::Observe(Arc::new(DaVote::new(
             header,
             DaAttestation::<Bls<MinPk>> {
                 signer: Participant::new(signer),
                 signature: Lazy::from(<MinPk as Variant>::Signature::zero()),
             },
-        ))))
+        )))
     }
 
     fn anchor(height: u64) -> DaCommand<Bls<MinPk>, Digest> {
-        DaCommand::Chain(ChainCommand::AnchorAdvanced(Height::new(height)))
+        DaCommand::Anchor {
+            height: Height::new(height),
+            settled: Height::new(height),
+        }
     }
 
     fn reconfigure(generation: u64, certified: u64) -> DaCommand<Bls<MinPk>, Digest> {
@@ -1347,12 +1378,8 @@ mod tests {
                 DaCommand::Reconfigure(reconfiguration) => {
                     Delivered::Reconfigure(reconfiguration.certified.get())
                 }
-                DaCommand::Chain(ChainCommand::AnchorAdvanced(height)) => {
-                    Delivered::Anchor(height.get())
-                }
-                DaCommand::Chain(ChainCommand::Observe(share)) => {
-                    Delivered::Observe(share.header().height().get())
-                }
+                DaCommand::Anchor { height, .. } => Delivered::Anchor(height.get()),
+                DaCommand::Observe(share) => Delivered::Observe(share.header().height().get()),
                 DaCommand::Settled => Delivered::Settled,
             });
             None
@@ -1392,10 +1419,10 @@ mod tests {
         command: DaCommand<Bls<MinPk>, Digest>,
     ) {
         match command {
-            DaCommand::Chain(ChainCommand::Observe(share)) => {
+            DaCommand::Observe(share) => {
                 state.pool::<Sha256>(ChainId::new(0), &share);
             }
-            DaCommand::Chain(ChainCommand::AnchorAdvanced(height)) => {
+            DaCommand::Anchor { height, .. } => {
                 state.settle(height);
             }
             DaCommand::Reconfigure(Reconfiguration {
@@ -1481,6 +1508,51 @@ mod tests {
             [Delivered::Reconfigure(1), Delivered::Observe(2)]
         );
         assert!(overflow.is_empty());
+    }
+
+    #[test]
+    fn late_shares_are_bounded_by_signer_across_queued_anchors() {
+        Runner::default().start(|context| async move {
+            let (commands, mut receiver) =
+                mailbox::new(context.child("commands"), NonZeroUsize::MIN);
+            let mut mailbox = Mailbox {
+                chain: ChainId::new(0),
+                commands,
+                receipts: BTreeMap::new(),
+                sent: SentHeight {
+                    certified: Height::zero(),
+                    receipt_window: 2,
+                },
+            };
+            let vote = |fork, signer| {
+                let DaCommand::Observe(vote) = share(1, fork, signer) else {
+                    unreachable!()
+                };
+                vote
+            };
+            let _ = mailbox.command(ChainCommand::Observe(vote(0, 0)));
+            let _ = mailbox.command(ChainCommand::AnchorAdvanced {
+                height: Height::new(1),
+                receipt: Some(Box::new(vote(0, 0).header().clone())),
+            });
+            for _ in 0..1024 {
+                let _ = mailbox.command(ChainCommand::Observe(vote(1, 1)));
+                let _ = mailbox.command(ChainCommand::Observe(vote(0, 2)));
+            }
+            let _ = mailbox.command(ChainCommand::AnchorAdvanced {
+                height: Height::new(2),
+                receipt: None,
+            });
+            let _ = mailbox.command(ChainCommand::Observe(vote(0, 1)));
+            let mut seen = Vec::new();
+            while let Ok(command) = receiver.try_recv() {
+                if let DaCommand::Observe(share) = command {
+                    assert_eq!(share.header(), vote(0, 0).header());
+                    seen.push(share.signer().get());
+                }
+            }
+            assert_eq!(seen, [0, 2, 1]);
+        });
     }
 
     #[test]
