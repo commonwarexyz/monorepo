@@ -17,7 +17,7 @@ use crate::{
     },
 };
 use commonware_codec::Codec;
-use commonware_cryptography::{Digest, Hasher};
+use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_utils::bitmap;
 use std::{iter, sync::Arc};
@@ -76,7 +76,7 @@ fn apply_diff<F: Family, I: UnorderedIndex<Value = Location<F>>, const N: usize>
     }
 }
 
-impl<F: Family, D: Digest, U: update::Update, S: Strategy> MerkleizedBatch<F, D, U, S> {
+impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H, U, S> {
     /// Publish this batch's key-level changes to the in-memory key index and activity bitmap.
     ///
     /// `index` and `bitmap` must hold the state already applied through the first `db_size`
@@ -180,7 +180,7 @@ where
     /// fails; callers that want to reject a bad batch and keep the handle can check first.
     pub fn validate_batch(
         &self,
-        batch: &MerkleizedBatch<F, H::Digest, U, S>,
+        batch: &MerkleizedBatch<F, H, U, S>,
     ) -> Result<(), crate::qmdb::Error<F>> {
         batch.bounds.validate_apply_to(self.commitment())
     }
@@ -208,7 +208,7 @@ where
     )]
     pub async fn apply_batch(
         mut self,
-        batch: Arc<MerkleizedBatch<F, H::Digest, U, S>>,
+        batch: Arc<MerkleizedBatch<F, H, U, S>>,
     ) -> Result<Self, crate::qmdb::Error<F>>
     where
         I: 'static,

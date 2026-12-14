@@ -1,3 +1,15 @@
+["commonware_consensus::aggregation::types::tests::conformance::CodecConformance<Ack<Scheme,Sha256Digest>>"]
+n_cases = 65536
+hash = "0cfbd96bb6035cf22b19ff72c8d2ac2d883809952befaff668aedcb43589a47f"
+
+["commonware_consensus::aggregation::types::tests::conformance::CodecConformance<Certificate<Scheme,Sha256Digest>>"]
+n_cases = 65536
+hash = "1cc057914de5688dec8228c0ba788b74f00f2e6d11c5371eeedf0c025b330a73"
+
+["commonware_consensus::aggregation::types::tests::conformance::CodecConformance<Item<Sha256Digest>>"]
+n_cases = 65536
+hash = "23a08d0987ed7ba7f57c7c36fce7b223a9bb0177c144b40cf07b80bd1008cfbb"
+
 ["commonware_consensus::multimmit::actors::resolver::key::tests::conformance::CodecConformance<ResolverKey>"]
 hash = "29cea2b644248bfa021a4bc7df9fd467ce3335510f85ff42a25df0974b93d70c"
 n_cases = 128

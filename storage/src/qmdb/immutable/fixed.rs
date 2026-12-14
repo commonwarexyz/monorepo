@@ -351,9 +351,9 @@ mod tests {
                         .with_metadata(Digest::from([9; 32]))
                         .with_inactivity_floor(Location::new(1));
                     let parent = parent.merkleize(&db).await.unwrap();
-                    let child = parent.new_batch::<Sha256>().merkleize(&db).await.unwrap();
+                    let child = parent.new_batch().merkleize(&db).await.unwrap();
                     let explicit = parent
-                        .new_batch::<Sha256>()
+                        .new_batch()
                         .with_metadata(Digest::from([9; 32]))
                         .with_metadata(None)
                         .with_inactivity_floor(Location::new(1));
@@ -361,7 +361,7 @@ mod tests {
                     assert_eq!(child.root(), explicit.root());
                     assert_eq!(child.bounds().inactivity_floor, Location::new(1));
                     let regressed = parent
-                        .new_batch::<Sha256>()
+                        .new_batch()
                         .with_inactivity_floor(Location::new(0))
                         .merkleize(&db)
                         .await;
