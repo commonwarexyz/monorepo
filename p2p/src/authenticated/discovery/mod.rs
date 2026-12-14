@@ -613,6 +613,8 @@ mod actors;
 mod config;
 mod metrics;
 mod network;
+#[cfg(test)]
+mod tests_multihead;
 mod types;
 
 pub use crate::authenticated::{
@@ -769,6 +771,7 @@ mod tests {
             MAX_PAYLOAD_OVERHEAD, channels,
             relay::Relay,
             router::{Actor as RouterActor, Config as RouterConfig, Messenger as RouterMessenger},
+            utils::assert_mesh_metrics,
         },
     };
     use commonware_actor::{Feedback, Unreliable};
@@ -812,7 +815,7 @@ mod tests {
         One,
     }
 
-    const MAX_MESSAGE_SIZE: u32 = 1_024 * 1_024; // 1MB
+    pub(super) const MAX_MESSAGE_SIZE: u32 = 1_024 * 1_024;
 
     /// Ensure no message rate limiting occurred.
     ///
@@ -846,7 +849,7 @@ mod tests {
 
     /// Entry of the protocol [Config::test] runs: peers named by their Ed25519 keys at SAKE V1
     /// and CUPS V1.
-    type Legacy = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
+    pub(super) type Legacy = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
 
     /// Returns the entry that makes [keyed_suite], from a handshake configured as
     /// [Config::test] configures every node.
@@ -858,7 +861,7 @@ mod tests {
     }
 
     /// Binds every peer in peers to the entry of [keyed_suite].
-    fn keyed_peers<R>(peers: R) -> Peers<Legacy, TrackedPeers<Set<ed25519::PublicKey>>>
+    pub(super) fn keyed_peers<R>(peers: R) -> Peers<Legacy, TrackedPeers<Set<ed25519::PublicKey>>>
     where
         R: Into<TrackedPeers<Set<ed25519::PublicKey>>>,
     {
@@ -3862,6 +3865,64 @@ mod tests {
             for (i, receiver) in receivers.iter_mut().enumerate() {
                 hear_from(receiver, &others(&names, i), 0).await;
             }
+        });
+    }
+
+    /// Runs real authenticated discovery peers on distinct deterministic hosts (same port, unique
+    /// IPs) over the runtime's simulated network with link latency and bandwidth caps.
+    #[test_traced]
+    fn test_multihead_simulated_network() {
+        deterministic::Runner::timed(Duration::from_secs(60)).simulate(|world| async move {
+            let ips = [
+                IpAddr::V4(Ipv4Addr::new(10, 0, 1, 1)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 1, 2)),
+                IpAddr::V4(Ipv4Addr::new(10, 0, 1, 3)),
+            ];
+            let addrs: Vec<SocketAddr> = ips.iter().map(|&ip| SocketAddr::new(ip, 9000)).collect();
+            let hosts: Vec<_> = ips.iter().map(|&ip| world.host(ip)).collect();
+
+            // Configure full-mesh links with 15ms latency and a 200 KB/s cap on host 0.
+            let oracle = world.network();
+            let link = deterministic::network::Link::new(Duration::from_millis(15));
+            for &from in &ips {
+                for &to in &ips {
+                    if from != to {
+                        oracle.add_link(from, to, link).unwrap();
+                    }
+                }
+            }
+            oracle.limit_bandwidth(ips[0], Some(200_000), Some(200_000));
+
+            let signers: Vec<_> = (0..3)
+                .map(|i| ed25519::PrivateKey::from_seed(200 + i))
+                .collect();
+            let names: Vec<_> = signers.iter().map(|s| s.public_key()).collect();
+            let peer_set = Set::try_from(names.clone()).unwrap();
+
+            let mut receivers = Vec::new();
+            for (i, (host, signer)) in hosts.iter().zip(signers.iter()).enumerate() {
+                let bootstrappers = if i == 0 {
+                    Vec::new()
+                } else {
+                    vec![(names[0].clone(), addrs[0].into())]
+                };
+                let config =
+                    Config::test(signer.clone(), addrs[i], bootstrappers, MAX_MESSAGE_SIZE);
+                let host_ctx = host.context();
+                let (network, mut peer_oracle) = Network::new(host_ctx.child("network"), config);
+                peer_oracle.track(0, keyed_peers(peer_set.clone()));
+                receivers.push(broadcast(&host_ctx, network, Arc::default()));
+            }
+
+            // Every peer discovers every other peer through the bootstrapper and exchanges messages.
+            for (i, receiver) in receivers.iter_mut().enumerate() {
+                hear_from(receiver, &others(&names, i), 0).await;
+            }
+
+            // Check socket activity and per-host visibility on the connected mesh.
+            assert_mesh_metrics(&hosts, &names);
+
+            assert!(oracle.statistics().deliveries > 0);
         });
     }
 }
