@@ -7,7 +7,7 @@ use commonware_codec::{
     Buf, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt as _, Write,
 };
 use commonware_consensus::{
-    Automaton as _, Heightable, Monitor as _, Reporter,
+    Automaton as _, Heightable, Reporter,
     aggregation::{
         scheme::ed25519,
         types::{Ack, Activity, Certificate, Item},
@@ -26,7 +26,7 @@ use commonware_storage::translator::TwoCap;
 use commonware_utils::{
     Acknowledgement as _, NZU16, NZU64, NZUsize,
     acknowledgement::{Exact, ExactWaiter},
-    channel::ring::{self, TryRecvError},
+    channel::ring,
     non_empty,
     sync::Mutex,
 };
@@ -182,7 +182,7 @@ struct Adder {
     aborted: Arc<Mutex<Vec<u64>>>,
     /// Keeps every preparation pending until it is aborted.
     stall: bool,
-    /// Every preparation and execution, in the order they started.
+    /// Application callbacks in the order they started.
     events: Arc<Mutex<Vec<Event>>>,
     /// Counts the clones of the adder.
     clones: Clones,
@@ -202,6 +202,8 @@ fn sorted(heights: &Mutex<Vec<u64>>) -> Vec<u64> {
 /// When an input reached an [`Adder`] hook.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
+    Resumed(u64),
+    Certified(u64),
     Prepared(u64),
     Executed(u64),
 }
@@ -263,11 +265,15 @@ impl Execute<deterministic::Context> for Adder {
     }
 
     fn resume(&mut self, tip: Digested<Total>) {
-        self.resumed.lock().push(tip.inner().height.get());
+        let height = tip.height().get();
+        self.events.lock().push(Event::Resumed(height));
+        self.resumed.lock().push(height);
     }
 
     fn certified(&mut self, block: Digested<Total>) {
-        self.certified.lock().push(block.inner().height.get());
+        let height = block.height().get();
+        self.events.lock().push(Event::Certified(height));
+        self.certified.lock().push(height);
     }
 
     async fn sync(
@@ -741,26 +747,56 @@ fn a_crash_before_recording_genesis_resumes_from_it_even_with_a_checkpoint_start
 }
 
 #[test]
-fn restart_redelivers_unapplied_blocks_and_acknowledges_applied_inputs() {
-    deterministic::Runner::default().start(|context| async move {
+fn restart_redelivers_unapplied_blocks_and_restores_the_proof_ahead_of_them() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
         let parts = Parts::default();
-        let (executor, mut inbox, _) = parts.start(&context).await;
-        report(&mut inbox, &[(1, 5), (2, 7), (3, 3)]);
+        let (executor, mut inbox, mailbox) = parts.start(&context).await;
+        let mut waiters = report(&mut inbox, &[(1, 5), (2, 7), (3, 3)]);
         until(&context, || parts.consumer.heights().len() == 3).await;
         parts.consumer.apply(1);
-        context.sleep(Duration::from_millis(10)).await;
+        until_acknowledged(&context, &mut waiters[0]).await;
+        let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
+        let mut updates = checkpoints.subscribe_latest();
+        let proof = certificate(&schemes, 1, parts.consumer.block(3).digest());
+        checkpoints.report(Activity::Certified(proof.clone()));
+        assert_eq!(updates.recv().await, Some(Height::new(1)));
         executor.abort();
         let _ = executor.await;
+        parts.adder.events.lock().clear();
 
         // Execution resumes from the applied block, and marshal redelivers every input it did not
         // see acknowledged.
         let restarted_context = context.child("restarted");
-        let (_executor, mut inbox, _) = parts.start(&restarted_context).await;
+        let (_executor, mut inbox, mailbox) = parts.start(&restarted_context).await;
         assert_eq!(*parts.adder.resumed.lock(), vec![0, 1]);
+        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
+        checkpoints
+            .restore(&mut context, &schemes[0], &Sequential)
+            .await
+            .unwrap();
+        let (restored, block) = checkpoints.latest_retained().unwrap();
+        assert_eq!(restored.encode(), proof.encode());
+        assert_eq!(block.digest(), proof.item.digest);
+        assert!(mailbox.block_at(Height::new(3)).await.is_none());
+        assert_eq!(*parts.adder.events.lock(), vec![Event::Resumed(1)]);
+        // A second copy of the durable proof must not trigger another callback.
+        checkpoints.report(Activity::Certified(proof));
         let mut waiters = report(&mut inbox, &[(1, 5), (2, 7), (3, 3)]);
         until_acknowledged(&context, &mut waiters[0]).await;
         until(&context, || parts.consumer.heights() == vec![1, 2, 3, 2, 3]).await;
         assert_eq!(parts.consumer.totals(), vec![5, 12, 15, 12, 15]);
+        let mut events = parts.adder.events.lock().clone();
+        events.retain(|event| !matches!(event, Event::Prepared(_)));
+        assert_eq!(
+            events,
+            vec![
+                Event::Resumed(1),
+                Event::Executed(2),
+                Event::Executed(3),
+                Event::Certified(3),
+            ]
+        );
         assert!(!acknowledged(&mut waiters[1]));
         parts.consumer.apply(2);
         parts.consumer.apply(3);
@@ -844,7 +880,8 @@ fn a_dropped_acknowledgement_halts_the_executor() {
 
 #[test]
 fn ledger_reads_the_executed_chain_and_prunes_behind_applied() {
-    deterministic::Runner::default().start(|context| async move {
+    deterministic::Runner::default().start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
         let parts = Parts::default();
         let (_executor, mut inbox, mailbox) = parts.start(&context).await;
         let mut waiters = report(&mut inbox, &[(1, 1), (2, 2), (3, 3), (4, 4)]);
@@ -867,7 +904,12 @@ fn ledger_reads_the_executed_chain_and_prunes_behind_applied() {
 
         // Pruning never passes the applied block, and prunes marshal alike.
         let certified = mailbox.block_at(Height::new(4)).await.unwrap();
-        mailbox.certified(Height::new(4), certified.digest());
+        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
+        checkpoints.report(Activity::Certified(certificate(
+            &schemes,
+            4,
+            certified.digest(),
+        )));
         Ledger::prune(&mailbox, OutputIndex::new(9)).await.unwrap();
         until(&context, || !parts.marshal.pruned.lock().is_empty()).await;
         assert_eq!(*parts.marshal.pruned.lock(), vec![OutputIndex::new(3)]);
@@ -879,8 +921,9 @@ fn ledger_reads_the_executed_chain_and_prunes_behind_applied() {
 }
 
 #[test]
-fn a_replayed_checkpoint_below_the_pruned_chain_is_ignored_after_restart() {
-    deterministic::Runner::default().start(|context| async move {
+fn restart_restores_the_newest_proof_and_its_pruning_boundary() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
         let parts = Parts::default();
         let (executor, mut inbox, mailbox) = parts.start(&context).await;
         let mut waiters = report(&mut inbox, &[(1, 1), (2, 2), (3, 3), (4, 4)]);
@@ -891,20 +934,32 @@ fn a_replayed_checkpoint_below_the_pruned_chain_is_ignored_after_restart() {
         until_acknowledged(&context, &mut waiters[3]).await;
         let older = parts.consumer.block(1).digest();
         let newer = parts.consumer.block(3).digest();
-        mailbox.certified(Height::new(1), older);
-        mailbox.certified(Height::new(3), newer);
+        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
+        checkpoints.report(Activity::Certified(certificate(&schemes, 0, older)));
+        let proof = certificate(&schemes, 1, newer);
+        checkpoints.report(Activity::Certified(proof.clone()));
         Ledger::prune(&mailbox, OutputIndex::new(4)).await.unwrap();
         until(&context, || !parts.marshal.pruned.lock().is_empty()).await;
         assert!(mailbox.block_at(Height::new(1)).await.is_none());
         executor.abort();
         let _ = executor.await;
+        parts.adder.events.lock().clear();
 
-        // Aggregation replays its journal oldest first: the pruned checkpoint is covered by the
-        // newer one, which is retained and verified again.
+        // The checkpoint and the pruning boundary survive without a peer replaying a proof.
         let restarted_context = context.child("restarted");
         let (executor, _inbox, mailbox) = parts.start(&restarted_context).await;
-        mailbox.certified(Height::new(1), older);
-        mailbox.certified(Height::new(3), newer);
+        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
+        checkpoints
+            .restore(&mut context, &schemes[0], &Sequential)
+            .await
+            .unwrap();
+        let (restored, block) = checkpoints.latest_retained().unwrap();
+        assert_eq!(restored.encode(), proof.encode());
+        assert_eq!(block.digest(), newer);
+        assert_eq!(
+            *parts.adder.events.lock(),
+            vec![Event::Resumed(4), Event::Certified(3)]
+        );
         Ledger::prune(&mailbox, OutputIndex::new(4)).await.unwrap();
         until(&context, || parts.marshal.pruned.lock().len() == 2).await;
         assert!(mailbox.block_at(Height::new(3)).await.is_some());
@@ -913,14 +968,40 @@ fn a_replayed_checkpoint_below_the_pruned_chain_is_ignored_after_restart() {
 }
 
 #[test]
+#[should_panic(expected = "stored checkpoint does not certify the retained block")]
+fn restore_rejects_a_proof_from_another_committee() {
+    deterministic::Runner::default().start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let parts = Parts {
+            checkpoint: true,
+            ..Parts::default()
+        };
+        let (_executor, _, mailbox) = parts.start(&context).await;
+        let base = certified(3, 2, 100);
+        let proof = certificate(&schemes, 1, base.digest());
+        assert!(mailbox.sync_to_with_proof(base, proof.encode()).await);
+
+        let other = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+        let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
+        checkpoints
+            .restore(&mut context, &other.schemes[0], &Sequential)
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
 fn a_checkpoint_ahead_of_execution_that_diverges_halts_the_executor() {
-    deterministic::Runner::default().start(|context| async move {
+    deterministic::Runner::default().start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
         let parts = Parts::default();
         let (executor, mut inbox, mailbox) = parts.start(&context).await;
 
         // The certified digest is checked once the block at its height executes, which is then
         // never delivered.
-        mailbox.certified(Height::new(2), Sha256::hash(&[b"another block"]));
+        let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(1));
+        let other = certificate(&schemes, 2, Sha256::hash(&[b"another block"]));
+        checkpoints.report(Activity::Certified(other));
         report(&mut inbox, &[(1, 5), (2, 7)]);
         assert_eq!(executor.await.unwrap(), Err(Halt::Diverged(Height::new(2))));
         assert_eq!(parts.consumer.heights(), vec![1]);
@@ -929,13 +1010,16 @@ fn a_checkpoint_ahead_of_execution_that_diverges_halts_the_executor() {
 
 #[test]
 fn a_checkpoint_of_an_executed_block_that_diverges_halts_the_executor() {
-    deterministic::Runner::default().start(|context| async move {
+    deterministic::Runner::default().start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
         let parts = Parts::default();
         let (executor, mut inbox, mailbox) = parts.start(&context).await;
         report(&mut inbox, &[(1, 5)]);
         until(&context, || parts.consumer.heights() == vec![1]).await;
 
-        mailbox.certified(Height::new(1), Sha256::hash(&[b"another block"]));
+        let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(1));
+        let other = certificate(&schemes, 1, Sha256::hash(&[b"another block"]));
+        checkpoints.report(Activity::Certified(other));
         assert_eq!(executor.await.unwrap(), Err(Halt::Diverged(Height::new(1))));
     });
 }
@@ -944,18 +1028,18 @@ type TestCheckpoints = Checkpoints<ed25519::Scheme, Total>;
 
 /// Returns a certificate of `digest` as checkpoint `checkpoint`, signed by a quorum of four.
 fn certificate(
-    context: &mut deterministic::Context,
+    schemes: &[ed25519::Scheme],
     checkpoint: u64,
     digest: Digest,
 ) -> Certificate<ed25519::Scheme, Digest> {
-    let Fixture { schemes, .. } = ed25519::fixture(context, b"executor-checkpoints", 4);
     let item = Item {
+        epoch: Epoch::zero(),
         height: Height::new(checkpoint),
         digest,
     };
     let acks = schemes[..3]
         .iter()
-        .map(|scheme| Ack::sign(scheme, Epoch::zero(), item.clone()).unwrap())
+        .map(|scheme| Ack::sign(scheme, item.clone()).unwrap())
         .collect::<Vec<_>>();
     Certificate::from_acks(&schemes[0], non_empty![@acks.iter()], &Sequential).unwrap()
 }
@@ -1019,6 +1103,7 @@ fn overflow_preserves_input_order_and_skips_abandoned_reads() {
 #[test]
 fn checkpoint_clones_share_the_newest_certificate_and_ignore_unrepresentable_heights() {
     deterministic::Runner::default().start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
         let parts = Parts::default();
         let (_executor, mut inbox, mailbox) = parts.start(&context).await;
         let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
@@ -1027,12 +1112,13 @@ fn checkpoint_clones_share_the_newest_certificate_and_ignore_unrepresentable_hei
         report(&mut first, &[(1, 1), (2, 1)]);
         report(&mut inbox, &[(3, 1)]);
         until(&context, || parts.consumer.heights().len() == 3).await;
-        let newest = certificate(&mut context, 1, parts.consumer.block(3).digest());
-        let older = certificate(&mut context, 0, parts.consumer.block(1).digest());
+        let newest = certificate(&schemes, 1, parts.consumer.block(3).digest());
+        let older = certificate(&schemes, 0, parts.consumer.block(1).digest());
         assert_eq!(
             reporter.report(Activity::Certified(newest.clone())),
             Feedback::Ok
         );
+        until(&context, || checkpoints.latest().is_some()).await;
         assert_eq!(checkpoints.latest().unwrap().item, newest.item);
         assert_eq!(checkpoints.report(Activity::Certified(older)), Feedback::Ok);
         assert_eq!(reporter.latest().unwrap().item, newest.item);
@@ -1043,8 +1129,7 @@ fn checkpoint_clones_share_the_newest_certificate_and_ignore_unrepresentable_hei
         let digest = parts.consumer.block(3).digest();
         assert!(checkpoints.propose(height).await.await.is_err());
         assert!(checkpoints.verify(height, digest).await.await.is_err());
-        let invalid = certificate(&mut context, out_of_range, digest);
-        assert_eq!(reporter.report(Activity::Tip(height)), Feedback::Ok);
+        let invalid = certificate(&schemes, out_of_range, digest);
         assert_eq!(
             reporter.report(Activity::Diverged(invalid.item.clone())),
             Feedback::Ok
@@ -1113,6 +1198,7 @@ fn checkpoints_answer_once_the_block_is_executed() {
 #[test]
 fn certified_checkpoints_are_retained() {
     deterministic::Runner::default().start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
         let parts = Parts::default();
         let (_executor, mut inbox, mailbox) = parts.start(&context).await;
         let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
@@ -1124,12 +1210,13 @@ fn certified_checkpoints_are_retained() {
         until_acknowledged(&context, &mut waiters[3]).await;
 
         // Checkpoint zero certifies height one.
-        let newest = certificate(&mut context, 0, parts.consumer.block(1).digest());
+        let newest = certificate(&schemes, 0, parts.consumer.block(1).digest());
         assert!(checkpoints.latest().is_none());
         assert_eq!(
             checkpoints.report(Activity::Certified(newest.clone())),
             Feedback::Ok
         );
+        until(&context, || checkpoints.latest().is_some()).await;
         let latest = checkpoints.latest().unwrap();
         assert_eq!(latest.item, newest.item);
         assert_eq!(latest.certificate, newest.certificate);
@@ -1144,27 +1231,13 @@ fn certified_checkpoints_are_retained() {
 }
 
 #[test]
-fn checkpoints_monitor_the_executors_epoch() {
-    deterministic::Runner::default().start(|context| async move {
-        let parts = Parts::default();
-        let (_executor, _, mailbox) = parts.start(&context).await;
-        let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
-
-        // The epoch never changes, and the subscription stays open.
-        let (epoch, mut updates) = checkpoints.subscribe().await;
-        assert_eq!(epoch, Epoch::zero());
-        context.sleep(Duration::from_millis(10)).await;
-        assert!(matches!(updates.try_recv(), Err(TryRecvError::Empty)));
-    });
-}
-
-#[test]
 fn divergence_halts_the_executor() {
     deterministic::Runner::default().start(|context| async move {
         let parts = Parts::default();
         let (executor, _, mailbox) = parts.start(&context).await;
         let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
         let item = Item {
+            epoch: Epoch::zero(),
             height: Height::zero(),
             digest: Sha256::hash(&[b"ours"]),
         };
@@ -1510,7 +1583,8 @@ fn a_floor_jump_after_the_base_redelivers_the_inputs_it_holds() {
 
 #[test]
 fn a_replayed_checkpoint_below_the_synced_base_is_ignored_after_restart() {
-    deterministic::Runner::default().start(|context| async move {
+    deterministic::Runner::default().start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
         let parts = Parts {
             checkpoint: true,
             ..Parts::default()
@@ -1525,11 +1599,17 @@ fn a_replayed_checkpoint_below_the_synced_base_is_ignored_after_restart() {
         executor.abort();
         let _ = executor.await;
 
-        // Aggregation replays a checkpoint of a block this node never executed, then the base's.
+        // A late proof below the installed base names a block this node never executed.
         let restarted_context = context.child("restarted");
         let (executor, _inbox, mailbox) = parts.start(&restarted_context).await;
-        mailbox.certified(Height::new(5), Sha256::hash(&[b"never executed"]));
-        mailbox.certified(Height::new(10), base.digest());
+        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
+        let old = certificate(&schemes, 5, Sha256::hash(&[b"never executed"]));
+        checkpoints.report(Activity::Certified(old));
+        checkpoints.report(Activity::Certified(certificate(
+            &schemes,
+            10,
+            base.digest(),
+        )));
         assert_eq!(
             mailbox
                 .block_at(Height::new(10))
@@ -1543,7 +1623,8 @@ fn a_replayed_checkpoint_below_the_synced_base_is_ignored_after_restart() {
 
 #[test]
 fn a_target_above_the_synced_block_is_checked_once_executed() {
-    deterministic::Runner::default().start(|context| async move {
+    deterministic::Runner::default().start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
         let parts = Parts {
             adder: Adder {
                 reach: Reach::Stale,
@@ -1552,25 +1633,63 @@ fn a_target_above_the_synced_block_is_checked_once_executed() {
             checkpoint: true,
             ..Parts::default()
         };
-        let (_executor, mut inbox, mailbox) = parts.start(&context).await;
+        let (executor, _, mailbox) = parts.start(&context).await;
 
-        // The sync reaches block 3 although block 6 was offered, and recorded, meanwhile.
+        // The sync reaches block 3 although block 6 was offered meanwhile.
         let base = certified(3, 2, 100);
         let later = child(&child(&child(&base, 1), 1), 1);
-        mailbox.sync_to(base.clone()).await;
-        mailbox.sync_to(later.clone()).await;
+        let first = certificate(&schemes, 3, base.digest());
+        let second = certificate(&schemes, 6, later.digest());
+        mailbox
+            .sync_to_with_proof(base.clone(), first.encode())
+            .await;
+        until(&context, || *parts.adder.synced.lock() == vec![3]).await;
+        executor.abort();
+        let _ = executor.await;
+
+        // The restarted sync can still reach the first target after a newer offer.
+        let restarted = context.child("restarted");
+        let (executor, _, mailbox) = parts.start(&restarted).await;
+        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
+        let mut restore = Box::pin(checkpoints.restore(&mut context, &schemes[0], &Sequential));
+        assert!(restore.as_mut().now_or_never().is_none());
+        mailbox
+            .sync_to_with_proof(later.clone(), second.encode())
+            .await;
+        restore.await.unwrap();
+        assert_eq!(checkpoints.latest().unwrap().encode(), first.encode());
         until(&context, || *parts.adder.resumed.lock() == vec![3]).await;
 
-        // Execution passes the heights below the recorded block and reproduces it.
+        executor.abort();
+        let _ = executor.await;
+
+        // A second restart loses the in-memory offers. Reproducing block 6 must publish
+        // its archived certificate without another message from a peer.
+        let installed = context.child("installed");
+        let (_executor, mut inbox, mailbox) = parts.start(&installed).await;
+        let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(1));
+        let mut updates = checkpoints.subscribe_latest();
+        checkpoints
+            .restore(&mut context, &schemes[0], &Sequential)
+            .await
+            .unwrap();
+        assert_eq!(updates.recv().await, Some(Height::new(3)));
+        assert_eq!(checkpoints.latest().unwrap().encode(), first.encode());
         report(&mut inbox, &[(4, 1), (5, 1), (6, 1), (7, 1)]);
         until(&context, || parts.consumer.heights() == vec![4, 5, 6, 7]).await;
         assert_eq!(parts.consumer.block(6).inner(), later.inner());
+        assert_eq!(updates.try_recv().unwrap(), Height::new(6));
+        let (proof, block) = checkpoints.latest_retained().unwrap();
+        assert_eq!(proof.encode(), second.encode());
+        assert_eq!(block.digest(), later.digest());
+        assert_eq!(*parts.adder.certified.lock(), vec![3, 3, 6]);
     });
 }
 
 #[test]
 fn certified_blocks_reach_the_application_once_executed() {
     deterministic::Runner::default().start(|mut context| async move {
+        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
         let parts = Parts::default();
         let (_executor, mut inbox, mailbox) = parts.start(&context).await;
         let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
@@ -1579,19 +1698,20 @@ fn certified_blocks_reach_the_application_once_executed() {
 
         // Checkpoint one certifies height three before it is executed.
         let digest = chain[3].digest();
-        checkpoints.report(Activity::Certified(certificate(&mut context, 1, digest)));
+        checkpoints.report(Activity::Certified(certificate(&schemes, 1, digest)));
         report(&mut inbox, &inputs[..2]);
         until(&context, || parts.consumer.heights().len() == 2).await;
         assert!(parts.adder.certified.lock().is_empty());
+        assert!(checkpoints.latest().is_none());
         report(&mut inbox, &inputs[2..]);
         until(&context, || *parts.adder.certified.lock() == vec![3]).await;
 
         // An older checkpoint is ignored, and a newer one of an executed block is reported at once.
         let digest = chain[1].digest();
-        checkpoints.report(Activity::Certified(certificate(&mut context, 0, digest)));
+        checkpoints.report(Activity::Certified(certificate(&schemes, 0, digest)));
         until(&context, || parts.consumer.heights().len() == 5).await;
         let digest = chain[5].digest();
-        checkpoints.report(Activity::Certified(certificate(&mut context, 2, digest)));
+        checkpoints.report(Activity::Certified(certificate(&schemes, 2, digest)));
         until(&context, || *parts.adder.certified.lock() == vec![3, 5]).await;
     });
 }

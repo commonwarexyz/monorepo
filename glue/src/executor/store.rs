@@ -5,6 +5,7 @@
 //! it no longer knows.
 
 use super::Start;
+use bytes::Bytes;
 use commonware_codec::Codec;
 use commonware_consensus::{Block, Heightable as _, types::Height};
 use commonware_cryptography::{Digested, Digestible as _};
@@ -20,10 +21,20 @@ use commonware_utils::{fixed_bytes, sequence::FixedBytes};
 use std::{
     future::Future,
     num::{NonZeroU64, NonZeroUsize},
+    sync::Arc,
 };
 
 /// Key of the applied cursor in its metadata partition.
 const APPLIED: FixedBytes<1> = fixed_bytes!("00");
+
+/// The newest checkpoint matched to a durable block.
+const MATCHED: FixedBytes<1> = fixed_bytes!("01");
+
+/// Only sync targets carry proofs in the archive. A target and its proof must survive together.
+type Archived<B> = (Arc<B>, Option<Bytes>);
+
+/// The applied height or a matched height with its certificate.
+type Cursor = (Height, Option<Bytes>);
 
 /// Storage configuration of the executed chain.
 #[derive(Clone)]
@@ -59,8 +70,8 @@ where
     T: Translator,
     B: Block + Codec,
 {
-    archive: Option<prunable::Archive<T, E, B::Digest, B>>,
-    cursor: Option<Metadata<E, FixedBytes<1>, Height>>,
+    archive: Option<prunable::Archive<T, E, B::Digest, Archived<B>>>,
+    cursor: Option<Metadata<E, FixedBytes<1>, Cursor>>,
     applied: Height,
 }
 
@@ -93,7 +104,7 @@ where
                 key_page_cache: config.page_cache,
                 value_partition: format!("{prefix}_executed_values"),
                 compression: None,
-                codec_config: config.codec_config,
+                codec_config: (config.codec_config, (..).into()),
                 items_per_section: config.items_per_section,
                 key_write_buffer: config.write_buffer,
                 value_write_buffer: config.write_buffer,
@@ -102,16 +113,16 @@ where
         )
         .await
         .expect("failed to open executed chain");
-        let cursor = Metadata::init(
+        let cursor = Metadata::<E, FixedBytes<1>, Cursor>::init(
             context.child("cursor"),
             metadata::Config {
                 partition: format!("{prefix}_applied"),
-                codec_config: (),
+                codec_config: ((), (..).into()),
             },
         )
         .await
         .expect("failed to open applied cursor");
-        let applied = cursor.get(&APPLIED).copied();
+        let applied = cursor.get(&APPLIED).map(|(height, _)| *height);
         let mut store = Self {
             archive: Some(archive),
             cursor: Some(cursor),
@@ -132,11 +143,15 @@ where
         // sync.
         let archived = match store.archive().last_index() {
             Some(height) => {
-                let block = store
-                    .get(Height::new(height))
+                let (block, proof) = store
+                    .entry(Height::new(height))
                     .await
                     .expect("archived block is retained");
-                Some(Digested::compute(block, strategy).await)
+                let block = Digested::<B>::compute(block, strategy).await;
+                if proof.is_some() {
+                    return (store, Opened::Syncing(Some(block)));
+                }
+                Some(block)
             }
             None => None,
         };
@@ -146,13 +161,13 @@ where
             .map_or_else(|| start == Start::Genesis, |block| block.height().is_zero());
         match (from_genesis, archived) {
             (true, archived) => {
-                let genesis = Digested::compute(genesis().await, strategy).await;
+                let genesis = Digested::<B>::compute(genesis().await, strategy).await;
                 assert!(
                     genesis.height().is_zero(),
                     "genesis block must be at height zero"
                 );
                 match archived {
-                    None => store.put(&genesis).await,
+                    None => store.put(&genesis, None).await,
                     Some(archived) => assert_eq!(
                         archived.digest(),
                         genesis.digest(),
@@ -166,7 +181,7 @@ where
         }
     }
 
-    const fn archive(&self) -> &prunable::Archive<T, E, B::Digest, B> {
+    const fn archive(&self) -> &prunable::Archive<T, E, B::Digest, Archived<B>> {
         self.archive.as_ref().expect("executed chain is open")
     }
 
@@ -183,7 +198,11 @@ where
     }
 
     /// Returns the archived block at `height`, if retained.
-    pub(super) async fn get(&self, height: Height) -> Option<B> {
+    pub(super) async fn get(&self, height: Height) -> Option<Arc<B>> {
+        self.entry(height).await.map(|(block, _)| block)
+    }
+
+    pub(super) async fn entry(&self, height: Height) -> Option<Archived<B>> {
         self.archive()
             .get(Identifier::Index(height.get()))
             .await
@@ -191,10 +210,14 @@ where
     }
 
     /// Buffers `block` at its height. A block already archived at that height is kept.
-    pub(super) async fn put(&mut self, block: &Digested<B>) {
+    pub(super) async fn put(&mut self, block: &Digested<B>, proof: Option<Bytes>) {
         let archive = self.archive.take().expect("executed chain is open");
         let archive = archive
-            .put(block.height().get(), block.digest(), block.inner())
+            .put(
+                block.height().get(),
+                block.digest(),
+                &(block.inner_shared(), proof),
+            )
             .await
             .expect("failed to archive executed block");
         self.archive = Some(archive);
@@ -206,16 +229,50 @@ where
         self.sync_archive().await;
         let cursor = self.cursor.take().expect("applied cursor is open");
         let cursor = cursor
-            .put_sync(APPLIED, height)
+            .put_sync(APPLIED, (height, None))
             .await
             .expect("failed to record applied height");
         self.cursor = Some(cursor);
         self.applied = height;
     }
 
-    /// Durably persists `target` as the block a state sync targets.
-    pub(super) async fn persist_target(&mut self, target: &Digested<B>) {
-        self.put(target).await;
+    /// Returns the last matched block height and its proof.
+    pub(super) fn matched(&self) -> Option<(Height, &Bytes)> {
+        let (height, proof) = self
+            .cursor
+            .as_ref()
+            .expect("cursor is open")
+            .get(&MATCHED)?;
+        Some((
+            *height,
+            proof.as_ref().expect("matched checkpoint has a proof"),
+        ))
+    }
+
+    /// Commit the installed base and its proof in the same metadata update.
+    pub(super) async fn install(&mut self, height: Height, proof: Option<Bytes>) {
+        if let Some(proof) = proof {
+            let cursor = self.cursor.as_mut().expect("applied cursor is open");
+            cursor.put(MATCHED, (height, Some(proof)));
+        }
+        self.apply(height).await;
+    }
+
+    /// Sync the block before replacing the previous proof.
+    pub(super) async fn checkpoint(&mut self, height: Height, proof: Bytes) {
+        self.sync_archive().await;
+        let cursor = self.cursor.take().expect("applied cursor is open");
+        self.cursor = Some(
+            cursor
+                .put_sync(MATCHED, (height, Some(proof)))
+                .await
+                .expect("failed to record checkpoint"),
+        );
+    }
+
+    /// Persist a sync target and its proof as one archive entry.
+    pub(super) async fn persist_target(&mut self, target: &Digested<B>, proof: Option<Bytes>) {
+        self.put(target, proof).await;
         self.sync_archive().await;
     }
 

@@ -7,7 +7,7 @@ use commonware_consensus::{
     Block, Heightable as _, Roundable,
     aggregation::scheme::Scheme,
     marshal::Floors,
-    types::{Height, OutputIndex},
+    types::{Epoch, Height, OutputIndex},
 };
 use commonware_cryptography::Digestible;
 use std::{future::Future, num::NonZeroU64};
@@ -20,6 +20,9 @@ pub trait Source: Clone + Send + Sync + 'static {
     type Block: Block;
     /// Where a marshal resumes from.
     type Floor: Roundable + Codec + Clone + Send + Sync + 'static;
+
+    /// Returns the trusted epoch for the checkpoint signing scheme.
+    fn epoch(&self) -> Epoch;
 
     /// Returns the number of blocks per checkpoint: checkpoint `k` certifies the block at height
     /// `(k + 1) * interval - 1`.
@@ -72,6 +75,10 @@ where
     type Block = B;
     type Floor = M::Floor;
 
+    fn epoch(&self) -> Epoch {
+        self.checkpoints.epoch()
+    }
+
     fn interval(&self) -> NonZeroU64 {
         self.checkpoints.interval()
     }
@@ -83,7 +90,7 @@ where
     }
 
     async fn newest(&self) -> Option<Checkpoint<S, B, M::Floor>> {
-        let (certificate, block) = self.checkpoints.latest_retained().await?;
+        let (certificate, block) = self.checkpoints.latest_retained()?;
         let floor = self
             .marshal
             .floor_at(OutputIndex::new(block.height().get()))

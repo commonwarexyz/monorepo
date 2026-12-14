@@ -10,8 +10,8 @@
 //!
 //! A sample sends a request to every validator. Each validator answers with its newest
 //! checkpoint: a certificate, the executed block it certifies, and a floor at or below that block.
-//! A reply counts only if its sender is a validator, its certificate verifies, and its block is
-//! the one the certificate names at the checkpoint's height. A peer whose reply is malformed or
+//! A reply counts only if its sender is a validator and its certificate verifies for the
+//! expected epoch, block digest and checkpoint height. A peer whose reply is malformed or
 //! names another block is blocked; a reply whose certificate does not verify is ignored, since it
 //! may come from a validator set this node does not know. At most one reply counts per peer. Once
 //! `f + 1` validators have replied, the highest checkpoint is selected. If too few reply, the
@@ -24,8 +24,8 @@
 //! most `f` of `f + 1` repliers are faulty, so the selected checkpoint is at least as recent as the
 //! honest reply in the sample, which may date from the sample's first request.
 //!
-//! Checkpoint signatures do not cover the executed chain or its incarnation, so the checkpoint
-//! namespace must be unique to one executed chain.
+//! Validators sign the epoch, checkpoint index and block digest. Use a unique checkpoint
+//! namespace for each incarnation of the executed chain.
 //!
 //! # Floors
 //!

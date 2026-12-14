@@ -2,9 +2,10 @@
 
 use super::{
     Context, Execute, Executed as _, Update,
-    mailbox::{Final, Inbox, Input, Mailbox, Message, Subscriber},
+    mailbox::{Certified, Final, Inbox, Input, Mailbox, Message, Recover, Restore, Subscriber},
     store::{Opened, Store, StoreConfig},
 };
+use bytes::Bytes;
 use commonware_actor::{
     Feedback,
     mailbox::{self as actor_mailbox, Receiver},
@@ -63,8 +64,8 @@ pub struct Config<X, R, T: Translator, C, S> {
     /// The engine marshal's acknowledgement window: how many inputs it delivers before one is
     /// acknowledged.
     pub ack_window: NonZeroUsize,
-    /// The epoch [`Checkpoints`](super::Checkpoints) reports to aggregation, whose validator set
-    /// certifies every checkpoint.
+    /// The epoch whose committee certifies every checkpoint. Use each store partition prefix
+    /// for one chain, epoch, committee, and checkpoint schedule.
     pub epoch: Epoch,
     /// Where an empty chain starts. Ignored once the chain has a base or a sync target.
     pub start: Start,
@@ -243,11 +244,12 @@ where
     pruned: Height,
     /// Subscribers to blocks not yet executed, by height.
     subscribers: BTreeMap<Height, Vec<Subscriber<X::Block>>>,
-    /// Height of the newest certified checkpoint whose block this executor executed and found
-    /// identical, if any.
-    checkpoint: Option<Height>,
-    /// The newest certified checkpoint above the executed chain, checked once its block executes.
-    certified: Option<(Height, <X::Block as Digestible>::Digest)>,
+    /// Requests waiting for an installed base.
+    restores: Vec<Restore<X::Block>>,
+    /// Publishes archived targets when execution reaches them after a sync or restart.
+    recover: Option<Recover<X::Block>>,
+    /// The newest verified certificate above the executed chain.
+    certified: Option<(Height, Certified<X::Block>)>,
 
     executed_height: Gauge,
     applied_height: Gauge,
@@ -299,6 +301,13 @@ where
         let (line, target) = match opened {
             Opened::Applied(tip) => {
                 execute.resume(tip.clone());
+                if let Some((height, _)) = store.matched()
+                    && height <= tip.height()
+                {
+                    let block = store.get(height).await.expect("matched block is missing");
+                    assert_eq!(block.height(), height, "matched block has the wrong height");
+                    execute.certified(Digested::compute(block, &strategy).await);
+                }
                 (VecDeque::from([tip]), None)
             }
             Opened::Syncing(target) => (VecDeque::new(), target),
@@ -365,7 +374,8 @@ where
             preparations,
             pruned: Height::zero(),
             subscribers: BTreeMap::new(),
-            checkpoint: None,
+            restores: Vec::new(),
+            recover: None,
             certified: None,
             executed_height,
             applied_height,
@@ -438,7 +448,16 @@ where
             }
             Message::Subscribe { height, subscriber } => self.subscribe(height, subscriber).await,
             Message::Prune { below } => self.prune(below).await,
-            Message::Certified { height, digest } => return self.certified(height, digest).await,
+            Message::Certified {
+                height,
+                certificate,
+            } => {
+                return self.certified(height, certificate).await;
+            }
+            Message::Restore(request) => {
+                let matched = self.restore().await;
+                self.restored(request, matched);
+            }
             Message::Diverged { height } => {
                 error!(%height, "executed block diverges from the one honest validators signed");
                 return Err(Halt::Diverged(height));
@@ -507,20 +526,21 @@ where
                 self.subscribers.entry(height).or_default().push(subscriber);
             }
             Message::Prune { .. } => {}
-            Message::Certified { height, digest } => {
-                if self
-                    .certified
-                    .is_none_or(|(certified, _)| certified < height)
-                {
-                    self.certified = Some((height, digest));
-                }
-            }
+            Message::Certified {
+                height,
+                certificate,
+            } => self.defer(height, certificate)?,
+            Message::Restore(request) => self.restores.push(request),
             Message::Diverged { height } => {
                 error!(%height, "honest validators signed a block other than one offered to sync to");
                 return Err(Halt::Diverged(height));
             }
-            Message::Target { block, response } => {
-                self.offer(block).await;
+            Message::Target {
+                block,
+                proof,
+                response,
+            } => {
+                self.offer(block, proof).await;
                 response.send_lossy(true);
             }
             Message::AwaitsFloor { response } => {
@@ -543,7 +563,7 @@ where
     ///
     /// A target below the inputs marshal delivers is ignored: marshal has already passed the
     /// input after it, so a base there would miss inputs.
-    async fn offer(&mut self, block: Digested<X::Block>) {
+    async fn offer(&mut self, block: Digested<X::Block>, proof: Option<Bytes>) {
         if let Some(lowest) = self.inputs.front()
             && block.height().get().saturating_add(1) < lowest.index.get()
         {
@@ -569,7 +589,7 @@ where
         {
             check_input(block.inner(), input);
         }
-        self.store.persist_target(&block).await;
+        self.store.persist_target(&block, proof).await;
         match &mut self.syncing {
             Some(syncing) => {
                 syncing.offered.insert(block.height(), block.clone());
@@ -677,18 +697,36 @@ where
             height >= syncing.recorded,
             "state sync reached a block below a target it recorded"
         );
-        let offered = self
+        let (offered, proof) = self
             .store
-            .get(height)
+            .entry(height)
             .await
             .expect("state sync reached a block it was never offered");
         assert_eq!(
-            Digested::compute(offered, &self.strategy).await.digest(),
+            Digested::<X::Block>::compute(offered, &self.strategy)
+                .await
+                .digest(),
             base.digest(),
             "state sync reached a block other than the one offered at its height"
         );
-        // The base was archived when it was offered, so it only needs to become the applied block.
-        self.store.apply(height).await;
+        let pending = self.certified.take_if(|(at, _)| *at <= height);
+        let matching = pending.filter(|(at, _)| *at == height);
+        if let Some((_, certificate)) = &matching
+            && certificate.digest != base.digest()
+        {
+            return Err(Halt::Diverged(height));
+        }
+        let proof = matching
+            .as_ref()
+            .map(|(_, cert)| cert.proof.clone())
+            .or(proof);
+        self.store.install(height, proof.clone()).await;
+        if let Some((_, certificate)) = matching {
+            (certificate.publish)(&base);
+        }
+        for request in mem::take(&mut self.restores) {
+            self.restored(request, proof.clone().map(|proof| (base.clone(), proof)));
+        }
         let _ = self.executed_height.try_set(height.get());
         let _ = self.applied_height.try_set(height.get());
         self.line.push_back(base.clone());
@@ -711,71 +749,84 @@ where
             self.admit(input, false).await;
         }
 
-        // The base is a certified block, and a checkpoint reported while syncing is checked
-        // against it or against the block that executes at its height.
-        match self.certified.take() {
-            Some((certified, digest)) if certified == height => {
-                self.matches_certified(&base, digest)
-            }
-            pending => {
-                self.certified = pending.filter(|(certified, _)| *certified > height);
-                self.checkpointed(&base);
-                Ok(())
-            }
-        }
+        self.execute.certified(base);
+        Ok(())
     }
 
-    /// Records that a checkpoint certified `digest` as the block at `height`, checking it against
-    /// the executed chain now or once that block executes.
+    /// Install the recovery callback with the snapshot so execution cannot race registration.
+    fn restored(
+        &mut self,
+        request: Restore<X::Block>,
+        matched: Option<(Digested<X::Block>, Bytes)>,
+    ) {
+        let mut recover = request.recover;
+        if let Some((block, proof)) = matched {
+            recover(&block, proof);
+        }
+        self.recover = Some(recover);
+        request.response.send_lossy(());
+    }
+
+    /// The matched block can be ahead of the applied cursor after a crash. Read it directly
+    /// from the archive while marshal redelivers the inputs needed to execute it again.
+    async fn restore(&mut self) -> Option<(Digested<X::Block>, Bytes)> {
+        let (height, proof) = self.store.matched()?;
+        let proof = proof.clone();
+        let block = self
+            .store
+            .get(height)
+            .await
+            .expect("matched block is missing");
+        assert_eq!(block.height(), height, "matched block has the wrong height");
+        Some((Digested::compute(block, &self.strategy).await, proof))
+    }
+
+    fn defer(&mut self, height: Height, certificate: Certified<X::Block>) -> Result<(), Halt> {
+        if let Some((at, existing)) = &self.certified {
+            if *at == height && existing.digest != certificate.digest {
+                return Err(Halt::Diverged(height));
+            }
+            if *at >= height {
+                return Ok(());
+            }
+        }
+        self.certified = Some((height, certificate));
+        Ok(())
+    }
+
+    /// Check a certificate now if its block has executed, even with a newer proof pending.
     async fn certified(
         &mut self,
         height: Height,
-        digest: <X::Block as Digestible>::Digest,
+        certificate: Certified<X::Block>,
     ) -> Result<(), Halt> {
-        let newest = self
-            .certified
-            .map(|(certified, _)| certified)
-            .max(self.checkpoint);
-        if newest.is_some_and(|newest| newest >= height) {
-            return Ok(());
+        if height > self.line.back().expect("chain has a base").height() {
+            return self.defer(height, certificate);
         }
-        let executed = self.line.back().expect("line holds the applied block");
-        if height > executed.height() {
-            self.certified = Some((height, digest));
-            return Ok(());
-        }
-        // Pruning never passes a checkpoint this executor verified, so a block that is no longer
-        // retained is covered by a newer one. Aggregation replays such certificates on restart,
-        // before the newest checkpoint is verified again.
         let Some(block) = self.block(height).await else {
             debug!(%height, "certified block is no longer retained");
             return Ok(());
         };
-        self.matches_certified(&block, digest)
+        self.matches_certified(&block, certificate).await
     }
 
-    /// Checks an executed `block` against the digest a checkpoint certified at its height, making
-    /// it the newest checkpoint if they match.
-    fn matches_certified(
+    async fn matches_certified(
         &mut self,
         block: &Digested<X::Block>,
-        digest: <X::Block as Digestible>::Digest,
+        certificate: Certified<X::Block>,
     ) -> Result<(), Halt> {
-        if block.digest() != digest {
-            error!(
-                height = %block.height(),
-                "executed block diverges from the one honest validators certified"
-            );
-            return Err(Halt::Diverged(block.height()));
+        let height = block.height();
+        if block.digest() != certificate.digest {
+            error!(%height, "executed block diverges from the one honest validators certified");
+            return Err(Halt::Diverged(height));
         }
-        self.checkpointed(block);
-        Ok(())
-    }
-
-    /// Makes `block` the newest checkpoint, and tells the application.
-    fn checkpointed(&mut self, block: &Digested<X::Block>) {
-        self.checkpoint = Some(block.height());
+        if self.store.matched().is_some_and(|(at, _)| at >= height) {
+            return Ok(());
+        }
+        self.store.checkpoint(height, certificate.proof).await;
+        (certificate.publish)(block);
         self.execute.certified(block.clone());
+        Ok(())
     }
 
     /// Calls `subscriber` with the block at `height` once it is executed, or drops it if that
@@ -965,21 +1016,44 @@ where
         // A block archived before a crash, or recorded as a state sync target, must be the one
         // execution produces. A crash may lose any unsynced block, not only a suffix, so each
         // height is checked on its own.
-        match self.store.get(height).await {
-            Some(archived) => assert_eq!(
-                Digested::compute(archived, &self.strategy).await.digest(),
-                block.digest(),
-                "execution is not deterministic, or diverges from a certified target"
-            ),
-            None => self.store.put(&block).await,
-        }
+        let archived_proof = match self.store.entry(height).await {
+            Some((archived, proof)) => {
+                assert_eq!(
+                    Digested::<X::Block>::compute(archived, &self.strategy)
+                        .await
+                        .digest(),
+                    block.digest(),
+                    "execution is not deterministic, or diverges from a certified target"
+                );
+                proof
+            }
+            None => {
+                self.store.put(&block, None).await;
+                None
+            }
+        };
         let _ = self.executed_height.try_set(height.get());
 
-        if let Some((_, digest)) = self
+        // Replay a match above the applied cursor only after execution reproduces its block.
+        // A new match calls certified itself.
+        let replay = self.store.matched().is_some_and(|(at, _)| at == height);
+        if let Some((_, certificate)) = self
             .certified
             .take_if(|(certified, _)| *certified == height)
         {
-            self.matches_certified(&block, digest)?;
+            self.matches_certified(&block, certificate).await?;
+        } else if let Some(proof) = archived_proof
+            && self.store.matched().is_none_or(|(at, _)| at < height)
+        {
+            // The sync installed an earlier offer. This target now matches local execution.
+            self.store.checkpoint(height, proof.clone()).await;
+            if let Some(recover) = &mut self.recover {
+                recover(&block, proof);
+            }
+            self.execute.certified(block.clone());
+        }
+        if replay {
+            self.execute.certified(block.clone());
         }
         for subscriber in self.subscribers.remove(&height).into_iter().flatten() {
             subscriber(&block);
@@ -1065,7 +1139,7 @@ where
     /// checkpoint, which a peer resumes from, nor the applied block, which the next execution
     /// builds on.
     async fn prune(&mut self, below: Height) {
-        let Some(checkpoint) = self.checkpoint else {
+        let Some((checkpoint, _)) = self.store.matched() else {
             debug!(%below, "no certified checkpoint to prune behind");
             return;
         };

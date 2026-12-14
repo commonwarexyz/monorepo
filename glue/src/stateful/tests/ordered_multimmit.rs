@@ -24,7 +24,7 @@ use crate::{
 };
 use commonware_broadcast::buffered;
 use commonware_consensus::{
-    Application, Epochable as _, Heightable as _, aggregation,
+    Application, Epochable as _, Heightable as _,
     ancestry::Ancestry,
     multimmit::{
         self, Planes, Running,
@@ -34,11 +34,11 @@ use commonware_consensus::{
         mocks::{Bls, Committee, MockBody},
         types::{Context as Producing, TransactionBlock},
     },
-    types::{EpochDelta, Height, HeightDelta, Participant, ViewDelta},
+    types::{Height, Participant, ViewDelta},
 };
 use commonware_cryptography::{
-    Digested, Digestible as _, Sha256, bls12381::primitives::variant::MinPk,
-    certificate::ConstantProvider, ed25519, sha256::Digest,
+    Digested, Digestible as _, Sha256, bls12381::primitives::variant::MinPk, ed25519,
+    sha256::Digest,
 };
 use commonware_p2p::simulated::{Config as NetworkConfig, Link, Network, Oracle};
 use commonware_parallel::Sequential;
@@ -68,6 +68,7 @@ const LINK: Link = Link {
 
 /// Blocks per checkpoint.
 const INTERVAL: NonZeroU64 = NZU64!(8);
+const WINDOW: NonZeroU64 = NZU64!(8);
 
 /// Inputs marshal delivers before one is acknowledged.
 const ACK_WINDOW: NonZeroUsize = NZUsize!(16);
@@ -164,6 +165,7 @@ struct Validator {
     stateful: ordered::Mailbox<deterministic::Context, Tally<Input>, Sequential>,
     checkpoints: Checkpoints<Scheme, State>,
     tally: Tally<Input>,
+    driver: Handle<()>,
     _engine: Running<Digest>,
     _marshal: ServiceHandle,
     _handles: Vec<Handle<()>>,
@@ -386,29 +388,18 @@ impl Cluster {
         // nullification key.
         let scheme = self.committee.signers[index].checkpoint(CHECKPOINT_NAMESPACE);
         let checkpoints = Checkpoints::<Scheme, State>::new(chain.clone(), INTERVAL);
-        let aggregation = aggregation::Engine::new(
-            context.child("aggregation"),
-            aggregation::Config {
-                monitor: checkpoints.clone(),
-                provider: ConstantProvider::new(scheme.clone()),
-                automaton: checkpoints.clone(),
-                reporter: checkpoints.clone(),
+        let driver = executor::CheckpointDriver::new(
+            context.child("checkpoints"),
+            executor::CheckpointConfig {
+                checkpoints: checkpoints.clone(),
+                scheme: scheme.clone(),
                 blocker: control.clone(),
-                priority_acks: false,
-                rebroadcast_timeout: NZDuration!(Duration::from_millis(500)),
-                epoch_bounds: (EpochDelta::zero(), EpochDelta::zero()),
-                window: NZU64!(8),
-                activity_timeout: HeightDelta::new(64),
-                journal_partition: format!("{prefix}_aggregation"),
-                journal_write_buffer: NZUsize!(4_096),
-                journal_replay_buffer: NZUsize!(4_096),
-                journal_heights_per_section: NZU64!(8),
-                journal_compression: None,
-                journal_page_cache: page_cache.clone(),
+                retry_timeout: NZDuration!(Duration::from_millis(500)),
+                window: WINDOW,
                 strategy: Sequential,
             },
         );
-        handles.push(aggregation.start(channel(AGGREGATION)));
+        let driver = driver.start(channel(AGGREGATION));
 
         // Every validator serves its newest checkpoint; a joining one also samples its peers'.
         let (probe, sampler) = Probe::new(probe::Config {
@@ -484,6 +475,7 @@ impl Cluster {
             stateful: stateful_mailbox,
             checkpoints,
             tally,
+            driver,
             _engine: engine,
             _marshal: marshal_handle,
             _handles: handles,
@@ -604,5 +596,30 @@ fn a_late_validator_state_syncs_to_a_certified_checkpoint() {
             late.chain.block_at(Height::new(target)).await.unwrap(),
             reference
         );
+
+        // A quorum needs three votes. Leave only two original signers and the late
+        // validator. Move beyond every slot the other signers could have voted for.
+        for validator in &mut validators[2..] {
+            validator.driver.abort();
+            let _ = (&mut validator.driver).await;
+        }
+        let last_possible = validators[2..]
+            .iter()
+            .map(|v| {
+                v.checkpoints
+                    .latest()
+                    .map_or(0, |c| c.item.height.get() + 1)
+            })
+            .max()
+            .unwrap()
+            + WINDOW.get()
+            - 1;
+        while late
+            .checkpoints
+            .latest()
+            .is_none_or(|c| c.item.height.get() <= last_possible)
+        {
+            context.sleep(Duration::from_millis(50)).await;
+        }
     });
 }

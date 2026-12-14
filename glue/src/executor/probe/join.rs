@@ -2,6 +2,8 @@
 
 use super::Mailbox;
 use crate::executor;
+use bytes::Bytes;
+use commonware_codec::Encode as _;
 use commonware_consensus::{
     Block, Heightable as _, Roundable as _,
     aggregation::scheme::Scheme,
@@ -26,10 +28,10 @@ use tracing::{debug, warn};
 ///
 /// Each sample asks every validator for a full checkpoint, so `resample` bounds that cost for as
 /// long as the sync runs. A state sync only progresses toward a checkpoint whose state peers still
-/// retain, so `resample` should not exceed how long validators retain it. The floor comes from whichever replier served the newest round, so a
-/// single faulty validator can pick a genuine floor above every sampled checkpoint, which delays
-/// the first offer until a checkpoint passes it. Installing a floor has no timeout, because an
-/// abandoned install may still complete.
+/// retain, so `resample` should not exceed how long validators retain it. The peer that serves the
+/// newest round supplies the floor. One faulty validator can supply a genuine floor above every
+/// sampled checkpoint, which delays the first offer until a checkpoint passes it. Installing a
+/// floor has no timeout because an abandoned install may still complete.
 pub async fn join<E, S, B, M>(
     context: E,
     probe: Mailbox<S, B, M::Floor>,
@@ -57,8 +59,8 @@ pub(super) trait Chain<B: Block>: Send + Sync {
     /// base.
     fn resumed_after(&self, index: OutputIndex) -> impl Future<Output = bool> + Send;
 
-    /// Offers `block` as a state sync target, and returns `false` once the chain has a base.
-    fn sync_to(&self, block: Digested<B>) -> impl Future<Output = bool> + Send;
+    /// Offers a verified block and its certificate. Returns `false` once the chain has a base.
+    fn sync_to(&self, block: Digested<B>, proof: Bytes) -> impl Future<Output = bool> + Send;
 }
 
 impl<B: Block> Chain<B> for executor::Mailbox<B> {
@@ -74,8 +76,8 @@ impl<B: Block> Chain<B> for executor::Mailbox<B> {
         Self::resumed_after(self, index)
     }
 
-    fn sync_to(&self, block: Digested<B>) -> impl Future<Output = bool> + Send {
-        Self::sync_to(self, block)
+    fn sync_to(&self, block: Digested<B>, proof: Bytes) -> impl Future<Output = bool> + Send {
+        self.sync_to_with_proof(block, proof)
     }
 }
 
@@ -117,7 +119,10 @@ pub(super) async fn drive<E, S, B, M, C>(
                 debug!(%height, %index, "sampled checkpoint is below marshal's floor");
             }
             _ => {
-                if !chain.sync_to(sampled.block).await {
+                if !chain
+                    .sync_to(sampled.block, sampled.certificate.encode())
+                    .await
+                {
                     return;
                 }
             }

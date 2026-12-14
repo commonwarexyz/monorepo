@@ -14,89 +14,28 @@ use commonware_cryptography::{
     certificate::{AssemblyError, Attestation, Namespace as CertificateNamespace, Scheme, Subject},
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{channel::oneshot, iter::NonEmpty, union};
+use commonware_utils::{iter::NonEmpty, union};
 use rand_core::CryptoRng;
-use std::hash::Hash;
 
-/// Error that may be encountered when interacting with `aggregation`.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    // Proposal Errors
-    /// The proposal was canceled by the application
-    #[error("Application verify error: {0}")]
-    AppProposeCanceled(oneshot::error::RecvError),
-
-    // Epoch Errors
-    /// The specified validator is not a participant in the epoch
-    #[error("Epoch {0} has no validator {1}")]
-    UnknownValidator(Epoch, String),
-
-    // Peer Errors
-    /// The sender's public key doesn't match the expected key
-    #[error("Peer mismatch")]
-    PeerMismatch,
-
-    // Signature Errors
-    /// The acknowledgment signature is invalid
-    #[error("Invalid ack signature")]
-    InvalidAckSignature,
-
-    // Ignorable Message Errors
-    /// The acknowledgment's epoch is outside the accepted bounds
-    #[error("Invalid ack epoch {0} outside bounds {1} - {2}")]
-    AckEpochOutsideBounds(Epoch, Epoch, Epoch),
-    /// The acknowledgment's height is outside the accepted bounds
-    #[error("Non-useful ack height {0}")]
-    AckHeight(Height),
-    /// Duplicate acknowledgment for the same height
-    #[error("Duplicate ack from sender {0} for height {1}")]
-    AckDuplicate(String, Height),
-    /// The acknowledgement is for a height that already has a certificate
-    #[error("Ack for height {0} already has been certified")]
-    AckCertified(Height),
-    /// The epoch is unknown
-    #[error("Unknown epoch {0}")]
-    UnknownEpoch(Epoch),
-}
-
-impl Error {
-    /// Returns true if the error represents a blockable offense by a peer.
-    pub const fn blockable(&self) -> bool {
-        matches!(self, Self::PeerMismatch | Self::InvalidAckSignature)
-    }
-}
-
-/// Suffix used to identify an acknowledgment (ack) namespace for domain separation.
-/// Used when signing and verifying acks to prevent signature reuse across different message types.
+/// Separates checkpoint votes from other uses of the same signing key.
 const ACK_SUFFIX: &[u8] = b"_AGG_ACK";
 
-/// Returns a suffixed namespace for signing an ack.
-///
-/// This provides domain separation for signatures, preventing cross-protocol attacks
-/// by ensuring signatures for acks cannot be reused for other message types.
-#[inline]
-fn ack_namespace(namespace: &[u8]) -> Vec<u8> {
-    union(namespace, ACK_SUFFIX)
-}
-
-/// Namespace type for aggregation acknowledgments.
-///
-/// This type encapsulates the pre-computed namespace bytes used for signing and
-/// verifying acks.
+/// Signing namespace for checkpoint votes.
 #[derive(Clone, Debug)]
 pub struct Namespace(Vec<u8>);
 
 impl CertificateNamespace for Namespace {
     fn derive(namespace: &[u8]) -> Self {
-        Self(ack_namespace(namespace))
+        Self(union(namespace, ACK_SUFFIX))
     }
 }
 
-/// Item represents a single element being aggregated in the protocol.
-/// Each item has a unique height and contains a digest that validators sign.
+/// Validators sign the epoch, checkpoint index, and digest together.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Item<D: Digest> {
-    /// Sequential position of this item within the current epoch
+    /// Epoch whose scheme signs this item
+    pub epoch: Epoch,
+    /// Checkpoint index in the aggregated sequence
     pub height: Height,
     /// Cryptographic digest of the data being aggregated
     pub digest: D,
@@ -110,6 +49,7 @@ impl<D: Digest> Heightable for Item<D> {
 
 impl<D: Digest> Write for Item<D> {
     fn write(&self, writer: &mut impl BufMut) {
+        self.epoch.write(writer);
         self.height.write(writer);
         self.digest.write(writer);
     }
@@ -119,24 +59,28 @@ impl<D: Digest> Read for Item<D> {
     type Cfg = ();
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        let epoch = Epoch::read(reader)?;
         let height = Height::read(reader)?;
         let digest = D::read(reader)?;
-        Ok(Self { height, digest })
+        Ok(Self {
+            epoch,
+            height,
+            digest,
+        })
     }
 }
 
 impl<D: Digest> EncodeSize for Item<D> {
     fn encode_size(&self) -> usize {
-        self.height.encode_size() + self.digest.encode_size()
+        self.epoch.encode_size() + self.height.encode_size() + self.digest.encode_size()
     }
 }
 
 impl<D: Digest> MaxEncodeSize for Item<D> {
-    const MAX_ENCODE_SIZE: usize = Height::MAX_ENCODE_SIZE + D::SIZE;
+    const MAX_ENCODE_SIZE: usize = Epoch::MAX_ENCODE_SIZE + Height::MAX_ENCODE_SIZE + D::SIZE;
 }
 
-/// The signed message covers only the height and digest, intentionally excluding the epoch.
-/// See the [module docs](super#epoch-independent-signatures).
+/// The signed message is the encoded item, including its epoch.
 impl<D: Digest> Subject for &Item<D> {
     type Namespace = Namespace;
 
@@ -155,23 +99,22 @@ where
     D: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let epoch = u.arbitrary::<Epoch>()?;
         let height = u.arbitrary::<Height>()?;
         let digest = u.arbitrary::<D>()?;
-        Ok(Self { height, digest })
+        Ok(Self {
+            epoch,
+            height,
+            digest,
+        })
     }
 }
 
-/// Acknowledgment (ack) represents a validator's vote on an item.
-/// Multiple acks can be recovered into a certificate for consensus.
+/// A validator's signed vote for one item.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Ack<S: Scheme, D: Digest> {
     /// The item being acknowledged
     pub item: Item<D>,
-    /// The epoch in which this acknowledgment was created.
-    ///
-    /// Not part of the signed message: it selects the scheme used to verify the attestation and
-    /// assemble a certificate. See the [module docs](super#epoch-independent-signatures).
-    pub epoch: Epoch,
     /// Scheme-specific attestation material
     pub attestation: Attestation<S>,
 }
@@ -191,30 +134,23 @@ impl<S: Scheme, D: Digest> Ack<S, D> {
 
     /// Creates a new acknowledgment by signing an item with a validator's key.
     ///
-    /// The signature uses domain separation to prevent cross-protocol attacks. The epoch is
-    /// carried in the ack but is not part of the signed message. See the
-    /// [module docs](super#epoch-independent-signatures).
+    /// The signature uses domain separation to prevent cross-protocol attacks.
     ///
     /// # Determinism
     ///
     /// Signatures produced by this function are deterministic and safe for consensus.
-    pub fn sign(scheme: &S, epoch: Epoch, item: Item<D>) -> Option<Self>
+    pub fn sign(scheme: &S, item: Item<D>) -> Option<Self>
     where
         S: scheme::Scheme<D>,
     {
         let attestation = scheme.sign::<D>(&item)?;
-        Some(Self {
-            item,
-            epoch,
-            attestation,
-        })
+        Some(Self { item, attestation })
     }
 }
 
 impl<S: Scheme, D: Digest> Write for Ack<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         self.item.write(writer);
-        self.epoch.write(writer);
         self.attestation.write(writer);
     }
 }
@@ -224,25 +160,19 @@ impl<S: Scheme, D: Digest> Read for Ack<S, D> {
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let item = Item::read(reader)?;
-        let epoch = Epoch::read(reader)?;
         let attestation = Attestation::read(reader)?;
-        Ok(Self {
-            item,
-            epoch,
-            attestation,
-        })
+        Ok(Self { item, attestation })
     }
 }
 
 impl<S: Scheme, D: Digest> EncodeSize for Ack<S, D> {
     fn encode_size(&self) -> usize {
-        self.item.encode_size() + self.epoch.encode_size() + self.attestation.encode_size()
+        self.item.encode_size() + self.attestation.encode_size()
     }
 }
 
 impl<S: Scheme, D: Digest> MaxEncodeSize for Ack<S, D> {
-    const MAX_ENCODE_SIZE: usize =
-        Item::<D>::MAX_ENCODE_SIZE + Epoch::MAX_ENCODE_SIZE + Attestation::<S>::MAX_ENCODE_SIZE;
+    const MAX_ENCODE_SIZE: usize = Item::<D>::MAX_ENCODE_SIZE + Attestation::<S>::MAX_ENCODE_SIZE;
 }
 
 #[cfg(feature = "arbitrary")]
@@ -253,64 +183,8 @@ where
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
         let item = u.arbitrary::<Item<D>>()?;
-        let epoch = u.arbitrary::<Epoch>()?;
         let attestation = Attestation::arbitrary(u)?;
-        Ok(Self {
-            item,
-            epoch,
-            attestation,
-        })
-    }
-}
-
-/// Message exchanged between peers containing an acknowledgment and tip information.
-/// This combines a validator's vote with their view of consensus progress.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TipAck<S: Scheme, D: Digest> {
-    /// The peer's local view of the tip (the lowest height that is not yet confirmed).
-    pub tip: Height,
-
-    /// The peer's acknowledgement (vote) for an item.
-    pub ack: Ack<S, D>,
-}
-
-impl<S: Scheme, D: Digest> Write for TipAck<S, D> {
-    fn write(&self, writer: &mut impl BufMut) {
-        self.tip.write(writer);
-        self.ack.write(writer);
-    }
-}
-
-impl<S: Scheme, D: Digest> Read for TipAck<S, D> {
-    type Cfg = ();
-
-    fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let tip = Height::read(reader)?;
-        let ack = Ack::read(reader)?;
-        Ok(Self { tip, ack })
-    }
-}
-
-impl<S: Scheme, D: Digest> EncodeSize for TipAck<S, D> {
-    fn encode_size(&self) -> usize {
-        self.tip.encode_size() + self.ack.encode_size()
-    }
-}
-
-impl<S: Scheme, D: Digest> MaxEncodeSize for TipAck<S, D> {
-    const MAX_ENCODE_SIZE: usize = Height::MAX_ENCODE_SIZE + Ack::<S, D>::MAX_ENCODE_SIZE;
-}
-
-#[cfg(feature = "arbitrary")]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for TipAck<S, D>
-where
-    D: for<'a> arbitrary::Arbitrary<'a>,
-    Ack<S, D>: for<'a> arbitrary::Arbitrary<'a>,
-{
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let tip = u.arbitrary::<Height>()?;
-        let ack = u.arbitrary::<Ack<S, D>>()?;
-        Ok(Self { tip, ack })
+        Ok(Self { item, attestation })
     }
 }
 
@@ -324,7 +198,10 @@ pub struct Certificate<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> Certificate<S, D> {
-    /// Builds a certificate from non-empty acknowledgements for the first observed item.
+    /// Recovers a certificate for the first item represented by `acks`.
+    ///
+    /// The caller must verify each acknowledgment and supply distinct signers.
+    /// Votes for other items are ignored.
     pub fn from_acks<'a, I>(
         scheme: &S,
         acks: NonEmpty<I>,
@@ -334,11 +211,11 @@ impl<S: Scheme, D: Digest> Certificate<S, D> {
         S: scheme::Scheme<D>,
         I: Iterator<Item = &'a Ack<S, D>> + Send,
     {
-        let (first, acks) = acks.into_parts();
+        let (first, rest) = acks.into_parts();
         let item = first.item.clone();
         let attestations = NonEmpty::new(
             first.attestation.clone(),
-            acks.filter(|ack| ack.item == item)
+            rest.filter(|ack| ack.item == item)
                 .map(|ack| ack.attestation.clone()),
         );
         let certificate = scheme.assemble(attestations, strategy)?;
@@ -346,10 +223,11 @@ impl<S: Scheme, D: Digest> Certificate<S, D> {
         Ok(Self { item, certificate })
     }
 
-    /// Verifies the recovered certificate for the item.
-    pub fn verify<R>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
+    /// Verifies the signature on the enclosed item.
+    ///
+    /// The caller must check the expected epoch and height and supply the scheme for that epoch.
+    pub fn verify<R: CryptoRng>(&self, rng: &mut R, scheme: &S, strategy: &impl Strategy) -> bool
     where
-        R: CryptoRng,
         S: scheme::Scheme<D>,
     {
         scheme.verify_certificate::<_, D>(rng, &self.item, &self.certificate, strategy)
@@ -392,104 +270,13 @@ where
     }
 }
 
-/// Used as [Reporter::Activity](crate::Reporter::Activity) to report activities that occur during
-/// aggregation.
+/// The result of comparing verified votes with a local item.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Activity<S: Scheme, D: Digest> {
-    /// Received an ack from a participant.
-    Ack(Ack<S, D>),
-
-    /// Certified an [Item].
+    /// A quorum certified the local item.
     Certified(Certificate<S, D>),
-
-    /// Moved the tip to a new height.
-    Tip(Height),
-
-    /// The automaton's digest in the [Item] is not the one honest validators computed.
-    ///
-    /// Reported at most once per height in a run and never journaled. See
-    /// [Divergence](super#divergence) for when it is detected.
+    /// Local execution conflicts with another local result, a certificate, or more than `f` signers.
     Diverged(Item<D>),
-}
-
-/// An event the engine journals to restore its state when the node restarts.
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Debug)]
-pub(super) enum Journaled<S: Scheme, D: Digest> {
-    /// This node signed an ack.
-    Ack(Ack<S, D>),
-
-    /// Certified an [Item].
-    Certified(Certificate<S, D>),
-
-    /// Moved the tip to a new height.
-    Tip(Height),
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<S: Scheme, D: Digest> Write for Journaled<S, D> {
-    fn write(&self, writer: &mut impl BufMut) {
-        match self {
-            Self::Ack(ack) => {
-                0u8.write(writer);
-                ack.write(writer);
-            }
-            Self::Certified(certificate) => {
-                1u8.write(writer);
-                certificate.write(writer);
-            }
-            Self::Tip(height) => {
-                2u8.write(writer);
-                height.write(writer);
-            }
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<S: Scheme, D: Digest> Read for Journaled<S, D> {
-    type Cfg = <S::Certificate as Read>::Cfg;
-
-    fn read_cfg(reader: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
-        match u8::read(reader)? {
-            0 => Ok(Self::Ack(Ack::read(reader)?)),
-            1 => Ok(Self::Certified(Certificate::read_cfg(reader, cfg)?)),
-            2 => Ok(Self::Tip(Height::read(reader)?)),
-            _ => Err(CodecError::Invalid(
-                "consensus::aggregation::Journaled",
-                "Invalid type",
-            )),
-        }
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<S: Scheme, D: Digest> EncodeSize for Journaled<S, D> {
-    fn encode_size(&self) -> usize {
-        1 + match self {
-            Self::Ack(ack) => ack.encode_size(),
-            Self::Certified(certificate) => certificate.encode_size(),
-            Self::Tip(height) => height.encode_size(),
-        }
-    }
-}
-
-#[cfg(all(feature = "arbitrary", not(target_arch = "wasm32")))]
-impl<S: Scheme, D: Digest> arbitrary::Arbitrary<'_> for Journaled<S, D>
-where
-    D: for<'a> arbitrary::Arbitrary<'a>,
-    Ack<S, D>: for<'a> arbitrary::Arbitrary<'a>,
-    Certificate<S, D>: for<'a> arbitrary::Arbitrary<'a>,
-{
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let choice = u.int_in_range(0..=2)?;
-        match choice {
-            0 => Ok(Self::Ack(u.arbitrary::<Ack<S, D>>()?)),
-            1 => Ok(Self::Certified(u.arbitrary::<Certificate<S, D>>()?)),
-            2 => Ok(Self::Tip(u.arbitrary::<Height>()?)),
-            _ => unreachable!(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -498,26 +285,18 @@ mod tests {
     use crate::aggregation::scheme::{
         Scheme, bls12381_multisig, bls12381_threshold, ed25519, secp256r1,
     };
-    use bytes::BytesMut;
-    use commonware_codec::{Decode, DecodeExt, Encode};
+    use commonware_codec::{Decode as _, DecodeExt, Encode};
     use commonware_cryptography::{
         Hasher, Sha256,
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::mocks::Fixture,
     };
     use commonware_parallel::Sequential;
-    use commonware_utils::{N3f1, TestRng, non_empty, ordered::Quorum, test_rng};
+    use commonware_utils::{TestRng, non_empty, ordered::Quorum as _, test_rng};
 
-    const NAMESPACE: &[u8] = b"test";
+    const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_AGGREGATION_CODEC_TEST";
 
     type Sha256Digest = <Sha256 as Hasher>::Digest;
-
-    #[test]
-    fn test_ack_namespace() {
-        let namespace = b"test_namespace";
-        let expected = [namespace, ACK_SUFFIX].concat();
-        assert_eq!(ack_namespace(namespace), expected);
-    }
 
     fn codec<S, F>(fixture: F)
     where
@@ -528,98 +307,51 @@ mod tests {
         let fixture = fixture(&mut rng, NAMESPACE, 4);
         let schemes = &fixture.schemes;
         let item = Item {
+            epoch: Epoch::new(1),
             height: Height::new(100),
             digest: Sha256::hash(&[b"test_item"]),
         };
 
-        // Test Item codec
         let restored_item = Item::decode(item.encode()).unwrap();
         assert_eq!(item, restored_item);
+        assert_eq!(item.height(), Height::new(100));
 
-        // Test Ack creation and codec
-        let ack = Ack::sign(&schemes[0], Epoch::new(1), item.clone()).unwrap();
-        let cfg = schemes[0].certificate_codec_config();
-        let encoded_ack = ack.encode();
-        let restored_ack: Ack<S, Sha256Digest> = Ack::decode(encoded_ack).unwrap();
-
-        // Verify the restored ack
+        let ack = Ack::sign(&schemes[0], item.clone()).unwrap();
+        let restored_ack: Ack<S, Sha256Digest> = Ack::decode(ack.encode()).unwrap();
         assert_eq!(restored_ack.item, item);
-        assert_eq!(restored_ack.epoch, Epoch::new(1));
         assert!(restored_ack.verify(&mut rng, &schemes[0], &Sequential));
 
-        // Test TipAck codec
-        let tip_ack = TipAck {
-            ack: ack.clone(),
-            tip: Height::new(42),
-        };
-        let encoded_tip_ack = tip_ack.encode();
-        let restored_tip_ack: TipAck<S, Sha256Digest> = TipAck::decode(encoded_tip_ack).unwrap();
-        assert_eq!(restored_tip_ack.tip, Height::new(42));
-        assert_eq!(restored_tip_ack.ack.item, item);
-        assert_eq!(restored_tip_ack.ack.epoch, Epoch::new(1));
-
-        // Round-trip a journaled Ack
-        let journaled_ack = Journaled::Ack(ack);
-        let encoded_journaled = journaled_ack.encode();
-        let restored_journaled_ack: Journaled<S, Sha256Digest> =
-            Journaled::decode_cfg(encoded_journaled, &cfg).unwrap();
-        if let Journaled::Ack(restored) = restored_journaled_ack {
-            assert_eq!(restored.item, item);
-            assert_eq!(restored.epoch, Epoch::new(1));
-        } else {
-            panic!("Expected Journaled::Ack");
-        }
-
-        // Round-trip a journaled Certified
-        // Collect enough acks for a certificate
-        let expected = schemes[0].participants().quorum::<N3f1>();
-        let expected_count = usize::try_from(expected).expect("quorum exceeds usize::MAX");
+        let expected = schemes[0].participants().quorum::<S::Faults>();
         let acks: Vec<_> = schemes
             .iter()
-            .take(expected_count)
-            .filter_map(|scheme| Ack::sign(scheme, Epoch::new(1), item.clone()))
+            .take(usize::try_from(expected).unwrap())
+            .filter_map(|scheme| Ack::sign(scheme, item.clone()))
             .collect();
 
-        // A non-empty sub-quorum still reports the exact shortfall.
         let insufficient = &acks[..acks.len() - 1];
         let found = u32::try_from(insufficient.len()).expect("ack count exceeds u32::MAX");
         assert!(matches!(
-            Certificate::from_acks(
-                &schemes[0],
-                non_empty![@insufficient],
-                &Sequential,
-            ),
+            Certificate::from_acks(&schemes[0], non_empty![@insufficient], &Sequential),
             Err(AssemblyError::InsufficientAttestations(
                 actual_expected,
-                actual_found
+                actual_found,
             )) if actual_expected == expected && actual_found == found
         ));
 
         let certificate =
             Certificate::from_acks(&schemes[0], non_empty![@acks.iter()], &Sequential).unwrap();
-        assert!(certificate.verify(&mut rng, &schemes[0], &Sequential));
+        let decoded = Certificate::<S, Sha256Digest>::decode_cfg(
+            certificate.encode(),
+            &schemes[0].certificate_codec_config(),
+        )
+        .unwrap();
+        assert_eq!(decoded.item, item);
+        assert_eq!(decoded.encode(), certificate.encode());
+        assert!(decoded.verify(&mut rng, &schemes[0], &Sequential));
 
-        let journaled_certified = Journaled::Certified(certificate.clone());
-        let encoded_certified = journaled_certified.encode();
-        let restored_journaled_certified: Journaled<S, Sha256Digest> =
-            Journaled::decode_cfg(encoded_certified, &cfg).unwrap();
-        if let Journaled::Certified(restored) = restored_journaled_certified {
-            assert_eq!(restored.item, item);
-            assert!(restored.verify(&mut rng, &schemes[0], &Sequential));
-        } else {
-            panic!("Expected Journaled::Certified");
-        }
-
-        // Round-trip a journaled Tip
-        let journaled_tip: Journaled<S, Sha256Digest> = Journaled::Tip(Height::new(123));
-        let encoded_tip = journaled_tip.encode();
-        let restored_journaled_tip: Journaled<S, Sha256Digest> =
-            Journaled::decode_cfg(encoded_tip, &cfg).unwrap();
-        if let Journaled::Tip(height) = restored_journaled_tip {
-            assert_eq!(height, Height::new(123));
-        } else {
-            panic!("Expected Journaled::Tip");
-        }
+        let mut relabeled = decoded;
+        relabeled.item.epoch = Epoch::new(2);
+        assert!(!relabeled.verify(&mut rng, &schemes[0], &Sequential));
     }
 
     #[test]
@@ -630,36 +362,6 @@ mod tests {
         codec(bls12381_multisig::fixture::<MinSig, _>);
         codec(bls12381_threshold::fixture::<MinPk, _>);
         codec(bls12381_threshold::fixture::<MinSig, _>);
-    }
-
-    fn journaled_invalid_enum<S, F>(fixture: F)
-    where
-        S: Scheme<Sha256Digest>,
-        F: FnOnce(&mut TestRng, &[u8], u32) -> Fixture<S>,
-    {
-        let fixture = fixture(&mut test_rng(), NAMESPACE, 4);
-        let mut buf = BytesMut::new();
-        3u8.write(&mut buf); // Invalid discriminant
-
-        let cfg = fixture.schemes[0].certificate_codec_config();
-        let result = Journaled::<S, Sha256Digest>::read_cfg(&mut buf, &cfg);
-        assert!(matches!(
-            result,
-            Err(CodecError::Invalid(
-                "consensus::aggregation::Journaled",
-                "Invalid type"
-            ))
-        ));
-    }
-
-    #[test]
-    fn test_journaled_invalid_enum() {
-        journaled_invalid_enum(ed25519::fixture);
-        journaled_invalid_enum(secp256r1::fixture);
-        journaled_invalid_enum(bls12381_multisig::fixture::<MinPk, _>);
-        journaled_invalid_enum(bls12381_multisig::fixture::<MinSig, _>);
-        journaled_invalid_enum(bls12381_threshold::fixture::<MinPk, _>);
-        journaled_invalid_enum(bls12381_threshold::fixture::<MinSig, _>);
     }
 
     #[cfg(feature = "arbitrary")]
@@ -674,9 +376,7 @@ mod tests {
         commonware_conformance::conformance_tests! {
             CodecConformance<Item<Sha256Digest>>,
             CodecConformance<Ack<Scheme, Sha256Digest>>,
-            CodecConformance<TipAck<Scheme, Sha256Digest>>,
             CodecConformance<Certificate<Scheme, Sha256Digest>>,
-            CodecConformance<Journaled<Scheme, Sha256Digest>>,
         }
     }
 }

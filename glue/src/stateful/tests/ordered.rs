@@ -1111,12 +1111,13 @@ fn certificate(
 ) -> Certificate<ed25519::Scheme, Digest> {
     let Fixture { schemes, .. } = ed25519::fixture(context, b"ordered-checkpoints", 4);
     let item = Item {
+        epoch: Epoch::zero(),
         height: Height::zero(),
         digest,
     };
     let acks = schemes[..3]
         .iter()
-        .map(|scheme| Ack::sign(scheme, Epoch::zero(), item.clone()).unwrap())
+        .map(|scheme| Ack::sign(scheme, item.clone()).unwrap())
         .collect::<Vec<_>>();
     Certificate::from_acks(&schemes[0], non_empty![@acks.iter()], &Sequential).unwrap()
 }

@@ -54,25 +54,29 @@
 //!
 //! # Checkpoints
 //!
-//! [`Checkpoints`] connects the executed chain to [`aggregation`], which certifies the digest of
-//! every `interval`-th block with the validators' signatures. A certificate lets a node that
-//! state-syncs trust a block, and the state it commits to, without executing the chain below it.
-//! The executor keeps the newest certified block, and the inputs after it, from being pruned, and
-//! halts once a checkpoint certifies a block it did not execute, or once more validators than can
-//! be faulty sign one. It prunes nothing before a checkpoint is certified, so a node must run
-//! aggregation over its executed chain to bound its storage and to serve peers that state-sync.
+//! [`CheckpointDriver`] collects votes for a bounded window of checkpoints. The first
+//! checkpoint covers the first `interval` blocks. Each subsequent checkpoint covers another
+//! `interval` blocks and commits to the earlier blocks through the parent digest.
+//!
+//! The executor checks a certificate against the block it executed or installed through state
+//! sync. It syncs the block and proof before [`Checkpoints`] publishes the new checkpoint.
+//! Peers can use a newer proof to catch up even if an earlier checkpoint never certified.
+//! The executor prunes only below both the applied block and the newest matched checkpoint.
+//! For a checkpoint under collection, it halts if a certificate conflicts with local execution
+//! or more than `f` distinct signers disagree with the executed digest. Run one driver per
+//! executor and share its [`Checkpoints`] with the probe.
 //!
 //! # State Sync
 //!
 //! An executor configured with [`Start::Checkpoint`] and an empty chain executes nothing until it
-//! has a base. It waits for a block a checkpoint certifies, offered through [`Mailbox::sync_to`],
-//! durably persists it as its target, and has the application sync its state to it through
+//! has a base. [`probe::join`](fn@probe::join) offers a certified block and its proof. The executor persists
+//! both as its target and asks the application to sync its state to the block through
 //! [`Execute::sync`]. Newer offers move the target forward while the sync runs. The block the sync
 //! reaches becomes the base: the executor archives it as applied, acknowledges every input at or
 //! below it without executing them, and executes the inputs after it.
 //!
 //! [`probe`] finds the newest certified block, and floors to resume marshal from, among the
-//! validators, and [`probe::join`] installs a floor and keeps offering newer blocks while the sync
+//! validators, and [`probe::join`](fn@probe::join) installs a floor and keeps offering newer blocks while the sync
 //! runs. Marshal must resume the stream at or below the first target so that no input after the
 //! base is missing: install marshal's floor before offering the first target, and not again, even
 //! after a restart that resumes the sync. Marshal's jump to the installed floor may reach the
@@ -86,7 +90,6 @@
 //! arrive therefore lets marshal follow the newest checkpoint for as long as the sync runs. A
 //! crash during the sync resumes it toward the newest persisted target.
 //!
-//! [`aggregation`]: commonware_consensus::aggregation
 //! [`Finalized`]: commonware_consensus::marshal::Finalized
 //! [`Ledger`]: commonware_consensus::marshal::Ledger
 //! [`Linear`]: commonware_consensus::marshal::Linear
@@ -104,6 +107,8 @@ mod actor;
 pub use actor::{Config, Executor, Halt, Start};
 mod checkpoints;
 pub use checkpoints::Checkpoints;
+mod driver;
+pub use driver::{CheckpointDriver, Config as CheckpointConfig};
 mod mailbox;
 pub use mailbox::{Inbox, Mailbox, Stopped};
 pub mod probe;

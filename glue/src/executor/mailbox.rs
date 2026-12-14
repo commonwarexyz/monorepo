@@ -1,5 +1,6 @@
 //! Ingress for the engine's marshal and the executed chain for consumers.
 
+use bytes::Bytes;
 use commonware_actor::{
     Feedback,
     mailbox::{Policy, Sender},
@@ -45,6 +46,22 @@ impl<I: Block> Policy for Final<I> {
     }
 }
 
+/// A verified certificate awaiting a match against local execution.
+pub(super) struct Certified<B: Digestible> {
+    pub digest: B::Digest,
+    pub proof: Bytes,
+    pub publish: Subscriber<B>,
+}
+
+/// Verifies and publishes a matched proof recovered from the archive.
+pub(super) type Recover<B> = Box<dyn FnMut(&Digested<B>, Bytes) + Send>;
+
+/// Registers the driver to recover the durable checkpoint and any later sync targets.
+pub(super) struct Restore<B: Digestible> {
+    pub response: oneshot::Sender<()>,
+    pub recover: Recover<B>,
+}
+
 /// A request to the executor.
 pub(super) enum Message<B: Digestible> {
     /// Returns the executed block at `height`, if retained.
@@ -60,8 +77,13 @@ pub(super) enum Message<B: Digestible> {
     },
     /// Allows pruning executed blocks, and the inputs they executed, below `below`.
     Prune { below: Height },
-    /// A checkpoint certified `digest` as the block at `height`.
-    Certified { height: Height, digest: B::Digest },
+    /// A checkpoint certifies a block at `height`.
+    Certified {
+        height: Height,
+        certificate: Certified<B>,
+    },
+    /// Waits for installation and returns the newest durable block and proof.
+    Restore(Restore<B>),
     /// More validators than can be faulty signed a block other than the executed one at
     /// `height`.
     Diverged { height: Height },
@@ -69,6 +91,7 @@ pub(super) enum Message<B: Digestible> {
     /// the chain still has no base.
     Target {
         block: Digested<B>,
+        proof: Option<Bytes>,
         response: oneshot::Sender<bool>,
     },
     /// Answers whether the chain has neither a base nor a state sync target.
@@ -201,9 +224,20 @@ impl<B: Block> Mailbox<B> {
             .enqueue(Message::Subscribe { height, subscriber });
     }
 
-    /// Reports that a checkpoint certified `digest` as the block at `height`.
-    pub(super) fn certified(&self, height: Height, digest: B::Digest) -> Feedback {
-        self.sender.enqueue(Message::Certified { height, digest })
+    /// Reports a verified checkpoint for the block at `height`.
+    pub(super) fn certified(&self, height: Height, certificate: Certified<B>) -> Feedback {
+        self.sender.enqueue(Message::Certified {
+            height,
+            certificate,
+        })
+    }
+
+    pub(super) async fn restore(&self, recover: Recover<B>) -> Result<(), Stopped> {
+        let (response, receiver) = oneshot::channel();
+        let _ = self
+            .sender
+            .enqueue(Message::Restore(Restore { response, recover }));
+        receiver.await.map_err(|_| Stopped)
     }
 
     /// Reports that more validators than can be faulty signed another block at `height`.
@@ -216,9 +250,25 @@ impl<B: Block> Mailbox<B> {
     ///
     /// Only offers above the current target move it, and the executor trusts that the certificate
     /// was verified. Returns whether the chain still has no base, which is when offers matter.
+    ///
+    /// This offer carries only the block. Use [`probe::join`](fn@super::probe::join) to retain its certificate
+    /// so the executor can serve the checkpoint and prune earlier blocks after installation.
     pub async fn sync_to(&self, block: Digested<B>) -> bool {
+        self.offer(block, None).await
+    }
+
+    /// Offers a verified sync target with its encoded checkpoint certificate.
+    pub(super) async fn sync_to_with_proof(&self, block: Digested<B>, proof: Bytes) -> bool {
+        self.offer(block, Some(proof)).await
+    }
+
+    async fn offer(&self, block: Digested<B>, proof: Option<Bytes>) -> bool {
         let (response, receiver) = oneshot::channel();
-        let _ = self.sender.enqueue(Message::Target { block, response });
+        let _ = self.sender.enqueue(Message::Target {
+            block,
+            proof,
+            response,
+        });
         receiver.await.unwrap_or(false)
     }
 

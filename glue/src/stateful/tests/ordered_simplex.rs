@@ -44,7 +44,7 @@ use commonware_consensus::{
         scheme::ed25519 as simplex_ed25519,
         types::Context as Producing,
     },
-    types::{Epoch, EpochDelta, FixedEpocher, Height, HeightDelta, ViewDelta},
+    types::{Epoch, FixedEpocher, Height, ViewDelta},
 };
 use commonware_cryptography::{
     Digest as _, Digested, Digestible, Hasher as _, Sha256,
@@ -432,29 +432,18 @@ impl Cluster {
         )
         .expect("validator is a participant");
         let checkpoints = Checkpoints::<CheckpointScheme, State>::new(chain.clone(), INTERVAL);
-        let aggregation = aggregation::Engine::new(
-            context.child("aggregation"),
-            aggregation::Config {
-                monitor: checkpoints.clone(),
-                provider: ConstantProvider::new(checkpoint_scheme.clone()),
-                automaton: checkpoints.clone(),
-                reporter: checkpoints.clone(),
+        let driver = executor::CheckpointDriver::new(
+            context.child("checkpoints"),
+            executor::CheckpointConfig {
+                checkpoints: checkpoints.clone(),
+                scheme: checkpoint_scheme.clone(),
                 blocker: control.clone(),
-                priority_acks: false,
-                rebroadcast_timeout: NZDuration!(Duration::from_millis(500)),
-                epoch_bounds: (EpochDelta::zero(), EpochDelta::zero()),
+                retry_timeout: NZDuration!(Duration::from_millis(500)),
                 window: NZU64!(8),
-                activity_timeout: HeightDelta::new(64),
-                journal_partition: format!("{prefix}_aggregation"),
-                journal_write_buffer: NZUsize!(4_096),
-                journal_replay_buffer: NZUsize!(4_096),
-                journal_heights_per_section: NZU64!(8),
-                journal_compression: None,
-                journal_page_cache: page_cache.clone(),
                 strategy: Sequential,
             },
         );
-        handles.push(aggregation.start(channel(AGGREGATION)));
+        handles.push(driver.start(channel(AGGREGATION)));
 
         // Every validator serves its newest checkpoint; a joining one also samples its peers'.
         let (probe, sampler) = Probe::new(probe::Config {

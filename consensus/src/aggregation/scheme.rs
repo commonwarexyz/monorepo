@@ -23,20 +23,9 @@ use commonware_cryptography::{Digest, certificate};
 /// This trait binds a [`certificate::Scheme`] to the [`Item`] subject type. It is automatically
 /// implemented for any compatible scheme.
 ///
-/// # Fault model
-///
-/// The scheme's fault model sets aggregation's thresholds: a quorum of acknowledgements certifies
-/// an item, `max_faults + 1` validators reporting a tip make it safe to adopt, and
-/// `max_faults + 1` signers of one epoch acknowledging another digest diverge a height (see
-/// [Divergence](super#divergence)). The engine panics unless each epoch's committee of `n` has
-/// `max_faults < quorum <= n - max_faults`, so a quorum contains an honest signer and honest
-/// validators alone can certify.
-///
-/// A certified digest is then one an honest validator computed. If honest validators agree on
-/// each height's digest, as for the state roots of a deterministic replicated execution, a
-/// height has at most one certified digest even when quorums do not intersect in an honest
-/// signer, such as `2f + 1` of `5f + 1`. With such a model, an honest automaton that returns
-/// different digests for one height, including across restarts, may see two certified.
+/// The fault model sets the quorum and the number of faulty signers the committee tolerates.
+/// A quorum must include an honest signer. If honest signers agree on the digest, even
+/// quorums without honest intersection certify the same item.
 ///
 /// For [`bls12381_threshold`], the model also sets the degree of the group polynomial, so a DKG
 /// over it needs `2 * max_faults < quorum` (see [`Faults::quorum`]).

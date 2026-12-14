@@ -23,11 +23,9 @@
 //!
 //! # Caveats
 //!
-//! Aggregation signatures do not cover the epoch, so a checkpoint certificate verifies under
-//! every epoch that shares its nullification identity. A reshare keeps that identity, so this is
-//! every epoch of the deployment. And because a quorum is only `2f + 1`, a bug that makes `f + 1`
-//! honest validators compute the same wrong digest, together with `f` faulty ones, certifies that
-//! digest, where an `n - f` quorum would need `3f + 1` of them.
+//! Signatures bind the epoch even when a reshare preserves the nullification identity.
+//! A bug that makes `f + 1` honest validators compute the same wrong digest lets them and
+//! `f` faulty validators certify it. An `n - f` quorum would need `3f + 1` honest validators.
 
 use crate::{
     aggregation::types::{Item, Namespace},
@@ -88,12 +86,13 @@ mod tests {
             .map(|signer| checkpoint(signer, NAMESPACE))
             .collect::<Vec<_>>();
         let item = Item {
+            epoch: Epoch::new(1),
             height: Height::new(9),
             digest: Sha256::hash(&[b"state root"]),
         };
         let acks = schemes
             .iter()
-            .map(|scheme| Ack::sign(scheme, Epoch::zero(), item.clone()).unwrap())
+            .map(|scheme| Ack::sign(scheme, item.clone()).unwrap())
             .collect::<Vec<_>>();
 
         // Of six validators, 2f + 1 = 3 certify and two do not.
@@ -113,6 +112,9 @@ mod tests {
         let identity = nullification_identity(&committee.verifier);
         let observer = Scheme::<_, V>::certificate_verifier(NAMESPACE, identity);
         assert!(certificate.verify(&mut test_rng(), &observer, &Sequential));
+        let mut relabeled = certificate.clone();
+        relabeled.item.epoch = Epoch::new(2);
+        assert!(!relabeled.verify(&mut test_rng(), &observer, &Sequential));
         let other = Scheme::<_, V>::certificate_verifier(b"other", identity);
         assert!(!certificate.verify(&mut test_rng(), &other, &Sequential));
     }

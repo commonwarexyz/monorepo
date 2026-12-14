@@ -6,7 +6,7 @@ use super::{
     mailbox::Message,
     wire,
 };
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use commonware_actor::mailbox as actor_mailbox;
 use commonware_codec::{
     Buf, Decode as _, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt as _, Write,
@@ -174,6 +174,10 @@ impl Source for Fixed {
     type Block = Executed;
     type Floor = Floor;
 
+    fn epoch(&self) -> Epoch {
+        Epoch::zero()
+    }
+
     fn interval(&self) -> NonZeroU64 {
         NZU64!(INTERVAL)
     }
@@ -291,18 +295,29 @@ impl Validators {
         value: u64,
         floor: Option<u64>,
     ) -> TestCheckpoint {
+        self.checkpoint_in_epoch(Epoch::zero(), checkpoint, value, floor)
+    }
+
+    fn checkpoint_in_epoch(
+        &self,
+        epoch: Epoch,
+        checkpoint: u64,
+        value: u64,
+        floor: Option<u64>,
+    ) -> TestCheckpoint {
         let block = digested(Executed {
             height: Height::new((checkpoint + 1) * INTERVAL - 1),
             value,
         });
         let item = Item {
+            epoch,
             height: Height::new(checkpoint),
             digest: block.digest(),
         };
         let acks = self
             .schemes
             .iter()
-            .map(|scheme| Ack::sign(scheme, Epoch::zero(), item.clone()).unwrap())
+            .map(|scheme| Ack::sign(scheme, item.clone()).unwrap())
             .collect::<Vec<_>>();
         TestCheckpoint {
             certificate: Certificate::from_acks(
@@ -362,12 +377,14 @@ fn samples_the_newest_checkpoint_among_f_plus_one_validators() {
 }
 
 #[test]
-fn a_sample_waits_for_enough_validators() {
+fn a_sample_waits_for_enough_validators_in_the_expected_epoch() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
         let validators = Validators::start(&mut context, 4).await;
         validators.sources[1].set(validators.checkpoint(1, 10, None));
 
-        // One reply is not enough, so the sample asks again until a second validator answers.
+        // The same committee certified a newer checkpoint in a different epoch.
+        // Only the two replies from the current epoch can complete this sample.
+        validators.sources[2].set(validators.checkpoint_in_epoch(Epoch::new(1), 5, 50, None));
         let sample = validators.sampler.sample();
         let second = async {
             context.sleep(Duration::from_millis(250)).await;
@@ -791,7 +808,13 @@ impl Chain<Executed> for TestChain {
         *self.based.lock() || !self.stalled.contains(&index.get())
     }
 
-    async fn sync_to(&self, block: Digested<Executed>) -> bool {
+    async fn sync_to(&self, block: Digested<Executed>, proof: Bytes) -> bool {
+        let certificate = Certificate::<ed25519::Scheme, Digest>::decode_cfg(proof, &4).unwrap();
+        assert_eq!(certificate.item.digest, block.digest());
+        assert_eq!(
+            (certificate.item.height.get() + 1) * INTERVAL - 1,
+            block.height().get()
+        );
         self.offered.lock().push(block.inner().height.get());
         !*self.based.lock()
     }
@@ -813,12 +836,13 @@ async fn join_with(
                 value: checkpoint,
             });
             let item = Item {
+                epoch: Epoch::zero(),
                 height: Height::new(checkpoint),
                 digest: block.digest(),
             };
             let acks = schemes
                 .iter()
-                .map(|scheme| Ack::sign(scheme, Epoch::zero(), item.clone()).unwrap())
+                .map(|scheme| Ack::sign(scheme, item.clone()).unwrap())
                 .collect::<Vec<_>>();
             Sampled {
                 certificate: Certificate::from_acks(

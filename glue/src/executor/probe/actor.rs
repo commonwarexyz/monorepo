@@ -316,6 +316,10 @@ where
         match message {
             wire::Message::Request => self.serve(peer, sender, source),
             wire::Message::Response(response) => {
+                if response.certificate.item.epoch != source.epoch() {
+                    self.replies_ignored.inc();
+                    return;
+                }
                 match Self::validate(response, interval, &self.strategy).await {
                     Ok(checkpoint) => {
                         self.sample.reserve(peer.clone());
