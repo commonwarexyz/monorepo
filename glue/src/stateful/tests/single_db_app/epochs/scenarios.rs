@@ -221,7 +221,7 @@ impl Simulation {
     fn verify_proof(&self, height: u64, digest: Digest, proof: &Proof) {
         // Bind the certificate to the expected block and epoch.
         assert_eq!(proof.proposal.payload, digest);
-        let epoch = height / EPOCH_SIZE.get();
+        let epoch = height / EPOCH_SIZE;
         assert_eq!(proof.round().epoch(), Epoch::new(epoch));
 
         // Verify independently of the provider installed in this node.
