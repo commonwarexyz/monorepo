@@ -232,15 +232,15 @@ impl<S: Scheme, D: Digest> EncodeSize for ClosingReport<S, D> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::{
         multimmit::{
-            mocks::{Bls, Committee},
-            types::{Context, PathLimits},
+            epoch::tests::payment_committee, mocks::Bls, scheme::bls12381::Aggregate,
+            types::Context,
         },
-        types::{Epoch, Participant},
+        types::Epoch,
     };
     use bytes::Bytes;
     use commonware_codec::{Decode, Encode};
@@ -248,14 +248,11 @@ mod tests {
         Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
     };
 
-    type S = Bls<MinPk>;
+    type S = Bls<MinPk, Aggregate>;
 
     #[test]
     fn closing_report_codec_round_trips_and_rejects_malformed_inputs() {
-        let committee = Committee::<S>::builder(8, 6)
-            .producers(vec![Participant::new(0), Participant::new(1)])
-            .limits(PathLimits::new(0, 0).with_pipeline_window(2).unwrap())
-            .build();
+        let committee = payment_committee::<S>(8, 2);
         let codec = committee.codec();
         let tip0 = committee.config.genesis().tips()[0];
         let header0 = Context::new(

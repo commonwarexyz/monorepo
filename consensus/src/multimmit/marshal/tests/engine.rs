@@ -149,9 +149,12 @@ async fn selected_after_departure(
         .build();
     let opening: Protocol<D> = template
         .config
-        .open_successor(&[None, None], std::slice::from_ref(&candidate), |q| {
-            q.tail_len() == 2
-        })
+        .open_successor(
+            &[None, None],
+            crate::multimmit::epoch::PriorParticipation::fresh(PARTICIPANTS as usize),
+            std::slice::from_ref(&candidate),
+            |q| q.tail_len() == 2,
+        )
         .unwrap();
     configure(&mut committee, opening.clone());
     let opening_context = context.child("opening");

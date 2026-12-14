@@ -82,6 +82,8 @@ pub use config::{Config, ConfigError, Limits};
 pub use input::Bridge;
 pub use mailbox::Mailbox;
 pub use relay::Relay;
+#[cfg(test)]
+pub(crate) use service::ordering_commitment;
 pub use service::{OpenError, Service, ServiceHandle, open};
 pub use types::{
     Custody, Error, Failure, Floor, LqcVerifier, MarshalProgress, OutputIndex, Update,

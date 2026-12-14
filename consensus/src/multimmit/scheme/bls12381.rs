@@ -28,11 +28,12 @@
 //! sharings, and a certificate verifier holds only the group identities. A certificate verifier
 //! checks ordinary signatures and complete certificates but cannot check or recover shares.
 
-use super::{Available, DaSubject, Error, Generic, Marker, RoleDigest};
+use super::{Available, DaSubject, Error, Generic, Marker, RoleDigest, generic::commit_suite_keys};
 use crate::multimmit::{config::Parameters, faults::MultimmitFaults as _};
 use bytes::BytesMut;
-use commonware_codec::{Read, Write as _};
+use commonware_codec::{Encode, Read, Write as _};
 use commonware_cryptography::{
+    Hasher as _, Sha256,
     bls12381::{
         certificate::{multisig, threshold},
         primitives::{
@@ -126,6 +127,10 @@ pub trait DaRole: Copy + fmt::Debug + Default + Eq + Hash + Send + Sync + 'stati
         participants: usize,
     ) -> <<Self::Da<P, V> as Verifier>::Certificate as Read>::Cfg;
 
+    /// Stable protocol identifier for this DA role.
+    #[doc(hidden)]
+    const SUITE_TAG: &'static [u8];
+
     /// Returns how many signers a certificate aggregates, or `None` when it does not reveal them.
     #[doc(hidden)]
     fn signers<P: Array, V: Variant>(
@@ -137,6 +142,8 @@ impl DaRole for Threshold {
     type Da<P: Array, V: Variant> = da::Scheme<P, V>;
     type DaVerifier<P: Array, V: Variant> = da::CertificateVerifier<V>;
 
+    const SUITE_TAG: &'static [u8] = b"threshold";
+
     fn certificate_config<P: Array, V: Variant>(_: usize) {}
 
     fn signers<P: Array, V: Variant>(_: &threshold::Certificate<V>) -> Option<usize> {
@@ -147,6 +154,8 @@ impl DaRole for Threshold {
 impl DaRole for Aggregate {
     type Da<P: Array, V: Variant> = da_aggregate::Scheme<P, V>;
     type DaVerifier<P: Array, V: Variant> = da_aggregate::Scheme<P, V>;
+
+    const SUITE_TAG: &'static [u8] = b"aggregate";
 
     fn certificate_config<P: Array, V: Variant>(participants: usize) -> usize {
         participants
@@ -215,6 +224,16 @@ impl<P: Array, V: Variant, R: DaRole> super::Scheme for Scheme<P, V, R> {
     ) -> Option<usize> {
         R::signers::<P, V>(certificate)
     }
+
+    fn write_suite_id(hasher: &mut Sha256) {
+        hasher
+            .update(b"bls12381")
+            .update(&[0u8])
+            .update(R::SUITE_TAG)
+            .update(&[0u8])
+            .update(&(V::MESSAGE.len() as u64).to_be_bytes())
+            .update(V::MESSAGE);
+    }
 }
 
 /// The local participant's secret key material under the [`Threshold`] DA role.
@@ -267,6 +286,11 @@ impl<P: Array, V: Variant> Scheme<P, V, Threshold> {
             &da,
             &nullification,
         )?;
+        let suite_keys = commit_suite_keys::<Self, _, _, _>(
+            roster.participants.keys().iter(),
+            roster.participants.values().iter().map(Encode::encode),
+            [da.public().encode(), nullification.public().encode()],
+        );
         let namespace = parameters.namespace();
         let identities = roster.participants.keys().clone();
         let ordinary = ordinary::Scheme::signer(namespace, roster.participants, keys.ordinary)
@@ -276,7 +300,7 @@ impl<P: Array, V: Variant> Scheme<P, V, Threshold> {
         let nullify =
             nullify::Scheme::signer(namespace, identities, nullification, keys.nullification)
                 .ok_or(Error::Share)?;
-        Generic::new(parameters, ordinary, da, nullify)
+        Generic::new(parameters, ordinary, da, nullify, suite_keys)
     }
 
     /// Creates a verifier with the ordinary key roster and both public threshold sharings.
@@ -291,12 +315,17 @@ impl<P: Array, V: Variant> Scheme<P, V, Threshold> {
     ) -> Result<Generic<Self>, Error> {
         roster.ensure_namespace(parameters)?;
         validate_sharings(parameters, &da, &nullification)?;
+        let suite_keys = commit_suite_keys::<Self, _, _, _>(
+            roster.participants.keys().iter(),
+            roster.participants.values().iter().map(Encode::encode),
+            [da.public().encode(), nullification.public().encode()],
+        );
         let namespace = parameters.namespace();
         let identities = roster.participants.keys().clone();
         let ordinary = ordinary::Scheme::verifier(namespace, roster.participants);
         let da = da::Scheme::verifier(namespace, identities.clone(), da);
         let nullify = nullify::Scheme::verifier(namespace, identities, nullification);
-        Generic::new(parameters, ordinary, da, nullify)
+        Generic::new(parameters, ordinary, da, nullify, suite_keys)
     }
 
     /// Creates a verifier for complete certificates without retaining public threshold sharings.
@@ -311,11 +340,16 @@ impl<P: Array, V: Variant> Scheme<P, V, Threshold> {
     ) -> Result<Generic<Self>, Error> {
         roster.ensure_namespace(parameters)?;
         validate_identities::<V>(&da_identity, &nullification_identity)?;
+        let suite_keys = commit_suite_keys::<Self, _, _, _>(
+            roster.participants.keys().iter(),
+            roster.participants.values().iter().map(Encode::encode),
+            [da_identity.encode(), nullification_identity.encode()],
+        );
         let namespace = parameters.namespace();
         let ordinary = ordinary::Scheme::verifier(namespace, roster.participants);
         let da = da::CertificateVerifier::new(namespace, da_identity);
         let nullify = nullify::CertificateVerifier::new(namespace, nullification_identity);
-        Generic::certificates_only(parameters, ordinary, da, nullify)
+        Generic::certificates_only_committed(parameters, ordinary, da, nullify, suite_keys)
     }
 
     /// Deals a complete committee from one trusted dealer, for tests and local deployments.
@@ -380,6 +414,11 @@ impl<P: Array, V: Variant> Scheme<P, V, Aggregate> {
         validate_nullification_sharing(parameters, &nullification)?;
         let participant = roster_participant(&roster, &ordinary)?;
         validate_share(participant, &nullification_share, &nullification)?;
+        let suite_keys = commit_suite_keys::<Self, _, _, _>(
+            roster.participants.keys().iter(),
+            roster.participants.values().iter().map(Encode::encode),
+            [nullification.public().encode()],
+        );
         let namespace = parameters.namespace();
         let identities = roster.participants.keys().clone();
         let da =
@@ -390,7 +429,7 @@ impl<P: Array, V: Variant> Scheme<P, V, Aggregate> {
         let nullify =
             nullify::Scheme::signer(namespace, identities, nullification, nullification_share)
                 .ok_or(Error::Share)?;
-        Generic::new(parameters, ordinary, da, nullify)
+        Generic::new(parameters, ordinary, da, nullify, suite_keys)
     }
 
     /// Creates a verifier with the ordinary key roster and the public nullification sharing.
@@ -401,12 +440,17 @@ impl<P: Array, V: Variant> Scheme<P, V, Aggregate> {
     ) -> Result<Generic<Self>, Error> {
         roster.ensure_namespace(parameters)?;
         validate_nullification_sharing(parameters, &nullification)?;
+        let suite_keys = commit_suite_keys::<Self, _, _, _>(
+            roster.participants.keys().iter(),
+            roster.participants.values().iter().map(Encode::encode),
+            [nullification.public().encode()],
+        );
         let namespace = parameters.namespace();
         let identities = roster.participants.keys().clone();
         let da = da_aggregate::Scheme::verifier(namespace, roster.participants.clone());
         let ordinary = ordinary::Scheme::verifier(namespace, roster.participants);
         let nullify = nullify::Scheme::verifier(namespace, identities, nullification);
-        Generic::new(parameters, ordinary, da, nullify)
+        Generic::new(parameters, ordinary, da, nullify, suite_keys)
     }
 
     /// Creates a verifier for complete certificates without retaining the public nullification
@@ -423,11 +467,16 @@ impl<P: Array, V: Variant> Scheme<P, V, Aggregate> {
         if nullification_identity == V::Public::zero() {
             return Err(Error::Sharing);
         }
+        let suite_keys = commit_suite_keys::<Self, _, _, _>(
+            roster.participants.keys().iter(),
+            roster.participants.values().iter().map(Encode::encode),
+            [nullification_identity.encode()],
+        );
         let namespace = parameters.namespace();
         let da = da_aggregate::Scheme::verifier(namespace, roster.participants.clone());
         let ordinary = ordinary::Scheme::verifier(namespace, roster.participants);
         let nullify = nullify::CertificateVerifier::new(namespace, nullification_identity);
-        Generic::certificates_only(parameters, ordinary, da, nullify)
+        Generic::certificates_only_committed(parameters, ordinary, da, nullify, suite_keys)
     }
 
     /// Deals a complete committee from one trusted dealer, for tests and local deployments.

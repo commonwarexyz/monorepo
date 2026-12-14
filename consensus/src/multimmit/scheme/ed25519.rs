@@ -7,7 +7,7 @@
 
 use super::{DaCertificateOf, Error, Generic};
 use crate::multimmit::config::Parameters;
-use commonware_cryptography::ed25519 as keys;
+use commonware_cryptography::{Hasher as _, Sha256, ed25519 as keys};
 use commonware_utils::ordered::{BiMap, Set};
 use std::sync::Arc;
 
@@ -61,6 +61,10 @@ impl super::Scheme for Scheme {
     fn da_signers(_: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize> {
         Some(certificate.signers().count())
     }
+
+    fn write_suite_id(hasher: &mut Sha256) {
+        hasher.update(b"ed25519");
+    }
 }
 
 impl Scheme {
@@ -82,7 +86,7 @@ impl Scheme {
             .ok_or(Error::UnknownKey)?;
         let nullify = nullify::Scheme::signer(namespace, participants, private_key)
             .ok_or(Error::UnknownKey)?;
-        Generic::new(parameters, ordinary, da, nullify)
+        Generic::from_identities(parameters, ordinary, da, nullify)
     }
 
     /// Creates a verifier for `participants`.
@@ -95,6 +99,6 @@ impl Scheme {
         let ordinary = ordinary::Scheme::verifier(namespace, participants.clone());
         let da = da::Scheme::verifier(namespace, participants.clone());
         let nullify = nullify::Scheme::verifier(namespace, participants);
-        Generic::new(parameters, ordinary, da, nullify)
+        Generic::from_identities(parameters, ordinary, da, nullify)
     }
 }

@@ -3,13 +3,18 @@
 use super::Error;
 use crate::{
     Epochable,
-    multimmit::types::{
-        ChainId, ChainLimits, CodecConfig, CodecConfigError, EpochGenesis, PathLimits,
+    multimmit::{
+        epoch::{Adopted, Checkpoint, Error as EpochError, Opening},
+        scheme::RoleDigest,
+        types::{
+            CertificateId, ChainId, ChainLimits, CodecConfig, CodecConfigError, EpochGenesis,
+            PathLimits,
+        },
     },
     types::{Epoch, Participant, Round, View},
 };
 use bytes::Bytes;
-use commonware_cryptography::Digest;
+use commonware_cryptography::{Digest, Hasher as _, Sha256};
 use commonware_utils::{Faults as _, N5f1};
 use std::{collections::HashSet, sync::Arc};
 
@@ -174,7 +179,8 @@ pub struct Parameters {
     producers: Arc<[Participant]>,
     leaders: LeaderSchedule,
     payments: bool,
-    origins: Arc<[Vec<(Epoch, ChainId)>]>,
+    // Earliest uninterrupted production epoch per chain (empty on root -> defaults to epoch).
+    since: Arc<[Epoch]>,
 }
 
 impl Parameters {
@@ -210,7 +216,7 @@ impl Parameters {
             producers: producers.into(),
             leaders: LeaderSchedule::round_robin(participants)?,
             payments: false,
-            origins: Arc::default(),
+            since: Arc::default(),
         })
     }
 
@@ -220,7 +226,7 @@ impl Parameters {
     ///
     /// Returns an error unless `limits` names exactly one entry per producer chain.
     pub fn with_chain_limits(mut self, limits: Vec<PathLimits>) -> Result<Self, Error> {
-        if self.codec_config.closing_view().is_some() {
+        if self.codec_config.closing_view().is_some() || self.codec_config.successor {
             return Err(Error::EpochConfiguration);
         }
         if limits.len() != self.producers.len() {
@@ -269,8 +275,63 @@ impl Parameters {
             == Some(self.codec_config)
     }
 
-    pub(crate) fn origins(&self, chain: ChainId) -> &[(Epoch, ChainId)] {
-        self.origins.get(chain.index()).map_or(&[], Vec::as_slice)
+    /// Returns the earliest epoch of uninterrupted production by `chain`'s current producer.
+    pub fn producer_since(&self, chain: ChainId) -> Option<Epoch> {
+        if chain.index() >= self.producers.len() {
+            return None;
+        }
+        Some(self.chain_since(chain))
+    }
+
+    /// Returns the continuity epoch of a validated `chain`, defaulting to `self.epoch` on root.
+    pub(crate) fn chain_since(&self, chain: ChainId) -> Epoch {
+        self.since.get(chain.index()).copied().unwrap_or(self.epoch)
+    }
+
+    /// Returns a canonical commitment to all consensus-critical parameters of this epoch,
+    /// including namespace, committee size, producers, per-chain path limits, leader schedule,
+    /// payment mode, closing view, successor flag, and per-chain continuity epochs.
+    pub fn profile_commitment(&self) -> RoleDigest {
+        const DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_EPOCH_PROFILE";
+        const VERSION: u8 = 1;
+        let codec = self.codec_config;
+        let mut hasher = Sha256::default();
+        hasher
+            .update(DOMAIN)
+            .update(&[VERSION])
+            .update(&self.epoch.get().to_be_bytes())
+            .update(&(self.namespace.len() as u64).to_be_bytes())
+            .update(&self.namespace)
+            .update(&(codec.participants() as u64).to_be_bytes())
+            .update(&(codec.chains() as u64).to_be_bytes())
+            .update(&[u8::from(codec.successor), u8::from(self.payments)])
+            .update(&[u8::from(codec.closing_view().is_some())]);
+        if let Some(view) = codec.closing_view() {
+            hasher.update(&view.get().to_be_bytes());
+        }
+        for &leader in self.leaders.0.iter() {
+            hasher.update(&leader.get().to_be_bytes());
+        }
+        for chain in codec.chain_ids() {
+            let limits = self.chain_limits.get(chain).expect("validated chain");
+            let producer = self.producer(chain).expect("validated producer");
+            hasher
+                .update(&producer.get().to_be_bytes())
+                .update(&limits.pipeline_depth().to_be_bytes())
+                .update(&limits.pipeline_window().to_be_bytes())
+                .update(&limits.extension_bound().to_be_bytes())
+                .update(&self.chain_since(chain).get().to_be_bytes());
+        }
+        hasher.finalize().1
+    }
+
+    pub(crate) fn set_checkpoint_state(&mut self, successor: bool, since: &[Epoch]) {
+        self.codec_config.successor = successor;
+        self.since = if successor {
+            since.into()
+        } else {
+            Arc::default()
+        };
     }
 
     /// Enables or disables payment chains for the epoch (off by default).
@@ -371,6 +432,17 @@ impl Epochable for Parameters {
     }
 }
 
+/// Lifecycle state of one epoch configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EpochState<D: Digest> {
+    /// Single-epoch or root epoch with no predecessor transition state.
+    Root,
+    /// Successor epoch selecting a predecessor from a mutable held candidate set.
+    Opening(Arc<Opening<D>>),
+    /// Active epoch bound to an immutable bounded checkpoint (after adoption or resume).
+    Adopted(Arc<Adopted<D>>),
+}
+
 /// Validated immutable configuration for one Multimmit epoch: its [`Parameters`] and genesis.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Protocol<D: Digest> {
@@ -378,7 +450,7 @@ pub struct Protocol<D: Digest> {
     // Copied out of the parameters so the machine's const size derivations can read it.
     codec_config: CodecConfig,
     genesis: EpochGenesis<D>,
-    pub(crate) opening: Option<Arc<crate::multimmit::epoch::Opening<D>>>,
+    pub(crate) state: EpochState<D>,
 }
 
 impl<D: Digest> Protocol<D> {
@@ -428,7 +500,7 @@ impl<D: Digest> Protocol<D> {
             codec_config: parameters.codec_config(),
             parameters,
             genesis,
-            opening: None,
+            state: EpochState::Root,
         })
     }
 
@@ -437,56 +509,150 @@ impl<D: Digest> Protocol<D> {
     /// # Errors
     ///
     /// Returns an error if the schedule has the wrong committee size, names a non-member, or
-    /// contains fewer than `f + 1` distinct committee members.
+    /// contains fewer than `f + 1` distinct committee members, or if the protocol has already
+    /// entered an opening or adopted epoch state.
     pub fn with_leaders(self, leaders: LeaderSchedule) -> Result<Self, Error> {
+        if !matches!(self.state, EpochState::Root) {
+            return Err(Error::EpochConfiguration);
+        }
         let parameters = Arc::unwrap_or_clone(self.parameters).with_leaders(leaders)?;
         Ok(Self {
             parameters: Arc::new(parameters),
             codec_config: self.codec_config,
             genesis: self.genesis,
-            opening: self.opening,
+            state: EpochState::Root,
         })
     }
 
-    pub(crate) fn begin(mut self, opening: crate::multimmit::epoch::Opening<D>) -> Self {
+    pub(crate) fn begin_opening(mut self, opening: Opening<D>) -> Self {
         self.genesis = opening.preferred().clone();
-        self.opening = Some(Arc::new(opening));
         if !self.codec_config.successor {
             self.codec_config.successor = true;
-            let origins = self
-                .codec_config
-                .chain_ids()
-                .map(|chain| self.lineage(chain).to_vec())
-                .collect();
             let parameters = Arc::make_mut(&mut self.parameters);
-            parameters.origins = origins;
+            parameters.since = Arc::clone(&opening.since);
             parameters.codec_config = self.codec_config;
         }
+        self.state = EpochState::Opening(Arc::new(opening));
         self
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn begin_adopted(
+        mut self,
+        checkpoint: Checkpoint<D>,
+        imported: Option<Arc<crate::multimmit::epoch::Sealed<D>>>,
+    ) -> Self {
+        self.genesis = checkpoint.genesis().clone();
+        self.state = EpochState::Adopted(Arc::new(Adopted {
+            checkpoint: Arc::new(checkpoint),
+            #[cfg(not(target_arch = "wasm32"))]
+            imported,
+        }));
+        self
+    }
+
+    pub(crate) fn from_checkpoint(parameters: Arc<Parameters>, checkpoint: Checkpoint<D>) -> Self {
+        let codec_config = parameters.codec_config();
+        let genesis = checkpoint.genesis().clone();
+        Self {
+            parameters,
+            codec_config,
+            genesis,
+            state: EpochState::Adopted(Arc::new(Adopted {
+                checkpoint: Arc::new(checkpoint),
+                #[cfg(not(target_arch = "wasm32"))]
+                imported: None,
+            })),
+        }
+    }
+
+    /// Returns the immutable checkpoint bound to this active epoch, if adopted or resumed.
+    pub fn checkpoint(&self) -> Option<&Checkpoint<D>> {
+        match &self.state {
+            EpochState::Adopted(adopted) => Some(&adopted.checkpoint),
+            EpochState::Root | EpochState::Opening(_) => None,
+        }
+    }
+
     /// Returns the adopted predecessor, if this epoch has one.
-    pub fn predecessor(&self) -> Option<crate::multimmit::types::CertificateId<D>> {
-        self.opening.as_ref()?.selected()
+    pub fn predecessor(&self) -> Option<CertificateId<D>> {
+        match &self.state {
+            EpochState::Adopted(adopted) => adopted.checkpoint.predecessor(),
+            EpochState::Root | EpochState::Opening(_) => None,
+        }
     }
 
-    /// Cumulative number of blocks before this epoch.
+    /// Cumulative number of blocks before this epoch, including departed chains.
     pub fn start_index(&self) -> u64 {
-        self.predecessor()
-            .and_then(|id| self.candidate(id))
-            .map_or(0, |c| c.through())
+        match &self.state {
+            EpochState::Adopted(adopted) => adopted.checkpoint.start_index(),
+            EpochState::Root | EpochState::Opening(_) => 0,
+        }
     }
 
+    /// Returns the earliest epoch of uninterrupted production by `chain`'s current producer.
+    pub fn producer_since(&self, chain: ChainId) -> Option<Epoch> {
+        self.parameters.producer_since(chain)
+    }
+
+    /// Returns the authenticated previous participation epoch of `participant` in this epoch.
+    ///
+    /// Fails closed if `participant` is outside the committee.
+    pub fn prior_participation(
+        &self,
+        participant: Participant,
+    ) -> Result<Option<Epoch>, EpochError> {
+        let index = usize::from(participant);
+        if index >= self.codec_config.participants() {
+            return Err(EpochError::Configuration);
+        }
+        match &self.state {
+            EpochState::Root => Ok(None),
+            EpochState::Opening(opening) => opening
+                .last_participation
+                .get(index)
+                .copied()
+                .ok_or(EpochError::Configuration),
+            EpochState::Adopted(adopted) => adopted
+                .checkpoint
+                .prior_participation(participant)
+                .ok_or(EpochError::Configuration),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn candidate(
         &self,
-        id: crate::multimmit::types::CertificateId<D>,
+        id: CertificateId<D>,
     ) -> Option<&Arc<crate::multimmit::epoch::Candidate<D>>> {
-        self.opening.as_ref()?.candidate(id)
+        match &self.state {
+            EpochState::Opening(opening) => opening.candidate(id),
+            EpochState::Root | EpochState::Adopted(_) => None,
+        }
+    }
+
+    /// Returns all held candidate geneses while opening, or an empty iterator once active.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn opening_bases(&self) -> impl Iterator<Item = &EpochGenesis<D>> {
+        let opening = match &self.state {
+            EpochState::Opening(opening) => Some(opening.as_ref()),
+            EpochState::Root | EpochState::Adopted(_) => None,
+        };
+        opening.into_iter().flat_map(Opening::bases)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn imported(&self) -> Option<Arc<crate::multimmit::epoch::Sealed<D>>> {
+        match &self.state {
+            EpochState::Root => None,
+            EpochState::Opening(opening) => opening.imported.clone(),
+            EpochState::Adopted(adopted) => adopted.imported.clone(),
+        }
     }
 
     /// True while selecting a predecessor, before production and DA may resume.
-    pub fn opening(&self) -> bool {
-        self.opening.is_some() && self.predecessor().is_none()
+    pub const fn opening(&self) -> bool {
+        matches!(self.state, EpochState::Opening(_))
     }
 
     /// Returns the epoch's parameters, shared with its signing scheme.
