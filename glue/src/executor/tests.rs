@@ -7,7 +7,7 @@ use commonware_codec::{
     Buf, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt as _, Write,
 };
 use commonware_consensus::{
-    Automaton as _, Heightable, Reporter,
+    Heightable, Reporter,
     aggregation::{
         scheme::ed25519,
         types::{Ack, Activity, Certificate, Item},
@@ -18,23 +18,28 @@ use commonware_consensus::{
 use commonware_cryptography::{
     Digest as _, Hasher as _, Sha256, certificate::mocks::Fixture, sha256::Digest,
 };
+use commonware_p2p::{
+    Receiver as _, Recipients, Sender as _,
+    simulated::{self, Link, Network},
+};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Handle, Runner as _, Storage as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Handle, Quota, Runner as _, Storage as _, Supervisor as _, buffer::paged::CacheRef,
+    deterministic,
 };
 use commonware_storage::translator::TwoCap;
 use commonware_utils::{
-    Acknowledgement as _, NZU16, NZU64, NZUsize,
+    Acknowledgement as _, NZDuration, NZU16, NZU64, NZUsize,
     acknowledgement::{Exact, ExactWaiter},
     channel::ring,
-    non_empty,
+    non_empty, probability,
     sync::Mutex,
 };
 use futures::{FutureExt as _, StreamExt as _};
 use std::{
     convert::Infallible,
     future,
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -564,33 +569,6 @@ fn child(parent: &Digested<Total>, amount: u64) -> Digested<Total> {
     Digested::precomputed(block, digest)
 }
 
-/// Returns the chain an unbiased [`Adder`] executes from `inputs`, starting at genesis.
-fn expected_chain(inputs: &[(u64, u64)]) -> Vec<Total> {
-    let mut chain = vec![Total {
-        height: Height::zero(),
-        parent: Digest::EMPTY,
-        input: None,
-        total: 0,
-    }];
-    for &(index, amount) in inputs {
-        let parent = chain.last().unwrap();
-        let block = Total {
-            height: Height::new(index),
-            parent: parent.digest(),
-            input: Some(
-                Input {
-                    height: Height::new(index),
-                    amount,
-                }
-                .digest(),
-            ),
-            total: parent.total + amount,
-        };
-        chain.push(block);
-    }
-    chain
-}
-
 /// Waits until `condition` holds.
 async fn until(context: &deterministic::Context, condition: impl Fn() -> bool) {
     for _ in 0..1_000 {
@@ -756,7 +734,7 @@ fn restart_redelivers_unapplied_blocks_and_restores_the_proof_ahead_of_them() {
         until(&context, || parts.consumer.heights().len() == 3).await;
         parts.consumer.apply(1);
         until_acknowledged(&context, &mut waiters[0]).await;
-        let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
+        let checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
         let mut updates = checkpoints.subscribe_latest();
         let proof = certificate(&schemes, 1, parts.consumer.block(3).digest());
         checkpoints.report(Activity::Certified(proof.clone()));
@@ -780,8 +758,6 @@ fn restart_redelivers_unapplied_blocks_and_restores_the_proof_ahead_of_them() {
         assert_eq!(block.digest(), proof.item.digest);
         assert!(mailbox.block_at(Height::new(3)).await.is_none());
         assert_eq!(*parts.adder.events.lock(), vec![Event::Resumed(1)]);
-        // A second copy of the durable proof must not trigger another callback.
-        checkpoints.report(Activity::Certified(proof));
         let mut waiters = report(&mut inbox, &[(1, 5), (2, 7), (3, 3)]);
         until_acknowledged(&context, &mut waiters[0]).await;
         until(&context, || parts.consumer.heights() == vec![1, 2, 3, 2, 3]).await;
@@ -904,7 +880,7 @@ fn ledger_reads_the_executed_chain_and_prunes_behind_applied() {
 
         // Pruning never passes the applied block, and prunes marshal alike.
         let certified = mailbox.block_at(Height::new(4)).await.unwrap();
-        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
+        let checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
         checkpoints.report(Activity::Certified(certificate(
             &schemes,
             4,
@@ -934,7 +910,7 @@ fn restart_restores_the_newest_proof_and_its_pruning_boundary() {
         until_acknowledged(&context, &mut waiters[3]).await;
         let older = parts.consumer.block(1).digest();
         let newer = parts.consumer.block(3).digest();
-        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
+        let checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
         checkpoints.report(Activity::Certified(certificate(&schemes, 0, older)));
         let proof = certificate(&schemes, 1, newer);
         checkpoints.report(Activity::Certified(proof.clone()));
@@ -990,21 +966,107 @@ fn restore_rejects_a_proof_from_another_committee() {
     });
 }
 
-#[test]
-fn a_checkpoint_ahead_of_execution_that_diverges_halts_the_executor() {
-    deterministic::Runner::default().start(|mut context| async move {
-        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
+#[rstest::rstest]
+#[case::conflicting_certificate(true)]
+#[case::two_distinct_dissenters(false)]
+fn early_evidence_halts_before_the_executor_delivers_the_block(#[case] proof: bool) {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(move |mut context| async move {
+        let Fixture {
+            participants,
+            schemes,
+            ..
+        } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
         let parts = Parts::default();
         let (executor, mut inbox, mailbox) = parts.start(&context).await;
+        let genesis = mailbox.block_at(Height::zero()).await.unwrap();
+        let checkpoints = TestCheckpoints::new(mailbox, NZU64!(1));
+        let base = certificate(&schemes, 0, genesis.digest());
+        checkpoints.report(Activity::Certified(base.clone()));
+        until(&context, || checkpoints.latest().is_some()).await;
 
-        // The certified digest is checked once the block at its height executes, which is then
-        // never delivered.
-        let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(1));
-        let other = certificate(&schemes, 2, Sha256::hash(&[b"another block"]));
-        checkpoints.report(Activity::Certified(other));
+        let (network, oracle) = Network::new_with_peers(
+            context.child("network"),
+            simulated::Config {
+                max_size: 4096,
+                max_peers_per_set: NZUsize!(4),
+                disconnect_on_block: true,
+                tracked_peer_sets: NZUsize!(1),
+            },
+            participants.clone(),
+        )
+        .await;
+        network.start();
+        let quota = Quota::per_second(NonZeroU32::MAX);
+        let local = &participants[0];
+        let control = oracle.control(local.clone());
+        let channel = control.register(0, quota).await.unwrap();
+        let driver = CheckpointDriver::new(
+            context.child("driver"),
+            CheckpointConfig {
+                checkpoints,
+                scheme: schemes[0].clone(),
+                blocker: control,
+                strategy: Sequential,
+                window: NZU64!(2),
+                retry_timeout: NZDuration!(Duration::from_secs(1)),
+            },
+        )
+        .start(channel);
+
+        type Wire = driver::Message<ed25519::Scheme, Digest>;
+        let evidence = if proof {
+            let other = certificate(&schemes[1..], 2, Sha256::hash(&[b"other"]));
+            vec![Wire::Proof(other).encode()]
+        } else {
+            // With four validators f = 1. Each dissenter signed a different alternative.
+            schemes[1..=2]
+                .iter()
+                .zip([b"a", b"b"])
+                .map(|(scheme, fork)| {
+                    let item = Item {
+                        epoch: Epoch::zero(),
+                        height: Height::new(2),
+                        digest: Sha256::hash(&[fork]),
+                    };
+                    Wire::Ack(Ack::sign(scheme, item).unwrap()).encode()
+                })
+                .collect()
+        };
+        let expected = Wire::Proof(base).encode();
+        for (peer, message) in participants[1..].iter().zip(evidence) {
+            let (mut sender, mut receiver) = oracle
+                .control(peer.clone())
+                .register(0, quota)
+                .await
+                .unwrap();
+            for (from, to) in [(peer, local), (local, peer)] {
+                let link = Link {
+                    latency: Duration::from_millis(1),
+                    jitter: Duration::ZERO,
+                    success_rate: probability!(1.0),
+                };
+                oracle
+                    .add_link(from.clone(), to.clone(), link)
+                    .await
+                    .unwrap();
+            }
+            // Each link delivers in order. A reply proves the driver processed this peer's
+            // evidence before the executor receives either input.
+            let to = Recipients::One(local.clone());
+            sender.send(to.clone(), message, false);
+            sender.send(to, Wire::Request(Height::zero()).encode(), false);
+            loop {
+                let (_, reply) = receiver.recv().await.unwrap();
+                if reply == expected[..] {
+                    break;
+                }
+            }
+        }
+
         report(&mut inbox, &[(1, 5), (2, 7)]);
         assert_eq!(executor.await.unwrap(), Err(Halt::Diverged(Height::new(2))));
         assert_eq!(parts.consumer.heights(), vec![1]);
+        driver.await.unwrap();
     });
 }
 
@@ -1017,7 +1079,7 @@ fn a_checkpoint_of_an_executed_block_that_diverges_halts_the_executor() {
         report(&mut inbox, &[(1, 5)]);
         until(&context, || parts.consumer.heights() == vec![1]).await;
 
-        let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(1));
+        let checkpoints = TestCheckpoints::new(mailbox, NZU64!(1));
         let other = certificate(&schemes, 1, Sha256::hash(&[b"another block"]));
         checkpoints.report(Activity::Certified(other));
         assert_eq!(executor.await.unwrap(), Err(Halt::Diverged(Height::new(1))));
@@ -1106,8 +1168,8 @@ fn checkpoint_clones_share_the_newest_certificate_and_ignore_unrepresentable_hei
         let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
         let parts = Parts::default();
         let (_executor, mut inbox, mailbox) = parts.start(&context).await;
-        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
-        let mut reporter = checkpoints.clone();
+        let checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
+        let reporter = checkpoints.clone();
         let mut first = inbox.clone();
         report(&mut first, &[(1, 1), (2, 1)]);
         report(&mut inbox, &[(3, 1)]);
@@ -1127,8 +1189,10 @@ fn checkpoint_clones_share_the_newest_certificate_and_ignore_unrepresentable_hei
         let out_of_range = u64::MAX / 2;
         let height = Height::new(out_of_range);
         let digest = parts.consumer.block(3).digest();
-        assert!(checkpoints.propose(height).await.await.is_err());
-        assert!(checkpoints.verify(height, digest).await.await.is_err());
+        assert_eq!(
+            checkpoints.subscribe(height, |_| false).await.unwrap(),
+            None
+        );
         let invalid = certificate(&schemes, out_of_range, digest);
         assert_eq!(
             reporter.report(Activity::Diverged(invalid.item.clone())),
@@ -1141,6 +1205,7 @@ fn checkpoint_clones_share_the_newest_certificate_and_ignore_unrepresentable_hei
             mailbox.block_at(Height::new(3)).await.unwrap().digest(),
             digest
         );
+        assert_eq!(*parts.adder.certified.lock(), vec![3]);
     });
 }
 
@@ -1161,36 +1226,24 @@ fn checkpoints_answer_once_the_block_is_executed() {
     deterministic::Runner::default().start(|context| async move {
         let parts = Parts::default();
         let (_executor, mut inbox, mailbox) = parts.start(&context).await;
-        let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
+        let checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
 
         // Checkpoint zero certifies height one, which is not executed yet.
-        let mut digest = checkpoints.propose(Height::zero()).await;
+        let mut digest = checkpoints.subscribe(Height::zero(), |_| false);
         context.sleep(Duration::from_millis(10)).await;
         assert!((&mut digest).now_or_never().is_none());
         report(&mut inbox, &[(1, 5)]);
         let digest = digest.await.unwrap();
         until(&context, || parts.consumer.heights() == vec![1]).await;
-        assert_eq!(digest, parts.consumer.block(1).digest());
+        assert_eq!(digest, Some(parts.consumer.block(1).digest()));
 
-        // An executed block answers at once, and verification compares digests.
+        // An executed block answers at once.
         assert_eq!(
-            checkpoints.propose(Height::zero()).await.await.unwrap(),
-            digest
-        );
-        assert!(
             checkpoints
-                .verify(Height::zero(), digest)
+                .subscribe(Height::zero(), |_| false)
                 .await
-                .await
-                .unwrap()
-        );
-        let other = Sha256::hash(&[b"other"]);
-        assert!(
-            !checkpoints
-                .verify(Height::zero(), other)
-                .await
-                .await
-                .unwrap()
+                .unwrap(),
+            digest
         );
     });
 }
@@ -1201,7 +1254,7 @@ fn certified_checkpoints_are_retained() {
         let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
         let parts = Parts::default();
         let (_executor, mut inbox, mailbox) = parts.start(&context).await;
-        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
+        let checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
         let mut waiters = report(&mut inbox, &[(1, 1), (2, 1), (3, 1), (4, 1)]);
         until(&context, || parts.consumer.heights().len() == 4).await;
         for height in 1..=4 {
@@ -1231,22 +1284,6 @@ fn certified_checkpoints_are_retained() {
 }
 
 #[test]
-fn divergence_halts_the_executor() {
-    deterministic::Runner::default().start(|context| async move {
-        let parts = Parts::default();
-        let (executor, _, mailbox) = parts.start(&context).await;
-        let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
-        let item = Item {
-            epoch: Epoch::zero(),
-            height: Height::zero(),
-            digest: Sha256::hash(&[b"ours"]),
-        };
-        assert_eq!(checkpoints.report(Activity::Diverged(item)), Feedback::Ok);
-        assert_eq!(executor.await.unwrap(), Err(Halt::Diverged(Height::new(1))));
-    });
-}
-
-#[test]
 fn checkpoint_start_executes_after_the_synced_block() {
     deterministic::Runner::default().start(|context| async move {
         let parts = Parts {
@@ -1254,9 +1291,9 @@ fn checkpoint_start_executes_after_the_synced_block() {
             ..Parts::default()
         };
         let (_executor, mut inbox, mailbox) = parts.start(&context).await;
-        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
-        let below = checkpoints.propose(Height::zero()).await;
-        let at = checkpoints.propose(Height::new(1)).await;
+        let checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(2));
+        let below = checkpoints.subscribe(Height::zero(), |_| false);
+        let at = checkpoints.subscribe(Height::new(1), |_| false);
 
         // Inputs from marshal's floor are held until the chain has a base.
         let mut waiters = report(&mut inbox, &[(2, 1), (3, 2), (4, 3), (5, 4)]);
@@ -1288,8 +1325,8 @@ fn checkpoint_start_executes_after_the_synced_block() {
         assert_eq!(parts.consumer.totals(), vec![103, 107]);
 
         // A checkpoint below the base can no longer be answered, and the base answers its own.
-        assert!(below.await.is_err());
-        assert_eq!(at.await.unwrap(), base.digest());
+        assert_eq!(below.await.unwrap(), None);
+        assert_eq!(at.await.unwrap(), Some(base.digest()));
     });
 }
 
@@ -1602,7 +1639,7 @@ fn a_replayed_checkpoint_below_the_synced_base_is_ignored_after_restart() {
         // A late proof below the installed base names a block this node never executed.
         let restarted_context = context.child("restarted");
         let (executor, _inbox, mailbox) = parts.start(&restarted_context).await;
-        let mut checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
+        let checkpoints = TestCheckpoints::new(mailbox.clone(), NZU64!(1));
         let old = certificate(&schemes, 5, Sha256::hash(&[b"never executed"]));
         checkpoints.report(Activity::Certified(old));
         checkpoints.report(Activity::Certified(certificate(
@@ -1683,36 +1720,6 @@ fn a_target_above_the_synced_block_is_checked_once_executed() {
         assert_eq!(proof.encode(), second.encode());
         assert_eq!(block.digest(), later.digest());
         assert_eq!(*parts.adder.certified.lock(), vec![3, 3, 6]);
-    });
-}
-
-#[test]
-fn certified_blocks_reach_the_application_once_executed() {
-    deterministic::Runner::default().start(|mut context| async move {
-        let Fixture { schemes, .. } = ed25519::fixture(&mut context, b"executor-checkpoints", 4);
-        let parts = Parts::default();
-        let (_executor, mut inbox, mailbox) = parts.start(&context).await;
-        let mut checkpoints = TestCheckpoints::new(mailbox, NZU64!(2));
-        let inputs = [(1, 1), (2, 1), (3, 1), (4, 1), (5, 1)];
-        let chain = expected_chain(&inputs);
-
-        // Checkpoint one certifies height three before it is executed.
-        let digest = chain[3].digest();
-        checkpoints.report(Activity::Certified(certificate(&schemes, 1, digest)));
-        report(&mut inbox, &inputs[..2]);
-        until(&context, || parts.consumer.heights().len() == 2).await;
-        assert!(parts.adder.certified.lock().is_empty());
-        assert!(checkpoints.latest().is_none());
-        report(&mut inbox, &inputs[2..]);
-        until(&context, || *parts.adder.certified.lock() == vec![3]).await;
-
-        // An older checkpoint is ignored, and a newer one of an executed block is reported at once.
-        let digest = chain[1].digest();
-        checkpoints.report(Activity::Certified(certificate(&schemes, 0, digest)));
-        until(&context, || parts.consumer.heights().len() == 5).await;
-        let digest = chain[5].digest();
-        checkpoints.report(Activity::Certified(certificate(&schemes, 2, digest)));
-        until(&context, || *parts.adder.certified.lock() == vec![3, 5]).await;
     });
 }
 

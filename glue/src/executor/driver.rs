@@ -6,7 +6,7 @@ use commonware_codec::{
     Buf, Decode as _, Encode as _, EncodeSize, Error as CodecError, Read, ReadExt as _, Write,
 };
 use commonware_consensus::{
-    Automaton as _, Block, Reporter as _,
+    Block,
     aggregation::{
         Collector,
         scheme::Scheme,
@@ -26,6 +26,9 @@ use std::{
     num::NonZeroU64,
 };
 use tracing::debug;
+
+/// The executor returns no digest for a block outside its retained chain.
+type DigestReply<D> = Result<(Height, Option<D>), Stopped>;
 
 /// Configuration of a [`CheckpointDriver`].
 pub struct Config<S, B, K, T>
@@ -50,7 +53,7 @@ where
 }
 
 /// A message exchanged with peers over the driver's channel.
-enum Message<S: certificate::Scheme, D: Digest> {
+pub(super) enum Message<S: certificate::Scheme, D: Digest> {
     /// The sender's vote for a checkpoint.
     Ack(Ack<S, D>),
     /// Asks for the receiver's newest durable certificate if it is at or above this checkpoint.
@@ -168,6 +171,12 @@ impl<S: Scheme<D>, D: Digest> Slot<S, D> {
 /// the sender of each vote against its signer. A conflicting certificate also halts
 /// the executor for an active checkpoint, a match being written to storage or the
 /// newest durable checkpoint.
+///
+/// For each registered checkpoint the executor checks the evidence already verified
+/// by the driver before it archives or delivers that block. Earlier blocks in the
+/// interval may already have reached the consumer. The driver checks again before
+/// signing and reports later conflicts asynchronously. Peers resend evidence after
+/// a restart.
 pub struct CheckpointDriver<E, S, B, K, T>
 where
     E: Spawner + CryptoRng + Clock,
@@ -190,8 +199,8 @@ where
     /// The checkpoints votes and certificates are collected for: the window above `latest`, and
     /// `ahead`.
     slots: BTreeMap<Height, Slot<S, B::Digest>>,
-    /// Digests the chain was asked for. `None` means the chain dropped the request.
-    digests: Pool<'static, (Height, Option<B::Digest>)>,
+    /// Outstanding requests for executed block digests.
+    digests: Pool<'static, DigestReply<B::Digest>>,
     /// The checkpoint above the window that a certificate from a peer added to `slots`.
     ahead: Option<Height>,
     /// The validators whose stale vote was answered since the last retry.
@@ -275,18 +284,18 @@ where
                     break;
                 }
             },
-            (position, digest) = self.digests.next_completed() => {
+            Ok((position, digest)) = self.digests.next_completed() else break => {
                 if self.executed(position, digest, &mut sender).is_err() {
                     break;
                 }
             },
             // The timer comes before the network, so a backlog of messages cannot delay retries.
             _ = retry => {
-                self.retry(&mut sender).await;
+                self.retry(&mut sender);
                 deadline = self.context.current() + self.retry_timeout.get();
             },
             Ok((peer, message)) = receiver.recv() else break => {
-                if self.receive(peer, message, &mut sender).await.is_err() {
+                if self.receive(peer, message, &mut sender).is_err() {
                     break;
                 }
             },
@@ -314,7 +323,7 @@ where
                 .filter(|(_, slot)| matches!(slot.proposal, Proposal::Pending))
                 .count();
             while pending > 0 {
-                let (position, digest) = self.digests.next_completed().await;
+                let (position, digest) = self.digests.next_completed().await?;
                 if position <= through {
                     pending -= 1;
                 }
@@ -337,20 +346,24 @@ where
                 .entry(position)
                 .or_insert_with(|| Slot::new(self.epoch, position, &self.scheme));
         }
-        self.propose().await;
+        self.subscribe();
         Ok(())
     }
 
-    /// Asks the chain for the digest of every collected checkpoint it was not asked for.
-    async fn propose(&mut self) {
+    /// Register each new checkpoint before waiting for its digest.
+    fn subscribe(&mut self) {
         for (&position, slot) in &mut self.slots {
             if !matches!(slot.proposal, Proposal::Unasked) {
                 continue;
             }
             slot.proposal = Proposal::Pending;
-            let digest = self.checkpoints.propose(position).await;
+            let collector = slot
+                .collector
+                .as_ref()
+                .expect("new checkpoint has a collector");
+            let digest = self.checkpoints.subscribe(position, collector.guard());
             self.digests
-                .push(async move { (position, digest.await.ok()) });
+                .push(async move { Ok((position, digest.await.map_err(|_| Stopped)?)) });
         }
     }
 
@@ -365,7 +378,7 @@ where
             return Ok(());
         };
         let Some(digest) = digest else {
-            // The chain dropped the request. In the window, the next retry asks again. Above it,
+            // The block is unavailable. In the window, the next retry asks again. Above it,
             // the block is below the chain's base, so its certificate is of no use.
             if self.ahead == Some(position) {
                 self.slots.remove(&position);
@@ -398,10 +411,10 @@ where
         self.report(position, activity)
     }
 
-    /// Asks again for the digests the chain dropped, asks one validator for a certificate that
+    /// Asks again for the missing digests, asks one validator for a certificate that
     /// moves the window, and sends this node's votes again.
-    async fn retry(&mut self, sender: &mut impl Sender<PublicKey = S::PublicKey>) {
-        self.propose().await;
+    fn retry(&mut self, sender: &mut impl Sender<PublicKey = S::PublicKey>) {
+        self.subscribe();
         self.turn = self.turn.wrapping_add(1);
         self.answered.clear();
 
@@ -435,7 +448,7 @@ where
     }
 
     /// Handles a message from `peer`.
-    async fn receive(
+    fn receive(
         &mut self,
         peer: S::PublicKey,
         message: IoBuf,
@@ -451,7 +464,7 @@ where
                 }
                 Ok(())
             }
-            Ok(Message::Proof(certificate)) => self.proof(peer, certificate).await,
+            Ok(Message::Proof(certificate)) => self.proof(peer, certificate),
             Err(err) => {
                 commonware_p2p::block!(self.blocker, peer, ?err, "invalid checkpoint message");
                 Ok(())
@@ -503,7 +516,7 @@ where
     }
 
     /// Checks a certificate from `peer` against what this node knows of its checkpoint.
-    async fn proof(
+    fn proof(
         &mut self,
         peer: S::PublicKey,
         certificate: Certificate<S, B::Digest>,
@@ -556,7 +569,7 @@ where
             Ok(activity) => {
                 if !collected {
                     self.ahead = Some(position);
-                    self.propose().await;
+                    self.subscribe();
                 }
                 self.report(position, activity)
             }
@@ -757,7 +770,8 @@ mod tests {
                             .partition(|(height, _)| height.get() <= tip);
                         waiting = rest;
                         for (height, subscriber) in executed {
-                            subscriber(&block(height));
+                            // Deliver the digest directly to exercise the driver's own recheck.
+                            let _ = subscriber.response.send(Some(block(height).digest()));
                         }
                     }
                 }

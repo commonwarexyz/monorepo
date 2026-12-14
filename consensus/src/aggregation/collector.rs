@@ -7,9 +7,13 @@ use super::{
 use crate::types::{Epoch, Height, Participant};
 use commonware_cryptography::Digest;
 use commonware_parallel::Strategy;
-use commonware_utils::{Widen, non_empty, ordered::Quorum};
+use commonware_utils::{Widen, non_empty, ordered::Quorum, sync::Mutex};
 use rand_core::CryptoRng;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem,
+    sync::{Arc, Weak},
+};
 
 /// A peer supplied invalid evidence for this checkpoint.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -34,13 +38,43 @@ pub struct Collector<S: Scheme<D>, D: Digest> {
     scheme: S,
     quorum: usize,
     max_faults: usize,
-    local: Option<D>,
-    own: Option<Participant>,
-    // Before local execution, keep the first vote per signer. Then keep only matches.
+    state: State<S, D>,
+}
+
+enum State<S: Scheme<D>, D: Digest> {
+    Early(Arc<Mutex<Early<S, D>>>),
+    Local {
+        digest: D,
+        own: Option<Participant>,
+        acks: BTreeMap<Participant, Ack<S, D>>,
+        dissent: BTreeSet<Participant>,
+    },
+}
+
+// Keep the first vote per signer. Two different votes prove dissent for any local digest.
+struct Early<S: Scheme<D>, D: Digest> {
     acks: BTreeMap<Participant, Ack<S, D>>,
-    dissent: BTreeSet<Participant>,
+    equivocators: BTreeSet<Participant>,
     pending: Option<Certificate<S, D>>,
     conflicting: bool,
+}
+
+impl<S: Scheme<D>, D: Digest> Early<S, D> {
+    fn conflicts(&self, digest: D, max_faults: usize) -> bool {
+        self.conflicting
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|c| c.item.digest != digest)
+            || self
+                .acks
+                .iter()
+                .filter(|(signer, ack)| {
+                    ack.item.digest != digest || self.equivocators.contains(*signer)
+                })
+                .nth(max_faults)
+                .is_some()
+    }
 }
 
 impl<S: Scheme<D>, D: Digest> Collector<S, D> {
@@ -60,18 +94,42 @@ impl<S: Scheme<D>, D: Digest> Collector<S, D> {
             scheme: scheme.clone(),
             quorum,
             max_faults,
-            local: None,
-            own: None,
-            acks: BTreeMap::new(),
-            dissent: BTreeSet::new(),
-            pending: None,
-            conflicting: false,
+            state: State::Early(Arc::new(Mutex::new(Early {
+                acks: BTreeMap::new(),
+                equivocators: BTreeSet::new(),
+                pending: None,
+                conflicting: false,
+            }))),
         }
     }
 
     /// Returns the local vote for retransmission, if this node signed.
     pub fn own(&self) -> Option<&Ack<S, D>> {
-        self.acks.get(&self.own?)
+        match &self.state {
+            State::Local {
+                own: Some(signer),
+                acks,
+                ..
+            } => acks.get(signer),
+            _ => None,
+        }
+    }
+
+    /// Checks whether verified evidence conflicts with a digest before [Self::local].
+    ///
+    /// Each call sees the evidence collected so far. The check expires when the collector
+    /// receives its local digest or is dropped. An expired check returns `false`.
+    pub fn guard(&self) -> impl Fn(D) -> bool + Send + 'static + use<S, D> {
+        let early = match &self.state {
+            State::Early(early) => Arc::downgrade(early),
+            State::Local { .. } => Weak::new(),
+        };
+        let max_faults = self.max_faults;
+        move |digest| {
+            early
+                .upgrade()
+                .is_some_and(|evidence| evidence.lock().conflicts(digest, max_faults))
+        }
     }
 
     /// Supplies the local digest and signs it if the scheme can sign.
@@ -83,32 +141,48 @@ impl<S: Scheme<D>, D: Digest> Collector<S, D> {
             height: self.height,
             digest,
         };
-        if let Some(previous) = self.local {
-            return (previous != digest).then_some(Activity::Diverged(item));
-        }
-        self.local = Some(digest);
-        self.acks.retain(|&signer, ack| {
+        let early = match &self.state {
+            State::Early(early) => early,
+            State::Local {
+                digest: previous, ..
+            } => {
+                return (*previous != digest).then_some(Activity::Diverged(item));
+            }
+        };
+        let (outcome, mut acks, mut dissent) = {
+            let mut early = early.lock();
+            let outcome = if early.conflicts(digest, self.max_faults) {
+                Some(Activity::Diverged(item.clone()))
+            } else {
+                early.pending.take().map(Activity::Certified)
+            };
+            (
+                outcome,
+                mem::take(&mut early.acks),
+                mem::take(&mut early.equivocators),
+            )
+        };
+        acks.retain(|&signer, ack| {
             if ack.item.digest == digest {
                 return true;
             }
-            self.dissent.insert(signer);
+            dissent.insert(signer);
             false
         });
-        if self.conflicting || self.dissent.len() > self.max_faults {
-            return Some(Activity::Diverged(item));
+        let mut own = None;
+        if outcome.is_none()
+            && let Some(ack) = Ack::sign(&self.scheme, item)
+        {
+            own = Some(ack.attestation.signer);
+            acks.insert(ack.attestation.signer, ack);
         }
-        if let Some(certificate) = self.pending.take() {
-            return Some(if certificate.item.digest == digest {
-                Activity::Certified(certificate)
-            } else {
-                Activity::Diverged(item)
-            });
-        }
-        if let Some(ack) = Ack::sign(&self.scheme, item) {
-            self.own = Some(ack.attestation.signer);
-            self.acks.insert(ack.attestation.signer, ack);
-        }
-        self.certify(strategy)
+        self.state = State::Local {
+            digest,
+            own,
+            acks,
+            dissent,
+        };
+        outcome.or_else(|| self.certify(strategy))
     }
 
     /// Checks a direct vote from an authenticated sender. Ignores votes outside this
@@ -127,32 +201,56 @@ impl<S: Scheme<D>, D: Digest> Collector<S, D> {
         if self.scheme.participants().index(sender) != Some(signer) {
             return Err(Error::PeerMismatch);
         }
-        let previous = self.acks.get(&signer);
-        if previous.is_some_and(|vote| vote.item.digest == ack.item.digest)
-            || (self.dissent.contains(&signer) && self.local != Some(ack.item.digest))
-        {
-            return Ok(None);
-        }
-        if !ack.verify(rng, &self.scheme, strategy) {
-            return Err(Error::InvalidAck);
-        }
-
-        // Two distinct votes prove dissent for any eventual local digest.
-        let Some(digest) = self.local else {
-            if previous.is_some() {
-                self.dissent.insert(signer);
-            } else {
-                self.acks.insert(signer, ack);
+        match &mut self.state {
+            State::Early(early) => {
+                let previous = {
+                    let evidence = early.lock();
+                    if evidence.equivocators.contains(&signer) {
+                        return Ok(None);
+                    }
+                    evidence.acks.get(&signer).map(|vote| vote.item.digest)
+                };
+                if previous == Some(ack.item.digest) {
+                    return Ok(None);
+                }
+                if !ack.verify(rng, &self.scheme, strategy) {
+                    return Err(Error::InvalidAck);
+                }
+                let mut evidence = early.lock();
+                if previous.is_some() {
+                    evidence.equivocators.insert(signer);
+                } else {
+                    evidence.acks.insert(signer, ack);
+                }
+                Ok(None)
             }
-            return Ok(None);
-        };
-        if ack.item.digest != digest {
-            self.dissent.insert(signer);
-            return Ok((self.dissent.len() > self.max_faults)
-                .then_some(Activity::Diverged(Item { digest, ..ack.item })));
+            State::Local {
+                digest,
+                acks,
+                dissent,
+                ..
+            } => {
+                let agrees = ack.item.digest == *digest;
+                if (agrees && acks.contains_key(&signer)) || (!agrees && dissent.contains(&signer))
+                {
+                    return Ok(None);
+                }
+                if !ack.verify(rng, &self.scheme, strategy) {
+                    return Err(Error::InvalidAck);
+                }
+                if !agrees {
+                    dissent.insert(signer);
+                    return Ok(
+                        (dissent.len() > self.max_faults).then_some(Activity::Diverged(Item {
+                            digest: *digest,
+                            ..ack.item
+                        })),
+                    );
+                }
+                acks.insert(signer, ack);
+                Ok(self.certify(strategy))
+            }
         }
-        self.acks.insert(signer, ack);
-        Ok(self.certify(strategy))
     }
 
     /// Verifies a certificate and waits for local execution before reporting a match.
@@ -162,39 +260,47 @@ impl<S: Scheme<D>, D: Digest> Collector<S, D> {
         certificate: Certificate<S, D>,
         strategy: &impl Strategy,
     ) -> Result<Option<Activity<S, D>>, Error> {
-        if certificate.item.epoch != self.epoch
-            || certificate.item.height != self.height
-            || self.conflicting
-            || self
-                .pending
-                .as_ref()
-                .is_some_and(|c| c.item == certificate.item)
-        {
+        if certificate.item.epoch != self.epoch || certificate.item.height != self.height {
             return Ok(None);
+        }
+        if let State::Early(early) = &self.state {
+            let evidence = early.lock();
+            if evidence.conflicting
+                || evidence
+                    .pending
+                    .as_ref()
+                    .is_some_and(|c| c.item == certificate.item)
+            {
+                return Ok(None);
+            }
         }
         if !certificate.verify(rng, &self.scheme, strategy) {
             return Err(Error::InvalidCertificate);
         }
-        let Some(digest) = self.local else {
-            // If two certificates conflict, at least one disagrees with local execution.
-            self.conflicting = self.pending.replace(certificate).is_some();
-            return Ok(None);
-        };
-        Ok(Some(if certificate.item.digest == digest {
-            Activity::Certified(certificate)
-        } else {
-            Activity::Diverged(Item {
-                digest,
-                ..certificate.item
-            })
-        }))
+        match &self.state {
+            State::Early(early) => {
+                let mut evidence = early.lock();
+                evidence.conflicting = evidence.pending.replace(certificate).is_some();
+                Ok(None)
+            }
+            State::Local { digest, .. } if certificate.item.digest != *digest => {
+                Ok(Some(Activity::Diverged(Item {
+                    digest: *digest,
+                    ..certificate.item
+                })))
+            }
+            State::Local { .. } => Ok(Some(Activity::Certified(certificate))),
+        }
     }
 
     fn certify(&self, strategy: &impl Strategy) -> Option<Activity<S, D>> {
-        if self.acks.len() < self.quorum {
+        let State::Local { acks, .. } = &self.state else {
+            return None;
+        };
+        if acks.len() < self.quorum {
             return None;
         }
-        let acks = non_empty![@self.acks.values().take(self.quorum)];
+        let acks = non_empty![@acks.values().take(self.quorum)];
         let certificate = Certificate::from_acks(&self.scheme, acks, strategy)
             .expect("a quorum of verified votes for the same item must assemble");
         Some(Activity::Certified(certificate))
@@ -285,14 +391,18 @@ mod tests {
     fn observer_requires_local_execution_even_after_a_quorum() {
         let f = fixture(&mut test_rng(), NAMESPACE, 4);
         let mut c = collector(&f.verifier);
+        let guard = c.guard();
         for i in 0..3 {
             assert!(vote(&mut c, &f, i, 0).is_none());
         }
+        assert!(!guard(item(0).digest));
+        assert!(guard(item(1).digest));
         assert!(matches!(
             c.local(item(0).digest, &Sequential),
             Some(Activity::Certified(proof)) if proof.item == item(0)
         ));
         assert!(c.own().is_none());
+        assert!(!guard(item(1).digest));
     }
 
     #[test]
@@ -300,6 +410,7 @@ mod tests {
         let f = fixture(&mut test_rng(), NAMESPACE, 4);
         for local_first in [false, true] {
             let mut c = collector(&f.schemes[0]);
+            let guard = c.guard();
             if local_first {
                 assert!(c.local(item(0).digest, &Sequential).is_none());
             }
@@ -307,9 +418,13 @@ mod tests {
             for value in [0, 1, 1, 2] {
                 assert!(vote(&mut c, &f, 1, value).is_none());
             }
+            assert!(!guard(item(0).digest));
+            assert!(!guard(item(3).digest));
             let mut outcome = vote(&mut c, &f, 2, 3);
             if !local_first {
                 assert!(outcome.is_none());
+                assert!(guard(item(0).digest));
+                assert!(!guard(item(3).digest));
                 outcome = c.local(item(0).digest, &Sequential);
                 assert!(c.own().is_none());
             }
@@ -343,8 +458,21 @@ mod tests {
                 .collect::<Vec<_>>();
             Certificate::from_acks(scheme, non_empty![@&acks], &Sequential).unwrap()
         };
+        let mut abandoned = collector(scheme);
+        let expired = abandoned.guard();
+        assert!(
+            abandoned
+                .certificate(&mut rng, proof(1), &Sequential)
+                .unwrap()
+                .is_none()
+        );
+        assert!(expired(item(0).digest));
+        drop(abandoned);
+        assert!(!expired(item(0).digest));
+
         for (first, second) in [(0, None), (1, None), (1, Some(0)), (0, Some(1))] {
-            let mut c = collector(scheme);
+            let mut c = collector(&f.schemes[0]);
+            let guard = c.guard();
             for value in [Some(first), second].into_iter().flatten() {
                 assert!(
                     c.certificate(&mut rng, proof(value), &Sequential)
@@ -352,7 +480,14 @@ mod tests {
                         .is_none()
                 );
             }
+            assert_eq!(guard(item(0).digest), first != 0 || second.is_some());
             let outcome = c.local(item(0).digest, &Sequential);
+            assert!(!guard(item(2).digest));
+            assert!(matches!(
+                c.local(item(2).digest, &Sequential),
+                Some(Activity::Diverged(_))
+            ));
+            assert!(c.own().is_none());
             if first == 0 && second.is_none() {
                 assert!(matches!(outcome, Some(Activity::Certified(cert)) if cert.item == item(0)));
             } else {
@@ -361,13 +496,15 @@ mod tests {
         }
 
         let mut c = collector(scheme);
-        assert!(c.local(item(0).digest, &Sequential).is_none());
+        let guard = c.guard();
         let mut invalid = proof(0);
         invalid.item = item(1);
         assert!(matches!(
             c.certificate(&mut rng, invalid, &Sequential),
             Err(Error::InvalidCertificate)
         ));
+        assert!(!guard(item(0).digest));
+        assert!(c.local(item(0).digest, &Sequential).is_none());
         let outcome = c.certificate(&mut rng, proof(1), &Sequential).unwrap();
         assert!(matches!(outcome, Some(Activity::Diverged(local)) if local == item(0)));
     }

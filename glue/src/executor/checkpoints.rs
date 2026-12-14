@@ -1,11 +1,14 @@
 //! The executed chain as a source of aggregation checkpoints.
 
-use super::{Mailbox, Stopped, mailbox::Certified};
+use super::{
+    Mailbox, Stopped,
+    mailbox::{Certified, Subscriber},
+};
 use bytes::Bytes;
 use commonware_actor::Feedback;
 use commonware_codec::{Decode as _, Encode as _};
 use commonware_consensus::{
-    Automaton, Block, Heightable as _, Reporter,
+    Block, Heightable as _,
     aggregation::{
         scheme,
         types::{Activity, Certificate},
@@ -17,7 +20,7 @@ use commonware_parallel::Strategy;
 use commonware_runtime::Supervisor;
 use commonware_utils::{
     NZUsize,
-    channel::{fallible::OneshotExt as _, oneshot, ring},
+    channel::{oneshot, ring},
     sync::Mutex,
 };
 use rand_core::CryptoRng;
@@ -62,9 +65,6 @@ pub(super) fn height(checkpoint: Height, interval: NonZeroU64) -> Option<Height>
 ///
 /// Checkpoint `k` certifies the block at height `(k + 1) * interval - 1`. Each block's
 /// digest commits to its parent, so the checkpoint covers the chain below it.
-///
-/// The [`Automaton`] supplies digests as the executor produces blocks. The [`Reporter`]
-/// accepts verified outcomes from the [`CheckpointDriver`](super::CheckpointDriver).
 pub struct Checkpoints<S: Scheme, B: Block> {
     chain: Mailbox<B>,
     interval: NonZeroU64,
@@ -162,52 +162,31 @@ impl<S: Scheme, B: Block> Checkpoints<S, B> {
     pub fn latest_retained(&self) -> Option<Matched<S, B>> {
         self.latest.lock().matched.clone()
     }
-}
 
-impl<S: Scheme, B: Block> Automaton for Checkpoints<S, B> {
-    type Context = Height;
-    type Digest = B::Digest;
-
-    /// Answers with the digest of the block `checkpoint` certifies once it is executed.
-    ///
-    /// The sender drops the answer if the height overflows, the block is unavailable, or the
-    /// executor stops. A state sync can skip blocks below its installed base.
-    async fn propose(&mut self, checkpoint: Height) -> oneshot::Receiver<Self::Digest> {
-        let (response, receiver) = oneshot::channel();
-        if let Some(height) = self.height(checkpoint) {
-            self.chain.subscribe(
-                height,
-                Box::new(move |block| {
-                    response.send_lossy(block.digest());
-                }),
-            );
-        }
-        receiver
-    }
-
-    /// Answers whether `digest` is the digest of the block `checkpoint` certifies.
-    async fn verify(
-        &mut self,
+    /// Checks early evidence before the executor archives the checkpoint block.
+    /// A missing block returns None. A closed response means the executor stopped.
+    pub(super) fn subscribe(
+        &self,
         checkpoint: Height,
-        digest: Self::Digest,
-    ) -> oneshot::Receiver<bool> {
+        conflicts: impl Fn(B::Digest) -> bool + Send + 'static,
+    ) -> oneshot::Receiver<Option<B::Digest>> {
         let (response, receiver) = oneshot::channel();
         if let Some(height) = self.height(checkpoint) {
             self.chain.subscribe(
                 height,
-                Box::new(move |block| {
-                    response.send_lossy(block.digest() == digest);
-                }),
+                Subscriber {
+                    conflicts: Box::new(conflicts),
+                    response,
+                },
             );
+        } else {
+            let _ = response.send(None);
         }
         receiver
     }
-}
 
-impl<S: Scheme, B: Block> Reporter for Checkpoints<S, B> {
-    type Activity = Activity<S, B::Digest>;
-
-    fn report(&mut self, activity: Self::Activity) -> Feedback {
+    /// Reports a verified outcome after the driver checks the local digest.
+    pub(crate) fn report(&self, activity: Activity<S, B::Digest>) -> Feedback {
         match activity {
             Activity::Certified(certificate) => {
                 let Some(height) = self.height(certificate.item.height) else {

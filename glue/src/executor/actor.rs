@@ -248,8 +248,6 @@ where
     restores: Vec<Restore<X::Block>>,
     /// Publishes archived targets when execution reaches them after a sync or restart.
     recover: Option<Recover<X::Block>>,
-    /// The newest verified certificate above the executed chain.
-    certified: Option<(Height, Certified<X::Block>)>,
 
     executed_height: Gauge,
     applied_height: Gauge,
@@ -376,7 +374,6 @@ where
             subscribers: BTreeMap::new(),
             restores: Vec::new(),
             recover: None,
-            certified: None,
             executed_height,
             applied_height,
             execution_duration,
@@ -507,7 +504,7 @@ where
                 },
             }
         };
-        self.install(base).await?;
+        self.install(base).await;
         Ok(true)
     }
 
@@ -525,11 +522,8 @@ where
             Message::Subscribe { height, subscriber } => {
                 self.subscribers.entry(height).or_default().push(subscriber);
             }
-            Message::Prune { .. } => {}
-            Message::Certified {
-                height,
-                certificate,
-            } => self.defer(height, certificate)?,
+            // The driver waits for the base before collecting checkpoints.
+            Message::Prune { .. } | Message::Certified { .. } => {}
             Message::Restore(request) => self.restores.push(request),
             Message::Diverged { height } => {
                 error!(%height, "honest validators signed a block other than one offered to sync to");
@@ -686,7 +680,7 @@ where
 
     /// Makes `base`, the block the state sync reached, the applied block, and admits the inputs
     /// held while syncing.
-    async fn install(&mut self, base: Digested<X::Block>) -> Result<(), Halt> {
+    async fn install(&mut self, base: Digested<X::Block>) {
         let syncing = self.syncing.take().expect("a sync reached the base");
         let height = base.height();
         assert!(
@@ -709,21 +703,7 @@ where
             base.digest(),
             "state sync reached a block other than the one offered at its height"
         );
-        let pending = self.certified.take_if(|(at, _)| *at <= height);
-        let matching = pending.filter(|(at, _)| *at == height);
-        if let Some((_, certificate)) = &matching
-            && certificate.digest != base.digest()
-        {
-            return Err(Halt::Diverged(height));
-        }
-        let proof = matching
-            .as_ref()
-            .map(|(_, cert)| cert.proof.clone())
-            .or(proof);
         self.store.install(height, proof.clone()).await;
-        if let Some((_, certificate)) = matching {
-            (certificate.publish)(&base);
-        }
         for request in mem::take(&mut self.restores) {
             self.restored(request, proof.clone().map(|proof| (base.clone(), proof)));
         }
@@ -736,13 +716,12 @@ where
             self.preparations.settle(input);
         }
 
-        // Blocks below the base were never executed here, so their subscribers are dropped.
+        // Only the base has a local digest among these subscriptions.
         let later = self.subscribers.split_off(&height.next());
         for (subscribed, subscribers) in mem::replace(&mut self.subscribers, later) {
-            if subscribed == height {
-                for subscriber in subscribers {
-                    subscriber(&base);
-                }
+            let digest = (subscribed == height).then(|| base.digest());
+            for subscriber in subscribers {
+                subscriber.response.send_lossy(digest);
             }
         }
         for input in mem::take(&mut self.inputs) {
@@ -750,7 +729,6 @@ where
         }
 
         self.execute.certified(base);
-        Ok(())
     }
 
     /// Install the recovery callback with the snapshot so execution cannot race registration.
@@ -781,41 +759,16 @@ where
         Some((Digested::compute(block, &self.strategy).await, proof))
     }
 
-    fn defer(&mut self, height: Height, certificate: Certified<X::Block>) -> Result<(), Halt> {
-        if let Some((at, existing)) = &self.certified {
-            if *at == height && existing.digest != certificate.digest {
-                return Err(Halt::Diverged(height));
-            }
-            if *at >= height {
-                return Ok(());
-            }
-        }
-        self.certified = Some((height, certificate));
-        Ok(())
-    }
-
-    /// Check a certificate now if its block has executed, even with a newer proof pending.
+    /// Recheck the driver's match against the retained block before persisting it.
     async fn certified(
         &mut self,
         height: Height,
         certificate: Certified<X::Block>,
     ) -> Result<(), Halt> {
-        if height > self.line.back().expect("chain has a base").height() {
-            return self.defer(height, certificate);
-        }
         let Some(block) = self.block(height).await else {
             debug!(%height, "certified block is no longer retained");
             return Ok(());
         };
-        self.matches_certified(&block, certificate).await
-    }
-
-    async fn matches_certified(
-        &mut self,
-        block: &Digested<X::Block>,
-        certificate: Certified<X::Block>,
-    ) -> Result<(), Halt> {
-        let height = block.height();
         if block.digest() != certificate.digest {
             error!(%height, "executed block diverges from the one honest validators certified");
             return Err(Halt::Diverged(height));
@@ -824,13 +777,12 @@ where
             return Ok(());
         }
         self.store.checkpoint(height, certificate.proof).await;
-        (certificate.publish)(block);
-        self.execute.certified(block.clone());
+        (certificate.publish)(&block);
+        self.execute.certified(block);
         Ok(())
     }
 
-    /// Calls `subscriber` with the block at `height` once it is executed, or drops it if that
-    /// block is executed but no longer retained.
+    /// Register a check for a future block or return a retained digest to the driver.
     async fn subscribe(&mut self, height: Height, subscriber: Subscriber<X::Block>) {
         let executed = self
             .line
@@ -841,9 +793,8 @@ where
             self.subscribers.entry(height).or_default().push(subscriber);
             return;
         }
-        if let Some(block) = self.block(height).await {
-            subscriber(&block);
-        }
+        let digest = self.block(height).await.map(|block| block.digest());
+        subscriber.response.send_lossy(digest);
     }
 
     /// Queues an input for execution, or acknowledges one the consumer already applied.
@@ -1013,6 +964,15 @@ where
             "executed block has the wrong input"
         );
 
+        // Reject a known conflict before writing the block or delivering it to the consumer.
+        let subscribers = self.subscribers.remove(&height).unwrap_or_default();
+        if subscribers
+            .iter()
+            .any(|s| !s.response.is_closed() && (s.conflicts)(block.digest()))
+        {
+            return Err(Halt::Diverged(height));
+        }
+
         // A block archived before a crash, or recorded as a state sync target, must be the one
         // execution produces. A crash may lose any unsynced block, not only a suffix, so each
         // height is checked on its own.
@@ -1034,14 +994,9 @@ where
         };
         let _ = self.executed_height.try_set(height.get());
 
-        // Replay a match above the applied cursor only after execution reproduces its block.
-        // A new match calls certified itself.
-        let replay = self.store.matched().is_some_and(|(at, _)| at == height);
-        if let Some((_, certificate)) = self
-            .certified
-            .take_if(|(certified, _)| *certified == height)
-        {
-            self.matches_certified(&block, certificate).await?;
+        if self.store.matched().is_some_and(|(at, _)| at == height) {
+            // Replay a match above the applied cursor once execution reproduces its block.
+            self.execute.certified(block.clone());
         } else if let Some(proof) = archived_proof
             && self.store.matched().is_none_or(|(at, _)| at < height)
         {
@@ -1052,11 +1007,8 @@ where
             }
             self.execute.certified(block.clone());
         }
-        if replay {
-            self.execute.certified(block.clone());
-        }
-        for subscriber in self.subscribers.remove(&height).into_iter().flatten() {
-            subscriber(&block);
+        for subscriber in subscribers {
+            subscriber.response.send_lossy(Some(block.digest()));
         }
         self.line.push_back(block.clone());
         let (applied, waiter) = Exact::handle();

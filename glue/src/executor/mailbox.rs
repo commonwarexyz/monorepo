@@ -15,8 +15,13 @@ use commonware_cryptography::{Digested, Digestible};
 use commonware_utils::{Acknowledgement as _, channel::oneshot};
 use std::{collections::VecDeque, future::Future, num::NonZeroUsize};
 
-/// Called with an executed block.
-pub(super) type Subscriber<B> = Box<dyn FnOnce(&Digested<B>) + Send>;
+/// Checks verified evidence before archiving a new block and returns its digest afterward.
+pub(super) struct Subscriber<B: Digestible> {
+    pub conflicts: Box<dyn Fn(B::Digest) -> bool + Send>,
+    pub response: oneshot::Sender<Option<B::Digest>>,
+}
+
+pub(super) type Publish<B> = Box<dyn FnOnce(&Digested<B>) + Send>;
 
 /// An input the engine's marshal finalized.
 pub(super) struct Input<I: Block, A>(pub(super) Finalized<I, A>);
@@ -50,7 +55,7 @@ impl<I: Block> Policy for Final<I> {
 pub(super) struct Certified<B: Digestible> {
     pub digest: B::Digest,
     pub proof: Bytes,
-    pub publish: Subscriber<B>,
+    pub publish: Publish<B>,
 }
 
 /// Verifies and publishes a matched proof recovered from the archive.
@@ -69,8 +74,7 @@ pub(super) enum Message<B: Digestible> {
         height: Height,
         response: oneshot::Sender<Option<Digested<B>>>,
     },
-    /// Calls `subscriber` with the block at `height` once it is executed, or drops it if that
-    /// block is no longer retained.
+    /// Subscribes to a checkpoint digest. Drops the response if the block is unavailable.
     Subscribe {
         height: Height,
         subscriber: Subscriber<B>,
@@ -217,7 +221,7 @@ impl<B: Block> Mailbox<B> {
         receiver.await.ok().flatten()
     }
 
-    /// Calls `subscriber` with the block at `height` once it is executed.
+    /// Registers a checkpoint check and a request for the executed digest.
     pub(super) fn subscribe(&self, height: Height, subscriber: Subscriber<B>) {
         let _ = self
             .sender

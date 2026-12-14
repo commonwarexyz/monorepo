@@ -1154,7 +1154,7 @@ fn pruning_keeps_what_peers_sync_to() {
 
         // Checkpoint zero certifies block eleven on one of two otherwise identical nodes.
         let checkpoint = with.chain.block_at(Height::new(11)).await.unwrap();
-        let mut checkpoints =
+        let checkpoints =
             Checkpoints::<ed25519::Scheme, State>::new(with.chain.clone(), NZU64!(12));
         checkpoints.report(Activity::Certified(certificate(
             &mut context,
