@@ -258,9 +258,12 @@ where
         self.apply(height).await;
     }
 
-    /// Sync the block before replacing the previous proof.
+    /// Replace the proof once its block is durable.
     pub(super) async fn checkpoint(&mut self, height: Height, proof: Bytes) {
-        self.sync_archive().await;
+        // Applying a block already syncs the archive through its height.
+        if height > self.applied {
+            self.sync_archive().await;
+        }
         let cursor = self.cursor.take().expect("applied cursor is open");
         self.cursor = Some(
             cursor
