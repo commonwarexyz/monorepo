@@ -85,7 +85,7 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Source<H::Digest> for Mailbox<H, S, B> {
 /// operations, including nested evidence verification, on the native type.
 trait Reader<H: Hasher, T>: Send + Sync {
     fn protocol(&self) -> &Protocol<H::Digest>;
-    fn activate(&mut self, active: Protocol<H::Digest>);
+    fn rebind(&mut self, active: Protocol<H::Digest>);
     fn read(
         &self,
         bytes: Bytes,
@@ -129,7 +129,7 @@ impl<H: Hasher, T: Strategy, S: Scheme> Reader<H, T> for Native<S, H::Digest> {
         &self.protocol
     }
 
-    fn activate(&mut self, active: Protocol<H::Digest>) {
+    fn rebind(&mut self, active: Protocol<H::Digest>) {
         self.scheme = self
             .scheme
             .clone()
@@ -259,6 +259,21 @@ impl<H: Hasher, T: Strategy> Epochs<H, T> {
             .ok_or(Error::Missing)
     }
 
+    /// Acquire additional boundary data for a registered opening epoch.
+    /// Reopen the same signing journal with the returned protocol. Keys,
+    /// suite, and slot assignment remain those registered for this epoch.
+    pub fn acquire(
+        &mut self,
+        epoch: Epoch,
+        candidates: &[Arc<Candidate<H::Digest>>],
+        holds: impl FnMut(&Candidate<H::Digest>) -> bool,
+    ) -> Result<Protocol<H::Digest>, Error> {
+        let reader = &mut self.routes.get_mut(&epoch).ok_or(Error::Missing)?.reader;
+        let opening = reader.protocol().clone().acquire(candidates, holds)?;
+        reader.rebind(opening.clone());
+        Ok(opening)
+    }
+
     /// Apply an acknowledged boundary to an opening verifier. Its committee
     /// and signature suite stay bound to the original registry entry.
     pub fn activate<E: Context>(
@@ -268,7 +283,7 @@ impl<H: Hasher, T: Strategy> Epochs<H, T> {
     ) -> Result<Protocol<H::Digest>, Error> {
         let reader = &mut self.routes.get_mut(&epoch).ok_or(Error::Missing)?.reader;
         let active = handoff.activate(reader.protocol().clone())?;
-        reader.activate(active.clone());
+        reader.rebind(active.clone());
         Ok(active)
     }
 

@@ -422,22 +422,26 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         // before the first successor advance there is just one opening of
         // the inherited tips, regardless of how many views select it.
         let leader = certificate.leader();
-        let at_start = leader
+        let initial = leader
             .predecessor()
             .and_then(|id| self.parents.get(&id))
-            .is_some_and(|base| base.child_history == Some(leader.history()) && base.tips == tips);
-        let child_history = if self.config.closing(certificate.view()) || at_start {
-            Some(leader.history())
-        } else {
-            child_history
+            .filter(|base| base.child_history == Some(leader.history()) && base.tips == tips);
+        let (history, proposed, child_history) = match (leader.frozen(), initial) {
+            (Some(record), _) => (
+                record.parent(),
+                record.proposed().to_vec(),
+                Some(leader.history()),
+            ),
+            (None, Some(base)) => (base.history, base.proposed.clone(), base.child_history),
+            (None, None) => (leader.history(), leader.proposed_heights(), child_history),
         };
         let record = ParentRecord {
             id,
             view: certificate.view(),
-            history: certificate.leader().history(),
+            history,
             canonical,
             proof: ParentProof::Vqc(held.clone()),
-            proposed: certificate.leader().proposed_heights(),
+            proposed,
             tips,
             child_history,
             messages: certificate.tally().signers().count()

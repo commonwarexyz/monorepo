@@ -1,7 +1,7 @@
 //! Producer-chain and leader-chain protocol objects.
 
 use super::{
-    Attestation, BlockRef, CertificateId, ChainId, DaAttestation, Error,
+    Attestation, BlockRef, CertificateId, ChainId, DaAttestation, Error, TipRecord,
     bounds::{
         MAX_U64_VARINT_SIZE, checked_product, checked_sum, encoded_index_sum, encoded_len,
         encoded_vec, max_da_certificate_size, max_index_width,
@@ -952,6 +952,7 @@ pub struct LeaderBlock<S: Scheme, D: Digest> {
     parent: CertificateId<D>,
     predecessor: Option<CertificateId<D>>,
     history: D,
+    frozen: Option<Arc<TipRecord<D>>>,
     proposals: Vec<ChainProposal<S, D>>,
 }
 
@@ -982,10 +983,66 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
             parent,
             predecessor,
             history,
+            frozen: None,
             proposals,
         };
         block.validate(limits)?;
         Ok(block)
+    }
+
+    /// Construct a closing proposal. Its frozen record supplies every
+    /// proposal tip and opens the history even after the parent retires.
+    pub fn closing<H: Hasher<Digest = D>>(
+        round: Round,
+        parent: CertificateId<D>,
+        predecessor: Option<CertificateId<D>>,
+        record: TipRecord<D>,
+        limits: CodecConfig,
+    ) -> Result<Self, Error> {
+        Self::from_frozen(
+            round,
+            parent,
+            predecessor,
+            record.commitment::<H>(),
+            record,
+            limits,
+        )
+    }
+
+    pub(crate) fn from_frozen(
+        round: Round,
+        parent: CertificateId<D>,
+        predecessor: Option<CertificateId<D>>,
+        history: D,
+        record: TipRecord<D>,
+        limits: CodecConfig,
+    ) -> Result<Self, Error> {
+        let proposals = record
+            .tips()
+            .iter()
+            .map(|&tip| ChainProposal::new(tip.chain(), Anchor::Tip(tip), Vec::new(), 0))
+            .collect::<Result<_, _>>()?;
+        let block = Self {
+            round,
+            parent,
+            predecessor,
+            history,
+            frozen: Some(Arc::new(record)),
+            proposals,
+        };
+        block.validate(limits)?;
+        Ok(block)
+    }
+
+    pub(crate) fn valid_history<H: Hasher<Digest = D>>(&self) -> bool {
+        self.frozen
+            .as_ref()
+            .is_none_or(|record| record.commitment::<H>() == self.history)
+    }
+
+    /// Opening of the common history fixed by all closing descendants.
+    pub const fn frozen(&self) -> Option<&Arc<TipRecord<D>>> {
+        self.frozen.as_ref()
     }
 
     pub(crate) fn validate(&self, limits: CodecConfig) -> Result<(), Error> {
@@ -999,11 +1056,7 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
             return Err(Error::ChainCount);
         }
 
-        if limits.closing(self.view())
-            && self.proposals.iter().any(|proposal| {
-                !proposal.is_empty() || !matches!(proposal.anchor(), Anchor::Tip(_))
-            })
-        {
+        if limits.closing(self.view()) != self.frozen.is_some() {
             return Err(Error::Context);
         }
         for (index, proposal) in self.proposals.iter().enumerate() {
@@ -1084,10 +1137,21 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
             )?,
             encoded_index_sum(chains)?,
         ])?;
+        let payload = if codec.closing_view().is_some() {
+            // A closing record replaces the usual proposal vector.
+            let frozen = checked_sum(&[
+                D::SIZE,
+                encoded_vec(chains, checked_sum(&[D::SIZE, MAX_U64_VARINT_SIZE, 5])?)?,
+                encoded_vec(chains, MAX_U64_VARINT_SIZE)?,
+            ])?;
+            proposals.max(frozen)
+        } else {
+            proposals
+        };
         checked_sum(&[
             checked_product(2, MAX_U64_VARINT_SIZE)?,
             checked_product(if codec.successor { 3 } else { 2 }, D::SIZE)?,
-            proposals,
+            payload,
         ])
     }
 }
@@ -1156,7 +1220,11 @@ impl<S: Scheme, D: Digest> Write for LeaderBlock<S, D> {
             predecessor.write(buf);
         }
         self.history.write(buf);
-        self.proposals.write(buf);
+        if let Some(record) = &self.frozen {
+            record.write(buf);
+        } else {
+            self.proposals.write(buf);
+        }
     }
 }
 
@@ -1171,6 +1239,11 @@ impl<S: Scheme, D: Digest> Read for LeaderBlock<S, D> {
             .then(|| CertificateId::read(buf))
             .transpose()?;
         let history = D::read(buf)?;
+        if limits.closing(round.view()) {
+            let record = TipRecord::read_cfg(buf, limits)?;
+            return Self::from_frozen(round, parent, predecessor, history, record, *limits)
+                .map_err(|error| CodecError::Wrapped("LeaderBlock", error.into()));
+        }
         let exact_chains = RangeCfg::from(limits.chains()..=limits.chains());
         let proposal_count = usize::read_cfg(buf, &exact_chains)?;
         let mut proposals = Vec::with_capacity(proposal_count.min(buf.remaining()));
@@ -1191,7 +1264,10 @@ impl<S: Scheme, D: Digest> EncodeSize for LeaderBlock<S, D> {
             + self.parent.encode_size()
             + self.predecessor.as_ref().map_or(0, EncodeSize::encode_size)
             + self.history.encode_size()
-            + self.proposals.encode_size()
+            + self.frozen.as_ref().map_or_else(
+                || self.proposals.encode_size(),
+                |record| record.encode_size(),
+            )
     }
 }
 

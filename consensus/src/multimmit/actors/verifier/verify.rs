@@ -10,7 +10,7 @@ use crate::{
     multimmit::{
         algebra::{ValidatedLqc, ValidatedVqc, validate_lqc, validate_vqc_with_votes},
         machine::{Verdict, VerificationCompletion, VerificationItem, VerifyJob},
-        scheme::{CertificateVotes, Generic, Scheme, Verified},
+        scheme::{BatchError, CertificateVotes, Generic, Scheme, Verified},
         types::{Artifact, CodecConfig, DaVote},
     },
     types::{Attributable as _, Participant},
@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 /// One item's check: `Err` when invalid, otherwise the votes an authenticated certificate's
 /// transcript expanded to.
-type Authentication<H> = Result<Option<CertificateVotes<<H as Hasher>::Digest>>, ()>;
+type Authentication<H> = Result<Option<CertificateVotes<<H as Hasher>::Digest>>, BatchError>;
 
 /// Derivations a job returns with its verdicts, each keyed by item index.
 struct Derivations<S: Scheme, H: Hasher> {
@@ -57,8 +57,9 @@ where
         .zip(items)
         .enumerate()
         .map(|(index, (authentication, item))| {
-            let Ok(votes) = authentication else {
-                return Verdict::new(item.ticket(), false);
+            let votes = match authentication {
+                Ok(votes) => votes,
+                Err(error) => return Verdict::rejected(item.ticket(), error),
             };
             let valid = match item.artifact() {
                 Artifact::DaVote(vote) => {
@@ -118,10 +119,15 @@ where
     let mut known = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         if let Artifact::DaVote(vote) = item.artifact() {
-            valid.push(scheme.precheck_da_vote(vote).then_some(None).ok_or(()));
+            valid.push(
+                scheme
+                    .precheck_da_vote(vote)
+                    .then_some(None)
+                    .ok_or(BatchError::Invalid),
+            );
             continue;
         }
-        valid.push(Err(()));
+        valid.push(Err(BatchError::Invalid));
         batched.push(index);
         artifacts.push(item.artifact());
         known.push(

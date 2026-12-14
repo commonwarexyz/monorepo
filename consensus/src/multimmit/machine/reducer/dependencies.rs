@@ -183,34 +183,35 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if !current {
             return Ok(None);
         }
+        let protocol = self.profile.protocol();
+        if protocol.opening() && verdict.authenticated_reference() {
+            let artifact = &self.store.artifacts[&ticket.artifact()].artifact;
+            // A quorum names its predecessor even when its reports cannot
+            // be interpreted yet. Never promote it before re-verification.
+            let reference = match artifact.as_ref() {
+                Artifact::LeaderBlock(signed) => Some((signed.block(), false)),
+                Artifact::Vqc(proof) => Some((proof.leader(), true)),
+                Artifact::Lqc(proof) => Some((proof.leader(), true)),
+                _ => None,
+            };
+            if let Some((block, certified)) = reference
+                && let Some(id) = block.predecessor()
+                && protocol.candidate(id).is_none()
+            {
+                requests.push(Activity::CandidateRequired {
+                    id,
+                    view: block.view(),
+                    certified,
+                });
+                self.remove_terminal_artifact(ticket.artifact())?;
+                return Ok(Some(true));
+            }
+        }
         if verdict.valid() {
             let (observation, artifact) = {
                 let entry = &self.store.artifacts[&ticket.artifact()];
                 (entry.observation, Arc::clone(&entry.artifact))
             };
-            // Only authenticated references can ask the application for
-            // boundary data. Stop before finality, voting or view advance.
-            let protocol = self.profile.protocol();
-            if protocol.opening() {
-                let reference = match artifact.as_ref() {
-                    Artifact::LeaderBlock(signed) => Some((signed.block(), false)),
-                    Artifact::Vqc(proof) => Some((proof.leader(), true)),
-                    Artifact::Lqc(proof) => Some((proof.leader(), true)),
-                    _ => None,
-                };
-                if let Some((block, certified)) = reference
-                    && let Some(id) = block.predecessor()
-                    && protocol.candidate(id).is_none()
-                {
-                    requests.push(Activity::CandidateRequired {
-                        id,
-                        view: block.view(),
-                        certified,
-                    });
-                    self.remove_terminal_artifact(ticket.artifact())?;
-                    return Ok(Some(true));
-                }
-            }
             // The compute pool already expanded and hashed every attested vote; hand the finality
             // pool those derivations instead of recomputing them on this thread.
             let ValidatedParts {

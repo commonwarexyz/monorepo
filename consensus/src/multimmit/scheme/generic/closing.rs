@@ -4,7 +4,7 @@
 use super::{Generic, batch::CertificateVotes};
 use crate::multimmit::{
     scheme::Scheme,
-    types::{BlockRef, DaCertificate, REPORT_VERSION, TransactionBlockHeader, VoteBody},
+    types::{BlockRef, DaCertificate, TransactionBlockHeader, VoteBody, report_predecessor},
 };
 use bytes::Bytes;
 use commonware_codec::{RangeCfg, Read, ReadExt};
@@ -26,14 +26,9 @@ impl<S: Scheme> Generic<S> {
     ) -> Option<Vec<BlockRef<H::Digest>>> {
         let config = self.codec_config();
         let mut buf = body.reports()?.clone();
-        if u8::read(&mut buf).ok()? != REPORT_VERSION {
-            return None;
-        }
-        let predecessor = if config.successor {
-            Some(H::Digest::read(&mut buf).ok()?)
-        } else {
-            None
-        };
+        let predecessor = report_predecessor::<H::Digest>(&mut buf, config.successor)
+            .ok()?
+            .map(|id| id.get());
         let mut tops = Vec::new();
         for chain in config
             .chain_ids()

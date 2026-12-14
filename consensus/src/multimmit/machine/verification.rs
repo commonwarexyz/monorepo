@@ -5,7 +5,7 @@ use crate::{
     Viewable as _,
     multimmit::{
         algebra::{ValidatedLqc, ValidatedVqc},
-        scheme::Scheme,
+        scheme::{BatchError, Scheme},
         types::{Artifact, ArtifactId},
     },
     types::{Participant, View},
@@ -195,13 +195,32 @@ impl<S: Scheme, D: Digest> VerifyJob<S, D> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Verdict<D: Digest> {
     ticket: VerificationTicket<D>,
-    valid: bool,
+    result: Result<(), BatchError>,
 }
 
 impl<D: Digest> Verdict<D> {
     /// Creates a verdict for a machine-issued ticket.
     pub(crate) const fn new(ticket: VerificationTicket<D>, valid: bool) -> Self {
-        Self { ticket, valid }
+        Self {
+            ticket,
+            result: if valid {
+                Ok(())
+            } else {
+                Err(BatchError::Invalid)
+            },
+        }
+    }
+
+    pub(crate) const fn rejected(ticket: VerificationTicket<D>, error: BatchError) -> Self {
+        Self {
+            ticket,
+            result: Err(error),
+        }
+    }
+
+    /// Only the signed reference may be used until its reports verify.
+    pub(crate) const fn authenticated_reference(self) -> bool {
+        !matches!(self.result, Err(BatchError::Invalid))
     }
 
     /// Returns the machine-issued ticket.
@@ -211,7 +230,7 @@ impl<D: Digest> Verdict<D> {
 
     /// Returns the artifact-verification result.
     pub(crate) const fn valid(self) -> bool {
-        self.valid
+        self.result.is_ok()
     }
 }
 
