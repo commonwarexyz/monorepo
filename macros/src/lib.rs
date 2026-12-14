@@ -14,6 +14,11 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
+use core::{
+    fmt::{Display, Write},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
 // The monorepo compiles `WIP` items by default and marks its builds as requiring a stability cfg
 // (see `.cargo/config.toml`). Flags that replace the configured ones would silently skip `WIP`
 // code, so a marked build that selects no level is rejected.
@@ -371,7 +376,8 @@ pub use commonware_macros_impl::test_async;
 ///
 /// # Note
 ///
-/// This macro requires the resolution of the `commonware-runtime`, `tracing`, and `tracing_subscriber` crates.
+/// The test subscriber is scoped to the current thread. This macro requires the resolution of the
+/// `commonware-runtime`, `tracing`, and `tracing_subscriber` crates.
 ///
 /// # Example
 /// ```rust,ignore
@@ -406,6 +412,8 @@ pub use commonware_macros_impl::test_group;
 /// over the macro argument, enabling per-module filtering (e.g.,
 /// `RUST_LOG=commonware_consensus=trace,warn`).
 ///
+/// The test subscriber is scoped to the current thread.
+///
 /// This macro is powered by the [tracing](https://docs.rs/tracing) and
 /// [tracing-subscriber](https://docs.rs/tracing-subscriber) crates.
 ///
@@ -433,29 +441,18 @@ pub use commonware_macros_impl::test_traced;
 /// second live dispatcher, disabling the fast path without consuming the global default slot.
 #[doc(hidden)]
 pub fn __init_test_tracing<T>(make: impl FnOnce() -> T) {
-    #[cfg(target_has_atomic = "8")]
-    {
-        use core::sync::atomic::{AtomicBool, Ordering};
-
-        static INITIALIZED: AtomicBool = AtomicBool::new(false);
-        if !INITIALIZED.load(Ordering::Acquire) {
-            let guard = make();
-            if !INITIALIZED.swap(true, Ordering::AcqRel) {
-                core::mem::forget(guard);
-            }
+    static INITIALIZED: AtomicBool = AtomicBool::new(false);
+    if !INITIALIZED.load(Ordering::Acquire) {
+        let guard = make();
+        if !INITIALIZED.swap(true, Ordering::AcqRel) {
+            core::mem::forget(guard);
         }
-    }
-    #[cfg(not(target_has_atomic = "8"))]
-    {
-        let _ = make;
     }
 }
 
 /// Returns `true` if a formatted `EnvFilter` contains any dynamic span or field directive.
 #[doc(hidden)]
-pub fn __has_span_directive(filter: &impl core::fmt::Display) -> bool {
-    use core::fmt::Write;
-
+pub fn __has_span_directive(filter: &impl Display) -> bool {
     struct Scan(bool);
     impl Write for Scan {
         fn write_str(&mut self, s: &str) -> core::fmt::Result {

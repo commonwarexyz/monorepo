@@ -298,12 +298,13 @@ pub fn test_async(_: TokenStream, item: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
-/// Resolves a crate path for generated test code, handling renamed crates and self references.
+/// Detects the path of a dependency crate for generated test code. If it has been renamed or the
+/// macro is being used within that crate itself, adjusts the path accordingly.
 fn crate_path(package: &str) -> proc_macro2::TokenStream {
     let name = match crate_name(package) {
         Ok(FoundCrate::Itself) => return quote!(crate),
         Ok(FoundCrate::Name(name)) => name,
-        Err(_) => package.replace('-', "_"),
+        Err(_) => package.replace('-', "_"), // fallback
     };
     let ident = Ident::new(&name, Span::call_site());
     quote!(::#ident)
@@ -311,6 +312,18 @@ fn crate_path(package: &str) -> proc_macro2::TokenStream {
 
 /// Ensures one permanent `LevelFilter::OFF` dispatcher is registered before any scoped test
 /// dispatcher is created.
+///
+/// `tracing-core` takes an unlocked single-dispatcher fast path (`Rebuilder::JustOne`) while at
+/// most one dispatcher is registered, asking the registering thread's default subscriber for
+/// callsite interest. When that sole dispatcher is thread-scoped (`with_default`), another thread
+/// touching a callsite first sees `NoSubscriber` and caches `Interest::never()` process-wide (or,
+/// in the reverse order, bypasses `enabled()` and receives a dummy span ID).
+///
+/// Keeping one silent `LevelFilter::OFF` dispatcher permanently registered leaves `MAX_LEVEL` at
+/// `OFF` until the first test dispatcher registers as at least the second live dispatcher,
+/// permanently disabling the fast path without consuming the global default slot.
+///
+/// See <https://github.com/tokio-rs/tracing/blob/tracing-core-0.1.36/tracing-core/src/callsite.rs#L544-L574>.
 fn init_test_tracing() -> proc_macro2::TokenStream {
     let macros = crate_path("commonware-macros");
     quote! {
@@ -376,8 +389,10 @@ pub fn test_traced(attr: TokenStream, item: TokenStream) -> TokenStream {
 
                 // With the permanent OFF sentinel registered, callsites cache Interest::sometimes
                 // and re-check EnvFilter::enabled, which gates dynamic span lookup on
-                // dynamics.max_level >= level. Lift dynamics.max_level to filter.max_level_hint()
-                // so span directives stay active when their level is stricter than the span's.
+                // dynamics.max_level >= level:
+                // https://github.com/tokio-rs/tracing/blob/tracing-subscriber-0.3.23/tracing-subscriber/src/filter/env/mod.rs#L498-L517
+                // Lift dynamics.max_level to filter.max_level_hint() so span directives stay active
+                // when their level is stricter than the span's.
                 if let Some(level) = filter.max_level_hint().and_then(LevelFilter::into_level) {
                     if #macros::__has_span_directive(&filter) {
                         let directive = match level {

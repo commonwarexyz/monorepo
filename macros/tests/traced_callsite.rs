@@ -24,6 +24,8 @@ fn untraced_thread_does_not_poison_or_bypass_test_filter() {
     if env::var_os("RUST_LOG").is_none() {
         assert!(!disabled);
     }
+
+    // Registration on the test thread must agree for any RUST_LOG filter.
     callsite::rebuild_interest_cache();
     assert_eq!(disabled, worker_first().is_disabled());
 
