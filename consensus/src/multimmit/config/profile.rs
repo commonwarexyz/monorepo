@@ -3,6 +3,7 @@
 use super::{Error, ProposalPolicy, Protocol};
 use crate::{
     multimmit::{
+        epoch::seal::Transfer,
         machine::max_lane_artifacts,
         scheme::Scheme,
         types::{ChainId, CodecConfig, PathLimits},
@@ -12,6 +13,7 @@ use crate::{
 use commonware_cryptography::{Digest, Hasher};
 use commonware_utils::{Faults as _, N5f1};
 use core::{num::NonZeroUsize, time::Duration};
+use std::sync::Arc;
 
 /// Cache slots held back for one self-certifying view proof, which no other work may consume.
 const VIEW_PROOF_SLOTS: usize = 1;
@@ -249,6 +251,9 @@ pub struct Tuning {
     /// Payment chains and open-ended epochs are unaffected. `None` derives a default from the
     /// epoch's pipeline window (at least 64 heights). Lowering this limit across restarts fails
     /// recovery if the stored carry ledger or journal suffix exceeds the new horizon.
+    /// A rotating validator must also allow room for its incoming ordinary choices.
+    /// If the import exceeds the successor's budget, opening returns `TransferLimit`
+    /// before binding the import. Increase this horizon and retry with the same seal.
     pub carry_horizon: Option<NonZeroUsize>,
 }
 
@@ -770,6 +775,12 @@ impl<D: Digest> Profile<D> {
             tuning,
             resources,
         })
+    }
+
+    /// Install the signer's checked transfer. It has no effect on the derived limits.
+    pub(crate) fn with_transfer(mut self, transfer: Option<Arc<Transfer<D>>>) -> Self {
+        self.protocol = self.protocol.with_transfer(transfer);
+        self
     }
 
     /// Returns the validated protocol configuration.

@@ -156,7 +156,7 @@ impl<'a> PersistedHarness<'a> {
             prefix,
             profile.protocol().clone(),
             &committee.signers[0],
-            seal::SealLimits::from_profile(&profile, &committee.signers[0]).unwrap(),
+            seal::SealLimits::from_profile(profile, &committee.signers[0]).unwrap(),
         )
         .await
         .unwrap();
@@ -417,8 +417,9 @@ fn finite_epoch_checkpoint_prunes_journal_and_preserves_carry_via_load_final_sna
         assert_section_zero_pruned(&context, &profile, prefix, &cache).await;
 
         // load_final_snapshot recovers checkpoint + suffix and exposes every carry row.
+        let mut replay = context.child("seal_load");
         let final_snap = load_final_snapshot::<_, Sha256, Suite>(
-            &mut context.child("seal_load"),
+            &mut replay,
             profile.clone(),
             prefix,
             &committee.signers[0],
@@ -595,8 +596,9 @@ fn losing_opening_checkpoint_recovers_after_journal_pruning_without_replaying_fr
         let adopted = adopt_opening(&mut next, opening_winner, 3);
         let adopted_profile = Profile::new::<Suite>(adopted, role, Tuning::default()).unwrap();
 
+        let mut replay = context.child("open_load_final");
         let loaded = load_final_snapshot::<_, Sha256, Suite>(
-            &mut context.child("open_load_final"),
+            &mut replay,
             adopted_profile.clone(),
             prefix,
             &next.signers[0],

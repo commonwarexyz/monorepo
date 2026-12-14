@@ -11,11 +11,11 @@ use crate::{
     Viewable as _,
     multimmit::{
         scheme::Scheme,
-        types::{BlockRef, CLOSING_REPORT_VERSION, PaymentReport, VoteBody},
+        types::{BlockRef, ClosingReport, PaymentReport, VoteBody},
     },
 };
 use bytes::Bytes;
-use commonware_codec::{EncodeSize, Read, ReadExt};
+use commonware_codec::{EncodeSize, Error as CodecError};
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use rand_core::CryptoRng;
@@ -39,42 +39,53 @@ impl<S: Scheme> Generic<S> {
         if !config.closing(body.view()) {
             return Some(());
         }
-        let mut buf = body.reports()?.clone();
-        if u8::read(&mut buf).ok()? != CLOSING_REPORT_VERSION {
-            return None;
-        }
-        for chain in config
+        let bytes = body.reports()?;
+        let mut buf = bytes.clone();
+        let windows = config
             .chain_ids()
-            .filter(|c| self.parameters.payment_chain(*c))
-        {
-            let window = self.parameters.chain_limits().get(chain)?.pipeline_window() as usize;
-            let start = buf.clone();
-            let report =
-                PaymentReport::<S, H::Digest>::read_cfg(&mut buf, &(config, window)).ok()?;
-            let base = report.base();
-            if base.chain() != chain {
-                return None;
-            }
-            if let Some(cert) = base.certificate() {
-                // Deduplicate byte-identical evidence only. A second signature
-                // over the same header must verify independently.
-                let encoded = start.slice(..base.encode_size());
-                if !verified.contains(&encoded) {
-                    if !self.verify_da_certificate(rng, cert, strategy) {
-                        return None;
+            .filter(|&chain| self.parameters.payment_chain(chain))
+            .map(|chain| {
+                let limits = self
+                    .parameters
+                    .chain_limits()
+                    .get(chain)
+                    .expect("configured payment chain");
+                (chain, limits.pipeline_window() as usize)
+            });
+        ClosingReport::<S, H::Digest>::read_chains(
+            &mut buf,
+            config,
+            windows,
+            |chain, offset, report| {
+                let base = report.base();
+                if base.chain() != chain {
+                    return Err(CodecError::Invalid("ClosingReport", "wrong chain"));
+                }
+                if let Some(cert) = base.certificate() {
+                    // A different signature over the same header still needs verification.
+                    let encoded = bytes.slice(offset..offset + base.encode_size());
+                    if !verified.contains(&encoded) {
+                        if !self.verify_da_certificate(rng, cert, strategy) {
+                            return Err(CodecError::Invalid(
+                                "ClosingReport",
+                                "invalid certificate",
+                            ));
+                        }
+                        verified.insert(encoded);
                     }
-                    verified.insert(encoded);
                 }
-            }
-            let mut tip = base.block_ref::<H>();
-            for header in report.suffix() {
-                if header.parent_ref() != tip || self.ensure_header(header).is_err() {
-                    return None;
+                let mut tip = base.block_ref::<H>();
+                for header in report.suffix() {
+                    if header.parent_ref() != tip || self.ensure_header(header).is_err() {
+                        return Err(CodecError::Invalid("ClosingReport", "invalid path"));
+                    }
+                    tip = header.block_ref::<H>();
                 }
-                tip = header.block_ref::<H>();
-            }
-            visit(&report, tip);
-        }
+                visit(&report, tip);
+                Ok(())
+            },
+        )
+        .ok()?;
         buf.is_empty().then_some(())
     }
 
