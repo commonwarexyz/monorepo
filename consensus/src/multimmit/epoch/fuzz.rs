@@ -122,25 +122,32 @@ fn signed(c: &Committee<Ed25519>, schedule: &mut ByteSchedule<'_>) {
         .assemble_lqc::<_, Sha256, _>(&mut rng, leader.clone(), &votes, &Sequential)
         .unwrap();
     let decoded = Lqc::decode_cfg(proof.encode(), &codec).unwrap();
-    let checked = Candidate::verify::<Sha256, _>(
-        &c.config,
-        &c.verifier,
-        &decoded,
-        &headers
-            .iter()
-            .map(|h| (h.block_ref::<Sha256>(), h.clone()))
-            .collect::<BTreeMap<_, _>>(),
-        &mut rng,
-        &Sequential,
-    )
-    .unwrap();
+    let by_ref = headers
+        .iter()
+        .map(|h| (h.block_ref::<Sha256>(), h.clone()))
+        .collect::<BTreeMap<_, _>>();
+    let checked =
+        Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &decoded, &mut rng, &Sequential)
+            .unwrap()
+            .resolve(|block| {
+                by_ref
+                    .get(&block)
+                    .cloned()
+                    .ok_or_else(|| super::Error::MissingAncestor(block.encode()))
+            })
+            .unwrap();
     let expected = headers
         .iter()
         .zip(counts)
         .filter(|(_, n)| *n >= 3)
         .map(|(header, _)| header.block_ref::<Sha256>())
         .collect::<Vec<_>>();
-    assert_eq!(checked.tail(), expected);
+    assert_eq!(
+        checked.tips(),
+        &[expected.last().copied().unwrap_or(initial)]
+    );
+    assert_eq!(checked.tail_len(), expected.len() as u64);
+    assert_eq!(checked.through(), expected.len() as u64);
 
     // Keep the original signature and splice in a different signed subject.
     let i = schedule.index() % votes.len();

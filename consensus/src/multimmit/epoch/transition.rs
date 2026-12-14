@@ -1,5 +1,6 @@
 //! Authenticated candidate logs and their selection.
 
+use super::cut::PaymentCut;
 use crate::{
     Epochable, Viewable,
     multimmit::{
@@ -15,6 +16,7 @@ use bytes::Bytes;
 use commonware_codec::Encode;
 use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
+use core::{fmt, future::Future, marker::PhantomData};
 use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -45,8 +47,48 @@ pub enum Error {
     Conflict,
 }
 
-/// A closing proof with its exact frozen prefix and deterministic payment tail.
-/// The tail follows the old committee's slot order even if producers later move.
+/// Compact range of selected payment blocks above the frozen prefix on one chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TailRange<D: Digest> {
+    floor: BlockRef<D>,
+    tip: BlockRef<D>,
+}
+
+impl<D: Digest> TailRange<D> {
+    /// Creates a non-empty tail range above `floor` ending at `tip`.
+    pub(crate) fn new(floor: BlockRef<D>, tip: BlockRef<D>) -> Option<Self> {
+        if floor.chain() != tip.chain() || tip.height() <= floor.height() {
+            return None;
+        }
+        Some(Self { floor, tip })
+    }
+
+    /// Producer chain carrying this tail segment.
+    pub const fn chain(&self) -> ChainId {
+        self.floor.chain()
+    }
+
+    /// Last block already included in the frozen prefix on this chain.
+    pub const fn floor(&self) -> BlockRef<D> {
+        self.floor
+    }
+
+    /// Highest selected payment block on this chain.
+    pub const fn tip(&self) -> BlockRef<D> {
+        self.tip
+    }
+
+    /// Exact number of selected payment blocks on this chain.
+    pub const fn blocks(&self) -> u64 {
+        self.tip.height().get() - self.floor.height().get()
+    }
+}
+
+/// A closing proof with its exact frozen prefix and compact payment cut.
+///
+/// The payment tail is described by per-chain ranges between [`Self::frozen`] and
+/// [`Self::tips`] in the old committee's slot order, rather than materializing every
+/// intermediate block reference in memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate<D: Digest> {
     epoch: Epoch,
@@ -55,8 +97,9 @@ pub struct Candidate<D: Digest> {
     pub(crate) proof_limit: usize,
     history: D,
     frozen: Vec<BlockRef<D>>,
-    tail: Vec<BlockRef<D>>,
     tips: Vec<BlockRef<D>>,
+    tail_len: u64,
+    embedded: BTreeMap<BlockRef<D>, BlockRef<D>>,
     payments: Vec<bool>,
     pub(crate) predecessor: Option<CertificateId<D>>,
     pub(crate) last_seen: BTreeMap<Bytes, Epoch>,
@@ -66,17 +109,20 @@ pub struct Candidate<D: Digest> {
 }
 
 impl<D: Digest> Candidate<D> {
-    /// Verify an exact closing quorum. Supply only the missing ancestors of certified
-    /// bases, keyed by their full identity. Voters supply the entire uncertified
-    /// suffix themselves. Work is bounded by the input and the epoch's report limits.
+    /// Begin verifying an exact closing quorum.
+    ///
+    /// Authenticates the L-QC, frozen prefix, and every embedded closing report
+    /// once, then advances the bounded payment cut through embedded report headers.
+    /// Supply any missing certified ancestors incrementally via the returned
+    /// [`CandidateVerifier`] without restarting verification or retaining the full
+    /// ancestry in memory.
     pub fn verify<H: Hasher<Digest = D>, S: Scheme>(
         protocol: &Protocol<D>,
         scheme: &Generic<S>,
         proof: &Lqc<S, D>,
-        ancestors: &BTreeMap<BlockRef<D>, TransactionBlockHeader<D>>,
         rng: &mut impl CryptoRng,
         strategy: &impl Strategy,
-    ) -> Result<Arc<Self>, Error> {
+    ) -> Result<CandidateVerifier<H>, Error> {
         let codec = protocol.codec_config();
         if !protocol.matches_committee(scheme)
             || !codec.closing(proof.view())
@@ -88,7 +134,7 @@ impl<D: Digest> Candidate<D> {
             .authenticated_lqc_votes::<H>(rng, proof, strategy)
             .ok_or(Error::Proof)?;
         let id = proof.id::<H>();
-        let mut through = protocol.start_index();
+        let mut frozen_through = protocol.start_index();
         let mut frozen = Vec::with_capacity(codec.chains());
         let mut payments = Vec::with_capacity(codec.chains());
         for (entry, initial) in proof
@@ -108,13 +154,13 @@ impl<D: Digest> Candidate<D> {
             if delta == 0 && tip != initial {
                 return Err(Error::Proof);
             }
-            through = through.checked_add(delta).ok_or(Error::Overflow)?;
+            frozen_through = frozen_through.checked_add(delta).ok_or(Error::Overflow)?;
             frozen.push(*tip);
             payments.push(protocol.payment_chain(tip.chain()));
         }
 
         let mut verified = BTreeSet::new();
-        let mut paths = BTreeMap::new();
+        let mut embedded = BTreeMap::new();
         let mut coverage = BTreeMap::new();
         for (_, body) in votes.designated {
             scheme
@@ -139,71 +185,64 @@ impl<D: Digest> Candidate<D> {
                         if block.height() <= floor.height() {
                             break;
                         }
-                        paths.insert(block, header.parent_ref());
+                        embedded.insert(block, header.parent_ref());
                         block = header.parent_ref();
                     }
                     if block.height() > floor.height()
                         && let Some(cert) = report.base().certificate()
                     {
-                        paths.insert(block, cert.header().parent_ref());
+                        embedded.insert(block, cert.header().parent_ref());
                     }
                 })
                 .ok_or(Error::Proof)?;
         }
         let threshold = codec.participants() - 3 * codec.max_faults();
-        let (tips, tail) = payment_cut(&frozen, threshold, paths, coverage, |block| {
-            let header = ancestors
-                .get(&block)
-                .ok_or_else(|| Error::MissingAncestor(block.encode()))?;
-            if header.block_ref::<H>() != block
-                || header.epoch() != proof.epoch()
-                || header.context().origin().is_some()
-            {
-                return Err(Error::Proof);
-            }
-            Ok(header.parent_ref())
-        })?;
-        through = through
-            .checked_add(tail.len() as u64)
-            .ok_or(Error::Overflow)?;
-        Ok(Arc::new(Self {
+        let mut cut = PaymentCut::new(frozen.clone(), threshold, coverage)?;
+        cut.advance(&embedded)?;
+
+        let proof_limit = codec
+            .max_artifact_bytes::<S, D>()
+            .ok_or(Error::Overflow)?
+            .get();
+        let producers = protocol
+            .producers()
+            .iter()
+            .map(|&i| {
+                Bytes::copy_from_slice(
+                    scheme
+                        .participants()
+                        .get(usize::from(i))
+                        .expect("validated producer")
+                        .as_ref(),
+                )
+            })
+            .collect();
+        let lineage = codec
+            .chain_ids()
+            .map(|chain| {
+                let mut history = protocol.parameters().origins(chain).to_vec();
+                history.push((protocol.epoch(), chain));
+                history
+            })
+            .collect();
+
+        Ok(CandidateVerifier {
             epoch: proof.epoch(),
             id,
             proof: proof.encode(),
-            proof_limit: codec
-                .max_artifact_bytes::<S, D>()
-                .ok_or(Error::Overflow)?
-                .get(),
+            proof_limit,
             history: proof.leader().history(),
             frozen,
-            tail,
-            tips,
             payments,
-            through,
-            producers: protocol
-                .producers()
-                .iter()
-                .map(|&i| {
-                    Bytes::copy_from_slice(
-                        scheme
-                            .participants()
-                            .get(usize::from(i))
-                            .expect("validated producer")
-                            .as_ref(),
-                    )
-                })
-                .collect(),
-            lineage: codec
-                .chain_ids()
-                .map(|chain| {
-                    let mut history = protocol.parameters().origins(chain).to_vec();
-                    history.push((protocol.epoch(), chain));
-                    history
-                })
-                .collect(),
             predecessor: protocol.predecessor(),
             last_seen: protocol.signer_epochs(scheme),
-        }))
+            producers,
+            lineage,
+            frozen_through,
+            embedded,
+            cut,
+            _hasher: PhantomData,
+        })
     }
 
     /// Epoch completed by this candidate.
@@ -226,9 +265,21 @@ impl<D: Digest> Candidate<D> {
     pub fn frozen(&self) -> &[BlockRef<D>] {
         &self.frozen
     }
-    /// Additional payment blocks in delivery order.
-    pub fn tail(&self) -> &[BlockRef<D>] {
-        &self.tail
+    /// Total number of additional payment blocks selected above [`Self::frozen`].
+    pub const fn tail_len(&self) -> u64 {
+        self.tail_len
+    }
+    /// Non-empty payment tail ranges in old committee slot order.
+    pub fn tail_ranges(&self) -> impl DoubleEndedIterator<Item = TailRange<D>> + '_ {
+        self.frozen
+            .iter()
+            .zip(&self.tips)
+            .filter_map(|(&floor, &tip)| TailRange::new(floor, tip))
+    }
+    /// Verified parent link for a block whose header was embedded in the closing L-QC reports.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn embedded_parent(&self, block: &BlockRef<D>) -> Option<BlockRef<D>> {
+        self.embedded.get(block).copied()
     }
     /// Last cumulative index, including the payment tail.
     pub const fn through(&self) -> u64 {
@@ -237,6 +288,139 @@ impl<D: Digest> Candidate<D> {
     /// Last selected block on each source chain, including payment cuts.
     pub fn tips(&self) -> &[BlockRef<D>] {
         &self.tips
+    }
+}
+
+/// Resumable, bounded-memory verifier for a closing L-QC's payment cut.
+///
+/// The verifier retains only a sparse descending frontier of size
+/// `O(committee * payment_chains)` plus the headers already embedded inside the
+/// closing proof. Supply each requested ancestor via [`Self::supply`] (or use
+/// [`Self::resolve`] / [`Self::resolve_async`]) until [`Self::wants`] returns
+/// `None`, then call [`Self::finish`].
+pub struct CandidateVerifier<H: Hasher> {
+    epoch: Epoch,
+    id: CertificateId<H::Digest>,
+    proof: Bytes,
+    proof_limit: usize,
+    history: H::Digest,
+    frozen: Vec<BlockRef<H::Digest>>,
+    payments: Vec<bool>,
+    predecessor: Option<CertificateId<H::Digest>>,
+    last_seen: BTreeMap<Bytes, Epoch>,
+    producers: Vec<Bytes>,
+    lineage: Vec<Vec<(Epoch, ChainId)>>,
+    frozen_through: u64,
+    embedded: BTreeMap<BlockRef<H::Digest>, BlockRef<H::Digest>>,
+    cut: PaymentCut<H::Digest>,
+    _hasher: PhantomData<fn() -> H>,
+}
+
+impl<H: Hasher> fmt::Debug for CandidateVerifier<H> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CandidateVerifier")
+            .field("epoch", &self.epoch)
+            .field("id", &self.id)
+            .field("wants", &self.wants())
+            .finish()
+    }
+}
+
+impl<H: Hasher> CandidateVerifier<H> {
+    /// Returns the next certified ancestor block whose header must be supplied,
+    /// or `None` when the payment cut is ready for [`Self::finish`] (or has failed).
+    pub const fn wants(&self) -> Option<BlockRef<H::Digest>> {
+        self.cut.wants()
+    }
+
+    /// Supply the header for the exact block currently requested by [`Self::wants`].
+    ///
+    /// Validates the header's canonical digest, chain, height, epoch, and native
+    /// payment evidence before advancing. An invalid header returns
+    /// `Err(Error::Proof)` without modifying verifier state, so the caller can
+    /// retry with another source.
+    pub fn supply(&mut self, header: &TransactionBlockHeader<H::Digest>) -> Result<(), Error> {
+        if let Some(error) = self.cut.failed() {
+            return Err(error);
+        }
+        let wanted = self.cut.wants().ok_or(Error::Configuration)?;
+        if !self.valid_payment_header(wanted, header) {
+            return Err(Error::Proof);
+        }
+        self.cut.supply_parent(header.parent_ref(), &self.embedded)
+    }
+
+    /// Complete verification and return the compact [`Candidate`].
+    ///
+    /// Returns `Err(Error::MissingAncestor(_))` if [`Self::wants`] is still `Some`.
+    pub fn finish(mut self) -> Result<Arc<Candidate<H::Digest>>, Error> {
+        let cut = self.cut.finish()?;
+        let through = self
+            .frozen_through
+            .checked_add(cut.tail_len)
+            .ok_or(Error::Overflow)?;
+        self.embedded.retain(|block, _| {
+            let i = block.chain().index();
+            block.height() > self.frozen[i].height() && block.height() <= cut.tips[i].height()
+        });
+        Ok(Arc::new(Candidate {
+            epoch: self.epoch,
+            id: self.id,
+            proof: self.proof,
+            proof_limit: self.proof_limit,
+            history: self.history,
+            frozen: self.frozen,
+            tips: cut.tips,
+            tail_len: cut.tail_len,
+            embedded: self.embedded,
+            payments: self.payments,
+            predecessor: self.predecessor,
+            last_seen: self.last_seen,
+            producers: self.producers,
+            lineage: self.lineage,
+            through,
+        }))
+    }
+
+    /// Drive verification to completion using a synchronous ancestor lookup.
+    pub fn resolve<F>(mut self, mut fetch: F) -> Result<Arc<Candidate<H::Digest>>, Error>
+    where
+        F: FnMut(BlockRef<H::Digest>) -> Result<TransactionBlockHeader<H::Digest>, Error>,
+    {
+        while let Some(block) = self.wants() {
+            let header = fetch(block)?;
+            self.supply(&header)?;
+        }
+        self.finish()
+    }
+
+    /// Drive verification to completion using a bounded asynchronous ancestor fetch.
+    pub async fn resolve_async<F, Fut, E>(
+        mut self,
+        mut fetch: F,
+    ) -> Result<Arc<Candidate<H::Digest>>, E>
+    where
+        F: FnMut(BlockRef<H::Digest>) -> Fut,
+        Fut: Future<Output = Result<TransactionBlockHeader<H::Digest>, E>>,
+        E: From<Error>,
+    {
+        while let Some(block) = self.wants() {
+            let header = fetch(block).await?;
+            self.supply(&header)?;
+        }
+        Ok(self.finish()?)
+    }
+
+    fn valid_payment_header(
+        &self,
+        expected: BlockRef<H::Digest>,
+        header: &TransactionBlockHeader<H::Digest>,
+    ) -> bool {
+        self.payments.get(expected.chain().index()) == Some(&true)
+            && header.block_ref::<H>() == expected
+            && header.epoch() == self.epoch
+            && header.context().origin().is_none()
+            && header.context().reference().is_some()
     }
 }
 
@@ -507,51 +691,4 @@ impl<D: Digest> Protocol<D> {
         opening.selected = Some(id);
         Ok(self.begin(opening))
     }
-}
-
-type Paths<D> = BTreeMap<BlockRef<D>, BlockRef<D>>;
-type Cut<D> = (Vec<BlockRef<D>>, Vec<BlockRef<D>>);
-
-/// Count one vote for every ancestor of a report top, regardless of the
-/// distance between its certified base and the emitted prefix.
-pub(crate) fn payment_cut<D: Digest>(
-    frozen: &[BlockRef<D>],
-    threshold: usize,
-    mut paths: Paths<D>,
-    mut coverage: BTreeMap<BlockRef<D>, usize>,
-    mut fetch: impl FnMut(BlockRef<D>) -> Result<BlockRef<D>, Error>,
-) -> Result<Cut<D>, Error> {
-    // Descendants sort after parents on each chain. Pass the accumulated
-    // signer count down each edge once, including the shared suffix of
-    // paths whose bases were at different heights.
-
-    let mut supported = BTreeMap::new();
-    while let Some((block, count)) = coverage.pop_last() {
-        let i = block.chain().index();
-        let floor = frozen[i];
-        if block.height() <= floor.height() {
-            continue;
-        }
-        let parent = match paths.remove(&block) {
-            Some(parent) => parent,
-            None => fetch(block)?,
-        };
-        // Two qualifying siblings would require more than n - f reports.
-        if count >= threshold && supported.insert(parent, block).is_some() {
-            return Err(Error::Conflict);
-        }
-        *coverage.entry(parent).or_default() += count;
-    }
-    // A report can cover a fork below the emitted tip. Only descendants
-    // of the exact emitted block can become part of the completed log.
-    let mut tips = frozen.to_vec();
-    let mut tail = Vec::new();
-    for tip in &mut tips {
-        while let Some(child) = supported.remove(tip) {
-            tail.push(child);
-            *tip = child;
-        }
-    }
-
-    Ok((tips, tail))
 }

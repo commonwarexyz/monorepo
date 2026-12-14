@@ -150,7 +150,7 @@ async fn selected_after_departure(
     let opening: Protocol<D> = template
         .config
         .open_successor(&[None, None], std::slice::from_ref(&candidate), |q| {
-            q.tail().len() == 2
+            q.tail_len() == 2
         })
         .unwrap();
     configure(&mut committee, opening.clone());
@@ -193,22 +193,40 @@ async fn selected_after_departure(
     for i in 0..PARTICIPANTS as usize {
         cluster.crash(i).await;
     }
-    let mut boundary = Handoff::open(
+    let mut boundary = Handoff::open::<Sha256, _, _>(
         context.child("link"),
         "disjoint",
-        selected,
+        selected.clone(),
         OutputIndex::zero(),
+        |_| async { panic!("all selected headers are embedded") },
     )
     .await
     .unwrap();
-    for (i, &block) in candidate.tail().iter().enumerate() {
-        let item = Delivery::Payment {
-            index: OutputIndex::new(i as u64 + 1),
-            block,
-        };
-        assert_eq!(boundary.pending(), Some(item));
-        boundary = boundary.acknowledge(item).await.unwrap();
-    }
+    // Acknowledge block 1, restart with delayed acknowledgement on block 2, then finish.
+    let first = boundary.pending().unwrap();
+    assert!(
+        matches!(first, Delivery::Payment { index, block } if index.get() == 1 && block.height().get() == 1)
+    );
+    boundary = boundary.acknowledge(first).await.unwrap();
+    drop(boundary);
+    let mut boundary = Handoff::open::<Sha256, _, _>(
+        context.child("link_reopen"),
+        "disjoint",
+        selected,
+        OutputIndex::zero(),
+        |_| async { panic!("committed handoff must not rewalk headers") },
+    )
+    .await
+    .unwrap();
+    let second = boundary.pending().unwrap();
+    assert_eq!(
+        second,
+        Delivery::Payment {
+            index: OutputIndex::new(2),
+            block: candidate.tips()[0],
+        }
+    );
+    boundary = boundary.acknowledge(second).await.unwrap();
     let end = boundary.pending().unwrap();
     assert!(matches!(end, Delivery::End { through, .. } if through.get() == 2));
     let active = boundary
