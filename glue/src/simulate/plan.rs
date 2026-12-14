@@ -663,6 +663,18 @@ impl<D: EngineDefinition> Plan<D> {
                 // Check finalization properties
                 self.check_finalization(&team).await?;
 
+                // Start delayed validators first, as updates trail processed heights.
+                if !delayed_started && !delayed.is_empty() && self.delay_reached(&tracker) {
+                    info!(target: "simulator", "starting delayed participants");
+                    let mut order: Vec<_> = delayed.iter().cloned().collect();
+                    order.shuffle(&mut ctx);
+                    for name in order {
+                        team.start_one(&ctx, &oracle, name, monitor_tx.clone(), true)
+                            .await;
+                    }
+                    delayed_started = true;
+                }
+
                 // Check termination.
                 let target_count = if delayed_started { total } else { active_count };
                 let states = team.active_states();
@@ -689,18 +701,6 @@ impl<D: EngineDefinition> Plan<D> {
                         )
                         .await;
                     break;
-                }
-
-                // Start delayed validators after enough progress
-                if !delayed_started && !delayed.is_empty() && self.delay_reached(&tracker) {
-                    info!(target: "simulator", "starting delayed participants");
-                    let mut order: Vec<_> = delayed.iter().cloned().collect();
-                    order.shuffle(&mut ctx);
-                    for name in order {
-                        team.start_one(&ctx, &oracle, name, monitor_tx.clone(), true)
-                            .await;
-                    }
-                    delayed_started = true;
                 }
             },
             _ = ctx.sleep(EXIT_POLL) => {
