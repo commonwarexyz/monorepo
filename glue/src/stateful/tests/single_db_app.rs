@@ -84,7 +84,7 @@ pub(super) fn qmdb_config(prefix: &str, page_cache: CacheRef) -> fixed::Config<T
         },
         log: FixedLogConfig {
             partition: format!("{prefix}-qmdb-log-journal"),
-            items_per_blob: NZU64!(7),
+            items_per_blob: LOG_ITEMS_PER_BLOB,
             page_cache,
             write_buffer: IO_BUFFER_SIZE,
             replay_buffer: IO_BUFFER_SIZE,
@@ -678,8 +678,8 @@ where
             },
         );
 
-        // Observe the oldest operation QMDB still retains, to assert pruning ran.
-        let oldest_retained: OldestRetained = Arc::new(move || {
+        // Observe the first readable operation after pruning.
+        let pruning_boundary: PruningBoundary = Arc::new(move || {
             snapshot_subscriber
                 .latest()
                 .map(|snapshot| snapshot.bounds().start)
@@ -819,7 +819,7 @@ where
                 marshal: marshal_mailbox,
                 state_sync_resumed,
                 state_sync_height,
-                oldest_retained,
+                pruning_boundary,
             },
         )
     }

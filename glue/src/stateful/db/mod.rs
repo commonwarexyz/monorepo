@@ -278,9 +278,9 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
 
     /// Prunes the database to a previously finalized sync target.
     ///
-    /// Callers must await every handle returned by [`Self::finalize`] before pruning. Pruning
-    /// effects must be durable before this returns. The default implementation does nothing, for
-    /// databases without prunable history.
+    /// Callers must await every handle returned by [`Self::finalize`] before pruning. History below
+    /// the target may be readable again after a restart, until a later prune covers it. The
+    /// default implementation does nothing, for databases without prunable history.
     fn prune(
         self,
         _target: &Self::SyncTarget,
