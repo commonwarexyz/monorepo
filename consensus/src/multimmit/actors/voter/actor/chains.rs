@@ -324,6 +324,9 @@ where
                     self.telemetry.metrics.stale.inc();
                     return Ok(());
                 }
+                if let Some(da) = self.chains.da(block.chain()) {
+                    da.recovered(certificate.header());
+                }
                 self.track_in_round(|core| {
                     core.enqueue(Input::Crypto(CryptoCompletion::DaCertificate {
                         block,
