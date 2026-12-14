@@ -40,8 +40,10 @@ configured for every entry it will use (`Keys` and `Entries` in `src/keys.rs`).
 ## Certificates
 
 Two `marshal` actors (`standard` and `coding`), each backed by `impl_certificate_indexed!`, hold
-the certificates of all eras. The coding marshal takes over from the standard marshal at `A` via
-`set_anchor` and carries on through `B`, `C`, and `D`.
+the certificates of all eras. At `A`, the node waits for the standard marshal to record the last
+standard block as processed. It starts the coding marshal with `Start::Anchor` derived from
+that block, then names epoch `A`. On restart it derives the same anchor from standard storage
+and resumes at the coding marshal's durable position.
 
 The hash of a block changes with the marshal. The standard marshal's blocks are hashed with
 SHA-256 and the coding marshal's with BLAKE3. The anchor at `A` carries the SHA-256 digest of the

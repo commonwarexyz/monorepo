@@ -20,23 +20,24 @@ use crate::{
     config::{Dissemination, Era, Plan},
     handshake::{Completed, Connections, Role},
     keys::{Identity, Keys, Network, Suite},
-    types::{Certificate, Committee, Provider, PublicKey, Verifier},
+    types::{Certificate, CodingMarshal, Committee, Provider, PublicKey, Verifier},
     validator::{self, Started},
 };
 use commonware_consensus::{
     Epochable as _,
-    simplex::types::Finalization,
+    simplex::{marshal::core::Processed, types::Finalization},
     types::{Epoch, Epocher as _, Height},
 };
 use commonware_cryptography::{
-    Digest as DigestTrait, Digestible as _,
+    Committable as _, Digest as DigestTrait, Digestible as _,
     certificate::{Provider as _, indexed},
 };
 use commonware_cryptography_ml_kem::{MlKem768, MlKem1024};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic};
 use commonware_stream::{cups, sake};
-use commonware_utils::{NZU64, test_rng};
+use commonware_utils::{NZU64, channel::oneshot, test_rng};
+use rstest::rstest;
 use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -172,6 +173,15 @@ impl World {
 
     /// Starts the node at position `index` with `reach` and waits until it runs.
     async fn launch(&mut self, index: u64, reach: Reach) {
+        self.launch_with_pause(index, reach, None).await;
+    }
+
+    async fn launch_with_pause(
+        &mut self,
+        index: u64,
+        reach: Reach,
+        pause: Option<(Cut, oneshot::Sender<()>)>,
+    ) {
         let run = self.runs[index as usize];
         self.runs[index as usize] += 1;
         let listen = match reach {
@@ -196,6 +206,7 @@ impl World {
             network,
             listen,
             connections: self.connections.clone(),
+            pause,
         };
         let (handle, started) = validator::start(context, config);
         let started = started.await.expect("node must start");
@@ -218,6 +229,14 @@ impl World {
             .as_ref()
             .expect("node must be running");
         started
+    }
+
+    async fn coding(&self, index: u64) -> CodingMarshal {
+        self.node(index)
+            .coding
+            .clone()
+            .await
+            .expect("coding marshal must start")
     }
 
     /// Returns the height of the last finalized block the application of `index` processed.
@@ -397,13 +416,14 @@ impl World {
         through: u64,
     ) -> (Vec<Committee>, BTreeSet<Dissemination>) {
         let epocher = self.plan.epocher();
+        let coding_marshal = self.coding(index).await;
         let mut committees = Vec::new();
         let mut modes = BTreeSet::new();
         for height in (1..=through).map(Height::new) {
             let epoch = epocher.containing(height).unwrap().epoch();
             let mode = self.plan.dissemination(epoch);
             let standard = self.node(index).standard.get_finalization(height).await;
-            let coding = self.node(index).coding.get_finalization(height).await;
+            let coding = coding_marshal.get_finalization(height).await;
             let committee = match mode {
                 Dissemination::Standard => {
                     assert!(
@@ -451,8 +471,8 @@ impl World {
                 .1
                 .to_string(),
             Dissemination::Coding => self
-                .node(index)
-                .coding
+                .coding(index)
+                .await
                 .get_info(height)
                 .await
                 .expect("node must hold coding block at target height")
@@ -478,10 +498,9 @@ impl World {
     async fn coding_chain_continues(&self, index: u64, epoch: u64) {
         let last = self.last(epoch - 1);
         let mut parent = None;
+        let coding = self.coding(index).await;
         for height in (last - 1..=last + 1).map(Height::new) {
-            let block = self
-                .node(index)
-                .coding
+            let block = coding
                 .get_block(height)
                 .await
                 .expect("node must hold coding block around the epoch boundary");
@@ -503,6 +522,86 @@ fn runner(seed: u64) -> deterministic::Runner {
         .with_seed(seed)
         .with_timeout(Some(Duration::from_secs(1_800)));
     deterministic::Runner::new(config)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cut {
+    BeforeAck,
+    BeforeAnchor,
+    AfterAnchor,
+    AfterName,
+}
+
+/// Recovery replays the standard boundary only while its acknowledgement is outstanding.
+#[rstest]
+#[case::before_ack(Cut::BeforeAck)]
+#[case::before_anchor(Cut::BeforeAnchor)]
+#[case::after_anchor(Cut::AfterAnchor)]
+#[case::after_name(Cut::AfterName)]
+fn restart_at_coding_handoff(#[case] cut: Cut) {
+    let plan = Plan::new(NZU64!(5), [1, 3, 5, 7]);
+    let height = plan.epocher().last(Epoch::zero()).unwrap();
+
+    // Stop the validator at the selected handoff step.
+    let replay = cut == Cut::BeforeAck;
+    let (expected, checkpoint) = runner(0).start_and_recover(|context| async move {
+        let mut world = World::new(context, plan);
+        let (reached, paused) = oneshot::channel();
+        world
+            .launch_with_pause(RESTARTED, Reach::Both, Some((cut, reached)))
+            .await;
+        for index in 0..RESTARTED {
+            world.launch(index, Reach::Both).await;
+        }
+        paused.await.expect("validator must reach the handoff");
+        let node = world.node(RESTARTED);
+        assert_eq!(node.application.first(), Some(Height::zero()));
+        assert_eq!(node.application.tip(), Some(height));
+        assert_eq!(
+            node.standard.get_processed().await,
+            Some(Processed::Block(if replay {
+                height.previous().unwrap()
+            } else {
+                height
+            }))
+        );
+        let block = node.standard.get_block(height).await.unwrap();
+        world
+            .network(named)
+            .coding_anchor(block.digest(), height, block.inner().timestamp)
+            .await
+            .commitment()
+    });
+
+    // Reopen the validator alone so peers cannot supply the anchor or advance its progress.
+    deterministic::Runner::from(checkpoint).start(|context| async move {
+        let mut world = World::new(context, plan);
+        world.launch(RESTARTED, Reach::Both).await;
+        let coding = world.coding(RESTARTED).await;
+        let (processed, anchor) = coding
+            .get_anchor()
+            .await
+            .expect("coding must start anchored");
+        assert_eq!(processed, Processed::Block(height));
+        assert_eq!(anchor.commitment(), expected);
+        assert!(coding.get_finalization(height).await.is_none());
+        assert_eq!(
+            world.node(RESTARTED).application.first(),
+            replay.then_some(height)
+        );
+
+        // The first new delivery extends the boundary and agrees with the other validators.
+        for index in 0..RESTARTED {
+            world.launch(index, Reach::Both).await;
+        }
+        world
+            .agree(&[0, 1, 2, RESTARTED], height.next().get())
+            .await;
+        assert_eq!(
+            world.node(RESTARTED).application.first(),
+            Some(if replay { height } else { height.next() })
+        );
+    });
 }
 
 /// Runs the network of [UPGRADE_PLAN] through every upgrade with `seed` and returns a digest of
