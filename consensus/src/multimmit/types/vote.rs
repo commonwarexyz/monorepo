@@ -15,7 +15,9 @@ use crate::{
     },
     types::{Attributable, Epoch, Participant, Round, View},
 };
-use bytes::{BufMut, Bytes, BytesMut};
+#[cfg(any(not(target_arch = "wasm32"), test, feature = "mocks"))]
+use bytes::BytesMut;
+use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize as _, RangeCfg, Read, ReadExt, Viewing, Write,
 };
@@ -28,6 +30,7 @@ static EMPTY_REPORT: LazyLock<Arc<Bytes>> = LazyLock::new(Arc::default);
 
 /// Canonical prefix of the signed closing reports. A successor names the
 /// same predecessor as its leader even when its local preference differs.
+#[cfg(any(not(target_arch = "wasm32"), test, feature = "mocks"))]
 pub(crate) fn report_buffer<D: Digest>(predecessor: Option<CertificateId<D>>) -> BytesMut {
     let mut bytes = BytesMut::new();
     REPORT_VERSION.write(&mut bytes);

@@ -463,6 +463,7 @@ impl<D: Digest> Protocol<D> {
 
     /// Activate the chosen log after durably recording its selection. Reopen
     /// the same epoch journal with this descriptor before enabling data work.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn adopt(self, selected: &Selected<D>) -> Result<Self, Error> {
         let mut opening = self.opening.as_deref().ok_or(Error::Configuration)?.clone();
         let id = selected.candidate.id;
