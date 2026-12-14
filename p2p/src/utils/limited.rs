@@ -1,6 +1,6 @@
 //! Rate-limited [`UnlimitedSender`] wrapper.
 
-use crate::{Recipients, SendError, UnlimitedSender};
+use crate::{Recipients, SendError, Sender, UnlimitedSender};
 use commonware_actor::{Feedback, Unreliable};
 use commonware_runtime::{Clock, IoBufs, KeyedRateLimiter, Quota};
 use commonware_utils::{Array, channel::ring, sync::Mutex};
@@ -171,6 +171,26 @@ where
         Self { sender, state }
     }
 
+    /// Returns the unique `recipients` that are not rate-limited, without charging them.
+    #[cfg(test)]
+    pub(crate) fn available(
+        &mut self,
+        recipients: Recipients<S::Name>,
+    ) -> Result<Vec<S::Name>, SystemTime> {
+        self.state
+            .lock()
+            .available(recipients)
+            .map(|recipients| resolved(&recipients))
+    }
+}
+
+impl<E, S> Sender for LimitedSender<E, S>
+where
+    E: Clock,
+    S: UnlimitedSender,
+{
+    type Name = S::Name;
+
     /// Sends a message to the unique `recipients` that are not rate-limited, and charges each of
     /// them one message if the submission is accepted.
     ///
@@ -179,7 +199,7 @@ where
     /// recipient is rate-limited, with the latest retry time among those recipients. If the
     /// wrapped sender does not accept the submission, returns [`SendError::Rejected`] or
     /// [`SendError::Closed`].
-    pub fn try_send(
+    fn try_send(
         &mut self,
         recipients: Recipients<S::Name>,
         message: impl Into<IoBufs> + Send,
@@ -203,18 +223,6 @@ where
             Unreliable::Outcome(Feedback::Closed) => Err(SendError::Closed),
             Unreliable::Rejected => Err(SendError::Rejected),
         }
-    }
-
-    /// Returns the unique `recipients` that are not rate-limited, without charging them.
-    #[cfg(test)]
-    pub(crate) fn available(
-        &mut self,
-        recipients: Recipients<S::Name>,
-    ) -> Result<Vec<S::Name>, SystemTime> {
-        self.state
-            .lock()
-            .available(recipients)
-            .map(|recipients| resolved(&recipients))
     }
 }
 

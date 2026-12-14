@@ -925,37 +925,6 @@ mod tests {
         }
     }
 
-    // Rate-limits per peer with the production limiter, which charges a peer only when its
-    // submission is accepted
-    struct LimitedMockSender<E: Clock, S: UnlimitedSender<Name = PublicKey>>(
-        limited::LimitedSender<E, S>,
-    );
-
-    impl<E: Clock, S: UnlimitedSender<Name = PublicKey>> Clone for LimitedMockSender<E, S> {
-        fn clone(&self) -> Self {
-            Self(self.0.clone())
-        }
-    }
-
-    impl<E: Clock, S: UnlimitedSender<Name = PublicKey>> LimitedMockSender<E, S> {
-        fn new(inner: S, quota: Quota, clock: E) -> Self {
-            Self(limited::LimitedSender::new(inner, quota, clock, NoPeers))
-        }
-    }
-
-    impl<E: Clock, S: UnlimitedSender<Name = PublicKey>> Sender for LimitedMockSender<E, S> {
-        type Name = PublicKey;
-
-        fn try_send(
-            &mut self,
-            recipients: Recipients<Self::Name>,
-            message: impl Into<IoBufs> + Send,
-            priority: bool,
-        ) -> Result<Vec<Self::Name>, SendError> {
-            self.0.try_send(recipients, message, priority)
-        }
-    }
-
     fn create_test_fetcher(context: Context) -> Fetcher<Context, PublicKey, MockKey> {
         let public_key = PrivateKey::from_seed(0).public_key();
         let config = Config {
@@ -2040,10 +2009,11 @@ mod tests {
                 .map(|seed| PrivateKey::from_seed(seed).public_key())
                 .collect();
             fetcher.reconcile(&peers);
-            let mut sender = WrappedSender::new(LimitedMockSender::new(
+            let mut sender = WrappedSender::new(limited::LimitedSender::new(
                 SuccessMockSenderInner,
                 Quota::per_second(NZU32!(1)),
                 context.child("rate_limiter"),
+                NoPeers,
             ));
 
             // Key 1 exhausts its target's quota and schedules a retry.
@@ -2188,10 +2158,11 @@ mod tests {
             let peer = PrivateKey::from_seed(1).public_key();
             fetcher.reconcile(slice::from_ref(&peer));
             let accept = Arc::new(AtomicBool::new(false));
-            let mut sender = WrappedSender::new(LimitedMockSender::new(
+            let mut sender = WrappedSender::new(limited::LimitedSender::new(
                 Toggle(accept.clone()),
                 Quota::per_second(NZU32!(1)),
                 context.child("rate_limiter"),
+                NoPeers,
             ));
             assert_eq!(fetcher.request_id, None);
 
@@ -2252,10 +2223,11 @@ mod tests {
                 let rejecting_peer = PrivateKey::from_seed(2).public_key();
                 fetcher.reconcile(&[limited_peer.clone(), rejecting_peer.clone()]);
                 let accept = Arc::new(AtomicBool::new(true));
-                let mut sender = WrappedSender::new(LimitedMockSender::new(
+                let mut sender = WrappedSender::new(limited::LimitedSender::new(
                     Toggle(accept.clone()),
                     Quota::per_second(NZU32!(1)),
                     context.child("rate_limiter"),
+                    NoPeers,
                 ));
 
                 // Spend the first peer's token, leaving the second peer available.
@@ -2573,10 +2545,11 @@ mod tests {
             let mut fetcher = create_test_fetcher(context.child("fetcher"));
             let peer = PrivateKey::from_seed(1).public_key();
             fetcher.reconcile(&[peer]);
-            let mut sender = WrappedSender::new(LimitedMockSender::new(
+            let mut sender = WrappedSender::new(limited::LimitedSender::new(
                 SuccessMockSenderInner,
                 Quota::per_second(NZU32!(1)),
                 context.child("rate_limiter"),
+                NoPeers,
             ));
 
             // Exhaust the peer's token before queuing requests at the same instant.
@@ -2628,10 +2601,11 @@ mod tests {
                 Fetcher::new(context.child("fetcher"), config);
             fetcher.reconcile(&[public_key, peer1.clone(), peer2.clone()]);
             let quota = Quota::per_second(NZU32!(1));
-            let mut sender = WrappedSender::new(LimitedMockSender::new(
+            let mut sender = WrappedSender::new(limited::LimitedSender::new(
                 SuccessMockSenderInner,
                 quota,
                 context.child("rate_limiter"),
+                NoPeers,
             ));
 
             // Add three keys with different targets:
@@ -3123,10 +3097,11 @@ mod tests {
                 let a = PrivateKey::from_seed(1).public_key();
                 let b = PrivateKey::from_seed(2).public_key();
                 fetcher.reconcile(&[a.clone(), b.clone()]);
-                let mut sender = WrappedSender::new(LimitedMockSender::new(
+                let mut sender = WrappedSender::new(limited::LimitedSender::new(
                     SuccessMockSenderInner,
                     Quota::per_second(NZU32!(1)),
                     context.child("rate_limiter"),
+                    NoPeers,
                 ));
 
                 // Have B report missing data, then let its send token refill for the retry.
