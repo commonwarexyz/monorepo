@@ -10,7 +10,9 @@
 //! has its record in the node's surviving journal.
 //! After a restart, the current view is at least the view of every own `Echo` record that it
 //! replays. Each process of a node has at most one live `propose` call and calls `propose` at most
-//! once for each view, counted after the view filter of the actor.
+//! once for each view, counted after the view filter of the actor. An early request for the next
+//! view rests on the evidence that the rule names, checked against the node's journal and the
+//! senders it counted, and a timeout summary restates the own early `Notarize` of the next view.
 
 use super::{
     actor::section,
@@ -24,7 +26,10 @@ use super::{
 };
 use crate::{
     Viewable,
-    simplex::elector::{Config as ElectorConfig, RoundRobin, RoundRobinElector},
+    simplex::{
+        elector::{Config as ElectorConfig, RoundRobin, RoundRobinElector},
+        types::Context,
+    },
     types::{Epoch, Participant, Round, View},
 };
 use commonware_cryptography::{
@@ -70,6 +75,12 @@ struct Node {
     notarized: BTreeMap<View, BTreeSet<Id>>,
     finalized: BTreeMap<View, Candidate<D>>,
     restarts: usize,
+    /// The node's view as the outputs of its turns move it.
+    view: View,
+    /// Senders that delivered `Notarize(c)` to the node since its last start, by id of `c`.
+    delivered: BTreeMap<Id, BTreeSet<Participant>>,
+    /// Early requests of this process: the target view and the parent id.
+    early: BTreeMap<View, Id>,
 }
 
 struct Harness {
@@ -92,6 +103,8 @@ struct Harness {
     by_view: BTreeMap<View, Vec<Candidate<D>>>,
     all_final: BTreeMap<View, Candidate<D>>,
     stats: BTreeMap<&'static str, u64>,
+    /// Own `Notarize` votes that answer an early request, by view.
+    early_votes: BTreeMap<View, BTreeSet<Id>>,
     byz_on: bool,
     chaos: bool,
     log: Vec<String>,
@@ -132,6 +145,9 @@ impl Harness {
                 notarized: BTreeMap::new(),
                 finalized: BTreeMap::new(),
                 restarts: 0,
+                view: View::zero(),
+                delivered: BTreeMap::new(),
+                early: BTreeMap::new(),
             });
         }
         let q = nodes[0].state.quorum();
@@ -158,6 +174,7 @@ impl Harness {
             by_view: BTreeMap::new(),
             all_final: BTreeMap::new(),
             stats: BTreeMap::new(),
+            early_votes: BTreeMap::new(),
             byz_on: true,
             chaos: true,
             log: Vec::new(),
@@ -219,6 +236,18 @@ impl Harness {
         let j = &self.nodes[i].journal;
         let v = c.view();
         let w = c.parent_view;
+        if self.nodes[i].early.get(&v) == Some(&c.parent_id) {
+            // An answer to an early request of this process: the floor is below the parent's
+            // view, or is the parent.
+            let floor = self.journal_floor(j.iter());
+            if floor.view() >= w && floor.id() != c.parent_id {
+                self.fail(format!(
+                    "node {i} cast an early Notarize in v{v} on a parent the floor v{} passed",
+                    floor.view()
+                ));
+            }
+            return;
+        }
         if w >= v {
             self.fail(format!(
                 "node {i} notarized candidate with parent_view >= view"
@@ -288,6 +317,155 @@ impl Harness {
         }
     }
 
+    /// Returns the highest floor that `records` journal.
+    fn journal_floor<'r>(&self, records: impl Iterator<Item = &'r Record<D>>) -> Candidate<D> {
+        let mut floor = self.genesis.clone();
+        for r in records {
+            if let Record::Finalized { candidate, .. } | Record::Floor(candidate) = r
+                && candidate.view() > floor.view()
+            {
+                floor = candidate.clone();
+            }
+        }
+        floor
+    }
+
+    /// Checks one turn of node `i` from its full output list, before a crash cut keeps a prefix
+    /// of it. The node's view at each output is its view before the turn, moved by each
+    /// `Entered` before the output. A `Propose` for the next view is an early request (O1).
+    fn check_turn(&mut self, i: usize, outs: &[Out]) {
+        let mut view = self.nodes[i].view;
+        let mut records = Vec::new();
+        let mut snapshots = self.nodes[i].state.take_early_snapshots().into_iter();
+        for o in outs {
+            match o {
+                Output::Entered { view: v, .. } => {
+                    view = *v;
+                    self.count_entry_with_request(i, view);
+                }
+                Output::Record(r) => {
+                    if let Record::Vote(Vote::Notarize(x)) = r
+                        && x.view().get() >= view.get().saturating_add(2)
+                    {
+                        self.fail(format!(
+                            "node {i} journaled Notarize of v{} while in v{view}",
+                            x.view()
+                        ));
+                    }
+                    records.push(r.clone());
+                }
+                Output::Propose(ctx) => {
+                    let u = ctx.round.view();
+                    if u.get() == view.get() + 1 {
+                        let Some(snapshot) = snapshots.next() else {
+                            self.fail(format!("node {i} asked early for v{u} without a snapshot"));
+                        };
+                        self.check_early_request(i, ctx, &records, snapshot);
+                        self.stat("early_request");
+                    } else if u != view {
+                        self.fail(format!("node {i} asked for v{u} while in v{view}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if snapshots.next().is_some() {
+            self.fail(format!("node {i} took an early snapshot without a request"));
+        }
+        self.nodes[i].view = view;
+    }
+
+    /// O1: checks an early request of node `i` for `ctx.round.view()` against the snapshot that
+    /// the state took when it asked and the node's journal up to the request.
+    fn check_early_request(
+        &mut self,
+        i: usize,
+        ctx: &Context<D, PublicKey>,
+        turn: &[Record<D>],
+        (sv, cid, senders): (View, Id, BTreeSet<Participant>),
+    ) {
+        let me = Participant::from_usize(i);
+        let u = ctx.round.view();
+        let v = View::new(u.get() - 1);
+        let nd = &self.nodes[i];
+        if nd.state.leader(u) != me {
+            self.fail(format!("node {i} asked early for v{u} it does not lead"));
+        }
+        if sv != u {
+            self.fail(format!("node {i} early snapshot names v{sv}, not v{u}"));
+        }
+        let journal: Vec<_> = nd.kept.iter().chain(turn.iter()).collect();
+        for r in &journal {
+            let blocked = match r {
+                Record::Vote(Vote::Notarize(x)) => x.view() == u,
+                Record::Vote(Vote::Nullified(rd)) => rd.view() == v,
+                _ => false,
+            };
+            if blocked {
+                self.fail(format!("node {i} asked early for v{u} after {r:?}"));
+            }
+        }
+        let Some(c) = journal.iter().find_map(|r| match r {
+            Record::Vote(Vote::Finalize(x)) if x.id() == cid => Some(x.clone()),
+            _ => None,
+        }) else {
+            self.fail(format!(
+                "node {i} asked early for v{u} without its Finalize"
+            ));
+        };
+        if c.view() != v || ctx.parent != (v, c.payload) {
+            self.fail(format!("node {i} early context names another parent"));
+        }
+        let certified = journal.iter().any(|r| {
+            matches!(
+                r,
+                Record::Certified { round, payload, success: true }
+                    if round.view() == v && *payload == c.payload
+            )
+        });
+        if !certified {
+            self.fail(format!(
+                "node {i} asked early for v{u} without Certified(c)"
+            ));
+        }
+        let floor = self.journal_floor(journal.iter().copied());
+        if floor.view().get() + 2 != u.get()
+            || c.parent_view != floor.view()
+            || c.parent_id != floor.id()
+        {
+            self.fail(format!(
+                "node {i} asked early for v{u} on a parent off the floor v{}",
+                floor.view()
+            ));
+        }
+        if senders.len() < self.q {
+            self.fail(format!(
+                "node {i} asked early for v{u} with {} Notarize senders",
+                senders.len()
+            ));
+        }
+        for s in &senders {
+            let own = *s == me
+                && journal
+                    .iter()
+                    .any(|r| matches!(r, Record::Vote(Vote::Notarize(x)) if x.id() == cid));
+            let echo = journal.iter().any(|r| {
+                matches!(
+                    r,
+                    Record::Echo { candidate, triggers }
+                        if candidate.id() == cid && triggers.signers().iter().any(|t| t == *s)
+                )
+            });
+            let delivered = nd.delivered.get(&cid).is_some_and(|d| d.contains(s));
+            if !own && !echo && !delivered {
+                self.fail(format!(
+                    "node {i} counted an unjustified Notarize of {s} for its early request"
+                ));
+            }
+        }
+        self.nodes[i].early.insert(u, cid);
+    }
+
     fn on_own_vote(&mut self, i: usize, vote: &Vote<D>) {
         let v = vote.view();
         match vote {
@@ -305,6 +483,14 @@ impl Harness {
                     ));
                 }
                 self.check_notarize_evidence(i, c);
+                if self.nodes[i].early.get(&v) == Some(&c.parent_id) {
+                    self.early_votes.entry(v).or_default().insert(id);
+                    if self.nodes[i].state.current_view() < v {
+                        self.stat("early_vote_in_v");
+                    } else {
+                        self.stat("early_vote_after_entry");
+                    }
+                }
                 self.nodes[i].notarize.insert(v, id);
                 self.stat("own_notarize");
             }
@@ -354,6 +540,9 @@ impl Harness {
             Vote::Nullified(_) => {
                 if !self.nodes[i].nullified.insert(v) {
                     self.fail(format!("node {i} duplicate Nullified record in v{v}"));
+                }
+                if self.early_votes.contains_key(&v) {
+                    self.stat("early_vote_dead");
                 }
             }
             Vote::Finalize(c) => {
@@ -478,6 +667,8 @@ impl Harness {
         nd.verify = None;
         nd.certify.clear();
         nd.restarts += 1;
+        nd.delivered.clear();
+        nd.early.clear();
         let before_cv = nd.state.current_view();
         let out = fresh.end_replay();
         // A crash keeps a prefix of a turn's records, so the journal holds the entry of the view
@@ -506,10 +697,12 @@ impl Harness {
             self.nodes[i].state.current_view()
         ));
         self.stat("restarts");
+        self.check_turn(i, &out);
         self.apply_inner(i, out);
     }
 
     fn apply(&mut self, i: usize, outs: Vec<Out>) {
+        self.check_turn(i, &outs);
         // Every turn with records in two journal sections is cut.
         let sections: BTreeSet<u64> = outs
             .iter()
@@ -533,6 +726,14 @@ impl Harness {
                 self.stat("crash_cut_two_sections");
             }
             self.log.push(format!("node {i} CRASH CUT at position {k}"));
+            let early = outs.iter().find_map(|o| match o {
+                Output::Record(Record::Vote(Vote::Notarize(d)))
+                    if self.nodes[i].early.get(&d.view()) == Some(&d.parent_id) =>
+                {
+                    Some(d.clone())
+                }
+                _ => None,
+            });
             let first_record = outs
                 .iter()
                 .position(|o| matches!(o, Output::Record(_)))
@@ -552,6 +753,17 @@ impl Harness {
                 effects.truncate(k - records.len());
                 kept.extend(records);
                 kept.extend(effects);
+            }
+            if let Some(d) = early {
+                let journaled = kept.iter().any(
+                    |o| matches!(o, Output::Record(Record::Vote(Vote::Notarize(x))) if *x == d),
+                );
+                let sent = kept
+                    .iter()
+                    .any(|o| matches!(o, Output::Broadcast(Vote::Notarize(x)) if *x == d));
+                if journaled && !sent {
+                    self.stat("early_vote_cut_before_send");
+                }
             }
             self.apply_effects(i, kept);
             self.restart(i);
@@ -600,6 +812,13 @@ impl Harness {
                                 candidate.view()
                             ));
                             let c = candidate.clone();
+                            if self
+                                .early_votes
+                                .get(&c.view())
+                                .is_some_and(|ids| ids.contains(&c.id()))
+                            {
+                                self.stat("early_vote_decided");
+                            }
                             self.nodes[i].journal.push(rec.clone());
                             self.nodes[i].kept.push(rec);
                             self.on_finalized(i, &c, cnt);
@@ -676,11 +895,11 @@ impl Harness {
                     self.nodes[i].certify.retain(|(r, _)| r.view() > v);
                 }
                 Output::Propose(ctx) => {
-                    // The actor calls the application only for a request in its view at the end
-                    // of the turn. A process has one live request and asks once for a view.
+                    // The actor calls the application only for a request at or above its view at
+                    // the end of the turn. A process has one live request and asks once for a view.
                     let view = ctx.round.view();
                     let node = &mut self.nodes[i];
-                    if view == node.state.current_view() {
+                    if view >= node.state.current_view() {
                         let live = node.live_request.replace(view);
                         let repeated = !node.requested_views.insert(view);
                         if let Some(live) = live {
@@ -709,7 +928,10 @@ impl Harness {
                     }
                 }
                 Output::Entered { view, .. } => {
-                    self.nodes[i].propose = None;
+                    // The application keeps a request for the entered view (an early request).
+                    if self.nodes[i].propose.is_some_and(|(v, _)| v != view) {
+                        self.nodes[i].propose = None;
+                    }
                     // The actor drops a request below the entered view.
                     if self.nodes[i].live_request.is_some_and(|live| live < view) {
                         self.nodes[i].live_request = None;
@@ -760,6 +982,21 @@ impl Harness {
         };
         let before_cv = self.nodes[to].state.current_view();
         let before_hf = self.nodes[to].state.highest_finalized().view();
+        let notarized_ids: Vec<Id> = match &msg {
+            Msg::One(Statement::Notarize(c)) => vec![c.id()],
+            Msg::Many(b) => b
+                .statements()
+                .iter()
+                .filter_map(|s| match s {
+                    Statement::Notarize(c) => Some(c.id()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        for id in notarized_ids {
+            self.nodes[to].delivered.entry(id).or_default().insert(from);
+        }
         let out = match msg {
             Msg::One(s) => self.nodes[to].state.statement(from, s),
             Msg::Many(b) => self.nodes[to].state.batch(from, b),
@@ -815,9 +1052,17 @@ impl Harness {
     }
 
     fn app(&mut self) -> bool {
+        // A slow application holds early requests while other work goes on, so that entries
+        // reach a pending early request.
+        let early = |node: &Node| {
+            node.propose
+                .is_some_and(|(v, _)| v > node.state.current_view())
+        };
+        let hold_early =
+            self.chaos && self.nodes.iter().take(self.h).any(early) && self.rng.random_bool(0.75);
         let mut opts = Vec::new();
         for (i, node) in self.nodes.iter().enumerate().take(self.h) {
-            if node.propose.is_some() {
+            if node.propose.is_some() && !(hold_early && early(node)) {
                 opts.push((i, 0));
             }
             if let Some((_, id, parent)) = node.verify
@@ -847,6 +1092,9 @@ impl Harness {
                 } else {
                     Some(self.fresh())
                 };
+                if p.is_none() && self.nodes[i].early.contains_key(&v) {
+                    self.stat("early_decline");
+                }
                 if let Some(p) = p {
                     self.add_block(p, parent);
                 }
@@ -1054,7 +1302,57 @@ impl Harness {
         let v = self.nodes[i].state.current_view();
         let out = self.nodes[i].state.timeout(v, reason);
         self.check_summary(i, &out);
+        self.check_early_vote_restated(i, v, &out);
         self.apply(i, out);
+    }
+
+    /// O4: a summary at a timeout in `v` holds the own `Notarize` of `v + 1`, the early vote.
+    fn check_early_vote_restated(&mut self, i: usize, v: View, out: &[Out]) {
+        if self.nodes[i].state.current_view() != v {
+            return;
+        }
+        let Some(next) = v.get().checked_add(1) else {
+            return;
+        };
+        let Some(d) = self.nodes[i]
+            .state
+            .own_votes(View::new(next))
+            .into_iter()
+            .find_map(|x| match x {
+                Vote::Notarize(d) => Some(d),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        let restated = out.iter().any(|o| {
+            matches!(o, Output::BroadcastBatch(b)
+                if b.statements().iter().any(|s| matches!(s, Statement::Notarize(x) if *x == d)))
+        });
+        if !restated {
+            self.fail(format!(
+                "node {i} timeout summary in v{v} omits its early vote of v{next}"
+            ));
+        }
+        self.stat("early_vote_restated");
+    }
+
+    /// Counts an entry of node `i` into `view` while an early request of this process for
+    /// `view` is pending and its parent is not notarized here.
+    fn count_entry_with_request(&mut self, i: usize, view: View) {
+        let Some((u, _)) = self.nodes[i].propose else {
+            return;
+        };
+        let Some(&cid) = self.nodes[i].early.get(&u) else {
+            return;
+        };
+        if u == view
+            && !self.nodes[i]
+                .state
+                .is_notarized(View::new(u.get() - 1), &cid)
+        {
+            self.stat("early_entry_parent_not_notarized");
+        }
     }
 
     fn tick(&mut self, i: usize) {
@@ -1235,6 +1533,19 @@ fn fuzz_n4_coordinated_byz_restarts_and_crash_cuts() {
     assert!(*stats.get("certify_above_cv").unwrap_or(&0) > 0);
     assert!(*stats.get("certify_false_above_cv").unwrap_or(&0) > 0);
     assert!(*stats.get("floor_adopted_same_cv").unwrap_or(&0) > 0);
+    for key in [
+        "early_request",
+        "early_vote_in_v",
+        "early_vote_after_entry",
+        "early_vote_cut_before_send",
+        "early_vote_restated",
+        "early_decline",
+        "early_entry_parent_not_notarized",
+        "early_vote_dead",
+        "early_vote_decided",
+    ] {
+        assert!(*stats.get(key).unwrap_or(&0) > 0, "{key}: {stats:?}");
+    }
 }
 
 #[test]
