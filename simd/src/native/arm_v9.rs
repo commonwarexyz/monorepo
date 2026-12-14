@@ -647,8 +647,8 @@ impl Simd for NativeArmV9 {
 
 impl ClMul for NativeArmV9 {
     #[inline]
-    fn u64_clmul<const IMM: i32>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
-        self.0.u64_clmul::<IMM>(a, b)
+    fn u64_clmul<const A: usize, const B: usize>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        self.0.u64_clmul::<A, B>(a, b)
     }
 }
 

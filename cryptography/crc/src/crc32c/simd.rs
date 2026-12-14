@@ -211,8 +211,8 @@ fn splat<S: ClMul>(simd: S, [lo, hi]: [u64; 2]) -> S::U64 {
 
 #[inline(always)]
 fn fold<S: ClMul>(simd: S, a: S::U64, k: S::U64, b: S::U64) -> S::U64 {
-    let lo = simd.u64_clmul::<0x00>(a, k);
-    let hi = simd.u64_clmul::<0x11>(a, k);
+    let lo = simd.u64_clmul::<0, 0>(a, k);
+    let hi = simd.u64_clmul::<1, 1>(a, k);
     simd.u64_xor3(b, lo, hi)
 }
 
@@ -452,7 +452,7 @@ impl<const WIDTH: usize, const STREAMS: usize, const VECTORS: usize>
             const K: [[u64; 2]; 4] = [factors(48), factors(32), factors(16), [0, 0]];
 
             let k = simd.u64_load(K.as_flattened());
-            let products = simd.u64_xor(simd.u64_clmul::<0>(v, k), simd.u64_clmul::<0x11>(v, k));
+            let products = simd.u64_xor(simd.u64_clmul::<0, 0>(v, k), simd.u64_clmul::<1, 1>(v, k));
             let mut p = [0; 8];
             simd.u64_store(products, &mut p);
             (

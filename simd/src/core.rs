@@ -632,17 +632,18 @@ pub trait Simd: Copy + Send + Sync + 'static {
 /// Carry-less multiplication on pairs of 64-bit lanes. Each vector must have an even
 /// number of lanes.
 pub trait ClMul: Simd {
-    /// Multiplies one lane from each input pair. Only bits 0 and 4 of `IMM` affect the result.
+    /// Multiplies lane `A` of each pair in `a` by lane `B` of the corresponding pair in `b`.
+    /// Lane 0 is the first word and lane 1 is the second.
     ///
     /// ```text
-    /// x = a[2*i + bit(IMM, 0)]
-    /// y = b[2*i + bit(IMM, 4)]
+    /// x = a[2*i + A]
+    /// y = b[2*i + B]
     /// product = P(x) * P(y)
     /// r[2*i..2*i+2] = [low 64 bits of product, high 64 bits of product]
     /// ```
     ///
-    /// **Immediate:** `0 <= IMM < 256`. Invalid values may fail to compile or panic.
-    fn u64_clmul<const IMM: i32>(self, a: Self::U64, b: Self::U64) -> Self::U64;
+    /// **Immediate:** `A < 2` and `B < 2`. Invalid indices may fail to compile or panic.
+    fn u64_clmul<const A: usize, const B: usize>(self, a: Self::U64, b: Self::U64) -> Self::U64;
 }
 
 /// The x86v4c profile uses 512-bit vectors with 64 byte lanes, 32 `u16` lanes, 16 `u32` lanes,

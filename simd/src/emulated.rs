@@ -1285,11 +1285,14 @@ mod polynomial_tests {
     use crate::{ClMul, Simd};
 
     fn check<S: ClMul>(simd: S) {
-        // X^63 * X^63 sets bit 62 of the high word.
-        let value = simd.u64_splat(1 << 63);
-        let product = simd.u64_clmul::<0x11>(value, value);
-        assert_eq!(simd.u64_extract::<0>(product), 0);
-        assert_eq!(simd.u64_extract::<1>(product), 1 << 62);
+        // [1, X^63] times [X, X^63] gives a distinct product for each lane choice.
+        let a = simd.u64_insert::<0>(simd.u64_splat(1 << 63), 1);
+        let b = simd.u64_insert::<0>(simd.u64_splat(1 << 63), 2);
+        let pair = |p| [simd.u64_extract::<0>(p), simd.u64_extract::<1>(p)];
+        assert_eq!(pair(simd.u64_clmul::<0, 0>(a, b)), [2, 0]);
+        assert_eq!(pair(simd.u64_clmul::<1, 0>(a, b)), [0, 1]);
+        assert_eq!(pair(simd.u64_clmul::<0, 1>(a, b)), [1 << 63, 0]);
+        assert_eq!(pair(simd.u64_clmul::<1, 1>(a, b)), [0, 1 << 62]);
     }
 
     #[test]

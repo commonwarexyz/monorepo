@@ -739,9 +739,18 @@ impl Simd for NativeX86V4C {
 
 impl ClMul for NativeX86V4C {
     #[inline]
-    fn u64_clmul<const IMM: i32>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+    fn u64_clmul<const A: usize, const B: usize>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        const { assert!(A < 2 && B < 2) };
         // SAFETY: Construction established AVX-512F and VPCLMULQDQ.
-        unsafe { _mm512_clmulepi64_epi128::<IMM>(a, b) }
+        // Bits 0 and 4 select the lanes of a and b, respectively.
+        unsafe {
+            match (A, B) {
+                (0, 0) => _mm512_clmulepi64_epi128::<0x00>(a, b),
+                (1, 0) => _mm512_clmulepi64_epi128::<0x01>(a, b),
+                (0, 1) => _mm512_clmulepi64_epi128::<0x10>(a, b),
+                _ => _mm512_clmulepi64_epi128::<0x11>(a, b),
+            }
+        }
     }
 }
 

@@ -22,12 +22,16 @@ pub(super) fn clmul(a: u64, mut b: u64) -> u128 {
 macro_rules! impl_clmul {
     ($backend:ty) => {
         impl $crate::ClMul for $backend {
-            fn u64_clmul<const IMM: i32>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
-                const { assert!(IMM >= 0 && IMM < 256) };
+            fn u64_clmul<const A: usize, const B: usize>(
+                self,
+                a: Self::U64,
+                b: Self::U64,
+            ) -> Self::U64 {
+                const { assert!(A < 2 && B < 2) };
                 let mut out = [0; <Self as $crate::Simd>::U64_LANES];
                 for (i, pair) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                    let x = a[2 * i + (IMM as usize & 1)];
-                    let y = b[2 * i + ((IMM as usize >> 4) & 1)];
+                    let x = a[2 * i + A];
+                    let y = b[2 * i + B];
                     let product = super::common::clmul(x, y);
                     *pair = [product as u64, (product >> 64) as u64];
                 }

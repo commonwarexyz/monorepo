@@ -334,18 +334,20 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
 
 #[cfg(not(miri))]
 fn clmul<N: ClMul, E: ClMul>(n: N, e: E, a: &[u64], b: &[u64]) {
-    // Setting the ignored bits turns 0x00 into 0xee and 0x11 into 0xff.
     let (na, nb) = (n.u64_load(a), n.u64_load(b));
     let (ea, eb) = (e.u64_load(a), e.u64_load(b));
     macro_rules! check {
-        ($($imm:literal),*) => { $(
+        ($a:literal, $b:literal) => {
             assert_eq!(
-                longs(n, n.u64_clmul::<$imm>(na, nb)),
-                longs(e, e.u64_clmul::<$imm>(ea, eb)),
+                longs(n, n.u64_clmul::<$a, $b>(na, nb)),
+                longs(e, e.u64_clmul::<$a, $b>(ea, eb)),
             );
-        )* };
+        };
     }
-    check!(0x00, 0x01, 0x10, 0x11, 0xee, 0xff);
+    check!(0, 0);
+    check!(1, 0);
+    check!(0, 1);
+    check!(1, 1);
 }
 
 #[cfg(not(miri))]

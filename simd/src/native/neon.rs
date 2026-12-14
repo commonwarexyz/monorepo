@@ -11,17 +11,17 @@ use core::arch::aarch64::{
     veorq_u8, veorq_u16, veorq_u32, veorq_u64, vextq_u8, vextq_u32, vget_high_u8, vget_low_s16,
     vget_low_u8, vget_low_u16, vgetq_lane_u8, vgetq_lane_u64, vld1_u8, vld1q_s8, vld1q_u8,
     vld1q_u16, vld1q_u32, vld1q_u64, vmaxq_u8, vmaxq_u32, vmaxvq_u8, vminq_u8, vminq_u16,
-    vminq_u32, vminvq_u8, vmlal_u32, vmovn_u16, vmovn_u64, vmull_high_p64, vmull_high_s16,
-    vmull_high_u16, vmull_p8, vmull_p64, vmull_s16, vmull_u16, vmull_u32, vmulq_u16, vmulq_u32,
-    vorrq_u8, vorrq_u32, vorrq_u64, vpaddq_s32, vqaddq_u8, vqdmulhq_s16, vqdmulhq_s32, vqsubq_u8,
-    vqtbl1q_u8, vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_p64_u64, vreinterpretq_s16_u16,
-    vreinterpretq_s32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
-    vreinterpretq_u16_p16, vreinterpretq_u16_s16, vreinterpretq_u16_u8, vreinterpretq_u16_u32,
-    vreinterpretq_u32_s32, vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u32_u64,
-    vreinterpretq_u64_u8, vreinterpretq_u64_u32, vrev32q_u8, vsetq_lane_u64, vsha256h2q_u32,
-    vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vshl_u32, vshlq_u8, vshlq_u16, vshlq_u32,
-    vshlq_u64, vshrn_n_u64, vshrq_n_u8, vst1q_u8, vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8,
-    vsubq_u16, vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp2q_u8, vuzp2q_u16, vzip1q_u8, vzip2q_u8,
+    vminq_u32, vminvq_u8, vmlal_u32, vmovn_u16, vmovn_u64, vmull_high_s16, vmull_high_u16,
+    vmull_p8, vmull_p64, vmull_s16, vmull_u16, vmull_u32, vmulq_u16, vmulq_u32, vorrq_u8,
+    vorrq_u32, vorrq_u64, vpaddq_s32, vqaddq_u8, vqdmulhq_s16, vqdmulhq_s32, vqsubq_u8, vqtbl1q_u8,
+    vqtbl2q_u8, vreinterpret_p8_u8, vreinterpretq_s16_u16, vreinterpretq_s32_u32,
+    vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_p16,
+    vreinterpretq_u16_s16, vreinterpretq_u16_u8, vreinterpretq_u16_u32, vreinterpretq_u32_s32,
+    vreinterpretq_u32_u8, vreinterpretq_u32_u16, vreinterpretq_u32_u64, vreinterpretq_u64_u8,
+    vreinterpretq_u64_u32, vrev32q_u8, vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32,
+    vsha256su0q_u32, vsha256su1q_u32, vshl_u32, vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64,
+    vshrn_n_u64, vshrq_n_u8, vst1q_u8, vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u16,
+    vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp2q_u8, vuzp2q_u16, vzip1q_u8, vzip2q_u8,
 };
 
 /// Native NEON execution token for 128-bit vectors.
@@ -929,23 +929,10 @@ impl Simd for NativeNeon {
 
 impl ClMul for NativeNeon {
     #[inline]
-    fn u64_clmul<const IMM: i32>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
-        const { assert!(IMM >= 0 && IMM < 256) };
-
-        // SAFETY: The token guarantees NEON and PMULL. Both lane indices are
-        // valid for a two-lane vector, and every bit pattern is valid.
-        unsafe {
-            let product = match IMM & 0x11 {
-                0x00 => vmull_p64(vgetq_lane_u64::<0>(a), vgetq_lane_u64::<0>(b)),
-                0x01 => vmull_p64(vgetq_lane_u64::<1>(a), vgetq_lane_u64::<0>(b)),
-                0x10 => vmull_p64(vgetq_lane_u64::<0>(a), vgetq_lane_u64::<1>(b)),
-                _ => vmull_high_p64(vreinterpretq_p64_u64(a), vreinterpretq_p64_u64(b)),
-            };
-            vcombine_u64(
-                vcreate_u64(product as u64),
-                vcreate_u64((product >> 64) as u64),
-            )
-        }
+    fn u64_clmul<const A: usize, const B: usize>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        const { assert!(A < 2 && B < 2) };
+        let product = self.clmul_u64(self.u64_extract::<A>(a), self.u64_extract::<B>(b));
+        self.u64_load(&[product as u64, (product >> 64) as u64])
     }
 }
 
