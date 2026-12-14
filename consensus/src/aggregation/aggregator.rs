@@ -254,6 +254,20 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
         }
     }
 
+    /// Identifies a conflict with an independently verified digest for this position.
+    pub(super) fn conflict(&self, digest: D) -> Option<Item<D>> {
+        let digest = match &self.state {
+            State::Early(early) if early.lock().conflicts(digest, self.max_faults) => digest,
+            State::Local { digest: local, .. } if digest != *local => *local,
+            _ => return None,
+        };
+        Some(Item {
+            epoch: self.epoch,
+            height: self.height,
+            digest,
+        })
+    }
+
     /// Verifies new evidence and waits for local execution before reporting a match.
     /// The aggregator skips verification for unrelated or redundant certificates.
     /// Use [Certificate::verify] to check a specific signature.
