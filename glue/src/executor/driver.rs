@@ -105,15 +105,20 @@ impl<S: certificate::Scheme, D: Digest> Read for Message<S, D> {
     }
 }
 
+/// The local digest request for one checkpoint.
+enum Proposal {
+    Unasked,
+    Pending,
+    Ready,
+}
+
 /// A checkpoint in the window.
 struct Slot<S: Scheme<D>, D: Digest> {
     /// Collects votes and certificates until it reports an outcome.
     collector: Option<Collector<S, D>>,
     /// The executed block's item, once a certificate for it was reported.
     certified: Option<Item<D>>,
-    /// Whether the chain was asked for the block's digest. Cleared when the chain drops the
-    /// request, so that the next retry asks again.
-    asked: bool,
+    proposal: Proposal,
     /// This node's encoded vote, once it signed one.
     vote: Option<Bytes>,
 }
@@ -124,7 +129,7 @@ impl<S: Scheme<D>, D: Digest> Slot<S, D> {
         Self {
             collector: Some(Collector::new(epoch, position, scheme)),
             certified: None,
-            asked: false,
+            proposal: Proposal::Unasked,
             vote: None,
         }
     }
@@ -148,7 +153,8 @@ impl<S: Scheme<D>, D: Digest> Slot<S, D> {
 /// [`retry_timeout`](Config::retry_timeout). Once per retry period, a validator answers
 /// each peer's stale vote with its latest durable proof. All nodes, including observers,
 /// also ask a different validator each period for a proof that advances their window.
-/// Allow capacity per peer for the window's votes, a request and a proof each period.
+/// Size the channel for each peer's fresh votes and retries, repair requests and proof
+/// replies. Rate limits that repeatedly drop the same messages can stall progress.
 ///
 /// If a proof is ahead of the window, the driver tracks that checkpoint alongside the
 /// window until execution reaches it. Keeping the first such proof lets a slow executor
@@ -160,8 +166,8 @@ impl<S: Scheme<D>, D: Digest> Slot<S, D> {
 /// While collecting votes, the driver halts the executor if more than `f` distinct
 /// signers disagree with local execution, even across different digests. It checks
 /// the sender of each vote against its signer. A conflicting certificate also halts
-/// the executor while the checkpoint is under collection, awaits persistence or is
-/// the newest durable checkpoint.
+/// the executor for an active checkpoint, a match being written to storage or the
+/// newest durable checkpoint.
 pub struct CheckpointDriver<E, S, B, K, T>
 where
     E: Spawner + CryptoRng + Clock,
@@ -252,7 +258,9 @@ where
             debug!("executor stopped before the checkpoint driver started");
             return;
         }
-        self.pin().await;
+        if self.pin(&mut sender).await.is_err() {
+            return;
+        }
         let mut deadline = self.context.current() + self.retry_timeout.get();
         select_loop! {
             self.context,
@@ -263,7 +271,9 @@ where
                 debug!("checkpoint driver stopped");
             },
             Some(_) = published.recv() else break => {
-                self.pin().await;
+                if self.pin(&mut sender).await.is_err() {
+                    break;
+                }
             },
             (position, digest) = self.digests.next_completed() => {
                 if self.executed(position, digest, &mut sender).is_err() {
@@ -285,23 +295,34 @@ where
 
     /// Moves the window above the newest durable checkpoint and asks the chain for the digests of
     /// the checkpoints that entered it.
-    async fn pin(&mut self) {
-        let mut first = Some(0);
+    async fn pin(
+        &mut self,
+        sender: &mut impl Sender<PublicKey = S::PublicKey>,
+    ) -> Result<(), Stopped> {
+        let mut first = 0;
         if let Some(certificate) = self.checkpoints.latest() {
-            first = certificate.item.height.get().checked_add(1);
-            if self
-                .latest
-                .as_ref()
-                .is_none_or(|(latest, _)| latest.height < certificate.item.height)
-            {
-                let item = certificate.item.clone();
-                self.latest = Some((item, Message::Proof(certificate).encode()));
+            let item = certificate.item.clone();
+            let through = item.height;
+            self.latest = Some((item, Message::Proof(certificate).encode()));
+
+            // Recovery can publish several archived proofs before we poll their digests.
+            // Check the evidence in every retiring slot. The executor has already reached
+            // these heights, so each pending request will return a digest or close.
+            let mut pending = self
+                .slots
+                .range(..=through)
+                .filter(|(_, slot)| matches!(slot.proposal, Proposal::Pending))
+                .count();
+            while pending > 0 {
+                let (position, digest) = self.digests.next_completed().await;
+                if position <= through {
+                    pending -= 1;
+                }
+                self.executed(position, digest, sender)?;
             }
+            // A valid checkpoint maps to (index + 1) * interval - 1.
+            first = through.get() + 1;
         }
-        let Some(first) = first else {
-            self.slots.clear();
-            return;
-        };
         let last = first.saturating_add(self.window.get() - 1);
         self.slots = self.slots.split_off(&Height::new(first));
         if self.ahead.is_some_and(|ahead| ahead.get() <= last) {
@@ -317,15 +338,16 @@ where
                 .or_insert_with(|| Slot::new(self.epoch, position, &self.scheme));
         }
         self.propose().await;
+        Ok(())
     }
 
     /// Asks the chain for the digest of every collected checkpoint it was not asked for.
     async fn propose(&mut self) {
         for (&position, slot) in &mut self.slots {
-            if slot.asked {
+            if !matches!(slot.proposal, Proposal::Unasked) {
                 continue;
             }
-            slot.asked = true;
+            slot.proposal = Proposal::Pending;
             let digest = self.checkpoints.propose(position).await;
             self.digests
                 .push(async move { (position, digest.await.ok()) });
@@ -349,14 +371,25 @@ where
                 self.slots.remove(&position);
                 self.ahead = None;
             } else {
-                slot.asked = false;
+                slot.proposal = Proposal::Unasked;
             }
             return Ok(());
         };
         let Some(collector) = slot.collector.as_mut() else {
             return Ok(());
         };
+        slot.proposal = Proposal::Ready;
         let activity = collector.local(digest, &self.strategy);
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|(item, _)| position <= item.height)
+        {
+            return self.report(
+                position,
+                activity.filter(|a| matches!(a, Activity::Diverged(_))),
+            );
+        }
         if let Some(ack) = collector.own() {
             let vote = Message::Ack(ack.clone()).encode();
             sender.send(Recipients::All, vote.clone(), false);
@@ -603,6 +636,7 @@ mod tests {
     const NEWEST: Height = Height::new(3);
 
     type TestScheme = ed25519::Scheme;
+    type Advance = (u64, Vec<Certificate<TestScheme, sha256::Digest>>);
     type TestOracle = Oracle<PublicKey, deterministic::Context>;
 
     /// An executed block. Chains of different forks disagree on every block.
@@ -651,7 +685,7 @@ mod tests {
         /// The heights the chain was told diverged, or was sent a certificate for another block.
         diverged: Arc<Mutex<Vec<Height>>>,
         /// Executes the chain up to the height sent.
-        tip: ring::Sender<u64>,
+        tip: ring::Sender<Advance>,
         _tasks: [Handle<()>; 2],
     }
 
@@ -672,7 +706,7 @@ mod tests {
                 NZU64!(INTERVAL),
             );
             let diverged = Arc::new(Mutex::new(Vec::new()));
-            let (tip_sender, mut tips) = ring::channel(NZUsize!(1));
+            let (tip_sender, mut tips) = ring::channel::<Advance>(NZUsize!(1));
             let chain = context.child("chain").spawn({
                 let diverged = diverged.clone();
                 move |_| async move {
@@ -681,11 +715,13 @@ mod tests {
                         let digest = block.digest();
                         Digested::precomputed(block, digest)
                     };
+                    let mut recover = None;
                     let mut waiting: Vec<(Height, Subscriber<Executed>)> = Vec::new();
                     loop {
                         select! {
                             request = requests.recv() => match request {
                                 Some(Request::Restore(request)) => {
+                                    recover = Some(request.recover);
                                     let _ = request.response.send(());
                                 }
                                 Some(Request::Subscribe { height, subscriber }) => {
@@ -706,7 +742,13 @@ mod tests {
                                 None => break,
                             },
                             executed = tips.recv() => match executed {
-                                Some(executed) => tip = executed,
+                                Some((executed, proofs)) => {
+                                    tip = executed;
+                                    for proof in proofs {
+                                        let height = (proof.item.height.get() + 1) * INTERVAL - 1;
+                                        recover.as_mut().unwrap()(&block(Height::new(height)), proof.encode());
+                                    }
+                                },
                                 None => break,
                             },
                         }
@@ -938,8 +980,36 @@ mod tests {
             }
 
             // Its executor reaches the block of the first certificate, but not of the second.
-            assert!(lagging.tip.send_lossy(5));
+            assert!(lagging.tip.send_lossy((5, Vec::new())));
             while lagging.latest() != Some(Height::new(2)) {
+                context.sleep(Duration::from_millis(50)).await;
+            }
+        });
+    }
+
+    #[test]
+    fn recovery_checks_dissent_before_retiring_skipped_checkpoints() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let peer = validators.fixture.participants[0].clone();
+            let node = Node::start(
+                context.child("lagging"),
+                &validators.oracle,
+                peer.clone(),
+                validators.fixture.schemes[0].clone(),
+                0,
+                0,
+            )
+            .await;
+            // Two peers on another fork vote before this node executes checkpoint zero.
+            validators.link(&peer, 1..3).await;
+            let _peers = validators.start(&context, 1..3, 1).await;
+            context.sleep(Duration::from_millis(200)).await;
+
+            // The executor recovers both checkpoints before the driver polls either digest.
+            let proofs = vec![validators.certificate(0), validators.certificate(1)];
+            assert!(node.tip.send_lossy((3, proofs)));
+            while !node.diverged.lock().contains(&Height::new(1)) {
                 context.sleep(Duration::from_millis(50)).await;
             }
         });
