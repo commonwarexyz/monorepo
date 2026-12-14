@@ -540,7 +540,7 @@ impl<D: Digest> Protocol<D> {
     pub(crate) fn begin_adopted(
         mut self,
         checkpoint: Checkpoint<D>,
-        imported: Option<Arc<crate::multimmit::epoch::Sealed<D>>>,
+        imported: Option<Arc<crate::multimmit::epoch::seal::Transfer<D>>>,
     ) -> Self {
         self.genesis = checkpoint.genesis().clone();
         self.state = EpochState::Adopted(Arc::new(Adopted {
@@ -642,7 +642,7 @@ impl<D: Digest> Protocol<D> {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn imported(&self) -> Option<Arc<crate::multimmit::epoch::Sealed<D>>> {
+    pub(crate) fn imported(&self) -> Option<Arc<crate::multimmit::epoch::seal::Transfer<D>>> {
         match &self.state {
             EpochState::Root => None,
             EpochState::Opening(opening) => opening.imported.clone(),

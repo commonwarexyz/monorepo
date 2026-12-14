@@ -7,20 +7,20 @@
 use crate::{
     Epochable, Viewable,
     multimmit::{
-        algebra::DerivedVqc,
+        algebra::{DerivedVqc, FinalTips},
         config::Role,
         machine::{
             durability::{
-                Change, DomainEvent, DurableEffect, EffectId, ProposalParent, Publication,
-                ReplayError, SignEffect, SignRequest, TransitionReason,
+                Change, DomainEvent, DurableEffect, EffectId, ProducedCarry, ProposalParent,
+                Publication, ReplayError, SignEffect, SignRequest, TransitionReason,
             },
             job::{Generation, Issued},
             reducer::machine::{Lifecycle, Machine},
         },
         scheme::Scheme,
-        types::{Artifact, ArtifactBatch, ArtifactId, BlockRef},
+        types::{Artifact, ArtifactBatch, ArtifactId, BlockRef, ChainId},
     },
-    types::View,
+    types::{Height, View},
 };
 use commonware_cryptography::{Digest, Hasher};
 use std::{collections::BTreeSet, sync::Arc};
@@ -182,11 +182,15 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if let [SignRequest::TransactionBlock(header)] = requests {
             ensure!(!self.profile.protocol().opening(), ProducerHeight);
             ensure!(
+                self.carry_permits(header.chain(), header.height()),
+                CarryHorizon
+            );
+            ensure!(
                 self.chain
                     .imported
                     .as_ref()
                     .and_then(|previous| previous.produced.get(&(header.chain(), header.height())))
-                    .is_none_or(|prior| prior == header),
+                    .is_none_or(|(prior, _)| prior == header),
                 ProducerHeight
             );
             let certified = self
@@ -204,6 +208,14 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             self.chain
                 .observe_producer_choice::<H>(header)
                 .map_err(|_| reject(TransitionReason::ChainState))?;
+            if self.profile.ordinary_producer_chain() == Some(header.chain())
+                && header.height() > self.safe_ordered_height(header.chain())
+            {
+                ensure!(
+                    self.durable.state.carry.record_produced(header.clone()),
+                    ChainState
+                );
+            }
             self.durable.state.produced_blocks = self
                 .durable
                 .state
@@ -250,6 +262,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             );
             let header = block.header();
             ensure!(self.chain.permits_vote::<H>(header), DaHeight);
+            ensure!(
+                self.carry_permits(header.chain(), header.height()),
+                CarryHorizon
+            );
             let safe = self
                 .durable
                 .state
@@ -265,6 +281,18 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                 .observe_choice::<H>(header)
                 .map_err(|_| reject(TransitionReason::ChainState))?;
             *safe = header.height();
+            if self.profile.ordinary_carry_chain(header.chain())
+                && header.height() > self.durable.safe_ordered_heights[header.chain().index()]
+            {
+                ensure!(
+                    self.durable.state.carry.record_choice(
+                        header.chain(),
+                        header.height(),
+                        header.digest::<H>(),
+                    ),
+                    ChainState
+                );
+            }
             // Most reservations touch one chain. Only allocate for additional chains.
             if *first.get_or_insert(header.chain()) != header.chain() {
                 others.insert(header.chain());
@@ -329,6 +357,31 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             publication_effect.authorized::<H>(&self.profile),
             Unauthorized
         );
+        if let Some(own_chain) = self.profile.ordinary_producer_chain() {
+            for artifact in artifacts.iter() {
+                if let Artifact::TransactionBlock(block) = artifact.as_ref()
+                    && block.header().chain() == own_chain
+                    && block.header().height()
+                        > self.durable.safe_ordered_heights[own_chain.index()]
+                {
+                    let consistent = match self
+                        .durable
+                        .state
+                        .carry
+                        .produced_at(block.header().height())
+                    {
+                        Some(ProducedCarry::Reserved(existing)) => existing == block.header(),
+                        Some(ProducedCarry::Signed(existing))
+                            if block.header().context().origin().is_none() =>
+                        {
+                            existing == block
+                        }
+                        _ => false,
+                    };
+                    ensure!(consistent, ChainState);
+                }
+            }
+        }
 
         if let Some(parent) = parent.as_ref()
             && !self.durable.state.local.contains_key(&parent.id)
@@ -337,6 +390,16 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         }
         for (id, artifact) in ids.iter().copied().zip(artifacts.iter()) {
             self.insert_local(id, artifact)?;
+            if let Some(own_chain) = self.profile.ordinary_producer_chain()
+                && let Artifact::TransactionBlock(block) = artifact.as_ref()
+                && block.header().chain() == own_chain
+                && block.header().height() > self.durable.safe_ordered_heights[own_chain.index()]
+            {
+                ensure!(
+                    self.durable.state.carry.record_signed(block.clone()),
+                    ChainState
+                );
+            }
         }
         self.finish_signing(sign, &effect)?;
         let references = ids
@@ -418,6 +481,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         retired: &[EffectId],
         artifact: &Arc<Artifact<S, H::Digest>>,
     ) -> Result<(), ReplayError> {
+        ensure!(!self.profile.protocol().opening(), ChainState);
         let Artifact::DaCertificate(certificate) = artifact.as_ref() else {
             return Err(reject(TransitionReason::ArtifactKind));
         };
@@ -713,6 +777,30 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             retired_publications == self.obligations_retired_by_floor(view),
             Retirement
         );
+        let next_safe_ordered = if self.profile.carry_horizon().is_some()
+            && !self.profile.protocol().opening()
+        {
+            if self.profile.protocol().predecessor().is_some() {
+                ensure!(
+                    certificate.leader().predecessor() == self.profile.protocol().predecessor(),
+                    FinalityFloor
+                );
+            }
+            let final_tips = FinalTips::from_lqc::<H, S>(certificate, self.profile.codec())
+                .map_err(|_| reject(TransitionReason::FinalityState))?;
+            let heights: Vec<Height> = final_tips.blocks().iter().map(BlockRef::height).collect();
+            ensure!(
+                heights.len() == self.durable.safe_ordered_heights.len()
+                    && heights
+                        .iter()
+                        .zip(&self.durable.safe_ordered_heights)
+                        .all(|(next, current)| next >= current),
+                FinalityFloor
+            );
+            Some(heights)
+        } else {
+            None
+        };
         self.check_occupancy(self.finality_floor_occupancy(
             retired_signing,
             proof_id,
@@ -726,6 +814,27 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         self.retain_durable_artifact(proof_id)?;
         if let Some(previous) = self.durable.state.signing_floor.replace(Arc::clone(proof)) {
             self.release_durable_artifact(previous.id::<H>())?;
+        }
+        if let Some(next_safe_ordered) = next_safe_ordered {
+            let advanced = next_safe_ordered
+                .iter()
+                .zip(&self.durable.safe_ordered_heights)
+                .enumerate()
+                .any(|(index, (next, current))| {
+                    !self
+                        .profile
+                        .protocol()
+                        .payment_chain(ChainId::new(index as u32))
+                        && next > current
+                });
+            self.durable.safe_ordered_heights = next_safe_ordered;
+            self.durable.state.carry.trim(
+                &self.durable.safe_ordered_heights,
+                self.profile.ordinary_producer_chain(),
+            );
+            if advanced {
+                self.chain.wake_producer();
+            }
         }
         if !late {
             self.durable.state.view = next;

@@ -82,7 +82,7 @@ pub(crate) struct ChainState<S: Scheme, D: Digest> {
     pub(super) config: CodecConfig,
     pub(super) payments: bool,
     pub(super) epoch_state: EpochState<D>,
-    pub(super) imported: Option<Arc<crate::multimmit::epoch::Sealed<D>>>,
+    pub(super) imported: Option<Arc<crate::multimmit::epoch::seal::Transfer<D>>>,
     pub(super) proposal_policy: ProposalPolicy,
     pub(super) epoch: Epoch,
     /// This node's participant when it validates, or `None` when it observes.

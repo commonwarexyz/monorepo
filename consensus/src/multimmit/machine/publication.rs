@@ -151,12 +151,29 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let Some(counts) = self.obligation_counts(core::iter::empty()) else {
             return vec![0; bounds.da.len()];
         };
-        bounds
+        let mut credit: Vec<usize> = bounds
             .da
             .iter()
             .zip(&counts.da)
             .map(|(bound, count)| bound.saturating_sub(*count))
-            .collect()
+            .collect();
+        if let Some(horizon) = self.profile.carry_horizon() {
+            let horizon = horizon as u64;
+            for (index, room) in credit.iter_mut().enumerate() {
+                let chain = ChainId::new(index as u32);
+                if self.profile.protocol().payment_chain(chain) {
+                    continue;
+                }
+                let max_height = self.durable.safe_ordered_heights[index]
+                    .get()
+                    .saturating_add(horizon);
+                let safe = self.durable.state.da_safety_heights[index].get();
+                let carry_room =
+                    usize::try_from(max_height.saturating_sub(safe)).unwrap_or(usize::MAX);
+                *room = (*room).min(carry_room);
+            }
+        }
+        credit
     }
 
     /// Returns whether the outstanding duties plus `added` fit every family bound.

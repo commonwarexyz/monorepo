@@ -55,9 +55,6 @@ pub(crate) struct Config {
     pub(crate) partition: String,
     /// Epoch expected in every recovered event.
     pub(crate) epoch: Epoch,
-    /// Retain the journal while selection can change the starting tips or a
-    /// later seal needs to recover unplaced ordinary choices.
-    pub(crate) retain_choices: bool,
     /// Bounds for the self-contained machine events.
     pub(crate) event_codec: DomainEventCodecConfig,
     /// Greatest number of events accepted in one machine persistence barrier.
@@ -91,8 +88,6 @@ impl Config {
         Self {
             partition,
             epoch: profile.protocol().epoch(),
-            retain_choices: profile.protocol().opening()
-                || profile.codec().closing_view().is_some(),
             event_codec,
             max_events_per_record: NonZeroUsize::new(MAX_BATCH_EVENTS)
                 .expect("machine batches contain at least one event"),
@@ -396,12 +391,6 @@ where
     ///
     /// Sound only once a checkpoint covering all pruned events is durable.
     pub(crate) async fn prune_before(self, section: u64) -> Result<Self, JournalError> {
-        // A per-epoch checkpoint omits old producer reservations and DA
-        // choices. Keep their source records through transfer, even when
-        // rotated out of the hot signing window.
-        if self.config.retain_choices {
-            return Ok(self);
-        }
         let (journal, _) = self.journal.prune(section).await?;
         Ok(Self { journal, ..self })
     }
@@ -656,7 +645,6 @@ mod tests {
         Config {
             partition: partition.to_owned(),
             epoch,
-            retain_choices: false,
             event_codec: event_codec(),
             max_events_per_record: NZUsize!(4),
             max_record_bytes: NZUsize!(16 * 1024),
