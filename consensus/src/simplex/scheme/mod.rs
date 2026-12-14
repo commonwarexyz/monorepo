@@ -516,6 +516,7 @@ mod tests {
         simplex::{
             mocks::{receipt, scheme as mock_scheme, wrapped},
             types::{Finalization, Proposal, verify_certificates},
+            unsigned,
         },
         types::{Round, View},
     };
@@ -797,5 +798,26 @@ mod tests {
             .collect();
         let verifier_receipt = wrapped::Scheme::new(fx_receipt.verifier, wrapped::Behavior::Honest);
         assert_transferable_matches_verify_certificate(&wrapped_receipt, &verifier_receipt);
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_wrapped_unsigned() {
+        let mut rng = test_rng();
+        let fx_unsigned = unsigned::scheme::fixture(&mut rng, 4);
+        let wrapped_unsigned: Vec<_> = fx_unsigned
+            .schemes
+            .into_iter()
+            .map(|s| wrapped::Scheme::new(s, wrapped::Behavior::Honest))
+            .collect();
+        let verifier_unsigned =
+            wrapped::Scheme::new(fx_unsigned.verifier, wrapped::Behavior::Honest);
+        assert_transferable_matches_verify_certificate(&wrapped_unsigned, &verifier_unsigned);
+    }
+
+    #[test]
+    fn test_transferable_matches_verify_certificate_unsigned() {
+        let mut rng = test_rng();
+        let fx = unsigned::scheme::fixture(&mut rng, 4);
+        assert_transferable_matches_verify_certificate(&fx.schemes, &fx.verifier);
     }
 }
