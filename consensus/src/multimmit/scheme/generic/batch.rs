@@ -17,14 +17,6 @@ use commonware_parallel::Strategy;
 use commonware_utils::Participant;
 use rand_core::CryptoRng;
 
-/// A quorum signature can authenticate a candidate ID even when the
-/// verifier lacks the predecessor needed to interpret its closing reports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BatchError {
-    Invalid,
-    UnverifiedReports,
-}
-
 /// The expanded vote bodies of a verified V-QC or L-QC.
 pub(crate) struct CertificateVotes<D: Digest> {
     /// The leader digest the designated votes support.
@@ -77,7 +69,7 @@ impl<S: Scheme> Generic<S> {
         artifacts: &[&Artifact<S, D>],
         known: &[&[Verified<'_, S, D>]],
         strategy: &impl Strategy,
-    ) -> Vec<Result<Option<CertificateVotes<D>>, BatchError>> {
+    ) -> Vec<Result<Option<CertificateVotes<D>>, ()>> {
         // Structural checks and check extraction run per artifact; message construction and
         // transcript reconstruction dominate, so they parallelize.
         let inputs = artifacts
@@ -102,7 +94,7 @@ impl<S: Scheme> Generic<S> {
             .zip(artifacts)
             .map(|((valid, votes), artifact)| {
                 if !valid {
-                    return Err(BatchError::Invalid);
+                    return Err(());
                 }
                 if self.codec_config().closing_view().is_some() {
                     match (artifact, &votes) {
@@ -114,12 +106,12 @@ impl<S: Scheme> Generic<S> {
                                 &mut Default::default(),
                             ) =>
                         {
-                            return Err(BatchError::Invalid);
+                            return Err(());
                         }
                         (_, Some(tally))
                             if !self.check_tally_reports::<H>(rng, tally, strategy) =>
                         {
-                            return Err(BatchError::UnverifiedReports);
+                            return Err(());
                         }
                         _ => {}
                     }

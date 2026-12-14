@@ -22,15 +22,16 @@ use crate::{
         },
         scheme::bls12381::Aggregate,
         types::{
-            Activity, Anchor, BlockRef, ChainId, ChainProposal, DaCertificate, DigestedLeader,
-            Extension, LeaderBlock, Lqc, PathLimits, Position, TipRecord, TransactionBlockHeader,
-            VoteBody, genesis_history, genesis_tip_commitment,
+            Activity, Anchor, BlockRef, ChainId, ChainProposal, ClosingReport, ClosingReportConfig,
+            DaCertificate, DigestedLeader, Extension, LeaderBlock, Lqc, PathLimits, PaymentReport,
+            Position, ReportBase, TipRecord, TransactionBlockHeader, VoteBody, genesis_history,
+            genesis_tip_commitment,
         },
     },
     types::{Epoch, Height, Participant, Round, View},
 };
 use bytes::Bytes;
-use commonware_codec::{Decode, Encode, Write};
+use commonware_codec::{Decode, Encode};
 use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as D};
 use commonware_cryptography_fn_dsa::FnDsa512;
 use commonware_parallel::Sequential;
@@ -58,7 +59,7 @@ fn committee<S: Fixture>(epoch: u64) -> Committee<S> {
         .parameters()
         .as_ref()
         .clone()
-        .with_closing_view::<S, D>(NonZeroU64::new(5).unwrap(), &genesis)
+        .with_closing_view::<S, D>(NonZeroU64::new(5).unwrap())
         .unwrap();
     let protocol = Protocol::from_parameters(Arc::new(parameters), genesis).unwrap();
     configure(&mut committee, protocol);
@@ -100,11 +101,36 @@ fn leader<S: Fixture>(c: &Committee<S>, view: u64) -> LeaderBlock<S, D> {
     .unwrap()
 }
 
-fn report(base: Option<&DaCertificate<Old, D>>, suffix: &[Header]) -> Bytes {
-    let mut buf = crate::multimmit::types::report_buffer::<D>(None);
-    base.cloned().write(&mut buf);
-    suffix.write(&mut buf);
-    buf.freeze()
+fn report<S: Fixture>(base: ReportBase<S, D>, suffix: &[Header]) -> Bytes {
+    ClosingReport::new(vec![
+        PaymentReport::new(base, suffix.to_vec(), suffix.len()).unwrap(),
+    ])
+    .encode()
+}
+
+fn inherited_report<S: Fixture>(tip: BlockRef<D>, suffix: &[Header]) -> Bytes {
+    report::<S>(ReportBase::Inherited(tip), suffix)
+}
+
+fn certified_report<S: Fixture>(cert: &DaCertificate<S, D>, suffix: &[Header]) -> Bytes {
+    report::<S>(ReportBase::Certified(cert.clone()), suffix)
+}
+
+fn empty_report<S: Fixture>(c: &Committee<S>) -> Bytes {
+    let chains = c
+        .codec()
+        .chain_ids()
+        .filter(|chain| c.config.payment_chain(*chain))
+        .map(|chain| {
+            PaymentReport::new(
+                ReportBase::Inherited(c.config.genesis().tips()[chain.index()]),
+                Vec::new(),
+                0,
+            )
+            .unwrap()
+        })
+        .collect();
+    ClosingReport::<S, D>::new(chains).encode()
 }
 
 fn vote_body<S: Fixture>(
@@ -114,15 +140,13 @@ fn vote_body<S: Fixture>(
 ) -> VoteBody<D> {
     let mut body = VoteBody::for_leader(
         leader,
-        vec![Position::new(0)],
-        vec![Extension::empty()],
+        vec![Position::new(0); c.codec().chains()],
+        vec![Extension::empty(); c.codec().chains()],
         c.codec(),
     )
     .unwrap();
     if let Some(bytes) = report {
-        let mut signed = crate::multimmit::types::report_buffer(leader.block().predecessor());
-        signed.extend_from_slice(&bytes[1..]);
-        body = body.with_reports(signed.freeze());
+        body = body.with_reports(bytes.clone());
     }
     body
 }
@@ -172,13 +196,14 @@ fn child(c: &Committee<impl Fixture>, parent: BlockRef<D>, seed: u64) -> Header 
     .header(digest(b"payment", seed))
 }
 
-fn close(c: &Committee<impl Fixture>, supporters: usize) -> Arc<Candidate<D>> {
-    let one = child(c, c.config.genesis().tips()[0], 1);
+fn close<S: Fixture>(c: &Committee<S>, supporters: usize) -> Arc<Candidate<D>> {
+    let initial = c.config.genesis().tips()[0];
+    let one = child(c, initial, 1);
     let two = child(c, one.block_ref::<Sha256>(), 2);
     let reports = (0..5)
         .map(|i| {
             let path = [one.clone(), two.clone()];
-            report(None, &path[..if i < supporters { 2 } else { 1 }])
+            inherited_report::<S>(initial, &path[..if i < supporters { 2 } else { 1 }])
         })
         .collect::<Vec<_>>();
     let q = quorum(c, leader(c, 5), &reports);
@@ -201,6 +226,7 @@ pub(crate) fn departed_payments() -> Arc<Candidate<D>> {
 #[cfg(feature = "arbitrary")]
 mod conformance {
     use super::*;
+    use commonware_codec::Write;
     use commonware_conformance::Conformance;
 
     struct EpochBoundary;
@@ -210,7 +236,7 @@ mod conformance {
             let c = committee::<Old>(8);
             let first = child(&c, c.config.genesis().tips()[0], seed);
             let cert = c.da_certificate(first.clone());
-            let reports = vec![report(Some(&cert), &[]); 5];
+            let reports = vec![certified_report(&cert, &[]); 5];
             let closing = quorum(&c, leader(&c, 5), &reports);
             let ending = Candidate::verify::<Sha256, _>(
                 &c.config,
@@ -229,7 +255,7 @@ mod conformance {
                 .open_successor(&[Some(ChainId::new(0))], &[ending], |_| true)
                 .unwrap();
             configure(&mut next, opening);
-            let witness = quorum(&next, leader(&next, 5), &vec![report(None, &[]); 5]);
+            let witness = quorum(&next, leader(&next, 5), &vec![empty_report(&next); 5]);
             let carried = c
                 .transaction_header(ChainId::new(0), digest(b"ordinary", seed))
                 .carry(next.config.epoch(), ChainId::new(1))
