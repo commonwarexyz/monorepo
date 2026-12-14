@@ -17,8 +17,7 @@ use commonware_actor::mailbox;
 use commonware_codec::Decode;
 use commonware_macros::select_loop;
 use commonware_runtime::{
-    Clock, IoBufs, Metrics, Quota, RateLimiter, Spawner,
-    iobuf::EncodeExt,
+    Clock, Metrics, Quota, RateLimiter, Spawner,
     telemetry::metrics::{CounterFamily, raw::Counter},
 };
 use commonware_stream::{Receiver, Sender};
@@ -50,15 +49,16 @@ impl<N: Array> connection::Control for Gossip<N> {
         self.receiver.try_recv().ok()
     }
 
-    fn encode(&self, msg: Message<N>) -> Option<IoBufs> {
+    type Payload = types::Payload<N>;
+
+    fn prepare(&self, msg: Message<N>) -> Option<(Self::Payload, &Counter)> {
         let (counter, payload) = match msg {
             Message::BitVec(bit_vec) => (&self.bit_vec, types::Payload::BitVec(bit_vec)),
             Message::Peers(peers) => (&self.peers, types::Payload::Peers(peers)),
             Message::NamedPeers(peers) => (&self.named_peers, types::Payload::NamedPeers(peers)),
             Message::Kill => return None,
         };
-        counter.inc();
-        Some(payload.encode_iobufs())
+        Some((payload, counter))
     }
 }
 
@@ -178,17 +178,12 @@ where
             let tracker = tracker.clone();
             move |context| async move {
                 // Send the greeting before queued messages while the receiver runs concurrently.
-                sent_greeting.inc();
                 let greeting = match greeting {
-                    types::Signed::Keyed(info) => types::Payload::Greeting(info).encode_iobufs(),
-                    types::Signed::Named(info) => {
-                        types::Payload::<U::Name>::NamedGreeting(info).encode_iobufs()
-                    }
+                    types::Signed::Keyed(info) => types::Payload::Greeting(info),
+                    types::Signed::Named(info) => types::Payload::NamedGreeting(info),
                 };
-                conn_sender
-                    .send(greeting)
-                    .await
-                    .map_err(Error::SendFailed)?;
+                outbox.append(greeting, sent_greeting);
+                outbox.flush(&mut conn_sender, Error::SendFailed).await?;
 
                 // Set the initial deadline to now to start gossiping immediately
                 let mut deadline = context.current();
@@ -204,15 +199,13 @@ where
                         // Reset ticker
                         deadline = context.current() + self.gossip_bit_vec_frequency;
                     },
-                    // Await any outbound message (control, high, or low), then
-                    // drain already-queued messages into one `send_many` call.
-                    msg = outbox.recv() => {
-                        outbox.push(msg)?;
+
+                    // Await any outbound message (or pending control batch), fill remaining
+                    // batch slots, and flush one `send_many` call.
+                    ready = outbox.ready() => {
+                        ready?;
                         outbox.fill()?;
-                        conn_sender
-                            .send_many(outbox.drain())
-                            .await
-                            .map_err(Error::SendFailed)?;
+                        outbox.flush(&mut conn_sender, Error::SendFailed).await?;
                     },
                 }
 
@@ -361,7 +354,13 @@ mod tests {
     use super::*;
     use crate::{
         Receiver as _,
-        authenticated::{data::Data, discovery::actors::tracker, router, stream::test_upgrader},
+        authenticated::{
+            data::Data,
+            discovery::actors::tracker,
+            router,
+            stream::test_upgrader,
+            utils::{ChannelReceiver, GatedSender},
+        },
     };
     use commonware_codec::{Decode, Encode, FixedSize};
     use commonware_cryptography::{
@@ -370,7 +369,7 @@ mod tests {
     };
     use commonware_macros::select;
     use commonware_runtime::{
-        Handle, IoBuf, Runner, Spawner, Supervisor as _, deterministic, mocks,
+        Handle, IoBuf, Runner, Spawner, Supervisor as _, deterministic, mocks, reschedule,
         telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{
@@ -379,7 +378,9 @@ mod tests {
         sake::{self, Identity, Sake},
         utils::Timeout,
     };
-    use commonware_utils::{NZDuration, NZU32, NZUsize, SystemTimeExt, bitmap::BitMap};
+    use commonware_utils::{
+        NZDuration, NZU32, NZUsize, SystemTimeExt, bitmap::BitMap, channel::mpsc,
+    };
     use rstest::rstest;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -1884,6 +1885,270 @@ mod tests {
                     panic!("the connection closed on an honest reply: {result:?}");
                 },
             }
+        });
+    }
+
+    #[rstest]
+    #[case::during_greeting(true, 0)]
+    #[case::during_send_many(false, 0)]
+    #[case::during_send_many_with_gossip_overflow(false, 20)]
+    fn test_kill_aborts_stalled_sender(
+        #[case] stall_on_greeting: bool,
+        #[case] gossip_before_kill: usize,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            let start = context.current();
+            let local = PrivateKey::from_seed(1);
+            let remote = PrivateKey::from_seed(2);
+            let remote_pk = remote.public_key();
+            let mut cfg = default_peer_config(context.child("config"), local.clone(), 10);
+
+            // Give the mailbox room for more gossip than send_batch_size so Outbox::flush
+            // actually hits its excess-gossip drop branch ahead of Kill.
+            cfg.mailbox_size = NZUsize!(16);
+            cfg.send_batch_size = NZUsize!(2);
+            let sent_messages = cfg.sent_messages.clone();
+            let peer_context = context.child("peer");
+            let (actor, mailbox, relay) = Actor::new(peer_context.child("actor"), cfg);
+            let (tracker_tx, _tracker_rx) = mailbox::new::<tracker::Message<PublicKey, Suite>>(
+                context.child("tracker_mailbox"),
+                NZUsize!(10),
+            );
+            let tracker = tracker::Mailbox::new(tracker_tx);
+            let mut channels = create_channels(context.child("channels"));
+            let (_sender, mut app_rx) =
+                channels.register(0, Quota::per_second(NZU32!(100)), context.child("channel"));
+
+            let (sender, mut batches, release) = GatedSender::new();
+            let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+            let local_greeting = types::Signed::Keyed(record(&context, local.public_key(), &local));
+            let handle = peer_context.spawn({
+                let remote_pk = remote_pk.clone();
+                move |_| {
+                    actor.run(
+                        remote_pk,
+                        keyed_suite(),
+                        0,
+                        local_greeting,
+                        (sender, ChannelReceiver(inbound_rx)),
+                        tracker,
+                        channels,
+                    )
+                }
+            });
+
+            // Hold the greeting or release it and hold the next data write.
+            assert_eq!(batches.recv().await.unwrap().len(), 1);
+            if !stall_on_greeting {
+                release.send(()).unwrap();
+
+                // Check that inbound traffic still reaches the application.
+                let remote_greeting = record(&context, remote_pk.clone(), &remote);
+                inbound_tx
+                    .send(types::Payload::Greeting(remote_greeting).encode().into())
+                    .unwrap();
+                let data = types::Payload::<PublicKey>::Data(Data {
+                    channel: 0,
+                    message: IoBuf::from(b"before-kill".as_slice()),
+                });
+                inbound_tx.send(data.encode().into()).unwrap();
+                let (from, payload) = app_rx.recv().await.unwrap();
+                assert_eq!(from, remote_pk);
+                assert_eq!(payload.as_ref(), b"before-kill");
+
+                assert!(
+                    relay
+                        .send(
+                            EncodedData::new(0, IoBuf::from(b"outbound".as_slice()).into()),
+                            false
+                        )
+                        .accepted()
+                );
+                assert_eq!(batches.recv().await.unwrap().len(), 1);
+            }
+
+            // A kill must pass even when gossip fills the next batch.
+            for _ in 0..gossip_before_kill {
+                mailbox.bit_vec(bit_vec(0));
+            }
+            mailbox.kill();
+            let result = handle.await.expect("peer task failed");
+            assert!(
+                matches!(result, Err(Error::Connection(connection::Error::Killed(_)))),
+                "expected Killed error, got: {result:?}"
+            );
+            if gossip_before_kill > 0 {
+                // Gossip captured while stalled is kept raw until submission, so a killed
+                // connection never counts future control frames that never reached send_many.
+                let bv_metric = metrics::Message::new_bit_vec(&remote_pk);
+                let sent_bvs = sent_messages.get(&bv_metric).map_or(0, |c| c.get());
+                assert_eq!(
+                    sent_bvs, 0,
+                    "expected zero bit_vecs counted when killed before submitting the next batch"
+                );
+            }
+            assert!(
+                context.current() < start + Duration::from_secs(1),
+                "killed peer took too long to terminate"
+            );
+            reschedule().await;
+            assert!(
+                inbound_tx.is_closed(),
+                "the receive task still owns the input after the sender exited"
+            );
+        });
+    }
+
+    #[test]
+    fn test_trickle_control_replies_do_not_starve_data_or_timer() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let local = PrivateKey::from_seed(10);
+            let remote = PrivateKey::from_seed(11);
+            let remote_pk = remote.public_key();
+            let mut cfg = default_peer_config(context.child("config"), local.clone(), 10);
+            cfg.send_batch_size = NZUsize!(4);
+            cfg.gossip_bit_vec_frequency = Duration::from_millis(50);
+            let sent = cfg.sent_messages.clone();
+            let peer_context = context.child("peer");
+            let (actor, mailbox, relay) = Actor::new(peer_context.child("actor"), cfg);
+            let (tracker_tx, mut tracker_rx) = mailbox::new::<tracker::Message<PublicKey, Suite>>(
+                context.child("tracker_mailbox"),
+                NZUsize!(10),
+            );
+            let tracker = tracker::Mailbox::new(tracker_tx);
+            let mut channels = create_channels(context.child("channels"));
+            let _ = channels.register(0, Quota::per_second(NZU32!(100)), context.child("ch"));
+
+            let (sender, mut started_rx, release_tx) = GatedSender::new();
+            let (_inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+            let local_greeting = types::Signed::Keyed(record(&context, local.public_key(), &local));
+            let handle = peer_context.spawn({
+                let remote_pk = remote_pk.clone();
+                move |_| {
+                    actor.run(
+                        remote_pk,
+                        keyed_suite(),
+                        0,
+                        local_greeting,
+                        (sender, ChannelReceiver(inbound_rx)),
+                        tracker,
+                        channels,
+                    )
+                }
+            });
+
+            // Queue one gossip reply and one high-priority application message during the greeting.
+            let first_batch = started_rx.recv().await.unwrap();
+            assert_eq!(first_batch.len(), 1);
+            let bv = bit_vec(0);
+            let bv_frame = types::Payload::<PublicKey>::BitVec(bv.clone())
+                .encode()
+                .to_vec();
+            let app_frame = types::Payload::<PublicKey>::Data(Data {
+                channel: 0,
+                message: IoBuf::from(b"app-data".as_slice()),
+            })
+            .encode()
+            .to_vec();
+            assert!(
+                relay
+                    .send(
+                        EncodedData::new(0, IoBuf::from(b"app-data".as_slice()).into()),
+                        true
+                    )
+                    .accepted()
+            );
+            mailbox.bit_vec(bv);
+            reschedule().await;
+
+            // After the greeting, the captured reply precedes application data in the next batch.
+            release_tx.send(()).unwrap();
+            let second_batch = started_rx.recv().await.unwrap();
+            assert_eq!(second_batch, vec![bv_frame.clone(), app_frame]);
+            let initial_construct = tracker_rx.recv().await.expect("initial Construct request");
+            assert!(matches!(
+                initial_construct,
+                tracker::Message::Construct { ref name, id: 0, .. } if name == &remote_pk
+            ));
+
+            // Five replies arrive during a write. Only four fit in the next batch.
+            let label = metrics::Message::new_bit_vec(&remote_pk);
+            let before = sent.get(&label).unwrap().get();
+            let mut expected = Vec::new();
+            for index in 1..=5 {
+                let reply = bit_vec(index);
+                if index <= 4 {
+                    expected.push(
+                        types::Payload::<PublicKey>::BitVec(reply.clone())
+                            .encode()
+                            .to_vec(),
+                    );
+                }
+                mailbox.bit_vec(reply);
+            }
+
+            // Let the timer expire while stalled. Neither the timer nor the overflow may
+            // disturb the four retained frames or charge the dropped reply.
+            context.sleep(Duration::from_millis(60)).await;
+            release_tx.send(()).unwrap();
+            assert_eq!(started_rx.recv().await.unwrap(), expected);
+            assert_eq!(sent.get(&label).unwrap().get() - before, 4);
+            let periodic_construct = tracker_rx
+                .recv()
+                .await
+                .expect("periodic Construct timer must fire");
+            assert!(matches!(
+                periodic_construct,
+                tracker::Message::Construct { ref name, id: 0, .. } if name == &remote_pk
+            ));
+
+            mailbox.kill();
+            assert!(matches!(
+                handle.await.unwrap(),
+                Err(Error::Connection(connection::Error::Killed(_)))
+            ));
+
+            // Verify send_batch_size = 1 captures one control item while stalled and flushes it
+            // cleanly on release without waiting for additional traffic.
+            let mut cfg1 = default_peer_config(context.child("config1"), local.clone(), 10);
+            cfg1.send_batch_size = NZUsize!(1);
+            let peer_context = context.child("peer1");
+            let (actor1, mailbox1, _relay1) = Actor::new(peer_context.child("actor"), cfg1);
+            let (tracker_tx1, _tracker_rx1) = mailbox::new::<tracker::Message<PublicKey, Suite>>(
+                context.child("tracker_mailbox1"),
+                NZUsize!(10),
+            );
+            let tracker1 = tracker::Mailbox::new(tracker_tx1);
+            let mut channels1 = create_channels(context.child("channels1"));
+            let _ = channels1.register(0, Quota::per_second(NZU32!(100)), context.child("ch1"));
+            let (sender1, mut started_rx1, release_tx1) = GatedSender::new();
+            let (_inbound_tx1, inbound_rx1) = mpsc::unbounded_channel();
+            let greeting1 = types::Signed::Keyed(record(&context, local.public_key(), &local));
+            let handle1 = peer_context.spawn({
+                let remote_pk = remote_pk.clone();
+                move |_| {
+                    actor1.run(
+                        remote_pk,
+                        keyed_suite(),
+                        1,
+                        greeting1,
+                        (sender1, ChannelReceiver(inbound_rx1)),
+                        tracker1,
+                        channels1,
+                    )
+                }
+            });
+            let _ = started_rx1.recv().await.unwrap();
+            mailbox1.bit_vec(bit_vec(0));
+            reschedule().await;
+            release_tx1.send(()).unwrap();
+            let single_batch = started_rx1.recv().await.unwrap();
+            assert_eq!(single_batch, vec![bv_frame]);
+            mailbox1.kill();
+            assert!(matches!(
+                handle1.await.unwrap(),
+                Err(Error::Connection(connection::Error::Killed(_)))
+            ));
         });
     }
 }

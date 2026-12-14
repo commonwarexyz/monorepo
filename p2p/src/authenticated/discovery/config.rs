@@ -99,6 +99,10 @@ where
     /// [`commonware_stream::Sender::send_many`] call.
     ///
     /// Set this to `1` to disable batching.
+    ///
+    /// While a write is pending, the sender saves up to `send_batch_size` gossip messages
+    /// for the next batch. It drops excess gossip and keeps reading the mailbox for
+    /// requests to close the connection.
     pub send_batch_size: NonZeroUsize,
 
     /// Maximum time into the future allowed for timestamps in discovery gossip.
