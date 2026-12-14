@@ -17,6 +17,7 @@ members = [
     "conformance/macros",
     "consensus",
     "cryptography",
+    "cryptography/crc",
     "cryptography/curve25519",
     "cryptography/fn-dsa",
     "cryptography/ml-dsa",
@@ -155,6 +156,7 @@ commonware-conformance = { version = "2026.11.0", path = "conformance" }
 commonware-conformance-macros = { version = "2026.11.0", path = "conformance/macros" }
 commonware-consensus = { version = "2026.11.0", path = "consensus" }
 commonware-cryptography = { version = "2026.11.0", path = "cryptography", default-features = false }
+commonware-cryptography-crc = { version = "2026.11.0", path = "cryptography/crc", default-features = false }
 commonware-cryptography-curve25519 = { version = "2026.11.0", path = "cryptography/curve25519", default-features = false }
 commonware-cryptography-fn-dsa = { version = "2026.11.0", path = "cryptography/fn-dsa", default-features = false }
 commonware-cryptography-ml-dsa = { version = "2026.11.0", path = "cryptography/ml-dsa", default-features = false }
@@ -177,8 +179,6 @@ commonware-utils = { version = "2026.11.0", path = "utils", default-features = f
 console-subscriber = "0.5.0"
 const-hex = { version = "1.19.1", default-features = false }
 cpufeatures = "0.3.1"
-crc = "3.4.0"
-crc-fast = { version = "1.10.0", default-features = false }
 criterion = "0.8.2"
 crossbeam-deque = "0.8.7"
 crossbeam-queue = "0.3.13"
@@ -328,6 +328,9 @@ opt-level = 3
 [profile.test.package.commonware-cryptography]
 opt-level = 3
 
+[profile.test.package.commonware-cryptography-crc]
+opt-level = 3
+
 [profile.test.package.commonware-cryptography-fn-dsa]
 opt-level = 3
 
@@ -335,12 +338,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-ml-kem]
-opt-level = 3
-
-[profile.test.package.crc]
-opt-level = 3
-
-[profile.test.package.crc-fast]
 opt-level = 3
 
 [profile.test.package.ctutils]

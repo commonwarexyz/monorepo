@@ -11,9 +11,13 @@
 /// The features this program knows, each with its detector.
 #[cfg(target_arch = "x86_64")]
 const FEATURES: &[(&str, fn() -> bool)] = &[
+    ("sse4.2", || std::arch::is_x86_feature_detected!("sse4.2")),
     ("avx2", || std::arch::is_x86_feature_detected!("avx2")),
     ("bmi2", || std::arch::is_x86_feature_detected!("bmi2")),
     ("adx", || std::arch::is_x86_feature_detected!("adx")),
+    ("pclmulqdq", || {
+        std::arch::is_x86_feature_detected!("pclmulqdq")
+    }),
     ("sha", || std::arch::is_x86_feature_detected!("sha")),
     ("avx512f", || std::arch::is_x86_feature_detected!("avx512f")),
     ("avx512bw", || {
@@ -39,6 +43,9 @@ const FEATURES: &[(&str, fn() -> bool)] = &[
 #[cfg(target_arch = "aarch64")]
 const FEATURES: &[(&str, fn() -> bool)] = &[
     ("neon", || std::arch::is_aarch64_feature_detected!("neon")),
+    ("aes", || std::arch::is_aarch64_feature_detected!("aes")),
+    ("pmull", || std::arch::is_aarch64_feature_detected!("pmull")),
+    ("crc", || std::arch::is_aarch64_feature_detected!("crc")),
     ("sha2", || std::arch::is_aarch64_feature_detected!("sha2")),
     ("sha3", || std::arch::is_aarch64_feature_detected!("sha3")),
     ("sve", || std::arch::is_aarch64_feature_detected!("sve")),
