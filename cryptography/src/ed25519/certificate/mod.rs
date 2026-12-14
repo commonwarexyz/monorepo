@@ -17,6 +17,10 @@ pub type Certificate = individual::Certificate<Signature>;
 /// implementation, and a `fixture` function for testing when this crate's `mocks` feature is
 /// enabled. The generated wrapper verifies attestations and certificates in batches.
 ///
+/// The constructors of `Scheme<N>` take a map from participant names of type `N` to their
+/// Ed25519 signing public keys. When the names are the signing keys, pass `BiMap::from(names)`
+/// for the ordered set of names.
+///
 /// # Parameters
 ///
 /// - `$subject`: The subject type used as `Scheme::Subject<'a, D>`. Use `'a` and `D`
@@ -33,12 +37,45 @@ pub type Certificate = individual::Certificate<Signature>;
 ///   quorums.
 ///
 /// # Example
-/// ```ignore
-/// // For non-generic subject types with a single namespace:
-/// impl_certificate_ed25519!(MySubject, Vec<u8>, commonware_utils::N3f1);
 ///
-/// // For protocols with generic subject types:
-/// impl_certificate_ed25519!(Subject<'a, D>, Namespace, commonware_utils::N3f1);
+/// For a subject without type parameters, use `impl_certificate_ed25519!(MySubject, Vec<u8>, N3f1)`.
+/// A generic subject can borrow the digest as in this example.
+///
+/// ```
+/// # use bytes::Bytes;
+/// # use commonware_codec::Encode as _;
+/// # use commonware_cryptography::{Digest, certificate::Subject};
+/// use commonware_cryptography::{Signer as _, ed25519::PrivateKey, impl_certificate_ed25519};
+/// use commonware_utils::{N3f1, ordered::{BiMap, Set}};
+/// # #[derive(Clone, Copy, Debug)]
+/// # pub struct Message<'a, D: Digest>(&'a D);
+/// # impl<D: Digest> Subject for Message<'_, D> {
+/// #     type Namespace = Vec<u8>;
+/// #     fn namespace<'a>(&self, derived: &'a Self::Namespace) -> &'a [u8] { derived }
+/// #     fn message(&self) -> Bytes { self.0.encode() }
+/// # }
+///
+/// impl_certificate_ed25519!(Message<'a, D>, Vec<u8>, N3f1);
+///
+/// # fn main() {
+/// let key = PrivateKey::from_seed(0);
+/// let namespace = b"example";
+///
+/// // The signing key doubles as the participant's name.
+/// let name = key.public_key();
+/// let names = Set::try_from([name.clone()]).unwrap();
+/// let roster = BiMap::from(names);
+/// let signer = Scheme::signer(namespace, roster.clone(), key.clone()).unwrap();
+/// let verifier = Scheme::verifier(namespace, roster.clone());
+/// let member = Scheme::member(namespace, roster, &name).unwrap();
+///
+/// // A separate identity key names the participant.
+/// let name = PrivateKey::from_seed(1).public_key();
+/// let roster = BiMap::try_from([(name.clone(), key.public_key())]).unwrap();
+/// let signer = Scheme::signer(namespace, roster.clone(), key).unwrap();
+/// let verifier = Scheme::verifier(namespace, roster.clone());
+/// let member = Scheme::member(namespace, roster, &name).unwrap();
+/// # }
 /// ```
 ///
 /// [`Namespace`]: crate::certificate::Namespace
@@ -93,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn test_optimistic_assemble_reuses_verified_attestations() {
+    fn test_optimistic_assemble_matches_pending_batch_rng() {
         let mut rng = test_rng();
         let (schemes, verifier) = setup_signers(&mut rng, 5);
         let quorum = N3f1::quorum(schemes.len()) as usize;
@@ -134,7 +171,7 @@ mod tests {
             assert_eq!(
                 actual_rng.next_u64(),
                 expected_rng.next_u64(),
-                "retained votes must not enter the verification batch"
+                "assembly must draw the same randomness as verifying pending votes once"
             );
             assert!(verifier.verify_certificate::<_, Sha256Digest>(
                 &mut rng,
@@ -175,7 +212,8 @@ mod tests {
         }
 
         // Verify valid attestations in parallel.
-        let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
+        let pool = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
+        let strategy = Explorer::parallel(&pool);
         let attestations = sign_all(&schemes[..quorum]);
         let result = verifier.verify_attestations::<_, Sha256Digest, _>(
             &mut rng,
@@ -186,7 +224,7 @@ mod tests {
         assert!(result.invalid.is_empty());
         assert_eq!(result.verified, attestations);
 
-        // Fall back per signer when a parallel batch fails.
+        // Check each candidate individually when a parallel batch fails.
         let mut corrupted = attestations.clone();
         let bad_signer = corrupted[0].signer;
         corrupted[0].signature = corrupted[1].signature.clone();
@@ -270,7 +308,8 @@ mod tests {
         assert_eq!(actual_rng.next_u64(), expected_rng.next_u64());
 
         // Parallel strategy verifies the combined batch.
-        let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
+        let pool = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
+        let strategy = Explorer::parallel(&pool);
         assert!(batch.verify_certificates_batch::<TestScheme, _, _, _>(
             &mut rng,
             non_empty![@entries.iter().map(|(s, c)| (s.clone(), c))],

@@ -637,7 +637,7 @@ macro_rules! impl_certificate_indexed {
 mod tests {
     use super::*;
     use crate::{
-        Digest, Hasher as _, Sha256, Signer as _,
+        Digest, Hasher as _, Sha256, Signer,
         certificate::{
             ConstantProvider, Membership, Provider as _, Roster, Scheme as _, ScopeCfg as _,
             Scoped, Subject, Verifier,
@@ -720,8 +720,8 @@ mod tests {
     fn decodes_and_verifies_generic_subject_across_scopes() {
         let mut rng = test_rng();
         let ed_keys: Vec<_> = (0..4).map(ed25519::PrivateKey::from_seed).collect();
-        let names = BiMap::from(
-            Set::try_from(ed_keys.iter().map(|k| k.public_key()).collect::<Vec<_>>()).unwrap(),
+        let ed_participants = BiMap::from(
+            Set::try_from(ed_keys.iter().map(Signer::public_key).collect::<Vec<_>>()).unwrap(),
         );
         let secp_keys: Vec<_> = (0..4)
             .map(secp256r1::standard::PrivateKey::from_seed)
@@ -740,7 +740,10 @@ mod tests {
         index.set(1u64, two_kind::Kind::Secp256r1);
         let provider = two_kind::Provider::new(
             index,
-            ConstantProvider::<_, u64>::new(ed::Scheme::verifier(b"multi-ed", names.clone())),
+            ConstantProvider::<_, u64>::new(ed::Scheme::verifier(
+                b"multi-ed",
+                ed_participants.clone(),
+            )),
             ConstantProvider::<_, u64>::new(secp::Scheme::verifier(
                 b"multi-p256",
                 secp_participants.clone(),
@@ -753,7 +756,7 @@ mod tests {
 
         let ed_verifiers: Vec<_> = ed_keys
             .iter()
-            .map(|k| ed::Scheme::signer(b"multi-ed", names.clone(), k.clone()).unwrap())
+            .map(|k| ed::Scheme::signer(b"multi-ed", ed_participants.clone(), k.clone()).unwrap())
             .collect();
         let ed_atts: Vec<_> = ed_verifiers
             .iter()
@@ -865,8 +868,8 @@ mod tests {
     #[test]
     fn provider_keeps_whether_each_scope_is_full() {
         let ed_keys: Vec<_> = (0..4).map(ed25519::PrivateKey::from_seed).collect();
-        let names = BiMap::from(
-            Set::try_from(ed_keys.iter().map(|k| k.public_key()).collect::<Vec<_>>()).unwrap(),
+        let ed_participants = BiMap::from(
+            Set::try_from(ed_keys.iter().map(Signer::public_key).collect::<Vec<_>>()).unwrap(),
         );
         let secp_keys: Vec<_> = (0..4)
             .map(secp256r1::standard::PrivateKey::from_seed)
@@ -883,7 +886,9 @@ mod tests {
         // Era zero serves a signer only as a verify-only scope. Era one serves a full scope.
         let ed_signers: Vec<_> = ed_keys
             .iter()
-            .map(|key| ed::Scheme::signer(b"multi-ed", names.clone(), key.clone()).unwrap())
+            .map(|key| {
+                ed::Scheme::signer(b"multi-ed", ed_participants.clone(), key.clone()).unwrap()
+            })
             .collect();
         let secp_signer = secp::Scheme::<PublicKey>::signer(
             b"multi-p256",
@@ -955,11 +960,11 @@ mod tests {
     #[test]
     fn provider_keeps_a_verifier_supplied_beside_a_verify_only_scope() {
         let ed_keys: Vec<_> = (0..4).map(ed25519::PrivateKey::from_seed).collect();
-        let names = BiMap::from(
-            Set::try_from(ed_keys.iter().map(|k| k.public_key()).collect::<Vec<_>>()).unwrap(),
+        let ed_participants = BiMap::from(
+            Set::try_from(ed_keys.iter().map(Signer::public_key).collect::<Vec<_>>()).unwrap(),
         );
-        let shared = ed::Scheme::verifier(b"multi-ed", names.clone());
-        let own = ed::Scheme::signer(b"multi-ed", names, ed_keys[1].clone()).unwrap();
+        let shared = ed::Scheme::verifier(b"multi-ed", ed_participants.clone());
+        let own = ed::Scheme::signer(b"multi-ed", ed_participants, ed_keys[1].clone()).unwrap();
         assert!(shared.me().is_none());
         assert!(own.me().is_some());
 

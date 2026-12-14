@@ -30,7 +30,7 @@
 //!   setup required, and widely supported. Certificates contain individual signatures from each
 //!   signer.
 //!
-//! - [`secp256r1`]: Attributable signatures with individual verification. HSM-friendly, no trusted
+//! - `secp256r1`: Attributable signatures with individual verification. HSM-friendly, no trusted
 //!   setup required, and widely supported by hardware security modules. Unlike ed25519, does not
 //!   benefit from batch verification. Certificates contain individual signatures from each signer.
 #![cfg_attr(
@@ -70,7 +70,8 @@
 //! the ordered participant set, and a certificate refers to its signers by that position. The
 //! signing key produces and verifies signatures and certificates. A name is any fixed-size value
 //! ([`Roster::Name`]). Whether it is also a key, and what that key is used for, is up to the
-//! network.
+//! network. See [`crate::impl_certificate_ed25519!`] for examples with shared and separate
+//! identity and signing keys.
 //!
 #![cfg_attr(
     feature = "bls12381",
@@ -502,7 +503,7 @@ pub trait Scheme: Roster {
     ///
     /// A scheme that verifies a batch of votes faster than one by one returns `true`, including
     /// any individual scheme declared with batch verification (such as [`ed25519`]). A scheme
-    /// that verifies signatures one by one (such as [`secp256r1`]) returns `false`, and its votes
+    /// that verifies signatures one by one (such as `secp256r1`) returns `false`, and its votes
     /// are verified as they arrive.
     fn is_batchable() -> bool;
 }
@@ -1065,6 +1066,7 @@ mod tests {
     };
     use crate::{
         Signer,
+        certificate::individual::Generic,
         ed25519::{PrivateKey, Signature},
         sha256::Digest as Sha256Digest,
     };
@@ -1081,8 +1083,9 @@ mod tests {
     #[cfg(feature = "bls12381")]
     use core::sync::atomic::{AtomicUsize, Ordering};
     use ed25519_fixture::TestSubject;
-    type Ed25519Scheme = ed25519_fixture::Scheme<crate::ed25519::PublicKey>;
     use rand_core::Rng as _;
+
+    type Ed25519Scheme = ed25519_fixture::Scheme<crate::ed25519::PublicKey>;
 
     #[test]
     fn test_max_individual_certificate_size() {
@@ -1420,7 +1423,7 @@ mod tests {
         let left = actual.next_u64();
 
         // One batch check of the generic scheme leaves the same randomness.
-        let generic = crate::certificate::individual::Generic::<_, PrivateKey, Vec<u8>>::verifier(
+        let generic = Generic::<_, PrivateKey, Vec<u8>>::verifier(
             NAMESPACE,
             BiMap::from(verifier.participants().clone()),
         );

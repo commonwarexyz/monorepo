@@ -34,9 +34,9 @@ use std::{collections::BTreeSet, sync::Arc};
 /// participants. Each participant signs with a key of type `K`, and its signing public key sits
 /// at the same index as its name.
 ///
-/// Verifies signatures one by one by default. When `K::PublicKey` implements [`BatchVerifier`],
-/// batch verification methods are also available. On inputs with duplicate signers, the batch
-/// attestation verifier excludes every attestation of any signer that has an invalid attestation.
+/// The `verify_*` methods check signatures one by one. When `K::PublicKey` implements
+/// [`BatchVerifier`], callers can also choose the `verify_*_batch` methods to check signatures
+/// in one batch.
 #[derive(Clone, Debug)]
 pub struct Generic<P: Array, K: Signer, N: Namespace> {
     /// Participants in the committee.
@@ -249,8 +249,8 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N>
 where
     K::PublicKey: BatchVerifier,
 {
-    /// Verifies attestations in one batch and falls back per signer on failure to isolate invalid
-    /// signers.
+    /// Verifies attestations in one batch. If the batch fails, checks each candidate attestation
+    /// individually to identify invalid signers.
     ///
     /// On inputs with duplicate signers, every attestation of a signer that has an invalid
     /// attestation is excluded from `verified`.
@@ -300,7 +300,7 @@ where
                 strategy,
             )
         {
-            // Fall back to per-signer verification to isolate invalid attestations.
+            // Check each candidate individually to identify invalid signers.
             for (attestation, public_key) in &candidates {
                 let signature = attestation.signature.get().expect("validated signature");
                 if !public_key.verify(namespace, &message, signature) {
@@ -342,7 +342,7 @@ where
         Some((subject.namespace(&self.namespace), subject.message()))
     }
 
-    /// Verifies a certificate by checking all of its signatures in one batch.
+    /// Checks the quorum required by `S` and verifies all signatures in one batch.
     pub fn verify_certificate_batch<S, R>(
         &self,
         rng: &mut R,
@@ -378,7 +378,11 @@ where
         )
     }
 
-    /// Verifies multiple certificates in one batch.
+    /// Returns `true` only if every certificate meets the quorum required by `S` and verifies
+    /// for its subject. A failed batch does not identify which certificates failed.
+    ///
+    /// Use [`Verifier::verify_certificates`](crate::certificate::Verifier::verify_certificates)
+    /// on the protocol's scheme for one result per certificate.
     pub fn verify_certificates_batch<'a, S, R, T, I>(
         &self,
         rng: &mut R,
@@ -498,7 +502,8 @@ pub struct Certificate<S: Signature> {
 }
 
 impl<S: Signature> Certificate<S> {
-    /// Checks the bitmap length, signature count, and quorum before any signature work.
+    /// Returns whether the bitmap spans the committee, the signature and signer counts match,
+    /// and the signer count meets the quorum required by `T`.
     fn valid_for<T: Scheme>(&self, participants: &Set<impl Ord>) -> bool {
         self.signers().len() == participants.len()
             && self.signers().count() == self.signatures().len()
@@ -708,7 +713,8 @@ macro_rules! impl_certificate_individual {
             )]
             ///
             /// Returns a [`commonware_cryptography::certificate::mocks::Fixture`] whose keys and
-            /// scheme instances share a consistent ordering.
+            /// scheme instances share a consistent ordering. The fixture draws each signing key
+            /// separately from the identity key. `Fixture::private_keys` holds the identity keys.
             pub fn fixture<$($param,)? R>(
                 rng: &mut R,
                 namespace: &[u8],
@@ -740,7 +746,8 @@ macro_rules! impl_certificate_individual {
         }
 
         impl<N: commonware_utils::Array $(, $param: $bound)?> Scheme<N $(, $param)?> {
-            /// Creates a new scheme instance with the provided key material.
+            /// Returns a signer at the name paired with `private_key`'s public key, or `None`
+            /// if that public key is absent from the map.
             pub fn signer(
                 namespace: &[u8],
                 participants: commonware_utils::ordered::BiMap<
@@ -967,9 +974,9 @@ macro_rules! impl_certificate_individual {
 
 /// Generates the tests every individual certificate scheme shares, in the invoking test module.
 ///
-/// Prefix with `batch,` for a scheme that batch-verifies signatures. `$impl_certificate` names
-/// the scheme's macro, which the invoking crate exports, and `$private_key` the signing key type
-/// the tests use. The optional `$variant` is the extra type parameter of the scheme's
+/// Prefix with `batch,` for a scheme that batch-verifies signatures. `$impl_certificate` is the
+/// path to the scheme's macro from the invoking crate's root. `$private_key` is the signing key
+/// type the tests use. The optional `$variant` is the extra type parameter of the scheme's
 /// `Certificate` and `Scheme`. The invoking module must be a child of the scheme's module.
 ///
 /// A scheme in another crate reaches the tests through this crate's `mocks` feature.
@@ -978,7 +985,7 @@ macro_rules! impl_certificate_individual {
 #[macro_export]
 #[allow(
     clippy::crate_in_macro_def,
-    reason = "The invoking crate exports the scheme's macro."
+    reason = "The scheme macro path starts at the invoking crate's root."
 )]
 macro_rules! certificate_tests {
     (batch, $($impl_certificate:ident)::+, $private_key:ty $(, $variant:ty)?) => {
@@ -1022,8 +1029,11 @@ macro_rules! certificate_tests {
         /// A batch with one invalid certificate isolates it.
         #[test]
         fn test_verify_certificates_isolates_invalid() {
-            let (verified, _) = run_verify_certificates_with_one_invalid();
+            let (verified, calls) = run_verify_certificates_with_one_invalid();
             assert_eq!(verified, [true, false, true, true]);
+
+            // A failed batch is checked again in parts.
+            assert!(calls > verified.len());
         }
     };
     (@impl $mode:ident, ($($impl_certificate:ident)::+), $private_key:ty $(, $variant:ty)?) => {
