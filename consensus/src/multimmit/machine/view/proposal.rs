@@ -363,14 +363,25 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
             ParentProof::Genesis => config.successor.then_some(parent.id),
             ParentProof::Vqc(parent) => parent.get().leader().predecessor(),
         };
-        let block = LeaderBlock::with_predecessor(
-            round,
-            parent.id,
-            predecessor,
-            parent.child_history()?,
-            proposals.to_vec(),
-            config,
-        )
+        let block = if config.closing(round.view()) {
+            LeaderBlock::from_frozen(
+                round,
+                parent.id,
+                predecessor,
+                parent.child_history()?,
+                parent.tip_record()?,
+                config,
+            )
+        } else {
+            LeaderBlock::with_predecessor(
+                round,
+                parent.id,
+                predecessor,
+                parent.child_history()?,
+                proposals.to_vec(),
+                config,
+            )
+        }
         .map_err(|_| ViewError::Proposal)?;
         Ok(SignRequest::LeaderBlock(ProposalRequest::new(
             block,
@@ -501,6 +512,11 @@ impl<S: Scheme, D: Digest> ViewState<S, D> {
         };
         if block.predecessor() != predecessor || parent.child_history()? != block.history() {
             return Ok(false);
+        }
+        if let Some(record) = block.frozen() {
+            return Ok(record.parent() == parent.history
+                && record.proposed() == parent.proposed
+                && record.tips() == parent.tips.blocks());
         }
         for (proposal, tip) in block.proposals().iter().zip(parent.tips.blocks()) {
             match proposal.anchor() {

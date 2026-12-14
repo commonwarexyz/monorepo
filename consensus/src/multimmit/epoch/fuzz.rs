@@ -9,8 +9,8 @@ use crate::{
         fuzz::ByteSchedule,
         mocks::{Committee, Ed25519, Fixture},
         types::{
-            Anchor, ChainId, ChainProposal, Context, DigestedLeader, Extension, LeaderBlock, Lqc,
-            PathLimits, Position, Vote, VoteBody, genesis_tip_commitment,
+            ChainId, Context, DigestedLeader, Extension, LeaderBlock, Lqc, PathLimits, Position,
+            TipRecord, Vote, VoteBody, genesis_history,
         },
     },
     types::{Height, Participant, Round, View},
@@ -60,11 +60,11 @@ fn signed(c: &Committee<Ed25519>, schedule: &mut ByteSchedule<'_>) {
     let initial = genesis.tips()[0];
     let chain = ChainId::new(0);
     let codec = c.codec();
-    let leader = LeaderBlock::new(
+    let leader = LeaderBlock::closing::<Sha256>(
         Round::new(c.config.epoch(), View::new(3)),
         genesis.vqc(),
-        genesis_tip_commitment::<Sha256>(genesis),
-        vec![ChainProposal::new(chain, Anchor::Tip(initial), Vec::new(), 0).unwrap()],
+        None,
+        TipRecord::at_tips(genesis_history::<Sha256>(genesis), vec![initial]).unwrap(),
         codec,
     )
     .unwrap();

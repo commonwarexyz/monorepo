@@ -5,7 +5,7 @@ use super::{
     harness::*,
 };
 use crate::{
-    Viewable as _,
+    Reporter as _, Viewable as _,
     multimmit::{
         config::Protocol,
         epoch::{
@@ -24,11 +24,12 @@ use crate::{
     },
     types::{Participant, View},
 };
+use commonware_actor::Feedback;
 use commonware_cryptography::{Digestible as _, Sha256};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, Supervisor as _};
 use commonware_utils::test_rng;
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroU64, sync::Arc, time::Duration};
 
 #[test]
 fn payment_pass_survives_delayed_body_and_restart_at_an_open_boundary() {
@@ -274,5 +275,81 @@ fn successor_delivery_keeps_the_departed_chains_indices_after_restart() {
                 .unwrap()
                 .is_none()
         );
+    });
+}
+
+#[test]
+fn a_late_closing_proof_opens_the_same_boundary_without_its_parent() {
+    runner(798).start(|context| async move {
+        let mut committee = Committee::<S>::builder(8, PARTICIPANTS)
+            .producers(vec![Participant::new(0), Participant::new(1)])
+            .build();
+        let genesis = committee.config.genesis().clone();
+        let parameters = committee
+            .config
+            .parameters()
+            .as_ref()
+            .clone()
+            .with_closing_view::<S, D>(NonZeroU64::MIN, &genesis)
+            .unwrap();
+        configure(
+            &mut committee,
+            Protocol::from_parameters(Arc::new(parameters), genesis).unwrap(),
+        );
+        let mut cluster = Cluster::from_committee(
+            &context.child("closing"),
+            ClusterOptions::new(8, PARTICIPANTS),
+            committee.clone(),
+        )
+        .await;
+        let reporter = RecordingReporter::default();
+        cluster
+            .launch(LaunchSpec::new(0).reporter(reporter.clone()))
+            .await;
+        for node in 1..PARTICIPANTS as usize {
+            cluster.start_one(node).await;
+        }
+        cluster.await_ready(&cluster.all_nodes()).await;
+        cluster
+            .wait_view(&[0], View::new(6), Duration::from_secs(10))
+            .await;
+
+        let mut proofs = reporter.activities().into_iter().filter_map(|activity| {
+            let Activity::Proven { proof, fact, .. } = activity else {
+                return None;
+            };
+            Some((proof, fact))
+        });
+        let first = proofs.next().expect("first closing proof");
+        let last = proofs.next_back().expect("closing descendant");
+        assert!(first.0.lqc().view() < last.0.lqc().view());
+        let history = first.0.lqc().leader().history();
+        // Each store gets only one proof and has no peers from which to fetch its record.
+        for (label, (proof, fact)) in [("early", first), ("late", last)] {
+            let mut harness = Harness::with_script(
+                context.child(label),
+                Script::from_committee(committee.clone()),
+                1,
+            )
+            .await;
+            harness.start(0).await;
+            assert_eq!(
+                harness.mailbox(0).report(Activity::Proven {
+                    proof,
+                    fact,
+                    records: Arc::from([]),
+                }),
+                Feedback::Ok
+            );
+            harness.settle(Duration::from_millis(500)).await;
+            assert_eq!(
+                harness.applications[0].boundaries(),
+                [Closed {
+                    through: OutputIndex::zero(),
+                    record: history,
+                    after: 0,
+                }]
+            );
+        }
     });
 }
