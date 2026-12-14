@@ -54,6 +54,27 @@ fn successor_selects_the_exact_quorum_after_transfer() {
         archive.acquire(single.epoch(), fetch, |_| true).unwrap(),
         preferred
     );
+    let name = c.identities[0].as_ref();
+    let seal = Sealed {
+        signer: Bytes::copy_from_slice(name),
+        epoch: c.config.epoch(),
+        choices: BTreeMap::new(),
+        produced: BTreeMap::new(),
+        signed: BTreeMap::new(),
+    };
+    let imported = single.import(&seal).unwrap();
+    let expanded = imported.acquire(fetch, |_| true).unwrap();
+    assert_eq!(expanded, preferred.clone().import(&seal).unwrap());
+    assert_eq!(
+        expanded.clone().acquire(fetch, |_| unreachable!()).unwrap(),
+        expanded
+    );
+    let mut inconsistent = shorter.clone();
+    Arc::make_mut(&mut inconsistent).last_seen.clear();
+    assert_eq!(
+        expanded.clone().acquire(&[inconsistent], |_| true),
+        Err(Error::Conflict)
+    );
     let from_archive = archive
         .select(proof.encode(), &mut test_rng(), &Sequential)
         .unwrap();
@@ -67,6 +88,14 @@ fn successor_selects_the_exact_quorum_after_transfer() {
     )
     .unwrap();
     assert_eq!(selected, from_archive);
+    assert_eq!(
+        expanded
+            .adopt(&selected)
+            .unwrap()
+            .transfer_for(name)
+            .unwrap(),
+        Some(&seal)
+    );
     assert_eq!(selected.candidate().id(), shorter.id());
     let active = next.config.adopt(&selected).unwrap();
     assert!(!active.opening());

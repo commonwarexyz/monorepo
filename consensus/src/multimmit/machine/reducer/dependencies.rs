@@ -204,7 +204,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
                     certified,
                 });
                 self.remove_terminal_artifact(ticket.artifact())?;
-                return Ok(Some(true));
+                return Ok(verdict.valid().then_some(true));
             }
         }
         if verdict.valid() {

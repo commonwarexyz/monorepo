@@ -371,7 +371,7 @@ impl<D: Digest> Protocol<D> {
         self,
         sources: &[Option<ChainId>],
         candidates: &[Arc<Candidate<D>>],
-        mut holds: impl FnMut(&Candidate<D>) -> bool,
+        holds: impl FnMut(&Candidate<D>) -> bool,
     ) -> Result<Self, Error> {
         let first = candidates.first().ok_or(Error::Missing)?;
         if self.opening.is_some()
@@ -387,9 +387,48 @@ impl<D: Digest> Protocol<D> {
                 return Err(Error::Configuration);
             }
         }
-        let mut prepared = BTreeMap::new();
+        let opening = Opening {
+            prepared: BTreeMap::new(),
+            preferred: first.id,
+            selected: None,
+            sources: sources.to_vec(),
+            #[cfg(not(target_arch = "wasm32"))]
+            imported: None,
+        };
+        self.prepare(opening, first, candidates, holds)
+    }
+
+    /// Add acquired logs to an opening engine's held set. Preserve its
+    /// proposal preference, committee, slot assignments and imported choices.
+    pub fn acquire(
+        mut self,
+        candidates: &[Arc<Candidate<D>>],
+        holds: impl FnMut(&Candidate<D>) -> bool,
+    ) -> Result<Self, Error> {
+        let prior = self.opening.take().ok_or(Error::Configuration)?;
+        if prior.selected.is_some() || candidates.len() > self.codec_config().participants() {
+            return Err(Error::Configuration);
+        }
+        let first = prior.prepared[&prior.preferred].0.clone();
+        self.prepare(Arc::unwrap_or_clone(prior), &first, candidates, holds)
+    }
+
+    fn prepare(
+        self,
+        mut opening: Opening<D>,
+        first: &Candidate<D>,
+        candidates: &[Arc<Candidate<D>>],
+        mut holds: impl FnMut(&Candidate<D>) -> bool,
+    ) -> Result<Self, Error> {
         for candidate in candidates {
-            if candidate.epoch != first.epoch
+            if let Some(existing) = opening.candidate(candidate.id) {
+                if existing != candidate {
+                    return Err(Error::Conflict);
+                }
+                continue;
+            }
+            if opening.prepared.len() >= self.codec_config().participants()
+                || candidate.epoch != first.epoch
                 || candidate.predecessor != first.predecessor
                 || candidate.frozen != first.frozen
                 || candidate.payments != first.payments
@@ -400,7 +439,7 @@ impl<D: Digest> Protocol<D> {
                 return Err(Error::Configuration);
             }
             let mut tips = self.genesis().tips().to_vec();
-            for (tip, source) in tips.iter_mut().zip(sources) {
+            for (tip, source) in tips.iter_mut().zip(&opening.sources) {
                 let Some(old) = source else { continue };
                 let block = candidate
                     .tips
@@ -415,50 +454,11 @@ impl<D: Digest> Protocol<D> {
                 return Err(Error::Missing);
             }
             let genesis = self.genesis().inherit(candidate.id, tips);
-            if prepared
-                .insert(candidate.id, (candidate.clone(), genesis))
-                .is_some()
-            {
-                return Err(Error::Configuration);
-            }
-        }
-        Ok(self.begin(Opening {
-            prepared,
-            preferred: first.id,
-            selected: None,
-            sources: sources.to_vec(),
-            #[cfg(not(target_arch = "wasm32"))]
-            imported: None,
-        }))
-    }
-
-    /// Add acquired logs to an opening engine's held set. Preserve the
-    /// original proposal preference and every committee and slot assignment.
-    pub fn acquire(
-        mut self,
-        candidates: &[Arc<Candidate<D>>],
-        mut holds: impl FnMut(&Candidate<D>) -> bool,
-    ) -> Result<Self, Error> {
-        if !self.opening() || candidates.len() > self.codec_config().participants() {
-            return Err(Error::Configuration);
-        }
-        let prior = self.opening.take().ok_or(Error::Configuration)?;
-        let mut choices = vec![prior.prepared[&prior.preferred].0.clone()];
-        choices.extend(
-            prior
+            opening
                 .prepared
-                .iter()
-                .filter(|(id, _)| **id != prior.preferred)
-                .map(|(_, (candidate, _))| candidate.clone()),
-        );
-        for candidate in candidates {
-            if prior.candidate(candidate.id()).is_none() {
-                choices.push(candidate.clone());
-            }
+                .insert(candidate.id, (candidate.clone(), genesis));
         }
-        self.open_successor(&prior.sources, &choices, |candidate| {
-            prior.candidate(candidate.id()).is_some() || holds(candidate)
-        })
+        Ok(self.begin(opening))
     }
 
     /// Activate the chosen log after durably recording its selection. Reopen
