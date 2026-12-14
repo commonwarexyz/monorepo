@@ -4,12 +4,11 @@ use crate::{
     BlockedSubscription, Blocker, Receiver, Recipients, SendError, Sender, utils::limited::unique,
 };
 use commonware_actor::Feedback;
-use commonware_cryptography::PublicKey;
 use commonware_runtime::{
     IoBuf, IoBufs, Metrics as RuntimeMetrics, Name, Supervisor,
     telemetry::metrics::{Metric, Registered},
 };
-use commonware_utils::{NZUsize, channel::ring};
+use commonware_utils::{Array, NZUsize, channel::ring};
 use core::future;
 use std::{convert::Infallible, marker::PhantomData, num::NonZeroUsize, sync::Arc};
 
@@ -51,25 +50,25 @@ impl RuntimeMetrics for Metrics {
 /// The sender retains a static peer set so that [`Recipients::All`] can be
 /// expanded consistently with the [`crate::Sender`] contract.
 #[derive(Clone, Debug, Default)]
-pub struct InertSender<P> {
-    peers: Arc<[P]>,
+pub struct InertSender<N> {
+    peers: Arc<[N]>,
 }
 
 /// Receiver that never yields a message.
 #[derive(Debug, Default)]
-pub struct InertReceiver<P> {
-    _phantom: PhantomData<P>,
+pub struct InertReceiver<N> {
+    _phantom: PhantomData<N>,
 }
 
-impl<P: PublicKey> Sender for InertSender<P> {
-    type PublicKey = P;
+impl<N: Array> Sender for InertSender<N> {
+    type Name = N;
 
     fn try_send(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
         _: impl Into<IoBufs> + Send,
         _: bool,
-    ) -> Result<Vec<Self::PublicKey>, SendError> {
+    ) -> Result<Vec<Self::Name>, SendError> {
         Ok(match recipients {
             Recipients::All => self.peers.iter().cloned().collect(),
             Recipients::Some(recipients) => unique(recipients),
@@ -78,11 +77,11 @@ impl<P: PublicKey> Sender for InertSender<P> {
     }
 }
 
-impl<P: PublicKey> Receiver for InertReceiver<P> {
+impl<N: Array> Receiver for InertReceiver<N> {
     type Error = Infallible;
-    type PublicKey = P;
+    type Name = N;
 
-    async fn recv(&mut self) -> Result<(P, IoBuf), Self::Error> {
+    async fn recv(&mut self) -> Result<(N, IoBuf), Self::Error> {
         future::pending().await
     }
 
@@ -92,7 +91,7 @@ impl<P: PublicKey> Receiver for InertReceiver<P> {
 }
 
 /// Construct an inert point-to-point channel over a static peer set.
-pub fn inert_channel<P: PublicKey>(peers: impl AsRef<[P]>) -> (InertSender<P>, InertReceiver<P>) {
+pub fn inert_channel<N: Array>(peers: impl AsRef<[N]>) -> (InertSender<N>, InertReceiver<N>) {
     (
         InertSender {
             peers: unique(peers.as_ref().to_vec()).into(),
@@ -105,11 +104,11 @@ pub fn inert_channel<P: PublicKey>(peers: impl AsRef<[P]>) -> (InertSender<P>, I
 
 /// Blocker that accepts every request without blocking anyone.
 #[derive(Clone, Debug)]
-pub struct NoopBlocker<P> {
-    _phantom: PhantomData<P>,
+pub struct NoopBlocker<N> {
+    _phantom: PhantomData<N>,
 }
 
-impl<P> Default for NoopBlocker<P> {
+impl<N> Default for NoopBlocker<N> {
     fn default() -> Self {
         Self {
             _phantom: PhantomData,
@@ -117,14 +116,14 @@ impl<P> Default for NoopBlocker<P> {
     }
 }
 
-impl<P: PublicKey> Blocker for NoopBlocker<P> {
-    type PublicKey = P;
+impl<N: Array> Blocker for NoopBlocker<N> {
+    type Name = N;
 
-    fn block(&mut self, _peer: P) -> Feedback {
+    fn block(&mut self, _peer: N) -> Feedback {
         Feedback::Ok
     }
 
-    fn blocked(&mut self) -> BlockedSubscription<P> {
+    fn blocked(&mut self) -> BlockedSubscription<N> {
         let (_, receiver) = ring::channel(NZUsize!(1));
         receiver
     }

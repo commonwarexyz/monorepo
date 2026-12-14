@@ -31,7 +31,13 @@ jobs:
         include:
           - package: commonware-cryptography
             test_flags: ""
+          - package: commonware-cryptography-crc
+            test_flags: ""
           - package: commonware-cryptography-curve25519
+            test_flags: ""
+          - package: commonware-cryptography-ml-dsa
+            test_flags: ""
+          - package: commonware-cryptography-ml-kem
             test_flags: ""
           - package: commonware-storage
             test_flags: "--features test-traits"
@@ -91,7 +97,7 @@ jobs:
         # another fuzz_dir, so it is its own job. A simd/fuzz include row would merge into these.
         fuzz_dir: [simd/fuzz]
         platform: >-
-          ${{ fromJSON(github.event_name == 'pull_request' && '[{}]' || '[{}, {"os":"macos-latest","simd-backend":"neon","cpu-features":"neon sha2 sha3"}]') }}
+          ${{ fromJSON(github.event_name == 'pull_request' && '[{}]' || '[{}, {"os":"macos-latest","simd-backend":"neon","cpu-features":"neon aes pmull crc sha2 sha3"}]') }}
         include:
           - fuzz_dir: allocator/fuzz
           - fuzz_dir: broadcast/fuzz
@@ -116,6 +122,8 @@ jobs:
           - fuzz_dir: cryptography/fuzz
             partition: "4/4"
           - fuzz_dir: cryptography/curve25519/fuzz
+          - fuzz_dir: cryptography/ml-dsa/fuzz
+          - fuzz_dir: cryptography/ml-kem/fuzz
           - fuzz_dir: math/fuzz
           - fuzz_dir: p2p/fuzz
           - fuzz_dir: parallel/fuzz

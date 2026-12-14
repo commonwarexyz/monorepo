@@ -23,14 +23,14 @@ use crate::{
 use commonware_macros::{select, stability};
 #[stability(BETA)]
 use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
-use commonware_utils::{sync::Mutex, sys_rng};
+use commonware_utils::{NZDuration, NZUsize, NonZeroDuration, sync::Mutex, sys_rng};
 use rand_core::{Rng, TryCryptoRng, TryRng};
 use std::{
     convert::Infallible,
     env,
     future::{Future, poll_fn},
     net::{IpAddr, SocketAddr},
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
@@ -88,7 +88,7 @@ pub struct NetworkConfig {
     /// Timeout for establishing an outbound TCP connection.
     ///
     /// Defaults to 10 seconds.
-    connect_timeout: Duration,
+    connect_timeout: NonZeroDuration,
 
     /// Read/write timeout for network operations.
     ///
@@ -97,7 +97,7 @@ pub struct NetworkConfig {
     /// larger timeout.
     ///
     /// Defaults to 60 seconds.
-    read_write_timeout: Duration,
+    read_write_timeout: NonZeroDuration,
 }
 
 impl Default for NetworkConfig {
@@ -105,8 +105,8 @@ impl Default for NetworkConfig {
         Self {
             tcp_nodelay: Some(true),
             zero_linger: true,
-            connect_timeout: Duration::from_secs(10),
-            read_write_timeout: Duration::from_secs(60),
+            connect_timeout: NZDuration!(Duration::from_secs(10)),
+            read_write_timeout: NZDuration!(Duration::from_secs(60)),
         }
     }
 }
@@ -119,7 +119,7 @@ pub struct Config {
     /// Worker threads are always active (waiting for work).
     ///
     /// Tokio sets the default value to the number of logical CPUs.
-    worker_threads: usize,
+    worker_threads: NonZeroUsize,
 
     /// Number of scheduler ticks between global queue polls.
     ///
@@ -127,7 +127,7 @@ pub struct Config {
     /// scheduler. Smaller values reduce the delay before tasks woken from
     /// outside a worker, such as io_uring completion notifications, are polled
     /// from the global queue again.
-    global_queue_interval: Option<u32>,
+    global_queue_interval: Option<NonZeroU32>,
 
     /// Maximum number of threads to use for blocking tasks.
     ///
@@ -140,7 +140,7 @@ pub struct Config {
     /// Tasks spawned with [`crate::Spawner::shared`] in blocking mode share this pool with the
     /// blocking work behind storage operations and name resolution. A blocking task that waits
     /// on them holds a thread they need, so enough such tasks exhaust the pool and deadlock.
-    max_blocking_threads: usize,
+    max_blocking_threads: NonZeroUsize,
 
     /// Stack size to use for runtime-owned threads.
     ///
@@ -175,9 +175,9 @@ impl Config {
         let rng = sys_rng().next_u64();
         let storage_directory = env::temp_dir().join(format!("commonware_tokio_runtime_{rng}"));
         Self {
-            worker_threads: 2,
+            worker_threads: NZUsize!(2),
             global_queue_interval: None,
-            max_blocking_threads: 512,
+            max_blocking_threads: NZUsize!(512),
             thread_stack_size: utils::thread::system_thread_stack_size(),
             catch_panics: false,
             storage_directory,
@@ -188,17 +188,17 @@ impl Config {
 
     // Setters
     /// See [Config]
-    pub const fn with_worker_threads(mut self, n: usize) -> Self {
+    pub const fn with_worker_threads(mut self, n: NonZeroUsize) -> Self {
         self.worker_threads = n;
         self
     }
     /// See [Config]
-    pub const fn with_global_queue_interval(mut self, n: u32) -> Self {
+    pub const fn with_global_queue_interval(mut self, n: NonZeroU32) -> Self {
         self.global_queue_interval = Some(n);
         self
     }
     /// See [Config]
-    pub const fn with_max_blocking_threads(mut self, n: usize) -> Self {
+    pub const fn with_max_blocking_threads(mut self, n: NonZeroUsize) -> Self {
         self.max_blocking_threads = n;
         self
     }
@@ -213,12 +213,12 @@ impl Config {
         self
     }
     /// See [Config]
-    pub const fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+    pub const fn with_connect_timeout(mut self, timeout: NonZeroDuration) -> Self {
         self.network_cfg.connect_timeout = timeout;
         self
     }
     /// See [Config]
-    pub const fn with_read_write_timeout(mut self, d: Duration) -> Self {
+    pub const fn with_read_write_timeout(mut self, d: NonZeroDuration) -> Self {
         self.network_cfg.read_write_timeout = d;
         self
     }
@@ -253,15 +253,15 @@ impl Config {
 
     // Getters
     /// See [Config]
-    pub const fn worker_threads(&self) -> usize {
+    pub const fn worker_threads(&self) -> NonZeroUsize {
         self.worker_threads
     }
     /// See [Config]
-    pub const fn global_queue_interval(&self) -> Option<u32> {
+    pub const fn global_queue_interval(&self) -> Option<NonZeroU32> {
         self.global_queue_interval
     }
     /// See [Config]
-    pub const fn max_blocking_threads(&self) -> usize {
+    pub const fn max_blocking_threads(&self) -> NonZeroUsize {
         self.max_blocking_threads
     }
     /// See [Config]
@@ -273,11 +273,11 @@ impl Config {
         self.catch_panics
     }
     /// See [Config]
-    pub const fn connect_timeout(&self) -> Duration {
+    pub const fn connect_timeout(&self) -> NonZeroDuration {
         self.network_cfg.connect_timeout
     }
     /// See [Config]
-    pub const fn read_write_timeout(&self) -> Duration {
+    pub const fn read_write_timeout(&self) -> NonZeroDuration {
         self.network_cfg.read_write_timeout
     }
     /// See [Config]
@@ -401,12 +401,12 @@ impl crate::Runner for Runner {
         let metrics = Arc::new(Metrics::init(&mut runtime_registry));
         let mut builder = Builder::new_multi_thread();
         builder
-            .worker_threads(self.cfg.worker_threads)
-            .max_blocking_threads(self.cfg.max_blocking_threads)
+            .worker_threads(self.cfg.worker_threads.get())
+            .max_blocking_threads(self.cfg.max_blocking_threads.get())
             .thread_stack_size(self.cfg.thread_stack_size)
             .enable_all();
         if let Some(global_queue_interval) = self.cfg.global_queue_interval {
-            builder.global_queue_interval(global_queue_interval);
+            builder.global_queue_interval(global_queue_interval.get());
         }
         let runtime = builder.build().expect("failed to create Tokio runtime");
 
@@ -442,9 +442,9 @@ impl crate::Runner for Runner {
 
         // Initialize network
         let config = TokioNetworkConfig::default()
-            .with_connect_timeout(self.cfg.network_cfg.connect_timeout)
-            .with_read_timeout(self.cfg.network_cfg.read_write_timeout)
-            .with_write_timeout(self.cfg.network_cfg.read_write_timeout)
+            .with_connect_timeout(self.cfg.network_cfg.connect_timeout.get())
+            .with_read_timeout(self.cfg.network_cfg.read_write_timeout.get())
+            .with_write_timeout(self.cfg.network_cfg.read_write_timeout.get())
             .with_tcp_nodelay(self.cfg.network_cfg.tcp_nodelay)
             .with_zero_linger(self.cfg.network_cfg.zero_linger);
         let network = MeteredNetwork::new(TokioNetwork::new(config), &mut runtime_registry);
@@ -1171,7 +1171,7 @@ mod tests {
     #[test]
     fn test_strategy_spawn_keeps_sibling_futures_polling() {
         // One runtime worker must be able to poll the branch that releases the offloaded job.
-        let cfg = Config::new().with_worker_threads(1);
+        let cfg = Config::new().with_worker_threads(NZUsize!(1));
         let storage_directory = cfg.storage_directory().clone();
         let ready_branch_ran = Runner::new(cfg).start(|context| async move {
             let strategy = context.strategy(NZUsize!(2));
@@ -1299,7 +1299,7 @@ mod tests {
     /// context, so futures it builds eagerly from runtime primitives must be usable.
     #[test]
     fn test_root_factory_builds_runtime_futures() {
-        let cfg = Config::new().with_worker_threads(2);
+        let cfg = Config::new().with_worker_threads(NZUsize!(2));
         Runner::new(cfg).start(|context| {
             let sleep = context.sleep(Duration::from_millis(1));
             let deadline = context.sleep_until(context.current() + Duration::from_millis(1));

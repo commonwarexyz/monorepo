@@ -8,7 +8,11 @@ use commonware_consensus::{
     },
     types::{Epoch, Participant, Round, View},
 };
-use commonware_cryptography::{Signer, certificate::Attestation, ed25519::PrivateKey};
+use commonware_cryptography::{
+    Signer,
+    certificate::Attestation,
+    ed25519::{PrivateKey, PublicKey},
+};
 use commonware_math::algebra::Random;
 use commonware_utils::TestRng;
 use libfuzzer_sys::fuzz_target;
@@ -39,7 +43,7 @@ struct FuzzInput {
 fn make_vote(
     data: &VoteData,
     sig: commonware_cryptography::ed25519::Signature,
-) -> Nullify<ed25519::Scheme> {
+) -> Nullify<ed25519::Scheme<PublicKey>> {
     Nullify {
         round: Round::new(data.epoch, data.view),
         attestation: Attestation {
@@ -54,7 +58,7 @@ fn fuzz(input: FuzzInput) {
     let signer = PrivateKey::random(&mut rng);
     let dummy_sig = signer.sign(b"fuzz", b"dummy");
 
-    let mut map: AttributableMap<Nullify<ed25519::Scheme>> =
+    let mut map: AttributableMap<Nullify<ed25519::Scheme<PublicKey>>> =
         AttributableMap::new(input.participants as usize);
     let mut inserted_signers = std::collections::HashSet::new();
 

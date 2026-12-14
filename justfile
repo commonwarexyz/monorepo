@@ -234,7 +234,6 @@ fuzz fuzz_dir max_time='60' max_mem='4000':
     cargo {{nightly_version}} fuzz build --fuzz-dir {{fuzz_dir}}
     for target in $targets; do
         cargo {{nightly_version}} fuzz run $target --fuzz-dir {{fuzz_dir}} -- -max_total_time={{max_time}} -rss_limit_mb={{max_mem}}
-        rm -f {{fuzz_dir}}/target/*/release/$target
     done
 
 # Run cargo-hack with feature powerset
@@ -322,15 +321,26 @@ check-stability *args='':
     # wrapper (which breaks sccache). The wrapper script invokes it internally.
     export COMMONWARE_RUSTC_WRAPPER="${RUSTC_WRAPPER:-}"
     export NIGHTLY_VERSION="{{ env_nightly_version }}"
+    has_pkg=false
+    for arg in $extra_args; do
+        case "$arg" in
+            -p|--package|--package=*) has_pkg=true ;;
+        esac
+    done
+    if [ "$has_pkg" = true ]; then
+        scope_args="$extra_args"
+    else
+        scope_args="--workspace $excludes $extra_args"
+    fi
     if [ -z "$level" ]; then
         for name in "${LEVEL_NAMES[@]}"; do
             echo "Checking commonware_stability_${name}..."
-            COMMONWARE_STABILITY_LEVEL="${name}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${name}" cargo check --workspace --lib $excludes $extra_args || exit 1
+            COMMONWARE_STABILITY_LEVEL="${name}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${name}" cargo check --lib $scope_args || exit 1
         done
         echo "All stability levels pass!"
         echo "Checking for unmarked public items..."
         ./scripts/find_unstable_public.sh $extra_args
     else
         echo "Checking commonware_stability_${level}..."
-        COMMONWARE_STABILITY_LEVEL="${level}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${level}" cargo check --workspace --lib $excludes $extra_args
+        COMMONWARE_STABILITY_LEVEL="${level}" RUSTC_WRAPPER="" RUSTC_WORKSPACE_WRAPPER="target/stability-wrappers/wrapper_${level}" cargo check --lib $scope_args
     fi

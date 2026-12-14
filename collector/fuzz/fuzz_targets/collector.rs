@@ -204,14 +204,14 @@ fn decode(bytes: &[u8]) -> Option<Message> {
 struct Muted<S>(S);
 
 impl<S: Sender> Sender for Muted<S> {
-    type PublicKey = S::PublicKey;
+    type Name = S::Name;
 
     fn try_send(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
         message: impl Into<IoBufs> + Send,
         priority: bool,
-    ) -> Result<Vec<Self::PublicKey>, SendError> {
+    ) -> Result<Vec<Self::Name>, SendError> {
         let message = message.into();
         if message.chunk_at(0).and_then(<[u8]>::first) == Some(&RESPONSE) {
             return Err(SendError::Rejected);
@@ -274,7 +274,7 @@ struct RecordingHandler {
 }
 
 impl Handler for RecordingHandler {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Request = FuzzRequest;
     type Response = FuzzResponse;
 
@@ -307,7 +307,7 @@ struct RecordingMonitor {
 }
 
 impl Monitor for RecordingMonitor {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Response = FuzzResponse;
 
     fn collected(&mut self, handler: PublicKey, response: FuzzResponse, count: usize) {
@@ -569,7 +569,7 @@ impl Model {
     /// response must answer a request the Byzantine peer sent the engine it comes from.
     fn drain(
         &mut self,
-        receiver: &mut impl Receiver<PublicKey = PublicKey>,
+        receiver: &mut impl Receiver<Name = PublicKey>,
         peers: &[PublicKey],
         byzantine: &PublicKey,
     ) -> Vec<(PublicKey, FuzzRequest)> {
@@ -619,7 +619,7 @@ impl Model {
 /// picks. Records in `model` whether that engine may serve it or must block its sender.
 fn send_byzantine(
     model: &mut Model,
-    sender: &mut impl Sender<PublicKey = PublicKey>,
+    sender: &mut impl Sender<Name = PublicKey>,
     peers: &[PublicKey],
     to: u8,
     mut message: Vec<u8>,

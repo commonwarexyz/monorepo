@@ -25,7 +25,7 @@ pub struct Config<
     B: Blocker,
     D: Digest,
     A: CertifiableAutomaton,
-    R: Relay<Digest = D, PublicKey = S::PublicKey, Plan = Plan<S::PublicKey>>,
+    R: Relay<Digest = D, Name = S::Name, Plan = Plan<S::Name>>,
     F: Reporter<Activity = Activity<S, D>>,
 > {
     pub scheme: S,
@@ -82,7 +82,7 @@ mod tests {
     use commonware_cryptography::{
         Hasher as _, Sha256,
         bls12381::primitives::variant::{MinPk, MinSig},
-        certificate::{Scheme as _, Verifier as _, mocks::Fixture},
+        certificate::{Roster as _, Verifier as _, mocks::Fixture},
         ed25519::PublicKey,
         sha256::Digest as Sha256Digest,
     };
@@ -101,7 +101,7 @@ mod tests {
     };
     use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
     use commonware_utils::{
-        NZU16, NZU32, NZUsize,
+        NZDuration, NZU16, NZU32, NZUsize,
         channel::{mpsc, oneshot},
         non_empty, probability,
         sync::Mutex,
@@ -353,8 +353,8 @@ mod tests {
     /// Helper to set up a voter actor for tests.
     async fn setup_voter<E, S, L>(
         context: &E,
-        oracle: &commonware_p2p::simulated::Oracle<S::PublicKey, deterministic::Context>,
-        participants: &[S::PublicKey],
+        oracle: &commonware_p2p::simulated::Oracle<S::Name, deterministic::Context>,
+        participants: &[S::Name],
         schemes: &[S],
         elector: L,
         options: VoterOptions,
@@ -362,12 +362,12 @@ mod tests {
         Mailbox<S, Sha256Digest>,
         mailbox::Receiver<batcher::Message<S, Sha256Digest>>,
         mailbox::Receiver<resolver::MailboxMessage<S, Sha256Digest>>,
-        Arc<mocks::relay::Relay<Sha256Digest, S::PublicKey>>,
+        Arc<mocks::relay::Relay<Sha256Digest, S::Name>>,
         mocks::reporter::Reporter<E, S, L, Sha256Digest>,
     )
     where
         E: Clock + CryptoRng + Spawner + Storage + Metrics,
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         L: elector::Config<S>,
     {
         let signing = schemes[options.local_index].clone();
@@ -481,13 +481,15 @@ mod tests {
     /// Certifies view 1 and drives the local validator at `local_index` through its notarize
     /// vote for view 2, leaving the outgoing tip uncertified for handoff tests.
     async fn prepare_pipelined_handoff_tip(
-        schemes: &[ed25519::Scheme],
+        schemes: &[ed25519::Scheme<PublicKey>],
         local_index: usize,
         outgoing: &PublicKey,
-        voter_mailbox: &mut Mailbox<ed25519::Scheme, Sha256Digest>,
-        batcher_receiver: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+        voter_mailbox: &mut Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
+        batcher_receiver: &mut mailbox::Receiver<
+            batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>,
+        >,
         resolver_receiver: &mut mailbox::Receiver<
-            resolver::MailboxMessage<ed25519::Scheme, Sha256Digest>,
+            resolver::MailboxMessage<ed25519::Scheme<PublicKey>, Sha256Digest>,
         >,
         relay: &Arc<mocks::relay::Relay<Sha256Digest, PublicKey>>,
     ) -> Proposal<Sha256Digest> {
@@ -735,8 +737,8 @@ mod tests {
 
     async fn start_voter_with_floor<S, L>(
         context: &mut deterministic::Context,
-        oracle: &Oracle<S::PublicKey, deterministic::Context>,
-        participants: &[S::PublicKey],
+        oracle: &Oracle<S::Name, deterministic::Context>,
+        participants: &[S::Name],
         schemes: &[S],
         elector: L,
         start: VoterFloorStart<S>,
@@ -744,12 +746,12 @@ mod tests {
         Mailbox<S, Sha256Digest>,
         mailbox::Receiver<batcher::Message<S, Sha256Digest>>,
         mailbox::Receiver<resolver::MailboxMessage<S, Sha256Digest>>,
-        Arc<mocks::relay::Relay<Sha256Digest, S::PublicKey>>,
+        Arc<mocks::relay::Relay<Sha256Digest, S::Name>>,
         mocks::reporter::Reporter<deterministic::Context, S, L, Sha256Digest>,
         Handle<()>,
     )
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         L: elector::Config<S>,
     {
         let VoterFloorStart {
@@ -1052,7 +1054,7 @@ mod tests {
             // application, and reported to the resolver.
             loop {
                 let (_, encoded) = certificates.recv().await.unwrap();
-                let certificate: Certificate<ed25519::Scheme, Sha256Digest> =
+                let certificate: Certificate<ed25519::Scheme<PublicKey>, Sha256Digest> =
                     Certificate::decode_cfg(encoded, &schemes[0].certificate_codec_config())
                         .unwrap();
                 assert_ne!(
@@ -1299,7 +1301,7 @@ mod tests {
     /// 3. Send a finalization for view 300 (should be processed).
     fn stale_backfill<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -1543,7 +1545,7 @@ mod tests {
     ///    relative to the current last_finalized.
     fn append_old_interesting_view<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -1833,7 +1835,7 @@ mod tests {
     /// Test that voter can process finalization from batcher without notarization.
     fn finalization_without_notarization_certificate<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -1960,7 +1962,7 @@ mod tests {
 
     fn certificate_conflicts_proposal<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -2105,7 +2107,7 @@ mod tests {
 
     fn proposal_conflicts_certificate<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -2238,7 +2240,7 @@ mod tests {
 
     fn certificate_verifies_proposal<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -2425,7 +2427,7 @@ mod tests {
     /// 3. Our proposal should be dropped when the conflict is detected
     fn drop_our_proposal_on_conflict<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -2633,7 +2635,7 @@ mod tests {
 
     fn populate_resolver_on_restart<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -2918,7 +2920,7 @@ mod tests {
                 } else {
                     RoundRobin::<Sha256>::default().with_term(
                         term_length,
-                        Duration::from_secs(20),
+                        NZDuration!(Duration::from_secs(20)),
                         ViewDelta::new(0),
                     )
                 };
@@ -3128,7 +3130,7 @@ mod tests {
     /// immediately rather than waiting for `leader_timeout`.
     fn startup_update_timeout_hint_nullifies_recovered_view<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -3501,7 +3503,7 @@ mod tests {
                 }
             }
             let (_, encoded) = certificates.recv().await.unwrap();
-            let certificate: Certificate<ed25519::Scheme, Sha256Digest> =
+            let certificate: Certificate<ed25519::Scheme<PublicKey>, Sha256Digest> =
                 Certificate::decode_cfg(encoded, &schemes[0].certificate_codec_config()).unwrap();
             assert!(matches!(
                 certificate,
@@ -3512,7 +3514,7 @@ mod tests {
                 build_nullification(&schemes, Round::new(epoch, View::new(2)), quorum);
             mailbox.recovered(Certificate::Nullification(nullification.clone()));
             let (_, encoded) = certificates.recv().await.unwrap();
-            let certificate: Certificate<ed25519::Scheme, Sha256Digest> =
+            let certificate: Certificate<ed25519::Scheme<PublicKey>, Sha256Digest> =
                 Certificate::decode_cfg(encoded, &schemes[0].certificate_codec_config()).unwrap();
             assert!(matches!(
                 certificate,
@@ -3544,7 +3546,7 @@ mod tests {
             }
 
             let (_, encoded) = certificates.recv().await.unwrap();
-            let certificate: Certificate<ed25519::Scheme, Sha256Digest> =
+            let certificate: Certificate<ed25519::Scheme<PublicKey>, Sha256Digest> =
                 Certificate::decode_cfg(encoded, &schemes[0].certificate_codec_config()).unwrap();
             assert!(matches!(
                 certificate,
@@ -3555,7 +3557,7 @@ mod tests {
 
     fn stall_timeout_nullifies_current_view<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -3581,7 +3583,7 @@ mod tests {
             } = fixture(&mut context, &namespace, n);
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(2)),
-                Duration::from_secs(5),
+                NZDuration!(Duration::from_secs(5)),
                 ViewDelta::new(0),
             );
             let first_round = Round::new(Epoch::new(333), View::new(1));
@@ -3668,7 +3670,7 @@ mod tests {
 
     fn finalize_resumes_after_same_term_heal<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -3692,8 +3694,11 @@ mod tests {
                 schemes,
                 ..
             } = fixture(&mut context, &namespace, n);
-            let elector =
-                RoundRobin::<Sha256>::default().with_term(TermLength::new(NZU32!(3)), Duration::from_secs(20), ViewDelta::new(0));
+            let elector = RoundRobin::<Sha256>::default().with_term(
+                TermLength::new(NZU32!(3)),
+                NZDuration!(Duration::from_secs(20)),
+                ViewDelta::new(0),
+            );
             let (mut mailbox, mut batcher_receiver, _, _relay, _) = setup_voter(
                 &context,
                 &oracle,
@@ -3829,10 +3834,10 @@ mod tests {
 
             let elector = RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let local_index =
                 usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
@@ -3925,10 +3930,10 @@ mod tests {
 
             let elector = RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let local_index =
                 usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
@@ -4025,7 +4030,7 @@ mod tests {
                     .await;
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(2)),
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
             let propose_requests = Arc::new(Mutex::new(Vec::new()));
@@ -4125,10 +4130,10 @@ mod tests {
 
             let elector = RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let leader_idx = built_elector.elect(Round::new(epoch, View::new(1)), ());
             let local_index = (usize::from(leader_idx) + 1) % participants.len();
@@ -4249,10 +4254,10 @@ mod tests {
 
             let elector = RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(1),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
 
             // Views 1 and 2 form term 1. View 3 starts term 2.
@@ -4471,7 +4476,7 @@ mod tests {
     /// the application's handoff response.
     struct HandoffFixture<C = Candidate> {
         participants: Vec<PublicKey>,
-        schemes: Vec<ed25519::Scheme>,
+        schemes: Vec<ed25519::Scheme<PublicKey>>,
         oracle: Oracle<PublicKey, deterministic::Context>,
         elector: RoundRobin<Sha256>,
         local_index: usize,
@@ -4479,9 +4484,10 @@ mod tests {
         certification_requests: CertificationRequests,
         pending_syncs: PendingSyncs,
         actor_handle: Arc<Mutex<Option<Handle<()>>>>,
-        mailbox: Mailbox<ed25519::Scheme, Sha256Digest>,
-        batcher: mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
-        resolver: mailbox::Receiver<resolver::MailboxMessage<ed25519::Scheme, Sha256Digest>>,
+        mailbox: Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
+        batcher: mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
+        resolver:
+            mailbox::Receiver<resolver::MailboxMessage<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         relay: Arc<mocks::relay::Relay<Sha256Digest, PublicKey>>,
         propose_requests: ProposeRequests,
         handoff_responses: HandoffResponses,
@@ -4513,10 +4519,10 @@ mod tests {
                     .await;
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(2)),
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(1),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let local_index = usize::from(built_elector.elect(Round::new(epoch, View::new(3)), ()));
             let outgoing_index =
@@ -4776,8 +4782,8 @@ mod tests {
             context: &deterministic::Context,
             options: VoterOptions,
         ) -> (
-            Mailbox<ed25519::Scheme, Sha256Digest>,
-            mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+            Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
+            mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
             Arc<mocks::relay::Relay<Sha256Digest, PublicKey>>,
         ) {
             let handle = self.actor_handle.lock().take().unwrap();
@@ -4816,7 +4822,7 @@ mod tests {
 
     /// Waits until the voter constructs a nullify vote for `view`.
     async fn wait_for_local_nullify(
-        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         view: View,
     ) {
         loop {
@@ -4849,7 +4855,7 @@ mod tests {
 
     /// Asserts that a batcher `message` is not a notarize vote for any `stale` candidate.
     fn assert_no_stale_vote(
-        message: &batcher::Message<ed25519::Scheme, Sha256Digest>,
+        message: &batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>,
         stale: &[Sha256Digest],
     ) {
         assert!(
@@ -4863,7 +4869,7 @@ mod tests {
     /// any `stale` candidate.
     fn assert_handoff_silent(
         relayed: &mut mpsc::UnboundedReceiver<(Sha256Digest, Bytes)>,
-        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         stale: &[Sha256Digest],
     ) {
         while let Some((relayed_digest, _)) = relayed.recv().now_or_never().flatten() {
@@ -4893,7 +4899,7 @@ mod tests {
     /// relayed when it was held, so no second relay may arrive.
     async fn observe_handoff_vote(
         relayed: &mut mpsc::UnboundedReceiver<(Sha256Digest, Bytes)>,
-        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         digest: Sha256Digest,
     ) {
         loop {
@@ -4917,7 +4923,7 @@ mod tests {
 
     async fn observe_handoff_relay_and_vote(
         relayed: &mut mpsc::UnboundedReceiver<(Sha256Digest, Bytes)>,
-        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+        batcher: &mut mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         digest: Sha256Digest,
     ) {
         let mut observed_relay = false;
@@ -6038,10 +6044,10 @@ mod tests {
                     .await;
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(300),
+                NZDuration!(Duration::from_secs(300)),
                 ViewDelta::new(2),
             );
-            let schedule: RoundRobinElector<ed25519::Scheme> =
+            let schedule: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let outgoing_index = usize::from(schedule.elect(Round::new(epoch, View::new(1)), ()));
             let local_index = usize::from(schedule.elect(Round::new(epoch, View::new(4)), ()));
@@ -6229,10 +6235,10 @@ mod tests {
     struct OutgoingTermHandoff {
         epoch: Epoch,
         quorum: u32,
-        schemes: Vec<ed25519::Scheme>,
+        schemes: Vec<ed25519::Scheme<PublicKey>>,
         local_index: usize,
-        mailbox: Mailbox<ed25519::Scheme, Sha256Digest>,
-        batcher: mailbox::Receiver<batcher::Message<ed25519::Scheme, Sha256Digest>>,
+        mailbox: Mailbox<ed25519::Scheme<PublicKey>, Sha256Digest>,
+        batcher: mailbox::Receiver<batcher::Message<ed25519::Scheme<PublicKey>, Sha256Digest>>,
         proposals: Vec<Proposal<Sha256Digest>>,
         propose_requests: ProposeRequests,
         /// The application's held response to the view 4 handoff request.
@@ -6258,10 +6264,10 @@ mod tests {
             // Views 1 to 3 form the outgoing term, and our term starts at view 4.
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(3)),
-                Duration::from_secs(300),
+                NZDuration!(Duration::from_secs(300)),
                 ViewDelta::new(1),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let local_index = usize::from(built_elector.elect(Round::new(epoch, View::new(4)), ()));
             let outgoing_index =
@@ -6518,7 +6524,7 @@ mod tests {
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
             let elector = RoundRobin::<Sha256>::default();
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let local_index = usize::from(built_elector.elect(Round::new(epoch, View::new(4)), ()));
             let propose_requests = Arc::new(Mutex::new(Vec::new()));
@@ -6625,10 +6631,10 @@ mod tests {
 
             let elector = RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(1),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let outgoing_index =
                 usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
@@ -6757,10 +6763,10 @@ mod tests {
 
             let elector = RoundRobin::<Sha256>::default().with_term(
                 term_length,
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let leader_idx = built_elector.elect(Round::new(epoch, View::new(1)), ());
             let local_index = (usize::from(leader_idx) + 1) % participants.len();
@@ -6923,7 +6929,7 @@ mod tests {
     /// reported.
     fn recovered_finalization_is_reported<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -7033,7 +7039,7 @@ mod tests {
     /// way halts the network.
     fn missed_notarization_is_fetched<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 4;
@@ -7057,7 +7063,7 @@ mod tests {
             // (the voter under test) is a follower for term 1.
             let elector = RoundRobin::<Sha256>::default().with_term(
                 TermLength::new(NZU32!(5)),
-                Duration::from_secs(30),
+                NZDuration!(Duration::from_secs(30)),
                 ViewDelta::new(2),
             );
             let (mut mailbox, mut batcher_receiver, mut resolver_receiver, _, _reporter) =
@@ -7187,7 +7193,7 @@ mod tests {
     /// immediately rather than waiting for the timeout.
     fn verification_failure_emits_nullify_immediately<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -7410,7 +7416,7 @@ mod tests {
     /// Tests that a leader-nullify timeout hint fast-paths local nullify construction.
     fn leader_nullify_timeout_hint_fast_paths_nullify<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -7618,7 +7624,7 @@ mod tests {
     /// immediately instead of waiting for timeout.
     fn dropped_propose_emits_nullify_immediately<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -7783,7 +7789,7 @@ mod tests {
     /// immediately instead of waiting for timeout.
     fn dropped_verify_emits_nullify_immediately<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -8010,7 +8016,7 @@ mod tests {
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
             let elector = RoundRobin::<Sha256>::default();
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let leader_index =
                 usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
@@ -8109,7 +8115,7 @@ mod tests {
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
             let elector = RoundRobin::<Sha256>::default();
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let leader_index =
                 usize::from(built_elector.elect(Round::new(epoch, View::new(1)), ()));
@@ -8192,7 +8198,7 @@ mod tests {
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
             let elector = RoundRobin::<Sha256>::default();
-            let built_elector: RoundRobinElector<ed25519::Scheme> =
+            let built_elector: RoundRobinElector<ed25519::Scheme<PublicKey>> =
                 elector.clone().build(schemes[0].participants());
             let leaders: Vec<_> = (1..=3)
                 .map(|view| {
@@ -8296,7 +8302,7 @@ mod tests {
     /// instead of waiting for the local timeout.
     fn invalid_ancestry_emits_nullify_immediately<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -8446,7 +8452,7 @@ mod tests {
     /// prior successful participation.
     fn dropped_verify_still_votes_after_prior_participation<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -8723,7 +8729,7 @@ mod tests {
     /// After restart, certify should not be called for either view.
     fn no_recertification_after_replay<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -8992,7 +8998,7 @@ mod tests {
     /// must never call `automaton.verify` for the produced payload.
     fn no_self_verify_when_proposing<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -9161,7 +9167,7 @@ mod tests {
     ///   `automaton.verify` call for a payload the voter built itself).
     fn no_self_propose_or_verify_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -9416,7 +9422,7 @@ mod tests {
     /// run loop.
     fn nullify_after_crash_in_propose_window<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -9705,7 +9711,7 @@ mod tests {
     /// `automaton.verify` call.
     fn no_self_verify_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -9982,7 +9988,7 @@ mod tests {
     /// view and the certify observer fires for that view.
     fn certifies_own_proposal_when_proposing<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -10163,7 +10169,7 @@ mod tests {
     /// observing a leader-owned proposal certificate during catch-up.
     fn certifies_own_proposal_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -10423,7 +10429,7 @@ mod tests {
     /// proposals on a leader-owned view.
     fn certify_observer_fires_for_external_leader_proposal<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -10621,7 +10627,7 @@ mod tests {
     /// 4. Verify that no Certified message is sent to the resolver.
     fn certification_cancelled_on_finalization<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -10918,7 +10924,7 @@ mod tests {
         mut fixture: F,
         elector: L,
     ) where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -11093,7 +11099,7 @@ mod tests {
     /// should still trigger certification.
     fn late_notarization_after_nullification_still_certifies<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -11203,7 +11209,7 @@ mod tests {
     /// This test does NOT send a notarize vote first (we timeout before receiving a proposal).
     fn certification_after_timeout<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -11322,7 +11328,7 @@ mod tests {
     /// This test runs when we are NOT the leader (receiving proposal from another participant).
     fn certification_after_notarize_timeout_as_follower<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -11474,7 +11480,7 @@ mod tests {
     /// This test runs when we ARE the leader (proposing ourselves).
     fn certification_after_notarize_timeout_as_leader<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -11617,7 +11623,7 @@ mod tests {
     /// and continues to make progress (via voting to nullify the view that could not be certified).
     fn cancelled_certification_does_not_hang<S, F>(mut fixture: F, traces: TraceStorage)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -11757,7 +11763,7 @@ mod tests {
     /// 3. Mailbox messages carry their enqueue span into voter processing.
     fn view_spans_track_automaton_boundary<S, F>(mut fixture: F, traces: TraceStorage)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -11887,7 +11893,7 @@ mod tests {
     /// 2. no immediate timeout/nullify for that view after restart.
     fn cancelled_certification_recertifies_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -12175,7 +12181,7 @@ mod tests {
     /// The `timeout` function only votes to nullify `self.view` (current view).
     fn only_finalization_rescues_validator<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 4;
@@ -12371,7 +12377,7 @@ mod tests {
     /// since the f+1 honest who voted notarize need to also vote nullify.
     fn certification_failure_allows_nullify_after_notarize<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -12512,7 +12518,7 @@ mod tests {
     /// voter to recover purely through its timeout mechanism.
     fn pending_certification_nullifies_on_timeout<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -12665,7 +12671,7 @@ mod tests {
     ///    certificate progress occurs.
     fn proposal_clears_leader_timeout_before_certification_timeout<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -12810,7 +12816,7 @@ mod tests {
     ///    remains pending.
     fn recovered_proposal_clears_leader_timeout_before_certification_timeout<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -12943,7 +12949,7 @@ mod tests {
     /// the next view must start with a fresh leader timeout.
     fn next_view_gets_fresh_timeout_after_prior_view_nullifies<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -13088,7 +13094,7 @@ mod tests {
     ///    advancing to view 2.
     fn first_view_progress_without_timeout<S, F, L>(mut fixture: F, elector: L)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
         L: elector::Config<S>,
     {
@@ -13271,7 +13277,7 @@ mod tests {
     /// 3. Restart, replay both artifacts, and advance without re-certifying.
     fn successful_certification_replayed_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -13725,7 +13731,7 @@ mod tests {
     /// for the view (not re-certify or advance).
     fn failed_certification_replayed_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -13989,7 +13995,7 @@ mod tests {
     ///    and the voter re-enters the same view (since it was never finalized).
     fn nullify_and_nullification_replayed_after_restart<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -14278,7 +14284,7 @@ mod tests {
     /// (e.g., because the leader is inactive or has already nullified the view).
     fn batcher_update_triggers_timeout<S, F>(mut fixture: F)
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
         F: FnMut(&mut deterministic::Context, &[u8], u32) -> Fixture<S>,
     {
         let n = 5;
@@ -14458,7 +14464,7 @@ mod tests {
         restart: Floor<S, Sha256Digest>,
     ) -> Handle<()>
     where
-        S: Scheme<Sha256Digest, PublicKey = PublicKey>,
+        S: Scheme<Sha256Digest, Name = PublicKey>,
     {
         let epoch = floor.epoch();
         let floor_view = floor.view();

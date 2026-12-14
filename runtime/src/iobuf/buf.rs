@@ -742,15 +742,15 @@ impl IoBufMut {
     /// through [`std::alloc::handle_alloc_error`].
     #[inline]
     pub(crate) fn try_with_alignment(capacity: usize, alignment: NonZeroUsize) -> Option<Self> {
-        if capacity == 0 {
+        let Some(capacity) = NonZeroUsize::new(capacity) else {
             return Some(Self::default());
-        }
-        Layout::from_size_align(capacity, alignment.get()).ok()?;
+        };
+        Layout::from_size_align(capacity.get(), alignment.get()).ok()?;
         let (ptr, owner) = Owner::allocate(capacity, alignment.get(), false);
         Some(Self {
             ptr,
             len: 0,
-            cap: capacity,
+            cap: capacity.get(),
             owner,
         })
     }
@@ -767,10 +767,10 @@ impl IoBufMut {
     /// if `len` rounded up to `alignment` exceeds `isize::MAX`.
     #[inline]
     pub fn zeroed_with_alignment(len: usize, alignment: NonZeroUsize) -> Self {
-        if len == 0 {
+        let Some(capacity) = NonZeroUsize::new(len) else {
             return Self::default();
-        }
-        let (ptr, owner) = Owner::allocate(len, alignment.get(), true);
+        };
+        let (ptr, owner) = Owner::allocate(capacity, alignment.get(), true);
         Self {
             ptr,
             len,

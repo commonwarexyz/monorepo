@@ -55,13 +55,13 @@ impl Handler {
 }
 
 impl crate::Handler for Handler {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Request = Request;
     type Response = Response;
 
     fn process(
         &mut self,
-        origin: Self::PublicKey,
+        origin: Self::Name,
         request: Self::Request,
     ) -> oneshot::Receiver<Self::Response> {
         let request_id = request.id;
@@ -109,13 +109,13 @@ impl Deferring {
 }
 
 impl crate::Handler for Deferring {
-    type PublicKey = PublicKey;
+    type Name = PublicKey;
     type Request = Request;
     type Response = Response;
 
     fn process(
         &mut self,
-        _origin: Self::PublicKey,
+        _origin: Self::Name,
         request: Self::Request,
     ) -> oneshot::Receiver<Self::Response> {
         let (responder, receiver) = oneshot::channel();

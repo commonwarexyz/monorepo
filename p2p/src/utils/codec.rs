@@ -3,7 +3,6 @@
 use crate::{Blocker, Receiver, Recipients, SendError, Sender};
 use commonware_actor::mailbox;
 use commonware_codec::{Codec, Decode, Encode, Error};
-use commonware_cryptography::PublicKey;
 use commonware_macros::select_loop;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
@@ -15,7 +14,7 @@ use commonware_runtime::{
         status::{self, Status},
     },
 };
-use commonware_utils::futures::Pool;
+use commonware_utils::{Array, futures::Pool};
 use std::collections::VecDeque;
 
 /// Wrap a [Sender] and [Receiver] with some [Codec].
@@ -30,8 +29,8 @@ pub const fn wrap<S: Sender, R: Receiver, V: Codec>(
     )
 }
 
-/// Tuple representing a message received from a given public key.
-pub type WrappedMessage<P, V> = (P, Result<V, Error>);
+/// Tuple representing a message received from a given peer.
+pub type WrappedMessage<N, V> = (N, Result<V, Error>);
 
 /// Wrapper around a [Sender] that encodes messages using [Encode].
 #[derive(Clone)]
@@ -52,20 +51,20 @@ impl<S: Sender, V: Encode> WrappedSender<S, V> {
     /// Send a message to a set of recipients.
     pub fn send(
         &mut self,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
         message: V,
         priority: bool,
-    ) -> Vec<S::PublicKey> {
+    ) -> Vec<S::Name> {
         self.send_ref(recipients, &message, priority)
     }
 
     /// Send a borrowed message to a set of recipients.
     pub fn send_ref(
         &mut self,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
         message: &V,
         priority: bool,
-    ) -> Vec<S::PublicKey> {
+    ) -> Vec<S::Name> {
         let encoded = message.encode_iobufs();
         self.sender.send(recipients, encoded, priority)
     }
@@ -73,10 +72,10 @@ impl<S: Sender, V: Encode> WrappedSender<S, V> {
     /// Encodes and sends a message to a set of recipients. See [`Sender::try_send`].
     pub fn try_send(
         &mut self,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<S::Name>,
         message: V,
         priority: bool,
-    ) -> Result<Vec<S::PublicKey>, SendError> {
+    ) -> Result<Vec<S::Name>, SendError> {
         self.sender
             .try_send(recipients, message.encode_iobufs(), priority)
     }
@@ -95,22 +94,22 @@ impl<R: Receiver, V: Decode> WrappedReceiver<R, V> {
     }
 
     /// Receive a message from an arbitrary recipient.
-    pub async fn recv(&mut self) -> Result<WrappedMessage<R::PublicKey, V>, R::Error> {
-        let (pk, bytes) = self.receiver.recv().await?;
+    pub async fn recv(&mut self) -> Result<WrappedMessage<R::Name, V>, R::Error> {
+        let (name, bytes) = self.receiver.recv().await?;
         let decoded = match V::decode_cfg(bytes, &self.config) {
             Ok(decoded) => decoded,
             Err(e) => {
-                return Ok((pk, Err(e)));
+                return Ok((name, Err(e)));
             }
         };
-        Ok((pk, Ok(decoded)))
+        Ok((name, Ok(decoded)))
     }
 }
 
 /// A decoded message with the peer that sent it.
-struct Decoded<P: PublicKey, V>(P, V);
+struct Decoded<N: Array, V>(N, V);
 
-impl<P: PublicKey, V> mailbox::UnreliablePolicy for Decoded<P, V> {
+impl<N: Array, V> mailbox::UnreliablePolicy for Decoded<N, V> {
     type Overflow = VecDeque<Self>;
 
     fn handle(_overflow: &mut Self::Overflow, _message: Self) -> bool {
@@ -119,13 +118,13 @@ impl<P: PublicKey, V> mailbox::UnreliablePolicy for Decoded<P, V> {
 }
 
 /// Receiver half for successfully decoded messages from a [`WrappedBackgroundReceiver`].
-pub struct BackgroundReceiver<P: PublicKey, V> {
-    receiver: mailbox::UnreliableReceiver<Decoded<P, V>>,
+pub struct BackgroundReceiver<N: Array, V> {
+    receiver: mailbox::UnreliableReceiver<Decoded<N, V>>,
 }
 
-impl<P: PublicKey, V> BackgroundReceiver<P, V> {
+impl<N: Array, V> BackgroundReceiver<N, V> {
     /// Receive the next successfully decoded message.
-    pub async fn recv(&mut self) -> Option<(P, V)> {
+    pub async fn recv(&mut self) -> Option<(N, V)> {
         self.receiver
             .recv()
             .await
@@ -145,12 +144,12 @@ impl<P: PublicKey, V> BackgroundReceiver<P, V> {
 /// the wrapped [`Receiver`] reports through [`Receiver::capacity`]. If the consumer falls behind
 /// and the mailbox fills, the receiver drops further decoded messages, since they would likely be
 /// stale by the time the consumer reached them.
-pub struct WrappedBackgroundReceiver<E, P, B, R, V, T>
+pub struct WrappedBackgroundReceiver<E, N, B, R, V, T>
 where
     E: Spawner,
-    P: PublicKey,
-    B: Blocker<PublicKey = P>,
-    R: Receiver<PublicKey = P>,
+    N: Array,
+    B: Blocker<Name = N>,
+    R: Receiver<Name = N>,
     V: Decode + Send,
     T: Strategy,
 {
@@ -158,17 +157,17 @@ where
     receiver: R,
     codec_config: V::Cfg,
     blocker: B,
-    sender: mailbox::UnreliableSender<Decoded<P, V>>,
+    sender: mailbox::UnreliableSender<Decoded<N, V>>,
     strategy: T,
     decode: status::Counter,
 }
 
-impl<E, P, B, R, V, T> WrappedBackgroundReceiver<E, P, B, R, V, T>
+impl<E, N, B, R, V, T> WrappedBackgroundReceiver<E, N, B, R, V, T>
 where
     E: Spawner + Metrics,
-    P: PublicKey,
-    B: Blocker<PublicKey = P>,
-    R: Receiver<PublicKey = P>,
+    N: Array,
+    B: Blocker<Name = N>,
+    R: Receiver<Name = N>,
     V: Decode + Send + 'static,
     T: Strategy,
 {
@@ -179,7 +178,7 @@ where
         codec_config: V::Cfg,
         blocker: B,
         strategy: T,
-    ) -> (Self, BackgroundReceiver<P, V>) {
+    ) -> (Self, BackgroundReceiver<N, V>) {
         let (tx, rx) = mailbox::new_unreliable(context.child("mailbox"), receiver.capacity());
         (
             Self {
@@ -241,7 +240,7 @@ where
         }
     }
 
-    fn handle_decode_result(&mut self, result: (P, Result<V, commonware_codec::Error>)) {
+    fn handle_decode_result(&mut self, result: (N, Result<V, commonware_codec::Error>)) {
         let (peer, decode_result) = result;
         match decode_result {
             Ok(value) => {
@@ -375,16 +374,16 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct MockReceiver<P: commonware_cryptography::PublicKey> {
-        receiver: mpsc::UnboundedReceiver<crate::Message<P>>,
+    struct MockReceiver<N: Array> {
+        receiver: mpsc::UnboundedReceiver<crate::Message<N>>,
         capacity: NonZeroUsize,
     }
 
-    impl<P: commonware_cryptography::PublicKey> crate::Receiver for MockReceiver<P> {
+    impl<N: Array> crate::Receiver for MockReceiver<N> {
         type Error = io::Error;
-        type PublicKey = P;
+        type Name = N;
 
-        async fn recv(&mut self) -> Result<crate::Message<Self::PublicKey>, Self::Error> {
+        async fn recv(&mut self) -> Result<crate::Message<Self::Name>, Self::Error> {
             self.receiver
                 .recv()
                 .await
@@ -397,17 +396,17 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct CountingReceiver<P: commonware_cryptography::PublicKey> {
-        receiver: mpsc::UnboundedReceiver<crate::Message<P>>,
+    struct CountingReceiver<N: Array> {
+        receiver: mpsc::UnboundedReceiver<crate::Message<N>>,
         received: Arc<AtomicUsize>,
         capacity: NonZeroUsize,
     }
 
-    impl<P: commonware_cryptography::PublicKey> crate::Receiver for CountingReceiver<P> {
+    impl<N: Array> crate::Receiver for CountingReceiver<N> {
         type Error = io::Error;
-        type PublicKey = P;
+        type Name = N;
 
-        async fn recv(&mut self) -> Result<crate::Message<Self::PublicKey>, Self::Error> {
+        async fn recv(&mut self) -> Result<crate::Message<Self::Name>, Self::Error> {
             self.received.fetch_add(1, Ordering::SeqCst);
             self.receiver
                 .recv()

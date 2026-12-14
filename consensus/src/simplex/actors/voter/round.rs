@@ -7,9 +7,9 @@ use crate::{
     },
     types::{Attributable, Participant, Round as Rnd, View},
 };
-use commonware_cryptography::{Digest, PublicKey, certificate::Scheme};
+use commonware_cryptography::{Digest, certificate::Scheme};
 use commonware_runtime::telemetry::traces::TracedExt as _;
-use commonware_utils::{futures::Aborter, ordered::Quorum};
+use commonware_utils::{Array, futures::Aborter, ordered::Quorum};
 use std::time::{Duration, SystemTime};
 use tracing::{Span, debug, info_span};
 
@@ -56,9 +56,9 @@ impl Decision {
 
 /// Tracks the leader of a round.
 #[derive(Debug, Clone)]
-pub struct Leader<P: PublicKey> {
+pub struct Leader<N: Array> {
     pub idx: Participant,
-    pub key: P,
+    pub key: N,
 }
 
 /// Tracks the certification state for a round.
@@ -105,7 +105,7 @@ pub struct Round<S: Scheme, D: Digest> {
     span: ViewSpan,
 
     // Leader is set as soon as we know the seed for the view (if any).
-    leader: Option<Leader<S::PublicKey>>,
+    leader: Option<Leader<S::Name>>,
 
     proposal: ProposalSlot<D>,
 
@@ -163,7 +163,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     }
 
     /// Returns the leader info if we should propose.
-    fn propose_ready(&self) -> Option<Leader<S::PublicKey>> {
+    fn propose_ready(&self) -> Option<Leader<S::Name>> {
         let leader = self.leader.as_ref()?;
         if !self.is_signer(leader.idx)
             || self.decision.is_nullify()
@@ -180,7 +180,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     }
 
     /// Returns the leader info when we should start building a proposal locally.
-    pub fn try_propose(&mut self) -> Option<Leader<S::PublicKey>> {
+    pub fn try_propose(&mut self) -> Option<Leader<S::Name>> {
         let leader = self.propose_ready()?;
         self.proposal.set_building();
         Some(leader)
@@ -193,7 +193,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     }
 
     /// Returns the leader info if the round's verification request can be claimed.
-    fn verify_ready(&self) -> Option<&Leader<S::PublicKey>> {
+    fn verify_ready(&self) -> Option<&Leader<S::Name>> {
         let leader = self.leader.as_ref()?;
         if self.is_signer(leader.idx)
             || self.decision.is_nullify()
@@ -207,7 +207,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Returns the leader and proposal if the round's verification request can be claimed,
     /// without claiming it. Resolve ancestry before calling [`Self::request_verify`], after which
     /// this method returns `None`.
-    pub fn pending_verification(&self) -> Option<(Leader<S::PublicKey>, Proposal<D>)> {
+    pub fn pending_verification(&self) -> Option<(Leader<S::Name>, Proposal<D>)> {
         let leader = self.verify_ready()?;
         let proposal = self.proposal.proposal().cloned()?;
         Some((leader.clone(), proposal))
@@ -322,7 +322,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     }
 
     /// Returns the elected leader (if any) for this round.
-    pub const fn leader(&self) -> Option<&Leader<S::PublicKey>> {
+    pub const fn leader(&self) -> Option<&Leader<S::Name>> {
         self.leader.as_ref()
     }
 
@@ -629,8 +629,8 @@ impl<S: Scheme, D: Digest> Round<S, D> {
 
     /// Adds a proposal recovered from a certificate (notarization or finalization).
     ///
-    /// Returns the leader's public key if equivocation is detected (conflicting proposals).
-    pub fn add_recovered_proposal(&mut self, proposal: &Proposal<D>) -> Option<S::PublicKey> {
+    /// Returns the leader's name if equivocation is detected (conflicting proposals).
+    pub fn add_recovered_proposal(&mut self, proposal: &Proposal<D>) -> Option<S::Name> {
         match self.proposal.update_certificate(proposal) {
             ProposalChange::New => {
                 debug!(?proposal, "setting proposal from certificate");
@@ -656,11 +656,11 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Adds a verified notarization certificate to the round.
     ///
     /// Returns `(true, equivocator)` if newly added, `(false, None)` if already existed.
-    /// Returns the leader's public key if equivocation is detected.
+    /// Returns the leader's name if equivocation is detected.
     pub fn add_notarization(
         &mut self,
         notarization: Notarization<S, D>,
-    ) -> (bool, Option<S::PublicKey>) {
+    ) -> (bool, Option<S::Name>) {
         // Conflicting notarization certificates cannot exist unless safety already failed.
         // Once we've accepted one we simply ignore subsequent duplicates.
         if self.notarization.is_some() {
@@ -690,11 +690,11 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Adds a verified finalization certificate to the round.
     ///
     /// Returns `(true, equivocator)` if newly added, `(false, None)` if already existed.
-    /// Returns the leader's public key if equivocation is detected.
+    /// Returns the leader's name if equivocation is detected.
     pub fn add_finalization(
         &mut self,
         finalization: Finalization<S, D>,
-    ) -> (bool, Option<S::PublicKey>) {
+    ) -> (bool, Option<S::Name>) {
         // Only one finalization certificate can exist unless safety already failed, so we ignore
         // later duplicates.
         if self.finalization.is_some() {
@@ -872,9 +872,13 @@ mod tests {
         },
         types::{Epoch, Participant, View},
     };
-    use commonware_cryptography::{certificate::mocks::Fixture, sha256::Digest as Sha256Digest};
+    use commonware_cryptography::{
+        certificate::mocks::Fixture, ed25519::PublicKey, sha256::Digest as Sha256Digest,
+    };
     use commonware_parallel::Sequential;
     use commonware_utils::{futures::AbortablePool, non_empty, test_rng};
+
+    type TestScheme = ed25519::Scheme<PublicKey>;
 
     #[test]
     fn ancestry_request_deduplicates_view() {
@@ -1954,7 +1958,7 @@ mod tests {
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([4u8; 32]));
 
         // Certification stays outstanding, succeeds, fails, or is aborted.
-        let outcomes: [fn(&mut Round<ed25519::Scheme, Sha256Digest>); 4] = [
+        let outcomes: [fn(&mut Round<TestScheme, Sha256Digest>); 4] = [
             |_| {},
             |round| round.certified(true),
             |round| round.certified(false),
@@ -1981,10 +1985,10 @@ mod tests {
     /// signed by every participant but this node, so the proposal is recovered
     /// without a local vote or verification.
     fn notarized_round(
-        schemes: &[ed25519::Scheme],
+        schemes: &[TestScheme],
         proposal: &Proposal<Sha256Digest>,
         leader: Participant,
-    ) -> Round<ed25519::Scheme, Sha256Digest> {
+    ) -> Round<TestScheme, Sha256Digest> {
         let mut round = Round::new(schemes[0].clone(), proposal.round);
         round.set_leader(leader);
         let votes: Vec<_> = schemes
