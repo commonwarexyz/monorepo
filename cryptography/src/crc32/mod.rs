@@ -29,7 +29,7 @@
 use crate::Hasher;
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
-use commonware_cryptography_crc::{checksum_parts, extend};
+use commonware_cryptography_crc::{checksum as crc32c, checksum_parts, extend};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_parallel::Strategy;
@@ -66,7 +66,7 @@ impl Crc32 {
     /// Compute the CRC-32C checksum of `data`.
     #[inline]
     pub fn checksum(data: &[u8]) -> u32 {
-        commonware_cryptography_crc::checksum(data)
+        crc32c(data)
     }
 
     /// Continue a stream from its finalized CRC-32C checksum.

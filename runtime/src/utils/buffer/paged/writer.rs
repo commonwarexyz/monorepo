@@ -900,23 +900,15 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         Ok((self, offset))
     }
 
-    /// A partial page needs a write only when it has grown since its last flush.
-    fn partial_page_dirty(partial_len: usize, flushed: Option<&ActiveChecksum>) -> bool {
-        partial_len != 0 && flushed.is_none_or(|state| state.len as usize != partial_len)
-    }
-
     /// Whether a flush would emit any physical page write.
     fn has_flush_work(&self, write_partial_page: bool) -> bool {
-        let page_size: usize = self.lease.cache_ref().page_size().widen();
-        let full_pages = self.buffer.len() / page_size;
-        if full_pages > 0 {
-            return true;
+        let len = self.buffer.len();
+        if write_partial_page {
+            // The flushed prefix is shorter than one page and stays at the start of the buffer.
+            len > self.partial_page_state.map_or(0, |s| usize::from(s.len))
+        } else {
+            len >= usize::from(self.lease.cache_ref().page_size().get())
         }
-        write_partial_page
-            && Self::partial_page_dirty(
-                self.buffer.len() % page_size,
-                self.partial_page_state.as_ref(),
-            )
     }
 
     /// Flush all full pages from the buffer to disk, resetting the buffer to contain only the bytes
@@ -1138,7 +1130,7 @@ impl<B: Blob, Phase> Writer<B, Phase> {
         self.view().read_into(buf, offset).await
     }
 
-    /// Prepare physical-page writes from buffered logical bytes.
+    /// Prepare physical-page writes for a batch selected by [`Self::has_flush_work`].
     ///
     /// Each physical page contains one logical page plus CRC record. If the last page is not yet
     /// full, it will be included only if `include_partial_page` is true.
@@ -1178,8 +1170,8 @@ impl<B: Blob, Phase> Writer<B, Phase> {
             );
         }
 
-        // A trailing partial page starts fresh once the first page is full.
-        if !include_partial_page || !Self::partial_page_dirty(partial_page.len(), flushed) {
+        // An included tail either grew past the flushed prefix or starts on a new page.
+        if !include_partial_page || partial_page.is_empty() {
             return (write_buffer, None);
         }
         let partial_len = partial_page.len();
