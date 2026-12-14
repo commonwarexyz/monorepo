@@ -296,7 +296,10 @@ where
                 .opening
                 .iter()
                 .flat_map(|opening| opening.bases())
-                .any(|base| base != protocol.genesis() && snapshot.certified_tips() == base.tips())
+                .any(|base| {
+                    base.tips() != protocol.genesis().tips()
+                        && snapshot.certified_tips() == base.tips()
+                })
     });
     let has_checkpoint = checkpoint.is_some();
     let covered = checkpoint.as_ref().map_or(Cursor::zero(), Snapshot::cursor);

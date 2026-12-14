@@ -99,7 +99,7 @@ fn signed(c: &Committee<Ed25519>, schedule: &mut ByteSchedule<'_>) {
         let mut reports = BytesMut::new();
         1u8.write(&mut reports);
         None::<DaCertificate<Ed25519, Digest>>.write(&mut reports);
-        headers[..count].write(&mut reports);
+        (&headers[..count]).write(&mut reports);
         let body = VoteBody::for_leader(
             DigestedLeader::new::<Sha256>(&leader),
             vec![Position::new(0)],
