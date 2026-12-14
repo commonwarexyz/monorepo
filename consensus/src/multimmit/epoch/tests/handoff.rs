@@ -1,5 +1,8 @@
 use super::*;
-use crate::multimmit::{scheme::BatchError, types::Artifact};
+use crate::multimmit::{
+    scheme::BatchError,
+    types::{Artifact, ViewMessage, Vote, Vqc},
+};
 
 #[test]
 fn successor_selects_the_exact_quorum_after_transfer() {
@@ -427,6 +430,90 @@ fn a_closing_report_extends_the_named_candidate_regardless_of_local_preference()
             );
         }
     }
+}
+
+#[test]
+fn a_conflicting_vote_does_not_require_the_losing_candidate() {
+    let old = committee::<Old>(8);
+    let winner = close(&old, 2);
+    let loser = close(&old, 3);
+    let mut next = committee::<Old>(9);
+    next.network_keys = old.network_keys;
+    let open = |choices: &[Arc<Candidate<D>>]| {
+        let mut c = next.clone();
+        let protocol = c
+            .config
+            .clone()
+            .open_successor(&[Some(ChainId::new(0))], choices, |_| true)
+            .unwrap();
+        configure(&mut c, protocol);
+        c
+    };
+    let mut both = open(&[winner.clone(), loser.clone()]);
+    let mut single = open(std::slice::from_ref(&winner));
+    let rival = open(std::slice::from_ref(&loser));
+
+    // Both validators adopt the same log. Only one acquired the rival log.
+    let witness = quorum(&both, leader(&both, 1), &[]);
+    let mut rng = test_rng();
+    for c in [&mut both, &mut single] {
+        let selected =
+            Selected::verify::<Sha256, _>(&c.config, &c.verifier, &witness, &mut rng, &Sequential)
+                .unwrap();
+        let active = c.config.clone().adopt(&selected).unwrap();
+        configure(c, active);
+        assert_eq!(c.config.predecessor(), Some(winner.id()));
+    }
+
+    // One signer votes for a different leader with a nonempty payment report.
+    let block = leader(&both, 5);
+    let empty = report(None, &[]);
+    let body = vote_body(&both, DigestedLeader::new::<Sha256>(&block), Some(&empty));
+    let mut messages: Vec<_> = both
+        .signers
+        .iter()
+        .take(both.codec().view_quorum() - 1)
+        .map(|signer| ViewMessage::Vote(signer.sign_vote(body.clone()).unwrap()))
+        .collect();
+    let other = leader(&rival, 5);
+    let other = DigestedLeader::new::<Sha256>(&other);
+    let suffix = child(&rival, loser.tips()[0], 10);
+    let conflict = vote_body(&rival, other, Some(&report(None, &[suffix])));
+    let signed = rival.signers[messages.len()].sign_vote(conflict).unwrap();
+    messages.push(ViewMessage::Vote(signed.clone()));
+    let assemble = |c: &Committee<Old>, messages: &[_]| {
+        c.verifier.assemble_vqc::<_, Sha256, _>(
+            &mut test_rng(),
+            block.clone(),
+            messages,
+            &Sequential,
+        )
+    };
+    let bytes = assemble(&both, &messages).unwrap().encode();
+    for c in [&both, &single] {
+        let qc = Vqc::decode_cfg(bytes.clone(), &c.codec()).unwrap();
+        assert!(
+            c.verifier
+                .verify_vqc::<_, Sha256, _>(&mut rng, &qc, &Sequential)
+                .is_some()
+        );
+        assert_eq!(
+            c.verifier.verify_artifacts::<_, Sha256, _>(
+                &mut rng,
+                &[&Artifact::Vqc(qc)],
+                &[],
+                &Sequential,
+            ),
+            [true]
+        );
+        assert_eq!(assemble(c, &messages).unwrap().encode(), bytes);
+    }
+
+    // The conflicting report is still covered by the signature.
+    let changed = vote_body(&rival, other, Some(&empty));
+    *messages.last_mut().unwrap() =
+        ViewMessage::Vote(Vote::new(changed, signed.attestation().clone()));
+    assert!(assemble(&single, &messages).is_err());
 }
 
 #[test]

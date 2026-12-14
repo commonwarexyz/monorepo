@@ -80,6 +80,9 @@ where
             return Err(Error::Transcript);
         }
         let body = vote.vote_body(leader.round())?;
+        if !body.valid_phase(config) {
+            return Err(Error::Transcript);
+        }
         entries.push(Entry {
             signer: vote.signer(),
             subject: OrdinarySubject::vote(&body),
