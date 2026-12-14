@@ -14,6 +14,7 @@ use crate::{
             },
             input::{Step, StepError, StepStatus},
             job::{Generation, Issued},
+            scheduler::{ProtocolComponent, WorkKey},
             view::ViewTimer,
         },
         scheme::Scheme,
@@ -292,6 +293,12 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             capabilities.push(Capability::Resolver(ResolverCommand::Prune(
                 self.durable.state.retired_view,
             )));
+        }
+        if matches!(event.change(), Change::FinalityFloorAdvanced { .. }) {
+            // Advancing the durable finality floor can trim the ordinary carry ledger and open
+            // carry horizon room for queued DA votes and producer builds.
+            self.scheduler
+                .enqueue(WorkKey::Drive(ProtocolComponent::Da));
         }
         let release = self.release_policy(&event, &mut capabilities);
         self.rearm_view_timer(&event, view_before, &mut capabilities);

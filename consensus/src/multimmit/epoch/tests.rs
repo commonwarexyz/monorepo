@@ -1,5 +1,6 @@
 //! Real signed quorums across a committee and signature-suite change.
 
+mod authority;
 mod checkpoint;
 mod closing;
 mod handoff;
@@ -48,6 +49,27 @@ type Old = Bls<MinPk, Aggregate>;
 type Next = FnDsa<FnDsa512>;
 type Header = TransactionBlockHeader<D>;
 
+fn bind_limits<S: Fixture>(
+    protocol: &Protocol<D>,
+    scheme: &crate::multimmit::scheme::Generic<S>,
+) -> SealLimits {
+    let role = scheme.me().map_or(Role::Observer, Role::Validator);
+    let profile = Profile::new::<S>(protocol.clone(), role, Tuning::default()).unwrap();
+    SealLimits::from_profile(&profile, scheme).unwrap()
+}
+
+fn close_empty_ordinary<S: Fixture>(c: &Committee<S>) -> Arc<Candidate<D>> {
+    let proof = quorum(
+        c,
+        leader(c, 5),
+        &vec![empty_report(c); c.codec().view_quorum()],
+    );
+    Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &proof, &mut test_rng(), &Sequential)
+        .unwrap()
+        .finish()
+        .unwrap()
+}
+
 fn committee<S: Fixture>(epoch: u64) -> Committee<S> {
     payment_committee(epoch, 1)
 }
@@ -82,7 +104,6 @@ pub(crate) fn configure<S: Fixture>(committee: &mut Committee<S>, protocol: Prot
 
 fn leader<S: Fixture>(c: &Committee<S>, view: u64) -> LeaderBlock<S, D> {
     let genesis = c.config.genesis();
-    let chain = ChainId::new(0);
     if c.codec().closing(View::new(view)) {
         return LeaderBlock::closing::<Sha256>(
             Round::new(c.config.epoch(), View::new(view)),
@@ -94,13 +115,17 @@ fn leader<S: Fixture>(c: &Committee<S>, view: u64) -> LeaderBlock<S, D> {
         )
         .unwrap();
     }
-    let base = Anchor::Tip(genesis.tips()[0]);
+    let proposals = genesis
+        .tips()
+        .iter()
+        .map(|&tip| ChainProposal::new(tip.chain(), Anchor::Tip(tip), vec![], 0).unwrap())
+        .collect();
     LeaderBlock::with_predecessor(
         Round::new(c.config.epoch(), View::new(view)),
         genesis.vqc(),
         c.codec().successor.then_some(genesis.vqc()),
         genesis_tip_commitment::<Sha256>(genesis),
-        vec![ChainProposal::new(chain, base, vec![], 0).unwrap()],
+        proposals,
         c.codec(),
     )
     .unwrap()

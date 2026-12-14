@@ -12,11 +12,11 @@ pub(crate) mod fuzz;
 pub(crate) mod seal;
 pub(crate) mod transition;
 #[cfg(not(target_arch = "wasm32"))]
-pub use seal::{SealConfig, Sealed, seal};
+pub use seal::{SealConfig, SealLimits, Sealed, seal};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests;
 
-pub use checkpoint::{AuthorityBinding, Checkpoint, CheckpointConfig};
+pub use checkpoint::{Checkpoint, CheckpointConfig};
 pub(crate) use transition::{Adopted, Opening};
 pub use transition::{
     Candidate, CandidateVerifier, Error, PriorParticipation, Selected, TailRange,

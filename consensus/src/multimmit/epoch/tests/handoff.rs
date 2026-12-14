@@ -86,12 +86,13 @@ fn successor_selects_the_exact_quorum_after_transfer() {
     );
     let name = c.identities[0].as_ref();
     let seal = Sealed {
-        signer: Bytes::copy_from_slice(name),
-        epoch: c.config.epoch(),
         producers: vec![Bytes::copy_from_slice(name)],
-        choices: BTreeMap::new(),
-        produced: BTreeMap::new(),
-        signed: BTreeMap::new(),
+        transfer: seal::Transfer {
+            signer: Bytes::copy_from_slice(name),
+            epoch: c.config.epoch(),
+            choices: BTreeMap::new(),
+            produced: BTreeMap::new(),
+        },
     };
     let imported = single.import(&seal).unwrap();
     let expanded = imported.acquire(fetch, |_| true).unwrap();
@@ -126,7 +127,7 @@ fn successor_selects_the_exact_quorum_after_transfer() {
             .unwrap()
             .transfer_for(name)
             .unwrap(),
-        Some(&seal)
+        Some(&seal.transfer)
     );
     assert_eq!(selected.candidate().id(), shorter.id());
     let active = next.config.adopt(&selected).unwrap();
@@ -290,7 +291,15 @@ async fn finish_empty_epoch(
     assert_eq!(closed.through(), 2);
     assert_eq!(closed.tail_len(), 0);
     let mut last = committee::<Old>(10);
-    // Disjoint successor. The old payment producer leaves.
+    // Adjacent fixture seeds share keys. Use a disjoint roster for the last epoch.
+    let fresh = committee::<Old>(1024);
+    last.network_keys = fresh.network_keys;
+    last.identities = fresh.identities;
+    assert!(
+        last.identities
+            .iter()
+            .all(|id| !next.identities.contains(id))
+    );
     let third = last
         .config
         .clone()
@@ -955,6 +964,7 @@ fn a_losing_opener_acquires_the_winner_and_reopens_its_checkpoint() {
                 tuning: Tuning::default(),
                 page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(8)),
                 max_choices: NZUsize!(4),
+                max_bytes: NZUsize!(65536),
             },
             &winner,
         )

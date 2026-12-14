@@ -478,11 +478,33 @@ where
     )]
     pub(crate) async fn open_with(
         context: E,
-        config: Config<H, S, A, R, F, T, C, B>,
+        mut config: Config<H, S, A, R, F, T, C, B>,
         overrides: Overrides,
     ) -> Result<Self, OpenError> {
-        let profile = derive_profile(&config)?;
+        let initial_profile = validate_static_config(&config)?;
         let mut context = ContextCell::new(context);
+
+        // Finite and successor epochs load, validate, persist, and hydrate their durable
+        // signing authority before final profile validation, recovery, or actor construction.
+        let profile = if initial_profile.codec().closing_view().is_some()
+            || initial_profile.codec().successor
+        {
+            let limits = crate::multimmit::epoch::SealLimits::from_profile(
+                &initial_profile,
+                &config.scheme,
+            )?;
+            config.protocol = crate::multimmit::epoch::seal::bind::<_, H, S>(
+                context.as_present_mut().child("seal"),
+                &config.partition_prefix,
+                config.protocol,
+                &config.scheme,
+                limits,
+            )
+            .await?;
+            derive_profile(&config)?
+        } else {
+            initial_profile
+        };
         let limits = ActorLimits::from_profile::<S, _>(&profile, overrides);
 
         // Gated startup: recover durable state before any actor exists.
@@ -609,11 +631,8 @@ where
     }
 }
 
-/// Validates `config` and derives the profile it describes.
-///
-/// The protocol pairs the scheme's parameters with the genesis, and the role follows from the
-/// scheme's key material, so the scheme, protocol, and role cannot disagree.
-pub(crate) fn derive_profile<H, P, S, A, R, F, T, C, B>(
+/// Validates `config`'s storage-independent invariants before touching durable authority state.
+fn validate_static_config<H, P, S, A, R, F, T, C, B>(
     config: &Config<H, S, A, R, F, T, C, B>,
 ) -> Result<Profile<H::Digest>, ConfigError>
 where
@@ -628,18 +647,35 @@ where
     if !protocol.matches_committee(&config.scheme) {
         return Err(ConfigError::EpochConfiguration);
     }
+    let role = config.scheme.me().map_or(Role::Observer, Role::Validator);
+    Profile::new::<S>(protocol, role, config.tuning)
+}
+
+/// Validates `config` and derives the profile it describes.
+///
+/// The protocol pairs the scheme's parameters with the genesis, and the role follows from the
+/// scheme's key material, so the scheme, protocol, and role cannot disagree.
+pub(crate) fn derive_profile<H, P, S, A, R, F, T, C, B>(
+    config: &Config<H, S, A, R, F, T, C, B>,
+) -> Result<Profile<H::Digest>, ConfigError>
+where
+    H: Hasher,
+    P: Array,
+    S: Scheme<Name = P>,
+{
+    let profile = validate_static_config(config)?;
     if let Some(me) = config.scheme.me() {
         let name = config
             .scheme
             .participants()
             .get(usize::from(me))
             .ok_or(ConfigError::EpochConfiguration)?;
-        protocol
+        profile
+            .protocol()
             .transfer_for(name.as_ref())
             .map_err(|_| ConfigError::EpochConfiguration)?;
     }
-    let role = config.scheme.me().map_or(Role::Observer, Role::Validator);
-    Profile::new::<S>(protocol, role, config.tuning)
+    Ok(profile)
 }
 
 #[cfg(test)]

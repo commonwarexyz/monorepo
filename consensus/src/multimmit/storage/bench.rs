@@ -88,7 +88,6 @@ fn journal_config(profile: &Profile<Digest>, partition: String) -> JournalConfig
     JournalConfig {
         partition,
         epoch: profile.protocol().epoch(),
-        retain_choices: false,
         event_codec: DomainEventCodecConfig::from_profile(profile),
         max_events_per_record: NZUsize!(64),
         max_record_bytes: NZUsize!(4 * 1024 * 1024),

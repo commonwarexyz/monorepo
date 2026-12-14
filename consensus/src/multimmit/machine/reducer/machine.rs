@@ -21,6 +21,8 @@ use super::{
     persistence::Pipeline,
     store::{ArtifactState, ArtifactStore},
 };
+#[cfg(test)]
+use crate::multimmit::machine::durability::OrdinaryCarry;
 use crate::{
     Epochable as _,
     multimmit::{
@@ -32,7 +34,7 @@ use crate::{
             da::DaChoice,
             durability::{
                 BatchId, Cursor, DurableState, EffectId, ReplayError, SignRequest, Snapshot,
-                TransitionReason,
+                SnapshotReason, TransitionReason,
             },
             finality::FinalityState,
             input::{DaVotesOffer, StepStatus},
@@ -388,6 +390,8 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             Role::Observer => Height::zero(),
         };
         let genesis_tips = genesis.tips().to_vec();
+        let safe_ordered_heights = genesis_tips.iter().map(BlockRef::height).collect();
+        let opening_only = profile.protocol().opening();
         let placement = PlacementState::new(
             genesis_history::<H>(genesis),
             &genesis_tips,
@@ -396,7 +400,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         Self {
             profile,
             lifecycle: Lifecycle::Fresh,
-            durable: DurableLedger::new(DurableState::new(genesis_tips, produced_height)),
+            durable: DurableLedger::new(
+                DurableState::new(genesis_tips, produced_height, opening_only),
+                safe_ordered_heights,
+            ),
             store: ArtifactStore::new(),
             dependencies: DependencyIndex::new(available),
             pipeline: Pipeline::new(),
@@ -422,6 +429,11 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         let view = snapshot.validate::<H>(&profile)?;
         let mut machine = Self::new(profile);
         machine.durable.state = snapshot.into_state();
+        machine.durable.safe_ordered_heights = machine
+            .durable
+            .state
+            .safe_ordered_heights::<H>(&machine.profile)
+            .ok_or(ReplayError::Snapshot(SnapshotReason::CarryLedger))?;
         machine.pipeline.acked = machine.durable.state.cursor;
         machine.views.restore_slots(view.slots);
         machine
@@ -928,6 +940,36 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
             .state
             .certified_height(chain)
             .unwrap_or_default()
+    }
+
+    /// Returns `chain`'s durable safe ordered height, derived from genesis and `signing_floor`.
+    pub(crate) fn safe_ordered_height(&self, chain: ChainId) -> Height {
+        self.durable
+            .safe_ordered_heights
+            .get(chain.index())
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Returns whether `(chain, height)` lies within the configured per-chain ordinary carry
+    /// horizon above the durable safe ordered tip.
+    pub(crate) fn carry_permits(&self, chain: ChainId, height: Height) -> bool {
+        let Some(horizon) = self.profile.carry_horizon() else {
+            return true;
+        };
+        if self.profile.protocol().payment_chain(chain) {
+            return true;
+        }
+        let Some(&floor) = self.durable.safe_ordered_heights.get(chain.index()) else {
+            return false;
+        };
+        height.get().saturating_sub(floor.get()) <= horizon as u64
+    }
+
+    /// Returns the durable current-epoch ordinary carry ledger.
+    #[cfg(test)]
+    pub(crate) const fn ordinary_carry(&self) -> &OrdinaryCarry<S, H::Digest> {
+        &self.durable.state.carry
     }
 
     /// Returns one producer chain's certified anchor, for re-seeding its chain plane.

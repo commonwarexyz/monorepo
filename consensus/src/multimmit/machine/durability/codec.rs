@@ -7,9 +7,9 @@
 
 use super::{
     BatchId, Change, Cursor, DURABILITY_SCHEMA_VERSION, Discharge, DischargeKind, DomainEvent,
-    DurableEffect, DurableState, EffectId, OutboxEntry, Proposal, ProposalParent,
-    ProposalPublication, ProposalRequest, Publication, SendRequest, SignEffect, SignRequest,
-    Snapshot,
+    DurableEffect, DurableState, EffectId, OrdinaryCarry, OutboxEntry, ProducedCarry, Proposal,
+    ProposalParent, ProposalPublication, ProposalRequest, Publication, SendRequest, SignEffect,
+    SignRequest, Snapshot,
 };
 use crate::{
     multimmit::{
@@ -36,17 +36,38 @@ pub(crate) struct SnapshotCodecConfig {
     chains: usize,
     max_artifacts: usize,
     max_outbox: usize,
+    carry_chains: usize,
+    carry_horizon: usize,
+    carry_produced: usize,
 }
 
 impl SnapshotCodecConfig {
     /// Derives snapshot decoding bounds from the immutable machine profile.
-    pub(crate) const fn from_profile<D: Digest>(profile: &Profile<D>) -> Self {
+    pub(crate) fn from_profile<D: Digest>(profile: &Profile<D>) -> Self {
         let resources = profile.resources();
+        let carry_horizon = if profile.protocol().opening() {
+            0
+        } else {
+            profile.carry_horizon().unwrap_or(0)
+        };
+        let carry_chains = if carry_horizon == 0 {
+            0
+        } else {
+            profile.ordinary_carry_chains()
+        };
+        let carry_produced = if carry_horizon != 0 && profile.ordinary_producer_chain().is_some() {
+            carry_horizon
+        } else {
+            0
+        };
         Self {
             event: DomainEventCodecConfig::from_profile(profile),
             chains: profile.codec().chains(),
             max_artifacts: resources.max_cached_artifacts(),
             max_outbox: resources.max_outbox_effects(),
+            carry_chains,
+            carry_horizon,
+            carry_produced,
         }
     }
 
@@ -932,6 +953,72 @@ impl EncodeSize for Role {
     }
 }
 
+impl<S: Scheme, D: Digest> Write for ProducedCarry<S, D> {
+    fn write(&self, buf: &mut impl BufMut) {
+        match self {
+            Self::Reserved(header) => {
+                0u8.write(buf);
+                header.write(buf);
+            }
+            Self::Signed(block) => {
+                1u8.write(buf);
+                block.write(buf);
+            }
+        }
+    }
+}
+
+impl<S: Scheme, D: Digest> Read for ProducedCarry<S, D> {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, Error> {
+        match u8::read(buf)? {
+            0 => Ok(Self::Reserved(TransactionBlockHeader::read(buf)?)),
+            1 => Ok(Self::Signed(SignedTransactionBlock::read(buf)?)),
+            tag => Err(Error::InvalidEnum(tag)),
+        }
+    }
+}
+
+impl<S: Scheme, D: Digest> EncodeSize for ProducedCarry<S, D> {
+    fn encode_size(&self) -> usize {
+        1 + match self {
+            Self::Reserved(header) => header.encode_size(),
+            Self::Signed(block) => block.encode_size(),
+        }
+    }
+}
+
+impl<S: Scheme, D: Digest> Write for OrdinaryCarry<S, D> {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.choices.write(buf);
+        self.produced.write(buf);
+    }
+}
+
+impl<S: Scheme, D: Digest> Read for OrdinaryCarry<S, D> {
+    type Cfg = SnapshotCodecConfig;
+
+    fn read_cfg(buf: &mut impl Buf, config: &Self::Cfg) -> Result<Self, Error> {
+        let choices = BTreeMap::read_cfg(
+            buf,
+            &(
+                RangeCfg::from(0..=config.carry_chains),
+                ((), (RangeCfg::from(1..=config.carry_horizon), ((), ()))),
+            ),
+        )?;
+        let produced =
+            BTreeMap::read_cfg(buf, &(RangeCfg::from(0..=config.carry_produced), ((), ())))?;
+        Ok(Self { choices, produced })
+    }
+}
+
+impl<S: Scheme, D: Digest> EncodeSize for OrdinaryCarry<S, D> {
+    fn encode_size(&self) -> usize {
+        self.choices.encode_size() + self.produced.encode_size()
+    }
+}
+
 impl<S: Scheme, D: Digest> Write for DurableState<S, D> {
     fn write(&self, buf: &mut impl BufMut) {
         self.view.write(buf);
@@ -951,6 +1038,8 @@ impl<S: Scheme, D: Digest> Write for DurableState<S, D> {
         self.forwarded_vqcs.write(buf);
         self.forwarded_nullifications.write(buf);
         self.exits.write(buf);
+        self.opening_only.write(buf);
+        self.carry.write(buf);
     }
 }
 
@@ -985,6 +1074,8 @@ impl<S: Scheme, D: Digest> Read for DurableState<S, D> {
         let forwarded_vqcs = BTreeMap::read_cfg(buf, &config.artifact_map_cfg())?;
         let forwarded_nullifications = BTreeMap::read_cfg(buf, &config.artifact_map_cfg())?;
         let exits = BTreeMap::read_cfg(buf, &config.artifact_map_cfg())?;
+        let opening_only = bool::read(buf)?;
+        let carry = OrdinaryCarry::read_cfg(buf, config)?;
         Ok(Self {
             view,
             produced_blocks,
@@ -1003,6 +1094,8 @@ impl<S: Scheme, D: Digest> Read for DurableState<S, D> {
             forwarded_vqcs,
             forwarded_nullifications,
             exits,
+            opening_only,
+            carry,
         })
     }
 }
@@ -1026,6 +1119,8 @@ impl<S: Scheme, D: Digest> EncodeSize for DurableState<S, D> {
             + self.forwarded_vqcs.encode_size()
             + self.forwarded_nullifications.encode_size()
             + self.exits.encode_size()
+            + self.opening_only.encode_size()
+            + self.carry.encode_size()
     }
 }
 
@@ -1105,6 +1200,9 @@ mod tests {
             chains: 2,
             max_artifacts: 16,
             max_outbox: 16,
+            carry_chains: 0,
+            carry_horizon: 0,
+            carry_produced: 0,
         }
     }
 
@@ -1148,8 +1246,11 @@ mod tests {
     }
 
     fn snapshot<S: Scheme>(seed: u64) -> Snapshot<S, Sha256Digest> {
-        let mut state =
-            DurableState::new(vec![block(0, seed + 1), block(1, seed + 2)], Height::zero());
+        let mut state = DurableState::new(
+            vec![block(0, seed + 1), block(1, seed + 2)],
+            Height::zero(),
+            false,
+        );
         state.cursor = Cursor(3);
         state.generation = Generation::new(seed + 1);
         state.signing_reservations.insert(
@@ -1353,8 +1454,8 @@ mod tests {
 
     #[test]
     fn rejects_other_durability_schema() {
-        assert_eq!(DURABILITY_SCHEMA_VERSION, 0);
-        for unsupported in [1, 2, u8::MAX] {
+        assert_eq!(DURABILITY_SCHEMA_VERSION, 1);
+        for unsupported in [0, 2, u8::MAX] {
             let mut event = context(Change::GenerationAdvanced(Generation::new(9)))
                 .encode()
                 .to_vec();
@@ -1838,6 +1939,9 @@ mod tests {
             chains: 6,
             max_artifacts: 16,
             max_outbox: 16,
+            carry_chains: 6,
+            carry_horizon: 8,
+            carry_produced: 8,
         }
     }
 
@@ -2106,8 +2210,11 @@ mod tests {
         let profile = conformance_profile(role);
         let epoch = profile.protocol().epoch();
         let round = Round::new(epoch, View::new(1));
-        let mut state =
-            DurableState::new(profile.protocol().genesis().tips().to_vec(), Height::zero());
+        let mut state = DurableState::new(
+            profile.protocol().genesis().tips().to_vec(),
+            Height::zero(),
+            false,
+        );
         state.generation = Generation::new(seed + 1);
         state.cursor = Cursor(8);
 
@@ -2409,9 +2516,258 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ordinary_carry_codec_rejects_empty_chain_map_over_bounds_and_bad_tags() {
+        let mut cfg = snapshot_config();
+        cfg.carry_chains = 2;
+        cfg.carry_horizon = 2;
+        cfg.carry_produced = 2;
+
+        let header = TransactionBlockHeader::new(
+            Epoch::new(7),
+            ChainId::new(0),
+            Height::new(1),
+            digest(b"carry-parent"),
+            digest(b"carry-body"),
+        )
+        .unwrap();
+        let signed = SignedTransactionBlock::new(
+            header.clone(),
+            Attestation::<Bls<MinSig>> {
+                signer: Participant::new(0),
+                signature: sign_message::<MinSig>(
+                    &Private::new(Scalar::from_u64(3)),
+                    b"_COMMONWARE_CONSENSUS_MULTIMMIT_CODEC_TEST",
+                    b"block",
+                )
+                .into(),
+            },
+        );
+        let carry = OrdinaryCarry {
+            choices: BTreeMap::from([
+                (
+                    ChainId::new(0),
+                    BTreeMap::from([
+                        (Height::new(1), digest(b"c0-1")),
+                        (Height::new(2), digest(b"c0-2")),
+                    ]),
+                ),
+                (
+                    ChainId::new(1),
+                    BTreeMap::from([(Height::new(1), digest(b"c1-1"))]),
+                ),
+            ]),
+            produced: BTreeMap::from([
+                (Height::new(1), ProducedCarry::Signed(signed)),
+                (Height::new(2), ProducedCarry::Reserved(header)),
+            ]),
+        };
+
+        let encoded = carry.encode();
+        assert_eq!(encoded.len(), carry.encode_size());
+        let decoded =
+            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(encoded.clone(), &cfg).unwrap();
+        assert_eq!(decoded, carry);
+
+        // Tightened carry_chains rejects > carry_chains.
+        let mut tight_chains = cfg;
+        tight_chains.carry_chains = 1;
+        assert!(
+            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(encoded.clone(), &tight_chains)
+                .is_err()
+        );
+
+        // Tightened carry_horizon rejects > carry_horizon.
+        let mut tight_horizon = cfg;
+        tight_horizon.carry_horizon = 1;
+        assert!(
+            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(encoded.clone(), &tight_horizon)
+                .is_err()
+        );
+
+        // Tightened carry_produced rejects > carry_produced.
+        let mut tight_produced = cfg;
+        tight_produced.carry_produced = 1;
+        assert!(
+            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(
+                encoded.clone(),
+                &tight_produced
+            )
+            .is_err()
+        );
+
+        // Zeroed bounds (observer / open-ended / opening) reject non-empty carry and accept empty.
+        let zero_cfg = snapshot_config();
+        assert!(
+            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(encoded, &zero_cfg).is_err()
+        );
+        let empty = OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::default();
+        assert_eq!(
+            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(empty.encode(), &zero_cfg)
+                .unwrap(),
+            empty
+        );
+
+        // Empty inner height map for a chain is rejected (1..=carry_horizon).
+        let empty_chain = OrdinaryCarry::<Bls<MinSig>, Sha256Digest> {
+            choices: BTreeMap::from([(ChainId::new(0), BTreeMap::new())]),
+            produced: BTreeMap::new(),
+        };
+        assert!(
+            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(empty_chain.encode(), &cfg)
+                .is_err()
+        );
+
+        // Invalid ProducedCarry enum tag is rejected.
+        let bad_tag = bytes::Bytes::from_static(&[2]);
+        assert!(matches!(
+            ProducedCarry::<Bls<MinSig>, Sha256Digest>::decode(bad_tag),
+            Err(Error::InvalidEnum(2))
+        ));
+    }
+
+    #[cfg(feature = "arbitrary")]
+    fn conformance_carry<V: Variant>(seed: u64) -> OrdinaryCarry<Bls<V>, Sha256Digest>
+    where
+        V::Signature: for<'a> Arbitrary<'a>,
+    {
+        let mut carry = OrdinaryCarry::default();
+        if !seed.is_multiple_of(5) {
+            let chains = (seed % 3 + 1) as u32;
+            for c in 0..chains {
+                let mut heights = BTreeMap::new();
+                let count = (seed + u64::from(c)) % 3 + 1;
+                for offset in 1..=count {
+                    heights.insert(
+                        Height::new(offset),
+                        Sha256::hash(&[
+                            b"carry choice",
+                            &seed.to_be_bytes(),
+                            &c.to_be_bytes(),
+                            &offset.to_be_bytes(),
+                        ]),
+                    );
+                }
+                carry.choices.insert(ChainId::new(c), heights);
+            }
+        }
+        match seed % 4 {
+            1 => {
+                let header = conformance_header(seed, ChainId::new(0));
+                carry
+                    .produced
+                    .insert(header.height(), ProducedCarry::Reserved(header));
+            }
+            2 => {
+                let header = conformance_header(seed, ChainId::new(0));
+                let signed = SignedTransactionBlock::new(
+                    header.clone(),
+                    Attestation::<Bls<V>> {
+                        signer: Participant::new(0),
+                        signature: generated::<V::Signature>(seed).into(),
+                    },
+                );
+                carry
+                    .produced
+                    .insert(header.height(), ProducedCarry::Signed(signed));
+            }
+            3 => {
+                let reserved = TransactionBlockHeader::new(
+                    Epoch::new(6),
+                    ChainId::new(1),
+                    Height::new(1),
+                    digest(b"carry origin parent"),
+                    Sha256::hash(&[b"carry origin body", &seed.to_be_bytes()]),
+                )
+                .unwrap()
+                .carry(Epoch::new(7), ChainId::new(0))
+                .unwrap();
+                let native = TransactionBlockHeader::new(
+                    Epoch::new(7),
+                    ChainId::new(0),
+                    Height::new(2),
+                    reserved.digest::<Sha256>(),
+                    Sha256::hash(&[b"carry native body", &seed.to_be_bytes()]),
+                )
+                .unwrap();
+                let signed = SignedTransactionBlock::new(
+                    native,
+                    Attestation::<Bls<V>> {
+                        signer: Participant::new(0),
+                        signature: generated::<V::Signature>(seed).into(),
+                    },
+                );
+                carry
+                    .produced
+                    .insert(Height::new(1), ProducedCarry::Reserved(reserved));
+                carry
+                    .produced
+                    .insert(Height::new(2), ProducedCarry::Signed(signed));
+            }
+            _ => {}
+        }
+        carry
+    }
+
+    #[cfg(feature = "arbitrary")]
+    fn conformance_carry_bytes<V: Variant>(seed: u64) -> Vec<u8>
+    where
+        V::Signature: for<'a> Arbitrary<'a>,
+    {
+        let carry = conformance_carry::<V>(seed);
+        let encoded = carry.encode();
+        let decoded =
+            OrdinaryCarry::decode_cfg(encoded.clone(), &conformance_snapshot_config()).unwrap();
+        assert_eq!(decoded, carry);
+        encoded.to_vec()
+    }
+
+    #[cfg(feature = "arbitrary")]
+    #[test]
+    fn generated_carry_covers_every_union_arm() {
+        let mut produced_arms = 0u8;
+        let mut choice_states = 0u8;
+        for seed in 0..128 {
+            let carry = conformance_carry::<MinPk>(seed);
+            choice_states |= if carry.choices.is_empty() { 1 } else { 1 << 1 };
+            for entry in carry.produced.values() {
+                produced_arms |= match entry {
+                    ProducedCarry::Reserved(header) if header.context().origin().is_some() => {
+                        1 << 2
+                    }
+                    ProducedCarry::Reserved(_) => 1,
+                    ProducedCarry::Signed(_) => 1 << 1,
+                };
+            }
+        }
+        assert_eq!(choice_states, 0b11);
+        assert_eq!(produced_arms, 0b111);
+    }
+
+    #[cfg(feature = "arbitrary")]
+    struct OrdinaryCarryMinPkConformance;
+    #[cfg(feature = "arbitrary")]
+    struct OrdinaryCarryMinSigConformance;
+
+    #[cfg(feature = "arbitrary")]
+    impl Conformance for OrdinaryCarryMinPkConformance {
+        async fn commit(seed: u64) -> Vec<u8> {
+            conformance_carry_bytes::<MinPk>(seed)
+        }
+    }
+
+    #[cfg(feature = "arbitrary")]
+    impl Conformance for OrdinaryCarryMinSigConformance {
+        async fn commit(seed: u64) -> Vec<u8> {
+            conformance_carry_bytes::<MinSig>(seed)
+        }
+    }
+
     #[cfg(feature = "arbitrary")]
     commonware_conformance::conformance_tests! {
         SnapshotMinPkConformance => 128,
         SnapshotMinSigConformance => 128,
+        OrdinaryCarryMinPkConformance => 128,
+        OrdinaryCarryMinSigConformance => 128,
     }
 }
