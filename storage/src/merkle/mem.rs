@@ -516,6 +516,19 @@ impl<F: Family, D: Digest> Mem<F, D> {
 
         Ok(())
     }
+
+    /// Validate the entire unapplied chain before appending any of its nodes.
+    #[cfg(feature = "std")]
+    pub(super) fn apply_appends<S: Strategy>(
+        &mut self,
+        batch: &batch::MerkleizedBatch<F, D, S>,
+    ) -> Result<(), Error<F>> {
+        for nodes in batch.unapplied(self)? {
+            self.nodes.extend(nodes);
+        }
+        assert_eq!(self.size(), batch.size());
+        Ok(())
+    }
 }
 
 impl<F: Family, D: Digest> Readable for Mem<F, D> {

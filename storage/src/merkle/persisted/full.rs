@@ -44,11 +44,9 @@ use tracing::warn;
 
 /// Append-only wrapper around [`batch::UnmerkleizedBatch`].
 ///
-/// The full Merkle structure's [`Merkle::sync`] only persists *appended* nodes
-/// (positions in `[journal_size, state.size())`). Overwrites to existing positions are stored in
-/// the in-memory layer but never flushed, so they would be silently lost on crash recovery. This
-/// wrapper prevents that by exposing only append and merkleize operations, hiding `update_leaf*`
-/// at compile time.
+/// [`Merkle::sync`] only persists appended nodes. This wrapper exposes only appends, but
+/// [`Self::merkleize`] returns a generic batch whose children can overwrite nodes.
+/// [`Merkle::apply_batch`] therefore checks the entire unapplied chain for overwrites.
 pub struct UnmerkleizedBatch<F: Family, D: Digest, S: Strategy> {
     inner: batch::UnmerkleizedBatch<F, D, S>,
 }
@@ -900,17 +898,17 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
         Ok(())
     }
 
-    /// Apply a merkleized batch to the structure.
+    /// Apply a batch of appends, skipping already applied ancestors.
     ///
-    /// A batch is valid if the structure has not been modified since the batch
-    /// chain was created, or if only ancestors of this batch have been applied.
-    /// Already-committed ancestors are skipped automatically.
-    /// Applying a batch from a different fork returns [`Error::StaleBatch`].
+    /// # Errors
+    ///
+    /// Returns the errors of [`Mem::apply_batch`], and [`Error::DataCorrupted`] if this batch
+    /// or any ancestor to be applied overwrites a node.
     pub fn apply_batch(
         mut self,
         batch: &batch::MerkleizedBatch<F, D, S>,
     ) -> Result<Self, Error<F>> {
-        self.mem.apply_batch(batch)?;
+        self.mem.apply_appends(batch)?;
         Ok(self)
     }
 
@@ -5818,6 +5816,69 @@ mod tests {
     fn test_stale_batch_mmb() {
         let executor = deterministic::Runner::default();
         executor.start(full_stale_batch_inner::<mmb::Family>);
+    }
+
+    /// An append-only child must be rejected if replaying a dropped ancestor would overwrite
+    /// a peak that the full tree has already synced.
+    async fn reject_inherited_overwrite<F: Family>(context: deterministic::Context) {
+        let hasher = Standard::<Sha256>::new(ForwardFold);
+        let tree = Merkle::<F, _, Digest, Sequential>::init(
+            context.child("storage"),
+            &hasher,
+            test_config(),
+        )
+        .await
+        .unwrap();
+        let mut seed = tree.new_batch();
+        for i in 0..5 {
+            seed = seed.add(&hasher, &test_digest(i));
+        }
+        let seed = seed.merkleize(tree.mem(), &hasher);
+        let tree = tree.apply_batch(&seed).unwrap();
+        let overwrite = seed
+            .new_batch()
+            .update_leaf(&hasher, Location::new(0), b"replacement")
+            .unwrap()
+            .merkleize(tree.mem(), &hasher);
+        let parent = overwrite
+            .new_batch()
+            .add(&hasher, b"parent")
+            .merkleize(tree.mem(), &hasher);
+        drop(overwrite);
+        let child = parent
+            .new_batch()
+            .add(&hasher, b"child")
+            .merkleize(tree.mem(), &hasher);
+
+        // At both five and seven leaves, the first four leaves share a peak in MMR and MMB.
+        // Sync writes that peak once. Replaying the overwrite would change it only in memory.
+        let tree = tree.sync().await.unwrap();
+        assert!(matches!(
+            tree.apply_batch(&child),
+            Err(Error::DataCorrupted(_))
+        ));
+
+        let reopened = Merkle::<F, _, Digest, Sequential>::init(
+            context.child("reopen"),
+            &hasher,
+            test_config(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reopened.root(&hasher, 0).unwrap(),
+            seed.root(&hasher, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_reject_inherited_overwrite_mmr() {
+        deterministic::Runner::default().start(reject_inherited_overwrite::<mmr::Family>);
+    }
+
+    #[test]
+    fn test_reject_inherited_overwrite_mmb() {
+        deterministic::Runner::default().start(reject_inherited_overwrite::<mmb::Family>);
     }
 
     /// Regression: `new_batch` must return the append-only full wrapper.
