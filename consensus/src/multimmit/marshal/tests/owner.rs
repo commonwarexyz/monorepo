@@ -870,7 +870,34 @@ fn pruning_replies_cannot_advance_or_reset_the_current_walk() {
         mailbox.install_floor(floor).await.unwrap();
         assert_eq!(pruned().await.unwrap(), Outcome::Ignored);
         assert_eq!(counter(&context, "ledger_history_wait_seconds"), 0);
+
+        // The feed has been quiet longer than QUIET. Installation immediately
+        // asks for a newer proof starting at the new floor, not the old genesis.
+        assert_eq!(counter(&context, "ledger_inflight_requests"), 1);
+        harness.script.certify([1, 0]);
+        harness.script.stage(&mailbox, 3).await;
+        let next = &harness.script.views[3];
+        let verdict = bridge.deliver(
+            Delivery {
+                key: Key::Proofs {
+                    after: Some(before),
+                },
+                subscribers: NonEmptyVec::new(((), tracing::Span::none())),
+            },
+            wire::encode(&wire::Proof {
+                lqc: Arc::clone(&next.lqc),
+                record: Arc::clone(&next.history),
+            }),
+        );
+        assert!(matches!(verdict.await.unwrap(), Outcome::Resolved(_)));
+        harness
+            .wait_progress(0, |p| p.acknowledged.get() == 4)
+            .await;
         assert_eq!(counter(&context, "ledger_inflight_requests"), 0);
+        assert_eq!(
+            stream(&harness.applications[0].delivered()),
+            numbered(4, &harness.script.ordered()[3..])
+        );
     });
 }
 
