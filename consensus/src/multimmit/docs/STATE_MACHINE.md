@@ -18,9 +18,9 @@ Protocol terms follow the specification.
 - **n, f:** committee size and fault bound, with `f = floor((n - 1) / 5)`, so `n >= 5f + 1`.
 - **GST:** global stabilization time, after which every message between correct participants
   arrives within `delta`. A message sent before GST may be lost, not only delayed (the
-  specification delivers it by GST plus `delta`), so whatever a peer stops re-sending must be
-  pullable: view proofs and DA certificates through the consensus resolver, and blocks, records
-  and L-QCs through marshal's.
+  specification delivers it by GST plus `delta`). The consensus resolver fetches view exits,
+  skipped-view nullifications and DA certificates. A proposer reattaches its exact parent V-QC
+  after a gap. Marshal fetches blocks, records and L-QCs.
 - **delta:** the specification's bound on message delay after GST. The view timeout must cover
   `2 * delta` plus local admission and verification time.
 - **Producer chain:** one committee member's chain of transaction blocks. A transaction block is a
@@ -310,8 +310,10 @@ or authority until steps 8 and 9 complete.
 3. `Input::Verified` first validates the complete correlation. A stale generation or retired job is
    a no-op. Any mismatched live identity, count, or order is an invariant error and consumes nothing.
 4. Verdicts are applied in original observation order. Invalid artifacts release their reservations;
-   valid artifacts enter direct type-specific admission. Missing authenticated dependencies become
-   level-triggered resolver demand, not a speculative protocol fact.
+   valid artifacts enter direct type-specific admission. A missing leader or exact parent V-QC parks its dependent artifact. The resolver
+   requests missing view exits, skipped-view nullifications, covering L-QCs and DA certificates
+   above placed-chain floors. A proposal crossing skipped views carries its exact parent again
+   because a later exit retires the original forwarding obligation.
 5. Admission atomically updates every affected DA, view, finality, durability, and retention index.
    No handoff object or component snapshot exists between those updates.
 
@@ -506,7 +508,8 @@ record, and a lost send is repeated at a later view entry.
 4. The leader block, selected parent V-QC, and whether that parent still needs transmission are one
    durable signing/publication choice. The parent is included with the proposal exactly when the
    receiver cannot rely on an earlier transmission of that same V-QC; selecting an updated V-QC
-   requires transmitting it.
+   requires transmitting it. After a skipped view retires that broadcast, the proposal carries
+   the exact parent again.
 5. A proposal becomes externally visible only after the journal acknowledges its signed event.
 6. With `Tuning::min_view_duration` set, a leader begins its proposal only after its pace timer
    for the view fires (`Input::PaceFired`). The timer is armed at view entry and is volatile:
@@ -562,7 +565,7 @@ Randomized election therefore needs a new machine-visible seed, not a different 
    same-view certificate remains durable candidate parent state. Under the optimized anchor choice
    from Section 6 of the specification, a later proposal may select it but must disseminate that
    certificate because the receiver cannot rely on the earlier, different V-QC. A certificate
-   already forwarded need not be sent twice.
+   still being forwarded need not be sent twice.
 4. A valid V-QC or nullification for the current view supplies one authenticated exit. If a V-QC
    arrives while the local validator has neither voted nor nullified, the second-route vote is reserved
    before the view advances.
@@ -731,8 +734,9 @@ is refreshed on the heartbeat.
 
 ## Invariants
 
-The private core test harness checks these after every transition, replayed event, restore, durable
-acknowledgement, and retention pass.
+These are obligations across live transitions, replay, restore, acknowledgement, and retention.
+World checks staged and replayed state and independently reconstructs the parent links of each
+journaled DA vote reservation. The property map lists additional scenario and reference tests.
 
 - **C-INV-01:** Observation and event cursors are monotone; every pending completion references one
   live reservation of the same generation.
@@ -746,8 +750,8 @@ acknowledgement, and retention pass.
 - **C-INV-05:** Certified and finalized tips, current view, signing floor, and leader finality floor
   never rewind.
 - **C-INV-06:** Every DA-authorized suffix is contiguous from a certified anchor, has length at most
-  its chain's pipeline window, and has custody plus prior DA choices for every predecessor. Speculative verified headers do
-  not count.
+  its chain's pipeline window, and has custody plus prior DA choices for every predecessor.
+  Speculative verified headers do not count.
 - **C-INV-07:** Proposal positions and extensions are derived only from contiguous local DA-vote
   history; each chain's proposal paths are at most its `d` and its vote extensions at most its `e`.
 - **C-INV-08:** Every retained semantic object is reachable from a live view, floor, dependency, job,
@@ -861,8 +865,11 @@ derives every remaining ceiling before startup.
 - Ingress and voter lanes have fixed item and byte ceilings. Each ingress lane derives an item and
   byte share for each of `f + 1` fault domains, so at most `f` replaying peers cannot consume the
   correct peer's admission share; active peer queues, network planes, and data chains rotate
-  service. Decode and canonical-identification jobs are bounded, and their saturation stops network
-  intake while control and completions retain service. Fixed work quanta force a runtime reschedule.
+  service. Each outstanding decode reserves a maximum-sized frame. Per-plane capacity is the
+  smaller of the cohort and lane item limits and the full frames fitting in the lane byte
+  budget (at least one). Consensus and certificate decodes together use at most the recommended
+  critical worker count minus one. Saturation stops reads while control and completions retain
+  service. Fixed work quanta force a runtime reschedule.
   Ingress drops a data-availability vote whose claimed signer is not the sending peer: honest votes
   are sent only by their signer, so this keeps a forged share out of the producer's recovery pool
   and the machine's per-signer vote slot.
