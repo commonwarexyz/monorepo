@@ -164,6 +164,7 @@ impl merkle::Family for Family {
     /// Maximum valid location (leaf count): `2^62 + 30`.
     const MAX_LEAVES: Location = Location::new(0x4000_0000_0000_001E);
 
+    #[inline]
     fn location_to_position(loc: Location) -> Position {
         let loc = loc.as_u64();
         // 2*N - ilog2(N+1) for MMB
