@@ -423,6 +423,52 @@ pub use commonware_macros_impl::test_group;
 /// ```
 pub use commonware_macros_impl::test_traced;
 
+/// Retains one silent, `LevelFilter::OFF` tracing dispatcher for process lifetime.
+///
+/// `tracing-core` takes an unlocked single-dispatcher fast path (`Rebuilder::JustOne`) while at
+/// most one dispatcher is registered, consulting the registering thread's default subscriber. When
+/// that sole dispatcher is thread-scoped (`with_default`), another thread reaching a callsite first
+/// resolves `NoSubscriber` and caches `Interest::never()` process-wide. Retaining one permanent
+/// `OFF` dispatcher keeps `MAX_LEVEL` at `OFF` until the first test dispatcher registers as the
+/// second live dispatcher, disabling the fast path without consuming the global default slot.
+#[doc(hidden)]
+pub fn __init_test_tracing<T>(make: impl FnOnce() -> T) {
+    #[cfg(target_has_atomic = "8")]
+    {
+        use core::sync::atomic::{AtomicBool, Ordering};
+
+        static INITIALIZED: AtomicBool = AtomicBool::new(false);
+        if !INITIALIZED.load(Ordering::Acquire) {
+            let guard = make();
+            if !INITIALIZED.swap(true, Ordering::AcqRel) {
+                core::mem::forget(guard);
+            }
+        }
+    }
+    #[cfg(not(target_has_atomic = "8"))]
+    {
+        let _ = make;
+    }
+}
+
+/// Returns `true` if a formatted `EnvFilter` contains any dynamic span or field directive.
+#[doc(hidden)]
+pub fn __has_span_directive(filter: &impl core::fmt::Display) -> bool {
+    use core::fmt::Write;
+
+    struct Scan(bool);
+    impl Write for Scan {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            self.0 |= s.contains('[');
+            Ok(())
+        }
+    }
+
+    let mut scan = Scan(false);
+    let _ = write!(scan, "{filter}");
+    scan.0
+}
+
 #[doc(hidden)]
 #[cfg(feature = "std")]
 pub mod __reexport {

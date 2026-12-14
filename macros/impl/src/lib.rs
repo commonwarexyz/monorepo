@@ -298,6 +298,31 @@ pub fn test_async(_: TokenStream, item: TokenStream) -> TokenStream {
     TokenStream::from(expanded)
 }
 
+/// Resolves a crate path for generated test code, handling renamed crates and self references.
+fn crate_path(package: &str) -> proc_macro2::TokenStream {
+    let name = match crate_name(package) {
+        Ok(FoundCrate::Itself) => return quote!(crate),
+        Ok(FoundCrate::Name(name)) => name,
+        Err(_) => package.replace('-', "_"),
+    };
+    let ident = Ident::new(&name, Span::call_site());
+    quote!(::#ident)
+}
+
+/// Ensures one permanent `LevelFilter::OFF` dispatcher is registered before any scoped test
+/// dispatcher is created.
+fn init_test_tracing() -> proc_macro2::TokenStream {
+    let macros = crate_path("commonware-macros");
+    quote! {
+        #macros::__init_test_tracing(|| {
+            ::tracing::Dispatch::new(::tracing_subscriber::Layer::with_subscriber(
+                ::tracing_subscriber::filter::LevelFilter::OFF,
+                ::tracing::subscriber::NoSubscriber::new(),
+            ))
+        });
+    }
+}
+
 #[proc_macro_attribute]
 pub fn test_traced(attr: TokenStream, item: TokenStream) -> TokenStream {
     // Parse the input tokens into a syntax tree
@@ -329,27 +354,57 @@ pub fn test_traced(attr: TokenStream, item: TokenStream) -> TokenStream {
     let block = input.block;
 
     // Generate output tokens
+    let macros = crate_path("commonware-macros");
+    let init = init_test_tracing();
     let test = test_attribute(&attrs);
     let expanded = quote! {
         #test
         #(#attrs)*
         #vis #sig {
-            use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+            let dispatcher = {
+                use ::tracing_subscriber::{
+                    EnvFilter, Registry,
+                    filter::LevelFilter,
+                    layer::SubscriberExt as _,
+                };
 
-            // Use RUST_LOG if set, otherwise fall back to the macro's default level
-            let filter = EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new(#default_level));
-            let subscriber = tracing_subscriber::Registry::default()
-                .with(
-                    tracing_subscriber::fmt::layer()
-                        .with_test_writer()
-                        .with_line_number(true)
-                )
-                .with(filter);
-            let dispatcher = tracing::Dispatch::new(subscriber);
+                #init
+
+                // Use RUST_LOG if set, otherwise fall back to the macro's default level.
+                let mut filter = EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| EnvFilter::new(#default_level));
+
+                // With the permanent OFF sentinel registered, callsites cache Interest::sometimes
+                // and re-check EnvFilter::enabled, which gates dynamic span lookup on
+                // dynamics.max_level >= level. Lift dynamics.max_level to filter.max_level_hint()
+                // so span directives stay active when their level is stricter than the span's.
+                if let Some(level) = filter.max_level_hint().and_then(LevelFilter::into_level) {
+                    if #macros::__has_span_directive(&filter) {
+                        let directive = match level {
+                            ::tracing::Level::ERROR => "[__commonware_never_match]=error",
+                            ::tracing::Level::WARN => "[__commonware_never_match]=warn",
+                            ::tracing::Level::INFO => "[__commonware_never_match]=info",
+                            ::tracing::Level::DEBUG => "[__commonware_never_match]=debug",
+                            ::tracing::Level::TRACE => "[__commonware_never_match]=trace",
+                        };
+                        filter = filter.add_directive(
+                            directive.parse().expect("static directive must parse"),
+                        );
+                    }
+                }
+
+                let subscriber = Registry::default()
+                    .with(
+                        ::tracing_subscriber::fmt::layer()
+                            .with_test_writer()
+                            .with_line_number(true),
+                    )
+                    .with(filter);
+                ::tracing::Dispatch::new(subscriber)
+            };
 
             // Set the subscriber for the scope of the test
-            tracing::dispatcher::with_default(&dispatcher, || {
+            ::tracing::dispatcher::with_default(&dispatcher, || {
                 #block
             });
         }
@@ -462,17 +517,8 @@ pub fn test_collect_traces(attr: TokenStream, item: TokenStream) -> TokenStream 
     let mut outer_sig = sig;
     outer_sig.inputs.clear();
 
-    // Detect the path of the `commonware-runtime` crate. If it has been renamed or
-    // this macro is being used within the `commonware-runtime` crate itself, adjust
-    // the path accordingly.
-    let rt_path = match crate_name("commonware-runtime") {
-        Ok(FoundCrate::Itself) => quote!(crate),
-        Ok(FoundCrate::Name(name)) => {
-            let ident = syn::Ident::new(&name, Span::call_site());
-            quote!(#ident)
-        }
-        Err(_) => quote!(::commonware_runtime), // fallback
-    };
+    let rt_path = crate_path("commonware-runtime");
+    let init = init_test_tracing();
 
     let expanded = quote! {
         // Inner test function runs the actual test logic, accepting the TraceStorage
@@ -482,22 +528,24 @@ pub fn test_collect_traces(attr: TokenStream, item: TokenStream) -> TokenStream 
 
         #[test]
         #vis #outer_sig {
-            use ::tracing_subscriber::{Layer, fmt, Registry, layer::SubscriberExt, util::SubscriberInitExt};
-            use ::tracing::{Dispatch, dispatcher};
-            use #rt_path::telemetry::traces::collector::{CollectingLayer, TraceStorage};
+            let trace_store = #rt_path::telemetry::traces::collector::TraceStorage::default();
+            let dispatcher = {
+                use ::tracing_subscriber::{Layer as _, Registry, fmt, layer::SubscriberExt as _};
+                use #rt_path::telemetry::traces::collector::CollectingLayer;
 
-            let trace_store = TraceStorage::default();
-            let collecting_layer = CollectingLayer::new(trace_store.clone());
+                #init
 
-            let fmt_layer = fmt::layer()
-                .with_test_writer()
-                .with_line_number(true)
-                .with_span_events(fmt::format::FmtSpan::CLOSE)
-                .with_filter(#log_level);
+                let collecting_layer = CollectingLayer::new(trace_store.clone());
+                let fmt_layer = fmt::layer()
+                    .with_test_writer()
+                    .with_line_number(true)
+                    .with_span_events(fmt::format::FmtSpan::CLOSE)
+                    .with_filter(#log_level);
 
-            let subscriber = Registry::default().with(collecting_layer).with(fmt_layer);
-            let dispatcher = Dispatch::new(subscriber);
-            dispatcher::with_default(&dispatcher, || {
+                let subscriber = Registry::default().with(collecting_layer).with(fmt_layer);
+                ::tracing::Dispatch::new(subscriber)
+            };
+            ::tracing::dispatcher::with_default(&dispatcher, || {
                 #inner_ident(trace_store);
             });
         }
