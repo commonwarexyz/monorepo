@@ -45,6 +45,7 @@ const FIXTURE_NAMESPACE: &[u8] =
 
 fn base_input() -> FuzzInput {
     FuzzInput {
+        tape: Vec::new(),
         raw_bytes: 0u64.to_be_bytes().to_vec(),
         required_containers: MIN_REQUIRED_CONTAINERS,
         term_length: TermLength::ONE,

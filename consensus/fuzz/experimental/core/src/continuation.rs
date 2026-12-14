@@ -733,7 +733,8 @@ impl<'a> Pins<'a> {
         self.input
     }
 
-    /// The bytes the prefix takes its knobs from; the rest seeds the runtime.
+    /// The bytes the prefix takes its knobs from. The rest seeds the runtime of
+    /// an input with no tape (see [`FuzzInput::runtime_tape`]).
     pub fn raw_bytes(&mut self) -> &mut Vec<u8> {
         &mut self.input.raw_bytes
     }
@@ -810,10 +811,17 @@ impl<'a> Pins<'a> {
             ) {
                 self.input.certify = CertifyChoice::Always;
             }
+            // A block is withheld from an honest participant only.
+            if matches!(
+                self.input.block_filter,
+                crate::BlockFilterChoice::DropRecipient { target_idx, .. }
+                    if u32::from(target_idx) < N4F1C3.faults
+            ) {
+                self.input.block_filter = crate::BlockFilterChoice::None;
+            }
         } else {
-            // A degraded network and a dropped block are drawn only under N4F1C3.
+            // A degraded network is drawn only under N4F1C3.
             self.input.degraded_network = false;
-            self.input.block_filter = crate::BlockFilterChoice::None;
         }
         true
     }
@@ -3530,6 +3538,7 @@ mod tests {
 
     fn test_input() -> FuzzInput {
         FuzzInput {
+            tape: Vec::new(),
             raw_bytes: vec![1, 2, 3],
             required_containers: 3,
             term_length: TermLength::new(commonware_utils::NZU32!(5)),
@@ -3620,6 +3629,7 @@ mod tests {
     #[test]
     fn pins_keep_dependent_fields_as_the_decoder_sets_them() {
         let mut input = FuzzInput {
+            tape: Vec::new(),
             raw_bytes: vec![1, 2, 3],
             required_containers: 3,
             term_length: TermLength::new(commonware_utils::NZU32!(5)),
@@ -3633,7 +3643,10 @@ mod tests {
             mailbox_size: crate::DEFAULT_MAILBOX_SIZE,
             forwarding: ForwardPolicy::Disabled,
             certify: CertifyChoice::SingleCancel { target_idx: 1 },
-            block_filter: crate::BlockFilterChoice::None,
+            block_filter: crate::BlockFilterChoice::DropRecipient {
+                view: View::new(2),
+                target_idx: 0,
+            },
             reporting: ReporterWiring::Solo,
         };
         let mut pins = Pins::new(&mut input, Domain::Simplex);
@@ -3643,7 +3656,27 @@ mod tests {
         assert!(pins.lookahead(ViewDelta::zero()));
         assert!(pins.configuration(N4F1C3));
         assert_eq!(pins.input().certify, CertifyChoice::Always);
+        assert_eq!(pins.input().block_filter, crate::BlockFilterChoice::None);
         assert!(!pins.configuration(crate::N4F3C1));
+
+        // A block withheld from a participant that is honest under both
+        // configurations stays, and only N4F0C4 drops the degraded network.
+        let withheld = crate::BlockFilterChoice::DropRecipient {
+            view: View::new(2),
+            target_idx: 2,
+        };
+        input.block_filter = withheld;
+        input.degraded_network = true;
+        let mut pins = Pins::new(&mut input, Domain::Simplex);
+        assert!(pins.configuration(N4F1C3));
+        assert_eq!(pins.input().block_filter, withheld);
+        assert!(pins.input().degraded_network);
+        assert!(pins.configuration(N4F0C4));
+        assert_eq!(pins.input().block_filter, withheld);
+        assert!(!pins.input().degraded_network);
+        assert!(pins.configuration(N4F1C3));
+        assert_eq!(pins.input().block_filter, withheld);
+
         let mut twins = Pins::new(&mut input, Domain::Twins);
         assert!(!twins.configuration(N4F0C4));
         assert_eq!(input.configuration, N4F1C3);

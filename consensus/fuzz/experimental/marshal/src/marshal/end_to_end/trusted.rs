@@ -363,6 +363,7 @@ fn plan_twins<P: Simplex>(
     observer: Arc<dyn Observer>,
 ) -> Hook<P> {
     let mut scratch = FuzzInput {
+        tape: Vec::new(),
         raw_bytes: std::mem::take(&mut input.raw_bytes),
         required_containers: input.trailing_blocks.into(),
         term_length: TermLength::ONE,
@@ -431,6 +432,7 @@ fn plan<P: Simplex>(
 /// term length its engines run, and the fixed rest of the marshal stack.
 fn scratch_input(input: &mut MarshalDisrupterInput, term: bool) -> FuzzInput {
     FuzzInput {
+        tape: Vec::new(),
         raw_bytes: std::mem::take(&mut input.raw_bytes),
         required_containers: input.required_containers,
         term_length: if term {

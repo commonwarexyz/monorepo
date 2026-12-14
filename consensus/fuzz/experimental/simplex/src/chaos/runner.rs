@@ -533,7 +533,7 @@ async fn paced_enact<P: Simplex>(
 }
 
 /// Run one chaos episode. The deterministic runtime is seeded from
-/// `FuzzRng::new(input.raw_bytes)`, chaos's only entropy; there is no
+/// the input's runtime tape, chaos's only entropy; there is no
 /// cross-input state of any kind, so replaying a saved input reproduces the
 /// run exactly.
 pub(crate) fn run<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput) {
@@ -561,7 +561,7 @@ fn run_with<P: Simplex>(
 
     log::clear();
 
-    let rng = FuzzRng::new(input.raw_bytes.clone());
+    let rng = FuzzRng::new(input.runtime_tape().to_vec());
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
 
@@ -829,6 +829,7 @@ mod tests {
         let mut raw_bytes = seed.to_le_bytes().to_vec();
         raw_bytes.extend_from_slice(&[0xc7u8; 96]);
         FuzzInput {
+            tape: Vec::new(),
             raw_bytes,
             required_containers: 2,
             degraded_network: false,

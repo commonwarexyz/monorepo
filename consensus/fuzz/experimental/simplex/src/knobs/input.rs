@@ -99,6 +99,8 @@ fn draw_scenario(seed: &[u8]) -> Scenario {
     stream.fill_bytes(&mut bytes);
     let mut scenario = Scenario::arbitrary(&mut Unstructured::new(&bytes))
         .expect("the old decoder accepts any bytes");
+    // The tape of the scenario bytes is not the schedule.
+    scenario.tape.clear();
     scenario.raw_bytes = schedule;
     scenario
 }
@@ -137,6 +139,7 @@ mod tests {
         for data in [&[][..], &[7u8][..]] {
             let input = decode(data);
             assert_eq!(input.scenario.raw_bytes, data);
+            assert_eq!(input.scenario.runtime_tape(), data);
             assert_eq!(input.scenario.partition, Partition::Connected);
             assert_eq!(input.scenario.block_filter, BlockFilterChoice::None);
             assert!(!input.plan.is_default());
@@ -159,6 +162,7 @@ mod tests {
                 input.plan.holds(Knob::LeaderTimeout) && input.plan.holds(Knob::ViewRetention),
             );
             assert_eq!(input.scenario.raw_bytes, data);
+            assert_eq!(input.scenario.runtime_tape(), data);
         }
         let one = one as f64 / runs as f64;
         let pair = pair as f64 / runs as f64;

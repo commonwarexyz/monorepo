@@ -235,7 +235,7 @@ pub(crate) fn run_once<P: Simplex>(input: FuzzInput) -> String {
     let budget = window * 3 + STAGE_DEADLINE + plan.stage_delay + plan.down + CHAOS_FINISH_SETTLE;
     let executor = deterministic::Runner::new(
         deterministic::Config::new()
-            .with_rng(FuzzRng::new(input.raw_bytes.clone()))
+            .with_rng(FuzzRng::new(input.runtime_tape().to_vec()))
             .with_timeout(Some(budget + progress::DEADLINE_MARGIN)),
     );
     executor.start(|mut context| async move {

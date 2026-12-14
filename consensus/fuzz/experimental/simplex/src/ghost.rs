@@ -920,6 +920,15 @@ mod tests {
         }
     }
 
+    /// The regression input: a silent ghost on a base with four honest
+    /// validators, one of which cancels certification.
+    fn regression_input() -> GhostInput {
+        let mut input = explicit(0x9f, &[]);
+        input.base.configuration = N4F0C4;
+        input.base.certify = CertifyChoice::SingleCancel { target_idx: 0 };
+        input
+    }
+
     fn message(payload: Box<dyn std::any::Any + Send>) -> String {
         payload
             .downcast_ref::<String>()
@@ -982,13 +991,7 @@ mod tests {
 
     #[test]
     fn effective_coerces_the_regression_input() {
-        let input = explicit(0x9f, &[0x0b, 0x60]);
-        assert_eq!(input.base.configuration, N4F0C4);
-        assert!(matches!(
-            input.base.certify,
-            CertifyChoice::SingleCancel { .. }
-        ));
-        let coerced = effective(&input);
+        let coerced = effective(&regression_input());
         assert_eq!(coerced.configuration, N4F1C3);
         assert!(matches!(coerced.certify, CertifyChoice::Always));
         assert!(matches!(coerced.block_filter, BlockFilterChoice::None));
@@ -1028,7 +1031,7 @@ mod tests {
 
     #[test]
     fn silent_ghost_with_a_single_cancel_input_finalizes() {
-        let evidence = run_observed::<P>(explicit(0x9f, &[0x0b, 0x60]));
+        let evidence = run_observed::<P>(regression_input());
         assert!(evidence.finalized_cluster1 >= GHOST_MIN_CONTAINERS);
     }
 
@@ -1143,11 +1146,7 @@ mod tests {
 
     #[test]
     fn runs_are_deterministic() {
-        for input in [
-            explicit(0, &[]),
-            explicit(0x9f, &[0x0b, 0x60]),
-            decode(&[0x2a, 7]),
-        ] {
+        for input in [explicit(0, &[]), regression_input(), decode(&[0x2a, 7])] {
             let first = run_inner::<P>(input.clone());
             let second = run_inner::<P>(input);
             assert_eq!(first, second);

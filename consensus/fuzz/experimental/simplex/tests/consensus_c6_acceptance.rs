@@ -48,6 +48,7 @@ fn empty_input() -> FuzzInput {
 
 fn driver_input(configuration: Configuration) -> DriverInput {
     DriverInput {
+        tape: Vec::new(),
         raw_bytes: 1u64.to_be_bytes().to_vec(),
         required_containers: 4,
         term_length: TermLength::ONE,

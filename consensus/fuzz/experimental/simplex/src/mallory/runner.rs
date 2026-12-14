@@ -1776,6 +1776,7 @@ mod tests {
         raw_bytes.extend_from_slice(&seed.to_le_bytes());
         raw_bytes.extend_from_slice(&[0x5au8; 88]);
         FuzzInput {
+            tape: Vec::new(),
             raw_bytes,
             required_containers: 2,
             term_length: TermLength::ONE,

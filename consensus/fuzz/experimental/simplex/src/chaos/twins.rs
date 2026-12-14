@@ -645,7 +645,7 @@ async fn paced_step<P: Simplex>(
     );
 }
 
-/// Run one chaos-twins episode. Seeded solely from `FuzzRng::new(raw_bytes)`;
+/// Run one chaos-twins episode. Seeded solely from the input's runtime tape;
 /// no cross-input state, so a saved input replays exactly.
 pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput) {
     // Syncs of every engine suspend, so a restart can land while one is in flight.
@@ -657,7 +657,7 @@ pub(crate) fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInp
 
     log::clear();
 
-    let rng = FuzzRng::new(input.raw_bytes.clone());
+    let rng = FuzzRng::new(input.runtime_tape().to_vec());
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
 

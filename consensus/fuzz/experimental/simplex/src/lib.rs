@@ -224,10 +224,10 @@ const DROP_RECIPIENT_WAIT_CAP: Duration = Duration::from_secs(5);
 /// When the network faults of a run end, counted from its network setup: the
 /// GST at which a run of [`gst_of`] heals, and the time at which another
 /// connected run with slow links gets its underlying links back. 1 to
-/// [`SIMPLEX_GST_MAX`] in whole seconds, drawn from `raw_bytes` (each byte XOR
-/// a tag) through a [`FuzzRng`] of its own, so the input decodes as before.
-fn gst_after(raw_bytes: &[u8]) -> Duration {
-    let mut stream = FuzzRng::new(raw_bytes.iter().map(|byte| byte ^ GST_TAG).collect());
+/// [`SIMPLEX_GST_MAX`] in whole seconds, drawn from the runtime tape (each byte
+/// XOR a tag) through a [`FuzzRng`] of its own, so the input decodes as before.
+fn gst_after(tape: &[u8]) -> Duration {
+    let mut stream = FuzzRng::new(tape.iter().map(|byte| byte ^ GST_TAG).collect());
     Duration::from_secs(stream.random_range(1..=SIMPLEX_GST_MAX.as_secs()))
 }
 
@@ -246,7 +246,7 @@ fn gst_of(input: &FuzzInput, trusted: bool) -> Option<Duration> {
     let degraded = input.degraded_network
         && input.configuration == N4F1C3
         && should_bound_standard_liveness(input);
-    (!trusted && (cut || degraded)).then(|| gst_after(&input.raw_bytes))
+    (!trusted && (cut || degraded)).then(|| gst_after(input.runtime_tape()))
 }
 
 /// The shortest post-GST window (see [`post_gst_window`]).
@@ -1255,7 +1255,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
     engines: Option<knobs::OldTargetEngines<P>>,
 ) -> Option<RunAudit> {
     let gst = gst_of(&input, hook.is_some());
-    let executor = deterministic::Runner::new(runtime_config(&input.raw_bytes, &input, gst));
+    let executor = deterministic::Runner::new(runtime_config(input.runtime_tape(), &input, gst));
     let hb_log = happens_before.then(happens_before::capture::EventLog::new);
 
     executor.start(move |mut context| async move {
@@ -1275,7 +1275,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
         // be, and each pair gets its underlying link back: a degraded run that
         // checks only safety keeps its lossy links after that time.
         let slow_gst = (gst.is_none() && slow::slowed_run())
-            .then(|| context.current() + gst_after(&input.raw_bytes));
+            .then(|| context.current() + gst_after(input.runtime_tape()));
         let healed = Arc::new(AtomicBool::new(false));
         let initial_partition = initial_network_partition(&input.partition);
         // A trusted continuation applies the base's network faults at its release.
@@ -1879,7 +1879,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
     hook: Option<continuation::Hook<P>>,
 ) -> AuditRun {
     let gst = gst_of(&input, hook.is_some());
-    let executor = deterministic::Runner::new(runtime_config(&input.raw_bytes, &input, gst));
+    let executor = deterministic::Runner::new(runtime_config(input.runtime_tape(), &input, gst));
 
     executor.start(move |mut context| async move {
         let started = context.current();
@@ -3541,8 +3541,8 @@ fn twins_window<P: simplex::Simplex>(
 }
 
 /// [`run_twins_with_copy`] whose secondary half also gets the plan's term step
-/// when `terms` is set, on a runtime seeded from `runtime_tape` (from
-/// `input.raw_bytes` when `None`).
+/// when `terms` is set, on a runtime seeded from `runtime_tape` (from the
+/// input's own runtime tape when `None`).
 #[allow(clippy::too_many_arguments)]
 fn run_twins_full<P: simplex::Simplex>(
     mut input: FuzzInput,
@@ -3580,7 +3580,9 @@ fn run_twins_full<P: simplex::Simplex>(
 
     let (prefix_views, window) = twins_window::<P>(&input, copy.is_some(), plan.is_some());
     let mut cfg = bounded_fuzz_runtime_config(
-        runtime_tape.as_deref().unwrap_or(&input.raw_bytes),
+        runtime_tape
+            .as_deref()
+            .unwrap_or_else(|| input.runtime_tape()),
         input.required_containers,
         prefix_views,
     );
@@ -4176,7 +4178,7 @@ mod tests {
     use super::*;
     use arbitrary::Unstructured;
     use commonware_consensus_fuzz_core::{
-        DEFAULT_MAILBOX_SIZE, FUZZ_RUNTIME_TIMEOUT_FLOOR, HANDOFF_DECISIONS,
+        DEFAULT_MAILBOX_SIZE, FUZZ_RUNTIME_TIMEOUT_FLOOR, HANDOFF_DECISIONS, HarshFuzzInput,
         MAX_REQUIRED_CONTAINERS, MAX_TERM_LENGTH, MIN_REQUIRED_CONTAINERS, NAMESPACE,
         QUIET_PAIR_MIN_CONTAINERS, fuzz_runtime_timeout, strategy::StrategyChoice,
     };
@@ -4365,6 +4367,7 @@ mod tests {
 
     fn audit_input() -> FuzzInput {
         FuzzInput {
+            tape: Vec::new(),
             raw_bytes: 0u64.to_be_bytes().to_vec(),
             required_containers: MIN_REQUIRED_CONTAINERS,
             term_length: TermLength::ONE,
@@ -4381,6 +4384,13 @@ mod tests {
             block_filter: BlockFilterChoice::None,
             reporting: ReporterWiring::Solo,
         }
+    }
+
+    /// The input `bytes` decode to under the harsh polarity.
+    fn harsh_input(bytes: &[u8]) -> FuzzInput {
+        <HarshFuzzInput as arbitrary::Arbitrary>::arbitrary(&mut Unstructured::new(bytes))
+            .unwrap()
+            .0
     }
 
     /// A quiet input with term length 5, optimistic views 2 and the slow-pair bit.
@@ -4457,35 +4467,50 @@ mod tests {
 
     #[test]
     fn configuration_draw_selects_the_quiet_pair_band() {
-        let empty =
-            <FuzzInput as arbitrary::Arbitrary>::arbitrary(&mut Unstructured::new(&[])).unwrap();
-        assert_eq!(empty.configuration, N4F1C3);
-        for b in 0..=255u8 {
-            let bytes = [0, b];
-            let input =
-                <FuzzInput as arbitrary::Arbitrary>::arbitrary(&mut Unstructured::new(&bytes))
-                    .unwrap();
-            match b % 100 {
-                85..=94 => {
-                    assert_eq!(input.configuration, N4F0C4, "byte {b}");
-                    assert_eq!(input.partition, Partition::Connected, "byte {b}");
-                    assert!(matches!(input.certify, CertifyChoice::Always), "byte {b}");
-                    assert!(input.heterogeneous_optimism, "byte {b}");
-                    assert!(input.optimistic_views.get() >= 1, "byte {b}");
-                    assert!(
-                        input.required_containers >= QUIET_PAIR_MIN_CONTAINERS,
-                        "byte {b}"
-                    );
-                    if input.term_length.get() == 1 {
-                        assert_eq!(input.handoff, Handoff::Vote(()), "byte {b}");
+        fn mild(bytes: &[u8]) -> FuzzInput {
+            <FuzzInput as arbitrary::Arbitrary>::arbitrary(&mut Unstructured::new(bytes)).unwrap()
+        }
+        for decode in [mild as fn(&[u8]) -> FuzzInput, harsh_input] {
+            assert_eq!(decode(&[]).configuration, N4F1C3);
+            // The five draws before the partition take their low end. The
+            // partition byte and every byte after the configuration take each
+            // end in turn, so under either polarity some input starts from an
+            // adaptive partition, some from a failing certifier and some from
+            // a withheld block.
+            for (partition, tail) in [(0, 0), (0, u8::MAX), (u8::MAX, 0), (u8::MAX, u8::MAX)] {
+                for b in 0..=u8::MAX {
+                    let mut bytes = [tail; 32];
+                    bytes[..5].fill(0);
+                    bytes[5] = partition;
+                    bytes[6] = b;
+                    let input = decode(&bytes);
+                    // The draw scales its byte to a percentile.
+                    match u32::from(b) * 100 / 256 {
+                        90..=94 => {
+                            assert_eq!(input.configuration, N4F0C4, "byte {b}");
+                            assert_eq!(input.partition, Partition::Connected, "byte {b}");
+                            assert_eq!(input.certify, CertifyChoice::Always, "byte {b}");
+                            assert_eq!(input.block_filter, BlockFilterChoice::None, "byte {b}");
+                            assert!(input.heterogeneous_optimism, "byte {b}");
+                            assert!(input.optimistic_views.get() >= 1, "byte {b}");
+                            assert!(
+                                input.required_containers >= QUIET_PAIR_MIN_CONTAINERS,
+                                "byte {b}"
+                            );
+                            if input.term_length.get() == 1 {
+                                assert_eq!(input.handoff, Handoff::Vote(()), "byte {b}");
+                            }
+                            assert!(quiet_run(&input, false) && slow_pair(&input, false));
+                        }
+                        95..=99 => {
+                            assert_eq!(input.configuration, N4F0C4, "byte {b}");
+                            // The plain band keeps the bit its byte, the first of
+                            // the tail, gives.
+                            assert_eq!(input.heterogeneous_optimism, tail == u8::MAX, "byte {b}");
+                        }
+                        _ => assert_eq!(input.configuration, N4F1C3, "byte {b}"),
                     }
-                    assert!(quiet_run(&input, false) && slow_pair(&input, false));
                 }
-                95..=99 => {
-                    assert_eq!(input.configuration, N4F0C4, "byte {b}");
-                    assert!(!input.heterogeneous_optimism, "byte {b}");
-                }
-                _ => assert_eq!(input.configuration, N4F1C3, "byte {b}"),
             }
         }
     }
@@ -4541,7 +4566,7 @@ mod tests {
             partition: Partition::Static(SetPartition::n4(5)),
             ..test_input(SEED, 5, TermLength::ONE)
         };
-        let gst = gst_after(&input.raw_bytes);
+        let gst = gst_after(input.runtime_tape());
         HEALS.take();
         let _ = run_standard_once::<simplex::SimplexCertificateMock>(
             input.clone(),
@@ -5006,6 +5031,31 @@ mod tests {
         );
     }
 
+    /// With no Byzantine participant a run may withhold a block from any
+    /// participant, the first included.
+    #[test]
+    fn a_run_without_a_byzantine_participant_withholds_from_the_first_participant() {
+        standard(FuzzInput {
+            configuration: N4F0C4,
+            block_filter: BlockFilterChoice::DropRecipient {
+                view: View::new(1),
+                target_idx: 0,
+            },
+            ..test_input(SEED, 5, TermLength::ONE)
+        });
+    }
+
+    /// The root of the harsh polarity and short inputs near it run a
+    /// Standard run to its end.
+    #[test]
+    fn harsh_short_inputs_run_to_the_end() {
+        for bytes in [&[][..], &[9], &[9, 2, 0, 0]] {
+            let input = harsh_input(bytes);
+            assert_eq!(input.partition, Partition::Adaptive(Vec::new()));
+            standard(input);
+        }
+    }
+
     #[test]
     fn a_panic_prints_the_fault_summary_once() {
         let input = FuzzInput {
@@ -5146,9 +5196,9 @@ mod tests {
                 partition: Partition::Static(SetPartition::n4(5)),
                 ..test_input(seed, 5, TermLength::ONE)
             })
-            .find(|input| gst_after(&input.raw_bytes) < SIMPLEX_GST_MAX)
+            .find(|input| gst_after(input.runtime_tape()) < SIMPLEX_GST_MAX)
             .expect("a GST before the end of the Simplex GST window");
-        let gst = gst_after(&input.raw_bytes);
+        let gst = gst_after(input.runtime_tape());
         let held = clog::Clog {
             node: 2,
             dir: clog::Dir::Both,
@@ -5200,7 +5250,7 @@ mod tests {
             degraded_network: true,
             ..test_input(SEED, 400, TermLength::ONE)
         };
-        let gst = gst_after(&input.raw_bytes);
+        let gst = gst_after(input.runtime_tape());
         assert_eq!(gst_of(&input, false), Some(gst));
         assert_eq!(gst_of(&input, true), None, "a trusted continuation");
         HEALS.take();
@@ -5335,7 +5385,7 @@ mod tests {
             ..adaptive_input(3)
         };
         for (label, input) in [("static", static_cut), ("adaptive", adaptive_cut)] {
-            let gst = gst_after(&input.raw_bytes);
+            let gst = gst_after(input.runtime_tape());
             assert_eq!(gst_of(&input, false), Some(gst), "{label}");
             HEALS.take();
             let mut end = Duration::ZERO;
@@ -5430,7 +5480,7 @@ mod tests {
     #[test]
     fn adaptive_cut_stalled_before_gst_heals_at_gst_and_checks_post_gst_progress() {
         let input = adaptive_input(3);
-        let gst = gst_after(&input.raw_bytes);
+        let gst = gst_after(input.runtime_tape());
         HEALS.take();
         let mut end = Duration::ZERO;
         let summary = fault_summary_of(|| {
@@ -5770,12 +5820,27 @@ mod tests {
     #[cfg(feature = "mocks")]
     #[test]
     fn rejected_view_handoff_vote_is_exempt() {
-        let bytes = [
-            0x61, 0x00, 0x61, 0x00, 0x5c, 0x5c, 0x5c, 0x5c, 0x5c, 0x5c, 0x5c, 0x5c, 0x5c, 0x5c,
-        ];
-        let input =
-            <FuzzInput as arbitrary::Arbitrary>::arbitrary_take_rest(Unstructured::new(&bytes))
-                .unwrap();
+        let input = FuzzInput {
+            tape: Vec::new(),
+            raw_bytes: vec![0x5c],
+            required_containers: 8,
+            term_length: TermLength::ONE,
+            optimistic_views: ViewDelta::zero(),
+            heterogeneous_optimism: false,
+            handoff: Handoff::Vote(()),
+            degraded_network: false,
+            configuration: N4F1C3,
+            partition: Partition::Adaptive(Vec::new()),
+            strategy: StrategyChoice::SmallScope {
+                fault_rounds: 2,
+                fault_rounds_bound: 5,
+            },
+            mailbox_size: NZUsize!(4),
+            forwarding: ForwardPolicy::SilentLeader,
+            certify: CertifyChoice::Always,
+            block_filter: BlockFilterChoice::None,
+            reporting: ReporterWiring::EmptySlot,
+        };
         fuzz_audit::<simplex::SimplexCertificateMock>(input);
     }
 
@@ -5951,6 +6016,7 @@ mod tests {
 
     fn test_input(seed: u64, containers: u64, term_length: TermLength) -> FuzzInput {
         FuzzInput {
+            tape: Vec::new(),
             raw_bytes: seed.to_be_bytes().to_vec(),
             partition: Partition::Connected,
             configuration: N4F1C3,

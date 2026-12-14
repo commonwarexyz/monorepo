@@ -461,6 +461,7 @@ pub fn run_observed(input: FuzzInput, plant: Plant) -> (Report, Vec<Observed>) {
 /// every engine certifying, single-view terms, no lookahead.
 fn base_input(raw_bytes: Vec<u8>) -> commonware_consensus_fuzz_core::FuzzInput {
     commonware_consensus_fuzz_core::FuzzInput {
+        tape: Vec::new(),
         raw_bytes,
         required_containers: REQUIRED_CONTAINERS,
         term_length: TermLength::ONE,

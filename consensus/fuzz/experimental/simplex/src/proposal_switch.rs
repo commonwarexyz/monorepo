@@ -554,6 +554,7 @@ fn hex(digest: &[u8; 32]) -> String {
 /// participants on lossless links.
 fn base_input(raw_bytes: Vec<u8>) -> BaseInput {
     BaseInput {
+        tape: Vec::new(),
         raw_bytes,
         required_containers: 1,
         term_length: TermLength::ONE,

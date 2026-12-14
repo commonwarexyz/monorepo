@@ -95,6 +95,7 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_simplex_cert_mock_faulty_net`
 - `exp_simplex_cert_mock_flood`
 - `exp_simplex_cert_mock_gray_failure`
+- `exp_simplex_cert_mock_harsh`
 - `exp_simplex_cert_mock_hb`
 - `exp_simplex_cert_mock_hb_state_cov`
 - `exp_simplex_cert_mock_mallory`

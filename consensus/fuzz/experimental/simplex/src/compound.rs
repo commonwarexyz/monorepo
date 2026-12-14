@@ -137,7 +137,7 @@ pub(crate) fn prepare(
     let input = &envelope.inner;
     let n = input.configuration.n as usize;
     let gst = gst_of(input, false);
-    let slow_by = gst_after(&input.raw_bytes);
+    let slow_by = gst_after(input.runtime_tape());
     let temporary = |heal_by| Lifetime::Temporary { heal_by };
 
     let mut budget =
@@ -185,6 +185,7 @@ mod tests {
         tests::panic_without_progress_after_gst,
     };
     use arbitrary::{Arbitrary as _, Unstructured};
+    use commonware_consensus_fuzz_core::BlockFilterChoice;
     use commonware_utils::TestRng;
     use rand::Rng as _;
     use std::{collections::BTreeMap, panic};
@@ -205,13 +206,22 @@ mod tests {
         data
     }
 
-    /// Three decoded inputs that stack all three axes and check progress: two
-    /// adaptive cuts, and a connected input the cut axis cuts. Many connected
-    /// inputs the cut axis cuts hold nothing: they finalize nothing before
-    /// GST, so their clogs start at the onset gate's fallback, behind the cut.
-    /// The third input's clogs still hold.
-    fn pinned() -> [Vec<u8>; 3] {
-        [bytes(23, 64), bytes(30, 64), bytes(102, 64)]
+    /// Three inputs that stack all three axes and check progress: two with an
+    /// adaptive cut of their own, and a connected one the cut axis cuts.
+    fn pinned() -> [FaultEnvelope<FuzzInput>; 3] {
+        let adaptive = Partition::Adaptive(Vec::new());
+        [
+            (23, adaptive.clone()),
+            (30, adaptive),
+            (102, Partition::Connected),
+        ]
+        .map(|(seed, partition)| {
+            let mut envelope = decode(&bytes(seed, 64));
+            assert_eq!(envelope.axes.bits(), 7, "seed {seed}");
+            envelope.inner.partition = partition;
+            envelope.inner.block_filter = BlockFilterChoice::None;
+            envelope
+        })
     }
 
     #[test]
@@ -228,8 +238,9 @@ mod tests {
     /// and keeps an input's own cut.
     #[test]
     fn the_cut_axis_cuts_a_connected_input_only() {
-        let connected = decode(&bytes(31, 64));
-        assert!(connected.inner.partition.is_connected() && connected.axes.third());
+        let mut connected = decode(&bytes(31, 64));
+        connected.inner.partition = Partition::Connected;
+        assert!(connected.axes.third());
         let (cut, _) = prepare(connected);
         assert!(
             matches!(cut.inner.partition, Partition::Static(_)),
@@ -237,19 +248,19 @@ mod tests {
             cut.inner.partition
         );
 
-        let own = decode(&bytes(23, 64));
-        let partition = own.inner.partition.clone();
-        assert!(!partition.is_connected());
+        let mut own = decode(&bytes(31, 64));
+        let partition = Partition::Adaptive(Vec::new());
+        own.inner.partition = partition.clone();
         assert_eq!(prepare(own).0.inner.partition, partition);
     }
 
     /// The empty input and each pinned input run to the same report twice.
     #[test]
     fn a_compound_run_is_reproducible() {
-        for data in std::iter::once(Vec::new()).chain(pinned()) {
+        for envelope in std::iter::once(decode(&[])).chain(pinned()) {
             assert_eq!(
-                run(decode(&data), standard_run),
-                run(decode(&data), standard_run)
+                run(envelope.clone(), standard_run),
+                run(envelope, standard_run)
             );
         }
     }
@@ -258,8 +269,8 @@ mod tests {
     /// the budget's named panic, before any progress wait.
     #[test]
     fn an_unhealed_fault_stops_the_run_at_the_barrier() {
-        let [data, ..] = pinned();
-        let (envelope, mut budget) = prepare(decode(&data));
+        let [envelope, ..] = pinned();
+        let (envelope, mut budget) = prepare(envelope);
         let heal_by = gst_of(&envelope.inner, false).expect("a cut run has a GST");
         grant(
             &mut budget,
@@ -286,9 +297,9 @@ mod tests {
     /// progress panic, not the runtime timeout.
     #[test]
     fn a_compound_stall_after_gst_names_its_failure() {
-        let [data, ..] = pinned();
+        let [envelope, ..] = pinned();
         let message = panic_without_progress_after_gst(|| {
-            run(decode(&data), standard_run);
+            run(envelope, standard_run);
         });
         assert!(message.starts_with(NO_PROGRESS_AFTER_GST), "{message}");
     }
@@ -299,13 +310,14 @@ mod tests {
     /// not count. A stall after the heal fails with the named panic.
     #[test]
     fn a_connected_run_measures_from_its_last_heal() {
-        let data = bytes(0, 64);
-        let envelope = decode(&data);
+        let mut envelope = decode(&bytes(0, 64));
         assert_eq!(envelope.axes, Axes::new(Axes::CLOG));
-        assert_eq!(envelope.inner.partition, Partition::Connected);
+        envelope.inner.partition = Partition::Connected;
+        envelope.inner.block_filter = BlockFilterChoice::None;
+        envelope.inner.degraded_network = false;
         let required = envelope.inner.required_containers;
         crate::tests::HEALS.with_borrow_mut(Vec::clear);
-        let report = run(envelope, standard_run);
+        let report = run(envelope.clone(), standard_run);
         let heals = crate::tests::HEALS.with_borrow_mut(std::mem::take);
         assert!(report.held > 0 && !report.cut, "{report}");
         assert_eq!(report.budget.phase(), Phase::MeasuredProgress, "{report}");
@@ -315,7 +327,7 @@ mod tests {
         );
 
         let message = panic_without_progress_after_gst(|| {
-            run(decode(&data), standard_run);
+            run(envelope, standard_run);
         });
         assert!(
             message.starts_with(NO_PROGRESS) && !message.starts_with(NO_PROGRESS_AFTER_GST),
