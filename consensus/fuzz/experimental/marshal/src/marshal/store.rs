@@ -57,7 +57,7 @@ use commonware_storage::{
     archive::{Identifier as ArchiveIdentifier, prunable},
     translator::EightCap,
 };
-use commonware_utils::{FuzzRng, NZU64, NZUsize, non_empty, vec::NonEmptyVec};
+use commonware_utils::{FuzzRng, NZU64, NZUsize, non_empty, sync::Mutex, vec::NonEmptyVec};
 use futures::StreamExt as _;
 use rand::RngExt as _;
 use std::{
@@ -84,6 +84,10 @@ type StoreResolver = RecordingResolver<SimplexCertificateMock>;
 struct StoreApplication {
     inner: Application<B>,
     hold: Arc<AtomicBool>,
+    /// Blocks at or above this height never reach `inner`; their updates stay
+    /// in `withheld`, so their acknowledgements never complete.
+    withhold_from: Option<Height>,
+    withheld: Arc<Mutex<Vec<Update<B>>>>,
 }
 
 impl Default for StoreApplication {
@@ -91,6 +95,8 @@ impl Default for StoreApplication {
         Self {
             inner: Application::manual_ack(),
             hold: Arc::new(AtomicBool::new(false)),
+            withhold_from: None,
+            withheld: Arc::default(),
         }
     }
 }
@@ -106,6 +112,14 @@ impl Reporter for StoreApplication {
     type Activity = Update<B>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
+        if let Update::Block(block, _) = &activity
+            && self
+                .withhold_from
+                .is_some_and(|from| block.height() >= from)
+        {
+            self.withheld.lock().push(activity);
+            return Feedback::Ok;
+        }
         let block = matches!(activity, Update::Block(..));
         let feedback = self.inner.report(activity);
         if block && !self.hold.load(Ordering::Relaxed) {
@@ -130,6 +144,7 @@ async fn setup_prunable_validator_cert_mock(
     partition_prefix: &str,
     page_cache: CacheRef,
     unbuffered: bool,
+    withhold_from: Option<Height>,
 ) -> (
     Mailbox<CertScheme, StoreVariant>,
     buffered::Mailbox<K, B>,
@@ -227,7 +242,10 @@ async fn setup_prunable_validator_cert_mock(
         config,
     )
     .await;
-    let application = StoreApplication::default();
+    let application = StoreApplication {
+        withhold_from,
+        ..StoreApplication::default()
+    };
     let handle = if unbuffered {
         actor.start_unbuffered(application.clone(), (receiver, resolver.clone()))
     } else {
@@ -932,6 +950,10 @@ pub(crate) struct StoreHooks {
     /// Before each restart's checks, records a delivery of this height with
     /// this digest, as if the application had been handed it.
     pub(crate) forge_delivery: Option<(Height, D)>,
+    /// Withholds blocks at or above this height from the application without
+    /// acknowledging them, so the actor waits on an acknowledgement the
+    /// application does not show: a stall SF-1 must report.
+    pub(crate) withhold_from: Option<Height>,
 }
 
 /// How an `Ancestry` walk ended.
@@ -1047,11 +1069,14 @@ impl StoreTrace {
 /// Crypto: `SimplexCertificateMock`. Marshal: standard, store driven directly
 /// below the wrapper, buffered or unbuffered from fuzz input. Cluster: single
 /// validator, prunable archives. Liveness: only SF-1, checked in
-/// `ReportFinalization`: when every floor set since the last restart is at or
-/// below the reported round, the application holds no block, the reported block
-/// is local at or below the processed height and the next block is stored, a
-/// block must reach the application, or the processed height must rise, within
-/// `DISPATCH_STEPS` settle periods; otherwise it panics with `SF-1 violated:`.
+/// `ReportFinalization`: when a floor was set since the last restart and every
+/// such floor is at or below the reported round, the application holds no
+/// block, the reported block is local at or below the processed height and the
+/// next block is stored at or below the tip the actor reported to the
+/// application, a block above the processed height must reach the application,
+/// or the processed height must rise, within `DISPATCH_STEPS` settle periods;
+/// otherwise it panics with `SF-1 violated:`. An actor that stores a
+/// finalization without reporting its tip is not checked.
 /// App: the marshal mock, acknowledging each block on delivery unless the input
 /// holds acknowledgements (`HoldAcks`, `AckBlocks`).
 pub fn fuzz_marshal_actor_store(input: MarshalActorStoreInput) {
@@ -1184,6 +1209,7 @@ async fn store_phase(
             &partition_prefix,
             page_cache.clone(),
             unbuffered,
+            hooks.withhold_from,
         )
         .await;
         let mut application = setup.2;
@@ -1275,10 +1301,15 @@ async fn store_phase(
                     let block = &canonical[block_index(block_idx)];
                     let finalization = finalizations[block_index(block_idx)].clone();
                     let view = finalization.round().view();
-                    // The actor owes the application the next block when every floor
-                    // set since the last restart is at or below this round, the
-                    // application holds no block, the reported block is local at or
-                    // below the processed height, and the next block is stored.
+                    // The actor owes the application the next block when a floor was
+                    // set since the last restart and every such floor is at or below
+                    // this round, the application holds no block, the reported block is
+                    // local at or below the processed height, and the next block is
+                    // stored at or below the tip the actor reported to the application.
+                    // An actor that stores a finalization but never reports the higher
+                    // tip stalls unseen here. The actor runs on during the queries, so
+                    // the application is read again after them, with no await before
+                    // the report.
                     let mut owed = None;
                     if newest_floor.is_some_and(|floor| floor <= view)
                         && application.inner.pending_ack_heights().is_empty()
@@ -1290,6 +1321,11 @@ async fn store_phase(
                         if block.height() <= processed
                             && mailbox.get_block(&block.digest()).await.is_some()
                             && mailbox.get_block(processed.next()).await.is_some()
+                            && application
+                                .inner
+                                .tip()
+                                .is_some_and(|(tip, _)| tip >= processed.next())
+                            && application.inner.pending_ack_heights().is_empty()
                         {
                             owed = Some((processed, application.inner.delivered().len()));
                         }
@@ -1305,7 +1341,14 @@ async fn store_phase(
                                 .processed(&mailbox)
                                 .await
                                 .unwrap_or_else(Height::zero);
-                            if now > processed || application.inner.delivered().len() > delivered {
+                            if now > processed
+                                || application
+                                    .inner
+                                    .delivered()
+                                    .iter()
+                                    .skip(delivered)
+                                    .any(|(height, _)| *height > processed)
+                            {
                                 resumed = true;
                                 break;
                             }
@@ -1591,6 +1634,7 @@ async fn store_phase(
                         &partition_prefix,
                         page_cache.clone(),
                         unbuffered,
+                        hooks.withhold_from,
                     )
                     .await;
                     application = setup.2;
@@ -2621,17 +2665,113 @@ mod tests {
         }
     }
 
-    /// Bursts keep the actor busy past the settle period, so `Restart` has to
-    /// stop it before reopening its archives. The burst sizes are the ones from
-    /// the campaign input that reopened them while the actor was still alive.
-    #[test]
-    fn restart_stops_a_busy_actor() {
+    /// The forced script, then `extra`.
+    fn after_forced(extra: impl IntoIterator<Item = StoreOp>) -> Vec<StoreOp> {
         let bytes = [0u8; 64];
         let mut unstructured = arbitrary::Unstructured::new(&bytes);
         let mut ops = MarshalActorStoreInput::arbitrary(&mut unstructured)
             .unwrap()
             .ops;
-        ops.extend([
+        ops.extend(extra);
+        ops
+    }
+
+    /// The owed height of `sf1_owed_ops`.
+    const SF1_OWED: Height = Height::new(14);
+
+    /// Heights 2 to 13 delivered as finalized, then acknowledged in one cascade;
+    /// a prune removes the anchor of a later floor, so that floor waits. The last
+    /// report raises the round floor over it: SF-1 arms with height 14 owed, and
+    /// the release delivers it.
+    fn sf1_owed_ops() -> Vec<StoreOp> {
+        let mut extra = vec![
+            StoreOp::HoldAcks { hold: true },
+            StoreOp::SeedBlock { block_idx: 14 },
+            StoreOp::ReportFinalization { block_idx: 14 },
+        ];
+        for block_idx in 1..=12 {
+            extra.push(StoreOp::Subscribe {
+                block_idx,
+                by_digest: false,
+            });
+            extra.push(StoreOp::DeliverBlock {
+                block_idx,
+                annotation: DeliverAnnotation::Finalized,
+            });
+        }
+        extra.extend([
+            StoreOp::SeedBlock { block_idx: 13 },
+            StoreOp::ObserveApplication,
+            StoreOp::HoldAcks { hold: false },
+            StoreOp::Prune {
+                block_idx: 12,
+                clamp: false,
+            },
+            StoreOp::ReportFinalization { block_idx: 13 },
+            StoreOp::SetFloor {
+                block_idx: 8,
+                late_round: false,
+            },
+            StoreOp::ReportFinalization { block_idx: 12 },
+        ]);
+        after_forced(extra)
+    }
+
+    /// SF-1 owes nothing above the tip: a block delivered as finalized without
+    /// its finalization waits at the next height, and the actor rightly holds
+    /// it. The owed script runs too, with nothing withheld.
+    #[test]
+    fn sf1_owes_no_block_above_the_finalized_tip() {
+        let above_tip = after_forced([
+            StoreOp::Subscribe {
+                block_idx: 1,
+                by_digest: false,
+            },
+            StoreOp::DeliverBlock {
+                block_idx: 1,
+                annotation: DeliverAnnotation::Finalized,
+            },
+            StoreOp::SetFloor {
+                block_idx: 0,
+                late_round: false,
+            },
+            StoreOp::ReportFinalization { block_idx: 0 },
+        ]);
+        for ops in [above_tip, sf1_owed_ops()] {
+            for unbuffered in [false, true] {
+                fuzz_marshal_actor_store(MarshalActorStoreInput {
+                    raw_bytes: vec![0],
+                    ops: ops.clone(),
+                    unbuffered,
+                });
+            }
+        }
+    }
+
+    /// Planted stall: the owed script, with the owed block withheld from the
+    /// application.
+    #[test]
+    #[should_panic(expected = "SF-1 violated")]
+    fn sf1_reports_a_withheld_block() {
+        let _ = run_store(
+            MarshalActorStoreInput {
+                raw_bytes: vec![0],
+                ops: sf1_owed_ops(),
+                unbuffered: false,
+            },
+            &StoreHooks {
+                withhold_from: Some(SF1_OWED),
+                ..StoreHooks::default()
+            },
+        );
+    }
+
+    /// Bursts keep the actor busy past the settle period, so `Restart` has to
+    /// stop it before reopening its archives. The burst sizes are the ones from
+    /// the campaign input that reopened them while the actor was still alive.
+    #[test]
+    fn restart_stops_a_busy_actor() {
+        let ops = after_forced([
             StoreOp::MessageBurst {
                 block_idx: 2,
                 count: 13,
