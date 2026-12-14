@@ -7,7 +7,7 @@ use core::arch::{
     asm,
 };
 
-/// Native Armv9 execution token with 16 byte, four u32, and two u64 lanes.
+/// Native Armv9 execution token with 16 byte, eight u16, four u32, and two u64 lanes.
 ///
 /// This profile includes NEON and SHA2 with fixed 128-bit logical vectors.
 /// It does not expose scalable SVE vectors.
@@ -172,6 +172,8 @@ impl Simd for NativeArmV9 {
 
     type U8 = <NativeNeon as Simd>::U8;
     const U8_LANES: usize = 16;
+    type U16 = <NativeNeon as Simd>::U16;
+    const U16_LANES: usize = 8;
     type U32 = <NativeNeon as Simd>::U32;
     const U32_LANES: usize = 4;
     type U64 = <NativeNeon as Simd>::U64;
@@ -320,6 +322,71 @@ impl Simd for NativeArmV9 {
     }
 
     #[inline]
+    fn u16_load(self, input: &[u16]) -> Self::U16 {
+        self.0.u16_load(input)
+    }
+
+    #[inline]
+    fn u16_store(self, value: Self::U16, output: &mut [u16]) {
+        self.0.u16_store(value, output)
+    }
+
+    #[inline]
+    fn u16_splat(self, value: u16) -> Self::U16 {
+        self.0.u16_splat(value)
+    }
+
+    #[inline]
+    fn u16_add(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+        self.0.u16_add(a, b)
+    }
+
+    #[inline]
+    fn u16_sub(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+        self.0.u16_sub(a, b)
+    }
+
+    #[inline]
+    fn u16_mul(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+        self.0.u16_mul(a, b)
+    }
+
+    #[inline]
+    fn u16_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+        self.0.u16_mul_high(a, b)
+    }
+
+    #[inline]
+    fn u16_mul_add_pairs(self, a: Self::U16, b: Self::U16) -> Self::U32 {
+        self.0.u16_mul_add_pairs(a, b)
+    }
+
+    #[inline]
+    fn u16_min(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+        self.0.u16_min(a, b)
+    }
+
+    #[inline]
+    fn u16_and(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+        self.0.u16_and(a, b)
+    }
+
+    #[inline]
+    fn u16_xor(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+        self.0.u16_xor(a, b)
+    }
+
+    #[inline]
+    fn u16_shl<const N: u32>(self, value: Self::U16) -> Self::U16 {
+        self.0.u16_shl::<N>(value)
+    }
+
+    #[inline]
+    fn u16_shr<const N: u32>(self, value: Self::U16) -> Self::U16 {
+        self.0.u16_shr::<N>(value)
+    }
+
+    #[inline]
     fn u32_load(self, input: &[u32]) -> Self::U32 {
         self.0.u32_load(input)
     }
@@ -377,6 +444,31 @@ impl Simd for NativeArmV9 {
     #[inline]
     fn u32_select(self, mask: Self::U32, a: Self::U32, b: Self::U32) -> Self::U32 {
         self.0.u32_select(mask, a, b)
+    }
+
+    #[inline]
+    fn u32_mul(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        self.0.u32_mul(a, b)
+    }
+
+    #[inline]
+    fn u32_mul_even(self, a: Self::U32, b: Self::U32) -> Self::U64 {
+        self.0.u32_mul_even(a, b)
+    }
+
+    #[inline]
+    fn u32_mul_odd(self, a: Self::U32, b: Self::U32) -> Self::U64 {
+        self.0.u32_mul_odd(a, b)
+    }
+
+    #[inline]
+    fn u32_min(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        self.0.u32_min(a, b)
+    }
+
+    #[inline]
+    fn u32_max(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        self.0.u32_max(a, b)
     }
 
     #[inline]
@@ -475,6 +567,26 @@ impl Simd for NativeArmV9 {
     }
 
     #[inline]
+    fn u8_as_u16(self, value: Self::U8) -> Self::U16 {
+        self.0.u8_as_u16(value)
+    }
+
+    #[inline]
+    fn u16_as_u8(self, value: Self::U16) -> Self::U8 {
+        self.0.u16_as_u8(value)
+    }
+
+    #[inline]
+    fn u16_as_u32(self, value: Self::U16) -> Self::U32 {
+        self.0.u16_as_u32(value)
+    }
+
+    #[inline]
+    fn u32_as_u16(self, value: Self::U32) -> Self::U16 {
+        self.0.u32_as_u16(value)
+    }
+
+    #[inline]
     fn u8_as_u32(self, value: Self::U8) -> Self::U32 {
         self.0.u8_as_u32(value)
     }
@@ -530,7 +642,6 @@ impl Neon for NativeArmV9 {
         self.0.sha256_su1(a, b, c)
     }
 
-    type U16 = <NativeNeon as Neon>::U16;
     type U32Half = <NativeNeon as Neon>::U32Half;
 
     #[inline]
@@ -549,23 +660,13 @@ impl Neon for NativeArmV9 {
     }
 
     #[inline]
-    fn u16_xor(self, a: Self::U16, b: Self::U16) -> Self::U16 {
-        self.0.u16_xor(a, b)
-    }
-
-    #[inline]
-    fn u16_shl<const N: u32>(self, value: Self::U16) -> Self::U16 {
-        self.0.u16_shl::<N>(value)
-    }
-
-    #[inline]
-    fn u16_shr<const N: u32>(self, value: Self::U16) -> Self::U16 {
-        self.0.u16_shr::<N>(value)
-    }
-
-    #[inline]
     fn u16_narrow_pair(self, low: Self::U16, high: Self::U16) -> Self::U8 {
         self.0.u16_narrow_pair(low, high)
+    }
+
+    #[inline]
+    fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
+        self.0.u16_doubling_mul_high(a, b)
     }
 
     #[inline]
@@ -596,6 +697,11 @@ impl Neon for NativeArmV9 {
     #[inline]
     fn u32_widen_madd(self, acc: Self::U64, a: Self::U32Half, b: Self::U32Half) -> Self::U64 {
         self.0.u32_widen_madd(acc, a, b)
+    }
+
+    #[inline]
+    fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        self.0.u32_doubling_mul_high(a, b)
     }
 }
 

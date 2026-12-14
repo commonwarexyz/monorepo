@@ -44,7 +44,7 @@ pub enum MailboxMessage<S: Scheme, D: Digest> {
         /// The certificate that is needed.
         kind: Kind,
         /// When set, the resolver queries only this peer.
-        target: Option<S::PublicKey>,
+        target: Option<S::Name>,
     },
     /// The voter finished replaying its journal, so every recovered
     /// certificate precedes this message and background repair may begin.
@@ -288,7 +288,7 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
         proposal: View,
         view: View,
         kind: Kind,
-        target: Option<S::PublicKey>,
+        target: Option<S::Name>,
     ) {
         let _ = self.sender.enqueue(MailboxMessage::Resolve {
             span: info_span!(
@@ -438,12 +438,14 @@ mod tests {
         types::{Epoch, Round},
     };
     use commonware_actor::mailbox::Policy;
-    use commonware_cryptography::{certificate::mocks::Fixture, sha256::Digest as Sha256Digest};
+    use commonware_cryptography::{
+        certificate::mocks::Fixture, ed25519::PublicKey, sha256::Digest as Sha256Digest,
+    };
     use commonware_parallel::Sequential;
     use commonware_utils::{non_empty, test_rng};
     use std::collections::VecDeque;
 
-    type TestScheme = ed25519::Scheme;
+    type TestScheme = ed25519::Scheme<PublicKey>;
     const EPOCH: Epoch = Epoch::new(1);
 
     fn fixture() -> (Vec<TestScheme>, TestScheme) {

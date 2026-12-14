@@ -10,7 +10,7 @@ use crate::{
             Identifier,
             ancestry::{AncestorStream, Ancestry, BlockProvider},
         },
-        types::{Activity, Finalization, Notarization},
+        types::{Activity, CertificateActivity, Finalization, Notarization},
     },
     types::{Height, Round},
 };
@@ -18,13 +18,16 @@ use commonware_actor::{
     Feedback,
     mailbox::{Overflow, Policy, Sender},
 };
-use commonware_cryptography::{Digestible, certificate::Scheme};
+use commonware_cryptography::{
+    Digestible,
+    certificate::{Roster, Scheme, Verifier},
+};
 use commonware_p2p::Recipients;
 use commonware_runtime::{
     Clock, Handle,
     telemetry::{metrics::histogram::Timed, traces::TracedExt as _},
 };
-use commonware_utils::{channel::oneshot, vec::NonEmptyVec};
+use commonware_utils::{Array, channel::oneshot, vec::NonEmptyVec};
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     num::NonZeroUsize,
@@ -39,7 +42,7 @@ use tracing::{Span, info_span};
 ///
 /// These messages are sent from the consensus engine and other parts of the
 /// system to drive the state of the marshal.
-pub(crate) enum Message<S: Scheme, V: Variant> {
+pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
     /// A request to retrieve the `(height, digest)` of a block by its identifier.
     /// The block must be finalized; returns `None` if the block is not finalized.
     GetInfo {
@@ -108,7 +111,7 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The height of the finalization to fetch.
         height: Height,
         /// Target peers to fetch from. Added to any existing targets for this height.
-        targets: NonEmptyVec<S::PublicKey>,
+        targets: NonEmptyVec<N>,
     },
     /// A request to subscribe to a block by its digest.
     SubscribeByDigest {
@@ -162,7 +165,7 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The commitment of the block to forward.
         commitment: V::Commitment,
         /// The recipients to forward the block to.
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<N>,
     },
     /// A request to broadcast a locally proposed block and persist it.
     Proposed {
@@ -173,7 +176,7 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The proposed block.
         block: V::Block,
         /// The recipients to broadcast the block to.
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<N>,
         /// A channel sent once the block sync has started.
         ack: oneshot::Sender<Handle<()>>,
     },
@@ -186,7 +189,7 @@ pub(crate) enum Message<S: Scheme, V: Variant> {
         /// The candidate block.
         block: V::Block,
         /// The recipients to broadcast the block to.
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<N>,
     },
     /// A notification that a block reached the verify stage. Persisting it
     /// does not imply application validity.
@@ -336,7 +339,7 @@ pub enum CommitmentFallback {
     },
 }
 
-impl<S: Scheme, V: Variant> Message<S, V> {
+impl<S: Verifier, V: Variant, N: Array> Message<S, V, N> {
     /// Returns the span carried with this message.
     pub(crate) const fn span(&self) -> &Span {
         match self {
@@ -457,21 +460,21 @@ impl<S: Scheme, V: Variant> Message<S, V> {
     }
 }
 
-pub(crate) struct Pending<S: Scheme, V: Variant> {
+pub(crate) struct Pending<S: Verifier, V: Variant, N: Array> {
     /// Highest floor round in overflow, with the guard that orders later reads.
     floor: Option<(Span, Finalization<S, V::Commitment>, RemovalGuard)>,
     /// Highest prune height in overflow, with the guard that orders later reads.
     prune: Option<(Span, Height, RemovalGuard)>,
-    hints: BTreeMap<Height, (Span, NonEmptyVec<S::PublicKey>)>,
-    messages: VecDeque<PendingMessage<S, V>>,
+    hints: BTreeMap<Height, (Span, NonEmptyVec<N>)>,
+    messages: VecDeque<PendingMessage<S, V, N>>,
 }
 
-enum PendingMessage<S: Scheme, V: Variant> {
-    Message(Message<S, V>),
+enum PendingMessage<S: Verifier, V: Variant, N: Array> {
+    Message(Message<S, V, N>),
     HintFinalized(Height),
 }
 
-impl<S: Scheme, V: Variant> Default for Pending<S, V> {
+impl<S: Verifier, V: Variant, N: Array> Default for Pending<S, V, N> {
     fn default() -> Self {
         Self {
             floor: None,
@@ -482,7 +485,7 @@ impl<S: Scheme, V: Variant> Default for Pending<S, V> {
     }
 }
 
-impl<S: Scheme, V: Variant> Pending<S, V> {
+impl<S: Verifier, V: Variant, N: Array> Pending<S, V, N> {
     // Only prune advances are usable for height staleness checks. A pending
     // floor finalization does not carry the block height until the block is decoded.
     fn height(&self) -> Option<Height> {
@@ -532,10 +535,7 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
         self.retain();
     }
 
-    fn extend_hint_targets(
-        pending: &mut NonEmptyVec<S::PublicKey>,
-        targets: NonEmptyVec<S::PublicKey>,
-    ) {
+    fn extend_hint_targets(pending: &mut NonEmptyVec<N>, targets: NonEmptyVec<N>) {
         for target in targets {
             if !pending.contains(&target) {
                 pending.push(target);
@@ -543,7 +543,7 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
         }
     }
 
-    fn hint_finalized(&mut self, span: Span, height: Height, targets: NonEmptyVec<S::PublicKey>) {
+    fn hint_finalized(&mut self, span: Span, height: Height, targets: NonEmptyVec<N>) {
         // The finalized height is already covered by the floor or prune point.
         let current = self.height();
         if current.is_some_and(|current| height <= current) {
@@ -562,7 +562,7 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
         }
     }
 
-    fn restore_hint(&mut self, span: Span, height: Height, targets: NonEmptyVec<S::PublicKey>) {
+    fn restore_hint(&mut self, span: Span, height: Height, targets: NonEmptyVec<N>) {
         match self.hints.entry(height) {
             Entry::Vacant(entry) => {
                 entry.insert((span, targets));
@@ -575,9 +575,9 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
             .push_front(PendingMessage::HintFinalized(height));
     }
 
-    fn drain_one<F>(&mut self, message: Message<S, V>, push: &mut F) -> bool
+    fn drain_one<F>(&mut self, message: Message<S, V, N>, push: &mut F) -> bool
     where
-        F: FnMut(Message<S, V>) -> Option<Message<S, V>>,
+        F: FnMut(Message<S, V, N>) -> Option<Message<S, V, N>>,
     {
         // Receiver accepted; the message is consumed
         let Some(message) = push(message) else {
@@ -607,7 +607,7 @@ impl<S: Scheme, V: Variant> Pending<S, V> {
     }
 }
 
-impl<S: Scheme, V: Variant> Overflow<Message<S, V>> for Pending<S, V> {
+impl<S: Verifier, V: Variant, N: Array> Overflow<Message<S, V, N>> for Pending<S, V, N> {
     fn is_empty(&self) -> bool {
         self.floor.is_none()
             && self.prune.is_none()
@@ -617,7 +617,7 @@ impl<S: Scheme, V: Variant> Overflow<Message<S, V>> for Pending<S, V> {
 
     fn drain<F>(&mut self, mut push: F)
     where
-        F: FnMut(Message<S, V>) -> Option<Message<S, V>>,
+        F: FnMut(Message<S, V, N>) -> Option<Message<S, V, N>>,
     {
         // Drain floor and prune first so the actor advances its floor before
         // it sees the height-bounded reads that follow
@@ -677,8 +677,8 @@ impl<S: Scheme, V: Variant> Overflow<Message<S, V>> for Pending<S, V> {
 
 /// Coalesces `HintFinalized`, `SetFloor`, and `Prune`. Other overflowed messages
 /// retain FIFO order.
-impl<S: Scheme, V: Variant> Policy for Message<S, V> {
-    type Overflow = Pending<S, V>;
+impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
+    type Overflow = Pending<S, V, N>;
 
     fn handle(overflow: &mut Self::Overflow, message: Self) {
         // A closed responder cannot be served
@@ -766,18 +766,71 @@ impl Drop for RemovalGuard {
 /// does not wait for messages sent before it. A miss goes through the actor, behind the
 /// messages already sent. Buffered writes can be read before they are durable.
 /// [`Update::Block`](crate::simplex::marshal::Update::Block) signals durable block delivery.
+///
+/// # Peers
+///
+/// `N` names the peers of marshal's network, as its [`Buffer`](super::Buffer) and resolver do. It
+/// defaults to the participant name of a [`Roster`], and a caller states another peer type by
+/// naming the last type argument. A verifier that only verifies names no one, so a mailbox on
+/// it always states `N`:
+///
+/// ```text
+///   Mailbox<Scheme, V>                            N = <Scheme as Roster>::Name
+///   Mailbox<Scheme, V, PeerKey>                   N = PeerKey
+///   Mailbox<CertificateVerifier, V, PublicKey>    N = PublicKey
+/// ```
+///
+/// ```
+/// # use commonware_consensus::{
+/// #     Block,
+/// #     simplex::{
+/// #         marshal::{core::Mailbox, standard::Standard},
+/// #         scheme::bls12381_threshold::vrf::{CertificateVerifier, Scheme},
+/// #     },
+/// # };
+/// # use commonware_codec::Codec;
+/// # use commonware_cryptography::{
+/// #     bls12381::{self, primitives::variant::MinSig},
+/// #     ed25519::PublicKey,
+/// # };
+/// # type PeerKey = bls12381::PublicKey;
+/// fn on_scheme<B: Block + Codec>(_: Mailbox<Scheme<PublicKey, MinSig>, Standard<B>>) {}
+/// fn on_scheme_with_other_peers<B: Block + Codec>(
+///     _: Mailbox<Scheme<PublicKey, MinSig>, Standard<B>, PeerKey>,
+/// ) {
+/// }
+/// fn on_group_key<B: Block + Codec>(
+///     _: Mailbox<CertificateVerifier<MinSig>, Standard<B>, PublicKey>,
+/// ) {
+/// }
+/// ```
+///
+/// A mailbox on a verifier that only verifies does not compile without `N`:
+///
+/// ```compile_fail,E0277
+/// # use commonware_consensus::{
+/// #     Block,
+/// #     simplex::{
+/// #         marshal::{core::Mailbox, standard::Standard},
+/// #         scheme::bls12381_threshold::vrf::CertificateVerifier,
+/// #     },
+/// # };
+/// # use commonware_codec::Codec;
+/// # use commonware_cryptography::bls12381::primitives::variant::MinSig;
+/// fn on_group_key<B: Block + Codec>(_: Mailbox<CertificateVerifier<MinSig>, Standard<B>>) {}
+/// ```
 #[derive(Clone)]
-pub struct Mailbox<S: Scheme, V: Variant> {
-    sender: Sender<Message<S, V>>,
+pub struct Mailbox<S: Verifier, V: Variant, N: Array = <S as Roster>::Name> {
+    sender: Sender<Message<S, V, N>>,
     max_pending_acks: usize,
     /// Tries the finalized archives before enqueueing a height lookup.
     local_reads: LocalReads<S, V>,
 }
 
-impl<S: Scheme, V: Variant> Mailbox<S, V> {
+impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// Creates a new mailbox.
     pub(crate) const fn new(
-        sender: Sender<Message<S, V>>,
+        sender: Sender<Message<S, V, N>>,
         max_pending_acks: NonZeroUsize,
         local_reads: LocalReads<S, V>,
     ) -> Self {
@@ -910,7 +963,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
     /// The height must be covered by both the epocher and the provider. If the
     /// epocher cannot map the height to an epoch, or the provider cannot verify
     /// certificates for that epoch, any response to the hinted fetch is ignored.
-    pub fn hint_finalized(&self, height: Height, targets: NonEmptyVec<S::PublicKey>) {
+    pub fn hint_finalized(&self, height: Height, targets: NonEmptyVec<N>) {
         let _ = self.sender.enqueue(Message::HintFinalized {
             span: info_span!("marshal.mailbox.hint_finalized", height = height.traced()),
             height,
@@ -1024,7 +1077,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         clock: Arc<C>,
         (fallback, start_digest): (DigestFallback, <V::Block as Digestible>::Digest),
         fetch_duration: Timed,
-    ) -> Option<impl Ancestry<V::ApplicationBlock> + use<S, V, C>>
+    ) -> Option<impl Ancestry<V::ApplicationBlock> + use<S, V, N, C>>
     where
         Self: BlockProvider<Block = V::ApplicationBlock>,
         C: Clock,
@@ -1075,7 +1128,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         &self,
         round: Round,
         block: impl Into<V::Block>,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<N>,
         ack: oneshot::Sender<Handle<()>>,
     ) -> Feedback {
         self.sender.enqueue(Message::Proposed {
@@ -1096,7 +1149,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         &self,
         round: Round,
         block: impl Into<V::Block>,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<N>,
     ) -> Feedback {
         self.sender.enqueue(Message::Prepared {
             span: info_span!("marshal.mailbox.prepared", round = %round),
@@ -1202,7 +1255,7 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
         &self,
         round: Round,
         commitment: V::Commitment,
-        recipients: Recipients<S::PublicKey>,
+        recipients: Recipients<N>,
     ) -> Feedback {
         self.sender.enqueue(Message::Forward {
             span: info_span!("marshal.mailbox.forward", round = %round, commitment = %commitment),
@@ -1211,28 +1264,42 @@ impl<S: Scheme, V: Variant> Mailbox<S, V> {
             recipients,
         })
     }
-}
 
-impl<S: Scheme, V: Variant> Reporter for Mailbox<S, V> {
-    type Activity = Activity<S, V::Commitment>;
-
-    fn report(&mut self, activity: Self::Activity) -> Feedback {
+    /// Reports a certificate of consensus.
+    ///
+    /// A marshal on the scheme of its engine is that engine's [Reporter] and receives the
+    /// certificates through it. A marshal on a type that only verifies cannot name the activity
+    /// of an engine, so it takes the certificates here.
+    pub fn report_certificate(
+        &mut self,
+        activity: CertificateActivity<S, V::Commitment>,
+    ) -> Feedback {
         let message = match activity {
-            Activity::Notarization(notarization) => Message::Notarization {
+            CertificateActivity::Notarization(notarization) => Message::Notarization {
                 span: info_span!("marshal.mailbox.notarization", round = %notarization.round()),
                 notarization,
             },
-            Activity::Finalization(finalization) => Message::Finalization {
+            CertificateActivity::Finalization(finalization) => Message::Finalization {
                 span: info_span!("marshal.mailbox.finalization", round = %finalization.round()),
                 finalization,
             },
-            Activity::Certification(notarization) => Message::Certification {
+            CertificateActivity::Certification(notarization) => Message::Certification {
                 span: info_span!("marshal.mailbox.certification", round = %notarization.round()),
                 notarization,
             },
-            _ => return Feedback::Ok,
+            CertificateActivity::Nullification(_) => return Feedback::Ok,
         };
         self.sender.enqueue(message)
+    }
+}
+
+impl<S: Scheme, V: Variant, N: Array> Reporter for Mailbox<S, V, N> {
+    type Activity = Activity<S, V::Commitment>;
+
+    fn report(&mut self, activity: Self::Activity) -> Feedback {
+        activity.certificate().map_or(Feedback::Ok, |certificate| {
+            self.report_certificate(certificate)
+        })
     }
 }
 
@@ -1257,8 +1324,8 @@ mod tests {
         channel::{mpsc, oneshot::error::TryRecvError},
     };
 
-    type TestMessage = Message<harness::S, Standard<harness::B>>;
-    type TestPending = Pending<harness::S, Standard<harness::B>>;
+    type TestMessage = Message<harness::S, Standard<harness::B>, harness::K>;
+    type TestPending = Pending<harness::S, Standard<harness::B>, harness::K>;
 
     fn public_key(seed: u64) -> harness::K {
         PrivateKey::from_seed(seed).public_key()

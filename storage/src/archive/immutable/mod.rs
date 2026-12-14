@@ -41,7 +41,7 @@
 //!         immutable::{Archive, Config},
 //!     },
 //! };
-//! use commonware_utils::{NZUsize, NZU16, NZU64};
+//! use commonware_utils::{NZUsize, NZU16, NZU32, NZU64, NZU8};
 //!
 //! let executor = deterministic::Runner::default();
 //! executor.start(|context| async move {
@@ -50,8 +50,8 @@
 //!         metadata_partition: "metadata".into(),
 //!         freezer_table_partition: "freezer-table".into(),
 //!         freezer_table_initial_size: 65_536,
-//!         freezer_table_resize_frequency: 4,
-//!         freezer_table_resize_chunk_size: 16_384,
+//!         freezer_table_resize_frequency: NZU8!(4),
+//!         freezer_table_resize_chunk_size: NZU32!(16_384),
 //!         freezer_key_partition: "freezer-key".into(),
 //!         freezer_key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
 //!         freezer_value_partition: "freezer-value".into(),
@@ -76,7 +76,7 @@
 
 mod storage;
 use commonware_runtime::buffer::paged::CacheRef;
-use std::num::{NonZeroU64, NonZeroUsize};
+use std::num::{NonZeroU8, NonZeroU32, NonZeroU64, NonZeroUsize};
 pub use storage::Archive;
 
 /// Configuration for [Archive] storage.
@@ -93,10 +93,10 @@ pub struct Config<C> {
     pub freezer_table_initial_size: u32,
 
     /// The number of items added to the freezer table before it is resized.
-    pub freezer_table_resize_frequency: u8,
+    pub freezer_table_resize_frequency: NonZeroU8,
 
     /// The number of items to move during each resize operation (many may be required to complete a resize).
-    pub freezer_table_resize_chunk_size: u32,
+    pub freezer_table_resize_chunk_size: NonZeroU32,
 
     /// The partition to use for the archive's freezer keys.
     pub freezer_key_partition: String,
@@ -152,7 +152,7 @@ mod tests {
         buffer::paged::CacheRef,
         deterministic::{self, FaultConfig, PartialWriteMode, WriteConfig},
     };
-    use commonware_utils::{NZU16, NZU64, NZUsize, Widen, probability};
+    use commonware_utils::{NZU8, NZU16, NZU32, NZU64, NZUsize, Widen, probability};
     use std::num::{NonZeroU16, NonZeroU64};
 
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
@@ -165,8 +165,8 @@ mod tests {
             metadata_partition: "destroy-metadata".into(),
             freezer_table_partition: "destroy-freezer-table".into(),
             freezer_table_initial_size: 4,
-            freezer_table_resize_frequency: 2,
-            freezer_table_resize_chunk_size: 2,
+            freezer_table_resize_frequency: NZU8!(2),
+            freezer_table_resize_chunk_size: NZU32!(2),
             freezer_key_partition: "destroy-freezer-key".into(),
             freezer_key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             freezer_value_partition: "destroy-freezer-value".into(),
@@ -365,8 +365,8 @@ mod tests {
                 metadata_partition: "test-metadata2".into(),
                 freezer_table_partition: "test-freezer-table2".into(),
                 freezer_table_initial_size: 8192, // Must be power of 2
-                freezer_table_resize_frequency: 4,
-                freezer_table_resize_chunk_size: 8192,
+                freezer_table_resize_frequency: NZU8!(4),
+                freezer_table_resize_chunk_size: NZU32!(8192),
                 freezer_key_partition: "test-freezer-key2".into(),
                 freezer_key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 freezer_value_partition: "test-freezer-value2".into(),
@@ -432,8 +432,8 @@ mod tests {
                 metadata_partition: "empty-metadata".into(),
                 freezer_table_partition: "empty-freezer-table".into(),
                 freezer_table_initial_size: 8192,
-                freezer_table_resize_frequency: 4,
-                freezer_table_resize_chunk_size: 8192,
+                freezer_table_resize_frequency: NZU8!(4),
+                freezer_table_resize_chunk_size: NZU32!(8192),
                 freezer_key_partition: "empty-freezer-key".into(),
                 freezer_key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 freezer_value_partition: "empty-freezer-value".into(),

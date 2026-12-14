@@ -39,9 +39,9 @@ members = [
     "utils",
     "examples/bridge",
     "examples/chat",
-    "examples/dkg",
     "examples/estimator",
     "examples/log",
+    "examples/upgrade",
 
     # Fuzz builds
     "allocator/fuzz",
@@ -53,6 +53,8 @@ members = [
     "consensus/fuzz",
     "cryptography/fuzz",
     "cryptography/curve25519/fuzz",
+    "cryptography/ml-dsa/fuzz",
+    "cryptography/ml-kem/fuzz",
     "math/fuzz",
     "p2p/fuzz",
     "parallel/fuzz",
@@ -159,7 +161,6 @@ commonware-cryptography-ml-dsa = { version = "2026.11.0", path = "cryptography/m
 commonware-cryptography-ml-kem = { version = "2026.11.0", path = "cryptography/ml-kem", default-features = false }
 commonware-deployer = { version = "2026.11.0", path = "deployer", default-features = false }
 commonware-formatting = { version = "2026.11.0", path = "formatting", default-features = false }
-commonware-glue = { version = "2026.11.0", path = "glue" }
 commonware-invariants = { version = "2026.11.0", path = "invariants" }
 commonware-macros = { version = "2026.11.0", path = "macros", default-features = false }
 commonware-macros-impl = { version = "2026.11.0", path = "macros/impl" }
@@ -248,7 +249,7 @@ sysinfo = "0.39.6"
 tempfile = "3.27.0"
 thiserror = { version = "2.0.18", default-features = false }
 tikv-jemallocator = "0.7.0"
-tokio = "1.52.3"
+tokio = "1.54.2"
 toml = "1.1.3"
 tracing = "0.1.44"
 tracing-opentelemetry = "0.33.0"

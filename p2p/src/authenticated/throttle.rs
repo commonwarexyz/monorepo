@@ -30,11 +30,17 @@ impl<E: Clock> Throttle<E> {
     /// Records a received message and, if `limit` is set, waits until the rate limiter
     /// admits it.
     pub(crate) async fn receive(&self, limit: bool) {
-        self.received.inc();
+        self.receive_as(&self.received, &self.limited, limit).await;
+    }
+
+    /// Records a received message under `received` and, if `limit` is set, waits until the
+    /// rate limiter admits it, charging throttling to `limited`.
+    pub(crate) async fn receive_as(&self, received: &Counter, limited: &Counter, limit: bool) {
+        received.inc();
         if !limit || self.limiter.check().is_ok() {
             return;
         }
-        self.limited.inc();
+        limited.inc();
 
         // A rejected check does not consume a cell, so wait until one is taken
         let clock = self.limiter.clock();

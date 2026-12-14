@@ -22,35 +22,54 @@ commonware-cryptography.workspace = true
 commonware-formatting.workspace = true
 commonware-macros.workspace = true
 commonware-math.workspace = true
+commonware-simd.workspace = true
 commonware-utils.workspace = true
 rand_core.workspace = true
+sha3 = { workspace = true, optional = true }
 zeroize = { workspace = true, features = ["zeroize_derive"] }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
-# aws-lc-rs provides ML-DSA key expansion on x86_64 and aarch64.
-# aws-lc-sys links the six internal deterministic ML-DSA signers and raw-key verifiers whose
-# symbols embed the aws-lc-sys version and carry no public C ABI stability guarantee, so this
-# crate pins aws-lc-sys exactly until deterministic ML-DSA is exposed publicly (aws/aws-lc#3903).
+# MlDsa44, MlDsa65, and MlDsa87 sign and verify with aws-lc on x86_64 and aarch64 with std, in
+# builds at ALPHA and at WIP alike. aws-lc-sys links the six internal deterministic ML-DSA signers
+# and raw-key verifiers, whose symbols embed the aws-lc-sys version and carry no public C ABI
+# stability guarantee, so this crate pins aws-lc-sys exactly until deterministic ML-DSA is exposed
+# publicly (aws/aws-lc#3903).
 aws-lc-rs.workspace = true
 aws-lc-sys = { version = "=0.47.0", default-features = false }
 
 [target.'cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies.ml-dsa]
-# Pure-Rust FIPS 204 backend on targets without aws-lc. Its alloc feature keeps large values
-# on the heap so unoptimized WebAssembly builds stay within stack limits.
+# MlDsa44, MlDsa65, and MlDsa87 sign and verify with this pure-Rust FIPS 204 crate on targets
+# without aws-lc, in builds at ALPHA and at WIP alike. Its alloc feature keeps large values on the
+# heap so unoptimized WebAssembly builds stay within stack limits.
 workspace = true
 features = ["alloc", "zeroize"]
 
 [dev-dependencies]
+arbitrary = { workspace = true, features = ["derive"] }
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
 commonware-conformance.workspace = true
 commonware-cryptography = { workspace = true, features = ["mocks"] }
+commonware-invariants.workspace = true
 commonware-parallel.workspace = true
 commonware-utils = { workspace = true, features = ["std"] }
-ml-dsa = { workspace = true, features = ["alloc", "zeroize"] }
+criterion.workspace = true
 rstest.workspace = true
 sha3.workspace = true
 
+[dev-dependencies.ml-dsa]
+# The tests run the ml-dsa crate on x86_64 and aarch64 too, through variants of their own, and
+# compare every variant with recorded answers.
+workspace = true
+features = ["alloc", "zeroize"]
+
 [lib]
 bench = false
+
+[[bench]]
+name = "ml_dsa"
+harness = false
+path = "src/benches/bench.rs"
+required-features = [ "std" ]
 
 [features]
 default = [ "std" ]
@@ -62,6 +81,7 @@ arbitrary = [
 	"dep:arbitrary",
 	"std",
 ]
+fuzz = [ "arbitrary", "arbitrary/derive", "dep:arbitrary", "dep:sha3", "std" ]
 std = [
 	"bytes/std",
 	"commonware-codec/std",
@@ -69,6 +89,7 @@ std = [
 	"commonware-formatting/std",
 	"commonware-macros/std",
 	"commonware-math/std",
+	"commonware-simd/std",
 	"commonware-utils/std",
 	"zeroize/std",
 ]

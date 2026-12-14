@@ -34,7 +34,7 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_codec::Encode;
-use commonware_cryptography::{Digestible, certificate::Scheme};
+use commonware_cryptography::{Digestible, certificate::Verifier};
 use commonware_macros::select;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
@@ -71,7 +71,7 @@ struct Request {
 }
 
 /// A mailbox lookup that the finalized storage server can answer independently of the actor.
-pub(super) struct LocalRead<S: Scheme, V: Variant> {
+pub(super) struct LocalRead<S: Verifier, V: Variant> {
     /// Parent span of the mailbox call.
     span: Span,
     /// Finalized height to look up.
@@ -81,7 +81,7 @@ pub(super) struct LocalRead<S: Scheme, V: Variant> {
 }
 
 /// Each channel carries `None` when the caller should retry through the actor.
-pub(super) enum LocalReply<S: Scheme, V: Variant> {
+pub(super) enum LocalReply<S: Verifier, V: Variant> {
     /// Receives the finalized block's height and digest.
     Info(oneshot::Sender<Option<(Height, <V::Block as Digestible>::Digest)>>),
     /// Receives the restored block.
@@ -91,14 +91,14 @@ pub(super) enum LocalReply<S: Scheme, V: Variant> {
 }
 
 /// Submits [LocalRead]s to the server.
-pub(crate) struct LocalReads<S: Scheme, V: Variant> {
+pub(crate) struct LocalReads<S: Verifier, V: Variant> {
     /// Bounded queue for reads that can bypass the actor.
     tx: mpsc::Sender<LocalRead<S, V>>,
     /// Sends reads through the actor while a floor or prune is pending.
     removals: PendingRemovals,
 }
 
-impl<S: Scheme, V: Variant> Clone for LocalReads<S, V> {
+impl<S: Verifier, V: Variant> Clone for LocalReads<S, V> {
     fn clone(&self) -> Self {
         Self {
             tx: self.tx.clone(),
@@ -107,7 +107,7 @@ impl<S: Scheme, V: Variant> Clone for LocalReads<S, V> {
     }
 }
 
-impl<S: Scheme, V: Variant> LocalReads<S, V> {
+impl<S: Verifier, V: Variant> LocalReads<S, V> {
     pub(super) const fn new(tx: mpsc::Sender<LocalRead<S, V>>, removals: PendingRemovals) -> Self {
         Self { tx, removals }
     }
@@ -219,7 +219,7 @@ impl<C, B, L> Storage<C, B, L> {
     }
 }
 
-impl<C, B, S: Scheme, V: Variant> Storage<C, B, LocalRead<S, V>> {
+impl<C, B, S: Verifier, V: Variant> Storage<C, B, LocalRead<S, V>> {
     /// A handle for submitting local reads.
     pub fn local_reads(&self) -> LocalReads<S, V> {
         LocalReads::new(self.local_tx.clone(), self.removals.clone())
@@ -237,7 +237,7 @@ where
         height: Height,
         digest: C::BlockDigest,
         block: B::Block,
-        finalization: Option<Finalization<C::Scheme, C::Commitment>>,
+        finalization: Option<Finalization<C::Verifier, C::Commitment>>,
     ) {
         if finalization.is_some() {
             self.settle_both().await;
@@ -273,7 +273,7 @@ where
         &mut self,
         height: Height,
         digest: C::BlockDigest,
-        finalization: Finalization<C::Scheme, C::Commitment>,
+        finalization: Finalization<C::Verifier, C::Commitment>,
     ) {
         settle(&mut self.certificate_sync).await;
         let handle = self
@@ -374,7 +374,7 @@ where
     pub async fn get_finalization(
         &self,
         height: Height,
-    ) -> Option<Finalization<C::Scheme, C::Commitment>> {
+    ) -> Option<Finalization<C::Verifier, C::Commitment>> {
         self.reader
             .finalization(height)
             .await
@@ -464,7 +464,7 @@ impl<C: Certificates, B: Blocks> Reader<C, B> {
     pub(super) async fn finalization(
         &self,
         height: Height,
-    ) -> Result<Option<Finalization<C::Scheme, C::Commitment>>, C::Error> {
+    ) -> Result<Option<Finalization<C::Verifier, C::Commitment>>, C::Error> {
         self.read()
             .await
             .0
@@ -531,7 +531,7 @@ pub(super) fn new<E, V, C, B>(
     blocks: B,
     capacity: NonZeroUsize,
     local_capacity: NonZeroUsize,
-) -> Storage<C, B, LocalRead<C::Scheme, V>>
+) -> Storage<C, B, LocalRead<C::Verifier, V>>
 where
     E: RuntimeMetrics,
     V: Variant,
@@ -590,7 +590,7 @@ pub(super) struct Server<C, B, L> {
 /// Serve requests until the actor drops its storage or cancels this future. `strategy` restores
 /// blocks for local reads.
 pub(super) async fn run<V, C, B>(
-    server: Server<C, B, LocalRead<C::Scheme, V>>,
+    server: Server<C, B, LocalRead<C::Verifier, V>>,
     strategy: impl Strategy,
 ) where
     V: Variant,
