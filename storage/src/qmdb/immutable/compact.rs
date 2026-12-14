@@ -47,7 +47,7 @@ pub type Db<F, E, K, V, H, S> = compact::Db<F, E, Operation<F, K, V>, H, S>;
 pub type UnmerkleizedBatch<F, H, K, V, S> = compact::UnmerkleizedBatch<F, H, Operation<F, K, V>, S>;
 
 /// A speculative batch for an immutable compact db whose root digest has been computed.
-pub type MerkleizedBatch<F, D, K, V, S> = compact::MerkleizedBatch<F, D, Operation<F, K, V>, S>;
+pub type MerkleizedBatch<F, H, K, V, S> = compact::MerkleizedBatch<F, H, Operation<F, K, V>, S>;
 
 impl<F, H, K, V, S> UnmerkleizedBatch<F, H, K, V, S>
 where

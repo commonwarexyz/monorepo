@@ -170,7 +170,7 @@ impl<F, E, C, I, H, K, V, const N: usize, S>
     CurrentStaged<F, E, C, I, H, unordered::Update<K, V>, N, S>
 where
     Db<F, E, C, I, H, unordered::Update<K, V>, N, S>:
-        Qmdb<MerkleizedBatch = MerkleizedBatch<F, H::Digest, unordered::Update<K, V>, N, S>>,
+        Qmdb<MerkleizedBatch = MerkleizedBatch<F, H, unordered::Update<K, V>, N, S>>,
     F: Graftable,
     E: Context,
     K: Key,
@@ -209,7 +209,7 @@ impl<F, E, C, I, H, K, V, const N: usize, S>
     CurrentStaged<F, E, C, I, H, ordered::Update<K, V>, N, S>
 where
     Db<F, E, C, I, H, ordered::Update<K, V>, N, S>:
-        Qmdb<MerkleizedBatch = MerkleizedBatch<F, H::Digest, ordered::Update<K, V>, N, S>>,
+        Qmdb<MerkleizedBatch = MerkleizedBatch<F, H, ordered::Update<K, V>, N, S>>,
     F: Graftable,
     E: Context,
     K: Key,
@@ -246,7 +246,7 @@ where
 
 impl<F, E, C, I, H, U, const N: usize, S> Merkleized<Db<F, E, C, I, H, U, N, S>>
 where
-    Db<F, E, C, I, H, U, N, S>: Qmdb<MerkleizedBatch = MerkleizedBatch<F, H::Digest, U, N, S>>,
+    Db<F, E, C, I, H, U, N, S>: Qmdb<MerkleizedBatch = MerkleizedBatch<F, H, U, N, S>>,
     F: Graftable,
     E: Context,
     U: Update,
@@ -289,7 +289,7 @@ where
     Operation<F, unordered::Update<K, V>>: Codec,
 {
     type Batch = UnmerkleizedBatch<F, H, unordered::Update<K, V>, N, S>;
-    type MerkleizedBatch = MerkleizedBatch<F, H::Digest, unordered::Update<K, V>, N, S>;
+    type MerkleizedBatch = MerkleizedBatch<F, H, unordered::Update<K, V>, N, S>;
     type Snapshot = Arc<authenticated::Snapshot<F, C::Reader, H, S>>;
 
     fn new_batch(&self) -> Self::Batch {
@@ -297,7 +297,7 @@ where
     }
 
     fn new_child(parent: &Arc<Self::MerkleizedBatch>) -> Self::Batch {
-        parent.new_batch::<H>()
+        parent.new_batch()
     }
 
     async fn merkleize(&self, batch: Self::Batch) -> Result<Arc<Self::MerkleizedBatch>, Error<F>> {
@@ -332,7 +332,7 @@ where
     Operation<F, ordered::Update<K, V>>: Codec,
 {
     type Batch = UnmerkleizedBatch<F, H, ordered::Update<K, V>, N, S>;
-    type MerkleizedBatch = MerkleizedBatch<F, H::Digest, ordered::Update<K, V>, N, S>;
+    type MerkleizedBatch = MerkleizedBatch<F, H, ordered::Update<K, V>, N, S>;
     type Snapshot = Arc<authenticated::Snapshot<F, C::Reader, H, S>>;
 
     fn new_batch(&self) -> Self::Batch {
@@ -340,7 +340,7 @@ where
     }
 
     fn new_child(parent: &Arc<Self::MerkleizedBatch>) -> Self::Batch {
-        parent.new_batch::<H>()
+        parent.new_batch()
     }
 
     async fn merkleize(&self, batch: Self::Batch) -> Result<Arc<Self::MerkleizedBatch>, Error<F>> {

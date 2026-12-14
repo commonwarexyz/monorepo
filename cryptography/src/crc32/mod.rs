@@ -1,7 +1,7 @@
 //! CRC32C implementation of the `Hasher` trait.
 //!
-//! This implementation uses the `crc-fast` crate to generate CRC32C (iSCSI/Castagnoli)
-//! checksums as specified in RFC 3720. CRC32C uses polynomial 0x1EDC6F41.
+//! RFC 3720 specifies the Castagnoli polynomial (0x1EDC6F41). The digest stores the checksum as
+//! four bytes in big-endian order.
 //!
 //! # Warning
 //!
@@ -29,6 +29,7 @@
 use crate::Hasher;
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
+use commonware_cryptography_crc::{checksum as crc32c, checksum_parts, extend};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_parallel::Strategy;
@@ -42,53 +43,44 @@ use rand_core::CryptoRng;
 /// Size of a CRC32 checksum in bytes.
 const SIZE: usize = 4;
 
-/// The CRC32 algorithm used (CRC32C/iSCSI/Castagnoli).
-const ALGORITHM: crc_fast::CrcAlgorithm = crc_fast::CrcAlgorithm::Crc32Iscsi;
-
-/// CRC32C hasher.
-///
-/// Uses the iSCSI polynomial (0x1EDC6F41) as specified in RFC 3720.
-#[derive(Debug)]
-pub struct Crc32 {
-    inner: crc_fast::Digest,
-}
-
-impl Default for Crc32 {
-    fn default() -> Self {
-        Self {
-            inner: crc_fast::Digest::new(ALGORITHM),
+// Independent reference for the table and hardware implementations.
+#[cfg(any(test, all(feature = "fuzz", not(commonware_stability_BETA))))]
+pub(crate) fn bitwise(checksum: u32, data: &[u8]) -> u32 {
+    let mut crc = !checksum;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0x82F6_3B78 & (crc & 1).wrapping_neg());
         }
     }
+    !crc
+}
+
+/// Incremental CRC-32C hasher. Finalizing a stream resets the checksum to zero.
+#[derive(Debug, Default)]
+pub struct Crc32 {
+    checksum: u32,
 }
 
 impl Crc32 {
-    /// Compute a CRC32 checksum of the given data (one-shot).
-    ///
-    /// Returns the checksum as a `u32` directly.
+    /// Compute the CRC-32C checksum of `data`.
     #[inline]
     pub fn checksum(data: &[u8]) -> u32 {
-        crc_fast::checksum(ALGORITHM, data) as u32
+        crc32c(data)
     }
 
-    /// Resume a CRC32C stream from a previously finalized checksum.
-    pub fn resume(checksum: u32) -> Self {
-        // CRC32C finalization XORs the running state with all ones. Undo that transform before
-        // resuming the checksum stream.
-        Self {
-            inner: crc_fast::Digest::new_with_init_state(ALGORITHM, u64::from(checksum ^ u32::MAX)),
-        }
+    /// Continue a stream from its finalized CRC-32C checksum.
+    pub const fn resume(checksum: u32) -> Self {
+        Self { checksum }
     }
 }
 
 impl Hasher for Crc32 {
     type Digest = Digest;
 
+    #[inline]
     fn hash(parts: &[&[u8]]) -> Self::Digest {
-        let mut hasher = Self::default();
-        for part in parts {
-            hasher.update(part);
-        }
-        hasher.finalize().1
+        checksum_parts(parts).into()
     }
 
     fn hash_pair(
@@ -99,14 +91,15 @@ impl Hasher for Crc32 {
         (Self::hash(left), Self::hash(right))
     }
 
+    #[inline]
     fn update(&mut self, message: &[u8]) -> &mut Self {
-        self.inner.update(message);
+        self.checksum = extend(self.checksum, message);
         self
     }
 
-    fn finalize(mut self) -> (Self, Self::Digest) {
-        let digest = Self::Digest::from(self.inner.finalize_reset() as u32);
-        (self, digest)
+    #[inline]
+    fn finalize(self) -> (Self, Self::Digest) {
+        (Self::default(), self.checksum.into())
     }
 }
 
@@ -205,14 +198,9 @@ mod tests {
     use super::*;
     use crate::Hasher;
     use commonware_codec::{Copying, DecodeExt, Encode};
-    use crc::{CRC_32_ISCSI, Crc};
 
-    /// Reference CRC32C implementation from the [`crc`](https://crates.io/crates/crc) crate.
-    const CRC32C_REF: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
-
-    /// Verify checksum against both the reference `crc` crate and our implementation.
     fn verify(data: &[u8], expected: u32) {
-        assert_eq!(CRC32C_REF.checksum(data), expected);
+        assert_eq!(bitwise(0, data), expected);
         assert_eq!(Crc32::checksum(data), expected);
     }
 
@@ -268,33 +256,9 @@ mod tests {
         verify(&sequential_240, 0x24C5D375);
     }
 
-    /// SIMD boundary tests.
-    ///
-    /// SIMD implementations (PCLMULQDQ, ARM CRC) have different code paths
-    /// based on input size. These tests verify correctness at critical boundaries.
+    /// Reference checksums for the repeating byte sequence 0, 1, ..., 255.
     #[test]
     fn simd_boundaries() {
-        // Critical sizes where SIMD implementations change code paths:
-        // - 16: single 128-bit register
-        // - 32: two 128-bit registers / one 256-bit register
-        // - 64: fold-by-4 block size
-        // - 128: large data threshold
-        // - 256, 512, 1024: power-of-2 boundaries
-        // - 4096: page boundary (common in storage)
-        const BOUNDARY_SIZES: &[usize] = &[
-            0, 1, 2, 3, 4, 7, 8, 9, // Small sizes
-            15, 16, 17, // 128-bit boundary
-            31, 32, 33, // 256-bit boundary
-            63, 64, 65, // Fold-by-4 boundary
-            127, 128, 129, // Large threshold
-            255, 256, 257, // 256-byte boundary
-            511, 512, 513, // 512-byte boundary
-            1023, 1024, 1025, // 1KB boundary
-            4095, 4096, 4097, // Page boundary
-        ];
-
-        // Pre-computed expected values for sequential data pattern.
-        // Generated with the [`crc`](https://crates.io/crates/crc) crate.
         const EXPECTED: &[(usize, u32)] = &[
             (0, 0x00000000),
             (1, 0x527D5351),
@@ -330,11 +294,6 @@ mod tests {
             (4097, 0x83391BE9),
         ];
 
-        assert_eq!(
-            BOUNDARY_SIZES,
-            EXPECTED.iter().map(|(size, _)| *size).collect::<Vec<_>>()
-        );
-
         for &(size, expected) in EXPECTED {
             let data = sequential_data(size);
             verify(&data, expected);
@@ -345,7 +304,7 @@ mod tests {
     #[test]
     fn chunk_size_independence() {
         let data = sequential_data(1024);
-        let expected = CRC32C_REF.checksum(&data);
+        let expected = bitwise(0, &data);
 
         // Test chunk sizes from 1 to 64 bytes
         for chunk_size in 1..=64 {
@@ -360,23 +319,11 @@ mod tests {
     /// Test with unaligned data by processing at different offsets within a buffer.
     #[test]
     fn alignment_independence() {
-        // Create a larger buffer and test CRC of a fixed-size window at different offsets
-        let base_data: Vec<u8> = (0..256).map(|i| i as u8).collect();
-        let test_len = 64;
-
-        // Get reference CRC for the first 64 bytes
-        let reference = CRC32C_REF.checksum(&base_data[..test_len]);
-
-        // Verify the same 64-byte pattern produces the same CRC regardless of where
-        // it appears in the source buffer (tests alignment handling)
+        let data = sequential_data(4096 + 16);
         for offset in 0..16 {
-            let data = &base_data[offset..offset + test_len];
-            let expected = CRC32C_REF.checksum(data);
-            assert_eq!(Crc32::checksum(data), expected);
+            let window = &data[offset..offset + 4096];
+            assert_eq!(Crc32::checksum(window), bitwise(0, window));
         }
-
-        // Also verify that the first 64 bytes always produce the reference CRC
-        verify(&base_data[..test_len], reference);
     }
 
     #[test]
@@ -390,7 +337,7 @@ mod tests {
         assert!(Digest::decode(Copying(&digest)).is_ok());
 
         // Verify against reference
-        let expected = CRC32C_REF.checksum(msg);
+        let expected = bitwise(0, msg);
         assert_eq!(digest.as_u32(), expected);
 
         // Reuse the reset hasher returned by finalize
@@ -435,11 +382,15 @@ mod tests {
     #[test]
     fn resume_split_independence() {
         let data = sequential_data(4097);
-        let expected = CRC32C_REF.checksum(&data);
+        let expected = bitwise(0, &data);
+        let mut prefix = 0;
         for split in 0..=data.len() {
-            let mut hasher = Crc32::resume(CRC32C_REF.checksum(&data[..split]));
+            let mut hasher = Crc32::resume(prefix);
             hasher.update(&data[split..]);
             assert_eq!(hasher.finalize().1.as_u32(), expected);
+            if let Some(byte) = data.get(split) {
+                prefix = bitwise(prefix, core::slice::from_ref(byte));
+            }
         }
     }
 
@@ -465,14 +416,9 @@ mod tests {
 
     #[test]
     fn test_codec() {
-        let msg = b"hello world";
-        let mut hasher = Crc32::default();
-        hasher.update(msg);
-        let (_, digest) = hasher.finalize();
-
+        let digest = Crc32::hash(&[b"123456789"]);
         let encoded = digest.encode();
-        assert_eq!(encoded.len(), SIZE);
-        assert_eq!(encoded, digest.as_ref());
+        assert_eq!(encoded.as_ref(), &[0xe3, 0x06, 0x92, 0x83]);
 
         let decoded = Digest::decode(encoded).unwrap();
         assert_eq!(digest, decoded);
@@ -490,7 +436,7 @@ mod tests {
     fn test_checksum_returns_u32() {
         // Verify the one-shot checksum returns u32 directly
         let checksum: u32 = Crc32::checksum(b"test");
-        let expected = CRC32C_REF.checksum(b"test");
+        let expected = bitwise(0, b"test");
         assert_eq!(checksum, expected);
     }
 

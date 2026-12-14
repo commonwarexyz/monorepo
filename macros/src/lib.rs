@@ -14,6 +14,11 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
+use core::{
+    fmt::{Display, Write},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
 // The monorepo compiles `WIP` items by default and marks its builds as requiring a stability cfg
 // (see `.cargo/config.toml`). Flags that replace the configured ones would silently skip `WIP`
 // code, so a marked build that selects no level is rejected.
@@ -371,7 +376,8 @@ pub use commonware_macros_impl::test_async;
 ///
 /// # Note
 ///
-/// This macro requires the resolution of the `commonware-runtime`, `tracing`, and `tracing_subscriber` crates.
+/// The test subscriber is scoped to the current thread. This macro requires the resolution of the
+/// `commonware-runtime`, `tracing`, and `tracing_subscriber` crates.
 ///
 /// # Example
 /// ```rust,ignore
@@ -406,6 +412,8 @@ pub use commonware_macros_impl::test_group;
 /// over the macro argument, enabling per-module filtering (e.g.,
 /// `RUST_LOG=commonware_consensus=trace,warn`).
 ///
+/// The test subscriber is scoped to the current thread.
+///
 /// This macro is powered by the [tracing](https://docs.rs/tracing) and
 /// [tracing-subscriber](https://docs.rs/tracing-subscriber) crates.
 ///
@@ -422,6 +430,41 @@ pub use commonware_macros_impl::test_group;
 /// }
 /// ```
 pub use commonware_macros_impl::test_traced;
+
+/// Retains one silent, `LevelFilter::OFF` tracing dispatcher for process lifetime.
+///
+/// `tracing-core` takes an unlocked single-dispatcher fast path (`Rebuilder::JustOne`) while at
+/// most one dispatcher is registered, consulting the registering thread's default subscriber. When
+/// that sole dispatcher is thread-scoped (`with_default`), another thread reaching a callsite first
+/// resolves `NoSubscriber` and caches `Interest::never()` process-wide. Retaining one permanent
+/// `OFF` dispatcher keeps `MAX_LEVEL` at `OFF` until the first test dispatcher registers as the
+/// second live dispatcher, disabling the fast path without consuming the global default slot.
+#[doc(hidden)]
+pub fn __init_test_tracing<T>(make: impl FnOnce() -> T) {
+    static INITIALIZED: AtomicBool = AtomicBool::new(false);
+    if !INITIALIZED.load(Ordering::Acquire) {
+        let guard = make();
+        if !INITIALIZED.swap(true, Ordering::AcqRel) {
+            core::mem::forget(guard);
+        }
+    }
+}
+
+/// Returns `true` if a formatted `EnvFilter` contains any dynamic span or field directive.
+#[doc(hidden)]
+pub fn __has_span_directive(filter: &impl Display) -> bool {
+    struct Scan(bool);
+    impl Write for Scan {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            self.0 |= s.contains('[');
+            Ok(())
+        }
+    }
+
+    let mut scan = Scan(false);
+    let _ = write!(scan, "{filter}");
+    scan.0
+}
 
 #[doc(hidden)]
 #[cfg(feature = "std")]

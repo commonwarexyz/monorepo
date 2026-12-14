@@ -54,7 +54,7 @@ where
     S: Strategy,
 {
     type Batch = UnmerkleizedBatch<F, H, O, S>;
-    type MerkleizedBatch = MerkleizedBatch<F, H::Digest, O, S>;
+    type MerkleizedBatch = MerkleizedBatch<F, H, O, S>;
     type Snapshot = Arc<compact::Snapshot<F, E, O, H, S>>;
 
     fn new_batch(&self) -> Self::Batch {
@@ -62,7 +62,7 @@ where
     }
 
     fn new_child(parent: &Arc<Self::MerkleizedBatch>) -> Self::Batch {
-        parent.new_batch::<H>()
+        parent.new_batch()
     }
 
     async fn merkleize(&self, batch: Self::Batch) -> Result<Arc<Self::MerkleizedBatch>, Error<F>> {

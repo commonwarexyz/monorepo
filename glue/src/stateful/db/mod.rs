@@ -1035,7 +1035,7 @@ where
 
 macro_rules! impl_database_set {
     ($($T:ident : $idx:tt),+) => {
-        impl<E: Send + Sync + Metrics, $($T: ManagedDb<E> + 'static),+> DatabaseSet<E>
+        impl<E: Metrics, $($T: ManagedDb<E> + 'static),+> DatabaseSet<E>
             for ($(Shared<$T>,)+)
         {
             type Unmerkleized = ($($T::Unmerkleized,)+);
@@ -1215,7 +1215,7 @@ macro_rules! impl_state_sync_set {
     ($($T:ident : $R:ident : $idx:tt),+) => {
         impl<E, $($T, $R),+> StateSyncSet<E, ($($R,)+)> for ($(Shared<$T>,)+)
         where
-            E: Send + Sync + Spawner + Metrics + 'static,
+            E: Spawner + Metrics,
             $(
                 $T: StateSyncDb<E, $R> + 'static,
                 $R: Send + 'static,
@@ -2268,7 +2268,6 @@ mod tests {
                     Merkleized = T::Merkleized,
                     Error = commonware_storage::qmdb::Error<mmr::Family>,
                 >,
-            T::SyncTarget: Debug,
         {
             deterministic::Runner::default().start(|context| async move {
                 let config = config("db");
@@ -2350,7 +2349,6 @@ mod tests {
             T: ManagedDb<Context> + 'static,
             T::Unmerkleized: Unmerkleized<Merkleized = T::Merkleized>,
             <T::Unmerkleized as Unmerkleized>::Error: Debug,
-            T::SyncTarget: Debug,
         {
             deterministic::Runner::default().start(|context| async move {
                 let config = config("db");

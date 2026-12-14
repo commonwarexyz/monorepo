@@ -2,7 +2,7 @@
 
 use crate::Simd;
 #[cfg(not(miri))]
-use crate::{ArmV9, Neon, X86V4C};
+use crate::{ArmV9, ClMul, Neon, X86V4C};
 #[cfg(not(miri))]
 use arbitrary::Unstructured;
 
@@ -241,6 +241,20 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
     check!(u32_permute(na, n.u32_load(&indices)); (ea, e.u32_load(&indices)));
     check!(u32_permute2(na, nb, n.u32_load(&indices)); (ea, eb, e.u32_load(&indices)));
     let a: [u64; 9] = u.arbitrary()?;
+    let crc = a[0] as u32;
+    let word = a[1];
+    assert_eq!(n.clmul_u64(a[0], word), e.clmul_u64(a[0], word));
+    assert_eq!(n.clmul_u32(crc, word as u32), e.clmul_u32(crc, word as u32));
+    assert_eq!(n.crc32c_u8(crc, word as u8), e.crc32c_u8(crc, word as u8));
+    assert_eq!(
+        n.crc32c_u16(crc, word as u16),
+        e.crc32c_u16(crc, word as u16)
+    );
+    assert_eq!(
+        n.crc32c_u32(crc, word as u32),
+        e.crc32c_u32(crc, word as u32)
+    );
+    assert_eq!(n.crc32c_u64(crc, word), e.crc32c_u64(crc, word));
     let b: [u64; 9] = u.arbitrary()?;
     let mask: [u64; 8] = u.arbitrary()?;
     let na = n.u64_load(&a[1..]);
@@ -319,6 +333,24 @@ pub fn common<N: Simd, E: Simd>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitra
 }
 
 #[cfg(not(miri))]
+fn clmul<N: ClMul, E: ClMul>(n: N, e: E, a: &[u64], b: &[u64]) {
+    let (na, nb) = (n.u64_load(a), n.u64_load(b));
+    let (ea, eb) = (e.u64_load(a), e.u64_load(b));
+    macro_rules! check {
+        ($a:literal, $b:literal) => {
+            assert_eq!(
+                longs(n, n.u64_clmul::<$a, $b>(na, nb)),
+                longs(e, e.u64_clmul::<$a, $b>(ea, eb)),
+            );
+        };
+    }
+    check!(0, 0);
+    check!(1, 0);
+    check!(0, 1);
+    check!(1, 1);
+}
+
+#[cfg(not(miri))]
 fn halves<S: Neon>(simd: S, value: S::U32Half) -> [u64; 10] {
     longs(simd, simd.u32_widen_mul(value, simd.u32_half_splat(1)))
 }
@@ -357,6 +389,7 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
     );
     let a: [u64; 2] = u.arbitrary()?;
     let b: [u64; 2] = u.arbitrary()?;
+    clmul(n, e, &a, &b);
     let acc: [u64; 2] = u.arbitrary()?;
     let na = n.u64_narrow(n.u64_load(&a));
     let nb = n.u64_narrow(n.u64_load(&b));
@@ -487,6 +520,7 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
     narrow!(sha256_msg2(na, nb); (ea, eb));
     let a: [u64; 8] = u.arbitrary()?;
     let b: [u64; 8] = u.arbitrary()?;
+    clmul(n, e, &a, &b);
     let acc: [u64; 8] = u.arbitrary()?;
     assert_eq!(
         longs(

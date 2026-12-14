@@ -8,15 +8,19 @@
 #[cfg(test)]
 extern crate std;
 
+commonware_macros::stability_scope!(BETA {
+    mod core;
+    pub use core::{ArmV9, ClMul, X86V4C, Neon, Operation, Simd};
+    mod dispatch;
+    pub use dispatch::dispatch;
+    pub mod emulated;
+    pub mod native;
+});
+
 commonware_macros::stability_scope!(ALPHA {
     mod consistency;
     pub use consistency::check_consistent;
-    mod core;
-    pub use core::{ArmV9, X86V4C, Neon, Operation, Simd};
-    mod dispatch;
-    pub use dispatch::{dispatch, test_dispatch};
-    pub mod emulated;
-    pub mod native;
+    pub use dispatch::test_dispatch;
     #[cfg(any(test, feature = "fuzz"))]
     pub mod fuzz;
 });

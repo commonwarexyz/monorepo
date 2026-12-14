@@ -22,8 +22,9 @@ workflows:
         # Only check normal dependencies.
         # Propagating to dev-dependencies leads to compilation issues.
         "--dep-kinds=normal:check,dev:ignore",
-        # The stability macros commonware-simd uses work without std, and forwarding
-        # its std feature to commonware-macros would pull in tokio.
+        # The stability and test macros work without std. Forwarding std would
+        # add a tokio dependency to both crates.
+        "--ignore-missing-propagate=commonware-cryptography-crc/std:commonware-macros/std",
         "--ignore-missing-propagate=commonware-simd/std:commonware-macros/std",
         "--show-path",
         "--quiet",

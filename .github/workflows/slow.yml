@@ -31,6 +31,8 @@ jobs:
         include:
           - package: commonware-cryptography
             test_flags: ""
+          - package: commonware-cryptography-crc
+            test_flags: ""
           - package: commonware-cryptography-curve25519
             test_flags: ""
           - package: commonware-cryptography-ml-dsa
@@ -95,7 +97,7 @@ jobs:
         # another fuzz_dir, so it is its own job. A simd/fuzz include row would merge into these.
         fuzz_dir: [simd/fuzz]
         platform: >-
-          ${{ fromJSON(github.event_name == 'pull_request' && '[{}]' || '[{}, {"os":"macos-latest","simd-backend":"neon","cpu-features":"neon sha2 sha3"}]') }}
+          ${{ fromJSON(github.event_name == 'pull_request' && '[{}]' || '[{}, {"os":"macos-latest","simd-backend":"neon","cpu-features":"neon aes pmull crc sha2 sha3"}]') }}
         include:
           - fuzz_dir: allocator/fuzz
           - fuzz_dir: broadcast/fuzz
@@ -249,7 +251,7 @@ jobs:
 
   Unsafe-Tests-Gate:
     name: "Unsafe-Tests"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: Unsafe
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     steps:
@@ -346,7 +348,7 @@ jobs:
 
   Conformance-Gate:
     name: "Breaking Changes"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     needs: conformance
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     steps:
