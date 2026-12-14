@@ -1,4 +1,5 @@
 use super::*;
+use crate::multimmit::{scheme::BatchError, types::Artifact};
 
 #[test]
 fn successor_selects_the_exact_quorum_after_transfer() {
@@ -12,6 +13,15 @@ fn successor_selects_the_exact_quorum_after_transfer() {
     next.network_keys.clone_from(&c.network_keys);
     let sources = [Some(ChainId::new(0))];
     let alternatives = [longer.clone(), shorter.clone()];
+    let single = next
+        .config
+        .clone()
+        .open_successor(&sources, std::slice::from_ref(&longer), |_| true)
+        .unwrap();
+    let mut archive = Epochs::<Sha256>::default();
+    let mut first = next.clone();
+    configure(&mut first, single.clone());
+    archive.register(single.clone(), first.verifier).unwrap();
     assert_eq!(
         next.config
             .clone()
@@ -31,6 +41,22 @@ fn successor_selects_the_exact_quorum_after_transfer() {
         .unwrap();
     configure(&mut next, other);
     let proof = quorum(&next, leader(&next, 1), &[]);
+    assert_eq!(
+        archive.select(proof.encode(), &mut test_rng(), &Sequential),
+        Err(Error::Missing)
+    );
+    let fetch = std::slice::from_ref(&shorter);
+    assert_eq!(
+        archive.acquire(single.epoch(), fetch, |_| false),
+        Err(Error::Missing)
+    );
+    assert_eq!(
+        archive.acquire(single.epoch(), fetch, |_| true).unwrap(),
+        preferred
+    );
+    let from_archive = archive
+        .select(proof.encode(), &mut test_rng(), &Sequential)
+        .unwrap();
     configure(&mut next, preferred);
     let selected = Selected::verify::<Sha256, _>(
         &next.config,
@@ -40,6 +66,7 @@ fn successor_selects_the_exact_quorum_after_transfer() {
         &Sequential,
     )
     .unwrap();
+    assert_eq!(selected, from_archive);
     assert_eq!(selected.candidate().id(), shorter.id());
     let active = next.config.adopt(&selected).unwrap();
     assert!(!active.opening());
@@ -311,14 +338,45 @@ fn a_closing_report_extends_the_named_candidate_regardless_of_local_preference()
             .open_successor(&[Some(ChainId::new(0))], choices, |_| true)
             .unwrap()
     };
+    let missing = open(std::slice::from_ref(&short));
     let a = open(&[short.clone(), long.clone()]);
     let b = open(&[long.clone(), short.clone()]);
     configure(&mut next, b.clone());
     let block = leader(&next, 5);
     let forged = child(&next, short.tips()[0], 9);
     let good = child(&next, long.tips()[0], 10);
+    // The quorum authenticates the missing ID, but its nonempty report
+    // must not pass verification until the named base has been acquired.
+    let mut reports = vec![report(None, &[]); 5];
+    reports[0] = report(None, std::slice::from_ref(&good));
+    let proof = Artifact::Lqc(quorum(&next, block.clone(), &reports));
+    configure(&mut next, missing);
+    assert!(matches!(
+        next.verifier
+            .verify_artifacts_expanded::<_, Sha256, _>(&mut test_rng(), &[&proof], &[], &Sequential)
+            .as_slice(),
+        [Err(BatchError::UnverifiedReports)]
+    ));
+    assert_eq!(
+        next.verifier.verify_artifacts::<_, Sha256, _>(
+            &mut test_rng(),
+            &[&proof],
+            &[],
+            &Sequential
+        ),
+        [false]
+    );
     for protocol in [a, b] {
         configure(&mut next, protocol);
+        assert_eq!(
+            next.verifier.verify_artifacts::<_, Sha256, _>(
+                &mut test_rng(),
+                &[&proof],
+                &[],
+                &Sequential
+            ),
+            [true]
+        );
         let body = VoteBody::for_leader(
             DigestedLeader::new::<Sha256>(&block),
             vec![Position::new(0)],
@@ -344,9 +402,10 @@ fn a_closing_report_extends_the_named_candidate_regardless_of_local_preference()
 
 #[test]
 fn a_losing_opener_acquires_the_winner_and_reopens_its_checkpoint() {
-    deterministic::Runner::new(deterministic::Config::new()
-        .with_seed(809).with_timeout(Some(Duration::from_secs(30))))
-        .start(|context| async move {
+    let config = deterministic::Config::new()
+        .with_seed(809)
+        .with_timeout(Some(Duration::from_secs(30)));
+    deterministic::Runner::new(config).start(|context| async move {
         let old = committee::<Old>(8);
         let winner = close(&old, 2);
         let loser = close(&old, 3);
@@ -354,52 +413,103 @@ fn a_losing_opener_acquires_the_winner_and_reopens_its_checkpoint() {
         c.network_keys.clone_from(&old.network_keys);
         c.identities.clone_from(&old.identities);
         let unconfigured = c.config.clone();
-        let opening = |choice| unconfigured.clone()
-            .open_successor(&[Some(ChainId::new(0))], &[choice], |_| true).unwrap();
+        let opening = |choice| {
+            unconfigured
+                .clone()
+                .open_successor(&[Some(ChainId::new(0))], &[choice], |_| true)
+                .unwrap()
+        };
         configure(&mut c, opening(loser.clone()));
         let first = usize::from(c.config.leader(View::new(1)));
-        let mut cluster = Cluster::from_committee(&context, ClusterOptions {
-            min_view_duration: Some(Duration::from_millis(80)),
-            ..ClusterOptions::new(9,6)
-        }, c.clone()).await;
+        let mut cluster = Cluster::from_committee(
+            &context,
+            ClusterOptions {
+                min_view_duration: Some(Duration::from_millis(80)),
+                ..ClusterOptions::new(9, 6)
+            },
+            c.clone(),
+        )
+        .await;
         cluster.set_checkpoint_interval(NonZeroU64::new(2).unwrap());
         let local = RecordingReporter::default();
-        cluster.launch(LaunchSpec::new(first).reporter(local.clone())).await;
+        cluster
+            .launch(LaunchSpec::new(first).reporter(local.clone()))
+            .await;
         let others = (0..6).filter(|&i| i != first).collect::<Vec<_>>();
         let peers = RecordingReporter::default();
         configure(&mut c, opening(winner.clone()));
         cluster.use_committee(c.clone());
         for &i in &others {
-            cluster.launch(LaunchSpec::new(i).reporter(peers.clone())).await;
+            cluster
+                .launch(LaunchSpec::new(i).reporter(peers.clone()))
+                .await;
         }
         cluster.await_ready(&cluster.all_nodes()).await;
-        cluster.wait_view(&others, View::new(4), Duration::from_secs(10)).await;
+        cluster
+            .wait_view(&others, View::new(4), Duration::from_secs(10))
+            .await;
         assert!(peers.activities().iter().any(|a| matches!(a,
             Activity::CandidateRequired {id, certified: false, ..} if *id == loser.id())));
         assert!(local.activities().iter().any(|a| matches!(a,
             Activity::CandidateRequired {id, certified: true, ..} if *id == winner.id())));
-        assert!(!local.activities().iter().any(|a| matches!(a, Activity::Proven {..})));
+        assert!(
+            !local
+                .activities()
+                .iter()
+                .any(|a| matches!(a, Activity::Proven { .. }))
+        );
         assert!(cluster.checkpoint_blobs(first).await > 0);
-        let witness = peers.activities().into_iter().find_map(|event| match event {
-            Activity::Proven {proof, ..} => Some(proof.lqc().clone()),
-            _ => None,
-        }).unwrap();
-        let selected = Selected::verify::<Sha256,_>(&c.config, &c.verifier,
-            &witness, &mut test_rng(), &Sequential).unwrap();
+        let witness = peers
+            .activities()
+            .into_iter()
+            .find_map(|event| match event {
+                Activity::Proven { proof, .. } => Some(proof.lqc().clone()),
+                _ => None,
+            })
+            .unwrap();
+        let selected = Selected::verify::<Sha256, _>(
+            &c.config,
+            &c.verifier,
+            &witness,
+            &mut test_rng(),
+            &Sequential,
+        )
+        .unwrap();
         assert_eq!(selected.candidate().id(), winner.id());
         cluster.crash(first).await;
-        let seal = seal::<_,Sha256,_>(context.child("seal"), SealConfig {
-            prefix:"offline", protocol:&old.config, scheme:&old.signers[first], tuning:Tuning::default(),
-            page_cache:CacheRef::new(paged::page_size(4096),NZUsize!(8)),
-            max_choices:NZUsize!(4)
-        }, &winner).await.unwrap();
+        let seal = seal::<_, Sha256, _>(
+            context.child("seal"),
+            SealConfig {
+                prefix: "offline",
+                protocol: &old.config,
+                scheme: &old.signers[first],
+                tuning: Tuning::default(),
+                page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(8)),
+                max_choices: NZUsize!(4),
+            },
+            &winner,
+        )
+        .await
+        .unwrap();
         let active = c.config.clone().adopt(&selected).unwrap();
         configure(&mut c, active);
         cluster.use_committee(c);
-        cluster.launch(LaunchSpec::new(first).transfer(seal).reporter(local.clone())).await;
+        cluster
+            .launch(
+                LaunchSpec::new(first)
+                    .transfer(seal)
+                    .reporter(local.clone()),
+            )
+            .await;
         cluster.await_ready(&[first]).await;
-        cluster.wait_view(&[first], View::new(8), Duration::from_secs(10)).await;
-        assert!(local.activities().iter().any(|a| matches!(a,
-            Activity::Proven {proof, ..} if proof.lqc().leader().predecessor() == Some(winner.id()))));
+        cluster
+            .wait_view(&[first], View::new(8), Duration::from_secs(10))
+            .await;
+        assert!(local.activities().iter().any(|activity| {
+            matches!(activity,
+                Activity::Proven { proof, .. }
+                    if proof.lqc().leader().predecessor() == Some(winner.id())
+            )
+        }));
     });
 }

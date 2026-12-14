@@ -135,7 +135,10 @@ vote signs the ordered reports themselves. The tally retains them in signer orde
    fail admission before the normal and V-QC-triggered routes. Acquire missing data
    outside the engine on an authenticated `Activity::CandidateRequired` and reopen the
    same partition. Prioritize quorum references. Keep at most one committee's worth
-   of candidates in memory. Verify a candidate before expanding the set.
+   of candidates in memory. Use `Epochs::acquire` to extend the registered verifier
+   and obtain the matching opening protocol without changing its keys. A valid quorum
+   signature can identify missing data even when its reports require that data to
+   verify. Recheck the full proof after acquisition before acting on it.
    Closing reports sign the leader's predecessor ID, so a nonempty suffix is checked
    against that candidate even at a validator that preferred a different log.
 3. A successor L-QC selects the log. Marshal finishes the frozen prefix, then
@@ -159,8 +162,10 @@ vote signs the ordered reports themselves. The tally retains them in signer orde
    The successor segment seeds its one opening record from the authenticated genesis.
    A V-QC that still has the inherited tips and opening commitment contributes no
    further link. This remains true even if a leader proposed unsupported payloads.
-   Likewise all closing descendants keep the same history commitment. Different
-   sets of closing proofs therefore produce the same application boundaries.
+   All closing descendants commit to one frozen record. Its tips replace the
+   proposal vector on the wire, so a follower can open that final commitment
+   even after the original parent retires. Different sets of closing proofs
+   therefore produce the same application boundaries.
 
 A continuing producer re-offers retained ordinary headers before building new payloads.
 The signed availability envelope names the voting epoch, active slot and original header.

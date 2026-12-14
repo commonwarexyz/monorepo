@@ -17,7 +17,7 @@ use crate::{
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use commonware_codec::{
-    Buf, EncodeSize, Error as CodecError, FixedSize as _, RangeCfg, Read, ReadExt, Write,
+    Buf, EncodeSize, Error as CodecError, FixedSize as _, RangeCfg, Read, ReadExt, Viewing, Write,
 };
 use commonware_cryptography::Digest;
 use core::fmt;
@@ -37,13 +37,25 @@ pub(crate) fn report_buffer<D: Digest>(predecessor: Option<CertificateId<D>>) ->
     bytes
 }
 
-pub(crate) const REPORT_VERSION: u8 = 1;
+const REPORT_VERSION: u8 = 1;
+
+/// Read the signed prefix before interpreting any payment path.
+pub(crate) fn report_predecessor<D: Digest>(
+    buf: &mut impl Buf,
+    successor: bool,
+) -> Result<Option<CertificateId<D>>, CodecError> {
+    if u8::read(buf)? != REPORT_VERSION {
+        return Err(CodecError::Invalid("ClosingReport", "unknown version"));
+    }
+    successor.then(|| CertificateId::read(buf)).transpose()
+}
 
 pub(super) fn report_matches<D: Digest>(
-    bytes: &[u8],
+    bytes: &Bytes,
     predecessor: Option<CertificateId<D>>,
 ) -> bool {
-    predecessor.is_none_or(|id| bytes.get(1..1 + D::SIZE) == Some(id.get().as_ref()))
+    report_predecessor(&mut Viewing::new(bytes), predecessor.is_some())
+        .is_ok_and(|id| id == predecessor)
 }
 
 /// A bounded sequence of application commitments extending one voted position.

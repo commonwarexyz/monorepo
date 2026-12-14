@@ -46,7 +46,7 @@ use crate::{
 #[cfg(any(test, feature = "mocks", not(target_arch = "wasm32")))]
 pub use assemble::SignatureVerification;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use batch::CertificateVotes;
+pub(crate) use batch::{BatchError, CertificateVotes};
 use commonware_cryptography::{
     Digest,
     certificate::{self, Membership, Roster as _},

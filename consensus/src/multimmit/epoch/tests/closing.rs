@@ -216,12 +216,11 @@ fn coverage_on_a_rival_branch_cannot_extend_or_poison_the_frozen_prefix() {
     let rival = child(&c, initial, 2);
     let next = child(&c, rival.block_ref::<Sha256>(), 3);
     let template = leader(&c, 5);
-    let block = LeaderBlock::with_predecessor(
+    let block = LeaderBlock::closing::<Sha256>(
         template.round(),
         template.parent(),
         None,
-        template.history(),
-        vec![ChainProposal::new(emitted.chain(), Anchor::Tip(emitted), vec![], 0).unwrap()],
+        TipRecord::at_tips(template.history(), vec![emitted]).unwrap(),
         c.codec(),
     )
     .unwrap();

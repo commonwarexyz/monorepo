@@ -152,6 +152,13 @@ where
                 }
             }
         }
+        if let Some(record) = proof.lqc().leader().frozen() {
+            let history = proof.lqc().leader().history();
+            if self.proofs.insert_record(history, Arc::clone(record)) {
+                self.metrics.records.inc();
+            }
+            self.records.insert(history, Arc::clone(record));
+        }
         let id = proof.id();
         if self.proofs.insert_lqc(&proof) {
             self.metrics.lqcs.inc();

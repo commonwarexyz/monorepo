@@ -287,6 +287,9 @@ impl<S: Scheme> Generic<S> {
             strategy: &impl Strategy,
         ) -> Result<Vqc<S, D>, Error> {
             self.ensure_leader(&leader)?;
+            if !leader.valid_history::<H>() {
+                return Err(Error::Transcript);
+            }
             let codec = self.codec_config();
             if !(codec.view_quorum()..=codec.vqc_max_messages()).contains(&messages.len()) {
                 return Err(Error::Quorum);
@@ -373,6 +376,9 @@ impl<S: Scheme> Generic<S> {
             strategy: &impl Strategy,
         ) -> Result<Lqc<S, D>, Error> {
             self.ensure_leader(&leader)?;
+            if !leader.valid_history::<H>() {
+                return Err(Error::Transcript);
+            }
             let codec = self.codec_config();
             if votes.len() != codec.view_quorum() {
                 return Err(Error::Quorum);
