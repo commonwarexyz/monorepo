@@ -28,7 +28,7 @@ use crate::{
 use bytes::Bytes;
 use commonware_actor::{Feedback, mailbox};
 use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Sender, utils::StaticProvider};
 use commonware_parallel::Strategy;
@@ -38,7 +38,7 @@ use commonware_runtime::{
     telemetry::{metrics::HistogramExt as _, traces::TracedExt as _},
 };
 use commonware_utils::{
-    NonZeroDuration,
+    Array, NonZeroDuration,
     channel::{fallible::OneshotExt as _, oneshot},
     futures::Pool,
 };
@@ -96,13 +96,13 @@ impl Subscriber {
 struct NonBlocking<B>(B);
 
 impl<B: Blocker> Blocker for NonBlocking<B> {
-    type PublicKey = B::PublicKey;
+    type Name = B::Name;
 
-    fn block(&mut self, _: Self::PublicKey) -> Feedback {
+    fn block(&mut self, _: Self::Name) -> Feedback {
         Feedback::Ok
     }
 
-    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::PublicKey> {
+    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::Name> {
         self.0.blocked()
     }
 }
@@ -307,9 +307,9 @@ pub(crate) struct Actor<E, H, P, S, B, T>
 where
     E: Clock + Spawner + Metrics + Rng,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
+    B: Blocker<Name = P>,
     T: Strategy,
 {
     context: ContextCell<E>,
@@ -328,9 +328,9 @@ impl<E, H, P, S, B, T> Actor<E, H, P, S, B, T>
 where
     E: Clock + Spawner + Metrics + Rng,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
-    B: Blocker<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
+    B: Blocker<Name = P>,
     T: Strategy,
 {
     /// Creates the resolver and its voter-facing control and query mailboxes.
@@ -359,7 +359,7 @@ where
     pub(crate) fn start(
         mut self,
         voter: Resolutions<S, H::Digest>,
-        network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
+        network: (impl Sender<Name = P>, impl Receiver<Name = P>),
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(voter, network))
     }
@@ -368,7 +368,7 @@ where
     async fn run(
         self,
         voter: Resolutions<S, H::Digest>,
-        network: (impl Sender<PublicKey = P>, impl Receiver<PublicKey = P>),
+        network: (impl Sender<Name = P>, impl Receiver<Name = P>),
     ) {
         let Self {
             context,
@@ -441,8 +441,8 @@ struct Service<E, H, P, S, T>
 where
     E: Clock + Spawner + Metrics,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     T: Strategy,
 {
     context: ContextCell<E>,
@@ -472,8 +472,8 @@ impl<E, H, P, S, T> Service<E, H, P, S, T>
 where
     E: Clock + Spawner + Metrics,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     T: Strategy,
 {
     async fn run(mut self) {

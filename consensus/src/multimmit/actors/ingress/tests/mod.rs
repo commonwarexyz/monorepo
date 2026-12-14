@@ -161,13 +161,13 @@ impl ReadyReceiver {
 
 impl Receiver for ReadyReceiver {
     type Error = Infallible;
-    type PublicKey = Ed25519PublicKey;
+    type Name = Ed25519PublicKey;
 
     fn capacity(&self) -> NonZeroUsize {
         NonZeroUsize::new(1_024).expect("non-zero")
     }
 
-    async fn recv(&mut self) -> Result<(Self::PublicKey, IoBuf), Self::Error> {
+    async fn recv(&mut self) -> Result<(Self::Name, IoBuf), Self::Error> {
         if self.immediate > 0 {
             self.immediate -= 1;
             return Ok(self.messages.pop_front().expect("immediate message exists"));
@@ -521,7 +521,7 @@ impl Harness {
         &self,
         peer: usize,
         channel: u64,
-    ) -> impl P2pSender<PublicKey = Ed25519PublicKey> + use<> {
+    ) -> impl P2pSender<Name = Ed25519PublicKey> + use<> {
         let peer = self.peers[peer].clone();
         let (sender, _) = self
             .oracle

@@ -10,7 +10,7 @@ use crate::{
         types::{Activity, Context, PathLimits},
     },
 };
-use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography::{Digest, Hasher};
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
@@ -18,6 +18,7 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_storage::Context as StorageContext;
+use commonware_utils::Array;
 use std::{
     num::{NonZeroU64, NonZeroUsize},
     time::Duration,
@@ -37,14 +38,14 @@ pub(crate) struct Config<E, H, P, S, A, R, F, T, C, B>
 where
     E: StorageContext,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
-    R: Relay<Digest = H::Digest, PublicKey = P, Plan = ()>,
+    R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
     F: Reporter<Activity = Activity<S, H::Digest>>,
     T: Strategy,
     C: Strategy,
-    B: Blocker<PublicKey = P>,
+    B: Blocker<Name = P>,
 {
     /// Scheme holding this replica's key material (or verifier-only material).
     pub(crate) scheme: Generic<S>,

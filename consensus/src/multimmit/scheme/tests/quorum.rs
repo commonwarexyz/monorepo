@@ -65,6 +65,7 @@ fn ed25519_runs_payment_epochs() {
 #[test]
 fn generic_new_checks_the_committee_and_the_local_signer() {
     let (_, participants) = identities();
+    let participants = commonware_utils::ordered::BiMap::from(participants);
     let namespace = NAMESPACE;
     let available = parameters(false);
     let (ordinary, da, nullify) = (
@@ -86,7 +87,7 @@ fn generic_new_checks_the_committee_and_the_local_signer() {
     assert_eq!(
         Generic::<Ed25519>::new(
             &available,
-            ed25519_suite::ordinary::Scheme::verifier(namespace, small),
+            ed25519_suite::ordinary::Scheme::verifier(namespace, small.into()),
             ed25519_suite::da::Scheme::verifier(namespace, participants.clone()),
             ed25519_suite::nullify::Scheme::verifier(namespace, participants.clone()),
         )

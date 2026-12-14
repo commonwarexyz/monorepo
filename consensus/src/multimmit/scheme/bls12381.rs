@@ -33,7 +33,6 @@ use crate::multimmit::{config::Parameters, faults::MultimmitFaults as _};
 use bytes::BytesMut;
 use commonware_codec::{Read, Write as _};
 use commonware_cryptography::{
-    PublicKey,
     bls12381::{
         certificate::{multisig, threshold},
         primitives::{
@@ -48,7 +47,7 @@ use commonware_cryptography::{
 use commonware_math::{algebra::Additive, poly::Poly};
 use commonware_parallel::{Sequential, Strategy};
 use commonware_utils::{
-    N5f1, Participant, TryFromIterator,
+    Array, N5f1, Participant, TryFromIterator,
     ordered::{BiMap, Set},
 };
 use core::{fmt, hash::Hash, num::NonZeroU32};
@@ -69,7 +68,7 @@ pub mod da {
     use crate::multimmit::scheme::{Available, DaSubject, Namespace};
     use commonware_cryptography::impl_certificate_bls12381_threshold;
 
-    impl_certificate_bls12381_threshold!(DaSubject, Namespace, Available);
+    impl_certificate_bls12381_threshold!(&'a DaSubject, Namespace, Available);
 }
 
 /// Ordinary keys signing data-availability votes, aggregated at `n-2f` or more with a signer
@@ -78,7 +77,7 @@ pub mod da_aggregate {
     use crate::multimmit::scheme::{Available, DaSubject, Namespace};
     use commonware_cryptography::impl_certificate_bls12381_multisig;
 
-    impl_certificate_bls12381_multisig!(DaSubject, Namespace, Available);
+    impl_certificate_bls12381_multisig!(&'a DaSubject, Namespace, Available);
 }
 
 /// `2f+1` threshold nullification keys.
@@ -86,7 +85,7 @@ pub mod nullify {
     use crate::multimmit::scheme::{Namespace, NullifyFaults, NullifySubject};
     use commonware_cryptography::impl_certificate_bls12381_threshold;
 
-    impl_certificate_bls12381_threshold!(NullifySubject, Namespace, NullifyFaults);
+    impl_certificate_bls12381_threshold!(&'a NullifySubject, Namespace, NullifyFaults);
 }
 
 /// Data-availability certificates from an `n-2f` threshold sharing (the default).
@@ -107,44 +106,53 @@ pub struct Aggregate;
 /// A BLS12-381 data-availability role: [`Threshold`] or [`Aggregate`].
 pub trait DaRole: Copy + fmt::Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// The DA role scheme over identities `P` and BLS variant `V`.
-    type Da<P: PublicKey, V: Variant>: for<'a> certificate::Scheme<
-            PublicKey = P,
+    type Da<P: Array, V: Variant>: for<'a> certificate::Scheme<
+            Name = P,
             Faults = Available,
             Signature = V::Signature,
-            Subject<'a, RoleDigest> = DaSubject,
+            Subject<'a, RoleDigest> = &'a DaSubject,
+        >;
+
+    /// The verifier used when the threshold sharings are unavailable.
+    type DaVerifier<P: Array, V: Variant>: for<'a> Verifier<
+            Faults = Available,
+            Certificate = <Self::Da<P, V> as Verifier>::Certificate,
+            Subject<'a, RoleDigest> = &'a DaSubject,
         >;
 
     /// Returns the decoding configuration of a certificate in a committee of `participants`.
     #[doc(hidden)]
-    fn certificate_config<P: PublicKey, V: Variant>(
+    fn certificate_config<P: Array, V: Variant>(
         participants: usize,
     ) -> <<Self::Da<P, V> as Verifier>::Certificate as Read>::Cfg;
 
     /// Returns how many signers a certificate aggregates, or `None` when it does not reveal them.
     #[doc(hidden)]
-    fn signers<P: PublicKey, V: Variant>(
+    fn signers<P: Array, V: Variant>(
         certificate: &<Self::Da<P, V> as Verifier>::Certificate,
     ) -> Option<usize>;
 }
 
 impl DaRole for Threshold {
-    type Da<P: PublicKey, V: Variant> = da::Scheme<P, V>;
+    type Da<P: Array, V: Variant> = da::Scheme<P, V>;
+    type DaVerifier<P: Array, V: Variant> = da::CertificateVerifier<V>;
 
-    fn certificate_config<P: PublicKey, V: Variant>(_: usize) {}
+    fn certificate_config<P: Array, V: Variant>(_: usize) {}
 
-    fn signers<P: PublicKey, V: Variant>(_: &threshold::Certificate<V>) -> Option<usize> {
+    fn signers<P: Array, V: Variant>(_: &threshold::Certificate<V>) -> Option<usize> {
         None
     }
 }
 
 impl DaRole for Aggregate {
-    type Da<P: PublicKey, V: Variant> = da_aggregate::Scheme<P, V>;
+    type Da<P: Array, V: Variant> = da_aggregate::Scheme<P, V>;
+    type DaVerifier<P: Array, V: Variant> = da_aggregate::Scheme<P, V>;
 
-    fn certificate_config<P: PublicKey, V: Variant>(participants: usize) -> usize {
+    fn certificate_config<P: Array, V: Variant>(participants: usize) -> usize {
         participants
     }
 
-    fn signers<P: PublicKey, V: Variant>(certificate: &multisig::Certificate<V>) -> Option<usize> {
+    fn signers<P: Array, V: Variant>(certificate: &multisig::Certificate<V>) -> Option<usize> {
         Some(certificate.signers.count())
     }
 }
@@ -187,11 +195,13 @@ impl<P, V, R> fmt::Debug for Scheme<P, V, R> {
     }
 }
 
-impl<P: PublicKey, V: Variant, R: DaRole> super::Scheme for Scheme<P, V, R> {
-    type PublicKey = P;
+impl<P: Array, V: Variant, R: DaRole> super::Scheme for Scheme<P, V, R> {
+    type Name = P;
     type Ordinary = ordinary::Scheme<P, V>;
     type Da = R::Da<P, V>;
     type Nullify = nullify::Scheme<P, V>;
+    type DaVerifier = R::DaVerifier<P, V>;
+    type NullifyVerifier = nullify::CertificateVerifier<V>;
 
     fn da_certificate_config(participants: usize) -> <super::DaCertificateOf<Self> as Read>::Cfg {
         R::certificate_config::<P, V>(participants)
@@ -199,7 +209,10 @@ impl<P: PublicKey, V: Variant, R: DaRole> super::Scheme for Scheme<P, V, R> {
 
     fn nullification_config(_: usize) {}
 
-    fn da_signers(_: &Self::Da, certificate: &super::DaCertificateOf<Self>) -> Option<usize> {
+    fn da_signers(
+        _: Option<&Self::Da>,
+        certificate: &super::DaCertificateOf<Self>,
+    ) -> Option<usize> {
         R::signers::<P, V>(certificate)
     }
 }
@@ -218,7 +231,7 @@ pub struct SignerKeys {
 }
 
 /// Returns the local participant of a roster, by its ordinary public key.
-fn roster_participant<P: PublicKey, V: Variant>(
+fn roster_participant<P: Array, V: Variant>(
     roster: &Roster<P, V>,
     ordinary: &Private,
 ) -> Result<Participant, Error> {
@@ -232,7 +245,7 @@ fn roster_participant<P: PublicKey, V: Variant>(
         .ok_or(Error::UnknownKey)
 }
 
-impl<P: PublicKey, V: Variant> Scheme<P, V, Threshold> {
+impl<P: Array, V: Variant> Scheme<P, V, Threshold> {
     /// Creates a signer from the local participant's ordinary key and threshold shares.
     ///
     /// See the module-level security requirements. Fails when any key, share, sharing, or
@@ -300,9 +313,9 @@ impl<P: PublicKey, V: Variant> Scheme<P, V, Threshold> {
         validate_identities::<V>(&da_identity, &nullification_identity)?;
         let namespace = parameters.namespace();
         let ordinary = ordinary::Scheme::verifier(namespace, roster.participants);
-        let da = da::Scheme::certificate_verifier(namespace, da_identity);
-        let nullify = nullify::Scheme::certificate_verifier(namespace, nullification_identity);
-        Generic::new(parameters, ordinary, da, nullify).map(Generic::certificates_only)
+        let da = da::CertificateVerifier::new(namespace, da_identity);
+        let nullify = nullify::CertificateVerifier::new(namespace, nullification_identity);
+        Generic::certificates_only(parameters, ordinary, da, nullify)
     }
 
     /// Deals a complete committee from one trusted dealer, for tests and local deployments.
@@ -350,7 +363,7 @@ impl<P: PublicKey, V: Variant> Scheme<P, V, Threshold> {
     }
 }
 
-impl<P: PublicKey, V: Variant> Scheme<P, V, Aggregate> {
+impl<P: Array, V: Variant> Scheme<P, V, Aggregate> {
     /// Creates a signer from the local participant's ordinary key and nullification share.
     ///
     /// The ordinary key also signs DA votes, under their own namespace. See the module-level
@@ -413,8 +426,8 @@ impl<P: PublicKey, V: Variant> Scheme<P, V, Aggregate> {
         let namespace = parameters.namespace();
         let da = da_aggregate::Scheme::verifier(namespace, roster.participants.clone());
         let ordinary = ordinary::Scheme::verifier(namespace, roster.participants);
-        let nullify = nullify::Scheme::certificate_verifier(namespace, nullification_identity);
-        Generic::new(parameters, ordinary, da, nullify).map(Generic::certificates_only)
+        let nullify = nullify::CertificateVerifier::new(namespace, nullification_identity);
+        Generic::certificates_only(parameters, ordinary, da, nullify)
     }
 
     /// Deals a complete committee from one trusted dealer, for tests and local deployments.
@@ -453,7 +466,7 @@ impl<P: PublicKey, V: Variant> Scheme<P, V, Aggregate> {
 }
 
 /// Deals one ordinary key per identity with its proof of possession, and verifies the roster.
-fn deal_roster<P: PublicKey, V: Variant>(
+fn deal_roster<P: Array, V: Variant>(
     rng: &mut impl CryptoRng,
     parameters: &Parameters,
     identities: &Set<P>,
@@ -479,7 +492,7 @@ fn deal_roster<P: PublicKey, V: Variant>(
 }
 
 /// A committee dealt by [`Scheme::deal`] under the [`Threshold`] DA role.
-pub struct Dealt<P: PublicKey, V: Variant> {
+pub struct Dealt<P: Array, V: Variant> {
     /// The verified ordinary-key roster.
     pub roster: Roster<P, V>,
     /// The data-availability sharing.
@@ -493,7 +506,7 @@ pub struct Dealt<P: PublicKey, V: Variant> {
 }
 
 /// A committee dealt by [`Scheme::deal`] under the [`Aggregate`] DA role.
-pub struct AggregateDealt<P: PublicKey, V: Variant> {
+pub struct AggregateDealt<P: Array, V: Variant> {
     /// The verified ordinary-key roster.
     pub roster: Roster<P, V>,
     /// The `2f+1` nullification sharing.
@@ -520,12 +533,12 @@ pub struct DealtSharing<V: Variant> {
 /// proof signs under a namespace bound to the holder's identity, so no participant can register
 /// another's key as its own.
 #[derive(Clone)]
-pub struct Roster<P: PublicKey, V: Variant> {
+pub struct Roster<P: Array, V: Variant> {
     participants: BiMap<P, V::Public>,
     namespace: Vec<u8>,
 }
 
-impl<P: PublicKey, V: Variant> fmt::Debug for Roster<P, V> {
+impl<P: Array, V: Variant> fmt::Debug for Roster<P, V> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Roster")
@@ -534,7 +547,7 @@ impl<P: PublicKey, V: Variant> fmt::Debug for Roster<P, V> {
     }
 }
 
-impl<P: PublicKey, V: Variant> Roster<P, V> {
+impl<P: Array, V: Variant> Roster<P, V> {
     /// Verifies one proof of possession per participant and returns the ordered roster.
     ///
     /// `participants` pairs each identity with its ordinary public key and proof. Fails unless

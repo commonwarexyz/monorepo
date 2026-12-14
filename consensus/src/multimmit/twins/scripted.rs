@@ -391,7 +391,7 @@ where
         mut inner: R,
         sender: PumpSender<E, Self::Tag>,
     ) where
-        R: commonware_p2p::Receiver<Error = E, PublicKey = ed25519::PublicKey>,
+        R: commonware_p2p::Receiver<Error = E, Name = ed25519::PublicKey>,
     {
         let Self { plan, probe } = self;
         let mut state = if plan.is_some() {
@@ -1005,13 +1005,13 @@ struct ControlledReceiver {
 
 impl commonware_p2p::Receiver for ControlledReceiver {
     type Error = std::io::Error;
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
 
     fn capacity(&self) -> std::num::NonZeroUsize {
         std::num::NonZeroUsize::new(1_024).expect("non-zero")
     }
 
-    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::PublicKey>, Self::Error> {
+    async fn recv(&mut self) -> Result<commonware_p2p::Message<Self::Name>, Self::Error> {
         let message = self
             .messages
             .recv()

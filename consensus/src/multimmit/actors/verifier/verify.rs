@@ -15,8 +15,9 @@ use crate::{
     },
     types::{Attributable as _, Participant},
 };
-use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
+use commonware_utils::Array;
 use rand_core::CryptoRng;
 use std::sync::Arc;
 
@@ -42,8 +43,8 @@ pub(crate) fn verify<H, P, S>(
 ) -> VerificationCompletion<S, H::Digest>
 where
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
 {
     let items = job.items();
     let mut derivations = Derivations::<S, H> {
@@ -108,8 +109,8 @@ fn batch_verdicts<H, P, S>(
 ) -> Vec<Authentication<H>>
 where
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
 {
     let mut valid = Vec::with_capacity(items.len());
     let mut batched = Vec::with_capacity(items.len());
@@ -163,8 +164,8 @@ fn da_equivocator<P, S, D>(
     strategy: &impl Strategy,
 ) -> Option<Participant>
 where
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     D: Digest,
 {
     let prior = known

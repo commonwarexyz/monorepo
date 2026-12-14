@@ -42,14 +42,14 @@ impl RecordingBlocker {
 }
 
 impl commonware_p2p::Blocker for RecordingBlocker {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
 
-    fn block(&mut self, peer: Self::PublicKey) -> Feedback {
+    fn block(&mut self, peer: Self::Name) -> Feedback {
         self.blocked.lock().push(peer);
         Feedback::Ok
     }
 
-    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::PublicKey> {
+    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::Name> {
         let (_, receiver) = ring::channel(NZUsize!(1));
         receiver
     }
@@ -454,7 +454,7 @@ impl Automaton for MockApplication {
 
 impl Relay for MockApplication {
     type Digest = Sha256Digest;
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
     type Plan = ();
 
     fn broadcast(&mut self, _payload: Self::Digest, (): Self::Plan) -> Feedback {

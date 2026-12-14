@@ -25,9 +25,10 @@ use crate::multimmit::{
     scheme::Scheme,
 };
 use commonware_actor::mailbox::{self, Policy, UnreliablePolicy};
-use commonware_cryptography::{Digest, PublicKey};
+use commonware_cryptography::Digest;
 use commonware_p2p::Sender;
 use commonware_runtime::Clock as _;
+use commonware_utils::Array;
 use futures::{FutureExt as _, future::poll_fn, task::noop_waker_ref};
 use std::{
     future::Future,
@@ -174,7 +175,7 @@ impl ReadinessCursor {
     }
 
     /// Moves the scan start past `event`'s input and, for a rotating source, past `source`.
-    pub(crate) const fn record<P: PublicKey, S: Scheme, D: Digest>(
+    pub(crate) const fn record<P: Array, S: Scheme, D: Digest>(
         &mut self,
         source: Option<Source>,
         event: &RuntimeEvent<P, S, D>,
@@ -220,7 +221,7 @@ pub(crate) enum Arm {
 }
 
 /// One ready runtime input, before it is admitted to the core.
-pub(crate) enum RuntimeEvent<P: PublicKey, S: Scheme, D: Digest> {
+pub(crate) enum RuntimeEvent<P: Array, S: Scheme, D: Digest> {
     Persistence(Output<S, D>),
     /// A persistence command slot freed, or the persistence actor closed.
     PersistenceCapacity(Result<(), persistence::Error>),
@@ -239,7 +240,7 @@ pub(crate) enum RuntimeEvent<P: PublicKey, S: Scheme, D: Digest> {
     InputClosed,
 }
 
-impl<P: PublicKey, S: Scheme, D: Digest> RuntimeEvent<P, S, D> {
+impl<P: Array, S: Scheme, D: Digest> RuntimeEvent<P, S, D> {
     /// Returns the core lane this event feeds, if any.
     pub(crate) const fn core_lane(&self) -> Option<Lane> {
         match self {
@@ -266,7 +267,7 @@ impl<P: PublicKey, S: Scheme, D: Digest> RuntimeEvent<P, S, D> {
 /// and verification batch cover work that accumulated while the voter was busy.
 /// View-critical batches retain the ingress actor's small artifact bound. Whole cohorts stay
 /// intact, including indivisible parent-and-proposal groups.
-pub(crate) struct ObservedBatch<P: PublicKey, S: Scheme, D: Digest> {
+pub(crate) struct ObservedBatch<P: Array, S: Scheme, D: Digest> {
     pub(crate) artifacts: Vec<(P, IdentifiedArtifact<S, D>)>,
     pub(crate) spans: Vec<Span>,
     pub(crate) cohorts: usize,
@@ -276,7 +277,7 @@ pub(crate) struct ObservedBatch<P: PublicKey, S: Scheme, D: Digest> {
     pub(crate) bytes: usize,
 }
 
-impl<P: PublicKey, S: Scheme, D: Digest> ObservedBatch<P, S, D> {
+impl<P: Array, S: Scheme, D: Digest> ObservedBatch<P, S, D> {
     /// Merges adjacent compatible cohorts within their item bound, carrying the first incompatible
     /// cohort into the next batch without reordering observations.
     ///
@@ -402,7 +403,7 @@ impl<T: UnreliablePolicy> Inbound for mailbox::UnreliableReceiver<T> {
 impl<T, Sn> Live<T, Sn>
 where
     T: VoterTypes,
-    Sn: Sender<PublicKey = T::PublicKey>,
+    Sn: Sender<Name = T::Name>,
 {
     /// Captures which sources the core can admit right now.
     pub(crate) fn gates(&self) -> Gates {
@@ -427,7 +428,7 @@ where
     pub(crate) async fn next_event(
         &mut self,
         cursor: &mut ReadinessCursor,
-    ) -> Option<RuntimeEvent<T::PublicKey, T::Scheme, DigestOf<T>>> {
+    ) -> Option<RuntimeEvent<T::Name, T::Scheme, DigestOf<T>>> {
         if self.pending_inspection.is_some() {
             // The inspection stays pending during the scan, which keeps the query source closed.
             if matches!(
@@ -463,7 +464,7 @@ where
         &mut self,
         cursor: &mut ReadinessCursor,
         excluded: Option<Lane>,
-    ) -> Option<RuntimeEvent<T::PublicKey, T::Scheme, DigestOf<T>>> {
+    ) -> Option<RuntimeEvent<T::Name, T::Scheme, DigestOf<T>>> {
         if !self.persistence.has_capacity()
             && let Some(result) = self
                 .persistence
@@ -532,7 +533,7 @@ where
     pub(super) async fn wait(
         &mut self,
         cursor: &mut ReadinessCursor,
-    ) -> RuntimeEvent<T::PublicKey, T::Scheme, DigestOf<T>> {
+    ) -> RuntimeEvent<T::Name, T::Scheme, DigestOf<T>> {
         let gates = self.gates();
         // A fenced voter cannot rely on new ingress to fill a quiet journal prefix.
         if self.persistence.ledger().fenced()
@@ -623,7 +624,7 @@ where
         &mut self,
         arm: Arm,
         probe: &mut Probe<'_, '_>,
-    ) -> Poll<RuntimeEvent<T::PublicKey, T::Scheme, DigestOf<T>>> {
+    ) -> Poll<RuntimeEvent<T::Name, T::Scheme, DigestOf<T>>> {
         match arm {
             Arm::Persistence => probe.recv(self.persistence.output()).map(|output| {
                 RuntimeEvent::Persistence(output.unwrap_or_else(|| self.persistence_closed()))

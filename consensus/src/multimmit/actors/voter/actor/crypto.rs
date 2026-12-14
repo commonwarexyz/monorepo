@@ -21,13 +21,13 @@ use crate::{
     },
     types::View,
 };
-use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
 use commonware_runtime::{
     Clock,
     telemetry::metrics::{Histogram, HistogramExt as _},
 };
-use commonware_utils::futures::Pool;
+use commonware_utils::{Array, futures::Pool};
 use futures::FutureExt as _;
 use rand::{SeedableRng as _, rngs::StdRng};
 use rand_core::CryptoRng;
@@ -69,7 +69,7 @@ pub(crate) type CryptoResult<S, D> =
     Result<Result<CryptoOutcome<S, D>, SchemeError>, WorkerPanicked>;
 
 /// A leader-path certificate assembled from a machine-selected, preverified quorum.
-pub(crate) trait QuorumJob<H: Hasher, P: PublicKey, S: Scheme>: Send + 'static {
+pub(crate) trait QuorumJob<H: Hasher, P: Array, S: Scheme>: Send + 'static {
     /// Returns the view whose leader the certificate names.
     fn view(&self) -> View;
 
@@ -82,7 +82,7 @@ pub(crate) trait QuorumJob<H: Hasher, P: PublicKey, S: Scheme>: Send + 'static {
     ) -> Result<CryptoOutcome<S, H::Digest>, SchemeError>;
 }
 
-impl<H: Hasher, P: PublicKey, S: Scheme> QuorumJob<H, P, S> for VqcAggregateJob<S, H::Digest> {
+impl<H: Hasher, P: Array, S: Scheme> QuorumJob<H, P, S> for VqcAggregateJob<S, H::Digest> {
     fn view(&self) -> View {
         self.leader().view()
     }
@@ -110,7 +110,7 @@ impl<H: Hasher, P: PublicKey, S: Scheme> QuorumJob<H, P, S> for VqcAggregateJob<
     }
 }
 
-impl<H: Hasher, P: PublicKey, S: Scheme> QuorumJob<H, P, S> for LqcAggregateJob<S, H::Digest> {
+impl<H: Hasher, P: Array, S: Scheme> QuorumJob<H, P, S> for LqcAggregateJob<S, H::Digest> {
     fn view(&self) -> View {
         self.leader().view()
     }
@@ -221,7 +221,7 @@ impl<T: VoterTypes> CryptoExecutor<T> {
     }
 
     /// Assembles one V-QC or L-QC from its preverified quorum.
-    pub(crate) fn aggregate<Q: QuorumJob<T::Hasher, T::PublicKey, T::Scheme>>(
+    pub(crate) fn aggregate<Q: QuorumJob<T::Hasher, T::Name, T::Scheme>>(
         &mut self,
         permit: TaskPermit,
         job: Q,

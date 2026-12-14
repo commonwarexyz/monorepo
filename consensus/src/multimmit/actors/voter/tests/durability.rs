@@ -404,7 +404,7 @@ struct DurableScenario {
 async fn collect_data_exposure(
     context: &DeterministicContext,
     node: &Node,
-    receiver: &mut impl P2pReceiver<PublicKey = Ed25519PublicKey>,
+    receiver: &mut impl P2pReceiver<Name = Ed25519PublicKey>,
     exposure: &mut ExposureLedger,
     duration: Duration,
 ) {

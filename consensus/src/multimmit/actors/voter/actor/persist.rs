@@ -206,7 +206,7 @@ impl<H: Hasher, S: Scheme> Persistence<H, S> {
 impl<T, Sn> Live<T, Sn>
 where
     T: VoterTypes,
-    Sn: Sender<PublicKey = T::PublicKey>,
+    Sn: Sender<Name = T::Name>,
 {
     /// Appends one barrier and releases the work it authorizes on admission.
     ///

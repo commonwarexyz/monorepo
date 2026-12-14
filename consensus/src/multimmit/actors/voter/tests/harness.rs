@@ -466,8 +466,8 @@ impl<S: Fixture> Node<S> {
         peer: usize,
         channel: u64,
     ) -> (
-        impl P2pSender<PublicKey = Ed25519PublicKey> + use<S>,
-        impl P2pReceiver<PublicKey = Ed25519PublicKey> + use<S>,
+        impl P2pSender<Name = Ed25519PublicKey> + use<S>,
+        impl P2pReceiver<Name = Ed25519PublicKey> + use<S>,
     ) {
         let peer = self.committee.identities[peer].clone();
         let (sender, receiver) = self
@@ -534,7 +534,7 @@ impl<S: Fixture> Node<S> {
 /// Receives data-plane messages until one decodes to a transaction block.
 pub(super) async fn next_block<S: Fixture>(
     node: &Node<S>,
-    receiver: &mut impl P2pReceiver<PublicKey = Ed25519PublicKey>,
+    receiver: &mut impl P2pReceiver<Name = Ed25519PublicKey>,
 ) -> TransactionBlockHeader<Sha256Digest> {
     loop {
         let (_, bytes) = receiver.recv().await.expect("network stays up");
@@ -611,7 +611,7 @@ impl ExposureLedger {
 pub(super) async fn wait_for_slot_block(
     context: &DeterministicContext,
     node: &Node,
-    receiver: &mut impl P2pReceiver<PublicKey = Ed25519PublicKey>,
+    receiver: &mut impl P2pReceiver<Name = Ed25519PublicKey>,
     exposure: &mut ExposureLedger,
     chain: ChainId,
     height: Height,
@@ -679,7 +679,7 @@ pub(super) fn da_certificate_publications(ledger: &DurableLedger) -> DurableLedg
 pub(super) async fn wait_for_da_certificate(
     context: &DeterministicContext,
     node: &Node,
-    receiver: &mut impl P2pReceiver<PublicKey = Ed25519PublicKey>,
+    receiver: &mut impl P2pReceiver<Name = Ed25519PublicKey>,
     expected: &TransactionBlockHeader<Sha256Digest>,
 ) {
     let deadline = context.current() + Duration::from_secs(1);

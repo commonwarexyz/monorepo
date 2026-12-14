@@ -67,7 +67,7 @@ fn compact_subjects_use_epoch_view_prefix() {
         prefix.clone().freeze()
     );
     assert_eq!(
-        super::super::NullifySubject::new(round).message(),
+        (&super::super::NullifySubject::new(round)).message(),
         prefix.freeze()
     );
 }
@@ -108,7 +108,7 @@ fn encoded_subjects_report_their_object_epoch() {
         header.encode()
     );
     assert_eq!(
-        super::super::DaSubject::new(&header).message(),
+        (&super::super::DaSubject::new(&header)).message(),
         header.encode()
     );
 }
@@ -136,11 +136,11 @@ fn every_subject_kind_signs_under_its_own_namespace() {
             b"base_NOVOTE",
         ),
         (
-            super::super::DaSubject::new(&header).namespace(&derived),
+            (&super::super::DaSubject::new(&header)).namespace(&derived),
             b"base_DA_VOTE",
         ),
         (
-            super::super::NullifySubject::new(round).namespace(&derived),
+            (&super::super::NullifySubject::new(round)).namespace(&derived),
             b"base_NULLIFY",
         ),
     ];

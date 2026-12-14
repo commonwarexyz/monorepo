@@ -5,7 +5,8 @@ use crate::{
     multimmit::{machine::IdentifiedArtifact, scheme::Scheme, types::Artifact, wire::Plane},
     types::{Attributable as _, Participant},
 };
-use commonware_cryptography::{Digest, PublicKey};
+use commonware_cryptography::Digest;
+use commonware_utils::Array;
 use std::{
     collections::{HashMap, VecDeque, hash_map::Entry as MapEntry},
     iter::once,
@@ -110,7 +111,7 @@ impl<S: Scheme, D: Digest> Group<S, D> {
     /// Pairs each entry with `peer` in observation order, parent first.
     ///
     /// Only a pair clones `peer`; a single artifact takes it.
-    fn into_selected<P: PublicKey>(self, peer: P) -> impl Iterator<Item = Selected<P, S, D>> {
+    fn into_selected<P: Array>(self, peer: P) -> impl Iterator<Item = Selected<P, S, D>> {
         let Self {
             first,
             second,
@@ -133,7 +134,7 @@ impl<S: Scheme, D: Digest> Group<S, D> {
 
 /// One ingress selection and its authenticated source.
 #[derive(Debug)]
-pub(super) struct Selected<P: PublicKey, S: Scheme, D: Digest> {
+pub(super) struct Selected<P: Array, S: Scheme, D: Digest> {
     pub(super) artifact: IdentifiedArtifact<S, D>,
     pub(super) peer: P,
     /// The artifact's canonical encoded length, measured once at admission.
@@ -143,7 +144,7 @@ pub(super) struct Selected<P: PublicKey, S: Scheme, D: Digest> {
 }
 
 /// The artifacts of one plane selected into one observation cohort.
-pub(super) struct Cohort<P: PublicKey, S: Scheme, D: Digest> {
+pub(super) struct Cohort<P: Array, S: Scheme, D: Digest> {
     /// The plane every selected artifact arrived on.
     pub(super) plane: Plane,
     /// The selected artifacts in observation order.
@@ -158,14 +159,14 @@ struct PeerLane<S: Scheme, D: Digest> {
 }
 
 /// One lane's per-peer buffers, served round-robin across the peers in `ready`.
-struct Lane<P: PublicKey, S: Scheme, D: Digest> {
+struct Lane<P: Array, S: Scheme, D: Digest> {
     peers: HashMap<P, PeerLane<S, D>>,
     ready: VecDeque<P>,
     items: usize,
     bytes: usize,
 }
 
-impl<P: PublicKey, S: Scheme, D: Digest> Lane<P, S, D> {
+impl<P: Array, S: Scheme, D: Digest> Lane<P, S, D> {
     fn new() -> Self {
         Self {
             peers: HashMap::new(),
@@ -180,7 +181,7 @@ impl<P: PublicKey, S: Scheme, D: Digest> Lane<P, S, D> {
 ///
 /// Lanes bound retained items and bytes per lane and per peer. Flushing rotates across consensus,
 /// certificate, and data traffic. Data selections rotate across producer chains.
-pub(super) struct Lanes<P: PublicKey, S: Scheme, D: Digest> {
+pub(super) struct Lanes<P: Array, S: Scheme, D: Digest> {
     consensus: Lane<P, S, D>,
     certificates: Lane<P, S, D>,
     data: Vec<Lane<P, S, D>>,
@@ -195,7 +196,7 @@ pub(super) struct Lanes<P: PublicKey, S: Scheme, D: Digest> {
     limits: IngressLimits,
 }
 
-impl<P: PublicKey, S: Scheme, D: Digest> Lanes<P, S, D> {
+impl<P: Array, S: Scheme, D: Digest> Lanes<P, S, D> {
     pub(super) fn new(chains: usize, participants: usize, limits: IngressLimits) -> Self {
         let (peer_items, peer_bytes) = limits.peer_share(participants);
         Self {
@@ -395,13 +396,13 @@ mod tests {
 
     const EPOCH: SystemTime = SystemTime::UNIX_EPOCH;
 
-    impl<P: PublicKey, S: Scheme, D: Digest> PartialEq<Artifact<S, D>> for Selected<P, S, D> {
+    impl<P: Array, S: Scheme, D: Digest> PartialEq<Artifact<S, D>> for Selected<P, S, D> {
         fn eq(&self, other: &Artifact<S, D>) -> bool {
             self.artifact.artifact == *other
         }
     }
 
-    impl<P: PublicKey, S: Scheme, D: Digest> PartialEq<Selected<P, S, D>> for Artifact<S, D> {
+    impl<P: Array, S: Scheme, D: Digest> PartialEq<Selected<P, S, D>> for Artifact<S, D> {
         fn eq(&self, other: &Selected<P, S, D>) -> bool {
             *self == other.artifact.artifact
         }

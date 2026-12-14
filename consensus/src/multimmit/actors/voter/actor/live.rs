@@ -81,9 +81,9 @@ pub(crate) struct Live<T: VoterTypes, S> {
     pub(crate) participant: Option<Participant>,
     pub(crate) limits: VoterLimits,
 
-    pub(crate) inbox: Inbox<T::PublicKey, T::Scheme, DigestOf<T>>,
+    pub(crate) inbox: Inbox<T::Name, T::Scheme, DigestOf<T>>,
     /// A queued cohort that did not fit the last merged step; it leads the next one.
-    pub(crate) carried_observation: Option<Observed<T::PublicKey, T::Scheme, DigestOf<T>>>,
+    pub(crate) carried_observation: Option<Observed<T::Name, T::Scheme, DigestOf<T>>>,
     /// Most artifacts one merged observation step may carry: the machine's verification batch.
     pub(crate) observation_batch: usize,
     pub(crate) pending_inspection: Option<PendingInspection<DigestOf<T>>>,
@@ -97,7 +97,7 @@ pub(crate) struct Live<T: VoterTypes, S> {
     pub(crate) verification_tasks: BTreeMap<JobId, (TaskPermit, Span)>,
     pub(crate) timers: Timers<DigestOf<T>>,
 
-    pub(crate) egress: Egress<T::PublicKey, DigestOf<T>>,
+    pub(crate) egress: Egress<T::Name, DigestOf<T>>,
     pub(crate) relay: T::Relay,
     pub(crate) planes: Planes<S>,
     pub(crate) ingress: ingress::Mailbox,
@@ -120,7 +120,7 @@ pub(crate) struct Live<T: VoterTypes, S> {
 impl<T, S> Live<T, S>
 where
     T: VoterTypes,
-    S: Sender<PublicKey = T::PublicKey>,
+    S: Sender<Name = T::Name>,
 {
     /// Admits runtime inputs and drives the core until the runtime stops or a fatal error.
     pub(crate) async fn run(mut self) {
@@ -161,7 +161,7 @@ where
     /// busy lane cannot keep the core from seeing the others before it runs.
     pub(crate) fn handle_runtime_burst(
         &mut self,
-        first: RuntimeEvent<T::PublicKey, T::Scheme, DigestOf<T>>,
+        first: RuntimeEvent<T::Name, T::Scheme, DigestOf<T>>,
         cursor: &mut ReadinessCursor,
     ) -> Result<Disposition, Failure> {
         let mut next = Some(first);
@@ -192,7 +192,7 @@ where
     /// Applies one runtime input to the core.
     pub(crate) fn handle_runtime_event(
         &mut self,
-        event: RuntimeEvent<T::PublicKey, T::Scheme, DigestOf<T>>,
+        event: RuntimeEvent<T::Name, T::Scheme, DigestOf<T>>,
     ) -> Result<Disposition, Failure> {
         match event {
             RuntimeEvent::Persistence(output) => self.persisted(output)?,
@@ -838,7 +838,7 @@ where
     /// Ingests one peer observation batch.
     fn ingest_observed(
         &mut self,
-        batch: ObservedBatch<T::PublicKey, T::Scheme, DigestOf<T>>,
+        batch: ObservedBatch<T::Name, T::Scheme, DigestOf<T>>,
     ) -> Result<(), Fatal> {
         let ObservedBatch {
             artifacts,
