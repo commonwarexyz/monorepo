@@ -2,9 +2,11 @@
 mod tests {
     use commonware_macros::test_traced;
     use rstest::rstest;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    #[cfg(not(target_arch = "wasm32"))]
-    use std::{env, process::Command};
+    use std::{
+        env,
+        process::Command,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
     use tracing::{debug, error, info};
 
     #[test_traced("INFO")]
@@ -26,7 +28,6 @@ mod tests {
         assert_eq!(5 * 2, 10);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[test_traced]
     fn field_directive_enables_nested_warnings() {
         const FILTER: &str = "[test.work{ok=true}]=warn";

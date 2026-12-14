@@ -532,6 +532,8 @@ pub fn test_collect_traces(attr: TokenStream, item: TokenStream) -> TokenStream 
     let mut outer_sig = sig;
     outer_sig.inputs.clear();
 
+    // Resolve `commonware-runtime` via `Cargo.toml` to handle renamed dependencies
+    // and in-crate usage.
     let rt_path = crate_path("commonware-runtime");
     let init = init_test_tracing();
 
