@@ -48,12 +48,11 @@
 //! reads ancestor operations through the weak parent links, so every unapplied ancestor must be
 //! held until its descendant is merkleized.
 //!
-//! A merkleized batch is bound to the database it was merkleized against, which only moves
-//! forward unless reopened at an earlier commit (`init` with `Some(max_size)`). Apart from its
-//! parent's, the batch keeps no Merkle record of an ancestor the database had already applied when
-//! it was merkleized, so using it with a database at an earlier state is unsupported:
-//! `validate_batch` can still return `Ok` while `apply_batch` fails, extending the batch can
-//! panic, and proof or pinned-node reads are not valid. See [`chain`] for the details.
+//! A merkleized batch is bound to the database it was merkleized against, and not after a
+//! bounded reopen at an earlier commit (`init` with `Some(max_size)`). Using it with a
+//! database at an earlier state is unsupported: `validate_batch` can still return `Ok` while
+//! `apply_batch` fails, extending the batch can panic, and proof or pinned-node reads are not
+//! valid. See [`chain`] for the details.
 //!
 //! # Variable-size writes
 //!

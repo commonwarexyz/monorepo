@@ -1410,8 +1410,8 @@ mod tests {
         (a, b)
     }
 
-    /// A grafted-tree merkleization whose ancestors are dropped while it is queued computes the
-    /// root it computes with them alive, and a detached one runs to completion.
+    /// A grafted-tree merkleization produces the same root when its ancestors are dropped while
+    /// queued as when they stay alive, and runs to completion if detached.
     #[test_traced]
     fn test_grafted_merkleize_after_ancestors_dropped() {
         let pool = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();

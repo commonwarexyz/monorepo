@@ -437,10 +437,9 @@ impl<F: Family, D: Digest> Mem<F, D> {
 
     /// Return how many of `batch`'s oldest retained ancestors the structure has applied.
     ///
-    /// Returns `None` unless the structure's size and peaks match the state before a retained
-    /// ancestor or the state before the batch's own changes. Each retained record begins at the
-    /// state the one before it ends at. When more than one of those states matches, the earliest
-    /// decides.
+    /// Returns `None` unless the structure's size and peaks match the pre-state of a retained
+    /// ancestor or of `batch` itself (each record's pre-state is the previous record's tip).
+    /// When multiple states match, returns the earliest.
     pub(crate) fn applied_ancestors<S: Strategy>(
         &self,
         batch: &batch::MerkleizedBatch<F, D, S>,

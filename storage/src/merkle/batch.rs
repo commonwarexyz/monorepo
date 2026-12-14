@@ -43,11 +43,12 @@
 //! retains except the ones committed to the base [`Mem`]. The record of an uncommitted
 //! ancestor is retained whether or not its batch is still alive.
 //!
-//! Each retained record carries the size and peaks before its changes, which are also those
-//! after the record before it. [`Mem::apply_batch`] compares the structure with them to replay
-//! only the records that follow its state, and merkleize compares the base with them to find the
-//! records it has committed. Both use the earliest matching state so the batch can still be
-//! applied after any intervening prefix of the chain.
+//! Each record stores the size and peaks immediately before its changes (which is also the
+//! tip state of the preceding record). Both merkleize and [`Mem::apply_batch`] scan these
+//! states from oldest to newest and match the earliest one equal to `base` / the target
+//! [`Mem`], skipping the records before that match. Picking the earliest match ensures that
+//! even if overwrites repeat an earlier state, the batch keeps every intervening record and
+//! can still be applied after any prefix of the chain.
 //!
 //! An [`UnmerkleizedBatch`] holds its parent as a strong `Arc`. A [`MerkleizedBatch`] holds
 //! the retained records and no reference to its parent.
@@ -67,14 +68,14 @@
 //!
 //! # Batch invalidation
 //!
-//! A batch retains the data needed for node reads and application of every ancestor its base
-//! had not applied when it was merkleized, even after those ancestors are dropped. It always
-//! retains its parent's nonempty record. Older records before the earliest matching state are
-//! omitted, so the structure must already include their changes. Applying a sibling fork to
-//! the base invalidates the chain. Applying a descendant can invalidate a batch's proofs by
+//! A batch retains its parent's nonempty record plus every older ancestor its base had not
+//! applied at merkleize time, even after those ancestors are dropped. Records before the
+//! earliest state matching `base` at merkleize time are omitted, so any structure the batch is
+//! applied to must already include their changes. Applying a sibling fork to the base
+//! invalidates the chain, and applying a descendant can invalidate a batch's proofs by
 //! overwriting nodes those proofs read from the base. [`Mem::apply_batch`] returns an error
-//! unless the structure is at a state the chain reached before the batch: the base of its oldest
-//! retained ancestor or the tip of one of them.
+//! unless the target structure matches the state before one of the retained ancestors or
+//! before the batch itself.
 //!
 //! Pruning the base after a batch has been merkleized does not invalidate it: prune and apply
 //! commute (see [`Mem::apply_batch`]). An unmerkleized batch still reads sibling digests from the
@@ -823,8 +824,9 @@ pub struct MerkleizedBatch<F: Family, D: Digest, S: Strategy> {
     /// unchanged by all descendants, like `base_size`.
     pruning_boundary: Location<F>,
 
-    /// Records of the non-empty ancestors retained at merkleize, in root-to-tip order: every one
-    /// the base had not applied. Each record holds only that ancestor's own changes.
+    /// Non-empty ancestor records retained at merkleize, in root-to-tip order: the parent's
+    /// record plus every older record the base had not applied. Each record holds only that
+    /// ancestor's own changes.
     pub(super) ancestors: Vec<Arc<BatchData<F, D>>>,
 
     pub(crate) strategy: S,
