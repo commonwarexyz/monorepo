@@ -820,7 +820,10 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         if let Some(height) = anchor {
             capabilities.push(Capability::ChainDa(
                 chain,
-                ChainCommand::AnchorAdvanced(height),
+                ChainCommand::AnchorAdvanced {
+                    height,
+                    receipt: None,
+                },
             ));
         }
         Ok(true)
