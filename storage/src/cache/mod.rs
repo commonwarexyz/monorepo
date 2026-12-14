@@ -116,7 +116,8 @@ mod tests {
     use crate::journal::Error as JournalError;
     use commonware_macros::{test_group, test_traced};
     use commonware_runtime::{
-        Metrics as _, Runner, Supervisor as _, deterministic, mocks::RecordingContext,
+        Metrics as _, Runner, Supervisor as _, deterministic,
+        mocks::{MutationFaultContext, MutationFaults, RecordingContext},
         telemetry::metrics::has_metric_value,
     };
     use commonware_utils::{NZU16, NZU64, NZUsize};
@@ -232,7 +233,7 @@ mod tests {
             assert_eq!(cache.get(1).await.expect("Failed to get data"), None);
             assert!(!cache.has(1));
 
-            // put_sync below the prune floor skips the sync
+            // put_sync below the floor stores nothing
             let cache = cache
                 .put_sync(1, 1)
                 .await
@@ -789,5 +790,242 @@ mod tests {
             assert_eq!(current_end, Some(11));
             assert!(start_next.is_none());
         });
+    }
+
+    /// A prune floor with an index at or above it (`retained`) and one below it (`pruned`).
+    #[derive(Clone, Copy, Debug)]
+    struct FloorLayout {
+        items_per_blob: u64,
+        floor: u64,
+        retained: u64,
+        pruned: u64,
+    }
+
+    /// One index per section, then four per section with `retained` at the floor.
+    const FLOOR_LAYOUTS: [FloorLayout; 2] = [
+        FloorLayout {
+            items_per_blob: 1,
+            floor: 1,
+            retained: 2,
+            pruned: 0,
+        },
+        FloorLayout {
+            items_per_blob: 4,
+            floor: 8,
+            retained: 8,
+            pruned: 3,
+        },
+    ];
+
+    const MAX_PUT_SYNC_STOPS: u64 = 16;
+
+    impl FloorLayout {
+        fn config(&self, compression: Option<u8>) -> Config<()> {
+            assert!(self.pruned < self.floor, "pruned index must lie below the floor");
+            assert!(
+                self.floor <= self.retained,
+                "retained index must not lie below the floor"
+            );
+            assert_eq!(
+                self.floor % self.items_per_blob,
+                0,
+                "floor must start a section"
+            );
+            Config {
+                partition: "put-sync-floor".into(),
+                codec_config: (),
+                compression,
+                write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
+                replay_buffer: NZUsize!(DEFAULT_REPLAY_BUFFER),
+                items_per_blob: NonZeroU64::new(self.items_per_blob)
+                    .expect("items_per_blob must be nonzero"),
+                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+            }
+        }
+    }
+
+    /// Puts `retained`, calls `put_sync(target)`, crashes, and reads both indices after reopen.
+    fn crash_after_put_sync(
+        layout: FloorLayout,
+        compression: Option<u8>,
+        target: u64,
+    ) -> (Option<u64>, Option<u64>) {
+        let cfg = layout.config(compression);
+        let (_, checkpoint) = deterministic::Runner::default().start_and_recover({
+            let cfg = cfg.clone();
+            |context| async move {
+                let cache = Cache::<_, u64>::init(context.child("first"), cfg)
+                    .await
+                    .expect("cache must initialize");
+                let cache = cache.prune(layout.floor).await.expect("prune must succeed");
+                let cache = cache
+                    .put(layout.retained, layout.retained * 10)
+                    .await
+                    .expect("put must succeed");
+                drop(
+                    cache
+                        .put_sync(target, target * 10 + 1)
+                        .await
+                        .expect("put_sync must succeed"),
+                );
+            }
+        });
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let cache = Cache::<_, u64>::init(context.child("second"), cfg)
+                .await
+                .expect("cache must reopen");
+            let retained = cache.get(layout.retained).await.expect("get must succeed");
+            let at_target = cache.get(target).await.expect("get must succeed");
+            (retained, at_target)
+        })
+    }
+
+    #[test_traced]
+    fn test_cache_put_sync_below_floor_syncs_prior_puts() {
+        for layout in FLOOR_LAYOUTS {
+            for compression in [None, Some(3)] {
+                let scenario = format!("{layout:?}, compression {compression:?}");
+                let (retained, pruned) = crash_after_put_sync(layout, compression, layout.pruned);
+                assert_eq!(
+                    retained,
+                    Some(layout.retained * 10),
+                    "{scenario}: put_sync below the floor must make the earlier put durable"
+                );
+                assert_eq!(
+                    pruned, None,
+                    "{scenario}: a put below the floor must store nothing"
+                );
+            }
+        }
+    }
+
+    #[test_traced]
+    fn test_cache_put_sync_at_or_above_floor_syncs_prior_puts() {
+        for layout in FLOOR_LAYOUTS {
+            for compression in [None, Some(3)] {
+                let scenario = format!("{layout:?}, compression {compression:?}");
+
+                // Existing index
+                let (retained, _) = crash_after_put_sync(layout, compression, layout.retained);
+                assert_eq!(
+                    retained,
+                    Some(layout.retained * 10),
+                    "{scenario}: put_sync on an existing index must make the earlier put durable"
+                );
+
+                // New index
+                let fresh = layout.retained + 1;
+                let (retained, stored) = crash_after_put_sync(layout, compression, fresh);
+                assert_eq!(
+                    retained,
+                    Some(layout.retained * 10),
+                    "{scenario}: put_sync on a new index must make the earlier put durable"
+                );
+                assert_eq!(
+                    stored,
+                    Some(fresh * 10 + 1),
+                    "{scenario}: put_sync must make its own put durable"
+                );
+            }
+        }
+    }
+
+    /// Outcome of a below-floor put_sync under a mutation limit.
+    #[derive(Debug, PartialEq)]
+    struct PutSyncStop {
+        returned_ok: bool,
+        stopped: bool,
+        retained: Option<u64>,
+        pruned: Option<u64>,
+        state: String,
+    }
+
+    /// Runs a below-floor put_sync that fails after `allowed` mutations, crashes, and reopens.
+    fn stop_put_sync_below_floor(layout: FloorLayout, allowed: u64) -> PutSyncStop {
+        let cfg = layout.config(None);
+        let faults = MutationFaults::default();
+        let (returned_ok, checkpoint) = deterministic::Runner::default().start_and_recover({
+            let cfg = cfg.clone();
+            let faults = faults.clone();
+            |context| async move {
+                let context = MutationFaultContext {
+                    inner: context,
+                    faults: faults.clone(),
+                };
+                let cache = Cache::<_, u64>::init(context.child("first"), cfg)
+                    .await
+                    .expect("cache must initialize");
+                let cache = cache.prune(layout.floor).await.expect("prune must succeed");
+                let cache = cache
+                    .put(layout.retained, layout.retained * 10)
+                    .await
+                    .expect("put must succeed");
+                faults.allow(allowed);
+                cache
+                    .put_sync(layout.pruned, layout.pruned * 10 + 1)
+                    .await
+                    .is_ok()
+            }
+        });
+        let stopped = faults.failed();
+        deterministic::Runner::from(checkpoint).start(|context| async move {
+            let cache = Cache::<_, u64>::init(context.child("second"), cfg)
+                .await
+                .expect("cache must reopen after any stop");
+            PutSyncStop {
+                returned_ok,
+                stopped,
+                retained: cache.get(layout.retained).await.expect("get must succeed"),
+                pruned: cache.get(layout.pruned).await.expect("get must succeed"),
+                state: context.auditor().state(),
+            }
+        })
+    }
+
+    #[test_traced]
+    fn test_cache_put_sync_below_floor_stop_points() {
+        for layout in FLOOR_LAYOUTS {
+            // Stop after 0, 1, ... mutations until put_sync completes
+            let mut completed_after = None;
+            for allowed in 0..MAX_PUT_SYNC_STOPS {
+                let scenario = format!("{layout:?}, {allowed} mutations allowed");
+                let stop = stop_put_sync_below_floor(layout, allowed);
+                assert_eq!(
+                    stop,
+                    stop_put_sync_below_floor(layout, allowed),
+                    "{scenario}: the same stop must replay identically"
+                );
+                assert_eq!(
+                    stop.returned_ok, !stop.stopped,
+                    "{scenario}: put_sync must fail exactly when a mutation is refused"
+                );
+                assert_eq!(
+                    stop.pruned, None,
+                    "{scenario}: a put below the floor must store nothing"
+                );
+                if stop.returned_ok {
+                    assert_eq!(
+                        stop.retained,
+                        Some(layout.retained * 10),
+                        "{scenario}: a successful put_sync must make the earlier put durable"
+                    );
+                    completed_after = Some(allowed);
+                    break;
+                }
+                assert!(
+                    stop.retained.is_none_or(|value| value == layout.retained * 10),
+                    "{scenario}: a stopped put_sync must not change the earlier put: {:?}",
+                    stop.retained
+                );
+            }
+
+            let completed_after = completed_after.unwrap_or_else(|| {
+                panic!("{layout:?}: put_sync must complete within {MAX_PUT_SYNC_STOPS} mutations")
+            });
+            assert!(
+                completed_after >= 2,
+                "{layout:?}: put_sync must write then sync, completed after {completed_after}"
+            );
+        }
     }
 }

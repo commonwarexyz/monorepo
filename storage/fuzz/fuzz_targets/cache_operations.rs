@@ -27,7 +27,7 @@ const MAX_PAGE_CACHE_CAPACITY: usize = 64;
 
 #[derive(Clone, Debug)]
 enum Operation {
-    Put { index: u64, value: u32 },
+    Put { index: u64, value: u32, sync: bool },
     Get { index: u64 },
     Has { index: u64 },
     First,
@@ -89,6 +89,7 @@ impl<'a> Arbitrary<'a> for FuzzInput {
                 0 => Operation::Put {
                     index: u64::arbitrary(u)? % MAX_INDEX,
                     value: u32::arbitrary(u)? % MAX_VALUE,
+                    sync: bool::arbitrary(u)?,
                 },
                 1 => Operation::Get {
                     index: u64::arbitrary(u)? % MAX_INDEX,
@@ -144,11 +145,16 @@ fn fuzz(input: FuzzInput) {
 
         for op in input.operations {
             match op {
-                Operation::Put { index, value } => {
+                Operation::Put { index, value, sync } => {
                     if let Some(cache) = cache_opt.take() {
                         // A put below the prune floor is satisfied without storing, so the
                         // model only records puts at or above the floor.
-                        let cache = cache.put(index, value).await.expect("Put should not error");
+                        let cache = if sync {
+                            cache.put_sync(index, value).await
+                        } else {
+                            cache.put(index, value).await
+                        }
+                        .expect("Put should not error");
                         let section =
                             (index / input.config.items_per_blob) * input.config.items_per_blob;
                         let not_pruned = pruned_min.is_none_or(|min| section >= min);
