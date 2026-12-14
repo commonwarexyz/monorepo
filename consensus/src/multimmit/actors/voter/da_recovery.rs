@@ -29,7 +29,7 @@
 //! The voter never blocks on the task. The mailbox marks a share at or below the latest certified
 //! height it sent, less the receipt window, as settled, since the task would drop it on arrival. Commands beyond
 //! `mailbox_size` wait in a [`DaOverflow`], which drops settled shares and keeps only the latest
-//! anchor and reconfiguration and the shares above the anchor, so its size is bounded by the
+//! anchor and reconfiguration and the shares above the settled height. Its size is bounded by the
 //! unsettled shares of the chain rather than by how long the task stalls or how many settled shares
 //! peers replay or forge.
 
@@ -270,7 +270,7 @@ pub(crate) struct Mailbox<S: Scheme, D: Digest> {
 }
 
 struct LateShares<D: Digest> {
-    header: Box<TransactionBlockHeader<D>>,
+    header: TransactionBlockHeader<D>,
     signers: BTreeSet<Participant>,
 }
 
@@ -286,6 +286,24 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
         self.sent.certified = certified;
     }
 
+    /// Record each locally recovered payment header even if a higher recovery
+    /// already advanced the anchor. At most one window on either side of the
+    /// anchor can still contribute to receipts.
+    pub(crate) fn recovered(&mut self, header: &TransactionBlockHeader<D>) {
+        let window = self.sent.receipt_window;
+        let anchor = self.sent.certified.get();
+        let height = header.height().get();
+        if height <= anchor.saturating_sub(window) || height > anchor.saturating_add(window) {
+            return;
+        }
+        self.receipts
+            .entry(header.height())
+            .or_insert_with(|| LateShares {
+                header: header.clone(),
+                signers: BTreeSet::new(),
+            });
+    }
+
     /// Delivers one command the machine issued for the chain; a share the task would drop on
     /// arrival goes as [`DaCommand::Settled`].
     pub(crate) fn command(&mut self, command: ChainCommand<S, D>) -> Feedback {
@@ -294,30 +312,19 @@ impl<S: Scheme, D: Digest> Mailbox<S, D> {
                 let header = share.header();
                 if header.height() <= self.sent.certified
                     && !self.receipts.get_mut(&header.height()).is_some_and(|pool| {
-                        *pool.header == *header && pool.signers.insert(share.signer())
+                        pool.header == *header && pool.signers.insert(share.signer())
                     })
                 {
                     return self.commands.enqueue(DaCommand::Settled);
                 }
                 DaCommand::Observe(share)
             }
-            ChainCommand::AnchorAdvanced { height, receipt } => {
+            ChainCommand::AnchorAdvanced(height) => {
                 if height <= self.sent.certified {
                     return self.commands.enqueue(DaCommand::Settled);
                 }
                 let settled = Height::new(height.get().saturating_sub(self.sent.receipt_window));
                 self.receipts.retain(|h, _| *h > settled);
-                if let Some(header) = receipt
-                    && height > settled
-                {
-                    self.receipts.insert(
-                        height,
-                        LateShares {
-                            header,
-                            signers: BTreeSet::new(),
-                        },
-                    );
-                }
                 DaCommand::Anchor { height, settled }
             }
         };
@@ -1084,7 +1091,10 @@ mod tests {
         let protocol = config();
         let parameters = Arc::new(
             Arc::unwrap_or_clone(Arc::clone(protocol.parameters()))
-                .with_chain_limits(vec![PathLimits::new(0, 0); PARTICIPANTS as usize])
+                .with_chain_limits(vec![
+                    PathLimits::new(0, 0).with_pipeline_window(2).unwrap();
+                    PARTICIPANTS as usize
+                ])
                 .unwrap()
                 .with_payments(true),
         );
@@ -1129,6 +1139,28 @@ mod tests {
                 },
             );
             let _task = actor.start(Generation::new(1), Height::zero());
+
+            // Recover height two first. Hold the anchor update until the task
+            // has also certified height one, as when the voter is busy.
+            let next = TransactionBlockHeader::new(
+                Epoch::new(9),
+                header.chain(),
+                header.height().next(),
+                header.digest::<Sha256>(),
+                digest(b"next body"),
+            )
+            .unwrap();
+            for signer in &signers[..da_quorum] {
+                let share = signer.sign_da_vote(next.clone()).unwrap();
+                assert!(
+                    da.command(ChainCommand::Observe(Arc::new(share)))
+                        .accepted()
+                );
+            }
+            let Some(ChainUpdate::Recovered(higher)) = update_rx.recv().await else {
+                panic!("the higher certificate completes first");
+            };
+            assert_eq!(higher.certificate.header(), &next);
             let votes = signers
                 .iter()
                 .map(|signer| Arc::new(signer.sign_da_vote(header.clone()).unwrap()))
@@ -1145,15 +1177,14 @@ mod tests {
             };
             assert!(!verify.is_receipt(certificate.certificate()));
 
-            // The machine records the certificate and advances the anchor past the header; the
-            // remaining shares arrive late and complete a receipt.
+            // Only the higher certificate advances the anchor. The lower
+            // certificate still has a live receipt pool inside the window.
+            da.recovered(higher.certificate.header());
             assert!(
-                da.command(ChainCommand::AnchorAdvanced {
-                    height: header.height(),
-                    receipt: Some(Box::new(header.clone()))
-                })
-                .accepted()
+                da.command(ChainCommand::AnchorAdvanced(next.height()))
+                    .accepted()
             );
+            da.recovered(certificate.header());
             for vote in &votes[da_quorum..receipt_quorum] {
                 assert!(
                     da.command(ChainCommand::Observe(Arc::clone(vote)))
@@ -1531,18 +1562,16 @@ mod tests {
                 vote
             };
             let _ = mailbox.command(ChainCommand::Observe(vote(0, 0)));
-            let _ = mailbox.command(ChainCommand::AnchorAdvanced {
-                height: Height::new(1),
-                receipt: Some(Box::new(vote(0, 0).header().clone())),
-            });
+            mailbox.recovered(vote(0, 0).header());
+            let _ = mailbox.command(ChainCommand::AnchorAdvanced(Height::new(1)));
             for _ in 0..1024 {
                 let _ = mailbox.command(ChainCommand::Observe(vote(1, 1)));
                 let _ = mailbox.command(ChainCommand::Observe(vote(0, 2)));
             }
-            let _ = mailbox.command(ChainCommand::AnchorAdvanced {
-                height: Height::new(2),
-                receipt: None,
-            });
+            let _ = mailbox.command(ChainCommand::AnchorAdvanced(Height::new(2)));
+            // A duplicate recovery cannot replenish a signer's allowance.
+            mailbox.recovered(vote(0, 0).header());
+            let _ = mailbox.command(ChainCommand::Observe(vote(0, 2)));
             let _ = mailbox.command(ChainCommand::Observe(vote(0, 1)));
             let mut seen = Vec::new();
             while let Ok(command) = receiver.try_recv() {
@@ -1552,6 +1581,11 @@ mod tests {
                 }
             }
             assert_eq!(seen, [0, 2, 1]);
+
+            // A delayed recovery cannot reopen a settled height.
+            let _ = mailbox.command(ChainCommand::AnchorAdvanced(Height::new(3)));
+            mailbox.recovered(vote(0, 0).header());
+            assert!(mailbox.receipts.is_empty());
         });
     }
 
