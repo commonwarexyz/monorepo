@@ -606,8 +606,10 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     /// `base` provides committed node data as fallback during hash computation.
     ///
     /// `base` must be the structure this batch's chain was forked from, at a state the chain
-    /// reached. Against any other base the nodes read from it may not be the chain's, so the
-    /// computed digests are unspecified.
+    /// reached that includes the changes of every ancestor whose record the parent does not
+    /// retain. An earlier state still holds the old digests of the nodes those ancestors
+    /// overwrote and supplies them without error. Against any other base the nodes read from it
+    /// may not be the chain's, so the computed digests are unspecified.
     ///
     /// # Panics
     ///
