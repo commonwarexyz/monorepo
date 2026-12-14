@@ -79,15 +79,10 @@ fn close_ordinary(c: &Committee<Old>) -> Arc<Candidate<D>> {
         leader(c, 5),
         &vec![empty_report(c); c.codec().view_quorum()],
     );
-    Candidate::verify::<Sha256, _>(
-        &c.config,
-        &c.verifier,
-        &q,
-        &BTreeMap::new(),
-        &mut test_rng(),
-        &Sequential,
-    )
-    .unwrap()
+    Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &q, &mut test_rng(), &Sequential)
+        .unwrap()
+        .finish()
+        .unwrap()
 }
 
 async fn seal_isolated_epoch(
@@ -141,10 +136,11 @@ async fn seal_isolated_epoch(
         &c.config,
         &c.verifier,
         &closing,
-        &BTreeMap::new(),
         &mut test_rng(),
         &Sequential,
     )
+    .unwrap()
+    .finish()
     .unwrap();
     assert_eq!(ending.through(), 0);
     let mut seals = Vec::new();
@@ -222,11 +218,12 @@ fn isolated_ordinary_producer_resumes_its_sealed_tail() {
             &Sequential,
         )
         .unwrap();
-        let handoff = Handoff::open(
+        let handoff = Handoff::open::<Sha256, _, _>(
             context.child("boundary"),
             "ordinary",
             selected,
             OutputIndex::zero(),
+            |_| async { panic!("all selected headers are embedded") },
         )
         .await
         .unwrap();

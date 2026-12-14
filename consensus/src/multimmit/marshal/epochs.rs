@@ -9,10 +9,10 @@ use crate::{
     Epochable,
     multimmit::{
         config::Protocol,
-        epoch::{Candidate, Error, Selected},
+        epoch::{Candidate, CandidateVerifier, Error, Selected},
         scheme::{Generic, Scheme},
         types::{
-            BlockRef, Body, CertificateId, Lqc, SignedTransactionBlock, TransactionBlockHeader,
+            Body, CertificateId, Lqc, SignedTransactionBlock, TransactionBlockHeader,
             genesis_history,
         },
     },
@@ -95,10 +95,9 @@ trait Reader<H: Hasher, T>: Send + Sync {
     fn close(
         &self,
         bytes: Bytes,
-        ancestors: &BTreeMap<BlockRef<H::Digest>, TransactionBlockHeader<H::Digest>>,
         rng: &mut dyn CryptoRng,
         strategy: &T,
-    ) -> Result<Arc<Candidate<H::Digest>>, Error>;
+    ) -> Result<CandidateVerifier<H>, Error>;
     fn select(
         &self,
         bytes: Bytes,
@@ -158,15 +157,13 @@ impl<H: Hasher, T: Strategy, S: Scheme> Reader<H, T> for Native<S, H::Digest> {
     fn close(
         &self,
         bytes: Bytes,
-        ancestors: &BTreeMap<BlockRef<H::Digest>, TransactionBlockHeader<H::Digest>>,
         mut rng: &mut dyn CryptoRng,
         strategy: &T,
-    ) -> Result<Arc<Candidate<H::Digest>>, Error> {
+    ) -> Result<CandidateVerifier<H>, Error> {
         Candidate::verify::<H, S>(
             &self.protocol,
             &self.scheme,
             &self.decode(bytes)?,
-            ancestors,
             &mut rng,
             strategy,
         )
@@ -354,17 +351,18 @@ impl<H: Hasher, T: Strategy> Epochs<H, T> {
         Ok(proof)
     }
 
-    /// Reconstruct a closing candidate from the original record.
+    /// Begin reconstructing a closing candidate from the original record.
+    ///
+    /// Supply any missing certified ancestors via the returned [`CandidateVerifier`]
+    /// before calling [`CandidateVerifier::finish`].
     pub fn close(
         &self,
         bytes: Bytes,
-        ancestors: &BTreeMap<BlockRef<H::Digest>, TransactionBlockHeader<H::Digest>>,
         rng: &mut impl CryptoRng,
         strategy: &T,
-    ) -> Result<Arc<Candidate<H::Digest>>, Error> {
+    ) -> Result<CandidateVerifier<H>, Error> {
         let round = Round::read(&mut bytes.clone()).map_err(|_| Error::Proof)?;
-        self.reader(round.epoch())?
-            .close(bytes, ancestors, rng, strategy)
+        self.reader(round.epoch())?.close(bytes, rng, strategy)
     }
 
     /// Resolve selection through the successor's native verifier and held candidate set.

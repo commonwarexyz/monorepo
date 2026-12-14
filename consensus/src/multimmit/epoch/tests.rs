@@ -207,15 +207,10 @@ fn close<S: Fixture>(c: &Committee<S>, supporters: usize) -> Arc<Candidate<D>> {
         })
         .collect::<Vec<_>>();
     let q = quorum(c, leader(c, 5), &reports);
-    Candidate::verify::<Sha256, _>(
-        &c.config,
-        &c.verifier,
-        &q,
-        &BTreeMap::new(),
-        &mut test_rng(),
-        &Sequential,
-    )
-    .unwrap()
+    Candidate::verify::<Sha256, _>(&c.config, &c.verifier, &q, &mut test_rng(), &Sequential)
+        .unwrap()
+        .finish()
+        .unwrap()
 }
 
 /// A signed two-payment ending whose producer leaves before the BLS epoch.
@@ -242,10 +237,11 @@ mod conformance {
                 &c.config,
                 &c.verifier,
                 &closing,
-                &BTreeMap::new(),
                 &mut test_rng(),
                 &Sequential,
             )
+            .unwrap()
+            .finish()
             .unwrap();
             let mut next = committee::<Old>(9);
             next.network_keys.clone_from(&c.network_keys);
