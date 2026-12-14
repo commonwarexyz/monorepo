@@ -328,14 +328,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
         // Confirm the advanced anchor to the task so it prunes the settled pool.
         capabilities.push(Capability::ChainDa(
             block.chain(),
-            ChainCommand::AnchorAdvanced {
-                height,
-                receipt: self
-                    .profile
-                    .protocol()
-                    .payment_chain(block.chain())
-                    .then(|| Box::new(certificate.header().clone())),
-            },
+            ChainCommand::AnchorAdvanced(height),
         ));
         Ok(capabilities)
     }

@@ -12,10 +12,7 @@ use crate::{
             view::{NullificationRecoveryJob, ViewTimer, VqcAggregateJob},
         },
         scheme::Scheme,
-        types::{
-            Artifact, ArtifactId, BlockRef, ChainId, DaVote, SignedTransactionBlock,
-            TransactionBlockHeader,
-        },
+        types::{Artifact, ArtifactId, BlockRef, ChainId, DaVote, SignedTransactionBlock},
     },
     types::{Height, Participant, View},
 };
@@ -131,11 +128,7 @@ pub(crate) enum ChainCommand<S: Scheme, D: Digest> {
     /// Forward a structurally checked data-availability share of the chain.
     Observe(Arc<DaVote<S, D>>),
     /// The chain's certified anchor advanced to this height.
-    AnchorAdvanced {
-        height: Height,
-        /// Only locally recovered payment certificates can still form receipts.
-        receipt: Option<Box<TransactionBlockHeader<D>>>,
-    },
+    AnchorAdvanced(Height),
 }
 
 /// A command for the resolver.
