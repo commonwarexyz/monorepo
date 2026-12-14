@@ -13,7 +13,7 @@ use crate::{
     certificate::{AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification},
 };
 #[cfg(not(feature = "std"))]
-use alloc::{collections::BTreeSet, vec::Vec};
+use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error, FixedSize, Read, ReadRangeExt, Write, types::lazy::Lazy,
@@ -23,9 +23,10 @@ use commonware_utils::{
     iter::NonEmpty,
     ordered::{BiMap, Quorum, Set},
 };
+use core::fmt;
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 /// Individual certificate scheme for a committee whose participant names `P` order and index its
 /// participants. Each participant signs with a key of type `K`, and its signing public key sits
@@ -174,30 +175,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         S: Scheme<Signature = K::Signature>,
         I: Iterator<Item = Attestation<S>>,
     {
-        // Collect the signers and signatures.
-        let mut entries = Vec::new();
-        for Attestation { signer, signature } in attestations {
-            self.participants
-                .value(signer.into())
-                .ok_or(AssemblyError::UnknownSigner(signer))?;
-            let signature = signature
-                .get()
-                .cloned()
-                .ok_or(AssemblyError::MalformedSignature(signer))?;
-            entries.push((signer, signature));
-        }
-
-        // Sort the signatures by signer index.
-        entries.sort_by_key(|(signer, _)| *signer);
-        let (signer, signatures): (Vec<Participant>, Vec<_>) = entries.into_iter().unzip();
-        let signers = Signers::try_from((self.participants.keys(), signer))?
-            .require(self.participants.quorum::<S::Faults>())?;
-        let signatures = signatures.into_iter().map(Lazy::from).collect();
-
-        Ok(Certificate {
-            signers,
-            signatures,
-        })
+        assemble(self.participants.keys(), attestations)
     }
 
     /// Verifies a certificate by checking each signature individually.
@@ -212,24 +190,24 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         R: CryptoRng,
     {
         // If the certificate signers length does not match the participant set, return false.
-        if certificate.signers.len() != self.participants.len() {
+        if certificate.signers().len() != self.participants.len() {
             return false;
         }
 
         // If the certificate signers and signatures counts differ, return false.
-        if certificate.signers.count() != certificate.signatures.len() {
+        if certificate.signers().count() != certificate.signatures().len() {
             return false;
         }
 
         // If the certificate does not meet the quorum, return false.
-        if certificate.signers.count() < Widen::widen(self.participants.quorum::<S::Faults>()) {
+        if certificate.signers().count() < Widen::widen(self.participants.quorum::<S::Faults>()) {
             return false;
         }
 
         // Verify each signature against its signer's key.
         let namespace = subject.namespace(&self.namespace);
         let message = subject.message();
-        for (signer, signature) in certificate.signers.iter().zip(&certificate.signatures) {
+        for (signer, signature) in certificate.signers().iter().zip(certificate.signatures()) {
             let Some(public_key) = self.participants.value(signer.into()) else {
                 return false;
             };
@@ -276,13 +254,109 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     }
 }
 
-/// Certificate carrying a signer bitmap and one signature per signer.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Certificate<S: Signature> {
+/// Assembles individual signatures in signer index order.
+pub(crate) fn assemble<P, S, I>(
+    participants: &Set<P>,
+    attestations: NonEmpty<I>,
+) -> Result<Certificate<S::Signature>, AssemblyError>
+where
+    P: Ord,
+    S: Scheme,
+    S::Signature: Signature,
+    I: Iterator<Item = Attestation<S>>,
+{
+    // Cap the initial reservation at the committee size because the caller controls
+    // the iterator's size hint.
+    let attestations = attestations.into_iter();
+    let mut entries = Vec::with_capacity(attestations.size_hint().0.min(participants.len()));
+
+    // Collect each signer and its decoded signature in one pass over the attestations.
+    for Attestation { signer, signature } in attestations {
+        participants
+            .key(signer)
+            .ok_or(AssemblyError::UnknownSigner(signer))?;
+        let signature = signature
+            .get()
+            .cloned()
+            .ok_or(AssemblyError::MalformedSignature(signer))?;
+        entries.push((signer, signature));
+    }
+
+    // Sort by signer index so the signatures follow the bitmap's iteration order.
+    entries.sort_by_key(|(signer, _)| *signer);
+
+    // Reject duplicate signers and require a quorum of distinct participants.
+    let signers = Signers::try_from((participants, entries.iter().map(|(signer, _)| *signer)))?
+        .require(participants.quorum::<S::Faults>())?;
+
+    // Store decoded signatures. Keeping a deferred Lazy would also keep its input
+    // buffer alive for the lifetime of the certificate.
+    let signatures = entries
+        .into_iter()
+        .map(|(_, signature)| Lazy::from(signature))
+        .collect();
+
+    Ok(Certificate::new(signers, signatures))
+}
+
+/// Immutable payload shared by a [`Certificate`] and its clones.
+// One Arc allocation holds both fields because they share a lifetime. Cloning a
+// certificate increments just one reference count.
+#[derive(PartialEq, Eq, Hash)]
+struct Inner<S: Signature> {
     /// Bitmap of participant indices that contributed signatures.
-    pub signers: Signers,
-    /// Signatures emitted by the respective participants ordered by signer index.
-    pub signatures: Vec<Lazy<S>>,
+    signers: Signers,
+
+    /// One signature per set bit, in ascending signer index order.
+    signatures: Vec<Lazy<S>>,
+}
+
+/// Certificate carrying a signer bitmap and one signature per signer.
+///
+/// A certificate is a handle to an immutable payload. Cloning creates a new handle in `O(1)`,
+/// and clones share the results of lazy signature decoding. Equality and hashing depend only
+/// on the signer bitmap and signatures.
+///
+/// ```text
+///   Certificate -+            +-> signer bitmap
+///                +-> payload -+
+///   clone -------+            +-> lazy signatures
+/// ```
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Certificate<S: Signature> {
+    inner: Arc<Inner<S>>,
+}
+
+impl<S: Signature> Certificate<S> {
+    /// Pairs signatures with signers in the order of [`Signers::iter`].
+    pub fn new(signers: Signers, signatures: Vec<Lazy<S>>) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                signers,
+                signatures,
+            }),
+        }
+    }
+
+    /// Returns the bitmap of participant indices that contributed signatures.
+    pub fn signers(&self) -> &Signers {
+        &self.inner.signers
+    }
+
+    /// Returns the signatures in signer index order.
+    pub fn signatures(&self) -> &[Lazy<S>] {
+        &self.inner.signatures
+    }
+}
+
+// Show signers and signatures as fields of Certificate. A derive would expose the inner field.
+impl<S: Signature> fmt::Debug for Certificate<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Certificate")
+            .field("signers", &self.inner.signers)
+            .field("signatures", &self.inner.signatures)
+            .finish()
+    }
 }
 
 #[cfg(feature = "arbitrary")]
@@ -292,23 +366,20 @@ impl<S: Signature + for<'a> arbitrary::Arbitrary<'a>> arbitrary::Arbitrary<'_> f
         let signatures = (0..signers.count())
             .map(|_| u.arbitrary::<S>().map(Lazy::from))
             .collect::<arbitrary::Result<Vec<_>>>()?;
-        Ok(Self {
-            signers,
-            signatures,
-        })
+        Ok(Self::new(signers, signatures))
     }
 }
 
 impl<S: Signature> Write for Certificate<S> {
     fn write(&self, writer: &mut impl BufMut) {
-        self.signers.write(writer);
-        self.signatures.write(writer);
+        self.inner.signers.write(writer);
+        self.inner.signatures.write(writer);
     }
 }
 
 impl<S: Signature> EncodeSize for Certificate<S> {
     fn encode_size(&self) -> usize {
-        self.signers.encode_size() + self.signatures.encode_size()
+        self.inner.signers.encode_size() + self.inner.signatures.encode_size()
     }
 }
 
@@ -334,10 +405,7 @@ impl<S: Signature> Read for Certificate<S> {
             ));
         }
 
-        Ok(Self {
-            signers,
-            signatures,
-        })
+        Ok(Self::new(signers, signatures))
     }
 }
 
@@ -347,7 +415,7 @@ impl<S: Signature> Read for Certificate<S> {
 /// `$name` names the signature scheme in the generated docs. The optional `$param: $bound` adds a
 /// type parameter to `Scheme`, after the identity type, that `$private_key` may use. The other
 /// parameters are those of the scheme macros built on it, such as
-/// [`impl_certificate_secp256r1`](crate::impl_certificate_secp256r1).
+/// `impl_certificate_secp256r1`.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_certificate_individual {
@@ -1091,8 +1159,8 @@ macro_rules! certificate_tests {
                 .unwrap();
 
             // Verify the certificate carries one signature per signer.
-            assert_eq!(certificate.signers.count(), quorum);
-            assert_eq!(certificate.signatures.len(), quorum);
+            assert_eq!(certificate.signers().count(), quorum);
+            assert_eq!(certificate.signatures().len(), quorum);
         }
 
         #[test]
@@ -1119,7 +1187,7 @@ macro_rules! certificate_tests {
 
             // Verify signers are sorted by signer index.
             let expected: Vec<_> = indexed.iter().map(|(idx, _)| *idx).collect();
-            assert_eq!(certificate.signers.iter().collect::<Vec<_>>(), expected);
+            assert_eq!(certificate.signers().iter().collect::<Vec<_>>(), expected);
             assert!(verifier.verify_certificate::<_, Sha256Digest>(
                 &mut rng,
                 subject(),
@@ -1167,11 +1235,11 @@ macro_rules! certificate_tests {
             ));
 
             // Corrupted certificate fails.
-            let count = certificate.signatures.len();
+            let count = certificate.signatures().len();
             for position in 0..count {
-                let mut corrupted = certificate.clone();
-                corrupted.signatures[position] =
-                    certificate.signatures[(position + 1) % count].clone();
+                let mut signatures = certificate.signatures().to_vec();
+                signatures[position] = certificate.signatures()[(position + 1) % count].clone();
+                let corrupted = Certificate::new(certificate.signers().clone(), signatures);
                 assert!(
                     !verifier.verify_certificate::<_, Sha256Digest>(
                         &mut rng,
@@ -1189,8 +1257,9 @@ macro_rules! certificate_tests {
                 .unwrap()
                 .signature;
             for position in 0..count {
-                let mut corrupted = certificate.clone();
-                corrupted.signatures[position] = outsider.clone();
+                let mut signatures = certificate.signatures().to_vec();
+                signatures[position] = outsider.clone();
+                let corrupted = Certificate::new(certificate.signers().clone(), signatures);
                 assert!(
                     !verifier.verify_certificate::<_, Sha256Digest>(
                         &mut rng,
@@ -1224,6 +1293,13 @@ macro_rules! certificate_tests {
             // Decode and verify roundtrip equality.
             let decoded = Certificate::decode_cfg(encoded.clone(), &schemes.len())
                 .expect("decode certificate");
+
+            // Clones share both assembled and lazily decoded payloads.
+            for original in [&certificate, &decoded] {
+                let clone = original.clone();
+                assert!(core::ptr::eq(original.signers(), clone.signers()));
+                assert!(core::ptr::eq(original.signatures(), clone.signatures()));
+            }
             assert_eq!(decoded, certificate);
 
             // The storage configuration, named on the type or through the trait, reads it too.
@@ -1312,16 +1388,17 @@ macro_rules! certificate_tests {
             let participants_len = schemes.len();
 
             let attestations = sign_all(&schemes[..3]);
-            let mut certificate = schemes[0]
+            let certificate = schemes[0]
                 .assemble(non_empty![@attestations], &Sequential)
                 .unwrap();
 
             // Artificially truncate to below quorum.
-            let mut signers: Vec<Participant> = certificate.signers.iter().collect();
+            let mut signers: Vec<Participant> = certificate.signers().iter().collect();
             signers.pop();
-            certificate.signers =
-                Signers::new(participants_len.try_into().unwrap(), signers).unwrap();
-            certificate.signatures.pop();
+            let signers = Signers::new(participants_len.try_into().unwrap(), signers).unwrap();
+            let mut signatures = certificate.signatures().to_vec();
+            signatures.pop();
+            let certificate = Certificate::new(signers, signatures);
 
             assert!(!verifier.verify_certificate::<_, Sha256Digest>(
                 &mut rng,
@@ -1342,11 +1419,12 @@ macro_rules! certificate_tests {
                 .unwrap();
 
             // Keep the signer bitmap and drop the last signature or append a copy of the first.
-            let mut fewer = certificate.clone();
-            fewer.signatures.pop();
-            let mut more = certificate.clone();
-            more.signatures.push(certificate.signatures[0].clone());
-            for mismatched in [fewer, more] {
+            let mut fewer = certificate.signatures().to_vec();
+            fewer.pop();
+            let mut more = certificate.signatures().to_vec();
+            more.push(certificate.signatures()[0].clone());
+            for signatures in [fewer, more] {
+                let mismatched = Certificate::new(certificate.signers().clone(), signatures);
                 assert!(!verifier.verify_certificate::<_, Sha256Digest>(
                     &mut rng,
                     subject(),
@@ -1439,14 +1517,17 @@ macro_rules! certificate_tests {
                     })
                     .unwrap()
                     .signature;
-                let count = certificates[corrupt].signatures.len();
+                let count = certificates[corrupt].signatures().len();
                 let replacements = (0..count).flat_map(|position| {
-                    let next = certificates[corrupt].signatures[(position + 1) % count].clone();
+                    let next = certificates[corrupt].signatures()[(position + 1) % count].clone();
                     [(position, next), (position, outsider.clone())]
                 });
                 for (position, replacement) in replacements {
                     let mut corrupted = certificates.clone();
-                    corrupted[corrupt].signatures[position] = replacement;
+                    let mut signatures = certificates[corrupt].signatures().to_vec();
+                    signatures[position] = replacement;
+                    corrupted[corrupt] =
+                        Certificate::new(certificates[corrupt].signers().clone(), signatures);
                     let mut certs_iter = messages.iter().zip(&corrupted).map(|(msg, cert)| {
                         (
                             TestSubject {
@@ -1608,11 +1689,11 @@ macro_rules! certificate_tests {
             assert_eq!(decoded, certificate);
 
             // Certificate with no signers is rejected.
-            let empty = Certificate {
-                signers: Signers::new(participant_count, std::iter::empty::<Participant>())
+            let empty = Certificate::new(
+                Signers::new(participant_count, std::iter::empty::<Participant>())
                     .unwrap(),
-                signatures: Vec::new(),
-            };
+                Vec::new(),
+            );
             assert!(Certificate::decode_cfg(empty.encode(), &participants_len).is_err());
 
             // Certificate with mismatched signature count is rejected.
@@ -1622,10 +1703,8 @@ macro_rules! certificate_tests {
             )
             .unwrap();
             for count in [1, 3] {
-                let mismatched = Certificate {
-                    signers: signers.clone(),
-                    signatures: certificate.signatures[..count].to_vec(),
-                };
+                let mismatched =
+                    Certificate::new(signers.clone(), certificate.signatures()[..count].to_vec());
                 assert!(
                     Certificate::decode_cfg(mismatched.encode(), &participants_len).is_err(),
                     "a certificate with two signers and {count} signatures must not decode"
@@ -1633,14 +1712,12 @@ macro_rules! certificate_tests {
             }
 
             // Certificate containing more signers than the participant set is rejected.
-            let mut signers = certificate.signers.iter().collect::<Vec<_>>();
+            let mut signers = certificate.signers().iter().collect::<Vec<_>>();
             signers.push(Participant::from_usize(participants_len));
-            let mut sigs = certificate.signatures.clone();
-            sigs.push(certificate.signatures[0].clone());
-            let extended = Certificate {
-                signers: Signers::new(participant_count + 1, signers).unwrap(),
-                signatures: sigs,
-            };
+            let mut sigs = certificate.signatures().to_vec();
+            sigs.push(certificate.signatures()[0].clone());
+            let extended =
+                Certificate::new(Signers::new(participant_count + 1, signers).unwrap(), sigs);
             assert!(Certificate::decode_cfg(extended.encode(), &participants_len).is_err());
         }
 
@@ -1651,18 +1728,18 @@ macro_rules! certificate_tests {
             let participants_len = schemes.len();
 
             let attestations = sign_all(&schemes[..3]);
-            let mut certificate = schemes[0]
+            let certificate = schemes[0]
                 .assemble(non_empty![@attestations], &Sequential)
                 .unwrap();
 
             // Add an unknown signer (out of range).
-            let mut signers: Vec<Participant> = certificate.signers.iter().collect();
+            let mut signers: Vec<Participant> = certificate.signers().iter().collect();
             signers.push(Participant::from_usize(participants_len));
-            certificate.signers =
+            let signers =
                 Signers::new((participants_len + 1).try_into().unwrap(), signers).unwrap();
-            certificate
-                .signatures
-                .push(certificate.signatures[0].clone());
+            let mut signatures = certificate.signatures().to_vec();
+            signatures.push(certificate.signatures()[0].clone());
+            let certificate = Certificate::new(signers, signatures);
 
             assert!(!verifier.verify_certificate::<_, Sha256Digest>(
                 &mut rng,
@@ -1679,7 +1756,7 @@ macro_rules! certificate_tests {
             let participants_len = schemes.len();
 
             let attestations = sign_all(&schemes[..3]);
-            let mut certificate = schemes[0]
+            let certificate = schemes[0]
                 .assemble(non_empty![@attestations], &Sequential)
                 .unwrap();
 
@@ -1692,9 +1769,10 @@ macro_rules! certificate_tests {
             ));
 
             // Make the signers bitmap size larger than the participant set.
-            let signers: Vec<Participant> = certificate.signers.iter().collect();
-            certificate.signers =
+            let signers: Vec<Participant> = certificate.signers().iter().collect();
+            let signers =
                 Signers::new((participants_len + 1).try_into().unwrap(), signers).unwrap();
+            let certificate = Certificate::new(signers, certificate.signatures().to_vec());
 
             // Certificate verification fails due to the size mismatch.
             assert!(!verifier.verify_certificate::<_, Sha256Digest>(
@@ -1712,17 +1790,17 @@ macro_rules! certificate_tests {
             let participants_len = schemes.len();
 
             let attestations = sign_all(&schemes[..3]);
-            let mut certificate = schemes[0]
+            let certificate = schemes[0]
                 .assemble(non_empty![@attestations], &Sequential)
                 .unwrap();
 
             // Make the signers bitmap size larger than the participant set.
-            let signers: Vec<Participant> = certificate.signers.iter().collect();
-            certificate.signers =
+            let signers: Vec<Participant> = certificate.signers().iter().collect();
+            let signers =
                 Signers::new((participants_len + 1).try_into().unwrap(), signers).unwrap();
-            certificate
-                .signatures
-                .push(certificate.signatures[0].clone());
+            let mut signatures = certificate.signatures().to_vec();
+            signatures.push(certificate.signatures()[0].clone());
+            let certificate = Certificate::new(signers, signatures);
 
             assert!(!verifier.verify_certificate::<_, Sha256Digest>(
                 &mut rng,
