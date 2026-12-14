@@ -835,6 +835,51 @@ fn an_invalid_quiet_proof_preserves_the_immediate_retry() {
 }
 
 #[test]
+fn newer_proofs_keep_the_fetch_and_timer_for_the_same_missing_record() {
+    runner(908).start(|context| async move {
+        let mut harness = Harness::new(context.child("harness"), 908, 1).await;
+        harness.start(0).await;
+        let mailbox = harness.mailbox(0);
+        let missing = Arc::clone(&harness.script.certify([1, 0]).history);
+        harness.script.stage(&mailbox, 0).await;
+
+        // Every newer proof links back to the same withheld record. Give the
+        // first fetch a longer round trip than the interval between proofs.
+        for view in 1..=16 {
+            harness.script.certify([1, 0]);
+            harness.script.stage(&mailbox, view).await;
+            harness.script.prove(&mailbox, view);
+            harness.settle(Duration::from_millis(500)).await;
+        }
+        assert!(counter(&context, "ledger_history_wait_seconds") >= 7);
+        assert_eq!(counter(&context, "ledger_walks_total"), 1);
+        assert_eq!(counter(&context, "resolver_cancel_total"), 0);
+        assert!(harness.applications[0].delivered().is_empty());
+
+        let mut bridge = harness.nodes[0].as_ref().unwrap().bridge.clone();
+        let verdict = bridge.deliver(
+            Delivery {
+                key: Key::Records {
+                    before: missing.commitment::<Sha256>(),
+                },
+                subscribers: NonEmptyVec::new(((), tracing::Span::none())),
+            },
+            wire::encode(&wire::Records::Records(vec![missing])),
+        );
+        assert!(matches!(verdict.await.unwrap(), Outcome::Resolved(_)));
+        harness
+            .wait_progress(0, |p| p.acknowledged.get() == 17)
+            .await;
+        assert_eq!(counter(&context, "ledger_history_wait_seconds"), 0);
+        assert_eq!(counter(&context, "ledger_inflight_requests"), 0);
+        assert_eq!(
+            stream(&harness.applications[0].delivered()),
+            numbered(1, &harness.script.ordered())
+        );
+    });
+}
+
+#[test]
 fn pruning_replies_cannot_advance_or_reset_the_current_walk() {
     runner(905).start(|context| async move {
         let mut harness = Harness::new(context.child("harness"), 905, 1).await;
