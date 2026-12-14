@@ -95,17 +95,14 @@ pub use crate::ed25519::certificate as ed25519;
 #[commonware_macros::stability(ALPHA)]
 pub use crate::secp256r1::certificate as secp256r1;
 #[cfg(not(feature = "std"))]
-#[doc(hidden)]
-pub use alloc::vec::Vec;
-#[cfg(not(feature = "std"))]
-use alloc::{collections::BTreeSet, sync::Arc, vec};
+use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
+#[commonware_macros::stability(ALPHA)]
+use commonware_codec::varint::UInt;
 use commonware_codec::{
     Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg,
     Read, ReadExt, Write, types::lazy::Lazy, util::max_items_size,
 };
-#[commonware_macros::stability(ALPHA)]
-use commonware_codec::{RangeCfg, varint::UInt};
 use commonware_parallel::Strategy;
 use commonware_utils::{
     Array, Faults, Participant, Widen, bitmap::BitMap, iter::NonEmpty, ordered::Set,
@@ -118,10 +115,7 @@ use core::{
 use rand_chacha::ChaCha20Rng;
 use rand_core::{CryptoRng, SeedableRng};
 #[cfg(feature = "std")]
-#[doc(hidden)]
-pub use std::vec::Vec;
-#[cfg(feature = "std")]
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc, vec::Vec};
 use thiserror::Error;
 
 /// The scheme's own place in the participant set.
@@ -794,6 +788,7 @@ impl<S: Aggregator, D: Digest> Debug for Item<'_, '_, S, D> {
 /// let mut rng = test_rng();
 /// let keys: Vec<_> = (0..3).map(|_| ed25519::PrivateKey::random(&mut rng)).collect();
 /// let participants: Set<_> = keys.iter().map(|key| key.public_key()).try_collect().unwrap();
+/// let participants = commonware_utils::ordered::BiMap::from(participants);
 /// let schemes: Vec<_> = keys
 ///     .into_iter()
 ///     .map(|key| Scheme::signer(b"votes", participants.clone(), key).unwrap())
@@ -808,7 +803,7 @@ impl<S: Aggregator, D: Digest> Debug for Item<'_, '_, S, D> {
 /// let aggregate = schemes[0].aggregate(non_empty![@&votes]).unwrap();
 ///
 /// // A verifier rebuilds the terms, discharging a vote it already verified.
-/// let terms: Vec<Term<'_, Scheme, Digest>> = votes
+/// let terms: Vec<Term<'_, Scheme<ed25519::PublicKey>, Digest>> = votes
 ///     .iter()
 ///     .zip(0..)
 ///     .map(|(vote, proposal)| Term {

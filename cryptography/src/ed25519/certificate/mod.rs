@@ -3,7 +3,7 @@
 //! This module instantiates the [`individual`] certificate scheme with Ed25519 keys and provides
 //! a macro to generate protocol-specific wrappers that verify signatures in batches.
 
-#[cfg(feature = "mocks")]
+#[cfg(any(test, feature = "mocks"))]
 pub mod mocks;
 
 use crate::{certificate::individual, ed25519::Signature};

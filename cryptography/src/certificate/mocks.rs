@@ -6,16 +6,14 @@ use super::{
     stage_listed,
 };
 use super::{AssemblyError, Attestation, Membership, Scheme, Signers, Subject, Verification};
+use crate::ed25519::{PrivateKey, PublicKey as Ed25519PublicKey};
 #[commonware_macros::stability(ALPHA)]
 use crate::{Digest, sha256::Digest as Sha256Digest};
-use crate::ed25519::{PrivateKey, PublicKey as Ed25519PublicKey};
 use bytes::Bytes;
 #[commonware_macros::stability(ALPHA)]
 use commonware_codec::{Decode, Encode, FixedSize, Read, types::lazy::Lazy};
 #[commonware_macros::stability(ALPHA)]
 use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
-#[commonware_macros::stability(ALPHA)]
-use commonware_utils::{NZUsize, non_empty, test_rng};
 use commonware_utils::{
     Array, Participant,
     iter::NonEmpty,
@@ -23,6 +21,8 @@ use commonware_utils::{
     sequence::U64,
     sync::Mutex,
 };
+#[commonware_macros::stability(ALPHA)]
+use commonware_utils::{NZUsize, non_empty, test_rng};
 use core::fmt;
 use rand_core::CryptoRng;
 use std::{
@@ -703,13 +703,7 @@ macro_rules! impl_certificate_mock {
             fn certificate_codec_config_unbounded()
             -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
             {
-                $crate::certificate::mocks::Generic::<
-                    N,
-                    $namespace,
-                    ATTRIBUTABLE,
-                    BATCHABLE,
-                    ALLOW_INVALID,
-                >::certificate_codec_config_unbounded()
+                Self::certificate_codec_config_unbounded()
             }
         }
 
@@ -902,13 +896,13 @@ macro_rules! impl_certificate_mock {
             commonware_stability_RESERVED
         )))] // ALPHA
         impl<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             const ATTRIBUTABLE: bool,
             const BATCHABLE: bool,
             const ALLOW_INVALID: bool,
-        > $crate::certificate::Aggregator for Scheme<P, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        > $crate::certificate::Aggregator for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
         {
-            type Aggregate = $crate::certificate::Vec<
+            type Aggregate = $crate::certificate::__private::Vec<
                 commonware_codec::types::lazy::Lazy<commonware_utils::sequence::U64>,
             >;
 
@@ -927,7 +921,7 @@ macro_rules! impl_certificate_mock {
                 _rng: &mut R,
                 items: &[$crate::certificate::Item<'_, '_, Self, D>],
                 _strategy: &impl commonware_parallel::Strategy,
-            ) -> $crate::certificate::Vec<bool>
+            ) -> $crate::certificate::__private::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
@@ -937,7 +931,7 @@ macro_rules! impl_certificate_mock {
 
             fn max_aggregate_size(terms: u32) -> usize {
                 $crate::certificate::mocks::Generic::<
-                    P,
+                    N,
                     $namespace,
                     ATTRIBUTABLE,
                     BATCHABLE,
@@ -949,7 +943,7 @@ macro_rules! impl_certificate_mock {
                 terms: u32,
             ) -> <Self::Aggregate as commonware_codec::Read>::Cfg {
                 $crate::certificate::mocks::Generic::<
-                    P,
+                    N,
                     $namespace,
                     ATTRIBUTABLE,
                     BATCHABLE,
@@ -2005,7 +1999,7 @@ mod tests {
     mod aggregator {
         use crate::{
             certificate::{
-                Aggregator, Attestation, Item, Scheme as _, Term,
+                Aggregator, Attestation, Item, Roster as _, Scheme as _, Term,
                 mocks::{Suite, malformed},
             },
             ed25519::PublicKey,
