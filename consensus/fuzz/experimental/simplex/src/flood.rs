@@ -751,6 +751,7 @@ struct Honest {
 /// a connected, lossless network, with every honest engine policy at its default.
 fn base(input: &FuzzInput) -> BaseInput {
     BaseInput {
+        tape: Vec::new(),
         raw_bytes: input.raw_bytes.clone(),
         required_containers: input.required_containers,
         term_length: input.term_length,

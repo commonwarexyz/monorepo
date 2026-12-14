@@ -83,6 +83,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
 pub const EPOCH: u64 = 333;
 
 pub const FUZZ_LOG_ENV: &str = "CONSENSUS_FUZZ_LOG";
@@ -100,6 +101,7 @@ pub const MAX_REQUIRED_CONTAINERS: u64 = 30;
 
 /// Fewest containers a quiet pair run finalizes.
 pub const QUIET_PAIR_MIN_CONTAINERS: u64 = 16;
+pub const MIN_TERM_LENGTH: u32 = 1;
 pub const MAX_TERM_LENGTH: u32 = 5;
 /// Scripted adversarial rounds a twins campaign generates at most. Each round
 /// is one leader term, so the scripted prefix spans `rounds * term_length`
@@ -162,14 +164,15 @@ pub fn bounded_fuzz_runtime_config(
 }
 
 /// Samples the mailbox capacity of an honest engine: the default for half the inputs,
-/// otherwise a capacity of one to eight messages.
+/// otherwise 1, 2, 4, 512 or 2048 messages.
 pub fn fuzz_mailbox_size(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<NonZeroUsize> {
     Ok(match u.int_in_range(0..=99)? {
         0..=49 => DEFAULT_MAILBOX_SIZE,
-        50..=74 => NZUsize!(1),
-        75..=89 => NZUsize!(2),
-        90..=96 => NZUsize!(4),
-        _ => NZUsize!(8),
+        50..=59 => NZUsize!(1),
+        60..=69 => NZUsize!(2),
+        70..=79 => NZUsize!(4),
+        80..=89 => NZUsize!(512),
+        _ => NZUsize!(2048),
     })
 }
 
@@ -414,7 +417,6 @@ pub fn print_fuzz_input<P: simplex::Simplex>(mode: Mode, input: &FuzzInput) {
 
 #[derive(Debug, Clone)]
 pub struct FuzzInput {
-    pub raw_bytes: Vec<u8>,
     pub required_containers: u64,
     pub term_length: TermLength,
     /// Optimistic lookahead every honest engine's elector is built with (a
@@ -427,10 +429,10 @@ pub struct FuzzInput {
     /// no network fault, no failing certifier and no withheld block, `true`
     /// makes the two highest-index validators certify with an 80 ms mean
     /// latency. Other drivers ignore it. Always `true` for a quiet pair input
-    /// (values 86 to 95 of the configuration draw), which also gets a connected
-    /// partition, `CertifyChoice::Always`, at least one optimistic view, at
-    /// least [`QUIET_PAIR_MIN_CONTAINERS`] containers and `Handoff::Vote` at
-    /// term length 1.
+    /// (the 5% arm of the configuration draw), which also gets a connected
+    /// partition, `CertifyChoice::Always`, `BlockFilterChoice::None`, at least
+    /// one optimistic view, at least [`QUIET_PAIR_MIN_CONTAINERS`] containers
+    /// and `Handoff::Vote` at term length 1.
     pub heterogeneous_optimism: bool,
     /// Handoff decision every honest application returns for a term-start
     /// proposal whose parent is not yet certified.
@@ -453,76 +455,200 @@ pub struct FuzzInput {
     /// Per-iteration reporter wiring threaded into every honest engine
     /// the harness spawns.
     pub reporting: ReporterWiring,
+    /// Runtime entropy peeked from the start of the input, capped at
+    /// [`MAX_RAW_BYTES`]. Empty on hand-built inputs, which fall back to
+    /// `raw_bytes` via [`Self::runtime_tape`].
+    pub tape: Vec<u8>,
+    pub raw_bytes: Vec<u8>,
+}
+
+/// Which root a fuzz input grows from.
+///
+/// The root is the scenario an input decodes to once its bytes run out, which
+/// is all of a short input past its first few draws. Every weighted selector
+/// lists its arms from mild to harsh:
+///
+/// - [`Polarity::Mild`] falls back to the first, mildest arm of each selector.
+/// - [`Polarity::Harsh`] falls back to the last, harshest arm.
+///
+/// Over uniformly random bytes both polarities pick each arm at the same rate;
+/// they differ only in where an exhausted selector falls back to. A given byte
+/// string, however, decodes to different scenarios under the two, because
+/// Harsh mirrors every selector byte, so corpora and crash files are not
+/// interchangeable between the mild and harsh targets.
+///
+/// Selectors with no harsher end, or whose harsh arm would leave the root with
+/// nothing to check (the configuration and withheld block delivery), are always
+/// drawn as [`Polarity::Mild`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Polarity {
+    Mild,
+    Harsh,
+}
+
+/// Picks one arm by weight and reads exactly one byte.
+///
+/// Each arm is `(weight, value)`. The weights are percentages and sum to 100.
+/// List the arms from mild to harsh: when the input has no byte left,
+/// [`Polarity::Mild`] returns the first arm and [`Polarity::Harsh`] the
+/// last.
+fn pick<T, const N: usize>(
+    u: &mut arbitrary::Unstructured<'_>,
+    polarity: Polarity,
+    arms: [(u32, T); N],
+) -> arbitrary::Result<T> {
+    debug_assert_eq!(arms.iter().map(|(weight, _)| weight).sum::<u32>(), 100);
+
+    // A missing byte reads as 0. Harsh mirrors the byte, so 0 becomes 255 and
+    // lands in the last arm, and every arm keeps its share of the 256 values.
+    let byte = match polarity {
+        Polarity::Mild => u8::arbitrary(u)?,
+        Polarity::Harsh => !u8::arbitrary(u)?,
+    };
+
+    // Scale the byte to a percentile in 0..=99, then walk the arms until the
+    // percentile falls inside one.
+    let mut percentile = u32::from(byte) * 100 / 256;
+    for (weight, arm) in arms {
+        if percentile < weight {
+            return Ok(arm);
+        }
+        percentile -= weight;
+    }
+    unreachable!("arm weights must sum to 100")
 }
 
 impl Arbitrary<'_> for FuzzInput {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        // Partition distribution:
-        //   30%  fully Connected (no fault)
-        //   20%  Static fault: uniform sample over the 14 non-trivial set
-        //        partitions of {0,1,2,3} (Bell(4) - 1 = 14; the trivial single-block
-        //        partition is excluded since it equals `Connected`)
-        //   50%  Adaptive (round-indexed schedule, populated later)
-        let partition = match u.int_in_range(0..=99)? {
-            0..=29 => Partition::Connected,
-            30..=49 => {
-                // 14 non-trivial partitions live at N4[1..15].
-                let idx = u.int_in_range(1..=14)?;
-                Partition::Static(SetPartition::n4(idx))
-            }
-            _ => Partition::Adaptive(Vec::new()),
-        };
+        Self::decode(u, Polarity::Mild)
+    }
+}
 
-        // Configuration distribution:
-        //   85%  N4F1C3
-        //   10%  quiet pair: N4F0C4 with the coercions after the last draw
-        //    5%  N4F0C4
-        let (configuration, quiet_pair) = match u.int_in_range(1..=100)? {
-            1..=85 => (N4F1C3, false),
-            86..=95 => (N4F0C4, true),
-            _ => (N4F0C4, false),
-        };
+/// A [`FuzzInput`] that grows from the harsh root: a selector the input is
+/// too short to reach takes its last, harshest arm.
+///
+/// With no bytes its root is an adaptive partition, `AnyScope` and `SilentLeader`.
+#[derive(Debug, Clone)]
+pub struct HarshFuzzInput(pub FuzzInput);
 
-        // Bias degraded networking - 1%
-        let degraded_network = partition == Partition::Connected
-            && configuration == N4F1C3
-            && u.int_in_range(0..=99)? == 1;
+impl Arbitrary<'_> for HarshFuzzInput {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        FuzzInput::decode(u, Polarity::Harsh).map(Self)
+    }
+}
 
+impl FuzzInput {
+    /// Runtime entropy for deterministic scheduling and GST draws: `tape` when
+    /// non-empty, falling back to `raw_bytes` for hand-built test inputs.
+    pub fn runtime_tape(&self) -> &[u8] {
+        if self.tape.is_empty() {
+            &self.raw_bytes
+        } else {
+            &self.tape
+        }
+    }
+
+    /// Decodes an input whose selectors fall back to `polarity`'s end once the
+    /// bytes run out.
+    ///
+    /// The draws that are not selectors (counts, indices, the mailbox size and
+    /// the reporter wiring) fall back to their low end under both polarities.
+    fn decode(u: &mut arbitrary::Unstructured<'_>, polarity: Polarity) -> arbitrary::Result<Self> {
+        // Runtime entropy peeked before any draw so short inputs get distinct
+        // runtime tapes without shifting the configuration draws.
+        let tape = u
+            .peek_bytes(u.len().min(MAX_RAW_BYTES))
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default();
+
+        // Run shape.
         let required_containers =
             u.int_in_range(MIN_REQUIRED_CONTAINERS..=MAX_REQUIRED_CONTAINERS)?;
-        let term_length = TermLength::new(NZU32!(u.int_in_range(1..=MAX_TERM_LENGTH)?));
+        let term_length =
+            TermLength::new(NZU32!(u.int_in_range(MIN_TERM_LENGTH..=MAX_TERM_LENGTH)?));
         let optimistic_views = ViewDelta::new(sample_optimistic_views(u, term_length)?);
-        let heterogeneous_optimism = u.arbitrary()?;
         let handoff = *u.choose(&HANDOFF_DECISIONS)?;
 
-        // SmallScope mutations with round-based injections - 80%,
-        // AnyScope mutations - 10%,
-        // FutureScope mutations with round-based injections - 10%
-        let fault_rounds_bound = u.int_in_range(1..=required_containers)?;
+        // Network partition. The static index is drawn for every input, so the
+        // bytes after it keep their position whichever arm is picked. It names
+        // one of the 14 non-trivial set partitions of {0,1,2,3} at N4[1..15]
+        // (Bell(4) - 1 = 14: the single-block partition equals `Connected`).
+        // An adaptive partition gets its round-indexed schedule later.
+        let static_idx = u.int_in_range(1..=14)?;
+        let partition = pick(
+            u,
+            polarity,
+            [
+                (30, Partition::Connected),
+                (20, Partition::Static(SetPartition::n4(static_idx))),
+                (50, Partition::Adaptive(Vec::new())),
+            ],
+        )?;
+
+        // Participants. Always mild: `N4F1C3` is both the main configuration
+        // and the one with a Byzantine participant, so it has no harsher end
+        // to fall back to. A quiet pair is `N4F0C4` with the coercions after
+        // the last draw.
+        let (configuration, quiet_pair) = pick(
+            u,
+            Polarity::Mild,
+            [
+                (90, (N4F1C3, false)),
+                (5, (N4F0C4, true)),
+                (5, (N4F0C4, false)),
+            ],
+        )?;
+
+        // Slow certifiers, for a run with no Byzantine participant only. Drawn
+        // for every input, like the static index: a target may set the
+        // configuration after the decode.
+        let heterogeneous_optimism = u.arbitrary()?;
+
+        // Degraded links, for a connected `N4F1C3` run only. Drawn for every
+        // input, like the static index.
+        let degraded = pick(u, polarity, [(99, false), (1, true)])?;
+        let degraded_network =
+            degraded && partition == Partition::Connected && configuration == N4F1C3;
+
+        // Byzantine strategy. With no bytes left the fault bound is the whole
+        // run, so a short input does not confine its faults to the first round.
+        let fault_rounds_bound =
+            required_containers - u.int_in_range(0..=required_containers - 1)?;
         let min_fault_rounds = MIN_NUMBER_OF_FAULTS.min(fault_rounds_bound);
         let max_fault_rounds = (fault_rounds_bound / FAULT_INJECTION_RATIO).max(min_fault_rounds);
         let fault_rounds = u.int_in_range(min_fault_rounds..=max_fault_rounds)?;
-        let strategy = match u.int_in_range(0..=9)? {
-            0 => StrategyChoice::AnyScope,
-            1 => StrategyChoice::FutureScope {
-                fault_rounds,
-                fault_rounds_bound,
-            },
-            _ => StrategyChoice::SmallScope {
-                fault_rounds,
-                fault_rounds_bound,
-            },
+        let small_scope = StrategyChoice::SmallScope {
+            fault_rounds,
+            fault_rounds_bound,
         };
+        let future_scope = StrategyChoice::FutureScope {
+            fault_rounds,
+            fault_rounds_bound,
+        };
+        let strategy = pick(
+            u,
+            polarity,
+            [
+                (80, small_scope),
+                (10, future_scope),
+                (10, StrategyChoice::AnyScope),
+            ],
+        )?;
 
-        // Forwarding policy distribution:
-        //   33%  Disabled       - matches prior fuzz behavior; covers the no-op path
-        //   33%  SilentVoters   - exercises `forward_targets` -> `missing_voters`
-        //   34%  SilentLeader   - exercises `forward_targets` -> leader-only branch
-        let forwarding = match u.int_in_range(0..=2)? {
-            0 => ForwardPolicy::Disabled,
-            1 => ForwardPolicy::SilentVoters,
-            _ => ForwardPolicy::SilentLeader,
-        };
+        let mailbox_size = fuzz_mailbox_size(u)?;
+
+        // Forwarding policy. `Disabled` covers the no-op path, `SilentVoters`
+        // drives `forward_targets` into `missing_voters` and `SilentLeader`
+        // into its leader-only branch.
+        let forwarding = pick(
+            u,
+            polarity,
+            [
+                (33, ForwardPolicy::Disabled),
+                (33, ForwardPolicy::SilentVoters),
+                (34, ForwardPolicy::SilentLeader),
+            ],
+        )?;
 
         // Single-target cancel/pending variants require N4F0C4, where disabling
         // one certifier still leaves a finalize quorum. Rejected certification
@@ -530,18 +656,23 @@ impl Arbitrary<'_> for FuzzInput {
         // statically known leader schedule selects the Byzantine participant.
         let certify = if configuration == N4F0C4 {
             let target_idx = u.int_in_range(0..=configuration.n as u8 - 1)?;
-            match u.int_in_range(0..=4)? {
-                0 => CertifyChoice::SingleCancel { target_idx },
-                1 => CertifyChoice::SinglePending { target_idx },
-                _ => CertifyChoice::Always,
-            }
+            pick(
+                u,
+                polarity,
+                [
+                    (60, CertifyChoice::Always),
+                    (20, CertifyChoice::SinglePending { target_idx }),
+                    (20, CertifyChoice::SingleCancel { target_idx }),
+                ],
+            )?
         } else {
             CertifyChoice::Always
         };
 
-        // Bias withheld-block delivery to 10% on non-exhausted N4F1C3 inputs;
-        // comparing against 1 keeps exhausted short inputs on BlockFilterChoice::None.
-        let block_filter = if configuration == N4F1C3 && u.int_in_range(0..=9)? == 1 {
+        // Withheld block delivery. Always mild: a run that withholds a block
+        // checks no progress, so no root may start from one.
+        let withhold = pick(u, Polarity::Mild, [(90, false), (10, true)])?;
+        let block_filter = if withhold {
             BlockFilterChoice::DropRecipient {
                 view: View::new(u.int_in_range(1..=fault_rounds_bound)?),
                 target_idx: u
@@ -553,9 +684,7 @@ impl Arbitrary<'_> for FuzzInput {
 
         let reporting = ReporterWiring::arbitrary(u)?;
 
-        let mailbox_size = fuzz_mailbox_size(u)?;
-
-        // Collect bytes for RNG
+        // Remaining bytes for positional readers and the mallory mutator.
         let remaining = u.len().min(MAX_RAW_BYTES);
         let raw_bytes = u.bytes(remaining)?.to_vec();
 
@@ -564,6 +693,7 @@ impl Arbitrary<'_> for FuzzInput {
         let (
             partition,
             certify,
+            block_filter,
             heterogeneous_optimism,
             optimistic_views,
             required_containers,
@@ -572,6 +702,7 @@ impl Arbitrary<'_> for FuzzInput {
             (
                 Partition::Connected,
                 CertifyChoice::Always,
+                BlockFilterChoice::None,
                 true,
                 ViewDelta::new(optimistic_views.get().max(1)),
                 required_containers.max(QUIET_PAIR_MIN_CONTAINERS),
@@ -585,6 +716,7 @@ impl Arbitrary<'_> for FuzzInput {
             (
                 partition,
                 certify,
+                block_filter,
                 heterogeneous_optimism,
                 optimistic_views,
                 required_containers,
@@ -593,6 +725,7 @@ impl Arbitrary<'_> for FuzzInput {
         };
 
         Ok(Self {
+            tape,
             raw_bytes,
             partition,
             configuration,
@@ -3017,156 +3150,316 @@ mod tests {
     use commonware_utils::channel::oneshot;
     use std::future::pending;
 
-    #[test]
-    fn block_filter_defaults_to_none_on_short_inputs_and_samples_on_long_inputs() {
-        use arbitrary::Unstructured;
-        use rand::Rng as _;
+    const POLARITIES: [Polarity; 2] = [Polarity::Mild, Polarity::Harsh];
 
-        // Empty input and all 1-byte inputs exhaust before `block_filter`.
-        let empty = FuzzInput::arbitrary(&mut Unstructured::new(&[])).unwrap();
-        assert_eq!(empty.block_filter, BlockFilterChoice::None);
-        for byte in 0..=u8::MAX {
-            let input = FuzzInput::arbitrary(&mut Unstructured::new(&[byte])).unwrap();
-            assert_eq!(input.block_filter, BlockFilterChoice::None, "byte {byte}");
-        }
-
-        // All-zero inputs of any short length stay on `BlockFilterChoice::None`.
-        for len in 0..=16 {
-            let zeros = vec![0u8; len];
-            let input = FuzzInput::arbitrary(&mut Unstructured::new(&zeros)).unwrap();
-            assert_eq!(input.block_filter, BlockFilterChoice::None, "len {len}");
-        }
-
-        // Inputs shorter than 10 bytes always exhaust before `block_filter`
-        // regardless of partition or required_containers.
-        let mut rng = commonware_utils::test_rng();
-        for len in 2..=9 {
-            for _ in 0..256 {
-                let mut bytes = vec![0u8; len];
-                rng.fill_bytes(&mut bytes);
-                let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
-                assert_eq!(
-                    input.block_filter,
-                    BlockFilterChoice::None,
-                    "len {len}: {bytes:?}"
-                );
-            }
-        }
-
-        // 10..=12-byte inputs only reach `block_filter` on some decode paths
-        // and never trigger the old 100% exhaustion trap.
-        let mut short_n4f1 = 0usize;
-        let mut short_drops = 0usize;
-        for len in 10..=12 {
-            for _ in 0..1_000 {
-                let mut bytes = vec![0u8; len];
-                rng.fill_bytes(&mut bytes);
-                let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
-                if input.configuration == N4F1C3 {
-                    short_n4f1 += 1;
-                    if matches!(input.block_filter, BlockFilterChoice::DropRecipient { .. }) {
-                        short_drops += 1;
-                    }
-                } else {
-                    assert_eq!(input.block_filter, BlockFilterChoice::None);
-                }
-            }
-        }
-        let short_rate = short_drops as f64 / short_n4f1 as f64;
-        assert!(
-            short_rate < 0.15,
-            "10..=12B N4F1C3 DropRecipient rate {short_rate:.3} ({short_drops}/{short_n4f1})"
-        );
-
-        // Multi-byte N4F1C3 inputs still sample `DropRecipient` at ~10%.
-        let mut long_n4f1 = 0usize;
-        let mut long_drops = 0usize;
-        for _ in 0..10_000 {
-            let mut bytes = [0u8; 32];
-            rng.fill_bytes(&mut bytes);
-            let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
-            if input.configuration == N4F1C3 {
-                long_n4f1 += 1;
-                if let BlockFilterChoice::DropRecipient { view, target_idx } = input.block_filter {
-                    long_drops += 1;
-                    assert!(view.get() >= 1 && view.get() <= input.required_containers);
-                    assert!((1..=3).contains(&target_idx));
-                }
-            } else {
-                assert_eq!(input.block_filter, BlockFilterChoice::None);
-            }
-        }
-        let long_rate = long_drops as f64 / long_n4f1 as f64;
-        assert!(
-            (0.08..=0.12).contains(&long_rate),
-            "32B N4F1C3 DropRecipient rate {long_rate:.3} ({long_drops}/{long_n4f1})"
-        );
+    /// The input `bytes` decode to under `polarity`.
+    fn decode(bytes: &[u8], polarity: Polarity) -> FuzzInput {
+        FuzzInput::decode(&mut arbitrary::Unstructured::new(bytes), polarity).unwrap()
     }
 
     #[test]
-    fn strategy_keeps_any_scope_on_short_inputs_and_samples_on_long_inputs() {
-        use arbitrary::Unstructured;
+    fn block_filter_defaults_to_none_on_short_inputs_and_samples_on_long_inputs() {
         use rand::Rng as _;
 
-        // Empty input and inputs shorter than 8 bytes exhaust before `strategy`
-        // (and before `fault_rounds_bound`), so retaining `AnyScope` on 0 keeps
-        // Disrupter mutations and Adaptive partitions active past view 1.
-        let empty = FuzzInput::arbitrary(&mut Unstructured::new(&[])).unwrap();
-        assert!(matches!(empty.strategy, StrategyChoice::AnyScope));
         let mut rng = commonware_utils::test_rng();
-        for len in 1..=7 {
-            for _ in 0..256 {
-                let mut bytes = vec![0u8; len];
-                rng.fill_bytes(&mut bytes);
-                let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
-                assert!(
-                    matches!(input.strategy, StrategyChoice::AnyScope),
-                    "len {len}: {bytes:?} decoded {:?}",
-                    input.strategy
-                );
+        for polarity in POLARITIES {
+            // Empty input and all 1-byte inputs exhaust before `block_filter`.
+            let empty = decode(&[], polarity);
+            assert_eq!(empty.block_filter, BlockFilterChoice::None);
+            for byte in 0..=u8::MAX {
+                let input = decode(&[byte], polarity);
+                assert_eq!(input.block_filter, BlockFilterChoice::None, "byte {byte}");
             }
-        }
 
-        // All-zero inputs of any length keep `AnyScope`.
-        for len in 0..=16 {
-            let zeros = vec![0u8; len];
-            let input = FuzzInput::arbitrary(&mut Unstructured::new(&zeros)).unwrap();
+            // All-zero inputs of any short length stay on `BlockFilterChoice::None`.
+            for len in 0..=16 {
+                let input = decode(&vec![0u8; len], polarity);
+                assert_eq!(input.block_filter, BlockFilterChoice::None, "len {len}");
+            }
+
+            // Inputs shorter than 13 bytes always exhaust before `block_filter`
+            // regardless of partition or required_containers.
+            for len in 2..=12 {
+                for _ in 0..256 {
+                    let mut bytes = vec![0u8; len];
+                    rng.fill_bytes(&mut bytes);
+                    let input = decode(&bytes, polarity);
+                    assert_eq!(
+                        input.block_filter,
+                        BlockFilterChoice::None,
+                        "{polarity:?} len {len}: {bytes:?}"
+                    );
+                }
+            }
+
+            // The fault-round draws take 0 to 2 bytes, so `block_filter` needs
+            // 13 to 15 bytes on `N4F1C3` and, after the two certify draws, 15
+            // to 17 on `N4F0C4`. Some 13..=15-byte inputs end before it, so
+            // they withhold no more often than long inputs.
+            const SHORT_SAMPLES: usize = 3_000;
+            let mut short_drops = 0usize;
+            for len in 13..=15 {
+                for _ in 0..SHORT_SAMPLES / 3 {
+                    let mut bytes = vec![0u8; len];
+                    rng.fill_bytes(&mut bytes);
+                    let input = decode(&bytes, polarity);
+                    if matches!(input.block_filter, BlockFilterChoice::DropRecipient { .. }) {
+                        short_drops += 1;
+                    }
+                }
+            }
+            let short_rate = short_drops as f64 / SHORT_SAMPLES as f64;
             assert!(
-                matches!(input.strategy, StrategyChoice::AnyScope),
-                "zeros len {len}: {:?}",
-                input.strategy
+                short_rate < 0.15,
+                "{polarity:?} 13..=15B DropRecipient rate {short_rate:.3} ({short_drops}/{SHORT_SAMPLES})"
+            );
+
+            // Multi-byte inputs sample `DropRecipient` at ~10% on `N4F1C3`. `N4F0C4`
+            // inputs sample it too, except a quiet pair, and may target any node.
+            let mut long_n4f1 = 0usize;
+            let mut long_drops = 0usize;
+            let mut honest_drops = 0usize;
+            for _ in 0..10_000 {
+                let mut bytes = [0u8; 32];
+                rng.fill_bytes(&mut bytes);
+                let input = decode(&bytes, polarity);
+                let byzantine = input.configuration == N4F1C3;
+                long_n4f1 += usize::from(byzantine);
+                if let BlockFilterChoice::DropRecipient { view, target_idx } = input.block_filter {
+                    assert!(view.get() >= 1 && view.get() <= input.required_containers);
+                    assert!((input.configuration.faults as u8..=3).contains(&target_idx));
+                    if byzantine {
+                        long_drops += 1;
+                    } else {
+                        honest_drops += 1;
+                    }
+                }
+            }
+            let long_rate = long_drops as f64 / long_n4f1 as f64;
+            assert!(
+                (0.08..=0.12).contains(&long_rate),
+                "{polarity:?} 32B N4F1C3 DropRecipient rate {long_rate:.3} ({long_drops}/{long_n4f1})"
+            );
+            assert!(
+                honest_drops > 0,
+                "{polarity:?}: no 32B N4F0C4 input withheld a block"
             );
         }
 
-        // Multi-byte inputs preserve the 80% SmallScope / 10% FutureScope / 10% AnyScope split.
-        let (mut small, mut future, mut any) = (0usize, 0usize, 0usize);
-        const SAMPLES: usize = 10_000;
-        for _ in 0..SAMPLES {
-            let mut bytes = [0u8; 32];
-            rng.fill_bytes(&mut bytes);
-            let input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
-            match input.strategy {
-                StrategyChoice::SmallScope { .. } => small += 1,
-                StrategyChoice::FutureScope { .. } => future += 1,
-                StrategyChoice::AnyScope => any += 1,
-                other => panic!("FuzzInput::arbitrary produced unexpected strategy {other:?}"),
+        // A plain `N4F0C4` input may withhold a block from any participant, the
+        // first included. Byte 6 is the configuration draw and byte 14 the
+        // withhold draw: with one container the fault-round and view draws
+        // take no byte.
+        let mut bytes = [0u8; 16];
+        bytes[6] = u8::MAX;
+        bytes[14] = u8::MAX;
+        for polarity in POLARITIES {
+            let input = decode(&bytes, polarity);
+            assert_eq!(input.configuration, N4F0C4);
+            assert_eq!(
+                input.block_filter,
+                BlockFilterChoice::DropRecipient {
+                    view: View::new(1),
+                    target_idx: 0,
+                },
+                "{polarity:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strategy_keeps_its_root_on_short_inputs_and_samples_on_long_inputs() {
+        use rand::Rng as _;
+
+        let mut rng = commonware_utils::test_rng();
+        for polarity in POLARITIES {
+            // Empty input and inputs shorter than 10 bytes exhaust before `strategy`
+            // and before `fault_rounds_bound`. A mild input gets `SmallScope` with
+            // every container of an `N4F1C3` run inside the fault bound, a harsh
+            // input `AnyScope`.
+            let at_root = |input: &FuzzInput| match (polarity, &input.strategy) {
+                (
+                    Polarity::Mild,
+                    StrategyChoice::SmallScope {
+                        fault_rounds_bound, ..
+                    },
+                ) => {
+                    input.configuration != N4F1C3
+                        || *fault_rounds_bound == input.required_containers
+                }
+                (Polarity::Harsh, StrategyChoice::AnyScope) => true,
+                _ => false,
+            };
+            let empty = decode(&[], polarity);
+            assert!(at_root(&empty), "empty decoded {:?}", empty.strategy);
+            for len in 1..=9 {
+                for _ in 0..256 {
+                    let mut bytes = vec![0u8; len];
+                    rng.fill_bytes(&mut bytes);
+                    let input = decode(&bytes, polarity);
+                    assert!(
+                        at_root(&input),
+                        "{polarity:?} len {len}: {bytes:?} decoded {:?} for {} containers",
+                        input.strategy,
+                        input.required_containers
+                    );
+                }
+            }
+
+            // All-zero inputs of any length keep the root: a zero byte reads as a
+            // missing one.
+            for len in 0..=16 {
+                let input = decode(&vec![0u8; len], polarity);
+                assert!(at_root(&input), "zeros len {len}: {:?}", input.strategy);
+            }
+
+            // Multi-byte inputs keep the 80% SmallScope / 10% FutureScope / 10% AnyScope
+            // split under both polarities.
+            let (mut small, mut future, mut any) = (0usize, 0usize, 0usize);
+            const SAMPLES: usize = 10_000;
+            for _ in 0..SAMPLES {
+                let mut bytes = [0u8; 32];
+                rng.fill_bytes(&mut bytes);
+                match decode(&bytes, polarity).strategy {
+                    StrategyChoice::SmallScope { .. } => small += 1,
+                    StrategyChoice::FutureScope { .. } => future += 1,
+                    StrategyChoice::AnyScope => any += 1,
+                    other => panic!("FuzzInput::decode produced unexpected strategy {other:?}"),
+                }
+            }
+            let small_rate = small as f64 / SAMPLES as f64;
+            let future_rate = future as f64 / SAMPLES as f64;
+            let any_rate = any as f64 / SAMPLES as f64;
+            assert!(
+                (0.77..=0.83).contains(&small_rate),
+                "{polarity:?} SmallScope rate {small_rate:.3} ({small}/{SAMPLES})"
+            );
+            assert!(
+                (0.08..=0.12).contains(&future_rate),
+                "{polarity:?} FutureScope rate {future_rate:.3} ({future}/{SAMPLES})"
+            );
+            assert!(
+                (0.08..=0.12).contains(&any_rate),
+                "{polarity:?} AnyScope rate {any_rate:.3} ({any}/{SAMPLES})"
+            );
+        }
+    }
+
+    #[test]
+    fn pick_gives_both_polarities_the_same_shares_and_opposite_roots() {
+        use arbitrary::Unstructured;
+
+        const ARMS: [(u32, usize); 3] = [(80, 0), (10, 1), (10, 2)];
+        let shares = |polarity| {
+            let mut shares = [0u32; 3];
+            for byte in 0..=u8::MAX {
+                shares[pick(&mut Unstructured::new(&[byte]), polarity, ARMS).unwrap()] += 1;
+            }
+            shares
+        };
+        let mild = shares(Polarity::Mild);
+        assert_eq!(mild, shares(Polarity::Harsh));
+        // Each arm holds its weight of the 256 byte values, to within one percentile.
+        for ((weight, _), share) in ARMS.iter().zip(mild) {
+            assert!((share * 100).abs_diff(weight * 256) < 256, "{mild:?}");
+        }
+
+        let root = |polarity| pick(&mut Unstructured::new(&[]), polarity, ARMS).unwrap();
+        assert_eq!((root(Polarity::Mild), root(Polarity::Harsh)), (0, 2));
+    }
+
+    #[test]
+    fn empty_input_decodes_to_the_root_of_its_polarity() {
+        use arbitrary::Unstructured;
+
+        let mild = FuzzInput::arbitrary(&mut Unstructured::new(&[])).unwrap();
+        assert_eq!(mild.partition, Partition::Connected);
+        assert!(matches!(mild.strategy, StrategyChoice::SmallScope { .. }));
+        assert!(matches!(mild.forwarding, ForwardPolicy::Disabled));
+
+        let harsh = HarshFuzzInput::arbitrary(&mut Unstructured::new(&[]))
+            .unwrap()
+            .0;
+        assert_eq!(harsh.partition, Partition::Adaptive(Vec::new()));
+        assert!(matches!(harsh.strategy, StrategyChoice::AnyScope));
+        assert!(matches!(harsh.forwarding, ForwardPolicy::SilentLeader));
+
+        // The configuration, the block filter and the draws that are not
+        // selectors take their low end under both polarities. Neither root has
+        // degraded links, which need a connected partition under the harsh
+        // polarity, or a failing certifier, which needs `N4F0C4`.
+        for input in [mild, harsh] {
+            assert_eq!(input.configuration, N4F1C3);
+            assert_eq!(input.block_filter, BlockFilterChoice::None);
+            assert!(!input.degraded_network);
+            assert_eq!(input.certify, CertifyChoice::Always);
+            assert_eq!(input.required_containers, MIN_REQUIRED_CONTAINERS);
+            assert_eq!(input.term_length.get(), u64::from(MIN_TERM_LENGTH));
+            assert_eq!(input.optimistic_views, ViewDelta::zero());
+            assert!(!input.heterogeneous_optimism);
+            assert_eq!(input.handoff, HANDOFF_DECISIONS[0]);
+            assert_eq!(input.mailbox_size, DEFAULT_MAILBOX_SIZE);
+            assert_eq!(input.reporting, ReporterWiring::Solo);
+            assert!(input.tape.is_empty());
+            assert!(input.raw_bytes.is_empty());
+            assert!(input.runtime_tape().is_empty());
+        }
+    }
+
+    #[test]
+    fn runtime_tape_peeks_the_capped_whole_input() {
+        for polarity in POLARITIES {
+            assert!(decode(&[], polarity).tape.is_empty());
+            let a = decode(&[0x01], polarity);
+            let b = decode(&[0x02], polarity);
+            assert!(a.raw_bytes.is_empty() && b.raw_bytes.is_empty());
+            assert_eq!(a.runtime_tape(), &[0x01]);
+            assert_eq!(b.runtime_tape(), &[0x02]);
+
+            let long: Vec<u8> = (0..MAX_RAW_BYTES + 10).map(|i| i as u8).collect();
+            assert_eq!(decode(&long, polarity).tape, &long[..MAX_RAW_BYTES]);
+        }
+
+        let mut manual = decode(&[], Polarity::Mild);
+        manual.raw_bytes = vec![0xaa, 0xbb];
+        assert_eq!(manual.runtime_tape(), &[0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn a_selector_past_the_end_of_the_input_takes_the_end_of_its_polarity() {
+        // Six bytes end after the partition draw, byte 5, which each polarity
+        // here reads as `Connected`. The configuration falls back to `N4F1C3`
+        // and the degraded-links draw to the end of its polarity.
+        let mild = decode(&[0, 0, 0, 0, 0, 0], Polarity::Mild);
+        let harsh = decode(&[0, 0, 0, 0, 0, u8::MAX], Polarity::Harsh);
+        for input in [&mild, &harsh] {
+            assert_eq!(input.partition, Partition::Connected);
+            assert_eq!(input.configuration, N4F1C3);
+        }
+        assert!(!mild.degraded_network);
+        assert!(harsh.degraded_network);
+
+        // Seven bytes end after the configuration draw, byte 6, which picks
+        // plain `N4F0C4` here. The slow-certifier bit falls back to `false` and
+        // the certify draw to the end of its polarity.
+        let plain = [0, 0, 0, 0, 0, 0, u8::MAX];
+        let mild = decode(&plain, Polarity::Mild);
+        let harsh = decode(&plain, Polarity::Harsh);
+        for input in [&mild, &harsh] {
+            assert_eq!(input.configuration, N4F0C4);
+            assert!(!input.heterogeneous_optimism);
+        }
+        assert_eq!(mild.certify, CertifyChoice::Always);
+        assert_eq!(harsh.certify, CertifyChoice::SingleCancel { target_idx: 0 });
+
+        // Byte 7 is the slow-certifier bit under either configuration, so a
+        // target that sets the configuration after the decode keeps the bit.
+        for configuration in [0, u8::MAX] {
+            let bytes = [0, 0, 0, 0, 0, 0, configuration, 1];
+            for polarity in POLARITIES {
+                assert!(decode(&bytes, polarity).heterogeneous_optimism);
             }
         }
-        let small_rate = small as f64 / SAMPLES as f64;
-        let future_rate = future as f64 / SAMPLES as f64;
-        let any_rate = any as f64 / SAMPLES as f64;
-        assert!(
-            (0.77..=0.83).contains(&small_rate),
-            "SmallScope rate {small_rate:.3} ({small}/{SAMPLES})"
-        );
-        assert!(
-            (0.08..=0.12).contains(&future_rate),
-            "FutureScope rate {future_rate:.3} ({future}/{SAMPLES})"
-        );
-        assert!(
-            (0.08..=0.12).contains(&any_rate),
-            "AnyScope rate {any_rate:.3} ({any}/{SAMPLES})"
-        );
     }
 
     #[test]

@@ -622,7 +622,7 @@ where
         scenario: mut input,
     } = input;
     let mut plants = Plants::new(plants);
-    let cfg = bounded_fuzz_runtime_config(&input.raw_bytes, input.required_containers, 0);
+    let cfg = bounded_fuzz_runtime_config(input.runtime_tape(), input.required_containers, 0);
     let executor = deterministic::Runner::new(cfg);
     executor.start(move |mut context| async move {
         if matches!(input.partition, Partition::Adaptive(_)) {

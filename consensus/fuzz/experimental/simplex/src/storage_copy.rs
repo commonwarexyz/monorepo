@@ -174,6 +174,8 @@ impl Arbitrary<'_> for FuzzInput {
             .unwrap_or_default();
         let plan = u.int_in_range(0..=PLAN_MAX)?;
         let mut base = commonware_consensus_fuzz_core::FuzzInput::arbitrary(u)?;
+        // The tape of the base starts after the plan byte.
+        base.tape.clear();
         base.raw_bytes = raw_bytes;
         Ok(Self { plan, base })
     }
@@ -1069,12 +1071,14 @@ mod tests {
             let bytes: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
             let mut input = FuzzInput::arbitrary(&mut Unstructured::new(&bytes)).unwrap();
             assert_eq!(input.base.raw_bytes, bytes);
+            assert_eq!(input.base.runtime_tape(), bytes);
             let mut rest = commonware_consensus_fuzz_core::FuzzInput::arbitrary(
                 &mut Unstructured::new(&bytes[1..]),
             )
             .unwrap();
             input.base.raw_bytes.clear();
             rest.raw_bytes.clear();
+            rest.tape.clear();
             assert_eq!(format!("{:?}", input.base), format!("{rest:?}"));
         }
     }

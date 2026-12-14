@@ -48,6 +48,7 @@ fn empty_input() -> FuzzInput {
 
 fn driver_input(configuration: Configuration) -> DriverInput {
     DriverInput {
+        tape: Vec::new(),
         raw_bytes: 1u64.to_be_bytes().to_vec(),
         required_containers: 4,
         term_length: TermLength::ONE,
@@ -316,10 +317,11 @@ fn flood_acceptance_decode_order_ranges_and_short_space() {
         };
         let mailbox = match u.int_in_range(0..=99).unwrap() {
             0..=49 => 1024,
-            50..=74 => 1,
-            75..=89 => 2,
-            90..=96 => 4,
-            _ => 8,
+            50..=59 => 1,
+            60..=69 => 2,
+            70..=79 => 4,
+            80..=89 => 512,
+            _ => 2048,
         };
         let bursts = u.int_in_range(1..=MAX_BURSTS).unwrap();
         (raw, containers, u64::from(term), lookahead, mailbox, bursts)
@@ -342,6 +344,8 @@ fn flood_acceptance_decode_order_ranges_and_short_space() {
         vec![0, 1, 2, 3, 4, 5],
         vec![0xff, 0, 0xff, 0, 0xff, 0],
     ]);
+    // One input for each mailbox size other than the default: byte 3 is the draw.
+    samples.extend([50, 60, 70, 80, 95].map(|draw| vec![0, 0, 0, draw]));
     for bytes in &samples {
         let input = decode_input(bytes);
         let expected = reference(bytes);
@@ -363,7 +367,7 @@ fn flood_acceptance_decode_order_ranges_and_short_space() {
         assert!((30..=60).contains(&input.required_containers));
         assert!((1..=5).contains(&input.term_length.get()));
         assert!(input.optimistic_views.get() <= input.term_length.get() + 2);
-        assert!([1, 2, 4, 8, 1024].contains(&input.mailbox_size.get()));
+        assert!([1, 2, 4, 512, 1024, 2048].contains(&input.mailbox_size.get()));
         assert!((1..=6).contains(&input.bursts));
     }
     for pattern in [vec![0; 16], vec![0xff; 16], (0u8..16).collect::<Vec<_>>()] {
@@ -418,7 +422,7 @@ fn flood_acceptance_empty_short_and_deterministic_runs() {
 
 #[test]
 fn flood_acceptance_topology_matrix() {
-    for mailbox in [1024, 1, 2, 4, 8] {
+    for mailbox in [1024, 1, 2, 4, 512, 2048] {
         for term in 1..=5 {
             for lookahead in [0, u64::from(term), u64::from(term) + 2] {
                 let input = FuzzInput {

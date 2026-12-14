@@ -34,7 +34,7 @@
 //!
 //! The reference rig's doctrine "a seed replays the experiment, not the
 //! execution" INVERTS here: the deterministic runtime is seeded from
-//! `FuzzRng::new(input.raw_bytes)` and chaos keeps no cross-input state, so a
+//! the input's runtime tape and chaos keeps no cross-input state, so a
 //! saved input replays the execution exactly; findings panic (libfuzzer keeps
 //! the input) and the decision log is dumped when `CONSENSUS_FUZZ_LOG` is set.
 //!

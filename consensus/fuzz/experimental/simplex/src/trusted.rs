@@ -353,6 +353,7 @@ mod tests {
 
     fn input(seed: u64, containers: u64, configuration: Configuration) -> FuzzInput {
         FuzzInput {
+            tape: Vec::new(),
             raw_bytes: seed.to_be_bytes().to_vec(),
             partition: Partition::Connected,
             configuration,

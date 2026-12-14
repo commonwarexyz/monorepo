@@ -26,14 +26,14 @@ fuzz::<SimplexCertificateMock, Byzzfuzz, CodeCoverage>(input);
 
 `fuzz` installs the ByzzFuzz panic hook when `M::MODE == Mode::Byzzfuzz`, then dispatches to `byzzfuzz::run::<P>(input)` inside `panic::catch_unwind`.
 
-Inside `run`, ByzzFuzz coerces `FuzzInput` to a fixed four-node connected shape, creates a deterministic runner seeded by `input.raw_bytes`, and calls shared setup helpers.
+Inside `run`, ByzzFuzz coerces `FuzzInput` to a fixed four-node connected shape, creates a deterministic runner seeded by `input.runtime_tape()`, and calls shared setup helpers.
 
 ## Data Flow Across Boundary
 
 ```
 FuzzInput
     |
-    | raw_bytes -> FuzzRng
+    | runtime_tape() -> FuzzRng
     | required_containers -> schedule bounds and phase 1 target
     | forwarding -> spawn_honest_validator, then currently disabled in fuzz()
     | certify -> overwritten by ByzzFuzz, then passed to spawn_honest_validator

@@ -532,7 +532,7 @@ pub fn run<P: Simplex>(mut input: commonware_consensus_fuzz_core::FuzzInput) {
 
     log::clear();
 
-    let rng = FuzzRng::new(input.raw_bytes.clone());
+    let rng = FuzzRng::new(input.runtime_tape().to_vec());
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
 
@@ -649,6 +649,7 @@ mod tests {
         let mut raw_bytes = seed.to_le_bytes().to_vec();
         raw_bytes.extend_from_slice(&[0x5au8; 96]);
         FuzzInput {
+            tape: Vec::new(),
             raw_bytes,
             required_containers: 2,
             term_length: TermLength::ONE,

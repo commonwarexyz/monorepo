@@ -1925,6 +1925,7 @@ impl Byzantine {
 /// on a connected network, with every honest engine policy at its default.
 fn base(scenario: &Scenario, raw_bytes: Vec<u8>) -> BaseInput {
     BaseInput {
+        tape: Vec::new(),
         raw_bytes,
         required_containers: CONTAINERS,
         term_length: scenario.term_length,
