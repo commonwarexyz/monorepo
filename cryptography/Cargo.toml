@@ -23,6 +23,7 @@ blst = { workspace = true, optional = true, features = ["no-threads"] }
 bytes.workspace = true
 cfg-if.workspace = true
 commonware-codec.workspace = true
+commonware-cryptography-blake3.workspace = true
 commonware-cryptography-crc = { workspace = true, optional = true }
 commonware-formatting.workspace = true
 commonware-macros.workspace = true
@@ -108,6 +109,7 @@ std = [
 	"bytes/std",
 	"chacha20poly1305/getrandom",
 	"commonware-codec/std",
+	"commonware-cryptography-blake3/std",
 	"commonware-cryptography-crc?/std",
 	"commonware-formatting/std",
 	"commonware-macros/std",

@@ -6,6 +6,7 @@ no_std_packages=(
   commonware-utils
   commonware-cryptography
   commonware-cryptography-aes
+  commonware-cryptography-blake3
   commonware-cryptography-crc
   commonware-cryptography-curve25519
   commonware-cryptography-faest

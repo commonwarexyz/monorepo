@@ -144,6 +144,63 @@ macro_rules! impl_common {
                 core::array::from_fn(|i| if MASK & (1 << i) != 0 { b[i] } else { a[i] })
             }
 
+            #[inline]
+            fn u32x4_load_le(self, input: &[u8]) -> Self::U32x4 {
+                let input = &input[..16];
+                core::array::from_fn(|i| {
+                    u32::from_le_bytes(input[4 * i..4 * i + 4].try_into().unwrap())
+                })
+            }
+
+            #[inline]
+            fn u32x4_store_le(self, value: Self::U32x4, output: &mut [u8]) {
+                let output = &mut output[..16];
+                for (word, bytes) in value.into_iter().zip(output.as_chunks_mut::<4>().0) {
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
+            }
+
+            #[inline]
+            fn u32x4_xor(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                core::array::from_fn(|i| a[i] ^ b[i])
+            }
+
+            #[inline]
+            fn u32x4_rotate_right<const N: u32>(self, value: Self::U32x4) -> Self::U32x4 {
+                assert!(N < 32);
+                value.map(|v| v.rotate_right(N))
+            }
+
+            #[inline]
+            fn u32x4_zip_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                [a[0], b[0], a[1], b[1]]
+            }
+
+            #[inline]
+            fn u32x4_zip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                [a[2], b[2], a[3], b[3]]
+            }
+
+            #[inline]
+            fn u32x4_zip64_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                [a[0], a[1], b[0], b[1]]
+            }
+
+            #[inline]
+            fn u32x4_zip64_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                [a[2], a[3], b[2], b[3]]
+            }
+
+            #[inline]
+            fn u32x4_unzip_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                [a[0], a[2], b[0], b[2]]
+            }
+
+            #[inline]
+            fn u32x4_unzip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+                [a[1], a[3], b[1], b[3]]
+            }
+
             type U8 = [u8; $u8_lanes];
             const U8_LANES: usize = $u8_lanes;
 
@@ -403,6 +460,22 @@ macro_rules! impl_common {
             #[inline]
             fn u32_store(self, value: Self::U32, output: &mut [u32]) {
                 output[..Self::U32_LANES].copy_from_slice(&value);
+            }
+
+            #[inline]
+            fn u32_load_le(self, input: &[u8]) -> Self::U32 {
+                let input = &input[..Self::U8_LANES];
+                core::array::from_fn(|i| {
+                    u32::from_le_bytes(input[4 * i..4 * i + 4].try_into().unwrap())
+                })
+            }
+
+            #[inline]
+            fn u32_store_le(self, value: Self::U32, output: &mut [u8]) {
+                let output = &mut output[..Self::U8_LANES];
+                for (word, bytes) in value.into_iter().zip(output.as_chunks_mut::<4>().0) {
+                    bytes.copy_from_slice(&word.to_le_bytes());
+                }
             }
 
             #[inline]

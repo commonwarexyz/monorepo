@@ -49,6 +49,8 @@ use core::{
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
+commonware_macros::stability_mod!(ALPHA, pub mod native);
+
 /// Re-export [blake3::Hasher] as `CoreBlake3` for external use if needed.
 pub type CoreBlake3 = blake3::Hasher;
 

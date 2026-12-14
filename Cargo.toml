@@ -18,6 +18,7 @@ members = [
     "consensus",
     "cryptography",
     "cryptography/aes",
+    "cryptography/blake3",
     "cryptography/crc",
     "cryptography/curve25519",
     "cryptography/faest",
@@ -152,6 +153,7 @@ commonware-conformance-macros = { version = "2026.11.0", path = "conformance/mac
 commonware-consensus = { version = "2026.11.0", path = "consensus" }
 commonware-cryptography = { version = "2026.11.0", path = "cryptography", default-features = false }
 commonware-cryptography-aes = { version = "2026.11.0", path = "cryptography/aes", default-features = false }
+commonware-cryptography-blake3 = { version = "2026.11.0", path = "cryptography/blake3", default-features = false }
 commonware-cryptography-crc = { version = "2026.11.0", path = "cryptography/crc", default-features = false }
 commonware-cryptography-curve25519 = { version = "2026.11.0", path = "cryptography/curve25519", default-features = false }
 commonware-cryptography-faest = { version = "2026.11.0", path = "cryptography/faest", default-features = false }
@@ -343,6 +345,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-aes]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-blake3]
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-faest]

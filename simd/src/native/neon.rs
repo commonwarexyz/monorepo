@@ -19,10 +19,11 @@ use core::arch::aarch64::{
     vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_p16, vreinterpretq_u16_s16,
     vreinterpretq_u16_u8, vreinterpretq_u16_u32, vreinterpretq_u32_s32, vreinterpretq_u32_u8,
     vreinterpretq_u32_u16, vreinterpretq_u32_u64, vreinterpretq_u64_u8, vreinterpretq_u64_u32,
-    vrev32q_u8, vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32,
-    vshl_u32, vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64, vshrn_n_u64, vshrq_n_u8, vst1q_u8,
-    vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u16, vsubq_u32, vsubq_u64, vuzp1q_u8,
-    vuzp2q_u8, vuzp2q_u16, vzip1q_u8, vzip2q_u8,
+    vrev32q_u8, vrev32q_u16, vsetq_lane_u64, vsha256h2q_u32, vsha256hq_u32, vsha256su0q_u32,
+    vsha256su1q_u32, vshl_u32, vshlq_n_u32, vshlq_u8, vshlq_u16, vshlq_u32, vshlq_u64, vshrn_n_u64,
+    vshrq_n_u8, vsriq_n_u32, vst1q_u8, vst1q_u16, vst1q_u32, vst1q_u64, vsubq_u8, vsubq_u16,
+    vsubq_u32, vsubq_u64, vuzp1q_u8, vuzp1q_u32, vuzp2q_u8, vuzp2q_u16, vuzp2q_u32, vzip1q_u8,
+    vzip1q_u32, vzip1q_u64, vzip2q_u8, vzip2q_u32, vzip2q_u64,
 };
 
 /// Native NEON execution token for 128-bit vectors.
@@ -201,6 +202,86 @@ impl Simd for NativeNeon {
         // SAFETY: Construction of this token established NEON support, and LD1 reads the
         // four-word local mask array.
         unsafe { vbslq_u32(vld1q_u32(mask.as_ptr()), b, a) }
+    }
+
+    #[inline]
+    fn u32x4_load_le(self, input: &[u8]) -> uint32x4_t {
+        self.u32_load_le(input)
+    }
+
+    #[inline]
+    fn u32x4_store_le(self, value: uint32x4_t, output: &mut [u8]) {
+        self.u32_store_le(value, output)
+    }
+
+    #[inline]
+    fn u32x4_xor(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        self.u32_xor(a, b)
+    }
+
+    #[inline]
+    fn u32x4_rotate_right<const N: u32>(self, value: uint32x4_t) -> uint32x4_t {
+        self.u32_rotate_right::<N>(value)
+    }
+
+    #[inline]
+    fn u32x4_zip_lo(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vzip1q_u32(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_zip_hi(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vzip2q_u32(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_zip64_lo(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            vreinterpretq_u32_u64(vzip1q_u64(
+                vreinterpretq_u64_u32(a),
+                vreinterpretq_u64_u32(b),
+            ))
+        }
+    }
+
+    #[inline]
+    fn u32x4_zip64_hi(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe {
+            vreinterpretq_u32_u64(vzip2q_u64(
+                vreinterpretq_u64_u32(a),
+                vreinterpretq_u64_u32(b),
+            ))
+        }
+    }
+
+    #[inline]
+    fn u32x4_unzip_lo(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vuzp1q_u32(a, b) }
+    }
+
+    #[inline]
+    fn u32x4_unzip_hi(self, a: uint32x4_t, b: uint32x4_t) -> uint32x4_t {
+        // SAFETY: Construction of this token established NEON support.
+        unsafe { vuzp2q_u32(a, b) }
+    }
+
+    #[inline]
+    fn prefetch_read(self, data: &[u8]) {
+        if !data.is_empty() {
+            // SAFETY: PRFM is a pure architectural hint that cannot fault or mutate memory.
+            unsafe {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{ptr}]",
+                    ptr = in(reg) data.as_ptr(),
+                    options(nostack, readonly, preserves_flags),
+                );
+            }
+        }
     }
 
     type U8 = uint8x16_t;
@@ -494,6 +575,32 @@ impl Simd for NativeNeon {
     }
 
     #[inline]
+    fn u32_load_le(self, input: &[u8]) -> uint32x4_t {
+        assert!(input.len() >= 16);
+        // SAFETY: Construction of this token established NEON support. The slice has 16
+        // readable bytes, and the load accepts unaligned memory.
+        unsafe {
+            let bytes = vld1q_u8(input.as_ptr());
+            #[cfg(target_endian = "big")]
+            let bytes = vrev32q_u8(bytes);
+            vreinterpretq_u32_u8(bytes)
+        }
+    }
+
+    #[inline]
+    fn u32_store_le(self, value: uint32x4_t, output: &mut [u8]) {
+        assert!(output.len() >= 16);
+        // SAFETY: Construction of this token established NEON support. The slice has 16
+        // writable bytes, and the store accepts unaligned memory.
+        unsafe {
+            let bytes = vreinterpretq_u8_u32(value);
+            #[cfg(target_endian = "big")]
+            let bytes = vrev32q_u8(bytes);
+            vst1q_u8(output.as_mut_ptr(), bytes)
+        }
+    }
+
+    #[inline]
     fn u32_splat(self, value: u32) -> uint32x4_t {
         // SAFETY: Construction of this token established NEON support.
         unsafe { vdupq_n_u32(value) }
@@ -747,13 +854,25 @@ impl Simd for NativeNeon {
     #[inline]
     fn u32_rotate_right<const N: u32>(self, value: uint32x4_t) -> uint32x4_t {
         assert!(N < 32);
-        // SAFETY: Construction of this token established NEON support.
-        unsafe {
-            vorrq_u32(
-                vshlq_u32(value, vdupq_n_s32(-(N as i32))),
-                vshlq_u32(value, vdupq_n_s32((32 - N) as i32)),
-            )
+        macro_rules! rot_imm {
+            ($($k:literal => $rev:literal),* $(,)?) => {
+                // SAFETY: Construction of this token established NEON support.
+                unsafe {
+                    match N {
+                        0 => value,
+                        16 => vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(value))),
+                        $($k => vsriq_n_u32::<$k>(vshlq_n_u32::<$rev>(value), value),)*
+                        _ => unreachable!(),
+                    }
+                }
+            };
         }
+        rot_imm!(
+            1 => 31, 2 => 30, 3 => 29, 4 => 28, 5 => 27, 6 => 26, 7 => 25, 8 => 24,
+            9 => 23, 10 => 22, 11 => 21, 12 => 20, 13 => 19, 14 => 18, 15 => 17,
+            17 => 15, 18 => 14, 19 => 13, 20 => 12, 21 => 11, 22 => 10, 23 => 9,
+            24 => 8, 25 => 7, 26 => 6, 27 => 5, 28 => 4, 29 => 3, 30 => 2, 31 => 1,
+        )
     }
 
     #[inline]

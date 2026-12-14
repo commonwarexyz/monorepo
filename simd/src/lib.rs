@@ -10,7 +10,7 @@ extern crate std;
 
 commonware_macros::stability_scope!(BETA {
     mod core;
-    pub use core::{ArmV9, ClMul, X86V4C, Neon, Operation, Simd};
+    pub use core::{ArmV9, ClMul, Neon, Operation, Simd, X86V4C};
     mod dispatch;
     pub use dispatch::dispatch;
     pub mod emulated;
