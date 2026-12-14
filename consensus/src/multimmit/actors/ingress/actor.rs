@@ -25,14 +25,14 @@ use crate::{
     types::Epoch,
 };
 use commonware_actor::{Feedback, Unreliable, mailbox};
-use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::{select, select_loop};
 use commonware_p2p::Receiver;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell, telemetry::metrics::HistogramExt as _,
 };
-use commonware_utils::ordered::Set;
+use commonware_utils::{Array, ordered::Set};
 use rand_core::CryptoRng;
 use std::{marker::PhantomData, ops::ControlFlow, sync::Arc};
 use tracing::{debug, debug_span, error};
@@ -61,8 +61,8 @@ pub(crate) struct Actor<E, H, P, S, T, C>
 where
     E: Clock + Metrics + Spawner,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     T: Strategy,
     C: Strategy,
 {
@@ -84,8 +84,8 @@ impl<E, H, P, S, T, C> Actor<E, H, P, S, T, C>
 where
     E: Clock + Metrics + Spawner,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     T: Strategy,
     C: Strategy,
 {
@@ -124,9 +124,9 @@ where
         verifier: Verifier<E, H, S, T, C>,
         completions: Completions<S, H::Digest>,
         observations: Observations<P, S, H::Digest>,
-        data: impl Receiver<PublicKey = P>,
-        consensus: impl Receiver<PublicKey = P>,
-        certificates: impl Receiver<PublicKey = P>,
+        data: impl Receiver<Name = P>,
+        consensus: impl Receiver<Name = P>,
+        certificates: impl Receiver<Name = P>,
     ) -> Handle<()>
     where
         E: CryptoRng,
@@ -149,9 +149,9 @@ where
         mut verifier: Verifier<E, H, S, T, C>,
         completions: Completions<S, H::Digest>,
         observations: Observations<P, S, H::Digest>,
-        data: impl Receiver<PublicKey = P>,
-        consensus: impl Receiver<PublicKey = P>,
-        certificates: impl Receiver<PublicKey = P>,
+        data: impl Receiver<Name = P>,
+        consensus: impl Receiver<Name = P>,
+        certificates: impl Receiver<Name = P>,
     ) where
         E: CryptoRng,
     {
@@ -180,9 +180,9 @@ where
     ) -> Result<(), Fatal>
     where
         E: CryptoRng,
-        DR: Receiver<PublicKey = P>,
-        CR: Receiver<PublicKey = P>,
-        RR: Receiver<PublicKey = P>,
+        DR: Receiver<Name = P>,
+        CR: Receiver<Name = P>,
+        RR: Receiver<Name = P>,
     {
         // One turn buffers at most a data cohort's worth of completions before the actor serves
         // its mailbox and the verifier again.
@@ -224,9 +224,9 @@ where
         certificates: RR,
     ) -> Ingress<E, H, P, S, T, C, DR, CR, RR>
     where
-        DR: Receiver<PublicKey = P>,
-        CR: Receiver<PublicKey = P>,
-        RR: Receiver<PublicKey = P>,
+        DR: Receiver<Name = P>,
+        CR: Receiver<Name = P>,
+        RR: Receiver<Name = P>,
     {
         Ingress {
             data: self.receiver(data, Plane::Data, self.strategy.clone()),
@@ -247,7 +247,7 @@ where
     }
 
     /// Builds the bounded receiver of one plane.
-    pub(super) fn receiver<R: Receiver<PublicKey = P>, St: Strategy>(
+    pub(super) fn receiver<R: Receiver<Name = P>, St: Strategy>(
         &self,
         receiver: R,
         plane: Plane,
@@ -290,11 +290,11 @@ where
 pub(super) struct Ingress<E, H, P, S, T, C, DR, CR, RR>
 where
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
-    DR: Receiver<PublicKey = P>,
-    CR: Receiver<PublicKey = P>,
-    RR: Receiver<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
+    DR: Receiver<Name = P>,
+    CR: Receiver<Name = P>,
+    RR: Receiver<Name = P>,
 {
     pub(super) data: IngressReceiver<E, DR, H, S, T>,
     pub(super) consensus: IngressReceiver<E, CR, H, S, C>,
@@ -318,13 +318,13 @@ impl<E, H, P, S, T, C, DR, CR, RR> Ingress<E, H, P, S, T, C, DR, CR, RR>
 where
     E: Clock,
     H: Hasher,
-    P: PublicKey,
-    S: Scheme<PublicKey = P>,
+    P: Array,
+    S: Scheme<Name = P>,
     T: Strategy,
     C: Strategy,
-    DR: Receiver<PublicKey = P>,
-    CR: Receiver<PublicKey = P>,
-    RR: Receiver<PublicKey = P>,
+    DR: Receiver<Name = P>,
+    CR: Receiver<Name = P>,
+    RR: Receiver<Name = P>,
 {
     /// Receives one completed decode, scanning planes in rotation order from `next`.
     ///

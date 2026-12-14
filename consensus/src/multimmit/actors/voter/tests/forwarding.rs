@@ -29,7 +29,7 @@ use std::time::Duration;
 async fn exit_view(
     context: &DeterministicContext,
     node: &mut Node,
-    certificates: &mut impl Sender<PublicKey = PublicKey>,
+    certificates: &mut impl Sender<Name = PublicKey>,
     view: u64,
 ) {
     certificates.send(
@@ -52,7 +52,7 @@ async fn exit_view(
 async fn certificates_received(
     context: &DeterministicContext,
     node: &Node,
-    receiver: &mut impl Receiver<PublicKey = PublicKey>,
+    receiver: &mut impl Receiver<Name = PublicKey>,
     header: &TransactionBlockHeader<Sha256Digest>,
     window: Duration,
 ) -> usize {

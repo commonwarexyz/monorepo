@@ -5,34 +5,30 @@
 //! artifacts reach the role schemes.
 
 use super::*;
-use crate::multimmit::scheme::{DaSubject, NullifySubject, RoleDigest};
 use commonware_cryptography::{
     Digest as DigestTrait,
     certificate::{AssemblyError, Item, Membership, Term, Verification},
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{iter::NonEmpty, ordered::Set};
-use core::marker::PhantomData;
 use rand_core::CryptoRng;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
 
-/// A role scheme over subjects `T` that counts every verification it performs.
+/// A role scheme that counts every verification it performs.
 #[derive(Clone, Debug)]
-pub(super) struct Counted<R, T> {
+pub(super) struct Counted<R> {
     inner: R,
     checks: Arc<AtomicUsize>,
-    _subject: PhantomData<fn() -> T>,
 }
 
-impl<R, T> Counted<R, T> {
+impl<R> Counted<R> {
     fn new(inner: R) -> Self {
         Self {
             inner,
             checks: Arc::new(AtomicUsize::new(0)),
-            _subject: PhantomData,
         }
     }
 
@@ -46,12 +42,9 @@ impl<R, T> Counted<R, T> {
     }
 }
 
-fn unwrap<R, T>(
-    attestation: &certificate::Attestation<Counted<R, T>>,
-) -> certificate::Attestation<R>
+fn unwrap<R>(attestation: &certificate::Attestation<Counted<R>>) -> certificate::Attestation<R>
 where
-    R: for<'a> certificate::Scheme<Subject<'a, RoleDigest> = T>,
-    T: certificate::Subject + 'static,
+    R: certificate::Scheme,
 {
     certificate::Attestation {
         signer: attestation.signer,
@@ -59,10 +52,9 @@ where
     }
 }
 
-fn wrap<R, T>(attestation: certificate::Attestation<R>) -> certificate::Attestation<Counted<R, T>>
+fn wrap<R>(attestation: certificate::Attestation<R>) -> certificate::Attestation<Counted<R>>
 where
-    R: for<'a> certificate::Scheme<Subject<'a, RoleDigest> = T>,
-    T: certificate::Subject + 'static,
+    R: certificate::Scheme,
 {
     certificate::Attestation {
         signer: attestation.signer,
@@ -70,10 +62,9 @@ where
     }
 }
 
-fn wrap_verification<R, T>(verification: Verification<R>) -> Verification<Counted<R, T>>
+fn wrap_verification<R>(verification: Verification<R>) -> Verification<Counted<R>>
 where
-    R: for<'a> certificate::Scheme<Subject<'a, RoleDigest> = T>,
-    T: certificate::Subject + 'static,
+    R: certificate::Scheme,
 {
     Verification::new(
         verification.verified.into_iter().map(wrap).collect(),
@@ -81,22 +72,18 @@ where
     )
 }
 
-// Every subject type here ignores the digest parameter, so the inner scheme is always called at
-// the role digest.
-impl<R, T> Verifier for Counted<R, T>
+impl<R> Verifier for Counted<R>
 where
-    R: for<'a> certificate::Scheme<Subject<'a, RoleDigest> = T>,
-    T: certificate::Subject + 'static,
+    R: certificate::Scheme,
 {
-    type Subject<'a, D: DigestTrait> = T;
+    type Subject<'a, D: DigestTrait> = R::Subject<'a, D>;
     type Faults = R::Faults;
-    type PublicKey = R::PublicKey;
     type Certificate = R::Certificate;
 
     fn verify_certificate<G, D>(
         &self,
         rng: &mut G,
-        subject: T,
+        subject: Self::Subject<'_, D>,
         certificate: &Self::Certificate,
         strategy: &impl Strategy,
     ) -> bool
@@ -106,31 +93,22 @@ where
     {
         self.record(1);
         self.inner
-            .verify_certificate::<_, RoleDigest>(rng, subject, certificate, strategy)
+            .verify_certificate::<_, D>(rng, subject, certificate, strategy)
     }
 
-    fn verify_certificates<'a, G, D, I>(
+    fn verify_certificates<'a, G, D>(
         &self,
         rng: &mut G,
-        certificates: NonEmpty<I>,
+        certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
         strategy: &impl Strategy,
-    ) -> bool
+    ) -> Vec<bool>
     where
         G: CryptoRng,
         D: DigestTrait,
-        I: Iterator<Item = (T, &'a Self::Certificate)>,
     {
-        let certificates = certificates.into_iter().collect::<Vec<_>>();
         self.record(certificates.len());
-        self.inner.verify_certificates::<_, RoleDigest, _>(
-            rng,
-            NonEmpty::try_new(certificates.into_iter()).expect("non-empty input"),
-            strategy,
-        )
-    }
-
-    fn is_batchable() -> bool {
-        R::is_batchable()
+        self.inner
+            .verify_certificates::<_, D>(rng, certificates, strategy)
     }
 
     fn max_certificate_size(participants: u32) -> usize {
@@ -140,35 +118,38 @@ where
     fn certificate_codec_config(&self) -> <Self::Certificate as Read>::Cfg {
         self.inner.certificate_codec_config()
     }
-
-    fn certificate_codec_config_unbounded() -> <Self::Certificate as Read>::Cfg {
-        R::certificate_codec_config_unbounded()
-    }
 }
 
-impl<R, T> certificate::Scheme for Counted<R, T>
-where
-    R: for<'a> certificate::Scheme<Subject<'a, RoleDigest> = T>,
-    T: certificate::Subject + 'static,
-{
-    type Signature = R::Signature;
+impl<R: certificate::Scheme> certificate::Roster for Counted<R> {
+    type Name = R::Name;
 
     fn me(&self) -> Option<Membership> {
         self.inner.me()
     }
 
-    fn participants(&self) -> &Set<Self::PublicKey> {
+    fn participants(&self) -> &Set<Self::Name> {
         self.inner.participants()
     }
+}
 
-    fn sign<D: DigestTrait>(&self, subject: T) -> Option<certificate::Attestation<Self>> {
-        self.inner.sign::<RoleDigest>(subject).map(wrap)
+impl<R: certificate::Scheme> certificate::Scheme for Counted<R> {
+    type Signature = R::Signature;
+
+    fn is_batchable() -> bool {
+        R::is_batchable()
+    }
+
+    fn sign<D: DigestTrait>(
+        &self,
+        subject: Self::Subject<'_, D>,
+    ) -> Option<certificate::Attestation<Self>> {
+        self.inner.sign::<D>(subject).map(wrap)
     }
 
     fn verify_attestation<G, D>(
         &self,
         rng: &mut G,
-        subject: T,
+        subject: Self::Subject<'_, D>,
         attestation: &certificate::Attestation<Self>,
         strategy: &impl Strategy,
     ) -> bool
@@ -178,13 +159,13 @@ where
     {
         self.record(1);
         self.inner
-            .verify_attestation::<_, RoleDigest>(rng, subject, &unwrap(attestation), strategy)
+            .verify_attestation::<_, D>(rng, subject, &unwrap(attestation), strategy)
     }
 
     fn verify_attestations<G, D, I>(
         &self,
         rng: &mut G,
-        subject: T,
+        subject: Self::Subject<'_, D>,
         attestations: I,
         strategy: &impl Strategy,
     ) -> Verification<Self>
@@ -199,7 +180,7 @@ where
             .map(|attestation| unwrap(&attestation))
             .collect::<Vec<_>>();
         self.record(attestations.len());
-        wrap_verification(self.inner.verify_attestations::<_, RoleDigest, _>(
+        wrap_verification(self.inner.verify_attestations::<_, D, _>(
             rng,
             subject,
             attestations,
@@ -210,7 +191,7 @@ where
     fn optimistic_assemble<'a, G, D, I, J>(
         &self,
         rng: &mut G,
-        subject: T,
+        subject: Self::Subject<'_, D>,
         pending: I,
         verified: J,
         strategy: &impl Strategy,
@@ -230,13 +211,7 @@ where
         let verified = verified.into_iter().map(unwrap).collect::<Vec<_>>();
         self.record(pending.len() + 1);
         self.inner
-            .optimistic_assemble::<_, RoleDigest, _, _>(
-                rng,
-                subject,
-                pending,
-                verified.iter(),
-                strategy,
-            )
+            .optimistic_assemble::<_, D, _, _>(rng, subject, pending, verified.iter(), strategy)
             .map_err(wrap_verification)
     }
 
@@ -263,12 +238,10 @@ where
     }
 }
 
-impl<R, T> Aggregator for Counted<R, T>
-where
-    R: for<'a> Aggregator<Subject<'a, RoleDigest> = T>,
-    T: certificate::Subject + 'static,
-{
-    type Aggregate = R::Aggregate;
+type OrdinaryRole = ed25519_suite::ordinary::Scheme<Ed25519PublicKey>;
+
+impl Aggregator for Counted<OrdinaryRole> {
+    type Aggregate = <OrdinaryRole as Aggregator>::Aggregate;
 
     fn aggregate<'a, I>(&self, attestations: NonEmpty<I>) -> Result<Self::Aggregate, AssemblyError>
     where
@@ -315,7 +288,7 @@ where
                     terms.push(
                         outer
                             .iter()
-                            .map(|term| Term::<'_, R, RoleDigest> {
+                            .map(|term| Term::<'_, OrdinaryRole, D> {
                                 signer: term.signer,
                                 subject: term.subject.clone(),
                                 known: term.known.map(|_| {
@@ -343,16 +316,15 @@ where
                 },
             })
             .collect::<Vec<_>>();
-        self.inner
-            .verify_aggregates::<_, RoleDigest>(rng, &inner, strategy)
+        self.inner.verify_aggregates::<_, D>(rng, &inner, strategy)
     }
 
     fn max_aggregate_size(terms: u32) -> usize {
-        R::max_aggregate_size(terms)
+        OrdinaryRole::max_aggregate_size(terms)
     }
 
     fn aggregate_codec_config(terms: u32) -> <Self::Aggregate as Read>::Cfg {
-        R::aggregate_codec_config(terms)
+        OrdinaryRole::aggregate_codec_config(terms)
     }
 }
 
@@ -361,10 +333,12 @@ where
 pub(super) struct Counting;
 
 impl Scheme for Counting {
-    type PublicKey = Ed25519PublicKey;
-    type Ordinary = Counted<ed25519_suite::ordinary::Scheme, OrdinarySubject>;
-    type Da = Counted<ed25519_suite::da::Scheme, DaSubject>;
-    type Nullify = Counted<ed25519_suite::nullify::Scheme, NullifySubject>;
+    type Name = Ed25519PublicKey;
+    type Ordinary = Counted<OrdinaryRole>;
+    type Da = Counted<ed25519_suite::da::Scheme<Ed25519PublicKey>>;
+    type Nullify = Counted<ed25519_suite::nullify::Scheme<Ed25519PublicKey>>;
+    type DaVerifier = Self::Da;
+    type NullifyVerifier = Self::Nullify;
 
     fn da_certificate_config(participants: usize) -> usize {
         participants
@@ -374,8 +348,8 @@ impl Scheme for Counting {
         participants
     }
 
-    fn da_signers(_: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize> {
-        Some(certificate.signers.count())
+    fn da_signers(_: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize> {
+        Some(certificate.signers().count())
     }
 }
 
@@ -393,6 +367,7 @@ impl Suite for Counting {
                 .collect::<Vec<_>>(),
         )
         .unwrap();
+        let participants = commonware_utils::ordered::BiMap::from(participants);
         let signers = network_keys
             .iter()
             .map(|key| {
@@ -448,7 +423,7 @@ impl Suite for Counting {
 
 /// Returns how many checks `scheme`'s roles have performed.
 fn checks(scheme: &Generic<Counting>) -> usize {
-    scheme.ordinary().checks() + scheme.da().checks() + scheme.nullify().checks()
+    scheme.ordinary().checks() + scheme.da().unwrap().checks() + scheme.nullify().unwrap().checks()
 }
 
 /// Every artifact kind, built for an epoch other than the fixture's with the same keys.

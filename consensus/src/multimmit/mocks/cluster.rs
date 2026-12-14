@@ -97,20 +97,20 @@ struct ClusterBlocker {
 }
 
 impl commonware_p2p::Blocker for ClusterBlocker {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
 
     #[allow(
         clippy::disallowed_methods,
         reason = "the test wrapper must preserve the inner blocker's feedback"
     )]
-    fn block(&mut self, peer: Self::PublicKey) -> Feedback {
+    fn block(&mut self, peer: Self::Name) -> Feedback {
         if let Some(callback) = &self.callback {
             callback.lock()(self.me.clone(), peer.clone());
         }
         commonware_p2p::Blocker::block(&mut self.inner, peer)
     }
 
-    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::PublicKey> {
+    fn blocked(&mut self) -> commonware_p2p::BlockedSubscription<Self::Name> {
         commonware_p2p::Blocker::blocked(&mut self.inner)
     }
 }
@@ -408,9 +408,9 @@ struct BlockingSender<Sn> {
 #[cfg(test)]
 impl<Sn> LimitedSender for BlockingSender<Sn>
 where
-    Sn: LimitedSender<PublicKey = ed25519::PublicKey>,
+    Sn: LimitedSender<Name = ed25519::PublicKey>,
 {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
     type Checked<'a>
         = Sn::Checked<'a>
     where
@@ -418,7 +418,7 @@ where
 
     fn check(
         &mut self,
-        recipients: Recipients<Self::PublicKey>,
+        recipients: Recipients<Self::Name>,
     ) -> Result<Self::Checked<'_>, SystemTime> {
         let blocked = self.blocked.lock().clone();
         if blocked.is_empty() {
@@ -785,8 +785,8 @@ impl<S: Fixture> Cluster<S> {
     /// participant keep entirely separate durable state.
     pub async fn launch_over<Sn, R>(&mut self, spec: LaunchSpec<S>, planes: Planes<Sn, R>)
     where
-        Sn: commonware_p2p::Sender<PublicKey = ed25519::PublicKey>,
-        R: commonware_p2p::Receiver<PublicKey = ed25519::PublicKey>,
+        Sn: commonware_p2p::Sender<Name = ed25519::PublicKey>,
+        R: commonware_p2p::Receiver<Name = ed25519::PublicKey>,
     {
         let launch = self
             .launch_over_racing(spec, planes, future::pending::<()>())
@@ -801,8 +801,8 @@ impl<S: Fixture> Cluster<S> {
         interrupt: impl Future<Output = T>,
     ) -> Launch<T>
     where
-        Sn: commonware_p2p::Sender<PublicKey = ed25519::PublicKey>,
-        R: commonware_p2p::Receiver<PublicKey = ed25519::PublicKey>,
+        Sn: commonware_p2p::Sender<Name = ed25519::PublicKey>,
+        R: commonware_p2p::Receiver<Name = ed25519::PublicKey>,
     {
         let LaunchSpec {
             slot,
@@ -897,8 +897,8 @@ impl<S: Fixture> Cluster<S> {
             + Spawner
             + commonware_runtime::Storage
             + commonware_runtime::Metrics,
-        Sn: commonware_p2p::Sender<PublicKey = ed25519::PublicKey>,
-        R: commonware_p2p::Receiver<PublicKey = ed25519::PublicKey>,
+        Sn: commonware_p2p::Sender<Name = ed25519::PublicKey>,
+        R: commonware_p2p::Receiver<Name = ed25519::PublicKey>,
     {
         let engine = select! {
             engine = Box::pin(Engine::open_with(context, config, self.overrides)) => {

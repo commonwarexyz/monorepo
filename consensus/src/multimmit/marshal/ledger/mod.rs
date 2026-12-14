@@ -57,12 +57,13 @@ use crate::{
     types::Height,
 };
 use commonware_broadcast::buffered;
-use commonware_cryptography::{Hasher, PublicKey};
+use commonware_cryptography::Hasher;
 use commonware_macros::select;
 use commonware_resolver::{Outcome, Resolver};
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
 use commonware_utils::{
+    Array,
     channel::{mpsc, oneshot},
     futures::Pool,
 };
@@ -194,7 +195,7 @@ pub(crate) struct Inputs<H: Hasher, S: Scheme, B: Body<H>> {
 }
 
 /// The services the owner drives.
-pub(crate) struct Services<P: PublicKey, H: Hasher, B: Body<H>, R, V, A> {
+pub(crate) struct Services<P: Array, H: Hasher, B: Body<H>, R, V, A> {
     pub(crate) resolver: R,
     pub(crate) verifier: V,
     pub(crate) application: A,
@@ -208,7 +209,7 @@ where
     H: Hasher,
     S: Scheme,
     B: Body<H>,
-    P: PublicKey,
+    P: Array,
     R: Resolver<Key = Key<H::Digest>, Subscriber = ()>,
 {
     context: E,
@@ -317,7 +318,7 @@ where
     H: Hasher,
     S: Scheme,
     B: Body<H>,
-    P: PublicKey,
+    P: Array,
     R: Resolver<Key = Key<H::Digest>, Subscriber = ()>,
     V: LqcVerifier<H, S> + Clone,
     A: Reporter<Activity = Update<TransactionBlock<H, B>>>,
@@ -899,7 +900,7 @@ where
     H: Hasher,
     S: Scheme,
     B: Body<H>,
-    P: PublicKey,
+    P: Array,
     R: Resolver<Key = Key<H::Digest>, Subscriber = ()>,
 {
     fn drop(&mut self) {

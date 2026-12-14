@@ -114,7 +114,7 @@ trait PumpStrategy<E>: Send + 'static {
         output: PumpSender<E, Self::Tag>,
     ) -> impl Future<Output = ()> + Send
     where
-        R: commonware_p2p::Receiver<Error = E, PublicKey = ed25519::PublicKey>;
+        R: commonware_p2p::Receiver<Error = E, Name = ed25519::PublicKey>;
 
     /// Records that the engine took `frame`, released with `tag`.
     fn taken(observer: &Self::Observer, frame: &Frame<E>, tag: Self::Tag);
@@ -137,7 +137,7 @@ where
     /// Spawns `strategy`'s pump over `inner` on `context`.
     fn spawn<R>(context: deterministic::Context, inner: R, strategy: S) -> Self
     where
-        R: commonware_p2p::Receiver<Error = E, PublicKey = ed25519::PublicKey>,
+        R: commonware_p2p::Receiver<Error = E, Name = ed25519::PublicKey>,
     {
         let (output, frames) = mpsc::unbounded_channel();
         let observer = strategy.observer();
@@ -165,7 +165,7 @@ where
     S: PumpStrategy<E>,
 {
     type Error = E;
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
 
     fn capacity(&self) -> NonZeroUsize {
         self.capacity
@@ -562,8 +562,8 @@ async fn launch_halves<S, R, F: Fixture>(
     labels: [&'static str; 2],
 ) -> (usize, usize)
 where
-    S: commonware_p2p::Sender<PublicKey = ed25519::PublicKey>,
-    R: commonware_p2p::Receiver<PublicKey = ed25519::PublicKey>,
+    S: commonware_p2p::Sender<Name = ed25519::PublicKey>,
+    R: commonware_p2p::Receiver<Name = ed25519::PublicKey>,
 {
     let primary_slot = cluster.reserve_slot("primary");
     let secondary_slot = cluster.reserve_slot("secondary");

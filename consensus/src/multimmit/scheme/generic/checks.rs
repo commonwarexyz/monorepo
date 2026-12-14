@@ -4,7 +4,7 @@
 //! verified for a malformed artifact. Every check names the artifact that contributed it, and a
 //! failing check fails exactly that artifact.
 
-use super::{Generic, transcript::Entry};
+use super::{Generic, Role, transcript::Entry};
 use crate::{
     Epochable, Viewable,
     multimmit::{
@@ -24,7 +24,7 @@ use commonware_cryptography::{
     certificate::{self, Aggregator as _, Attestation, Item, Scheme as _, Subject, Term},
 };
 use commonware_parallel::Strategy;
-use commonware_utils::{Participant, iter::NonEmpty};
+use commonware_utils::Participant;
 use rand_core::CryptoRng;
 use std::collections::{HashMap, HashSet};
 
@@ -166,7 +166,7 @@ impl<S: Scheme> Generic<S> {
         vote: &'k DaVote<S, D>,
     ) -> Option<Checks<'k, S>> {
         let header = vote.header();
-        if !self.attestations
+        if self.da().is_none()
             || !self.chain_in_range(header.chain())
             || self.ensure_epoch(header.epoch()).is_err()
             || !self.known_signer(vote.signer())
@@ -225,7 +225,7 @@ impl<S: Scheme> Generic<S> {
 
     pub(super) fn nullify_checks<'k>(&self, nullify: &'k Nullify<S>) -> Option<Checks<'k, S>> {
         self.ensure_epoch(nullify.round().epoch()).ok()?;
-        if !self.attestations || !self.known_signer(nullify.signer()) {
+        if self.nullify().is_none() || !self.known_signer(nullify.signer()) {
             return None;
         }
         Some(Checks::nullify(RoleCheck::Attestation(
@@ -487,63 +487,60 @@ impl<S: Scheme> Generic<S> {
     }
 }
 
+/// Attestations of one role over one subject, each with the artifact that contributed it.
+type Group<'c, R, T> = (&'c T, Vec<(usize, &'c Attestation<R>)>);
+
 /// Verifies the attestation and certificate checks of one role, failing the owner of every
 /// failing check.
 ///
 /// Attestations are grouped by subject and each group is verified as one batch with distinct
 /// signers; a repeated signer is verified on its own so that a forgery attributed to a signer
-/// never fails another artifact's valid attestation by that signer. Certificates are verified as
-/// one batch and bisected on failure.
-/// Attestations of one role over one subject, each with the artifact that contributed it.
-type Group<'c, R, T> = (T, Vec<(usize, &'c Attestation<R>)>);
-
-fn verify_role<R, T, G>(
-    role: &R,
+/// never fails another artifact's valid attestation by that signer.
+/// Each role returns one verdict per certificate.
+fn verify_role<R, V, T, G>(
+    role: &Role<R, V>,
     rng: &mut G,
     checks: &[(usize, &RoleCheck<'_, R, T>)],
     valid: &mut [bool],
     strategy: &impl Strategy,
 ) where
-    R: for<'a> certificate::Scheme<Subject<'a, RoleDigest> = T>,
-    T: Subject,
+    R: for<'a> certificate::Scheme<Subject<'a, RoleDigest> = &'a T>,
+    V: for<'a> certificate::Verifier<Subject<'a, RoleDigest> = &'a T, Certificate = R::Certificate>,
+    for<'a> &'a T: Subject,
     G: CryptoRng,
 {
     let mut groups: Vec<Group<'_, R, T>> = Vec::new();
     let mut positions: HashMap<Bytes, usize> = HashMap::new();
-    let mut certificates: Vec<(usize, T, &R::Certificate)> = Vec::new();
+    let mut certificates = Vec::new();
     for (owner, check) in checks {
         match check {
             RoleCheck::Attestation(subject, attestation) => {
                 let position = *positions.entry(subject.message()).or_insert_with(|| {
-                    groups.push((subject.clone(), Vec::new()));
+                    groups.push((subject, Vec::new()));
                     groups.len() - 1
                 });
                 groups[position].1.push((*owner, *attestation));
             }
             RoleCheck::Certificate(subject, certificate) => {
-                certificates.push((*owner, subject.clone(), *certificate));
+                certificates.push((subject, *certificate));
             }
         }
     }
 
     for (subject, attestations) in groups {
+        let role = role.full().expect("share checks require a full role");
         let mut signers = HashSet::with_capacity(attestations.len());
         let (batch, repeated): (Vec<_>, Vec<_>) = attestations
             .into_iter()
             .partition(|(_, attestation)| signers.insert(attestation.signer));
         if let [(owner, attestation)] = batch.as_slice() {
-            if !role.verify_attestation::<_, RoleDigest>(
-                rng,
-                subject.clone(),
-                attestation,
-                strategy,
-            ) {
+            if !role.verify_attestation::<_, RoleDigest>(rng, subject, attestation, strategy) {
                 valid[*owner] = false;
             }
         } else if !batch.is_empty() {
             let verification = role.verify_attestations::<_, RoleDigest, _>(
                 rng,
-                subject.clone(),
+                subject,
                 batch
                     .iter()
                     .map(|(_, attestation)| (*attestation).clone())
@@ -558,51 +555,26 @@ fn verify_role<R, T, G>(
             }
         }
         for (owner, attestation) in repeated {
-            if !role.verify_attestation::<_, RoleDigest>(
-                rng,
-                subject.clone(),
-                attestation,
-                strategy,
-            ) {
+            if !role.verify_attestation::<_, RoleDigest>(rng, subject, attestation, strategy) {
                 valid[owner] = false;
             }
         }
     }
 
-    // Iterative bisection over the certificate batch.
-    let mut stack = vec![(0, certificates.len())];
-    while let Some((start, end)) = stack.pop() {
-        if start == end {
-            continue;
+    if certificates.is_empty() {
+        return;
+    }
+    let verdicts = match role {
+        Role::Full(role) => role.verify_certificates::<_, RoleDigest>(rng, &certificates, strategy),
+        Role::Certificates(verifier) => {
+            verifier.verify_certificates::<_, RoleDigest>(rng, &certificates, strategy)
         }
-        let range = &certificates[start..end];
-        let passed = match range {
-            [(_, subject, certificate)] => role.verify_certificate::<_, RoleDigest>(
-                rng,
-                subject.clone(),
-                certificate,
-                strategy,
-            ),
-            [(_, subject, certificate), rest @ ..] => role.verify_certificates::<_, RoleDigest, _>(
-                rng,
-                NonEmpty::new(
-                    (subject.clone(), *certificate),
-                    rest.iter()
-                        .map(|(_, subject, certificate)| (subject.clone(), *certificate)),
-                ),
-                strategy,
-            ),
-            [] => true,
-        };
-        if passed {
-            continue;
-        }
-        if end - start == 1 {
-            valid[certificates[start].0] = false;
-        } else {
-            let mid = start + (end - start) / 2;
-            stack.push((mid, end));
-            stack.push((start, mid));
-        }
+    };
+    assert_eq!(verdicts.len(), certificates.len());
+    let owners = checks
+        .iter()
+        .filter_map(|(owner, check)| matches!(check, RoleCheck::Certificate(..)).then_some(*owner));
+    for (owner, passed) in owners.zip(verdicts) {
+        valid[owner] &= passed;
     }
 }

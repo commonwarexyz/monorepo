@@ -57,7 +57,7 @@ fn exits(committee: &Committee<Suite>) -> (Vqc<Suite, D>, Nullification<Suite>) 
 
 async fn second_view_vote(
     node: &Node,
-    replies: &mut impl Receiver<PublicKey = ed25519::PublicKey>,
+    replies: &mut impl Receiver<Name = ed25519::PublicKey>,
 ) -> Vote<Suite, D> {
     loop {
         let (sender, bytes) = replies.recv().await.unwrap();
@@ -80,7 +80,7 @@ async fn skip_first_view(
     context: &Context,
     node: &mut Node,
     vqc: Vqc<Suite, D>,
-) -> (D, impl Receiver<PublicKey = ed25519::PublicKey> + use<>) {
+) -> (D, impl Receiver<Name = ed25519::PublicKey> + use<>) {
     let (mut consensus, replies) = node.peer(2, 1).await;
     let (mut certificates, _) = node.peer(2, 2).await;
     certificates.send(

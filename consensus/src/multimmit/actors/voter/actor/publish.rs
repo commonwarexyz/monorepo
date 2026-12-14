@@ -26,7 +26,7 @@ const PUBLICATION_BUDGET: usize = 32;
 impl<T, S> Live<T, S>
 where
     T: VoterTypes,
-    S: Sender<PublicKey = T::PublicKey>,
+    S: Sender<Name = T::Name>,
 {
     /// Installs one durable publication and transmits its first attempt inline.
     ///
@@ -37,7 +37,7 @@ where
         &mut self,
         id: EffectId,
         generation: Generation,
-        transmissions: Vec<Transmission<T::PublicKey, DigestOf<T>>>,
+        transmissions: Vec<Transmission<T::Name, DigestOf<T>>>,
     ) {
         let now = self.context.current();
         let view = self.telemetry.round_view();
@@ -72,7 +72,7 @@ where
     }
 
     /// Keeps transmission feedback and retry timing local to egress.
-    fn attempt_publication(&mut self, due: Due<T::PublicKey, DigestOf<T>>) {
+    fn attempt_publication(&mut self, due: Due<T::Name, DigestOf<T>>) {
         let Due {
             id,
             generation,
@@ -158,7 +158,7 @@ where
     /// into first attempts and retry amplification.
     pub(super) fn transmit(
         &mut self,
-        transmission: &Transmission<T::PublicKey, DigestOf<T>>,
+        transmission: &Transmission<T::Name, DigestOf<T>>,
         retry: bool,
     ) -> Submission {
         let recipients = transmission

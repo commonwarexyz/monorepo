@@ -31,10 +31,11 @@ use crate::{
     },
     types::Height,
 };
-use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography::{Digest, Hasher};
 use commonware_resolver::Resolver;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
+use commonware_utils::Array;
 use std::sync::Arc;
 
 /// A floor or prune request waiting for its parts or its progress record.
@@ -135,7 +136,7 @@ where
     H: Hasher,
     S: Scheme,
     B: Body<H>,
-    P: PublicKey,
+    P: Array,
     R: Resolver<Key = Key<H::Digest>, Subscriber = ()>,
     V: LqcVerifier<H, S> + Clone,
     A: Reporter<Activity = Update<TransactionBlock<H, B>>>,

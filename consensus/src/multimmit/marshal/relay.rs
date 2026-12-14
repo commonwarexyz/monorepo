@@ -8,9 +8,9 @@
 use crate::multimmit::types::{Body, ChainId, TransactionBlock};
 use commonware_actor::Feedback;
 use commonware_broadcast::{Broadcaster as _, buffered};
-use commonware_cryptography::{Digested, Hasher, PublicKey};
+use commonware_cryptography::{Digested, Hasher};
 use commonware_p2p::Recipients;
-use commonware_utils::sync::Mutex;
+use commonware_utils::{Array, sync::Mutex};
 use std::{
     collections::{HashMap, VecDeque},
     num::NonZeroUsize,
@@ -76,12 +76,12 @@ impl<H: Hasher, B: Body<H>> Staged<H, B> {
 /// Created by [`Service::relay`](super::Service::relay). A digest that was never staged, or was
 /// staged more than the configured retention ago, is not broadcast. A subscribed block on this
 /// node's producer chain counts as staged.
-pub struct Relay<H: Hasher, B: Body<H>, P: PublicKey> {
+pub struct Relay<H: Hasher, B: Body<H>, P: Array> {
     staged: Arc<Mutex<Staged<H, B>>>,
     broadcast: buffered::Mailbox<P, TransactionBlock<H, B>>,
 }
 
-impl<H: Hasher, B: Body<H>, P: PublicKey> Relay<H, B, P> {
+impl<H: Hasher, B: Body<H>, P: Array> Relay<H, B, P> {
     pub(super) const fn new(
         staged: Arc<Mutex<Staged<H, B>>>,
         broadcast: buffered::Mailbox<P, TransactionBlock<H, B>>,
@@ -90,7 +90,7 @@ impl<H: Hasher, B: Body<H>, P: PublicKey> Relay<H, B, P> {
     }
 }
 
-impl<H: Hasher, B: Body<H>, P: PublicKey> Clone for Relay<H, B, P> {
+impl<H: Hasher, B: Body<H>, P: Array> Clone for Relay<H, B, P> {
     fn clone(&self) -> Self {
         Self {
             staged: Arc::clone(&self.staged),
@@ -99,9 +99,9 @@ impl<H: Hasher, B: Body<H>, P: PublicKey> Clone for Relay<H, B, P> {
     }
 }
 
-impl<H: Hasher, B: Body<H>, P: PublicKey> crate::Relay for Relay<H, B, P> {
+impl<H: Hasher, B: Body<H>, P: Array> crate::Relay for Relay<H, B, P> {
     type Digest = H::Digest;
-    type PublicKey = P;
+    type Name = P;
     type Plan = ();
 
     fn broadcast(&mut self, digest: Self::Digest, (): Self::Plan) -> Feedback {

@@ -53,7 +53,7 @@ pub mod da {
     use crate::multimmit::scheme::{Available, DaSubject, Namespace};
     use commonware_cryptography::impl_certificate_mock;
 
-    impl_certificate_mock!(DaSubject, Namespace, Available);
+    impl_certificate_mock!(&'a DaSubject, Namespace, Available);
 }
 
 /// Mock nullifications at `2f+1`.
@@ -61,7 +61,7 @@ pub mod nullify {
     use crate::multimmit::scheme::{Namespace, NullifyFaults, NullifySubject};
     use commonware_cryptography::impl_certificate_mock;
 
-    impl_certificate_mock!(NullifySubject, Namespace, NullifyFaults);
+    impl_certificate_mock!(&'a NullifySubject, Namespace, NullifyFaults);
 }
 
 /// The signatures and certificates one committee has issued.
@@ -137,20 +137,19 @@ impl fmt::Debug for Scheme {
 }
 
 impl crate::multimmit::scheme::Scheme for Scheme {
-    type PublicKey = ed25519::PublicKey;
+    type Name = ed25519::PublicKey;
     type Ordinary = ordinary::Scheme<ed25519::PublicKey>;
     type Da = da::Scheme<ed25519::PublicKey>;
     type Nullify = nullify::Scheme<ed25519::PublicKey>;
+    type DaVerifier = Self::Da;
+    type NullifyVerifier = Self::Nullify;
 
     fn da_certificate_config(_: usize) {}
 
     fn nullification_config(_: usize) {}
 
-    fn da_signers(
-        da: &da::Scheme<ed25519::PublicKey>,
-        certificate: &DaCertificateOf<Self>,
-    ) -> Option<usize> {
-        da.certificate_signers(certificate)
+    fn da_signers(da: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize> {
+        da?.certificate_signers(certificate)
             .map(|signers| signers.count())
     }
 }

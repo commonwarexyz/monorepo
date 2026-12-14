@@ -40,7 +40,7 @@ pub type FnDsa<V> = fn_dsa_suite::Scheme<ed25519::PublicKey, V>;
 pub type Mock = suite::Scheme;
 
 /// A suite whose committees the mocks can deal.
-pub trait Fixture: Scheme<PublicKey = ed25519::PublicKey> {
+pub trait Fixture: Scheme<Name = ed25519::PublicKey> {
     /// Deals one signer per network key and a verifier, all in identity order.
     ///
     /// `network_keys` must be sorted by public key.

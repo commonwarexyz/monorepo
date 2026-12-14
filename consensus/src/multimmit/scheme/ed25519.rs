@@ -8,7 +8,7 @@
 use super::{DaCertificateOf, Error, Generic};
 use crate::multimmit::config::Parameters;
 use commonware_cryptography::ed25519 as keys;
-use commonware_utils::ordered::Set;
+use commonware_utils::ordered::{BiMap, Set};
 use std::sync::Arc;
 
 /// Ed25519 ordinary keys over [`OrdinarySubject`](super::OrdinarySubject)s.
@@ -25,7 +25,7 @@ pub mod da {
     use crate::multimmit::scheme::{Available, DaSubject, Namespace};
     use commonware_cryptography::impl_certificate_ed25519;
 
-    impl_certificate_ed25519!(DaSubject, Namespace, Available);
+    impl_certificate_ed25519!(&'a DaSubject, Namespace, Available);
 }
 
 /// Ed25519 nullifications at `2f+1`.
@@ -33,7 +33,7 @@ pub mod nullify {
     use crate::multimmit::scheme::{Namespace, NullifyFaults, NullifySubject};
     use commonware_cryptography::impl_certificate_ed25519;
 
-    impl_certificate_ed25519!(NullifySubject, Namespace, NullifyFaults);
+    impl_certificate_ed25519!(&'a NullifySubject, Namespace, NullifyFaults);
 }
 
 /// The Ed25519 suite.
@@ -43,10 +43,12 @@ pub mod nullify {
 pub struct Scheme;
 
 impl super::Scheme for Scheme {
-    type PublicKey = keys::PublicKey;
-    type Ordinary = ordinary::Scheme;
-    type Da = da::Scheme;
-    type Nullify = nullify::Scheme;
+    type Name = keys::PublicKey;
+    type Ordinary = ordinary::Scheme<keys::PublicKey>;
+    type Da = da::Scheme<keys::PublicKey>;
+    type Nullify = nullify::Scheme<keys::PublicKey>;
+    type DaVerifier = Self::Da;
+    type NullifyVerifier = Self::Nullify;
 
     fn da_certificate_config(participants: usize) -> usize {
         participants
@@ -56,8 +58,8 @@ impl super::Scheme for Scheme {
         participants
     }
 
-    fn da_signers(_: &da::Scheme, certificate: &DaCertificateOf<Self>) -> Option<usize> {
-        Some(certificate.signers.count())
+    fn da_signers(_: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize> {
+        Some(certificate.signers().count())
     }
 }
 
@@ -72,6 +74,7 @@ impl Scheme {
         private_key: keys::PrivateKey,
     ) -> Result<Generic<Self>, Error> {
         let namespace = parameters.namespace();
+        let participants = BiMap::from(participants);
         let ordinary =
             ordinary::Scheme::signer(namespace, participants.clone(), private_key.clone())
                 .ok_or(Error::UnknownKey)?;
@@ -88,6 +91,7 @@ impl Scheme {
         participants: Set<keys::PublicKey>,
     ) -> Result<Generic<Self>, Error> {
         let namespace = parameters.namespace();
+        let participants = BiMap::from(participants);
         let ordinary = ordinary::Scheme::verifier(namespace, participants.clone());
         let da = da::Scheme::verifier(namespace, participants.clone());
         let nullify = nullify::Scheme::verifier(namespace, participants);

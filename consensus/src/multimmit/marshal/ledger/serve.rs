@@ -25,10 +25,11 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_codec::{EncodeSize as _, FixedSize as _};
-use commonware_cryptography::{Hasher, PublicKey, crc32};
+use commonware_cryptography::{Hasher, crc32};
 use commonware_resolver::Resolver;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;
+use commonware_utils::Array;
 use futures::future::BoxFuture;
 use std::{num::NonZeroU16, sync::Arc};
 
@@ -65,7 +66,7 @@ where
     H: Hasher,
     S: Scheme,
     B: Body<H>,
-    P: PublicKey,
+    P: Array,
     R: Resolver<Key = Key<H::Digest>, Subscriber = ()>,
     V: LqcVerifier<H, S> + Clone,
     A: Reporter<Activity = Update<TransactionBlock<H, B>>>,

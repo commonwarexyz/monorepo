@@ -108,7 +108,7 @@ impl Services {
 /// Peer tracking and channels for marshal's transport services.
 pub struct Transport<S, R> {
     /// Peer set and blocker shared with the network.
-    pub oracle: discovery::Oracle<ed25519::PublicKey>,
+    pub oracle: discovery::Oracle<ed25519::PublicKey, commonware_stream::SakeCupsSuite>,
     /// Complete-block broadcast.
     pub broadcast: (S, R),
     /// Exact block backfill.
@@ -130,13 +130,13 @@ pub async fn start<S, R>(
     reporter: impl Reporter<Activity = Update<Block>>,
 ) -> (Marshal, Relay, Services)
 where
-    S: Sender<PublicKey = ed25519::PublicKey>,
-    R: Receiver<PublicKey = ed25519::PublicKey>,
+    S: Sender<Name = ed25519::PublicKey>,
+    R: Receiver<Name = ed25519::PublicKey>,
 {
     let (broadcast_engine, buffer) = buffered::Engine::new(
         context.child("body_broadcast"),
         buffered::Config {
-            public_key: identity.clone(),
+            name: identity.clone(),
             mailbox_size: MAILBOX_SIZE,
             deque_size: BROADCAST_CACHE_BODIES,
             priority: false,
