@@ -646,6 +646,33 @@ impl<S: Signer, K: Kem> Mode for Pair<S, K> {
     }
 }
 
+/// A namespace for application signatures made with [Sake]. The empty namespace is
+/// reserved for handshake transcript summaries.
+///
+/// ```
+/// use commonware_stream::sake::SigningNamespace;
+///
+/// const GOSSIP: SigningNamespace<'_> = SigningNamespace::new(b"gossip").unwrap();
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct SigningNamespace<'a>(&'a [u8]);
+
+impl<'a> SigningNamespace<'a> {
+    /// Returns `None` for the empty namespace.
+    pub const fn new(bytes: &'a [u8]) -> Option<Self> {
+        if bytes.is_empty() {
+            None
+        } else {
+            Some(Self(bytes))
+        }
+    }
+
+    /// Returns the bytes covered by the signature along with the message.
+    pub const fn get(self) -> &'a [u8] {
+        self.0
+    }
+}
+
 /// Implements [crate::Handshake] with SAKE, running one or more configurations under one local
 /// name.
 ///
@@ -1014,14 +1041,19 @@ impl<N: Array> Sake<N> {
     /// encodes, and a named suite names its own key. Returns `None` if no signer of the
     /// configuration `own` selects holds that key, or if `own` is a keyed suite and the public
     /// key type of its configuration is not `N`.
-    pub fn sign(&self, own: &Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
+    pub fn sign(
+        &self,
+        own: &Suite,
+        namespace: SigningNamespace<'_>,
+        message: &[u8],
+    ) -> Option<IoBuf> {
         let signer = self
             .signers
             .holding(&own.id, own.key(&self.name.encode()))?;
         if own.scheme().is_none() && signer.key_type() != TypeId::of::<N>() {
             return None;
         }
-        Some(signer.sign(namespace, message))
+        Some(signer.sign(namespace.get(), message))
     }
 
     /// Returns whether `signature` verifies `message` in `namespace` under the key `suite` gives
@@ -1035,7 +1067,7 @@ impl<N: Array> Sake<N> {
         &self,
         name: &N,
         suite: &Suite,
-        namespace: &[u8],
+        namespace: SigningNamespace<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
@@ -1047,7 +1079,7 @@ impl<N: Array> Sake<N> {
         }
         suite
             .peer_key(mode.as_ref(), &name.encode())
-            .is_ok_and(|key| mode.verify(key.as_ref(), namespace, message, signature))
+            .is_ok_and(|key| mode.verify(key.as_ref(), namespace.get(), message, signature))
     }
 
     /// Returns a signer whose public key type is `N`, if one was added.
@@ -1074,14 +1106,14 @@ impl<N: Array> Sake<N> {
     pub fn verify_keyed(
         &self,
         name: &N,
-        namespace: &[u8],
+        namespace: SigningNamespace<'_>,
         message: &[u8],
         signature: &[u8],
     ) -> bool {
         let Some(mode) = self.keyed_mode() else {
             return false;
         };
-        mode.verify(name, namespace, message, signature)
+        mode.verify(name, namespace.get(), message, signature)
     }
 }
 
@@ -2307,7 +2339,11 @@ mod test {
             let dialer = PrivateKey::from_seed(42);
             let listener = PrivateKey::from_seed(24);
             let dialer_sake = sake_handshake(key_name(&dialer), dialer.clone());
-            assert!(dialer_sake.sign(&keyed, NAMESPACE, b"msg").is_none());
+            assert!(
+                dialer_sake
+                    .sign(&keyed, SigningNamespace::new(NAMESPACE).unwrap(), b"msg")
+                    .is_none()
+            );
             let (dialed, listened) = handshake(
                 dialer_sake,
                 key_name(&listener),

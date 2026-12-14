@@ -598,6 +598,9 @@ pub use config::{Bootstrapper, Config};
 pub use network::Network;
 
 /// Signs and verifies discovery address records under the key a suite `S` gives a peer `N`.
+///
+/// Discovery uses nonempty namespaces. Implementations must keep record signatures separate
+/// from handshake signatures. SAKE reserves the empty namespace for its transcript summaries.
 pub trait Records<N: Array, S>: Send + Sync + 'static {
     /// Returns an upper bound on the encoded size of a signature under any suite.
     fn max_signature_size(&self) -> usize;
@@ -653,7 +656,7 @@ impl<N: Array> Records<N, sake::Suite> for Sake<N> {
     }
 
     fn sign(&self, own: &sake::Suite, namespace: &[u8], message: &[u8]) -> Option<IoBuf> {
-        Self::sign(self, own, namespace, message)
+        Self::sign(self, own, sake::SigningNamespace::new(namespace)?, message)
     }
 
     fn verify(
@@ -664,7 +667,8 @@ impl<N: Array> Records<N, sake::Suite> for Sake<N> {
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        Self::verify(self, name, suite, namespace, message, signature)
+        sake::SigningNamespace::new(namespace)
+            .is_some_and(|namespace| Self::verify(self, name, suite, namespace, message, signature))
     }
 
     fn scheme(&self, suite: &sake::Suite) -> Option<u8> {
@@ -676,7 +680,8 @@ impl<N: Array> Records<N, sake::Suite> for Sake<N> {
     }
 
     fn verify_keyed(&self, name: &N, namespace: &[u8], message: &[u8], signature: &[u8]) -> bool {
-        Self::verify_keyed(self, name, namespace, message, signature)
+        sake::SigningNamespace::new(namespace)
+            .is_some_and(|namespace| Self::verify_keyed(self, name, namespace, message, signature))
     }
 }
 
@@ -739,7 +744,11 @@ mod tests {
     };
     use commonware_actor::{Feedback, Unreliable};
     use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, FixedSize as _};
-    use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519, secp256r1::standard};
+    use commonware_cryptography::{
+        ChaCha20Poly1305, Signer, ed25519,
+        secp256r1::standard,
+        transcript::{Transcript, Version as Framing},
+    };
     use commonware_macros::{select, select_loop, test_group, test_traced};
     use commonware_runtime::{
         Clock, Handle, IoBuf, Metrics, Network as RNetwork, Quota, Resolver, Runner, Spawner,
@@ -3198,11 +3207,11 @@ mod tests {
 
         // A peer named by its key verifies under a keyed suite.
         let handshake = sake(key.clone(), signer.clone());
-        let signature = handshake
-            .sign(&keyed, GOSSIP_NAMESPACE, GOSSIP_MESSAGE)
-            .unwrap();
+        let signature =
+            Records::sign(&handshake, &keyed, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
         let verify = |name, suite| {
-            handshake.verify(
+            Records::verify(
+                &handshake,
                 name,
                 suite,
                 GOSSIP_NAMESPACE,
@@ -3219,14 +3228,38 @@ mod tests {
         assert!(verify(&label, &labeled));
         assert!(!verify(&label, &other));
 
+        // A record signer cannot sign a handshake summary or accept its signature.
+        let summary = Transcript::new(GOSSIP_NAMESPACE, Framing::V1).summarize();
+        let signature = summary.sign(&signer);
+        assert!(summary.verify(&key, &signature));
+        let signature = signature.encode();
+        for suite in [&keyed, &labeled] {
+            assert!(Records::sign(&handshake, suite, b"", summary.as_ref()).is_none());
+            assert!(!Records::verify(
+                &handshake,
+                &key,
+                suite,
+                b"",
+                summary.as_ref(),
+                &signature
+            ));
+        }
+        assert!(!Records::verify_keyed(
+            &handshake,
+            &key,
+            b"",
+            summary.as_ref(),
+            &signature
+        ));
+
         // A secp256r1 name is not the encoding of an Ed25519 key.
         let name = standard::PrivateKey::from_seed(0).public_key();
         let handshake = sake(name.clone(), signer);
-        let signature = handshake
-            .sign(&labeled, GOSSIP_NAMESPACE, GOSSIP_MESSAGE)
-            .unwrap();
+        let signature =
+            Records::sign(&handshake, &labeled, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
         let verify = |suite| {
-            handshake.verify(
+            Records::verify(
+                &handshake,
                 &name,
                 suite,
                 GOSSIP_NAMESPACE,
