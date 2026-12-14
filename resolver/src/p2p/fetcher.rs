@@ -109,7 +109,7 @@ impl<N: Array> Participants<N> {
     }
 }
 
-/// The eligible pool for sending a request, either all participants or a subset of them.
+/// The pool for one selection: every eligible participant, or a subset of them.
 enum Candidates {
     /// Uses the shared participant index.
     All,
@@ -118,11 +118,13 @@ enum Candidates {
 }
 
 impl Candidates {
-    /// Starts one send loop, borrowing the shared index or building an index over the targets.
+    /// Starts one send loop, borrowing the shared index or building an index over the subset.
     fn select(self, shared: &mut WeightedIndex) -> Selection<'_> {
         let (peers, draws) = match self {
             Self::All => (None, shared.without_replacement()),
             Self::Subset(peers) => {
+                debug_assert!(!peers.is_empty(), "subset must have a peer to try");
+
                 // Sample the subset from its own index so weighted and uniform draws both stay
                 // within it. Building it and excluding failed sends touch only these peers and
                 // leave the shared index unchanged.
@@ -340,7 +342,7 @@ where
         let _ = self.performance.get_or_create_by(participant).try_set(next);
     }
 
-    /// Returns the key's eligible pool and retry count, or `None` when no peer can be tried.
+    /// Returns the key's eligible pool and retry count, or `None` when the key has no eligible peer.
     fn candidates(&self, key: &Key) -> Option<(Candidates, u32)> {
         let candidates = if let Some(targets) = self.targets.get(key) {
             let peers = self.participants.eligible_subset(targets);
@@ -379,13 +381,10 @@ where
     /// eligible peers in selection order. On success, the key moves from pending
     /// to active. On failure, the key remains pending for retry.
     ///
-    /// A call tries each peer at most once: a peer that is rate-limited or fails a submission is
-    /// skipped for every later key. Each selection applies the retry mixture to the eligible peers
-    /// that the call has not yet tried, and a key with none left draws no peer. A call that sends
-    /// nothing makes at most one send attempt per peer. It selects peers for at most as many keys
-    /// as there are eligible peers, whatever the number of due keys. A failed submission counts
-    /// against the peer, not the key, so a sender that rejects or redirects by message content
-    /// can keep later keys from reaching that peer.
+    /// Each draw selects an eligible peer that this call has not yet tried, so a call makes at
+    /// most one draw and one send attempt per eligible peer, whatever the number of due keys. A
+    /// failed submission counts against the peer, not the key, so a sender that rejects or
+    /// redirects by message content can keep later keys from reaching that peer.
     ///
     /// If no request is submitted to its selected peer, schedules the next scan for the earliest
     /// future key deadline, peer quota refill, or retry after a failed submission (using 1ms when
@@ -433,7 +432,7 @@ where
             // when none is left. Every index in `tried` has positive weight, and each selection
             // restores the shared index when it ends, so comparing counts is exact.
             let candidates = match candidates {
-                Candidates::All if tried.is_empty() => Candidates::All,
+                pool if tried.is_empty() => pool,
                 Candidates::All if tried.len() == self.participants.weights.positive() => continue,
                 Candidates::All => Candidates::Subset(
                     (0..self.participants.peers.len())
