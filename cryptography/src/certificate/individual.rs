@@ -10,12 +10,21 @@
 pub mod mocks;
 
 use crate::{
-    BatchEntry, BatchVerifier, Digest, Signature, Signer, Verifier as _,
+    BatchEntry, BatchVerifier, Signature, Signer, Verifier as _,
     certificate::{
-        Aggregator, AssemblyError, Attestation, Item, Namespace, Scheme, Signers, Subject,
-        Verification, Verifier, list_signatures, listed_codec_config, max_listed_size, stage_listed,
+        AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification, Verifier,
     },
 };
+#[commonware_macros::stability(ALPHA)]
+use crate::{
+    Digest,
+    certificate::{
+        Aggregator, Item, list_signatures, listed_codec_config, max_listed_size, stage_listed,
+    },
+};
+#[cfg(not(feature = "std"))]
+#[commonware_macros::stability(ALPHA)]
+use alloc::vec;
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use bytes::{BufMut, Bytes};
@@ -290,6 +299,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     }
 
     /// Lists the signatures of attestations over any subjects, in input order.
+    #[commonware_macros::stability(ALPHA)]
     pub fn aggregate<'a, S, I>(
         &self,
         attestations: NonEmpty<I>,
@@ -305,6 +315,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     /// one verdict per item.
     ///
     /// Listed signatures equal to their term's known attestation are not verified again.
+    #[commonware_macros::stability(ALPHA)]
     pub fn verify_aggregates<'a, S, D>(
         &self,
         items: &[Item<'_, 'a, S, D>],
@@ -335,11 +346,13 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     }
 
     /// Returns the maximum encoded size of an aggregate over at most `terms` terms.
+    #[commonware_macros::stability(ALPHA)]
     pub fn max_aggregate_size(terms: u32) -> usize {
         max_listed_size(terms, <K::Signature as FixedSize>::SIZE)
     }
 
     /// Returns the configuration that decodes an aggregate over at most `terms` terms.
+    #[commonware_macros::stability(ALPHA)]
     pub fn aggregate_codec_config(terms: u32) -> <Vec<Lazy<K::Signature>> as Read>::Cfg {
         listed_codec_config(terms)
     }
@@ -349,6 +362,89 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N>
 where
     K::PublicKey: BatchVerifier,
 {
+    /// Verifies attestations and aggregates over any subjects with one batch, bisecting over
+    /// items on failure, and returns one verdict per item.
+    ///
+    /// Listed signatures equal to their term's known attestation are not verified again.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn verify_aggregates_batch<'a, S, R, D>(
+        &self,
+        rng: &mut R,
+        items: &[Item<'_, 'a, S, D>],
+        strategy: &impl Strategy,
+    ) -> Vec<bool>
+    where
+        S: Aggregator<Signature = K::Signature, Aggregate = Vec<Lazy<K::Signature>>>,
+        S::Subject<'a, D>: Subject<Namespace = N>,
+        R: CryptoRng,
+        D: Digest,
+    {
+        // Item `positions[i]` owns `entries[offsets[i]..offsets[i + 1]]`, so any range of
+        // staged items owns a contiguous range of entries.
+        let mut verdicts = vec![false; items.len()];
+        let mut messages = Vec::with_capacity(items.len());
+        let mut entries = Vec::with_capacity(items.len());
+        let mut positions = Vec::with_capacity(items.len());
+        let mut offsets = vec![0];
+        for (position, item) in items.iter().enumerate() {
+            let staged = (messages.len(), entries.len());
+            let valid = stage_listed(
+                self.participants.keys(),
+                item,
+                |signer, subject, signature| {
+                    let Some(public_key) = self.participants.value(signer.into()) else {
+                        return false;
+                    };
+                    entries.push((messages.len(), public_key, signature));
+                    messages.push((subject.namespace(&self.namespace), subject.message()));
+                    true
+                },
+            );
+            if !valid {
+                messages.truncate(staged.0);
+                entries.truncate(staged.1);
+                continue;
+            }
+
+            // Every listed signature matched a known attestation.
+            if entries.len() == staged.1 {
+                verdicts[position] = true;
+                continue;
+            }
+            positions.push(position);
+            offsets.push(entries.len());
+        }
+        if positions.is_empty() {
+            return verdicts;
+        }
+
+        // Verify every staged item at once, bisecting failing ranges down to single items.
+        let mut ranges = vec![(0, positions.len())];
+        while let Some((start, end)) = ranges.pop() {
+            let valid = K::PublicKey::verify_batch(
+                rng,
+                &entries[offsets[start]..offsets[end]],
+                |_, (message, public_key, signature)| BatchEntry {
+                    namespace: messages[*message].0,
+                    message: &messages[*message].1,
+                    public_key,
+                    signature,
+                },
+                strategy,
+            );
+            if valid {
+                for position in &positions[start..end] {
+                    verdicts[*position] = true;
+                }
+            } else if end - start > 1 {
+                let mid = start + (end - start) / 2;
+                ranges.push((mid, end));
+                ranges.push((start, mid));
+            }
+        }
+        verdicts
+    }
+
     /// Verifies attestations in one batch. If the batch fails, checks each candidate attestation
     /// individually to identify invalid signers.
     ///
@@ -700,6 +796,13 @@ macro_rules! impl_certificate_individual {
             $(, $param: $bound)?
         );
     };
+    (@verify_aggregates single, $self:ident, $rng:ident, $items:ident, $strategy:ident) => {{
+        let _ = $rng;
+        $self.generic.verify_aggregates($items, $strategy)
+    }};
+    (@verify_aggregates batch, $self:ident, $rng:ident, $items:ident, $strategy:ident) => {
+        $self.generic.verify_aggregates_batch($rng, $items, $strategy)
+    };
     (@verify_certificate single, $self:ident, $rng:ident, $subject:ident, $certificate:ident, $strategy:ident) => {{
         let _ = $strategy;
         $self
@@ -1032,10 +1135,10 @@ macro_rules! impl_certificate_individual {
             commonware_stability_EPSILON,
             commonware_stability_RESERVED
         )))] // ALPHA
-        impl<P: $crate::PublicKey $(, $param: $bound)?> $crate::certificate::Aggregator
-            for Scheme<P $(, $param)?>
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Aggregator
+            for Scheme<N $(, $param)?>
         {
-            type Aggregate = $crate::certificate::Vec<
+            type Aggregate = $crate::certificate::__private::Vec<
                 commonware_codec::types::lazy::Lazy<<$private_key as $crate::Signer>::Signature>,
             >;
 
@@ -1051,25 +1154,25 @@ macro_rules! impl_certificate_individual {
 
             fn verify_aggregates<R, D>(
                 &self,
-                _rng: &mut R,
+                rng: &mut R,
                 items: &[$crate::certificate::Item<'_, '_, Self, D>],
                 strategy: &impl commonware_parallel::Strategy,
-            ) -> $crate::certificate::Vec<bool>
+            ) -> $crate::certificate::__private::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
             {
-                self.generic.verify_aggregates(items, strategy)
+                $crate::impl_certificate_individual!(@verify_aggregates $mode, self, rng, items, strategy)
             }
 
             fn max_aggregate_size(terms: u32) -> usize {
-                $crate::certificate::individual::Generic::<P, $private_key, $namespace>::max_aggregate_size(terms)
+                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::max_aggregate_size(terms)
             }
 
             fn aggregate_codec_config(
                 terms: u32,
             ) -> <Self::Aggregate as commonware_codec::Read>::Cfg {
-                $crate::certificate::individual::Generic::<P, $private_key, $namespace>::aggregate_codec_config(terms)
+                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::aggregate_codec_config(terms)
             }
         }
     };

@@ -890,9 +890,9 @@ macro_rules! impl_certificate_bls12381_multisig {
             commonware_stability_RESERVED
         )))] // ALPHA
         impl<
-            P: $crate::PublicKey,
+            N: commonware_utils::Array,
             V: $crate::bls12381::primitives::variant::Variant,
-        > $crate::certificate::Aggregator for Scheme<P, V> {
+        > $crate::certificate::Aggregator for Scheme<N, V> {
             type Aggregate = commonware_codec::types::lazy::Lazy<
                 $crate::bls12381::primitives::ops::aggregate::Signature<V>,
             >;
@@ -912,7 +912,7 @@ macro_rules! impl_certificate_bls12381_multisig {
                 rng: &mut R,
                 items: &[$crate::certificate::Item<'_, '_, Self, D>],
                 strategy: &impl commonware_parallel::Strategy,
-            ) -> $crate::certificate::Vec<bool>
+            ) -> $crate::certificate::__private::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
@@ -921,7 +921,7 @@ macro_rules! impl_certificate_bls12381_multisig {
             }
 
             fn max_aggregate_size(terms: u32) -> usize {
-                $crate::bls12381::certificate::multisig::Generic::<P, V, $namespace>::max_aggregate_size(terms)
+                $crate::bls12381::certificate::multisig::Generic::<N, V, $namespace>::max_aggregate_size(terms)
             }
 
             fn aggregate_codec_config(
@@ -943,8 +943,8 @@ mod tests {
             variant::{MinPk, MinSig, Variant},
         },
         certificate::{
-            Aggregator as _, Attestation, Membership, Roster as _, UnboundedCodec, Scheme as _, Term, Scoped,
-            mocks::Suite,
+            Aggregator as _, Attestation, Membership, Roster as _, Scheme as _, Scoped, Term,
+            UnboundedCodec, mocks::Suite,
         },
         ed25519::{self, PrivateKey as Ed25519PrivateKey},
         sha256::Digest as Sha256Digest,
