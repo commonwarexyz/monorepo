@@ -270,6 +270,11 @@ pub(crate) struct OldTargetEngines<P: Simplex> {
 }
 
 impl<P: Simplex> OldTargetEngines<P> {
+    /// Whether every value is the default, as the old target's engines have.
+    pub(crate) fn at_defaults(&self) -> bool {
+        self.knobs == KnobPlan::of(&[]).values.engine()
+    }
+
     /// The elector of every engine and of the checks.
     pub(crate) fn elector(&self, term_length: TermLength, lookahead: ViewDelta) -> P::Elector {
         (self.elector)(self.knobs.leader_order, term_length, lookahead)
@@ -866,6 +871,12 @@ where
             }
             invariants::check::<P>(config, term_length, input.optimistic_views, states);
             returned("check");
+            crate::check_honest_blocks(
+                &oracle,
+                &participants,
+                &(0..config.faults as usize).collect(),
+            )
+            .await;
         }
 
         let retention = if plants.default_retention {

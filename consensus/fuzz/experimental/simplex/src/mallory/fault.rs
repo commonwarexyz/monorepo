@@ -39,7 +39,7 @@ const PACKET_LOSS_MAX: u32 = 8;
 /// mutated. Bounded like loss (a corrupted message fails to decode, so it acts as
 /// an effective loss) so backfill still recovers and a run completes.
 const PACKET_CORRUPT_MIN: u32 = 1;
-const PACKET_CORRUPT_MAX: u32 = 6;
+pub(crate) const PACKET_CORRUPT_MAX: u32 = 6;
 /// The corrupt XOR is applied at `offset % len`; a small offset (exclusive upper
 /// bound) biases the mutation toward a message's header bytes, so it is more
 /// likely to break the structural decode and drop the message from HB.

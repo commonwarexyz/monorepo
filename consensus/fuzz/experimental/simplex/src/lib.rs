@@ -28,7 +28,7 @@ use commonware_consensus::{
     simplex::{
         Engine, Floor, ForwardPolicy, SkipBudget, SkipPolicy, config,
         elector::Config as ElectorConfig,
-        mocks::{application, reporter, twins},
+        mocks::{application, reporter, reporter::Reporter as MockReporter, twins},
         types::{Certificate, Vote},
     },
     types::{Delta, Epoch, TermLength, View, ViewDelta},
@@ -36,11 +36,11 @@ use commonware_consensus::{
 pub use commonware_consensus_fuzz_core::FuzzInput;
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertCfgOf, CertifyChoice, Configuration, EPOCH, FUZZ_LOG_ENV,
-    FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER, MAX_SLEEP_DURATION, Mode, N4F0C4, N4F1C3, NetworkChannels,
-    PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring, TWINS_MAX_ROUNDS, TwinsBackend,
-    TwinsCase, TwinsDisrupter, TwinsElector, TwinsReporter, TwinsSetup, TwinsTopology, block_relay,
-    bounded_fuzz_runtime_config, clog, continuation, default_link, fault_budget, fault_log,
-    fuzz_runtime_timeout, gray_failure,
+    FUZZ_RUNTIME_TIMEOUT_PER_CONTAINER, MAX_SLEEP_DURATION, MAX_TERM_LENGTH, Mode, N4F0C4, N4F1C3,
+    NetworkChannels, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring, TWINS_MAX_ROUNDS,
+    TwinsBackend, TwinsCase, TwinsDisrupter, TwinsElector, TwinsReporter, TwinsSetup,
+    TwinsTopology, block_relay, bounded_fuzz_runtime_config, clog, continuation, default_link,
+    fault_budget, fault_log, fuzz_runtime_timeout, gray_failure,
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
     },
@@ -272,15 +272,18 @@ fn connected_window(required_containers: u64) -> Duration {
 /// after the end of the run's progress windows, so that the named failure of
 /// [`join_finalizers`] comes first: [`connected_window`] after the start; for a
 /// run with a `gst` (see [`gst_of`]) `gst` plus [`post_gst_window`]; for a run
-/// with an armed gray-failure plan ([`gray`]) two of its windows.
+/// with an armed gray-failure plan ([`gray`]) two of its windows. The timeout
+/// also leaves room for the honest-term tail ([`honest_term_tail_max`]), which
+/// starts once the progress windows are met.
 fn runtime_config(tape: &[u8], input: &FuzzInput, gst: Option<Duration>) -> deterministic::Config {
     let window_end = match gst {
         Some(gst) => gst + post_gst_window(input.required_containers),
         None if gray_failure::armed().is_some() => post_gst_window(input.required_containers) * 2,
         None => connected_window(input.required_containers),
     };
-    bounded_fuzz_runtime_config(tape, input.required_containers, 0)
-        .with_timeout(Some(window_end + progress::DEADLINE_MARGIN))
+    bounded_fuzz_runtime_config(tape, input.required_containers, 0).with_timeout(Some(
+        window_end + honest_term_tail_max() + progress::DEADLINE_MARGIN,
+    ))
 }
 
 /// A run at its GST, as [`reach_gst`] found it.
@@ -668,6 +671,121 @@ pub(crate) async fn wait_safety_only<K, R>(
     }
 }
 
+/// Terms past the sync point that [`wait_honest_terms`] waits for every honest
+/// node to finalize.
+const HONEST_TERM_TAIL_TERMS: u64 = 4;
+
+/// Longest simulated time [`wait_honest_terms`] waits for its sync point.
+const HONEST_TERM_SYNC_CAP: Duration = Duration::from_secs(30);
+
+/// Simulated time [`wait_honest_terms`] allows each view of its tail after the
+/// sync point: the leader timeout (1 s) plus the certification timeout (2 s)
+/// every engine of the standard and audited drivers runs with. A view of a run
+/// with every participant honest on loss-free links needs neither timeout.
+const HONEST_TERM_VIEW_BUDGET: Duration = Duration::from_secs(3);
+
+/// How long after its sync point [`wait_honest_terms`] gives every node to
+/// finalize its tail target: [`HONEST_TERM_VIEW_BUDGET`] for each view of
+/// [`HONEST_TERM_TAIL_TERMS`] terms plus two (the term after the frontier and
+/// the term in progress).
+fn honest_term_window(term_length: TermLength) -> Duration {
+    let views = (HONEST_TERM_TAIL_TERMS + 2) * term_length.get();
+    HONEST_TERM_VIEW_BUDGET.saturating_mul(u32::try_from(views).unwrap_or(u32::MAX))
+}
+
+/// The longest tail [`wait_honest_terms`] can run: its sync search and its
+/// window at the longest term length.
+fn honest_term_tail_max() -> Duration {
+    HONEST_TERM_SYNC_CAP
+        + honest_term_window(TermLength::new(commonware_utils::NZU32!(MAX_TERM_LENGTH)))
+}
+
+/// How often [`wait_honest_terms`] looks for its sync point.
+const HONEST_TERM_POLL: Duration = Duration::from_millis(50);
+
+/// The tail of a run whose progress gate is met, for
+/// [`invariants::check_honest_terms_finalize`]: waits at most
+/// [`HONEST_TERM_SYNC_CAP`] for the sync point (every honest node heard a
+/// notarize or finalize of every other honest node for a view above every
+/// certificate and vote any reporter held at the gate,
+/// [`invariants::heard_after`]), then at most [`honest_term_window`] until every
+/// reporter of `reporters` has finalized [`HONEST_TERM_TAIL_TERMS`] terms past
+/// it. `summary` reads a reporter's records; the participants at the indices in
+/// `byzantine` are not honest. Returns the view the check judges terms after,
+/// one term past every certificate and vote held at the sync point, or `None`
+/// when the sync point did not come: such a run is not judged.
+///
+/// # Panics
+///
+/// With the prefix `HONEST-TERM violated` when a reporter has not finalized the
+/// tail target within the window: after the sync point every term finalizes,
+/// and a stall without a nullification breaks that as much as a nullified term.
+async fn wait_honest_terms<K, R, E, S, L>(
+    context: &deterministic::Context,
+    participants: &[K],
+    reporters: &mut [(K, R)],
+    summary: impl Fn(&R) -> MockReporter<E, S, L, Sha256Digest>,
+    byzantine: &HashSet<usize>,
+    term_length: TermLength,
+) -> Option<u64>
+where
+    K: PublicKey,
+    R: Monitor<Index = View>,
+    E: rand_core::CryptoRng,
+    S: commonware_consensus::simplex::scheme::Scheme<Sha256Digest>,
+    L: commonware_consensus::simplex::elector::Config<S>,
+{
+    let deadline = context.current() + HONEST_TERM_SYNC_CAP;
+    let summaries = |reporters: &[(K, R)]| -> Vec<_> {
+        reporters
+            .iter()
+            .filter_map(|(key, r)| {
+                let index = participants.iter().position(|p| p == key)?;
+                Some((index, summary(r)))
+            })
+            .collect()
+    };
+    let only = |summaries: &[invariants::OwnedReporter<E, S, L>]| -> Vec<_> {
+        summaries.iter().map(|(_, r)| r.clone()).collect()
+    };
+    let at_gate = only(&summaries(reporters));
+    let gate = invariants::certificate_frontier(&at_gate).max(invariants::vote_frontier(&at_gate));
+    loop {
+        let now = summaries(reporters);
+        if invariants::heard_after(&now, byzantine, gate) {
+            break;
+        }
+        if context.current() >= deadline {
+            return None;
+        }
+        context.sleep(HONEST_TERM_POLL).await;
+    }
+    let synced = only(&summaries(reporters));
+    let after = invariants::certificate_frontier(&synced).max(invariants::vote_frontier(&synced))
+        + term_length.get();
+    let target = after + HONEST_TERM_TAIL_TERMS * term_length.get();
+    #[cfg(test)]
+    let target = tests::tail_unreachable_or(target);
+    let window = honest_term_window(term_length);
+    let (mut finalizers, _) =
+        spawn_finalizers(context, participants, reporters, target, None, None).await;
+    let reached = select! {
+        _ = join_all(finalizers.iter_mut()) => true,
+        _ = context.sleep(window) => false,
+    };
+    if !reached {
+        for handle in finalizers {
+            handle.abort();
+        }
+        let lowest = invariants::lowest_finalized_view(&only(&summaries(reporters)));
+        panic!(
+            "{}: a reporter finalized only view {lowest} of tail target {target} within {window:?} of the sync point (judging terms after view {after})",
+            invariants::HONEST_TERM
+        );
+    }
+    Some(after)
+}
+
 /// The progress window of a standard or Ghost run's wait: [`post_gst_window`]
 /// after its GST when it has a `heal`, else [`connected_window`] from
 /// `started`, the start of its runtime.
@@ -1037,6 +1155,46 @@ where
         .collect()
 }
 
+/// Reads the blocks of the network of `oracle` and judges them with
+/// [`invariants::check_no_honest_blocks`]; `byzantine` holds the indices in
+/// `participants` that are not honest.
+///
+/// The read is a request to the network actor, so a driver calls this after it
+/// has taken the auditor state its tests pin.
+pub(crate) async fn check_honest_blocks<K: PublicKey>(
+    oracle: &Oracle<K, deterministic::Context>,
+    participants: &[K],
+    byzantine: &HashSet<usize>,
+) {
+    check_honest_blocks_with_corrupted(oracle, participants, byzantine, &HashSet::new()).await;
+}
+
+/// [`check_honest_blocks`] for a run whose harness may corrupt the packets of
+/// the participants in `corrupted`: a block of one of them is not judged.
+pub(crate) async fn check_honest_blocks_with_corrupted<K: PublicKey>(
+    oracle: &Oracle<K, deterministic::Context>,
+    participants: &[K],
+    byzantine: &HashSet<usize>,
+    corrupted: &HashSet<usize>,
+) {
+    #[cfg(test)]
+    tests::plant_block(oracle, participants, byzantine);
+    let index = |key: &K| {
+        participants
+            .iter()
+            .position(|participant| participant == key)
+            .expect("the network blocks only participants")
+    };
+    let blocked: Vec<_> = oracle
+        .blocked()
+        .await
+        .expect("the network runs")
+        .iter()
+        .map(|(blocker, blocked)| (index(blocker), index(blocked)))
+        .collect();
+    invariants::check_no_honest_blocks(byzantine, corrupted, &blocked);
+}
+
 /// Checks the bounds on the state peer traffic can make an honest engine hold (see
 /// [`state_bounds`]), for every engine in `engines`.
 ///
@@ -1160,6 +1318,8 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 healed.clone(),
             );
         }
+        #[cfg(test)]
+        tests::withhold_honest_blocks(&relay, &participants, input.configuration.faults);
         let mut reporters = Vec::new();
         let config = input.configuration;
         let term_length = P::effective_term_length(input.term_length);
@@ -1224,6 +1384,18 @@ fn run_standard_once_with<P: simplex::Simplex>(
         for i in (config.faults as usize)..(config.n as usize) {
             let validator = participants[i].clone();
             let (pending, recovered, resolver) = registrations.remove(&validator).unwrap();
+            // A planted fault: the second honest participant sends the first one a
+            // vote that does not decode, so the first one's engine blocks it.
+            #[cfg(test)]
+            if i == config.faults as usize + 1 && tests::MALFORMED_HONEST_VOTE.take() {
+                let mut sender = pending.0.clone();
+                let _ = commonware_p2p::Sender::send(
+                    &mut sender,
+                    commonware_p2p::Recipients::One(participants[i - 1].clone()),
+                    bytes::Bytes::from_static(&[0xff; 3]),
+                    false,
+                );
+            }
             // p2p-boundary sniffing: capture wire arrivals of votes,
             // certificates, and resolver backfill responses (distinct from the
             // node processing them, which the tracing source records).
@@ -1416,6 +1588,13 @@ fn run_standard_once_with<P: simplex::Simplex>(
             }
             None => (None, None, None),
         };
+        // The sync point of a run whose honest applications always certify and
+        // whose engines keep the default values: a knob may set a leader timeout
+        // below an honest round trip. A quiet run has none: its own check judges
+        // every term. Clogs and slow links leave backlogs past their heal (held
+        // messages drained one per poll, a pair's link queue behind its last slow
+        // arrival), so those runs have none either.
+        let mut honest_terms_after = None;
         if let (Some(controller), Some(target)) = (gray.as_mut(), target) {
             gray::phases(
                 &context,
@@ -1449,6 +1628,27 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 &mut reporters,
             )
             .await;
+            // Simplex promises honest terms only with every participant honest
+            // (see `invariants::check_honest_terms_finalize`).
+            if !quiet
+                && config.faults == 0
+                && !clog::clogged_run()
+                && !slow::slowed_run()
+                && engines
+                    .as_ref()
+                    .is_none_or(knobs::OldTargetEngines::at_defaults)
+                && matches!(input.certify, CertifyChoice::Always)
+            {
+                honest_terms_after = wait_honest_terms(
+                    &context,
+                    &participants,
+                    &mut reporters,
+                    |r| r.recording().inner().clone(),
+                    &(0..config.faults as usize).collect(),
+                    term_length,
+                )
+                .await;
+            }
         } else {
             wait_safety_only(
                 &context,
@@ -1507,18 +1707,44 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 );
             }
             invariants::check_no_invalid_reports_if_no_faults(config.faults, &reporter_only);
-            invariants::check_recorded_vote_invariants(
-                config.faults as usize,
+            let elector = || {
                 engines.as_ref().map_or_else(
                     || P::elector(term_length, input.optimistic_views),
                     |engines| engines.elector(term_length, input.optimistic_views),
-                ),
+                )
+            };
+            invariants::check_recorded_vote_invariants(
+                config.faults as usize,
+                elector(),
                 Epoch::new(EPOCH),
                 term_length,
                 input.optimistic_views,
                 input.handoff,
                 &recordings,
             );
+            // Read before the safety checks consume the reporters, judged after them.
+            let terms = honest_terms_after.map(|after| {
+                let startup = startup_view(term_length);
+                let lost = invariants::handoff_vote_on_startup_view(
+                    &recordings,
+                    Epoch::new(EPOCH),
+                    term_length,
+                    input.handoff,
+                    startup,
+                );
+                (
+                    after,
+                    invariants::term_leaders(
+                        &reporter_only,
+                        elector(),
+                        Epoch::new(EPOCH),
+                        term_length,
+                    ),
+                    [Some(startup), lost].into_iter().flatten().collect(),
+                    invariants::lowest_finalized_view(&reporter_only),
+                    invariants::nullified_views(&reporter_only),
+                )
+            });
             let reporter_states = (state_coverage || collect_audit)
                 .then(|| state_cov::encode_reporter_states(&reporter_only, config.n as usize));
             if state_coverage {
@@ -1537,10 +1763,26 @@ fn run_standard_once_with<P: simplex::Simplex>(
             });
             let states = invariants::extract(reporter_only, config.n as usize);
             invariants::check::<P>(config, term_length, input.optimistic_views, states);
+            if let Some((after, leaders, exempt, finalized, nullified)) = terms {
+                invariants::check_honest_terms_finalize(
+                    term_length,
+                    after,
+                    &leaders,
+                    &(0..config.faults as usize).collect(),
+                    matches!(input.handoff, Handoff::Vote(())),
+                    &exempt,
+                    finalized,
+                    &nullified,
+                );
+            }
             audit
         } else {
             None
         };
+        if config.is_valid() {
+            let byzantine = (0..config.faults as usize).collect();
+            check_honest_blocks(&oracle, &participants, &byzantine).await;
+        }
         check_state_bounds::<P, _>(
             &context,
             config,
@@ -1688,6 +1930,8 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 healed.clone(),
             );
         }
+        #[cfg(test)]
+        tests::withhold_honest_blocks(&relay, &participants, input.configuration.faults);
         let mut reporters = Vec::new();
         let config = input.configuration;
         let term_length = P::effective_term_length(input.term_length);
@@ -1897,6 +2141,10 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             }
             None => (None, None),
         };
+        // The sync point of a run whose honest applications always certify and
+        // whose honest nodes receive every message, with no clog or slow link
+        // backlog past the heal.
+        let mut honest_terms_after = None;
         if let Some(target) = target {
             #[cfg(test)]
             let target = tests::unreachable_or(target);
@@ -1921,6 +2169,22 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
                 &mut reporters,
             )
             .await;
+            if notarize_omission.is_none()
+                && config.faults == 0
+                && !clog::clogged_run()
+                && !slow::slowed_run()
+                && matches!(input.certify, CertifyChoice::Always)
+            {
+                honest_terms_after = wait_honest_terms(
+                    &context,
+                    &participants,
+                    &mut reporters,
+                    |r| r.inner().clone(),
+                    &(0..config.faults as usize).collect(),
+                    term_length,
+                )
+                .await;
+            }
         } else {
             let omitted_validator = notarize_omission
                 .as_ref()
@@ -1997,8 +2261,14 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
         // Without a participant running Byzantine code, as when the faulty slot
         // runs a normal engine under rejected certification (see the spawn
         // above), every report must be valid.
+        #[cfg(test)]
+        if let Some(observer) = observers.first_mut() {
+            let mut forged = context.child("forged");
+            tests::forge_observer_accusation::<P, _>(&mut forged, observer);
+        }
         if byzantine.is_empty() {
             invariants::check_no_invalid_reports(&summary_reporters);
+            invariants::check_no_invalid_reports(&observers);
         }
         invariants::check_recorded_vote_invariants_with_observers(
             &byzantine,
@@ -2016,6 +2286,31 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             input.optimistic_views,
             reporter_only.as_slice(),
         );
+        if let Some(after) = honest_terms_after {
+            let startup = startup_view(term_length);
+            let lost = invariants::handoff_vote_on_startup_view(
+                &reporter_only,
+                Epoch::new(EPOCH),
+                term_length,
+                input.handoff,
+                startup,
+            );
+            invariants::check_honest_terms_finalize(
+                term_length,
+                after,
+                &invariants::term_leaders(
+                    &summary_reporters,
+                    P::elector(term_length, input.optimistic_views),
+                    Epoch::new(EPOCH),
+                    term_length,
+                ),
+                &(0..config.faults as usize).collect(),
+                matches!(input.handoff, Handoff::Vote(())),
+                &[Some(startup), lost].into_iter().flatten().collect(),
+                invariants::lowest_finalized_view(&summary_reporters),
+                &invariants::nullified_views(&summary_reporters),
+            );
+        }
         // A recovery the victim leaves pending is a progress property, which a
         // continuation does not check.
         if let Some(index) = omitted_reporter.filter(|_| runner.is_none()) {
@@ -2036,6 +2331,7 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             auditor: context.auditor().state(),
             end: context.current().epoch(),
         };
+        check_honest_blocks(&oracle, &participants, &byzantine).await;
         check_state_bounds::<P, _>(
             &context,
             config,
@@ -2144,6 +2440,9 @@ struct MockTwinsBackend<P: simplex::Simplex> {
     /// The storage-copy composition of the copied identity; `None` runs the
     /// ordinary campaign.
     copy: Option<storage_copy::Setup<P>>,
+    /// The participants that are not honest, as the end checks of a valid
+    /// configuration judged them; `None` until then.
+    judged_byzantine: Option<HashSet<usize>>,
     _marker: std::marker::PhantomData<fn() -> P>,
 }
 
@@ -2185,6 +2484,7 @@ impl<P: simplex::Simplex> MockTwinsBackend<P> {
             plan,
             terms: false,
             copy: None,
+            judged_byzantine: None,
             _marker: std::marker::PhantomData,
         }
     }
@@ -2991,6 +3291,16 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
         );
     }
 
+    async fn check_blocks(
+        &mut self,
+        oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+        participants: &[PublicKeyOf<P>],
+    ) {
+        if let Some(byzantine) = self.judged_byzantine.take() {
+            check_honest_blocks(oracle, participants, &byzantine).await;
+        }
+    }
+
     fn install_taps(
         &mut self,
         state: &mut Self::State,
@@ -3037,6 +3347,7 @@ impl<P: simplex::Simplex> TwinsBackend<P> for MockTwinsBackend<P> {
             Some(copy) => copy.end(&topology.compromised),
             None => topology.compromised.clone(),
         };
+        self.judged_byzantine = Some(byzantine.clone());
         if let Some(log) = &self.hb_log {
             let summary = log.summary();
             let mut tokens = summary.tokens();
@@ -3891,6 +4202,130 @@ mod tests {
         /// Each fault summary printed on this thread, in order.
         pub(super) static FAULT_SUMMARIES: std::cell::RefCell<Vec<String>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        /// Makes the honest-term tails of the runs on this thread wait for a
+        /// view no run reaches, as a run whose nodes stop finalizing after the
+        /// sync point without a nullification.
+        pub(super) static TAIL_UNREACHABLE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Makes the next audited run on this thread report an unverifiable
+        /// accusation through its first observer, the faulty slot's normal engine.
+        pub(super) static FORGED_OBSERVER_ACCUSATION: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Makes the next standard or audited run on this thread deliver no block
+        /// of its first honest participant to another participant.
+        pub(super) static WITHHOLD_HONEST_BLOCKS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Makes the next standard run on this thread send one malformed vote from
+        /// its second honest participant to its first.
+        pub(super) static MALFORMED_HONEST_VOTE: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Makes the next [`check_honest_blocks`] on this thread first block the
+        /// second honest participant by the first, as their engines' blockers would.
+        pub(super) static PLANT_HONEST_BLOCK: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+
+    /// Reports a conflicting notarize signed under another namespace through
+    /// `observer`, once, when [`FORGED_OBSERVER_ACCUSATION`] is set.
+    pub(super) fn forge_observer_accusation<P, R>(
+        context: &mut deterministic::Context,
+        observer: &mut R,
+    ) where
+        P: simplex::Simplex,
+        R: commonware_consensus::Reporter<
+                Activity = commonware_consensus::simplex::types::Activity<P::Scheme, Sha256Digest>,
+            >,
+    {
+        if FORGED_OBSERVER_ACCUSATION.take() {
+            forge_accusation::<P, R>(context, observer, 1);
+        }
+    }
+
+    /// Reports through `reporter` a conflicting notarize naming `signer`, signed
+    /// under another namespace, so the reporter cannot verify it.
+    pub(crate) fn forge_accusation<P, R>(
+        context: &mut deterministic::Context,
+        reporter: &mut R,
+        signer: usize,
+    ) where
+        P: simplex::Simplex,
+        R: commonware_consensus::Reporter<
+                Activity = commonware_consensus::simplex::types::Activity<P::Scheme, Sha256Digest>,
+            >,
+    {
+        use commonware_consensus::{
+            simplex::types::{Activity, ConflictingNotarize, Notarize, Proposal},
+            types::Round,
+        };
+        let (_, forged) = P::setup(context, b"forged", 4);
+        let proposal = |byte| {
+            Proposal::new(
+                Round::new(Epoch::new(EPOCH), View::new(5)),
+                View::new(4),
+                Sha256Digest::from([byte; 32]),
+            )
+        };
+        let fault = ConflictingNotarize::new(
+            Notarize::sign(&forged[signer], proposal(0xA)).unwrap(),
+            Notarize::sign(&forged[signer], proposal(0xB)).unwrap(),
+        );
+        let _ = reporter.report(Activity::ConflictingNotarize(fault));
+    }
+
+    /// Places the filter of [`WITHHOLD_HONEST_BLOCKS`], once.
+    pub(super) fn withhold_honest_blocks<K: PublicKey>(
+        relay: &block_relay::Relay<K>,
+        participants: &[K],
+        faults: u32,
+    ) {
+        if WITHHOLD_HONEST_BLOCKS.take() {
+            let leader = participants[faults as usize].clone();
+            relay.set_filter(move |sender, _, recipient, _, _, _| {
+                sender != &leader || recipient == &leader
+            });
+        }
+    }
+
+    /// Places the block of [`PLANT_HONEST_BLOCK`], once: the lowest participant
+    /// index not in `byzantine` blocks the next such index.
+    pub(super) fn plant_block<K: PublicKey>(
+        oracle: &Oracle<K, deterministic::Context>,
+        participants: &[K],
+        byzantine: &HashSet<usize>,
+    ) {
+        if !PLANT_HONEST_BLOCK.take() {
+            return;
+        }
+        let mut honest = (0..participants.len()).filter(|index| !byzantine.contains(index));
+        let (by, of) = (honest.next(), honest.next());
+        let (Some(by), Some(of)) = (by, of) else {
+            return;
+        };
+        let mut control = oracle.control(participants[by].clone());
+        #[allow(clippy::disallowed_methods, reason = "a planted fault")]
+        let _ = commonware_p2p::Blocker::block(&mut control, participants[of].clone());
+    }
+
+    /// The panic message of `run` with [`PLANT_HONEST_BLOCK`] set.
+    fn planted_block_failure(run: impl FnOnce()) -> String {
+        PLANT_HONEST_BLOCK.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(run));
+        PLANT_HONEST_BLOCK.set(false);
+        let payload = result.expect_err("a run with a planted block of an honest peer must panic");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The tail target of [`wait_honest_terms`], or one no run reaches while
+    /// [`TAIL_UNREACHABLE`] is set.
+    pub(super) fn tail_unreachable_or(target: u64) -> u64 {
+        if TAIL_UNREACHABLE.get() {
+            u64::MAX
+        } else {
+            target
+        }
     }
 
     /// `target`, or one no run reaches while [`UNREACHABLE`] is set.
@@ -4315,6 +4750,131 @@ mod tests {
     fn connected_stall_panics_before_the_runtime_timeout() {
         UNREACHABLE.set(true);
         standard(test_input(SEED, MAX_REQUIRED_CONTAINERS, TermLength::ONE));
+    }
+
+    /// A live control of the honest-block check of the standard driver, end to
+    /// end: in a run with a Byzantine participant, an honest engine receives a
+    /// malformed vote from an honest peer and blocks it through its own blocker.
+    #[test]
+    fn an_honest_block_fails_a_byzantine_standard_run() {
+        MALFORMED_HONEST_VOTE.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            standard(test_input(SEED, MIN_REQUIRED_CONTAINERS, TermLength::ONE))
+        }));
+        MALFORMED_HONEST_VOTE.set(false);
+        let payload = result.expect_err("a run with a block of an honest peer must panic");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(message.starts_with(invariants::HONEST_BLOCK), "{message}");
+    }
+
+    /// A live control of the honest-block check of the audited driver.
+    #[test]
+    fn an_honest_block_fails_an_audited_run() {
+        let message = planted_block_failure(|| {
+            let _ = run_audited_standard_once::<simplex::SimplexCertificateMock>(FuzzInput {
+                configuration: N4F1C3,
+                ..audit_input()
+            });
+        });
+        assert!(message.starts_with(invariants::HONEST_BLOCK), "{message}");
+    }
+
+    /// Runs `run` with the blocks of the first honest participant withheld from
+    /// every peer, so the peers cannot verify its proposals and its terms time
+    /// out, and returns its panic message.
+    fn withheld_blocks_failure(run: impl FnOnce()) -> String {
+        WITHHOLD_HONEST_BLOCKS.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(run));
+        WITHHOLD_HONEST_BLOCKS.set(false);
+        let payload = result.expect_err("a run whose honest-led terms time out must panic");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// A live control of the honest-term check of the standard driver: an
+    /// all-honest run cut until GST.
+    #[test]
+    fn withheld_honest_blocks_fail_the_honest_term_check() {
+        let message = withheld_blocks_failure(|| {
+            standard(FuzzInput {
+                configuration: N4F0C4,
+                partition: Partition::Static(SetPartition::n4(5)),
+                ..test_input(SEED, MAX_REQUIRED_CONTAINERS, TermLength::ONE)
+            })
+        });
+        assert!(message.starts_with(invariants::HONEST_TERM), "{message}");
+    }
+
+    /// A live control of the honest-term tail: after the sync point of an
+    /// all-honest run cut until GST, its nodes do not reach the tail target,
+    /// and nothing is nullified.
+    #[test]
+    fn a_stall_after_the_sync_point_fails_the_honest_term_check() {
+        TAIL_UNREACHABLE.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            standard(FuzzInput {
+                configuration: N4F0C4,
+                partition: Partition::Static(SetPartition::n4(5)),
+                ..test_input(SEED, MAX_REQUIRED_CONTAINERS, TermLength::ONE)
+            })
+        }));
+        TAIL_UNREACHABLE.set(false);
+        let payload = result.expect_err("a run that stalls after its sync point must panic");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(message.starts_with(invariants::HONEST_TERM), "{message}");
+    }
+
+    /// The same control with terms of five views.
+    #[test]
+    fn withheld_honest_blocks_fail_a_multi_view_term() {
+        let message = withheld_blocks_failure(|| {
+            standard(FuzzInput {
+                configuration: N4F0C4,
+                partition: Partition::Static(SetPartition::n4(5)),
+                ..test_input(SEED, MAX_REQUIRED_CONTAINERS, TermLength::new(NZU32!(5)))
+            })
+        });
+        assert!(message.starts_with(invariants::HONEST_TERM), "{message}");
+    }
+
+    /// A live control of the honest-term check of the audited driver: an
+    /// all-honest run cut until GST.
+    #[test]
+    fn withheld_honest_blocks_fail_an_audited_run() {
+        let message = withheld_blocks_failure(|| {
+            let _ = run_audited_standard_once::<simplex::SimplexCertificateMock>(FuzzInput {
+                partition: Partition::Static(SetPartition::n4(5)),
+                required_containers: MAX_REQUIRED_CONTAINERS,
+                ..audit_input()
+            });
+        });
+        assert!(message.starts_with(invariants::HONEST_TERM), "{message}");
+    }
+
+    /// A live control of the honest-block check of the Twins driver: one honest
+    /// participant blocks another in a campaign.
+    #[test]
+    fn an_honest_block_fails_a_twins_campaign() {
+        let message = planted_block_failure(|| {
+            run_twins::<simplex::SimplexCertificateMock>(
+                test_input(SEED, MIN_REQUIRED_CONTAINERS, TermLength::ONE),
+                TwinsRole::Campaign,
+                false,
+                false,
+                false,
+                None,
+                None,
+            );
+        });
+        assert!(message.starts_with(invariants::HONEST_BLOCK), "{message}");
     }
 
     /// A Twins campaign whose honest nodes cannot reach their post-prefix count
@@ -5155,6 +5715,31 @@ mod tests {
         let (valid, rejected) = run_audited_standard_once::<simplex::SimplexCertificateMock>(input);
         assert!(valid, "audit run was not checked");
         assert!(rejected, "audit run did not reach false certification");
+    }
+
+    /// A live control of the invalid-report check of the audited rejection run's
+    /// faulty slot: its normal engine's reporter holds an unverifiable
+    /// accusation.
+    #[test]
+    fn an_unverifiable_accusation_fails_the_rejection_observer() {
+        let mut input = audit_input();
+        input.configuration = N4F1C3;
+        input.required_containers = 4;
+        input.certify = CertifyChoice::RejectView { view: View::new(3) };
+        FORGED_OBSERVER_ACCUSATION.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            run_audited_standard_once::<simplex::SimplexCertificateMock>(input)
+        }));
+        FORGED_OBSERVER_ACCUSATION.set(false);
+        let payload = result.expect_err("an unverifiable accusation must fail the run");
+        let message = payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            message.starts_with("assertion `left == right` failed: invalid votes detected"),
+            "{message}"
+        );
     }
 
     #[test]

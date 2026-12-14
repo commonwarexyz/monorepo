@@ -13,6 +13,7 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     Configuration, FUZZ_LOG_ENV, JournaledVotes, bounds,
     durability::{ReportedArtifacts, check_reported_durable},
+    reach,
     simplex::Simplex,
     simplex_audit::{AutomatonEvent, Completion, Event, RecordingReporter, summaries},
     types::{Finalization, Notarization, Nullification, ReplicaState},
@@ -728,6 +729,7 @@ pub fn check_recorded_vote_invariants<E, S, L>(
         &summaries(recorders),
     );
     check_correct_exact_proposals(recorders, &(0..faults).collect());
+    check_no_honest_accusations(recorders, &(0..faults).collect(), &HashSet::new());
 }
 
 /// [`check_recorded_vote_invariants`] with an explicit set of Byzantine
@@ -799,6 +801,85 @@ pub fn check_recorded_vote_invariants_with_observers<E, S, L>(
         &reporters,
     );
     check_correct_exact_proposals(recorders, byzantine);
+    check_no_honest_accusations(recorders, byzantine, &HashSet::new());
+}
+
+/// [`check_recorded_vote_invariants_with_byzantine`] for a run whose harness may
+/// corrupt the packets of the participants in `corrupted` (a corrupt packet
+/// fault): an unverifiable fault report naming one of them is not judged (see
+/// [`check_no_honest_accusations`]); everything else is judged as there.
+#[allow(clippy::too_many_arguments)]
+pub fn check_recorded_vote_invariants_with_corrupted<E, S, L>(
+    byzantine: &HashSet<usize>,
+    corrupted: &HashSet<usize>,
+    elector: L,
+    epoch: Epoch,
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+    handoff: Handoff<()>,
+    recorders: &[RecordingReporter<E, S, L, Sha256Digest>],
+) where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    check_vote_invariants_with_byzantine(
+        byzantine,
+        elector,
+        epoch,
+        term_length,
+        optimistic_views,
+        handoff,
+        &summaries(recorders),
+    );
+    check_correct_exact_proposals(recorders, byzantine);
+    check_no_honest_accusations(recorders, byzantine, corrupted);
+}
+
+/// The start of the failure message of [`check_no_honest_accusations`].
+pub const HONEST_ACCUSE: &str = "HONEST-ACCUSE violated";
+
+/// Invariant: no_accusations_of_correct_signers
+/// No recorder holds a fault report (`ConflictingNotarize`,
+/// `ConflictingFinalize`, `NullifyFinalize`) naming a signer outside
+/// `byzantine`, valid or not, except an unverifiable one naming a signer in
+/// `corrupted`: the harness may corrupt that signer's packets, and a corrupted
+/// vote that still decodes can pair with its next honest vote into such a
+/// report. `no_fault_evidence_against_correct_signers`
+/// judges only the reports the reporter verified and kept; an unverifiable one
+/// is counted as an invalid vote, and that count is not judged under a
+/// Byzantine plan.
+///
+/// Source: the batcher reports a fault only for a vote whose signer is the
+/// authenticated sender (`batcher::Round::add_network`), and an honest node
+/// signs one vote of each kind per view, so no report can name it.
+pub fn check_no_honest_accusations<E, S, L>(
+    recorders: &[RecordingReporter<E, S, L, Sha256Digest>],
+    byzantine: &HashSet<usize>,
+    corrupted: &HashSet<usize>,
+) where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    for (index, recorder) in recorders.iter().enumerate() {
+        for recorded in recorder.audit().events() {
+            let Event::Activity { valid, activity } = recorded.event else {
+                continue;
+            };
+            let signer = match &activity {
+                Activity::ConflictingNotarize(fault) => fault.signer(),
+                Activity::ConflictingFinalize(fault) => fault.signer(),
+                Activity::NullifyFinalize(fault) => fault.signer(),
+                _ => continue,
+            };
+            let signer = usize::from(signer);
+            assert!(
+                byzantine.contains(&signer) || (!valid && corrupted.contains(&signer)),
+                "{HONEST_ACCUSE}: recorder {index} holds a fault report (valid: {valid}) naming correct signer {signer}",
+            );
+        }
+    }
 }
 
 /// [`check_exact_proposals`] for every participant whose index is not in
@@ -1090,6 +1171,321 @@ where
             views
         })
         .collect()
+}
+
+/// The start of the failure message of [`check_no_honest_blocks`].
+pub const HONEST_BLOCK: &str = "HONEST-BLOCK violated";
+
+/// Label a run of [`check_no_honest_blocks`] counts under ([`reach`]).
+pub const HONEST_BLOCKS_CHECKED: &str = "honest_blocks_checked";
+
+/// Label each pair [`check_no_honest_blocks`] sees of an honest participant
+/// blocking a Byzantine one counts under ([`reach`]).
+pub const BYZANTINE_BLOCKED: &str = "byzantine_blocked";
+
+/// Invariant: no_honest_blocks
+/// No honest participant blocks another honest participant through the p2p
+/// blocker. `blocked` holds the network's (blocker, blocked) pairs as
+/// participant indices, and `byzantine` the indices of the participants that
+/// are not honest; a pair whose blocker or blocked participant is in
+/// `byzantine` is not judged. Neither is a block of a participant in
+/// `corrupted`, whose packets the harness may corrupt; a block by it is.
+///
+/// Source: a Simplex engine blocks only the sender of a message it rejects
+/// (an unknown or mismatched signer, a bad signature, conflicting or
+/// contradicting votes, a decoding or epoch error, an invalid certificate,
+/// invalid resolver data) or the signer of verified equivocation evidence. The
+/// simulated network authenticates every sender, and an honest participant
+/// sends only messages it signed or verified, so whatever the Byzantine
+/// participants send, a block of an honest participant blames it falsely.
+///
+/// Panics with `HONEST-BLOCK violated: participant {blocker} blocked honest
+/// participant {blocked}` on the first judged pair, in the order of `blocked`.
+pub fn check_no_honest_blocks(
+    byzantine: &HashSet<usize>,
+    corrupted: &HashSet<usize>,
+    blocked: &[(usize, usize)],
+) {
+    reach::record(HONEST_BLOCKS_CHECKED);
+    for (blocker, blocked) in blocked {
+        if !byzantine.contains(blocker) && byzantine.contains(blocked) {
+            reach::record(BYZANTINE_BLOCKED);
+        }
+    }
+    if let Some((blocker, blocked)) = blocked.iter().find(|(blocker, blocked)| {
+        !byzantine.contains(blocker) && !byzantine.contains(blocked) && !corrupted.contains(blocked)
+    }) {
+        panic!("{HONEST_BLOCK}: participant {blocker} blocked honest participant {blocked}");
+    }
+}
+
+/// The start of the failure message of [`check_honest_terms_finalize`].
+pub const HONEST_TERM: &str = "HONEST-TERM violated";
+
+/// Label each term [`check_honest_terms_finalize`] judges counts under ([`reach`]).
+pub const HONEST_TERM_JUDGED: &str = "honest_term_judged";
+
+/// The leader of each term start that `reporters` recorded, as a participant
+/// index: from the certificates each reporter observed (the first reporter that
+/// recorded a view wins; conflicts are judged by
+/// `certificate_derived_leader_agreement`), and for view 1, which no
+/// certificate unlocks, from `elector` at `epoch`.
+pub fn term_leaders<E, S, L>(
+    reporters: &[Reporter<E, S, L, Sha256Digest>],
+    elector: L,
+    epoch: Epoch,
+    term_length: TermLength,
+) -> BTreeMap<u64, usize>
+where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    let mut leaders = BTreeMap::new();
+    let Some(first) = reporters.first() else {
+        return leaders;
+    };
+    let elected = elector.build(&first.participants).elect(
+        Round::new(epoch, View::new(1)),
+        <L::Elector as ElectorInstance<S>>::Mode::input(None),
+    );
+    leaders.insert(1, usize::from(elected));
+    for reporter in reporters {
+        for (view, leader) in reporter.leaders.lock().iter() {
+            let view = view.get();
+            if view == 0 || (view - 1) % term_length.get() != 0 {
+                continue;
+            }
+            if let Some(index) = reporter.participants.index(leader) {
+                leaders.entry(view).or_insert(usize::from(index));
+            }
+        }
+    }
+    leaders
+}
+
+/// The lowest of the highest views `reporters` hold a finalization for, or 0
+/// when a reporter holds none.
+pub fn lowest_finalized_view<E, S, L>(reporters: &[Reporter<E, S, L, Sha256Digest>]) -> u64
+where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    reporters
+        .iter()
+        .map(|reporter| {
+            reporter
+                .finalizations
+                .lock()
+                .keys()
+                .map(|view| view.get())
+                .max()
+                .unwrap_or(0)
+        })
+        .min()
+        .unwrap_or(0)
+}
+
+/// The highest view any of `reporters` holds a notarization, nullification or
+/// finalization of, or 0 when they hold none.
+pub fn certificate_frontier<E, S, L>(reporters: &[Reporter<E, S, L, Sha256Digest>]) -> u64
+where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    reporters
+        .iter()
+        .flat_map(|reporter| {
+            [
+                reporter.notarizations.lock().keys().max().copied(),
+                reporter.nullifications.lock().keys().max().copied(),
+                reporter.finalizations.lock().keys().max().copied(),
+            ]
+        })
+        .flatten()
+        .map(|view| view.get())
+        .max()
+        .unwrap_or(0)
+}
+
+/// The highest view any of `reporters` holds a notarize, nullify or finalize
+/// vote of, or 0 when they hold none.
+pub fn vote_frontier<E, S, L>(reporters: &[Reporter<E, S, L, Sha256Digest>]) -> u64
+where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    reporters
+        .iter()
+        .flat_map(|reporter| {
+            [
+                reporter.notarizes.lock().keys().max().copied(),
+                reporter.nullifies.lock().keys().max().copied(),
+                reporter.finalizes.lock().keys().max().copied(),
+            ]
+        })
+        .flatten()
+        .map(|view| view.get())
+        .max()
+        .unwrap_or(0)
+}
+
+/// A summary reporter paired with the index of the participant it belongs to.
+pub type OwnedReporter<E, S, L> = (usize, Reporter<E, S, L, Sha256Digest>);
+
+/// Whether the reporter of every honest participant (`reporters` pairs each
+/// reporter with its participant's index; the indices in `byzantine` are not
+/// honest) holds a notarize or finalize vote of every other honest participant
+/// for a view above `view`. A nullify does not count: a node votes it on a
+/// timeout, without its application, so it does not show that the node keeps
+/// up.
+pub fn heard_after<E, S, L>(
+    reporters: &[OwnedReporter<E, S, L>],
+    byzantine: &HashSet<usize>,
+    view: u64,
+) -> bool
+where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    let honest = || {
+        reporters
+            .iter()
+            .map(|(index, _)| *index)
+            .filter(|index| !byzantine.contains(index))
+    };
+    reporters
+        .iter()
+        .filter(|(owner, _)| !byzantine.contains(owner))
+        .all(|(owner, reporter)| {
+            let mut heard = HashSet::new();
+            let mut hear = |signers: &HashSet<S::PublicKey>| {
+                heard.extend(
+                    signers
+                        .iter()
+                        .filter_map(|signer| reporter.participants.index(signer))
+                        .map(usize::from),
+                );
+            };
+            for (_, by_payload) in reporter
+                .notarizes
+                .lock()
+                .iter()
+                .filter(|(v, _)| v.get() > view)
+            {
+                by_payload.values().for_each(&mut hear);
+            }
+            for (_, by_payload) in reporter
+                .finalizes
+                .lock()
+                .iter()
+                .filter(|(v, _)| v.get() > view)
+            {
+                by_payload.values().for_each(&mut hear);
+            }
+            honest().all(|index| index == *owner || heard.contains(&index))
+        })
+}
+
+/// Invariant: honest_terms_finalize
+/// After the sync point of a run, every term led by an honest participant
+/// finalizes: no honest reporter holds a nullification of any of its views.
+///
+/// The sync point comes after the run's progress gate is met (every honest node
+/// has finalized its target, on a network with no fault left: after GST, or from
+/// the start of a connected run). It is the first moment after the gate at
+/// which every honest node holds a notarize or finalize of every other honest
+/// node for a view above every certificate and vote any reporter held at the
+/// gate (see [`heard_after`], [`certificate_frontier`] and [`vote_frontier`]).
+/// Such a vote was cast at or after the gate, so its signer's application had
+/// worked through every earlier request, and every honest receiver recorded
+/// the signer as active for its skip timeout. From then on each honest node
+/// receives every later certificate within one link delay, since an honest node
+/// broadcasts each certificate it first holds. The gate alone gives none of
+/// this: a node healed at GST can finalize its target from certificates alone,
+/// send nothing, and have its first view as leader skipped for inactivity, a
+/// nullification the protocol accepts. `after` is one term past every
+/// certificate and vote any reporter holds at the sync point.
+///
+/// Drivers judge only runs with no Byzantine participant. With one, Simplex
+/// does not promise this: a Byzantine node that votes can let an honest leader
+/// and one honest peer run ahead of a third honest node, beyond the vote window
+/// that node's batcher admits (it is sized for a leader that still depends on
+/// that node's votes). The third node then drops the leader's one-shot
+/// notarize, and when the Byzantine node stops voting, the leader's view has no
+/// quorum and is nullified on a correct run.
+///
+/// Judged terms: a term `s..=s + term_length - 1` (`s` a term start in `leaders`,
+/// `s > after`) whose leader is honest (not in `byzantine`) and that is not in
+/// `exempt` (term starts a documented cause may lose). A nullification of any
+/// of its views fails the check, whether or not the run passed the term; a term
+/// the run passed (every honest reporter has finalized a view at or above its
+/// last view, `finalized`, see [`lowest_finalized_view`]) and that holds no
+/// nullification is also in the finalized chain. With `handoff_vote`, a term
+/// whose previous term is not judged (it starts at or below `after`, is
+/// exempt, or has a Byzantine or unknown leader) is not judged either: its
+/// leader voted for its term-start proposal before the outgoing term's last view
+/// certified, and an outgoing term that loses that view strands the vote, so
+/// the term times out (see "Pipelined Handoff" in the Simplex docs).
+///
+/// Source: a nullification covering view `v` forms only if `f+1` honest
+/// participants vote `nullify` at one view of `v`'s term prefix, and an honest
+/// participant votes `nullify` only on a timeout or a local failure
+/// ("Forced Inclusion" in the Simplex docs). With every participant honest,
+/// correct applications that always certify, and nodes that all passed the gate
+/// on loss-free links far below the timeouts, no such trigger fires: the honest
+/// votes alone reach every quorum, and every certificate an honest node builds
+/// reaches the others within one link delay. A judged term that is not
+/// nullified and that every honest reporter passed with a finalization is in
+/// the finalized chain:
+/// inside a term each view's parent is the view before it, and only a
+/// nullification lets a later proposal skip a view.
+///
+/// `nullified` holds one list per honest reporter, as [`nullified_views`] gives.
+/// Panics with `HONEST-TERM violated: reporter {index} holds a nullification of
+/// view {view} of term {s}..={e} led by honest participant {leader}`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_honest_terms_finalize(
+    term_length: TermLength,
+    after: u64,
+    leaders: &BTreeMap<u64, usize>,
+    byzantine: &HashSet<usize>,
+    handoff_vote: bool,
+    exempt: &BTreeSet<u64>,
+    finalized: u64,
+    nullified: &[Vec<u64>],
+) {
+    let length = term_length.get();
+    for (&start, leader) in leaders.range(after.saturating_add(1)..) {
+        let end = start + length - 1;
+        if byzantine.contains(leader) || exempt.contains(&start) {
+            continue;
+        }
+        if handoff_vote
+            && start > length
+            && (start - length <= after
+                || exempt.contains(&(start - length))
+                || leaders
+                    .get(&(start - length))
+                    .is_none_or(|previous| byzantine.contains(previous)))
+        {
+            continue;
+        }
+        for (index, views) in nullified.iter().enumerate() {
+            if let Some(view) = views.iter().find(|view| (start..=end).contains(*view)) {
+                panic!(
+                    "{HONEST_TERM}: reporter {index} holds a nullification of view {view} of term {start}..={end} led by honest participant {leader}"
+                );
+            }
+        }
+        if end <= finalized {
+            reach::record(HONEST_TERM_JUDGED);
+        }
+    }
 }
 
 /// No nullification certificate in a quiet run, except for `startup_view`:
@@ -3656,6 +4052,264 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocks_that_name_a_byzantine_participant_return() {
+        let byzantine = HashSet::from([0]);
+        check_no_honest_blocks(&byzantine, &HashSet::new(), &[]);
+        check_no_honest_blocks(&byzantine, &HashSet::new(), &[(1, 0), (2, 0), (0, 3)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "HONEST-BLOCK violated: participant 2 blocked honest participant 3")]
+    fn a_block_of_an_honest_participant_by_an_honest_one_panics() {
+        check_no_honest_blocks(&HashSet::from([0]), &HashSet::new(), &[(1, 0), (2, 3)]);
+    }
+
+    #[test]
+    fn blocks_of_a_corrupted_participant_return() {
+        check_no_honest_blocks(&HashSet::new(), &HashSet::from([0]), &[(1, 0), (3, 0)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "HONEST-BLOCK violated: participant 0 blocked honest participant 1")]
+    fn a_block_by_a_corrupted_honest_participant_panics() {
+        check_no_honest_blocks(&HashSet::new(), &HashSet::from([0]), &[(1, 0), (0, 1)]);
+    }
+
+    /// Terms of two views led in turn by participants 0 (Byzantine) to 3.
+    fn two_view_terms() -> (TermLength, BTreeMap<u64, usize>, HashSet<usize>) {
+        let leaders = (0..8)
+            .map(|term| (1 + 2 * term, (term % 4) as usize))
+            .collect();
+        (
+            TermLength::new(commonware_utils::NZU32!(2)),
+            leaders,
+            HashSet::from([0]),
+        )
+    }
+
+    /// A recorder of participant 0 that was handed a conflicting notarize naming
+    /// `signer`, verifiable when `valid`, else signed under another namespace.
+    fn accusation(
+        signer: usize,
+        valid: bool,
+    ) -> RecordingReporter<TestRng, MockScheme, RoundRobin, Sha256Digest> {
+        let (participants, schemes) = vote_fixture();
+        let forged =
+            cert_mock::fixture_with::<false, true, true, _>(&mut test_rng(), b"forged", N).schemes;
+        let signing = if valid { &schemes } else { &forged };
+        let mut recorder = vote_recorder(0, &participants, &schemes);
+        let fault = ConflictingNotarize::new(
+            Notarize::sign(&signing[signer], proposal(5, 4, 0xA)).unwrap(),
+            Notarize::sign(&signing[signer], proposal(5, 4, 0xB)).unwrap(),
+        );
+        recorder.report(Activity::ConflictingNotarize(fault));
+        assert_eq!(recorder.inner().faults.lock().is_empty(), !valid);
+        recorder
+    }
+
+    /// A recorder that was handed an unverifiable accusation of `signer`.
+    fn unverifiable_accusation(
+        signer: usize,
+    ) -> RecordingReporter<TestRng, MockScheme, RoundRobin, Sha256Digest> {
+        accusation(signer, false)
+    }
+
+    #[test]
+    fn accusations_of_byzantine_signers_return() {
+        check_no_honest_accusations(
+            &[unverifiable_accusation(1)],
+            &HashSet::from([1]),
+            &HashSet::new(),
+        );
+    }
+
+    #[test]
+    fn unverifiable_accusations_of_corrupted_signers_return() {
+        check_no_honest_accusations(
+            &[unverifiable_accusation(2)],
+            &HashSet::from([1]),
+            &HashSet::from([2]),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "HONEST-ACCUSE violated")]
+    fn a_valid_accusation_of_a_corrupted_signer_panics() {
+        check_no_honest_accusations(
+            &[accusation(2, true)],
+            &HashSet::from([1]),
+            &HashSet::from([2]),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "HONEST-ACCUSE violated")]
+    fn an_unverifiable_accusation_of_an_uncorrupted_signer_panics() {
+        check_no_honest_accusations(
+            &[unverifiable_accusation(2)],
+            &HashSet::from([1]),
+            &HashSet::from([3]),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "HONEST-ACCUSE violated")]
+    fn an_unverifiable_accusation_of_a_correct_signer_panics() {
+        check_recorded_votes(&HashSet::from([1]), &[unverifiable_accusation(2)]);
+    }
+
+    #[test]
+    fn honest_participants_are_heard_only_by_votes_above_the_view() {
+        let (participants, schemes) = vote_fixture();
+        let byzantine = HashSet::from([0]);
+        let reporters: Vec<_> = (1..4)
+            .map(|owner| (owner, vote_reporter(&participants, &schemes)))
+            .collect();
+        let signers = |indices: &[usize]| -> HashSet<_> {
+            indices.iter().map(|&i| participants[i].clone()).collect()
+        };
+        let notarize = |owner: usize, view: u64, indices: &[usize]| {
+            reporters[owner - 1].1.notarizes.lock().insert(
+                View::new(view),
+                HashMap::from([(digest(1), signers(indices))]),
+            );
+        };
+        // Reporter 3 heard participant 2 only at the view itself, and a nullify
+        // of participant 2 above it does not count.
+        notarize(1, 6, &[2, 3]);
+        notarize(2, 6, &[1, 3]);
+        notarize(3, 6, &[1]);
+        notarize(3, 5, &[2]);
+        reporters[2]
+            .1
+            .nullifies
+            .lock()
+            .insert(View::new(6), signers(&[2]));
+        assert!(!heard_after(&reporters, &byzantine, 5));
+        // A finalize of participant 2 above the view; the Byzantine participant
+        // is never needed.
+        reporters[2]
+            .1
+            .finalizes
+            .lock()
+            .insert(View::new(7), HashMap::from([(digest(1), signers(&[2]))]));
+        assert!(heard_after(&reporters, &byzantine, 5));
+        // Above view 6, only participant 2 is heard, by reporter 3.
+        assert!(!heard_after(&reporters, &byzantine, 6));
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "HONEST-TERM violated: reporter 1 holds a nullification of view 4 of term 3..=4 led by honest participant 1"
+    )]
+    fn a_nullified_honest_term_panics() {
+        let (length, leaders, byzantine) = two_view_terms();
+        let nullified = [vec![], vec![1, 4]];
+        check_honest_terms_finalize(
+            length,
+            0,
+            &leaders,
+            &byzantine,
+            false,
+            &BTreeSet::new(),
+            8,
+            &nullified,
+        );
+    }
+
+    #[test]
+    fn unjudged_terms_return() {
+        let (length, leaders, byzantine) = two_view_terms();
+        // Byzantine-led term 1..=2, and terms the run did not pass that hold no
+        // nullification.
+        check_honest_terms_finalize(
+            length,
+            0,
+            &leaders,
+            &byzantine,
+            false,
+            &BTreeSet::new(),
+            0,
+            &[vec![2]],
+        );
+        // A term at or below the sync point.
+        check_honest_terms_finalize(
+            length,
+            3,
+            &leaders,
+            &byzantine,
+            false,
+            &BTreeSet::new(),
+            8,
+            &[vec![3]],
+        );
+        // An exempt term start.
+        check_honest_terms_finalize(
+            length,
+            0,
+            &leaders,
+            &byzantine,
+            false,
+            &BTreeSet::from([3]),
+            8,
+            &[vec![3]],
+        );
+        // After a term at or below the sync point under a handoff vote.
+        check_honest_terms_finalize(
+            length,
+            3,
+            &leaders,
+            &byzantine,
+            true,
+            &BTreeSet::new(),
+            8,
+            &[vec![5]],
+        );
+        // After a Byzantine-led term under a handoff vote.
+        check_honest_terms_finalize(
+            length,
+            0,
+            &leaders,
+            &byzantine,
+            true,
+            &BTreeSet::new(),
+            16,
+            &[vec![3, 11]],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "HONEST-TERM violated: reporter 0 holds a nullification of view 11")]
+    fn a_nullification_of_a_term_the_run_did_not_pass_panics() {
+        check_honest_terms_finalize(
+            TermLength::ONE,
+            10,
+            &BTreeMap::from([(11, 1)]),
+            &HashSet::new(),
+            false,
+            &BTreeSet::new(),
+            10,
+            &[vec![11]],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "HONEST-TERM violated: reporter 0 holds a nullification of view 5")]
+    fn a_handoff_vote_after_an_honest_term_is_judged() {
+        let (length, leaders, byzantine) = two_view_terms();
+        check_honest_terms_finalize(
+            length,
+            0,
+            &leaders,
+            &byzantine,
+            true,
+            &BTreeSet::new(),
+            8,
+            &[vec![5]],
+        );
+    }
 
     #[test]
     #[should_panic(expected = "quiet run: reporter 1 observed nullifications at views [2]")]
