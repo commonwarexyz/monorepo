@@ -71,11 +71,8 @@ fn explicit_order(
         }
         let boundary = target[chain].min(proposed[chain]);
         for height in base[chain] + 1..=target[chain] {
-            let (pass, offset) = if height <= boundary {
-                (1, height - base[chain])
-            } else {
-                (2, height - boundary)
-            };
+            let pass = if height <= boundary { 1 } else { 2 };
+            let offset = height - base[chain];
             events.push(((pass, offset, chain), Some((chain, height))));
         }
         if let Some(settled) = settled {
@@ -83,7 +80,7 @@ fn explicit_order(
                 events.push(((1, boundary - base[chain] + 1, chain), None));
             }
             if !settled[chain] {
-                events.push(((2, target[chain] - boundary + 1, chain), None));
+                events.push(((2, target[chain] - base[chain] + 1, chain), None));
             }
         }
     }

@@ -47,7 +47,7 @@ struct Passes {
     payment: Coordinates,
     /// Pass A, offsets above `base` on ordinary chains only.
     positional: Coordinates,
-    /// Pass B, offsets above `boundary` on ordinary chains only.
+    /// Pass B, offsets above `base` strictly past the proposed tip.
     extension: Coordinates,
 }
 
@@ -85,15 +85,15 @@ impl Passes {
             } else {
                 payment.push(0);
                 positional.push(boundary - base);
-                extension.push(target - boundary);
+                extension.push(target - base);
             }
         }
         Ok(Self {
             base: heights,
             boundary: boundaries,
             payment: Coordinates::new(payment),
+            extension: Coordinates::after(extension, &positional),
             positional: Coordinates::new(positional),
-            extension: Coordinates::new(extension),
         })
     }
 
@@ -103,7 +103,6 @@ impl Passes {
         self.payment
             .maxima
             .iter()
-            .chain(&self.positional.maxima)
             .chain(&self.extension.maxima)
             .try_fold(0u64, |total, delta| total.checked_add(*delta))
             .ok_or(Error::Frontier)
@@ -124,24 +123,28 @@ impl Passes {
         let positional = truncate_at(&self.positional.maxima, short);
         let (extension, halt) = if positional.halted {
             let deferred = positional.kept != self.positional.maxima
-                || self.extension.maxima.iter().any(|&delta| delta > 0);
+                || self.extension.maxima != self.positional.maxima;
             (
-                vec![0; self.extension.maxima.len()],
+                positional.kept.clone(),
                 deferred.then_some(SweepHalt::Proposal),
             )
         } else {
-            let extension = truncate_at(
+            let mut extension = truncate_at(
                 &self.extension.maxima,
                 settled
                     .iter()
                     .enumerate()
                     .map(|(chain, settled)| !*settled && !lanes.payment(chain)),
             );
+            // A hole in pass B cannot retract a slot already emitted in pass A.
+            for (end, start) in extension.kept.iter_mut().zip(&positional.kept) {
+                *end = (*end).max(*start);
+            }
             let deferred = extension.kept != self.extension.maxima;
             (extension.kept, deferred.then_some(SweepHalt::Extension))
         };
         self.positional = Coordinates::new(positional.kept);
-        self.extension = Coordinates::new(extension);
+        self.extension = Coordinates::after(extension, &self.positional.maxima);
         halt
     }
 
@@ -154,21 +157,17 @@ impl Passes {
         }
         self.extension
             .next()
-            .map(|coordinate| slot_above(&self.boundary, target, coordinate))
+            .map(|coordinate| slot_above(&self.base, target, coordinate))
     }
 
     fn maxima(&self) -> Vec<Option<Height>> {
         let mut maxima = vec![None; self.base.len()];
         // A chain's slots lie in the payment pass alone or in the ordinary passes, and every
         // extension slot is above the positional slots on its chain.
-        for (floor, coordinates) in [
-            (&self.base, &self.payment),
-            (&self.base, &self.positional),
-            (&self.boundary, &self.extension),
-        ] {
+        for coordinates in [&self.payment, &self.positional, &self.extension] {
             for (chain, maximum) in coordinates.remaining_maxima() {
                 maxima[chain] = Some(Height::new(
-                    floor[chain]
+                    self.base[chain]
                         .checked_add(maximum)
                         .expect("offset is bounded by the target height"),
                 ));
@@ -352,6 +351,8 @@ struct Coordinate {
 struct Coordinates {
     maxima: Vec<u64>,
     active: Vec<usize>,
+    /// First offset and chain for delayed starts, largest first.
+    pending: Vec<(u64, usize)>,
     offset: u64,
     position: usize,
 }
@@ -366,7 +367,25 @@ impl Coordinates {
         Self {
             maxima,
             active,
+            pending: Vec::new(),
             offset: 1,
+            position: 0,
+        }
+    }
+
+    fn after(maxima: Vec<u64>, starts: &[u64]) -> Self {
+        let mut pending = Vec::new();
+        for (chain, (&start, &end)) in starts.iter().zip(&maxima).enumerate() {
+            if start < end {
+                pending.push((start + 1, chain));
+            }
+        }
+        pending.sort_unstable_by(|a, b| b.cmp(a));
+        Self {
+            maxima,
+            active: Vec::new(),
+            pending,
+            offset: 0,
             position: 0,
         }
     }
@@ -379,6 +398,11 @@ impl Coordinates {
                 let maximum = self.maxima[chain];
                 (maximum > self.offset || position >= self.position).then_some((chain, maximum))
             })
+            .chain(
+                self.pending
+                    .iter()
+                    .map(|&(_, chain)| (chain, self.maxima[chain])),
+            )
     }
 }
 
@@ -386,12 +410,10 @@ impl Iterator for Coordinates {
     type Item = Coordinate;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.active.is_empty() {
-            return None;
-        }
         if self.position == self.active.len() {
             let Some(offset) = self.offset.checked_add(1) else {
                 self.active.clear();
+                self.position = 0;
                 return None;
             };
             self.offset = offset;
@@ -399,7 +421,14 @@ impl Iterator for Coordinates {
             self.active
                 .retain(|chain| self.maxima[*chain] >= self.offset);
             if self.active.is_empty() {
-                return None;
+                self.offset = self.pending.last()?.0;
+            }
+            let previous = self.active.len();
+            while let Some((_, chain)) = self.pending.pop_if(|(start, _)| *start == self.offset) {
+                self.active.push(chain);
+            }
+            if previous != self.active.len() {
+                self.active.sort_unstable();
             }
         }
         let chain = self.active[self.position];
@@ -537,7 +566,7 @@ mod tests {
         let target = frontier(&[3, 2]);
         let stream = SlotStream::new(&base, &target, &heights(&[2, 1]), &Lanes::none()).unwrap();
         let forward = coordinates(stream);
-        assert_eq!(forward, vec![(0, 1), (1, 1), (0, 2), (0, 3), (1, 2)]);
+        assert_eq!(forward, vec![(0, 1), (1, 1), (0, 2), (1, 2), (0, 3)]);
 
         // A proposal beyond the target only pins what the target reaches.
         let stream = SlotStream::new(&base, &target, &heights(&[5, 1]), &Lanes::none()).unwrap();
@@ -1333,7 +1362,7 @@ mod tests {
                     .map(|chain| ordinary(chain, boundary[chain] - base[chain]))
                     .collect::<Vec<_>>();
                 let extension = (0..chains)
-                    .map(|chain| ordinary(chain, target_heights[chain] - boundary[chain]))
+                    .map(|chain| ordinary(chain, target_heights[chain] - base[chain]))
                     .collect::<Vec<_>>();
                 let base_tips = frontier(base);
                 let target_tips = frontier(&target_heights);
@@ -1342,7 +1371,12 @@ mod tests {
                 let never = vec![false; chains];
                 let mut expected_horizontal = reference_pass(base, &paid, &never).0;
                 expected_horizontal.extend(reference_pass(base, &positional, &never).0);
-                expected_horizontal.extend(reference_pass(&boundary, &extension, &never).0);
+                expected_horizontal.extend(
+                    reference_pass(base, &extension, &never)
+                        .0
+                        .into_iter()
+                        .filter(|&(i, h)| h > boundary[i]),
+                );
                 let horizontal_stream =
                     SlotStream::new(&base_tips, &target_tips, &proposed, &lanes).unwrap();
                 assert_remaining_maxima(horizontal_stream, chains, &expected_horizontal);
@@ -1357,13 +1391,14 @@ mod tests {
                     let unsettled = (0..chains)
                         .map(|chain| !payment[chain] && !settled[chain])
                         .collect::<Vec<_>>();
-                    expected_sweep.extend(reference_pass(&boundary, &extension, &unsettled).0);
+                    expected_sweep.extend(
+                        reference_pass(base, &extension, &unsettled)
+                            .0
+                            .into_iter()
+                            .filter(|&(i, h)| h > boundary[i]),
+                    );
                 }
-                let total = paid
-                    .iter()
-                    .chain(&positional)
-                    .chain(&extension)
-                    .sum::<u64>();
+                let total = paid.iter().chain(&extension).sum::<u64>();
                 let sweep_stream =
                     FinalSweep::new(&base_tips, target_tips, &proposed, settled.to_vec(), &lanes)
                         .unwrap();
