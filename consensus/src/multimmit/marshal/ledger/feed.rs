@@ -19,10 +19,11 @@ use crate::{
         },
         order::{FinalSweep, SweepFact},
         scheme::Scheme,
-        types::{Artifact, Body, CertificateId, Lqc, LqcProof, TransactionBlock},
+        types::{Artifact, Body, CertificateId, Lqc, LqcProof, TipRecord, TransactionBlock},
     },
     types::Height,
 };
+use commonware_codec::EncodeSize as _;
 use commonware_cryptography::Hasher;
 use commonware_resolver::{Outcome, Resolution, Resolver};
 use commonware_runtime::Spawner;
@@ -486,10 +487,10 @@ where
     fn drive_records(&mut self, now: SystemTime) {
         let installing = self.install.as_ref().map(|install| install.commitment());
         let index = self.proofs.index();
-        let Some(target) = index
+        let Some((target, view)) = index
             .unconnected()
-            .map(|(_, entry)| entry.history)
-            .find(|history| Some(*history) != installing)
+            .map(|(_, entry)| (entry.history, entry.view))
+            .find(|(history, _)| Some(*history) != installing)
         else {
             self.cancel_walk();
             return;
@@ -529,6 +530,9 @@ where
             return;
         }
         self.cancel_walk();
+        if self.proofs.known(&before) || self.recover_opening(before, view.get()) {
+            return;
+        }
         self.metrics.walks.inc();
         self.walk = Some(Walk {
             target,
@@ -536,6 +540,36 @@ where
             since: now,
         });
         self.issue(Key::Records { before }, 0);
+    }
+
+    // The successor can finalize empty views before its chosen Marshal
+    // segment opens. Recover their records from the inherited tips. Admit
+    // nothing unless the entire run hashes to the exact missing commitment.
+    // Anything else follows the normal authenticated peer walk.
+    fn recover_opening(&mut self, missing: H::Digest, view: u64) -> bool {
+        if self.base.predecessor.is_none()
+            || self.meta.durable().floor.is_some()
+            || self.order.cut().ordered() != self.base.inherited.as_slice()
+        {
+            return false;
+        }
+        let mut parent = self.order.cut().history();
+        let mut room = self.limits.max_record_backlog_bytes.get();
+        let mut records = Vec::new();
+        for _ in 0..view {
+            let record = TipRecord::at_tips(parent, self.base.inherited.clone())
+                .expect("validated epoch tips");
+            let Some(remaining) = room.checked_sub(record.encode_size()) else {
+                break;
+            };
+            room = remaining;
+            parent = record.commitment::<H>();
+            records.push((parent, Arc::new(record)));
+            if parent == missing {
+                return self.on_records(records);
+            }
+        }
+        false
     }
 
     /// Connects missing history and asks peers for a proof when consensus has been quiet.

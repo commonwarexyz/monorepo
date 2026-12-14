@@ -65,7 +65,7 @@ fn committee<S: Fixture>(epoch: u64) -> Committee<S> {
     committee
 }
 
-fn configure<S: Fixture>(committee: &mut Committee<S>, protocol: Protocol<D>) {
+pub(crate) fn configure<S: Fixture>(committee: &mut Committee<S>, protocol: Protocol<D>) {
     (committee.signers, committee.verifier) = S::committee(
         &mut TestRng::new(protocol.epoch().get()),
         protocol.parameters(),
@@ -138,7 +138,7 @@ fn quorum<S: Fixture>(c: &Committee<S>, leader: LeaderBlock<S, D>, reports: &[By
     decoded
 }
 
-fn child(c: &Committee<Old>, parent: BlockRef<D>, seed: u64) -> Header {
+fn child(c: &Committee<impl Fixture>, parent: BlockRef<D>, seed: u64) -> Header {
     crate::multimmit::types::Context::new(
         c.config.epoch(),
         parent.chain(),
@@ -150,7 +150,7 @@ fn child(c: &Committee<Old>, parent: BlockRef<D>, seed: u64) -> Header {
     .header(digest(b"payment", seed))
 }
 
-fn close(c: &Committee<Old>, supporters: usize) -> Arc<Candidate<D>> {
+fn close(c: &Committee<impl Fixture>, supporters: usize) -> Arc<Candidate<D>> {
     let one = child(c, c.config.genesis().tips()[0], 1);
     let two = child(c, one.block_ref::<Sha256>(), 2);
     let reports = (0..5)
@@ -169,4 +169,9 @@ fn close(c: &Committee<Old>, supporters: usize) -> Arc<Candidate<D>> {
         &Sequential,
     )
     .unwrap()
+}
+
+/// A signed two-payment ending whose producer leaves before the BLS epoch.
+pub(crate) fn departed_payments() -> Arc<Candidate<D>> {
+    close(&committee::<Next>(8), 3)
 }

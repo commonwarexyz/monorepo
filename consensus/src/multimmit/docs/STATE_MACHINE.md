@@ -142,7 +142,8 @@ vote signs the ordered reports themselves. The tally retains them in signer orde
 4. Join the old engine before sealing its partition. The signing journal of a finite epoch
    retains covered sections through the handoff. Before signing, the engine binds
    its partition to the epoch, namespace, ordered identities and local signer. Adoption
-   records the selected proof irreversibly. The seal adds the final journal cursor. Import the outstanding ordinary choices under the successor's authenticated
+   records the selected proof irreversibly. The seal adds the final journal cursor.
+   Import the outstanding ordinary choices under the successor's authenticated
    slot assignment. Keep sealed partitions and source bodies until recovery no longer
    needs them. On re-entry, use the last epoch in which this identity participated.
    Reapply its remaining locks only on chains with an unbroken producer lineage.
@@ -151,6 +152,10 @@ vote signs the ordered reports themselves. The tally retains them in signer orde
    native segment using the selected bases. Its public index adds the historical
    contribution of departed chains to the local height sum. An epoch index routes reads of
    old proofs to the original verifier, including after two switches back to the same suite.
+   Before that segment opens, successor consensus can finalize empty views. Marshal can
+   reconstruct their records from the inherited tips up to its record backlog limit.
+   It inserts the run only if the last hash matches the missing history commitment.
+   Longer gaps and records that change tips follow the ordinary peer retrieval path.
 
 A continuing producer re-offers retained ordinary headers before building new payloads.
 The signed availability envelope names the voting epoch, active slot and original header.
