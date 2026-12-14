@@ -114,13 +114,10 @@ where
     }
 }
 
-/// Post-run property: every active validator pruned QMDB operation history.
+/// Check how far each active validator advanced its live QMDB pruning boundary.
 ///
-/// Asserts that each validator's database set no longer retains operations from
-/// the start of the log (its oldest retained location advanced past
-/// `min_oldest_retained`). This proves pruning actually ran through the live
-/// actor (the deferred `Step::Prune` path discards durable operations), not
-/// merely that it was configured.
+/// Round down to the start of the containing blob. An advance within the first blob
+/// alone cannot satisfy a positive `min_oldest_retained`.
 #[derive(Clone, Copy)]
 pub(crate) struct QmdbPruned {
     min_oldest_retained: u64,
@@ -154,8 +151,8 @@ where
                 let oldest_retained = state.oldest_retained().await;
                 if oldest_retained < self.min_oldest_retained {
                     return Err(format!(
-                        "validator {index} retains operations from location {oldest_retained}; \
-                         expected pruning past {}",
+                        "validator {index} has a rounded prune boundary of {oldest_retained}, \
+                         expected at least {}",
                         self.min_oldest_retained
                     ));
                 }

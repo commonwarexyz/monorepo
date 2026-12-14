@@ -3344,7 +3344,8 @@ where
     /// Nodes appended by unapplied ancestors come from the records this batch retained when it
     /// was merkleized. Nodes below the chain are read from `db`'s
     /// [Merkle store][crate::merkle::mem::Mem], which retains them at least until this batch's
-    /// changes are flushed (by a commit or sync after apply).
+    /// changes are flushed after apply, by a commit, a sync, a start_sync, or a prune that raises
+    /// the pruning boundary.
     ///
     /// # Errors
     ///
@@ -3376,7 +3377,8 @@ where
     /// Nodes appended by unapplied ancestors come from the records this batch retained when it
     /// was merkleized. Nodes below the chain are read from `db`'s
     /// [Merkle store][crate::merkle::mem::Mem], which retains them at least until this batch's
-    /// changes are flushed (by a commit or sync after apply).
+    /// changes are flushed after apply, by a commit, a sync, a start_sync, or a prune that raises
+    /// the pruning boundary.
     ///
     /// # Errors
     ///
