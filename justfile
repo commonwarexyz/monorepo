@@ -206,6 +206,10 @@ cooldown:
 dylint: install-dylint-toolchain
     cargo {{ dylint_toolchain }} dylint --all --workspace -- --all-targets --features commonware-utils/analysis
 
+# Scan generic bounds with rustc's trait elaboration. Pass --fix to apply suggestions.
+implied-bounds *args: install-dylint-toolchain
+    cargo {{ dylint_toolchain }} dylint --lib implied_bounds --workspace {{ args }} -- --all-targets --features commonware-utils/analysis
+
 # Install the compiler and components pinned for the custom lints (skipped when COMMONWARE_NO_RUSTUP is set)
 install-dylint-toolchain:
     if [ "{{ use_rustup }}" = "true" ]; then rustup toolchain install {{ dylint_version }} --profile minimal --component rustc-dev --component llvm-tools-preview; fi
