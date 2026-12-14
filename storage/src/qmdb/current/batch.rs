@@ -2355,10 +2355,15 @@ mod tests {
         assert!(dropped.upgrade().is_none());
         let child_nodes = child.grafted_nodes();
         assert_eq!(!child_nodes.is_empty(), grafts);
+
+        // The grandparent must overwrite a peak of the child's root that the child does not
+        // rewrite, or the child recomputes it instead of reading it from the grandparent's record.
+        let size = Position::try_from(child.bounds().tip.size).unwrap();
+        let peaks: Vec<_> = F::peaks(size).map(|(pos, _)| pos).collect();
         assert!(
             grandparent_nodes
                 .iter()
-                .any(|(pos, _)| child_nodes.iter().all(|(p, _)| p != pos))
+                .any(|(pos, _)| peaks.contains(pos) && child_nodes.iter().all(|(p, _)| p != pos))
         );
         assert_eq!(child.root(), expected);
         check_frontier(&child, &db);
