@@ -409,8 +409,7 @@ fn validate_counts(k: usize, m: usize) -> Result<(), Error> {
 ///
 /// # Parameters
 ///
-/// - `total`: The total number of chunks to generate.
-/// - `min`: The minimum number of chunks required to decode the data.
+/// - `config`: The shard counts to encode with.
 /// - `data`: The data to encode.
 /// - `strategy`: The parallelism strategy to use.
 ///
@@ -419,16 +418,12 @@ fn validate_counts(k: usize, m: usize) -> Result<(), Error> {
 /// - `root`: The root of the [`bmt`].
 /// - `chunks`: [`Chunk`]s of encoded data (that can be proven against `root`).
 fn encode<H: Hasher, S: Strategy>(
-    total: u16,
-    min: u16,
+    config: &Config,
     data: impl bytes::Buf,
     strategy: &S,
 ) -> Result<Encoding<H::Digest>, Error> {
-    // Validate parameters
-    assert!(total > min);
-    assert!(min > 0);
-    let n = total as usize;
-    let k = min as usize;
+    let n = total_shards(config)? as usize;
+    let k = usize::from(config.minimum_shards.get());
     let m = n - k;
     let data_len = data.remaining();
     if data_len > Widen::widen(u32::MAX) {
@@ -991,8 +986,7 @@ fn verify_reencoded<H: Hasher, S: Strategy>(
 ///
 /// # Parameters
 ///
-/// - `total`: The total number of chunks to generate.
-/// - `min`: The minimum number of chunks required to decode the data.
+/// - `config`: The shard counts the data was encoded with.
 /// - `root`: The root of the [`bmt`].
 /// - `chunks`: [`CheckedChunk`]s of encoded data (that can be proven against `root`)
 ///
@@ -1000,15 +994,13 @@ fn verify_reencoded<H: Hasher, S: Strategy>(
 ///
 /// - `data`: The decoded data.
 fn decode<'a, H: Hasher, S: Strategy>(
-    total: u16,
-    min: u16,
+    config: &Config,
     root: &H::Digest,
     chunks: impl Iterator<Item = &'a CheckedChunk<H>>,
     strategy: &S,
 ) -> Result<Vec<u8>, Error> {
-    // Validate parameters
-    assert!(total > min);
-    assert!(min > 0);
+    let total = total_shards(config)?;
+    let min = config.minimum_shards.get();
     let n = total as usize;
     let k = min as usize;
     let m = n - k;
@@ -1303,12 +1295,7 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         data: impl bytes::Buf,
         strategy: &impl Strategy,
     ) -> Result<(Self::Commitment, Vec<Self::Shard>), Self::Error> {
-        encode::<H, _>(
-            total_shards(config)?,
-            config.minimum_shards.get(),
-            data,
-            strategy,
-        )
+        encode::<H, _>(config, data, strategy)
     }
 
     fn check(
@@ -1365,13 +1352,7 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         shards: impl Iterator<Item = &'a Self::CheckedShard>,
         strategy: &impl Strategy,
     ) -> Result<Vec<u8>, Self::Error> {
-        decode::<H, _>(
-            total_shards(config)?,
-            config.minimum_shards.get(),
-            commitment,
-            shards,
-            strategy,
-        )
+        decode::<H, _>(config, commitment, shards, strategy)
     }
 }
 
@@ -1391,6 +1372,14 @@ mod tests {
     use commonware_utils::{NZU16, NZUsize};
     use rstest::rstest;
     use std::{any::TypeId, cell::RefCell};
+
+    /// The shard counts that encode `min` original chunks into `total` chunks.
+    fn counts(total: u16, min: u16) -> Config {
+        Config {
+            minimum_shards: NZU16!(min),
+            extra_shards: NZU16!(total - min),
+        }
+    }
 
     type RS = ReedSolomon<Sha256>;
     type InstrumentedRS = ReedSolomon<InstrumentedSha256>;
@@ -1807,20 +1796,17 @@ mod tests {
         chunks: &[Chunk<<Sha256 as Hasher>::Digest>],
         selected: &[u16],
     ) {
-        let config = Config {
-            minimum_shards: NZU16!(min),
-            extra_shards: NZU16!(total - min),
-        };
+        let config = counts(total, min);
         let pieces = selected
             .iter()
             .map(|&i| RS::check(&config, &root, i, &chunks[usize::from(i)], &STRATEGY).unwrap())
             .collect::<Vec<_>>();
 
-        let Ok(decoded) = decode::<Sha256, _>(total, min, &root, pieces.iter(), &STRATEGY) else {
+        let Ok(decoded) = decode::<Sha256, _>(&config, &root, pieces.iter(), &STRATEGY) else {
             return;
         };
         let (canonical_root, _) =
-            encode::<Sha256, _>(total, min, decoded.as_slice(), &STRATEGY).unwrap();
+            encode::<Sha256, _>(&config, decoded.as_slice(), &STRATEGY).unwrap();
         assert_eq!(
             root, canonical_root,
             "decode accepted a root not produced by canonical encode"
@@ -1877,7 +1863,7 @@ mod tests {
         let data_len = u.int_in_range(0..=FUZZ_MAX_DATA_LEN)?;
         let data = u.bytes(data_len)?.to_vec();
         let (_canonical_root, chunks) =
-            encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
         let mut shards = chunks
             .iter()
             .map(|chunk| chunk.shard.to_vec())
@@ -1902,7 +1888,8 @@ mod tests {
         let min = 3u16;
 
         // Encode the data
-        let (root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+        let (root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
 
         // Use a mix of original and recovery pieces
         let pieces: Vec<_> = vec![
@@ -1912,7 +1899,8 @@ mod tests {
         ];
 
         // Try to decode with a mix of original and recovery pieces
-        let decoded = decode::<Sha256, _>(total, min, &root, pieces.iter(), &STRATEGY).unwrap();
+        let decoded =
+            decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), &STRATEGY).unwrap();
         assert_eq!(decoded, data);
     }
 
@@ -1923,7 +1911,8 @@ mod tests {
         let min = 4u16;
 
         // Encode data
-        let (root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+        let (root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
 
         // Try with fewer than min
         let pieces: Vec<_> = chunks
@@ -1933,7 +1922,7 @@ mod tests {
             .collect();
 
         // Fail to decode
-        let result = decode::<Sha256, _>(total, min, &root, pieces.iter(), &STRATEGY);
+        let result = decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), &STRATEGY);
         assert!(matches!(result, Err(Error::NotEnoughChunks)));
     }
 
@@ -1944,7 +1933,8 @@ mod tests {
         let min = 3u16;
 
         // Encode data
-        let (root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+        let (root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
 
         // Include duplicate index by cloning the first chunk
         let pieces = [
@@ -1954,7 +1944,7 @@ mod tests {
         ];
 
         // Fail to decode
-        let result = decode::<Sha256, _>(total, min, &root, pieces.iter(), &STRATEGY);
+        let result = decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), &STRATEGY);
         assert!(matches!(result, Err(Error::DuplicateIndex(0))));
     }
 
@@ -1969,30 +1959,13 @@ mod tests {
         };
 
         // Encode data
-        let (root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+        let (root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
 
         // Verify all proofs at invalid index
         for i in 0..total {
             assert!(RS::check(&config, &root, i + 1, &chunks[i as usize], &STRATEGY).is_err());
         }
-    }
-
-    #[test]
-    #[should_panic(expected = "assertion failed: total > min")]
-    fn test_invalid_total() {
-        let data = b"Test parameter validation";
-
-        // The total shard count must exceed the recovery threshold.
-        encode::<Sha256, _>(3, 3, data.as_slice(), &STRATEGY).unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "assertion failed: min > 0")]
-    fn test_invalid_min() {
-        let data = b"Test parameter validation";
-
-        // The recovery threshold must be non-zero.
-        encode::<Sha256, _>(5, 0, data.as_slice(), &STRATEGY).unwrap();
     }
 
     #[test]
@@ -2002,7 +1975,8 @@ mod tests {
         let min = 30u16;
 
         // Encode data
-        let (root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+        let (root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
 
         // Try to decode with min
         let minimal = chunks
@@ -2010,7 +1984,8 @@ mod tests {
             .take(min as usize)
             .map(|c| checked(root, c))
             .collect::<Vec<_>>();
-        let decoded = decode::<Sha256, _>(total, min, &root, minimal.iter(), &STRATEGY).unwrap();
+        let decoded =
+            decode::<Sha256, _>(&counts(total, min), &root, minimal.iter(), &STRATEGY).unwrap();
         assert_eq!(decoded, data);
     }
 
@@ -2021,7 +1996,8 @@ mod tests {
         let min = 4u16;
 
         // Encode data
-        let (root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+        let (root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
 
         // Try to decode with min
         let minimal = chunks
@@ -2029,7 +2005,8 @@ mod tests {
             .take(min as usize)
             .map(|c| checked(root, c))
             .collect::<Vec<_>>();
-        let decoded = decode::<Sha256, _>(total, min, &root, minimal.iter(), &STRATEGY).unwrap();
+        let decoded =
+            decode::<Sha256, _>(&counts(total, min), &root, minimal.iter(), &STRATEGY).unwrap();
         assert_eq!(decoded, data);
     }
 
@@ -2046,7 +2023,9 @@ mod tests {
             4 * MIN_STRIPE_BYTES + 62,
         ] {
             let data = vec![42u8; min as usize * shard_len - u32::SIZE];
-            explore(|strategy| encode::<Sha256, _>(total, min, data.as_slice(), strategy).unwrap());
+            explore(|strategy| {
+                encode::<Sha256, _>(&counts(total, min), data.as_slice(), strategy).unwrap()
+            });
         }
     }
 
@@ -2057,7 +2036,8 @@ mod tests {
         let total = 24u16;
         let min = 8u16;
 
-        let (root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &strategy).unwrap();
+        let (root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &strategy).unwrap();
 
         let minimal = chunks
             .into_iter()
@@ -2065,7 +2045,8 @@ mod tests {
             .take(min as usize)
             .map(|c| checked(root, c))
             .collect::<Vec<_>>();
-        let decoded = decode::<Sha256, _>(total, min, &root, minimal.iter(), &strategy).unwrap();
+        let decoded =
+            decode::<Sha256, _>(&counts(total, min), &root, minimal.iter(), &strategy).unwrap();
         assert_eq!(decoded, data);
     }
 
@@ -2090,7 +2071,7 @@ mod tests {
                     .map(|i| (i as u8) ^ ((i >> 7) as u8))
                     .collect();
                 let (root, chunks) =
-                    encode::<Sha256, _>(total, min, data.as_slice(), &Sequential).unwrap();
+                    encode::<Sha256, _>(&counts(total, min), data.as_slice(), &Sequential).unwrap();
                 let originals_needed = min.saturating_sub(total - min) as usize;
                 let selected = chunks
                     .into_iter()
@@ -2101,7 +2082,8 @@ mod tests {
                     .map(|c| checked(root, c))
                     .collect::<Vec<_>>();
                 let decoded = explore(|strategy| {
-                    decode::<Sha256, _>(total, min, &root, selected.iter(), strategy).unwrap()
+                    decode::<Sha256, _>(&counts(total, min), &root, selected.iter(), strategy)
+                        .unwrap()
                 });
                 assert_eq!(
                     decoded, data,
@@ -2130,13 +2112,13 @@ mod tests {
         // all-originals re-encode path rather than reconstructing.
         let decoded = explore(|strategy| {
             let (root, chunks) =
-                encode::<Sha256, _>(total, min, data.as_slice(), strategy).unwrap();
+                encode::<Sha256, _>(&counts(total, min), data.as_slice(), strategy).unwrap();
             let originals = chunks
                 .into_iter()
                 .take(usize::from(min))
                 .map(|c| checked(root, c))
                 .collect::<Vec<_>>();
-            decode::<Sha256, _>(total, min, &root, originals.iter(), strategy).unwrap()
+            decode::<Sha256, _>(&counts(total, min), &root, originals.iter(), strategy).unwrap()
         });
         assert_eq!(decoded, data);
     }
@@ -2294,7 +2276,7 @@ mod tests {
         tamper: fn(&mut [Vec<u8>], usize, usize),
         strategy: &S,
     ) -> Result<Vec<u8>, Error> {
-        let (_root, chunks) = encode::<Sha256, _>(total, min, data, &Sequential).unwrap();
+        let (_root, chunks) = encode::<Sha256, _>(&counts(total, min), data, &Sequential).unwrap();
         let mut shards = chunks.iter().map(|c| c.shard.to_vec()).collect::<Vec<_>>();
         let shard_len = shards[0].len();
         tamper(&mut shards, min as usize, shard_len);
@@ -2303,7 +2285,7 @@ mod tests {
             .iter()
             .map(|&i| checked(root, chunks[i as usize].clone()))
             .collect::<Vec<_>>();
-        decode::<Sha256, _>(total, min, &root, pieces.iter(), strategy)
+        decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), strategy)
     }
 
     // (name, selected shard indices, tamper). With total=12/min=4, indices 0..4 are
@@ -2382,14 +2364,15 @@ mod tests {
         // Every shape, the multi-stripe ones included, must reject each attack on the same data as
         // inconsistent. An untampered mixed set (some originals and a recovery) still decodes, and
         // decoding it reconstructs a missing original.
-        let (root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &Sequential).unwrap();
+        let (root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &Sequential).unwrap();
         let mixed = [0u16, 1, 2, 4]
             .into_iter()
             .map(|i| checked(root, chunks[i as usize].clone()))
             .collect::<Vec<_>>();
         let decoded = explore(|strategy| {
             assert_adversarial_rejected(total, min, &data, strategy);
-            decode::<Sha256, _>(total, min, &root, mixed.iter(), strategy).unwrap()
+            decode::<Sha256, _>(&counts(total, min), &root, mixed.iter(), strategy).unwrap()
         });
         assert_eq!(decoded, data);
     }
@@ -2673,7 +2656,8 @@ mod tests {
             .collect();
 
         // Encoding leaves the encoder configured for the last tile.
-        let (root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &Sequential).unwrap();
+        let (root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &Sequential).unwrap();
         assert_eq!(chunks[0].shard.len(), shard_len);
         assert_eq!(cached_encoder_width(), tile);
 
@@ -2683,7 +2667,8 @@ mod tests {
             .map(|chunk| checked(root, chunk.clone()))
             .collect::<Vec<_>>();
         let decoded =
-            decode::<Sha256, _>(total, min, &root, recoveries.iter(), &Sequential).unwrap();
+            decode::<Sha256, _>(&counts(total, min), &root, recoveries.iter(), &Sequential)
+                .unwrap();
         assert_eq!(decoded, data);
         assert_eq!(cached_decoder_width(), tile);
 
@@ -2693,7 +2678,7 @@ mod tests {
             .map(|chunk| checked(root, chunk.clone()))
             .collect::<Vec<_>>();
         let decoded =
-            decode::<Sha256, _>(total, min, &root, originals.iter(), &Sequential).unwrap();
+            decode::<Sha256, _>(&counts(total, min), &root, originals.iter(), &Sequential).unwrap();
         assert_eq!(decoded, data);
         assert_eq!(cached_encoder_width(), tile);
 
@@ -2793,7 +2778,8 @@ mod tests {
         let total = 24u16;
         let min = 8u16;
 
-        let (_root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &strategy).unwrap();
+        let (_root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &strategy).unwrap();
         let mut shards = chunks
             .iter()
             .map(|chunk| chunk.shard.to_vec())
@@ -2818,7 +2804,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let result = decode::<Sha256, _>(total, min, &root, pieces.iter(), &strategy);
+        let result = decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), &strategy);
         assert!(matches!(result, Err(Error::Inconsistent)));
     }
 
@@ -2834,7 +2820,7 @@ mod tests {
 
         // Encode data correctly to get valid chunks
         let (_correct_root, chunks) =
-            encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
 
         // Create a malicious/fake root (simulating a malicious encoder)
         let malicious_root = Sha256::hash(&[b"malicious_data_that_wasnt_actually_encoded"]);
@@ -2856,7 +2842,12 @@ mod tests {
 
         // Decoding with a malicious root fails because the checked chunks
         // are bound to a different commitment.
-        let result = decode::<Sha256, _>(total, min, &malicious_root, minimal.iter(), &STRATEGY);
+        let result = decode::<Sha256, _>(
+            &counts(total, min),
+            &malicious_root,
+            minimal.iter(),
+            &STRATEGY,
+        );
         assert!(matches!(result, Err(Error::CommitmentMismatch)));
     }
 
@@ -2887,7 +2878,8 @@ mod tests {
         let min = 3u16;
 
         // Encode data
-        let (root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+        let (root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
         let mut pieces: Vec<_> = chunks.into_iter().map(|c| checked(root, c)).collect();
 
         // Tamper with one of the checked chunks by modifying the shard data.
@@ -2898,7 +2890,7 @@ mod tests {
         }
 
         // Try to decode with the tampered chunk
-        let result = decode::<Sha256, _>(total, min, &root, pieces.iter(), &STRATEGY);
+        let result = decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), &STRATEGY);
         assert!(matches!(result, Err(Error::Inconsistent)));
     }
 
@@ -2957,7 +2949,12 @@ mod tests {
             .collect();
 
         // Fail to decode
-        let result = decode::<Sha256, _>(total, min, &malicious_root, pieces.iter(), &STRATEGY);
+        let result = decode::<Sha256, _>(
+            &counts(total, min),
+            &malicious_root,
+            pieces.iter(),
+            &STRATEGY,
+        );
         assert!(matches!(result, Err(Error::Inconsistent)));
     }
 
@@ -3007,7 +3004,12 @@ mod tests {
             ));
         }
 
-        let result = decode::<Sha256, _>(total, min, &non_canonical_root, pieces.iter(), &STRATEGY);
+        let result = decode::<Sha256, _>(
+            &counts(total, min),
+            &non_canonical_root,
+            pieces.iter(),
+            &STRATEGY,
+        );
         assert!(matches!(result, Err(Error::Inconsistent)));
     }
 
@@ -3055,7 +3057,7 @@ mod tests {
         let oversized_root = oversized_tree.root();
 
         let (canonical_root, _) =
-            encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
         assert_ne!(oversized_root, canonical_root);
 
         let pieces = [0u16, 1u16, 4u16]
@@ -3069,7 +3071,12 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let result = decode::<Sha256, _>(total, min, &oversized_root, pieces.iter(), &STRATEGY);
+        let result = decode::<Sha256, _>(
+            &counts(total, min),
+            &oversized_root,
+            pieces.iter(),
+            &STRATEGY,
+        );
         assert!(matches!(result, Err(Error::Inconsistent)));
     }
 
@@ -3079,7 +3086,8 @@ mod tests {
         let total = 6u16;
         let min = 3u16;
 
-        let (_root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+        let (_root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
         let mut shards = chunks
             .iter()
             .map(|chunk| chunk.shard.to_vec())
@@ -3103,7 +3111,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let result = decode::<Sha256, _>(total, min, &root, pieces.iter(), &STRATEGY);
+        let result = decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), &STRATEGY);
         assert!(matches!(result, Err(Error::Inconsistent)));
     }
 
@@ -3113,7 +3121,8 @@ mod tests {
         let total = 6u16;
         let min = 3u16;
 
-        let (_root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+        let (_root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
         let mut shards = chunks
             .iter()
             .map(|chunk| chunk.shard.to_vec())
@@ -3138,7 +3147,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let result = decode::<Sha256, _>(total, min, &root, pieces.iter(), &STRATEGY);
+        let result = decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), &STRATEGY);
         assert!(matches!(result, Err(Error::Inconsistent)));
     }
 
@@ -3177,7 +3186,8 @@ mod tests {
         let min = 3u16;
 
         // Encode the data
-        let (root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+        let (root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
 
         // Use a mix of original and recovery pieces
         let mut invalid = checked(root, chunks[1].clone());
@@ -3189,7 +3199,7 @@ mod tests {
         ];
 
         // Fail to decode
-        let result = decode::<Sha256, _>(total, min, &root, pieces.iter(), &STRATEGY);
+        let result = decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), &STRATEGY);
         assert!(matches!(result, Err(Error::InvalidIndex(8))));
     }
 
@@ -3200,7 +3210,8 @@ mod tests {
         let min = u16::MAX / 2;
 
         // Encode data
-        let (root, chunks) = encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY).unwrap();
+        let (root, chunks) =
+            encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY).unwrap();
 
         // Try to decode with min
         let minimal = chunks
@@ -3208,7 +3219,8 @@ mod tests {
             .take(min as usize)
             .map(|c| checked(root, c))
             .collect::<Vec<_>>();
-        let decoded = decode::<Sha256, _>(total, min, &root, minimal.iter(), &STRATEGY).unwrap();
+        let decoded =
+            decode::<Sha256, _>(&counts(total, min), &root, minimal.iter(), &STRATEGY).unwrap();
         assert_eq!(decoded, data);
     }
 
@@ -3219,7 +3231,7 @@ mod tests {
         let min = u16::MAX / 2 - 1;
 
         // Encode data
-        let result = encode::<Sha256, _>(total, min, data.as_slice(), &STRATEGY);
+        let result = encode::<Sha256, _>(&counts(total, min), data.as_slice(), &STRATEGY);
         assert!(matches!(
             result,
             Err(Error::ReedSolomon(RsError::UnsupportedShardCount {
@@ -3233,13 +3245,18 @@ mod tests {
     #[test]
     fn test_decode_rejects_unsupported_shard_counts() {
         let data = vec![42u8; 1000];
-        let (root, chunks) = encode::<Sha256, _>(10, 4, data.as_slice(), &STRATEGY).unwrap();
+        let (root, chunks) =
+            encode::<Sha256, _>(&counts(10, 4), data.as_slice(), &STRATEGY).unwrap();
         let checked = chunks
             .into_iter()
             .map(|c| checked(root, c))
             .collect::<Vec<_>>();
-        let result =
-            decode::<Sha256, _>(u16::MAX, u16::MAX / 2 - 1, &root, checked.iter(), &STRATEGY);
+        let result = decode::<Sha256, _>(
+            &counts(u16::MAX, u16::MAX / 2 - 1),
+            &root,
+            checked.iter(),
+            &STRATEGY,
+        );
         assert!(matches!(
             result,
             Err(Error::ReedSolomon(RsError::UnsupportedShardCount { .. }))
@@ -3359,7 +3376,8 @@ mod tests {
     #[test]
     fn test_chunk_encode_iobufs_matches_encode() {
         let data = b"iobufs encoding test";
-        let (_root, chunks) = encode::<Sha256, _>(5, 3, data.as_slice(), &STRATEGY).unwrap();
+        let (_root, chunks) =
+            encode::<Sha256, _>(&counts(5, 3), data.as_slice(), &STRATEGY).unwrap();
         let chunk = &chunks[0];
 
         let encoded = chunk.encode();
@@ -3487,7 +3505,7 @@ mod tests {
             }
             let rejected = explore(|strategy| {
                 matches!(
-                    decode::<Sha256, _>(total, min, &root, pieces.iter(), strategy),
+                    decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), strategy),
                     Err(Error::Inconsistent)
                 )
             });
@@ -3508,7 +3526,7 @@ mod tests {
                 .map(|index| (index ^ (index >> 8)) as u8)
                 .collect();
             let (root, chunks) =
-                encode::<Sha256, _>(total, min, data.as_slice(), &Sequential).unwrap();
+                encode::<Sha256, _>(&counts(total, min), data.as_slice(), &Sequential).unwrap();
             assert_eq!(chunks[0].shard.len(), width);
             for selected in [[4usize, 5, 6, 7], [0, 4, 5, 6]] {
                 let pieces: Vec<_> = selected
@@ -3523,7 +3541,8 @@ mod tests {
                     .collect();
                 assert_eq!(
                     explore(|strategy| {
-                        decode::<Sha256, _>(total, min, &root, pieces.iter(), strategy).unwrap()
+                        decode::<Sha256, _>(&counts(total, min), &root, pieces.iter(), strategy)
+                            .unwrap()
                     }),
                     data
                 );

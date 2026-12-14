@@ -36,7 +36,7 @@ use tracing::{debug, info_span};
 pub struct Actor<
     E: Clock + CryptoRng + Metrics + Spawner,
     S: Scheme<D>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
     T: Strategy,
 > {
@@ -61,7 +61,7 @@ pub struct Actor<
 impl<
     E: Clock + CryptoRng + Metrics + Spawner,
     S: Scheme<D>,
-    B: Blocker<PublicKey = S::PublicKey>,
+    B: Blocker<Name = S::Name>,
     D: Digest,
     T: Strategy,
 > Actor<E, S, B, D, T>
@@ -91,8 +91,8 @@ impl<
     pub fn start(
         mut self,
         voter: voter::Mailbox<S, D>,
-        sender: impl Sender<PublicKey = S::PublicKey>,
-        receiver: impl Receiver<PublicKey = S::PublicKey>,
+        sender: impl Sender<Name = S::Name>,
+        receiver: impl Receiver<Name = S::Name>,
     ) -> Handle<()> {
         spawn_cell!(self.context, self.run(voter, sender, receiver))
     }
@@ -100,8 +100,8 @@ impl<
     async fn run(
         mut self,
         mut voter: voter::Mailbox<S, D>,
-        sender: impl Sender<PublicKey = S::PublicKey>,
-        receiver: impl Receiver<PublicKey = S::PublicKey>,
+        sender: impl Sender<Name = S::Name>,
+        receiver: impl Receiver<Name = S::Name>,
     ) {
         let participants = self.scheme.participants().clone();
         let me = self
@@ -306,9 +306,9 @@ impl<
         proposal: View,
         view: View,
         kind: Kind,
-        target: Option<S::PublicKey>,
+        target: Option<S::Name>,
     ) where
-        R: TargetedResolver<Key = U64, Subscriber = Ask, PublicKey = S::PublicKey>,
+        R: TargetedResolver<Key = U64, Subscriber = Ask, Name = S::Name>,
     {
         if view >= proposal || self.state.settled(view, kind) {
             return;
@@ -505,7 +505,7 @@ mod tests {
     use commonware_codec::Encode;
     use commonware_cryptography::{
         Sha256,
-        certificate::{Scheme as _, mocks::Fixture},
+        certificate::{Roster as _, mocks::Fixture},
         ed25519::PublicKey,
         sha256::Digest as Sha256Digest,
     };
@@ -533,7 +533,7 @@ mod tests {
     const EPOCH: Epoch = Epoch::new(9);
     const TERM_LENGTH: TermLength = TermLength::new(NZU32!(5));
 
-    type TestScheme = ed25519::Scheme;
+    type TestScheme = ed25519::Scheme<PublicKey>;
     type TestActor =
         Actor<deterministic::Context, TestScheme, NoopBlocker<PublicKey>, Sha256Digest, Sequential>;
 
@@ -544,12 +544,12 @@ mod tests {
     }
 
     impl LimitedSender for RateLimitedSender {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
         type Checked<'a> = InertCheckedSender<PublicKey>;
 
         fn check(
             &mut self,
-            recipients: Recipients<Self::PublicKey>,
+            recipients: Recipients<Self::Name>,
         ) -> Result<Self::Checked<'_>, SystemTime> {
             let Recipients::One(peer) = recipients else {
                 panic!("resolver must check one recipient at a time");
@@ -649,7 +649,7 @@ mod tests {
     }
 
     impl TargetedResolver for RecordingResolver {
-        type PublicKey = PublicKey;
+        type Name = PublicKey;
 
         fn fetch_targeted(
             &mut self,
@@ -960,18 +960,14 @@ mod tests {
     async fn member_without_share_does_not_fetch_from_itself() {
         let runtime = deterministic::Runner::timed(Duration::from_secs(10));
         runtime.start(|mut context| async move {
+            let fixture = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let member = ed25519::first_member(&fixture, NAMESPACE);
             let Fixture {
                 participants,
                 schemes,
                 verifier,
                 ..
-            } = ed25519::fixture(&mut context, NAMESPACE, 4);
-            let member = ed25519::Scheme::member(
-                NAMESPACE,
-                verifier.participants().clone(),
-                &participants[0],
-            )
-            .expect("requester must be a participant");
+            } = fixture;
             let fetch_timeout = NZDuration!(Duration::from_secs(5));
             let (checked_sender, mut checked_receiver) = mpsc::unbounded_channel();
             let sender = RateLimitedSender {
@@ -1040,7 +1036,11 @@ mod tests {
                 ..
             } = ed25519::fixture(&mut context, NAMESPACE, 4);
             let elector: RoundRobinElector<TestScheme> = RoundRobin::<Sha256>::default()
-                .with_term(TERM_LENGTH, Duration::from_secs(1), ViewDelta::new(0))
+                .with_term(
+                    TERM_LENGTH,
+                    NZDuration!(Duration::from_secs(1)),
+                    ViewDelta::new(0),
+                )
                 .build(schemes[0].participants());
             let leader = usize::from(elector.elect(Round::new(EPOCH, View::new(1)), ()));
             assert_eq!(
