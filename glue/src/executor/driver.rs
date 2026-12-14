@@ -8,7 +8,7 @@ use commonware_codec::{
 use commonware_consensus::{
     Block,
     aggregation::{
-        Collector,
+        Aggregator,
         scheme::Scheme,
         types::{Ack, Activity, Certificate, Item},
     },
@@ -118,7 +118,7 @@ enum Proposal {
 /// A checkpoint in the window.
 struct Slot<S: Scheme<D>, D: Digest> {
     /// Collects votes and certificates until it reports an outcome.
-    collector: Option<Collector<S, D>>,
+    aggregator: Option<Aggregator<S, D>>,
     /// The executed block's item, once a certificate for it was reported.
     certified: Option<Item<D>>,
     proposal: Proposal,
@@ -130,7 +130,7 @@ impl<S: Scheme<D>, D: Digest> Slot<S, D> {
     /// Returns a slot without votes for the checkpoint at `position` of `epoch`.
     fn new(epoch: Epoch, position: Height, scheme: &S) -> Self {
         Self {
-            collector: Some(Collector::new(epoch, position, scheme)),
+            aggregator: Some(Aggregator::new(epoch, position, scheme)),
             certified: None,
             proposal: Proposal::Unasked,
             vote: None,
@@ -357,11 +357,11 @@ where
                 continue;
             }
             slot.proposal = Proposal::Pending;
-            let collector = slot
-                .collector
+            let aggregator = slot
+                .aggregator
                 .as_ref()
-                .expect("new checkpoint has a collector");
-            let digest = self.checkpoints.subscribe(position, collector.guard());
+                .expect("new checkpoint has an aggregator");
+            let digest = self.checkpoints.subscribe(position, aggregator.guard());
             self.digests
                 .push(async move { Ok((position, digest.await.map_err(|_| Stopped)?)) });
         }
@@ -388,11 +388,11 @@ where
             }
             return Ok(());
         };
-        let Some(collector) = slot.collector.as_mut() else {
+        let Some(aggregator) = slot.aggregator.as_mut() else {
             return Ok(());
         };
         slot.proposal = Proposal::Ready;
-        let activity = collector.local(digest, &self.strategy);
+        let activity = aggregator.local(digest, &self.strategy);
         if self
             .latest
             .as_ref()
@@ -403,7 +403,7 @@ where
                 activity.filter(|a| matches!(a, Activity::Diverged(_))),
             );
         }
-        if let Some(ack) = collector.own() {
+        if let Some(ack) = aggregator.own() {
             let vote = Message::Ack(ack.clone()).encode();
             sender.send(Recipients::All, vote.clone(), false);
             slot.vote = Some(vote);
@@ -499,14 +499,14 @@ where
             }
             return Ok(());
         }
-        let Some(collector) = self
+        let Some(aggregator) = self
             .slots
             .get_mut(&position)
-            .and_then(|slot| slot.collector.as_mut())
+            .and_then(|slot| slot.aggregator.as_mut())
         else {
             return Ok(());
         };
-        match collector.ack(self.context.as_present_mut(), &peer, ack, &self.strategy) {
+        match aggregator.ack(self.context.as_present_mut(), &peer, ack, &self.strategy) {
             Ok(activity) => self.report(position, activity),
             Err(err) => {
                 commonware_p2p::block!(self.blocker, peer, ?err, "invalid checkpoint vote");
@@ -560,12 +560,12 @@ where
             .slots
             .entry(position)
             .or_insert_with(|| Slot::new(self.epoch, position, &self.scheme));
-        let Some(collector) = slot.collector.as_mut() else {
+        let Some(aggregator) = slot.aggregator.as_mut() else {
             return Ok(());
         };
 
-        // The collector holds the certificate until the block is executed.
-        match collector.certificate(self.context.as_present_mut(), certificate, &self.strategy) {
+        // The aggregator holds the certificate until the block is executed.
+        match aggregator.certificate(self.context.as_present_mut(), certificate, &self.strategy) {
             Ok(activity) => {
                 if !collected {
                     self.ahead = Some(position);
@@ -598,7 +598,7 @@ where
             return Err(Stopped);
         };
         if let Some(slot) = self.slots.get_mut(&position) {
-            slot.collector = None;
+            slot.aggregator = None;
             slot.certified = Some(certificate.item.clone());
         }
         if self.checkpoints.report(activity).accepted() {
