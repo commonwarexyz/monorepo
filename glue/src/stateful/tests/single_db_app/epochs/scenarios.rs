@@ -244,7 +244,9 @@ impl Simulation {
     }
 
     async fn handoff(&self, i: usize, epoch: usize) {
-        // The outgoing committee finalizes the boundary.
+        // Marshal needs a proof at or above the boundary to deliver it.
+        // The next engine starts only after delivery, so that proof must
+        // be for the boundary itself.
         let first = epoch as u64 * EPOCH_SIZE.get();
         let mut parent = self.proof(i, first - 1).await.proposal.payload;
 
