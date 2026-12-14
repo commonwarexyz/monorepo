@@ -27,6 +27,7 @@ members = [
     "cryptography/ml-dsa",
     "cryptography/ml-kem",
     "cryptography/slh-dsa",
+    "cryptography/wots-c",
     "deployer",
     "formatting",
     "glue",
@@ -163,6 +164,7 @@ commonware-cryptography-keccak = { version = "2026.11.0", path = "cryptography/k
 commonware-cryptography-ml-dsa = { version = "2026.11.0", path = "cryptography/ml-dsa", default-features = false }
 commonware-cryptography-ml-kem = { version = "2026.11.0", path = "cryptography/ml-kem", default-features = false }
 commonware-cryptography-slh-dsa = { version = "2026.11.0", path = "cryptography/slh-dsa", default-features = false }
+commonware-cryptography-wots-c = { version = "2026.11.0", path = "cryptography/wots-c", default-features = false }
 commonware-deployer = { version = "2026.11.0", path = "deployer", default-features = false }
 commonware-formatting = { version = "2026.11.0", path = "formatting", default-features = false }
 commonware-invariants = { version = "2026.11.0", path = "invariants" }
@@ -359,6 +361,9 @@ opt-level = 3
 opt-level = 3
 
 [profile.test.package.commonware-cryptography-slh-dsa]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-wots-c]
 opt-level = 3
 
 [profile.test.package.ctutils]

@@ -400,8 +400,8 @@ pub trait Scheme: Roster {
     /// Signature emitted by individual participants.
     type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
 
-    /// Signs a subject, or returns `None` if the scheme cannot sign (a verifier or member
-    /// instance).
+    /// Signs a subject. Returns `None` for a verifier, a member without signing material or a
+    /// stateful signer that has exhausted its slots.
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>>;
 
     /// Verifies a single attestation against the participant material managed by the scheme.
@@ -491,6 +491,21 @@ pub trait Scheme: Roster {
     ) -> Result<Self::Certificate, AssemblyError>
     where
         I: Iterator<Item = Attestation<Self>> + Send;
+
+    /// Returns whether this instance has signing state that must survive restarts and pruning.
+    ///
+    /// Clones must share the same state so they cannot spend a slot twice. Wrappers must forward
+    /// both `is_stateful` and `recover_signature` to the underlying scheme.
+    fn is_stateful(&self) -> bool {
+        false
+    }
+
+    /// Returns the slot of a local signature and advances the signer past it. Repeated or
+    /// out-of-order signatures must never move the signer backwards. Stateless instances return
+    /// `None`.
+    fn recover_signature(&self, _signature: &Self::Signature) -> Option<u64> {
+        None
+    }
 
     /// Returns whether per-participant fault evidence can be safely exposed.
     ///
@@ -2104,6 +2119,14 @@ mod tests {
                 non_empty![@attestations.into_iter().map(Self::inner)],
                 strategy,
             )
+        }
+
+        fn is_stateful(&self) -> bool {
+            self.inner.is_stateful()
+        }
+
+        fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
+            self.inner.recover_signature(signature)
         }
 
         fn is_attributable() -> bool {
